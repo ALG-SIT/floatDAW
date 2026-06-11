@@ -1,0 +1,73 @@
+//! Deny-by-default custom-command ACL consistency test.
+
+use std::collections::BTreeSet;
+
+const EXPECTED_COMMANDS: &[&str] = &[
+    "apply_batch",
+    "query_state",
+    "subscribe_events",
+    "import_media",
+    "save_project",
+    "transport_control",
+    "list_drafts",
+    "adopt_draft",
+    "reject_draft",
+    "undo",
+    "redo",
+    "confirm_destructive",
+];
+
+#[test]
+fn registered_commands_permissions_and_main_capability_match() {
+    let lib_source = include_str!("../src/lib.rs");
+    let handler = lib_source
+        .split("tauri::generate_handler![")
+        .nth(1)
+        .and_then(|tail| tail.split("])").next())
+        .expect("invoke handler block");
+    let registered: BTreeSet<_> = handler
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("commands::"))
+        .map(|line| line.trim_end_matches(','))
+        .collect();
+    let expected: BTreeSet<_> = EXPECTED_COMMANDS.iter().copied().collect();
+    assert_eq!(registered, expected);
+
+    let permissions: toml::Value =
+        toml::from_str(include_str!("../permissions/desktop-commands.toml")).unwrap();
+    let allowed: BTreeSet<_> = permissions["permission"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| {
+            permission["commands"]["allow"]
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(allowed, expected);
+
+    let capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+    assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    let capability_permissions: BTreeSet<_> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|permission| permission.as_str())
+        .filter_map(|permission| permission.strip_prefix("allow-"))
+        .collect();
+    let expected_permissions: BTreeSet<_> = EXPECTED_COMMANDS
+        .iter()
+        .map(|command| command.replace('_', "-"))
+        .collect();
+    let actual_permissions: BTreeSet<_> = capability_permissions
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(actual_permissions, expected_permissions);
+}

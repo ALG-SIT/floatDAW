@@ -8,6 +8,7 @@ members = [
     "crates/float-persist",
     "crates/float-plugin",
     "crates/float-tools",
+    "apps/desktop/src-tauri",
 ]
 resolver = "2"
 

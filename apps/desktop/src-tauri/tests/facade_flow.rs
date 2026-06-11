@@ -1,0 +1,174 @@
+//! Headless desktop façade, destructive confirmation, and resident bridge tests.
+
+use std::sync::{Arc, Mutex};
+
+use float_core::{
+    AddTrack, Batch, Command, DeleteTrack, PermissionLevel, SetTrackParam, TrackId, TrackKind,
+    TrackParam,
+};
+use float_desktop::{BackendStatusView, DesktopFacade};
+use float_tools::{
+    BridgeClient, BridgeServer, DraftStore, ToolApi, ToolApiBackend, open_project_service,
+};
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn setup() -> (
+    tempfile::TempDir,
+    Arc<float_engine::EngineServiceThread>,
+    DesktopFacade,
+    DraftStore,
+) {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("facade.floatproj");
+    let (service, rt, _) = open_project_service(&project_dir, "test").unwrap();
+    drop(rt);
+    let drafts = DraftStore::default();
+    let api = Arc::new(ToolApi::new_with_draft_store(
+        Arc::clone(&service),
+        "desktop-test",
+        PermissionLevel::ExecuteSafe,
+        None,
+        drafts.clone(),
+    ));
+    let facade = DesktopFacade::new(
+        Arc::clone(&service),
+        api,
+        project_dir,
+        "test",
+        None,
+        Arc::new(Mutex::new(BackendStatusView::default())),
+    );
+    (temp, service, facade, drafts)
+}
+
+fn add_track_batch(track: TrackId, label: &str) -> Batch {
+    Batch::new(
+        label,
+        vec![Command::AddTrack(AddTrack {
+            id: track,
+            kind: TrackKind::Audio,
+            name: label.to_owned(),
+        })],
+    )
+}
+
+#[test]
+fn facade_apply_batch_revalidates_untrusted_webview_commands() {
+    let (_temp, _service, facade, _drafts) = setup();
+    let missing = TrackId::from_uuid(Uuid::new_v4());
+    let invalid = Batch::new(
+        "Invalid WebView batch",
+        vec![Command::SetTrackParam(SetTrackParam {
+            track: missing,
+            value: TrackParam::Mute(true),
+        })],
+    );
+
+    assert!(facade.apply_batch(invalid).is_err());
+    assert_eq!(facade.query_state().unwrap().revision, 0);
+
+    facade
+        .apply_batch(add_track_batch(missing, "Validated track"))
+        .unwrap();
+    assert_eq!(facade.query_state().unwrap().revision, 1);
+}
+
+#[test]
+fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged() {
+    let (_temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(add_track_batch(track, "Delete target"))
+        .unwrap();
+    let delete = Batch::new(
+        "Delete target",
+        vec![Command::DeleteTrack(DeleteTrack { track })],
+    );
+
+    assert!(
+        facade
+            .apply_confirmed_destructive(delete.clone(), false)
+            .is_err()
+    );
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+
+    facade.apply_confirmed_destructive(delete, true).unwrap();
+    assert!(facade.query_state().unwrap().tracks.is_empty());
+}
+
+#[test]
+fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
+    let (temp, service, facade, drafts) = setup();
+    let project_dir = temp.path().join("facade.floatproj");
+    let _bridge = BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None).unwrap();
+    let client = BridgeClient::discover(&project_dir)
+        .unwrap()
+        .expect("resident bridge");
+    let track = TrackId::from_uuid(Uuid::new_v4());
+
+    let proposal = client
+        .propose_commands(add_track_batch(track, "MCP proposed track"))
+        .unwrap();
+    assert_eq!(facade.list_drafts().unwrap().len(), 1);
+
+    facade.adopt_draft(proposal.draft_id, false).unwrap();
+    assert!(facade.list_drafts().unwrap().is_empty());
+
+    let history = client.get_history(10).unwrap();
+    assert_eq!(history.entries.len(), 1);
+    assert!(matches!(
+        &history.entries[0].actor,
+        float_core::Actor::AI { session_id } if !session_id.is_empty()
+    ));
+    assert_eq!(history.entries[0].label, "MCP proposed track");
+}
+
+#[test]
+fn phase_zero_import_mix_transport_undo_and_save_flow() {
+    let (temp, _service, facade, _drafts) = setup();
+    let wav = temp.path().join("manual-flow.wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..4_800 {
+        writer.write_sample::<i16>(0).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    facade.import_media_path(&wav).unwrap();
+    let imported = facade.query_state().unwrap();
+    assert_eq!(imported.revision, 1);
+    assert_eq!(imported.tracks.len(), 1);
+    assert_eq!(imported.tracks[0].clips.len(), 1);
+    let track = imported.tracks[0].track_id;
+
+    facade
+        .apply_batch(Batch::new(
+            "Mute imported track",
+            vec![Command::SetTrackParam(SetTrackParam {
+                track,
+                value: TrackParam::Mute(true),
+            })],
+        ))
+        .unwrap();
+    assert!(facade.query_state().unwrap().tracks[0].mute);
+
+    facade.undo(false).unwrap();
+    assert!(!facade.query_state().unwrap().tracks[0].mute);
+    assert!(
+        facade
+            .transport_control(float_desktop::TransportAction::Play)
+            .unwrap()
+            .playing
+    );
+    assert_eq!(facade.save_project().unwrap(), 3);
+    assert!(temp.path().join("facade.floatproj/project.json").is_file());
+}

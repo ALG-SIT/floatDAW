@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-editor",
+  "description": "Exact single-webview Phase 0 editor capability.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-apply-batch",
+    "allow-query-state",
+    "allow-subscribe-events",
+    "allow-import-media",
+    "allow-save-project",
+    "allow-transport-control",
+    "allow-list-drafts",
+    "allow-adopt-draft",
+    "allow-reject-draft",
+    "allow-undo",
+    "allow-redo",
+    "allow-confirm-destructive"
+  ]
+}

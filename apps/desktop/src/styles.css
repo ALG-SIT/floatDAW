@@ -1,0 +1,342 @@
+:root {
+  font-family:
+    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  color: #edf1f7;
+  background: #0d1118;
+  font-synthesis: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 960px;
+  min-height: 100vh;
+  overflow: hidden;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  border: 1px solid #3d485d;
+  border-radius: 7px;
+  padding: 7px 12px;
+  color: #edf1f7;
+  background: #232c3c;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #2c3850;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+button.active {
+  border-color: #63e6be;
+  color: #8cf1d1;
+  background: #173d38;
+}
+
+button.secondary {
+  background: transparent;
+}
+
+button.danger {
+  color: #ff9eaa;
+  background: #3d2028;
+  border-color: #6a303d;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-columns: minmax(600px, 1fr) 380px;
+  height: 100vh;
+}
+
+.editor-pane {
+  min-width: 0;
+  overflow: auto;
+  background: #0d1118;
+}
+
+.ai-pane {
+  overflow: auto;
+  border-left: 1px solid #2a3342;
+  background: #121824;
+  padding: 20px;
+}
+
+.topbar,
+.transport,
+.section-heading,
+.track-title,
+.proposal-meta,
+.card-actions {
+  display: flex;
+  align-items: center;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  justify-content: space-between;
+  min-height: 76px;
+  padding: 14px 22px;
+  border-bottom: 1px solid #2a3342;
+  background: rgba(13, 17, 24, 0.96);
+}
+
+.topbar h1 {
+  font-size: 20px;
+}
+
+.topbar p,
+.section-heading span,
+.track-title span,
+.muted,
+.history-list span,
+.history-list small {
+  color: #8d99ab;
+}
+
+.topbar p {
+  max-width: 62vw;
+  margin-top: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.backend {
+  border-radius: 999px;
+  padding: 4px 8px;
+  color: #acb7c8;
+  background: #202838;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.backend-running {
+  color: #72e2bd;
+  background: #17382f;
+}
+
+.transport {
+  gap: 8px;
+  min-height: 58px;
+  padding: 10px 22px;
+  border-bottom: 1px solid #2a3342;
+  background: #151b26;
+}
+
+.transport strong {
+  margin-left: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.transport span {
+  color: #a8b3c4;
+  font-variant-numeric: tabular-nums;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.tracks {
+  padding: 22px;
+}
+
+.section-heading {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.section-heading h2 {
+  font-size: 16px;
+}
+
+.section-heading span {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.track-card,
+.proposal-card,
+.history-list article,
+.empty-state {
+  border: 1px solid #2d3748;
+  border-radius: 10px;
+  background: #171e2a;
+}
+
+.track-card {
+  margin-bottom: 12px;
+  padding: 15px;
+}
+
+.track-title {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.track-title strong,
+.track-title span {
+  display: block;
+}
+
+.track-title span {
+  margin-top: 3px;
+  font-size: 12px;
+}
+
+.mix-grid {
+  display: grid;
+  grid-template-columns: minmax(170px, 1fr) minmax(170px, 1fr) auto auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.mix-grid label span {
+  display: block;
+  margin-bottom: 5px;
+  color: #a8b3c4;
+  font-size: 12px;
+}
+
+.mix-grid input {
+  width: 100%;
+}
+
+.empty-state {
+  padding: 48px;
+  color: #8995a8;
+  text-align: center;
+}
+
+.notice,
+.error {
+  margin: 12px 22px 0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.notice {
+  color: #f5d890;
+  background: #3c321c;
+}
+
+.error {
+  color: #ffabb5;
+  background: #421f29;
+}
+
+.proposal-list,
+.history-list {
+  display: grid;
+  gap: 10px;
+}
+
+.proposal-card {
+  padding: 14px;
+  border-color: #3a4d62;
+  background: #182332;
+}
+
+.proposal-meta {
+  justify-content: space-between;
+  color: #91a1b7;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.proposal-meta b {
+  color: #ffabb5;
+}
+
+.proposal-card h3 {
+  margin-top: 8px;
+  font-size: 15px;
+}
+
+.proposal-card ul {
+  margin: 10px 0 14px;
+  padding-left: 18px;
+  color: #b4becc;
+  font-size: 12px;
+}
+
+.card-actions {
+  gap: 8px;
+}
+
+.history-section {
+  margin-top: 28px;
+}
+
+.history-list article {
+  padding: 12px;
+  background: #151c28;
+}
+
+.history-list article div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.history-list strong {
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-list span,
+.history-list small {
+  font-size: 11px;
+}
+
+.history-list small {
+  display: block;
+  margin-top: 6px;
+}
+
+.loading {
+  display: grid;
+  min-height: 100vh;
+  place-content: center;
+  gap: 8px;
+  color: #aab5c5;
+  text-align: center;
+}

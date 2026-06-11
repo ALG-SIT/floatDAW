@@ -1,0 +1,440 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use float_core::{
+    Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
+    ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, MediaId,
+    PermissionClass, PermissionLevel, SampleTime, StretchMode, TICKS_PER_QUARTER, Timestamp,
+    TrackId, TrackKind, command_capability,
+};
+use float_engine::{EngineServiceThread, EngineServiceThreadError};
+use float_media::MediaImportService;
+use float_tools::{
+    CommitView, DiffSummary, DraftView, HistoryEntryView, ProjectOverview, RejectDraftResult,
+    ToolApi, ToolError, TrackDetail, TransportStateView,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+const MAX_UI_BATCH_SIZE: usize = 64;
+
+/// Audio backend status exposed without CPAL types.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendStatusView {
+    /// Stable coarse backend state.
+    pub state: String,
+    /// Human-readable backend detail.
+    pub detail: String,
+    /// Recent structured backend events rendered as diagnostics.
+    pub events: Vec<String>,
+}
+
+/// Core-derived bar, beat, and tick position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicalPositionView {
+    /// One-based bar number.
+    pub bar: u64,
+    /// One-based beat number within the bar.
+    pub beat: u64,
+    /// Zero-based tick offset within the beat.
+    pub tick: u64,
+}
+
+/// Runtime transport state with both sample and musical positions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportView {
+    /// Whether playback advancement is active.
+    pub playing: bool,
+    /// Absolute project sample.
+    pub position_sample: u64,
+    /// Rust/Core-derived musical display position.
+    pub musical: MusicalPositionView,
+}
+
+/// Immutable state returned to the single React webview.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopStateView {
+    /// Active directory-form project.
+    pub project_path: PathBuf,
+    /// Caller-visible load fallback or startup decision.
+    pub load_notice: Option<String>,
+    /// Current committed project revision.
+    pub revision: u64,
+    /// Project timeline sample rate.
+    pub sample_rate: u32,
+    /// Complete Phase 0 track views.
+    pub tracks: Vec<TrackDetail>,
+    /// Newest-first applied User/AI history.
+    pub history: Vec<HistoryEntryView>,
+    /// Whether snapshot undo is available.
+    pub can_undo: bool,
+    /// Whether snapshot redo is available.
+    pub can_redo: bool,
+    /// Current runtime transport state.
+    pub transport: TransportView,
+    /// Backend-neutral audio status.
+    pub backend: BackendStatusView,
+}
+
+/// Runtime transport action accepted by the thin façade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TransportAction {
+    /// Start playback.
+    Play,
+    /// Stop playback.
+    Stop,
+    /// Seek to one absolute project sample.
+    Seek {
+        /// Absolute project sample.
+        sample: u64,
+    },
+}
+
+/// Result of a snapshot undo or redo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryMoveView {
+    /// Revision after the snapshot move.
+    pub revision: u64,
+    /// Applied forward or reverse diff summary.
+    pub diff_summary: DiffSummary,
+}
+
+/// Desktop façade failures converted to controlled IPC strings.
+#[derive(Debug, Error)]
+pub enum DesktopError {
+    /// Shared Tool API failure.
+    #[error(transparent)]
+    Tool(#[from] ToolError),
+    /// Engine Service thread failure.
+    #[error(transparent)]
+    Service(#[from] EngineServiceThreadError),
+    /// WAV import failure.
+    #[error(transparent)]
+    Media(#[from] float_media::MediaError),
+    /// Clip model construction failure.
+    #[error(transparent)]
+    Clip(#[from] float_core::ClipModelError),
+    /// Shared desktop status lock was poisoned.
+    #[error("desktop state lock failed")]
+    StateLock,
+    /// Imported WAV length did not fit the Phase 0 sample domain.
+    #[error("selected media has too many frames for the Phase 0 clip model")]
+    MediaTooLong,
+    /// The destructive-only façade received a safe batch.
+    #[error("the batch does not contain a destructive command")]
+    NotDestructive,
+}
+
+/// Thin in-process façade shared by Tauri commands and headless integration tests.
+#[derive(Clone)]
+pub struct DesktopFacade {
+    service: Arc<EngineServiceThread>,
+    tool_api: Arc<ToolApi>,
+    project_dir: PathBuf,
+    app_version: String,
+    load_notice: Option<String>,
+    backend: Arc<Mutex<BackendStatusView>>,
+}
+
+impl DesktopFacade {
+    /// Creates a façade over one resident Engine Service and shared Tool API.
+    pub fn new(
+        service: Arc<EngineServiceThread>,
+        tool_api: Arc<ToolApi>,
+        project_dir: PathBuf,
+        app_version: impl Into<String>,
+        load_notice: Option<String>,
+        backend: Arc<Mutex<BackendStatusView>>,
+    ) -> Self {
+        Self {
+            service,
+            tool_api,
+            project_dir,
+            app_version: app_version.into(),
+            load_notice,
+            backend,
+        }
+    }
+
+    /// Returns one immutable UI state snapshot.
+    pub fn query_state(&self) -> Result<DesktopStateView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let overview: ProjectOverview = self.tool_api.get_project_overview()?;
+        let tracks = overview
+            .tracks
+            .iter()
+            .map(|track| self.tool_api.get_track_detail(track.track_id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let history = self.tool_api.get_history(100)?.entries;
+        let transport = self.transport_view(&snapshot);
+        let backend = self
+            .backend
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .clone();
+        Ok(DesktopStateView {
+            project_path: self.project_dir.clone(),
+            load_notice: self.load_notice.clone(),
+            revision: overview.revision,
+            sample_rate: overview.sample_rate,
+            tracks,
+            history,
+            can_undo: snapshot.can_undo(),
+            can_redo: snapshot.can_redo(),
+            transport,
+            backend,
+        })
+    }
+
+    /// Applies a safe untrusted WebView batch through the normal Service pipeline.
+    pub fn apply_batch(&self, batch: Batch) -> Result<CommitView, DesktopError> {
+        if batch_is_destructive(&batch) {
+            return Err(DesktopError::Service(
+                float_engine::EngineServiceError::Command(
+                    float_core::CommandError::ConfirmationRequired { kind: None },
+                )
+                .into(),
+            ));
+        }
+        let result = self
+            .service
+            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Applies a destructive batch only with an internally supplied confirmation result.
+    pub fn apply_confirmed_destructive(
+        &self,
+        batch: Batch,
+        confirmed: bool,
+    ) -> Result<CommitView, DesktopError> {
+        if !batch_is_destructive(&batch) {
+            return Err(DesktopError::NotDestructive);
+        }
+        let result = self.service.apply_batch(
+            batch,
+            user_context(
+                PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                confirmed,
+            ),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Imports one WAV and commits media, track, and clip creation as one batch.
+    pub fn import_media_path(&self, source: &Path) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let media_id = MediaId::from_uuid(Uuid::new_v4());
+        let track_id = TrackId::from_uuid(Uuid::new_v4());
+        let clip_id = ClipId::from_uuid(Uuid::new_v4());
+        let importer =
+            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
+        let imported = importer.import_wav(source, media_id)?;
+        let frames =
+            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        let track_name = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Imported audio")
+            .to_owned();
+        let batch = Batch::new(
+            format!("Import {track_name}"),
+            vec![
+                Command::AddMediaAsset(AddMediaAsset {
+                    asset: imported.asset().clone(),
+                }),
+                Command::AddTrack(AddTrack {
+                    id: track_id,
+                    kind: TrackKind::Audio,
+                    name: track_name,
+                }),
+                Command::AddClip(AddClip {
+                    track: track_id,
+                    clip: clip_id,
+                    placement: ClipPlacement::Absolute {
+                        start: SampleTime::ZERO,
+                    },
+                    extent: ClipExtent::Samples { len: frames },
+                    content: ClipContent::Audio(AudioClipContent::new(
+                        media_id,
+                        SampleTime::ZERO,
+                        frames,
+                        StretchMode::None,
+                    )?),
+                }),
+            ],
+        );
+        let result = self.service.apply_imported_media(
+            imported,
+            batch,
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Atomically saves the current project and returns the saved revision.
+    pub fn save_project(&self) -> Result<u64, DesktopError> {
+        let result = self
+            .service
+            .save_project(&self.project_dir, self.app_version.clone())?;
+        Ok(result.manifest().project_revision().get())
+    }
+
+    /// Applies one runtime-only transport action.
+    pub fn transport_control(
+        &self,
+        action: TransportAction,
+    ) -> Result<TransportStateView, DesktopError> {
+        let result = match action {
+            TransportAction::Play => self.tool_api.transport_play(),
+            TransportAction::Stop => self.tool_api.transport_stop(),
+            TransportAction::Seek { sample } => self.tool_api.transport_seek(sample),
+        }?;
+        Ok(result)
+    }
+
+    /// Lists process-wide MCP proposals.
+    pub fn list_drafts(&self) -> Result<Vec<DraftView>, DesktopError> {
+        Ok(self.tool_api.list_drafts()?)
+    }
+
+    /// Adopts one proposal after a trusted UI decision.
+    pub fn adopt_draft(&self, draft_id: Uuid, confirmed: bool) -> Result<CommitView, DesktopError> {
+        Ok(self
+            .tool_api
+            .adopt_draft_from_trusted_ui(draft_id, confirmed)?)
+    }
+
+    /// Rejects one proposal after a trusted UI decision.
+    pub fn reject_draft(&self, draft_id: Uuid) -> Result<RejectDraftResult, DesktopError> {
+        Ok(self.tool_api.reject_draft_from_trusted_ui(draft_id)?)
+    }
+
+    /// Applies one snapshot undo.
+    pub fn undo(&self, confirmed: bool) -> Result<HistoryMoveView, DesktopError> {
+        let result = self.service.undo(
+            CommandPolicy::for_level(
+                PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                MAX_UI_BATCH_SIZE,
+            ),
+            confirmed,
+        )?;
+        Ok(HistoryMoveView {
+            revision: result.revision().get(),
+            diff_summary: summarize_diff(result.structured_diff()),
+        })
+    }
+
+    /// Applies one snapshot redo.
+    pub fn redo(&self, confirmed: bool) -> Result<HistoryMoveView, DesktopError> {
+        let result = self.service.redo(
+            CommandPolicy::for_level(
+                PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                MAX_UI_BATCH_SIZE,
+            ),
+            confirmed,
+        )?;
+        Ok(HistoryMoveView {
+            revision: result.revision().get(),
+            diff_summary: summarize_diff(result.structured_diff()),
+        })
+    }
+
+    /// Returns whether a pending draft requires native confirmation.
+    pub fn draft_requires_confirmation(&self, draft_id: Uuid) -> Result<bool, DesktopError> {
+        self.list_drafts()?
+            .into_iter()
+            .find(|draft| draft.draft_id == draft_id)
+            .map(|draft| draft.destructive)
+            .ok_or_else(|| {
+                DesktopError::Tool(
+                    ToolError::new(
+                        float_tools::ToolErrorCode::NotFound,
+                        "The requested draft was not found.",
+                    )
+                    .with_detail("draft_id", serde_json::json!(draft_id)),
+                )
+            })
+    }
+
+    /// Returns the backend-neutral status shared with the audio host thread.
+    pub fn backend_status(&self) -> Arc<Mutex<BackendStatusView>> {
+        Arc::clone(&self.backend)
+    }
+
+    fn transport_view(&self, snapshot: &float_engine::EngineSnapshot) -> TransportView {
+        let transport = self.service.transport();
+        let position_sample = transport.position();
+        let sample = SampleTime::new(i64::try_from(position_sample).unwrap_or(i64::MAX))
+            .unwrap_or(SampleTime::ZERO);
+        let tick = snapshot
+            .project()
+            .meta()
+            .tempo_map()
+            .sample_to_beat(sample)
+            .get();
+        let signature = snapshot.project().meta().time_signature();
+        let beat_ticks = TICKS_PER_QUARTER.saturating_mul(4) / i64::from(signature.denominator());
+        let bar_ticks = beat_ticks.saturating_mul(i64::from(signature.numerator()));
+        let bar_index = if bar_ticks > 0 { tick / bar_ticks } else { 0 };
+        let in_bar = if bar_ticks > 0 { tick % bar_ticks } else { 0 };
+        let beat_index = if beat_ticks > 0 {
+            in_bar / beat_ticks
+        } else {
+            0
+        };
+        let tick_in_beat = if beat_ticks > 0 {
+            in_bar % beat_ticks
+        } else {
+            0
+        };
+        TransportView {
+            playing: transport.is_playing(),
+            position_sample,
+            musical: MusicalPositionView {
+                bar: u64::try_from(bar_index.saturating_add(1)).unwrap_or(u64::MAX),
+                beat: u64::try_from(beat_index.saturating_add(1)).unwrap_or(u64::MAX),
+                tick: u64::try_from(tick_in_beat).unwrap_or(u64::MAX),
+            },
+        }
+    }
+}
+
+fn user_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {
+    ApplyContext::execute(
+        Actor::User,
+        now_timestamp(),
+        CommandPolicy::for_level(permission, MAX_UI_BATCH_SIZE),
+    )
+    .with_confirmation(confirmed)
+}
+
+fn now_timestamp() -> Timestamp {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    Timestamp::new(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+fn batch_is_destructive(batch: &Batch) -> bool {
+    batch.commands.iter().any(|command| {
+        command_capability(command.kind()).permission_class() == PermissionClass::Destructive
+    })
+}
+
+fn summarize_diff(diff: &float_core::StructuredDiff) -> DiffSummary {
+    DiffSummary {
+        change_count: diff.changes().len(),
+        affected_entities: diff.impact().affected_entities(),
+        destructive_effects: diff.impact().destructive_effects(),
+        operations: diff
+            .changes()
+            .iter()
+            .map(|change| change.operation)
+            .collect(),
+    }
+}

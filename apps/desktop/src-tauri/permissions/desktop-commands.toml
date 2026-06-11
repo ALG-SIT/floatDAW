@@ -1,0 +1,61 @@
+"$schema" = "schemas/schema.json"
+
+[[permission]]
+identifier = "allow-apply-batch"
+description = "Allows the main editor to submit an untrusted Command batch for Core validation."
+commands.allow = ["apply_batch"]
+
+[[permission]]
+identifier = "allow-query-state"
+description = "Allows the main editor to read the immutable desktop state view."
+commands.allow = ["query_state"]
+
+[[permission]]
+identifier = "allow-subscribe-events"
+description = "Allows the main editor to discover the event stream."
+commands.allow = ["subscribe_events"]
+
+[[permission]]
+identifier = "allow-import-media"
+description = "Allows the main editor to request Core-owned WAV import."
+commands.allow = ["import_media"]
+
+[[permission]]
+identifier = "allow-save-project"
+description = "Allows the main editor to request atomic project save."
+commands.allow = ["save_project"]
+
+[[permission]]
+identifier = "allow-transport-control"
+description = "Allows the main editor to control runtime transport."
+commands.allow = ["transport_control"]
+
+[[permission]]
+identifier = "allow-list-drafts"
+description = "Allows the main editor to list pending process-wide proposals."
+commands.allow = ["list_drafts"]
+
+[[permission]]
+identifier = "allow-adopt-draft"
+description = "Allows the main editor to ask Core to adopt a proposal."
+commands.allow = ["adopt_draft"]
+
+[[permission]]
+identifier = "allow-reject-draft"
+description = "Allows the main editor to reject a proposal."
+commands.allow = ["reject_draft"]
+
+[[permission]]
+identifier = "allow-undo"
+description = "Allows the main editor to request snapshot undo."
+commands.allow = ["undo"]
+
+[[permission]]
+identifier = "allow-redo"
+description = "Allows the main editor to request snapshot redo."
+commands.allow = ["redo"]
+
+[[permission]]
+identifier = "allow-confirm-destructive"
+description = "Allows the main editor to submit a destructive batch to a Core-owned native confirmation."
+commands.allow = ["confirm_destructive"]
