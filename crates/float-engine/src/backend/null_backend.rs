@@ -1,0 +1,132 @@
+//! Deterministic manual backend for CI and offline rendering.
+
+use super::{
+    AudioBackendAdapter, AudioError, AudioOutputStream, AudioSampleFormat, BackendCapabilities,
+    BackendEvent, CapabilitySupport, DeviceInfo, RtCallback, StreamRequest, SupportedBufferSize,
+};
+
+/// v3 §5.1 device-free manual callback backend.
+#[derive(Default)]
+pub struct NullBackend {
+    events: Vec<BackendEvent>,
+}
+
+impl NullBackend {
+    /// Creates an empty manual backend.
+    pub const fn new() -> Self {
+        Self { events: Vec::new() }
+    }
+
+    /// Injects a structured backend event for deterministic tests.
+    pub fn push_event(&mut self, event: BackendEvent) {
+        self.events.push(event);
+    }
+}
+
+/// Manual output handle whose callback is driven by caller-provided buffers.
+pub struct NullOutputStream {
+    request: StreamRequest,
+    callback: RtCallback,
+}
+
+impl NullOutputStream {
+    /// Returns the configured fixed callback frame count.
+    pub const fn block_size(&self) -> u32 {
+        self.request.block_size
+    }
+
+    /// Drives exactly one callback into a correctly sized interleaved buffer.
+    pub fn process_block(&mut self, output: &mut [f32]) -> Result<(), AudioError> {
+        let expected =
+            usize::from(self.request.channels).saturating_mul(self.request.block_size as usize);
+        if output.len() != expected {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                format!(
+                    "NullBackend expected {expected} interleaved samples, got {}",
+                    output.len()
+                ),
+            ));
+        }
+        (self.callback)(output);
+        Ok(())
+    }
+
+    /// Drives consecutive fixed blocks into an already allocated output slice.
+    pub fn process_blocks(&mut self, output: &mut [f32]) -> Result<(), AudioError> {
+        let block_samples =
+            usize::from(self.request.channels).saturating_mul(self.request.block_size as usize);
+        if block_samples == 0 || output.len() % block_samples != 0 {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                "output length must be a whole number of NullBackend blocks",
+            ));
+        }
+        for block in output.chunks_exact_mut(block_samples) {
+            (self.callback)(block);
+        }
+        Ok(())
+    }
+}
+
+impl AudioOutputStream for NullOutputStream {
+    fn start(&self) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        Vec::new()
+    }
+}
+
+impl AudioBackendAdapter for NullBackend {
+    type Stream = NullOutputStream;
+
+    fn enumerate_devices(&mut self) -> Result<Vec<DeviceInfo>, AudioError> {
+        Ok(Vec::new())
+    }
+
+    fn query_capabilities(
+        &mut self,
+        _device_id: Option<&str>,
+    ) -> Result<BackendCapabilities, AudioError> {
+        Ok(BackendCapabilities {
+            device: DeviceInfo {
+                id: "null".to_owned(),
+                name: "Null manual backend".to_owned(),
+                is_default_output: true,
+            },
+            sample_formats: vec![AudioSampleFormat::F32],
+            buffer_sizes: vec![SupportedBufferSize::Range {
+                min: 1,
+                max: u32::MAX,
+            }],
+            default_sample_rate: None,
+            exclusive_mode: CapabilitySupport::Unsupported,
+            shared_mode: CapabilitySupport::Supported,
+            realtime_priority: CapabilitySupport::Unsupported,
+        })
+    }
+
+    fn open_output(
+        &mut self,
+        request: StreamRequest,
+        callback: RtCallback,
+    ) -> Result<Self::Stream, AudioError> {
+        if request.channels == 0 || request.block_size == 0 || request.sample_rate == 0 {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                "sample rate, channels, and block size must be non-zero",
+            ));
+        }
+        Ok(NullOutputStream { request, callback })
+    }
+
+    fn poll_events(&mut self) -> Result<Vec<BackendEvent>, AudioError> {
+        Ok(std::mem::take(&mut self.events))
+    }
+}

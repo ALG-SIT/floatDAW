@@ -95,6 +95,11 @@ impl MediaBuffer {
         &self.samples
     }
 
+    /// Clones the shared sample allocation for direct embedding in a compiled graph.
+    pub fn shared_samples(&self) -> Arc<[f32]> {
+        Arc::clone(&self.samples)
+    }
+
     /// Returns the channel count stored in the proxy.
     pub const fn channels(&self) -> u16 {
         self.channels

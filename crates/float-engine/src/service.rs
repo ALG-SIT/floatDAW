@@ -1,0 +1,432 @@
+//! v3 §2 Engine Service: CommandBus commit, compile, publish, import, and save.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+
+use float_core::{
+    Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
+    CommandError, CommandPolicy, CommitResult, MediaId, ProjectRevision, Timestamp,
+};
+use float_media::{ImportedMedia, MediaError, MediaImportService};
+use thiserror::Error;
+
+use crate::{
+    BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia, PlaybackRuntime,
+    RtEventSender, RtProcessor, RuntimeMetrics, RuntimeShutdownError, TransportControl,
+};
+
+/// Integrated Phase 0 Service error.
+#[derive(Debug, Error)]
+pub enum EngineServiceError {
+    /// Float Core rejected the transaction.
+    #[error(transparent)]
+    Command(#[from] CommandError),
+    /// The committed snapshot could not produce a playable graph.
+    #[error(transparent)]
+    Graph(#[from] GraphCompileError),
+    /// Media import failed before Core registration.
+    #[error(transparent)]
+    Media(#[from] MediaError),
+    /// Atomic project save failed.
+    #[error(transparent)]
+    Save(#[from] float_persist::SaveError),
+    /// Runtime shutdown ordering was violated.
+    #[error(transparent)]
+    RuntimeShutdown(#[from] RuntimeShutdownError),
+    /// `apply_batch` requires an execute context; proposals remain Core-owned.
+    #[error("EngineService apply_batch requires ApplyMode::Execute")]
+    ExecuteContextRequired,
+    /// Event validation or queueing failed.
+    #[error(transparent)]
+    Event(#[from] EventQueueError),
+}
+
+/// v3 §2 control/Service-side owner of project state and graph publication.
+///
+/// The type is intended to live on the Audio Service thread. The CPAL callback owns
+/// only the detached `RtProcessor`.
+pub struct EngineService {
+    bus: CommandBus,
+    compiler: GraphCompiler,
+    media: PlaybackMedia,
+    runtime: PlaybackRuntime,
+    next_generation: u64,
+}
+
+impl EngineService {
+    /// Compiles an initial snapshot and constructs its Service/RT runtime.
+    pub fn new(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+    ) -> Result<Self, EngineServiceError> {
+        let compiler = GraphCompiler::new();
+        let initial = compiler.compile(bus.project(), &media, 0)?;
+        Ok(Self {
+            bus,
+            compiler,
+            media,
+            runtime: PlaybackRuntime::new(initial, event_capacity),
+            next_generation: 1,
+        })
+    }
+
+    /// Returns the current immutable project snapshot.
+    pub fn project(&self) -> &float_core::Project {
+        self.bus.project()
+    }
+
+    /// Returns the current committed revision.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.bus.revision()
+    }
+
+    /// Returns runtime-only transport control.
+    pub fn transport(&self) -> TransportControl {
+        self.runtime.transport()
+    }
+
+    /// Returns the Service-side preallocated event producer.
+    pub fn event_sender(&mut self) -> &mut RtEventSender {
+        self.runtime.event_sender()
+    }
+
+    /// Detaches the one RT processor that an output backend callback owns.
+    pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
+        self.runtime.take_rt_processor()
+    }
+
+    /// Prevalidates a transaction against a playable draft, then commits and publishes it.
+    pub fn apply_batch(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        if context.mode() != ApplyMode::Execute {
+            return Err(EngineServiceError::ExecuteContextRequired);
+        }
+        let proposal_context = ApplyContext::propose(
+            context.actor().clone(),
+            context.timestamp(),
+            context.policy().clone(),
+        )
+        .with_confirmation(context.confirmed());
+        let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, proposal_context)?
+        else {
+            unreachable!("propose context must return a draft");
+        };
+        let graph = self
+            .compiler
+            .compile(draft.project(), &self.media, self.next_generation)?;
+        let result = self.bus.commit_draft(draft, context)?;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(result)
+    }
+
+    /// Imports a WAV, registers its `MediaAsset` through CommandBus, and retains its proxy.
+    pub fn import_wav(
+        &mut self,
+        importer: &MediaImportService,
+        source: impl AsRef<Path>,
+        media_id: MediaId,
+        context: ApplyContext,
+    ) -> Result<ImportedMedia, EngineServiceError> {
+        let imported = importer.import_wav(source, media_id)?;
+        self.media.insert(media_id, imported.buffer().clone());
+        let result = self.apply_batch(
+            Batch::new(
+                "Import WAV",
+                vec![Command::AddMediaAsset(AddMediaAsset {
+                    asset: imported.asset().clone(),
+                })],
+            ),
+            context,
+        );
+        if let Err(error) = result {
+            self.media.remove(&media_id);
+            return Err(error);
+        }
+        Ok(imported)
+    }
+
+    /// Adds or replaces one already loaded project-rate proxy before recompilation.
+    pub fn register_playback_media(&mut self, media_id: MediaId, buffer: float_media::MediaBuffer) {
+        self.media.insert(media_id, buffer);
+    }
+
+    /// Runs deferred graph reclamation from the Service thread.
+    pub fn collect_retired(&mut self) {
+        self.runtime.collect_retired();
+    }
+
+    /// Returns current graph publication/reclamation counters.
+    pub fn runtime_metrics(&self) -> RuntimeMetrics {
+        self.runtime.metrics()
+    }
+
+    /// Saves the current CommandBus snapshot and revision through float-persist.
+    pub fn save_project(
+        &self,
+        project_dir: impl AsRef<Path>,
+        app_version: &str,
+    ) -> Result<float_persist::SaveResult, EngineServiceError> {
+        Ok(float_persist::save_project(
+            project_dir,
+            self.bus.project(),
+            self.bus.revision(),
+            app_version,
+        )?)
+    }
+
+    /// Performs ordered final graph retirement after the detached RT processor is dropped.
+    pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
+        Ok(self.runtime.shutdown()?)
+    }
+}
+
+/// Convenience constructor for a user-originated execute context.
+pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
+    ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+/// Failures in the dedicated v3 §2 Audio Service thread façade.
+#[derive(Debug, Error)]
+pub enum EngineServiceThreadError {
+    /// The service's single RT processor had already been detached.
+    #[error("EngineService RT processor was already detached")]
+    RtAlreadyDetached,
+    /// The Service request or response channel disconnected.
+    #[error("Audio Service thread disconnected")]
+    Disconnected,
+    /// The Service thread panicked during shutdown.
+    #[error("Audio Service thread panicked")]
+    Panicked,
+    /// The underlying Service operation failed.
+    #[error(transparent)]
+    Service(#[from] EngineServiceError),
+}
+
+enum ServiceRequest {
+    Apply {
+        batch: Batch,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
+    },
+    Import {
+        importer: MediaImportService,
+        source: PathBuf,
+        media_id: MediaId,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<ImportedMedia, EngineServiceError>>,
+    },
+    SendEvent {
+        block_frames: u32,
+        event: BlockEvent,
+        response: mpsc::SyncSender<Result<(), EventQueueError>>,
+    },
+    Save {
+        project_dir: PathBuf,
+        app_version: String,
+        response: mpsc::SyncSender<Result<float_persist::SaveResult, EngineServiceError>>,
+    },
+    Collect,
+    Shutdown {
+        response: mpsc::SyncSender<Result<RuntimeMetrics, EngineServiceError>>,
+    },
+}
+
+/// Dedicated v3 §2 Audio Service thread façade.
+///
+/// `spawn` detaches the single `RtProcessor` before moving `EngineService` to its
+/// control thread. Call `shutdown` only after the backend stream owning that processor
+/// has been dropped, preserving the v3.2 §2 retire sequence.
+pub struct EngineServiceThread {
+    requests: mpsc::Sender<ServiceRequest>,
+    join: Option<JoinHandle<()>>,
+    transport: TransportControl,
+}
+
+impl EngineServiceThread {
+    /// Starts a dedicated Service thread and returns its detached RT processor.
+    pub fn spawn(
+        mut service: EngineService,
+    ) -> Result<(Self, RtProcessor), EngineServiceThreadError> {
+        let rt = service
+            .take_rt_processor()
+            .ok_or(EngineServiceThreadError::RtAlreadyDetached)?;
+        let transport = service.transport();
+        let (requests, receiver) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("float-audio-service".to_owned())
+            .spawn(move || service_thread_loop(service, receiver))
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok((
+            Self {
+                requests,
+                join: Some(join),
+                transport,
+            },
+            rt,
+        ))
+    }
+
+    /// Returns runtime-only transport control shared with RT.
+    pub fn transport(&self) -> TransportControl {
+        self.transport.clone()
+    }
+
+    /// Commits a batch and waits for graph publication on the Service thread.
+    pub fn apply_batch(
+        &self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Apply {
+                batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Imports and registers one WAV on the Service thread.
+    pub fn import_wav(
+        &self,
+        importer: MediaImportService,
+        source: impl Into<PathBuf>,
+        media_id: MediaId,
+        context: ApplyContext,
+    ) -> Result<ImportedMedia, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Import {
+                importer,
+                source: source.into(),
+                media_id,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Enqueues one validated sample-offset event from the Service thread.
+    pub fn send_event(
+        &self,
+        block_frames: u32,
+        event: BlockEvent,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SendEvent {
+                block_frames,
+                event,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?
+            .map_err(EngineServiceError::from)?;
+        Ok(())
+    }
+
+    /// Saves the current committed snapshot from the Service thread.
+    pub fn save_project(
+        &self,
+        project_dir: impl Into<PathBuf>,
+        app_version: impl Into<String>,
+    ) -> Result<float_persist::SaveResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Save {
+                project_dir: project_dir.into(),
+                app_version: app_version.into(),
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Asks the Service thread to run deferred collection without blocking for a response.
+    pub fn collect_retired(&self) -> Result<(), EngineServiceThreadError> {
+        self.requests
+            .send(ServiceRequest::Collect)
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Stops the Service thread after the backend stream/RT processor has been dropped.
+    pub fn shutdown(mut self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Shutdown { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        let metrics = result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
+        if self
+            .join
+            .take()
+            .expect("Service thread join handle must exist")
+            .join()
+            .is_err()
+        {
+            return Err(EngineServiceThreadError::Panicked);
+        }
+        Ok(metrics)
+    }
+}
+
+fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<ServiceRequest>) {
+    while let Ok(request) = requests.recv() {
+        match request {
+            ServiceRequest::Apply {
+                batch,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.apply_batch(batch, context));
+            }
+            ServiceRequest::Import {
+                importer,
+                source,
+                media_id,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.import_wav(&importer, source, media_id, context));
+            }
+            ServiceRequest::SendEvent {
+                block_frames,
+                event,
+                response,
+            } => {
+                let _ = response.send(service.event_sender().send(block_frames, event));
+            }
+            ServiceRequest::Save {
+                project_dir,
+                app_version,
+                response,
+            } => {
+                let _ = response.send(service.save_project(project_dir, &app_version));
+            }
+            ServiceRequest::Collect => service.collect_retired(),
+            ServiceRequest::Shutdown { response } => {
+                let _ = response.send(service.shutdown());
+                return;
+            }
+        }
+    }
+    let _ = service.shutdown();
+}
