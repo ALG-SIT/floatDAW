@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
+import Timeline from "./Timeline";
 import type {
   Batch,
   DesktopEvent,
@@ -51,6 +52,8 @@ function makeSetTrackCommand(
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
   const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [snapMusical, setSnapMusical] = useState(false);
 
   const refresh = useCallback(async () => {
     const [project, drafts] = await Promise.all([
@@ -227,13 +230,48 @@ export default function App() {
           </button>
         </nav>
 
+        <section className="timeline-section">
+          <div className="section-heading">
+            <div>
+              <h2>Timeline</h2>
+              <span>
+                rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
+              </span>
+            </div>
+            <label className="snap-toggle">
+              <input
+                type="checkbox"
+                checked={snapMusical}
+                onChange={(e) => setSnapMusical(e.target.checked)}
+              />
+              Snap musical
+            </label>
+          </div>
+          {tracks.length > 0 && (
+            <Timeline
+              tracks={tracks}
+              sampleRate={ui.project.sample_rate}
+              playheadSample={transport?.position_sample ?? 0}
+              selectedClipId={selectedClipId}
+              snapMusical={snapMusical}
+              onSelectClip={setSelectedClipId}
+              onApplyBatch={(batch) => {
+                // Delete clip goes through confirm_destructive; others through apply_batch
+                const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");
+                if (hasDelete) {
+                  void run(() => invoke("confirm_destructive", { batch }));
+                } else {
+                  void applyBatch(batch);
+                }
+              }}
+            />
+          )}
+        </section>
+
         <section className="tracks">
           <div className="section-heading">
             <div>
               <h2>Tracks</h2>
-              <span>
-                rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
-              </span>
             </div>
             <button
               onClick={() => {

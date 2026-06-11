@@ -1,0 +1,401 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { Batch, ClipDetail, ClipPlacement, TrackDetail } from "./types";
+import { WebGL2Renderer } from "./WebGL2Renderer";
+import type { PeakData, Viewport } from "./renderer";
+import { clipToPixels, xToSample } from "./renderer";
+
+const LANE_HEIGHT_PX = 80;
+const RULER_HEIGHT_PX = 24;
+const RESIZE_EDGE_PX = 8;
+const MIN_SAMPLES_PER_PIXEL = 1;
+const MAX_SAMPLES_PER_PIXEL = 96000 * 60;
+
+interface Props {
+  tracks: TrackDetail[];
+  sampleRate: number;
+  playheadSample: number;
+  selectedClipId: string | null;
+  snapMusical: boolean;
+  onSelectClip: (id: string | null) => void;
+  onApplyBatch: (batch: Batch) => void;
+}
+
+interface ViewState {
+  startSample: number;
+  samplesPerPixel: number;
+}
+
+type DragKind = "move" | "trim-start" | "trim-end";
+
+interface DragState {
+  kind: DragKind;
+  trackIndex: number;
+  clip: ClipDetail;
+  pointerStartX: number;
+  sampleAtPointerDown: number;
+  originalPlacement: ClipPlacement;
+  originalLen: number;
+}
+
+export default function Timeline({
+  tracks,
+  sampleRate,
+  playheadSample,
+  selectedClipId,
+  snapMusical,
+  onSelectClip,
+  onApplyBatch,
+}: Props) {
+  const glRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
+  const rendererRef = useRef<WebGL2Renderer | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const peaksRef = useRef<Map<string, PeakData>>(new Map());
+  const pendingPeaksRef = useRef<Set<string>>(new Set());
+  const dragRef = useRef<DragState | null>(null);
+
+  const [view, setView] = useState<ViewState>({
+    startSample: 0,
+    samplesPerPixel: Math.round(sampleRate / 100), // ~1 px = 10ms at 48kHz
+  });
+  const [dragPreview, setDragPreview] = useState<number | null>(null); // delta in samples
+
+  // Initialize renderer
+  useLayoutEffect(() => {
+    const gl = glRef.current!;
+    const ov = overlayRef.current!;
+    try {
+      rendererRef.current = new WebGL2Renderer(gl, ov);
+    } catch (error) {
+      console.error("WebGL2Renderer init failed:", error);
+    }
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      rendererRef.current?.destroy();
+      rendererRef.current = null;
+    };
+  }, []);
+
+  // Build viewport from canvas dimensions + view state
+  const buildViewport = useCallback((): Viewport | null => {
+    const gl = glRef.current;
+    if (!gl) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const widthPx = gl.clientWidth * dpr;
+    const heightPx = gl.clientHeight * dpr;
+    const endSample = view.startSample + view.samplesPerPixel * widthPx;
+    return {
+      startSample: view.startSample,
+      endSample,
+      widthPx,
+      heightPx,
+      trackCount: tracks.length,
+      laneHeightPx: LANE_HEIGHT_PX * dpr,
+      sampleRate,
+    };
+  }, [view, tracks.length, sampleRate]);
+
+  // RAF draw loop
+  useEffect(() => {
+    let animating = true;
+    const frame = () => {
+      if (!animating) return;
+      rafRef.current = requestAnimationFrame(frame);
+      const renderer = rendererRef.current;
+      const vp = buildViewport();
+      if (!renderer || !vp) return;
+      const dpr = window.devicePixelRatio || 1;
+      if (
+        glRef.current!.width !== vp.widthPx ||
+        glRef.current!.height !== vp.heightPx
+      ) {
+        renderer.resize(vp.widthPx, vp.heightPx);
+      }
+      // Apply drag preview offset to selected clip
+      let displayTracks = tracks;
+      if (dragRef.current && dragPreview !== null) {
+        const { clip, trackIndex } = dragRef.current;
+        displayTracks = tracks.map((track, ti) => {
+          if (ti !== trackIndex) return track;
+          return {
+            ...track,
+            clips: track.clips.map((c) => {
+              if (c.clip_id !== clip.clip_id) return c;
+              return {
+                ...c,
+                placement: {
+                  ...c.placement,
+                  start: c.placement.start + dragPreview,
+                },
+              };
+            }),
+          };
+        });
+      }
+      const phSample =
+        dragRef.current?.kind === "move" && dragPreview !== null
+          ? playheadSample
+          : playheadSample;
+      renderer.draw(vp, displayTracks, selectedClipId, phSample, peaksRef.current);
+      loadVisiblePeaks(vp, tracks, dpr);
+    };
+    rafRef.current = requestAnimationFrame(frame);
+    return () => {
+      animating = false;
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, [tracks, selectedClipId, playheadSample, buildViewport, dragPreview]);
+
+  // Lazy peak loader
+  const loadVisiblePeaks = useCallback(
+    (vp: Viewport, currentTracks: TrackDetail[], dpr: number) => {
+      for (let ti = 0; ti < currentTracks.length; ti++) {
+        const track = currentTracks[ti];
+        for (const clip of track.clips) {
+          if (clip.content.type !== "audio") continue;
+          const mediaId = clip.content.media_id;
+          if (peaksRef.current.has(mediaId)) continue;
+          if (pendingPeaksRef.current.has(mediaId)) continue;
+          const px = clipToPixels(clip, ti, vp);
+          if (!px) continue;
+          const bins = Math.max(4, Math.round(px.w / dpr / 2));
+          pendingPeaksRef.current.add(mediaId);
+          void invoke<ArrayBuffer>("query_peaks", {
+            mediaId,
+            channel: 0,
+            startFrame: 0,
+            endFrame: clip.content.source_len,
+            bins,
+          }).then((buf) => {
+            pendingPeaksRef.current.delete(mediaId);
+            const data = new Float32Array(buf);
+            const peakData: PeakData = { data, bins: data.length / 2 };
+            peaksRef.current.set(mediaId, peakData);
+            rendererRef.current?.updatePeaks(mediaId, peakData);
+          }).catch(() => {
+            pendingPeaksRef.current.delete(mediaId);
+          });
+        }
+      }
+    },
+    [],
+  );
+
+  // Wheel: zoom (ctrl/meta) or scroll
+  const onWheel = useCallback(
+    (event: React.WheelEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      if (event.ctrlKey || event.metaKey) {
+        // Zoom around pointer X
+        const rect = (event.target as HTMLElement).getBoundingClientRect();
+        const x = (event.clientX - rect.left) * (window.devicePixelRatio || 1);
+        const vp = buildViewport();
+        if (!vp) return;
+        const anchorSample = vp.startSample + (x / vp.widthPx) * (vp.endSample - vp.startSample);
+        const factor = event.deltaY > 0 ? 1.15 : 1 / 1.15;
+        setView((v) => {
+          const newSpp = Math.max(
+            MIN_SAMPLES_PER_PIXEL,
+            Math.min(MAX_SAMPLES_PER_PIXEL, v.samplesPerPixel * factor),
+          );
+          const newStart = anchorSample - (x / vp.widthPx) * newSpp * vp.widthPx;
+          return { startSample: Math.max(0, newStart), samplesPerPixel: newSpp };
+        });
+      } else {
+        // Horizontal scroll
+        setView((v) => ({
+          ...v,
+          startSample: Math.max(0, v.startSample + event.deltaX * v.samplesPerPixel),
+        }));
+      }
+    },
+    [buildViewport],
+  );
+
+  // Hit-test for clip and drag kind at pointer coordinates
+  const hitTest = useCallback(
+    (clientX: number, clientY: number) => {
+      const gl = glRef.current!;
+      const rect = gl.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const x = (clientX - rect.left) * dpr;
+      const y = (clientY - rect.top) * dpr;
+      const contentY = RULER_HEIGHT_PX * dpr;
+      if (y < contentY) return null;
+      const vp = buildViewport();
+      if (!vp) return null;
+      for (let ti = 0; ti < tracks.length; ti++) {
+        const track = tracks[ti];
+        for (const clip of track.clips) {
+          const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY });
+          if (!px) continue;
+          const cy = contentY + px.y;
+          if (x < px.x || x > px.x + px.w || y < cy || y > cy + px.h) continue;
+          // Determine trim vs move
+          let kind: DragKind = "move";
+          if (x - px.x < RESIZE_EDGE_PX * dpr) kind = "trim-start";
+          else if (px.x + px.w - x < RESIZE_EDGE_PX * dpr) kind = "trim-end";
+          return { kind, ti, clip, track };
+        }
+      }
+      return null;
+    },
+    [tracks, buildViewport],
+  );
+
+  const onPointerDown = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const hit = hitTest(event.clientX, event.clientY);
+      if (!hit) {
+        onSelectClip(null);
+        return;
+      }
+      onSelectClip(hit.clip.clip_id);
+      (event.target as HTMLElement).setPointerCapture(event.pointerId);
+      dragRef.current = {
+        kind: hit.kind,
+        trackIndex: hit.ti,
+        clip: hit.clip,
+        pointerStartX: event.clientX,
+        sampleAtPointerDown: hit.clip.placement.start,
+        originalPlacement: hit.clip.placement,
+        originalLen: hit.clip.extent.len,
+      };
+      setDragPreview(0);
+    },
+    [hitTest, onSelectClip],
+  );
+
+  const onPointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const dx = event.clientX - drag.pointerStartX;
+      const dpr = window.devicePixelRatio || 1;
+      const delta = dx * view.samplesPerPixel * dpr;
+      if (drag.kind === "move") {
+        setDragPreview(delta);
+      } else {
+        setDragPreview(delta);
+      }
+    },
+    [view.samplesPerPixel],
+  );
+
+  const onPointerUp = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      dragRef.current = null;
+      setDragPreview(null);
+      if (!drag) return;
+      const dx = event.clientX - drag.pointerStartX;
+      const dpr = window.devicePixelRatio || 1;
+      const delta = Math.round(dx * view.samplesPerPixel * dpr);
+      if (Math.abs(delta) < 4) return; // treat as click, no move
+
+      const clip = drag.clip;
+      const newStart = Math.max(0, drag.sampleAtPointerDown + delta);
+
+      if (drag.kind === "move") {
+        const newPlacement: ClipPlacement = snapMusical
+          ? { type: "musical", start: newStart }
+          : { type: "absolute", start: newStart };
+        onApplyBatch({
+          label: "Move clip",
+          commands: [
+            {
+              kind: "move_clip",
+              payload: { clip: clip.clip_id, to: newPlacement, track: null },
+            },
+          ],
+        });
+      } else if (drag.kind === "trim-start") {
+        const newLen = Math.max(1, drag.originalLen - delta);
+        onApplyBatch({
+          label: "Trim clip start",
+          commands: [
+            {
+              kind: "trim_clip",
+              payload: {
+                clip: clip.clip_id,
+                edge: "start",
+                new_length: { type: "samples", value: newLen },
+              },
+            },
+          ],
+        });
+      } else {
+        const newLen = Math.max(1, drag.originalLen + delta);
+        onApplyBatch({
+          label: "Trim clip end",
+          commands: [
+            {
+              kind: "trim_clip",
+              payload: {
+                clip: clip.clip_id,
+                edge: "end",
+                new_length: { type: "samples", value: newLen },
+              },
+            },
+          ],
+        });
+      }
+    },
+    [view.samplesPerPixel, snapMusical, onApplyBatch],
+  );
+
+  // Delete selected clip via destructive confirm
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Delete" && event.key !== "Backspace") return;
+      if (!selectedClipId) return;
+      for (const track of tracks) {
+        const clip = track.clips.find((c) => c.clip_id === selectedClipId);
+        if (!clip) continue;
+        onApplyBatch({
+          label: `Delete clip`,
+          commands: [{ kind: "delete_clip", payload: { clip: clip.clip_id } }],
+        });
+        onSelectClip(null);
+        return;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedClipId, tracks, onApplyBatch, onSelectClip]);
+
+  const totalHeight = RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX;
+
+  return (
+    <div
+      className="timeline-container"
+      style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
+      onWheel={onWheel}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={onPointerUp}
+    >
+      <canvas
+        ref={glRef}
+        style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
+      />
+      <canvas
+        ref={overlayRef}
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+          pointerEvents: "none",
+        }}
+      />
+    </div>
+  );
+}

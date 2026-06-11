@@ -1,0 +1,352 @@
+import type { TrackDetail } from "./types";
+import {
+  type PeakData,
+  type TimelineRenderer,
+  type Viewport,
+  clipToPixels,
+  sampleToX,
+} from "./renderer";
+
+// Each vertex: x, y (NDC), r, g, b, a
+const FLOATS_PER_VERTEX = 6;
+const VERTS_PER_QUAD = 6;
+const MAX_QUADS = 16_384;
+
+const VERT_SRC = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+in vec4 a_color;
+out vec4 v_color;
+void main() {
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+  v_color = a_color;
+}`;
+
+const FRAG_SRC = `#version 300 es
+precision mediump float;
+in vec4 v_color;
+out vec4 out_color;
+void main() {
+  out_color = v_color;
+}`;
+
+// Design token colors [r, g, b, a]
+const COLOR_LANE_BG: RGBA = [0.08, 0.08, 0.1, 1];
+const COLOR_LANE_SEP: RGBA = [0.15, 0.15, 0.18, 1];
+const COLOR_CLIP: RGBA = [0.18, 0.38, 0.62, 1];
+const COLOR_CLIP_SELECTED: RGBA = [0.3, 0.6, 0.9, 1];
+const COLOR_CLIP_MUTED: RGBA = [0.25, 0.25, 0.35, 1];
+const COLOR_WAVEFORM: RGBA = [0.6, 0.8, 1.0, 0.7];
+const COLOR_PLAYHEAD: RGBA = [1.0, 0.4, 0.2, 1.0];
+const COLOR_RULER_BG: RGBA = [0.06, 0.06, 0.08, 1];
+
+const RULER_HEIGHT_PX = 24;
+
+type RGBA = [number, number, number, number];
+
+export class WebGL2Renderer implements TimelineRenderer {
+  private gl: WebGL2RenderingContext;
+  private program: WebGLProgram;
+  private vao: WebGLVertexArrayObject;
+  private vbo: WebGLBuffer;
+  private verts: Float32Array;
+  private quadCount = 0;
+  private peaks = new Map<string, PeakData>();
+  private overlayCtx: CanvasRenderingContext2D;
+
+  constructor(
+    private canvas: HTMLCanvasElement,
+    private overlay: HTMLCanvasElement,
+  ) {
+    const gl = canvas.getContext("webgl2");
+    if (!gl) throw new Error("WebGL2 not available");
+    this.gl = gl;
+    this.program = createProgram(gl, VERT_SRC, FRAG_SRC);
+    this.vao = gl.createVertexArray()!;
+    this.vbo = gl.createBuffer()!;
+    this.verts = new Float32Array(MAX_QUADS * VERTS_PER_QUAD * FLOATS_PER_VERTEX);
+    const ctx = overlay.getContext("2d");
+    if (!ctx) throw new Error("2D overlay unavailable");
+    this.overlayCtx = ctx;
+    this.setupVao();
+  }
+
+  private setupVao(): void {
+    const { gl, program, vao, vbo } = this;
+    const stride = FLOATS_PER_VERTEX * 4;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.verts.byteLength, gl.DYNAMIC_DRAW);
+    const posLoc = gl.getAttribLocation(program, "a_pos");
+    const colLoc = gl.getAttribLocation(program, "a_color");
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(colLoc);
+    gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, stride, 8);
+    gl.bindVertexArray(null);
+  }
+
+  resize(widthPx: number, heightPx: number): void {
+    this.canvas.width = widthPx;
+    this.canvas.height = heightPx;
+    this.overlay.width = widthPx;
+    this.overlay.height = heightPx;
+    this.gl.viewport(0, 0, widthPx, heightPx);
+  }
+
+  updatePeaks(mediaId: string, peaks: PeakData): void {
+    this.peaks.set(mediaId, peaks);
+  }
+
+  draw(
+    vp: Viewport,
+    tracks: TrackDetail[],
+    selectedClipId: string | null,
+    playheadSample: number,
+    _peaksMap: Map<string, PeakData>,
+  ): void {
+    const { gl } = this;
+    this.quadCount = 0;
+
+    // Ruler background
+    this.pushQuad(0, 0, vp.widthPx, RULER_HEIGHT_PX, COLOR_RULER_BG, vp);
+
+    const contentY = RULER_HEIGHT_PX;
+
+    // Track lane backgrounds
+    for (let i = 0; i < tracks.length; i++) {
+      const y = contentY + i * vp.laneHeightPx;
+      const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
+      this.pushQuad(0, y, vp.widthPx, vp.laneHeightPx, col, vp);
+    }
+
+    // Clips
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const track = tracks[ti];
+      for (const clip of track.clips) {
+        const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY });
+        if (!px) continue;
+        const cy = contentY + px.y;
+        const selected = clip.clip_id === selectedClipId;
+        const muted = track.mute;
+        const baseColor = muted
+          ? COLOR_CLIP_MUTED
+          : selected
+            ? COLOR_CLIP_SELECTED
+            : COLOR_CLIP;
+        // Clip body
+        this.pushQuad(px.x, cy + 1, px.w, px.h - 2, baseColor, vp);
+
+        // Waveform peaks
+        if (clip.content.type === "audio") {
+          const mediaId = clip.content.media_id;
+          const peak = this.peaks.get(mediaId) ?? _peaksMap.get(mediaId);
+          if (peak && peak.bins > 0 && px.w > 1) {
+            this.drawPeaks(peak, px.x, cy + 1, px.w, px.h - 2, vp);
+          }
+        }
+      }
+    }
+
+    // Playhead
+    const phX = sampleToX(playheadSample, vp);
+    if (phX >= 0 && phX <= vp.widthPx) {
+      this.pushQuad(phX - 1, 0, 2, vp.heightPx, COLOR_PLAYHEAD, vp);
+    }
+
+    // Upload and draw
+    gl.useProgram(this.program);
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferSubData(
+      gl.ARRAY_BUFFER,
+      0,
+      this.verts,
+      0,
+      this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX,
+    );
+    gl.clearColor(0.06, 0.06, 0.08, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, this.quadCount * VERTS_PER_QUAD);
+    gl.bindVertexArray(null);
+
+    // Overlay: ruler text and clip labels (2D canvas)
+    this.drawOverlay(vp, tracks, selectedClipId, contentY);
+  }
+
+  private drawPeaks(
+    peak: PeakData,
+    clipX: number,
+    clipY: number,
+    clipW: number,
+    clipH: number,
+    vp: Viewport,
+  ): void {
+    const mid = clipY + clipH / 2;
+    const half = clipH / 2;
+    const binW = clipW / peak.bins;
+    for (let b = 0; b < peak.bins; b++) {
+      const minV = peak.data[b * 2];
+      const maxV = peak.data[b * 2 + 1];
+      const yTop = mid + minV * half; // min is negative so yTop < mid
+      const yBot = mid + maxV * half;
+      const h = Math.max(1, yBot - yTop);
+      const x = clipX + b * binW;
+      this.pushQuad(x, yTop, Math.max(1, binW - 0.5), h, COLOR_WAVEFORM, vp);
+    }
+  }
+
+  private drawOverlay(
+    vp: Viewport,
+    tracks: TrackDetail[],
+    _selectedClipId: string | null,
+    contentY: number,
+  ): void {
+    const ctx = this.overlayCtx;
+    ctx.clearRect(0, 0, vp.widthPx, vp.heightPx);
+
+    // Ruler tick marks and labels
+    ctx.fillStyle = "#aaa";
+    ctx.font = "10px monospace";
+    ctx.textBaseline = "top";
+    const dur = vp.endSample - vp.startSample;
+    const step = niceStep(dur, vp.widthPx, vp.sampleRate);
+    const firstTick = Math.ceil(vp.startSample / step) * step;
+    for (let s = firstTick; s < vp.endSample; s += step) {
+      const x = sampleToX(s, vp);
+      ctx.fillRect(x, RULER_HEIGHT_PX - 6, 1, 5);
+      const label = formatSeconds(s / vp.sampleRate);
+      ctx.fillText(label, x + 2, 4);
+    }
+
+    // Clip name labels
+    ctx.font = "9px monospace";
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const track = tracks[ti];
+      for (const clip of track.clips) {
+        const px = clipToPixels(clip, ti, {
+          ...vp,
+          heightPx: vp.heightPx - contentY,
+        });
+        if (!px || px.w < 20) continue;
+        const cy = contentY + px.y;
+        ctx.save();
+        ctx.rect(px.x + 2, cy + 2, px.w - 4, px.h - 4);
+        ctx.clip();
+        ctx.fillText(track.name, px.x + 3, cy + 2);
+        ctx.restore();
+      }
+    }
+  }
+
+  // pushQuad adds 6 vertices (2 triangles) for a pixel-space rect into this.verts.
+  private pushQuad(
+    xPx: number,
+    yPx: number,
+    wPx: number,
+    hPx: number,
+    color: RGBA,
+    vp: Viewport,
+  ): void {
+    if (this.quadCount >= MAX_QUADS) return;
+    const [r, g, b, a] = color;
+    const x0 = (xPx / vp.widthPx) * 2 - 1;
+    const y0 = 1 - (yPx / vp.heightPx) * 2;
+    const x1 = ((xPx + wPx) / vp.widthPx) * 2 - 1;
+    const y1 = 1 - ((yPx + hPx) / vp.heightPx) * 2;
+    const base = this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX;
+    const v = this.verts;
+    // tri 1
+    setVert(v, base + 0, x0, y0, r, g, b, a);
+    setVert(v, base + 1, x1, y0, r, g, b, a);
+    setVert(v, base + 2, x0, y1, r, g, b, a);
+    // tri 2
+    setVert(v, base + 3, x1, y0, r, g, b, a);
+    setVert(v, base + 4, x1, y1, r, g, b, a);
+    setVert(v, base + 5, x0, y1, r, g, b, a);
+    this.quadCount++;
+  }
+
+  destroy(): void {
+    const { gl } = this;
+    gl.deleteBuffer(this.vbo);
+    gl.deleteVertexArray(this.vao);
+    gl.deleteProgram(this.program);
+  }
+}
+
+function setVert(
+  v: Float32Array,
+  idx: number,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number,
+  a: number,
+): void {
+  const o = idx * FLOATS_PER_VERTEX;
+  v[o] = x;
+  v[o + 1] = y;
+  v[o + 2] = r;
+  v[o + 3] = g;
+  v[o + 4] = b;
+  v[o + 5] = a;
+}
+
+function createProgram(
+  gl: WebGL2RenderingContext,
+  vertSrc: string,
+  fragSrc: string,
+): WebGLProgram {
+  const vert = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+  const frag = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, vert);
+  gl.attachShader(prog, frag);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error("Shader link failed: " + gl.getProgramInfoLog(prog));
+  }
+  gl.deleteShader(vert);
+  gl.deleteShader(frag);
+  return prog;
+}
+
+function compileShader(
+  gl: WebGL2RenderingContext,
+  type: number,
+  src: string,
+): WebGLShader {
+  const shader = gl.createShader(type)!;
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    throw new Error("Shader compile failed: " + gl.getShaderInfoLog(shader));
+  }
+  return shader;
+}
+
+function niceStep(
+  durationSamples: number,
+  widthPx: number,
+  sampleRate: number,
+): number {
+  const minPixelsPerTick = 60;
+  const durationSec = durationSamples / sampleRate;
+  const rawStep = (durationSec * minPixelsPerTick) / widthPx;
+  const steps = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300];
+  for (const s of steps) {
+    if (s >= rawStep) return Math.round(s * sampleRate);
+  }
+  return Math.round(300 * sampleRate);
+}
+
+function formatSeconds(s: number): string {
+  const m = Math.floor(s / 60);
+  const sec = s - m * 60;
+  return m > 0
+    ? `${m}:${sec.toFixed(1).padStart(4, "0")}`
+    : `${sec.toFixed(1)}`;
+}
