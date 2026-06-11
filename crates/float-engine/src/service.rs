@@ -313,6 +313,55 @@ impl EngineService {
         )?)
     }
 
+    /// Returns decimated min/max peak pairs as raw f32 bytes for the given media and range.
+    ///
+    /// Phase 0 note: decimation runs on the memory-resident proxy buffer on-demand.
+    /// Peak pyramid (.fpk) caching is a Phase 1 task.
+    pub fn query_peaks(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Option<Vec<u8>> {
+        let buffer = self.media.get(&media_id)?;
+        let channels = usize::from(buffer.channels());
+        let ch = usize::from(channel);
+        if ch >= channels {
+            return None;
+        }
+        let total = buffer.frames();
+        let start = start_frame as usize;
+        let end = (end_frame as usize).min(total);
+        let bins = bins as usize;
+        if bins == 0 {
+            return Some(Vec::new());
+        }
+        if start >= end {
+            let zeros = vec![0u8; bins * 8];
+            return Some(zeros);
+        }
+        let frame_count = end - start;
+        let samples = buffer.samples();
+        let mut result = Vec::with_capacity(bins * 8);
+        for bin in 0..bins {
+            let bin_start = start + bin * frame_count / bins;
+            let bin_end = (start + (bin + 1) * frame_count / bins).max(bin_start + 1).min(end);
+            let mut min_val = f32::INFINITY;
+            let mut max_val = f32::NEG_INFINITY;
+            for frame in bin_start..bin_end {
+                let s = samples[frame * channels + ch];
+                if s < min_val { min_val = s; }
+                if s > max_val { max_val = s; }
+            }
+            if min_val == f32::INFINITY { min_val = 0.0; max_val = 0.0; }
+            result.extend_from_slice(&min_val.to_le_bytes());
+            result.extend_from_slice(&max_val.to_le_bytes());
+        }
+        Some(result)
+    }
+
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
         Ok(self.runtime.shutdown()?)
@@ -393,6 +442,14 @@ enum ServiceRequest {
         project_dir: PathBuf,
         app_version: String,
         response: mpsc::SyncSender<Result<float_persist::SaveResult, EngineServiceError>>,
+    },
+    QueryPeaks {
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+        response: mpsc::SyncSender<Option<Vec<u8>>>,
     },
     Collect,
     Shutdown {
@@ -632,6 +689,31 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Returns decimated min/max peak bytes for the given media range.
+    pub fn query_peaks(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Result<Option<Vec<u8>>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryPeaks {
+                media_id,
+                channel,
+                start_frame,
+                end_frame,
+                bins,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Asks the Service thread to run deferred collection without blocking for a response.
     pub fn collect_retired(&self) -> Result<(), EngineServiceThreadError> {
         self.requests
@@ -754,6 +836,16 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.save_project(project_dir, &app_version));
+            }
+            ServiceRequest::QueryPeaks {
+                media_id,
+                channel,
+                start_frame,
+                end_frame,
+                bins,
+                response,
+            } => {
+                let _ = response.send(service.query_peaks(media_id, channel, start_frame, end_frame, bins));
             }
             ServiceRequest::Collect => service.collect_retired(),
             ServiceRequest::Shutdown { response } => {
