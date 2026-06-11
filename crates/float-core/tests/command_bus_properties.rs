@@ -1,11 +1,11 @@
 //! Transaction, permission, history, and structured-diff acceptance tests.
 
 use float_core::{
-    Actor, AddClip, AddTrack, ApplyBatchResult, ApplyContext, AudioClipContent, Batch, Clip,
-    ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandError,
-    CommandKind, CommandPolicy, Db, DeleteClip, DeleteTrack, DurationValue, Edge, Fade, FadeCurve,
-    MediaAsset, MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel, Project,
-    ProjectId, ProjectMeta, SampleTime, SetClipGain, SetClipTimebase, SetFade, SetTempo,
+    Actor, AddClip, AddMediaAsset, AddTrack, ApplyBatchResult, ApplyContext, AudioClipContent,
+    Batch, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus,
+    CommandError, CommandKind, CommandPolicy, Db, DeleteClip, DeleteTrack, DurationValue, Edge,
+    Fade, FadeCurve, MediaAsset, MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel,
+    Project, ProjectId, ProjectMeta, SampleTime, SetClipGain, SetClipTimebase, SetFade, SetTempo,
     SetTrackParam, SplitClip, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
     TrackKind, TrackMixState, TrackParam, TrimClip,
 };
@@ -105,6 +105,32 @@ fn permissive_policy(max_batch_size: usize) -> CommandPolicy {
 
 fn user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[test]
+fn imported_media_is_registered_only_through_command_bus() {
+    let mut bus = CommandBus::new(project(Vec::new()));
+    let imported = MediaAsset::new(
+        media_id(11),
+        Some("media/original/hash.wav".to_owned()),
+        "media/proxy/hash-48000.wav",
+        "hash-11",
+        MediaStorageMode::CopiedOriginal,
+    );
+
+    bus.apply_batch(
+        Batch::new(
+            "Import media",
+            vec![Command::AddMediaAsset(AddMediaAsset {
+                asset: imported.clone(),
+            })],
+        ),
+        user_context(1, permissive_policy(8)),
+    )
+    .unwrap();
+
+    assert_eq!(bus.project().media_asset(media_id(11)), Some(&imported));
+    assert_eq!(bus.revision().get(), 1);
 }
 
 proptest! {

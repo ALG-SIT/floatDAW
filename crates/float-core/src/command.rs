@@ -5,8 +5,9 @@ use thiserror::Error;
 
 use crate::{
     BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError, ClipPlacement, Db,
-    DurationValue, Fade, InstanceId, MediaId, MidiClipContent, Note, Pan, Project, ProjectError,
-    TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
+    DurationValue, Fade, InstanceId, MediaAsset, MediaId, MidiClipContent, Note, Pan, Project,
+    ProjectError, TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase,
+    track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -38,6 +39,9 @@ pub enum CommandError {
     /// A clip identifier was already present.
     #[error("clip {0:?} already exists")]
     DuplicateClip(ClipId),
+    /// A media identifier was already present.
+    #[error("media {0:?} already exists")]
+    DuplicateMedia(MediaId),
     /// A second master track was requested.
     #[error("a project may contain at most one master track")]
     MasterTrackAlreadyExists,
@@ -139,6 +143,8 @@ pub enum CommandError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
+    /// Register one imported media asset in the project pool.
+    AddMediaAsset,
     /// Add an empty track.
     AddTrack,
     /// Delete a track and all of its clips.
@@ -185,6 +191,7 @@ pub enum CommandKind {
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
 pub const COMMAND_KINDS: &[CommandKind] = &[
+    CommandKind::AddMediaAsset,
     CommandKind::AddTrack,
     CommandKind::DeleteTrack,
     CommandKind::SetTrackParam,
@@ -322,6 +329,13 @@ pub struct AddTrack {
     pub kind: TrackKind,
     /// Untrusted user-visible name.
     pub name: String,
+}
+
+/// v3 §10: register one Service-resolved media record without performing I/O in Core.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AddMediaAsset {
+    /// Complete imported asset with project-relative references.
+    pub asset: MediaAsset,
 }
 
 /// v2 §3.2: destructive track deletion.
@@ -525,6 +539,8 @@ pub struct ClearAutomation {
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    /// Register an imported media asset.
+    AddMediaAsset(AddMediaAsset),
     /// Add an empty track.
     AddTrack(AddTrack),
     /// Delete a track.
@@ -596,6 +612,8 @@ pub type CommandBatch = Batch;
 pub enum DiffTarget {
     /// Whole-project metadata or policy-visible state.
     Project,
+    /// One media-pool asset.
+    Media(MediaId),
     /// One track.
     Track(TrackId),
     /// One clip.
@@ -633,6 +651,8 @@ pub struct ClipState {
 /// v3 §3.2: typed before/after payload.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiffValue {
+    /// Full media-pool record.
+    MediaAsset(MediaAsset),
     /// Full track state.
     Track(Track),
     /// One typed track parameter.
@@ -785,6 +805,7 @@ macro_rules! impl_command {
 }
 
 impl_command!(AddTrack, AddTrack, AddTrack);
+impl_command!(AddMediaAsset, AddMediaAsset, AddMediaAsset);
 impl_command!(DeleteTrack, DeleteTrack, DeleteTrack);
 impl_command!(SetTrackParam, SetTrackParam, SetTrackParam);
 impl_command!(AddClip, AddClip, AddClip);
@@ -839,6 +860,9 @@ pub(crate) fn validate_batch_structure(batch: &Batch) -> Result<(), CommandError
 pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<(), CommandError> {
     validate_command(command, project)?;
     match command {
+        Command::AddMediaAsset(command) => {
+            project.pool_mut().push(command.asset.clone());
+        }
         Command::AddTrack(command) => {
             project
                 .tracks_mut()
@@ -941,6 +965,10 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
 
 fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
     match command {
+        Command::AddMediaAsset(command) => {
+            require_non_empty("media proxy reference", command.asset.proxy_ref())?;
+            require_non_empty("media hash", command.asset.hash())?;
+        }
         Command::AddTrack(command) => {
             require_non_empty("track name", &command.name)?;
         }
@@ -1033,6 +1061,11 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
 
 fn validate_command(command: &Command, project: &Project) -> Result<(), CommandError> {
     match command {
+        Command::AddMediaAsset(command) => {
+            if project.media_asset(command.asset.id()).is_some() {
+                return Err(CommandError::DuplicateMedia(command.asset.id()));
+            }
+        }
         Command::AddTrack(command) => {
             if project.track(command.id).is_some() {
                 return Err(CommandError::DuplicateTrack(command.id));
@@ -1124,6 +1157,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
 
 fn command_kind(command: &Command) -> CommandKind {
     match command {
+        Command::AddMediaAsset(_) => CommandKind::AddMediaAsset,
         Command::AddTrack(_) => CommandKind::AddTrack,
         Command::DeleteTrack(_) => CommandKind::DeleteTrack,
         Command::SetTrackParam(_) => CommandKind::SetTrackParam,
@@ -1155,6 +1189,16 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     }
 
     let change = match command {
+        Command::AddMediaAsset(command) => DiffChange {
+            target: DiffTarget::Media(command.asset.id()),
+            operation: DiffOperation::Add,
+            before: None,
+            after: after
+                .media_asset(command.asset.id())
+                .cloned()
+                .map(DiffValue::MediaAsset),
+            quantize_error_samples: None,
+        },
         Command::AddTrack(command) => DiffChange {
             target: DiffTarget::Track(command.id),
             operation: DiffOperation::Add,
@@ -1265,7 +1309,7 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     };
 
     let affected_entities = match command {
-        Command::AddTrack(_) | Command::SetTrackParam(_) => 1,
+        Command::AddMediaAsset(_) | Command::AddTrack(_) | Command::SetTrackParam(_) => 1,
         Command::DeleteTrack(command) => project
             .track(command.track)
             .map_or(1, |track| 1usize.saturating_add(track.clips().len())),

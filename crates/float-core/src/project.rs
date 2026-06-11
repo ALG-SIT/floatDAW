@@ -635,6 +635,11 @@ impl Project {
         self.tracks.iter().find(|track| track.id == id)
     }
 
+    /// Finds one media asset by stable identifier.
+    pub fn media_asset(&self, id: MediaId) -> Option<&MediaAsset> {
+        self.pool.iter().find(|asset| asset.id == id)
+    }
+
     /// Finds a clip and its owning track.
     pub fn clip(&self, id: ClipId) -> Option<(TrackId, &Clip)> {
         self.tracks.iter().find_map(|track| {
@@ -729,6 +734,10 @@ impl Project {
 
     pub(crate) fn mixer_mut(&mut self) -> &mut MixerState {
         Arc::make_mut(&mut self.mixer)
+    }
+
+    pub(crate) fn pool_mut(&mut self) -> &mut Vec<MediaAsset> {
+        Arc::make_mut(&mut self.pool)
     }
 
     pub(crate) fn track_mut(&mut self, id: TrackId) -> Option<&mut Track> {
