@@ -1,0 +1,507 @@
+//! Phase 0 save transaction, load rule, and schema roundtrip acceptance tests.
+
+use std::fs;
+
+use float_core::{
+    AudioClipContent, AutomationLane, AutomationLaneId, BeatTick, Clip, ClipContent, ClipExtent,
+    ClipFades, ClipId, ClipPlacement, Db, DurationValue, EffectInstance, Fade, FadeCurve,
+    InstanceId, MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan,
+    Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, StretchMode, TempoMap,
+    TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+};
+use float_persist::{
+    BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
+    load_project, save_project, serialize_project_json,
+};
+use proptest::prelude::*;
+use serde_json::Value;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const PROPERTY_CASES: u32 = 64;
+
+fn project_id(value: u128) -> ProjectId {
+    ProjectId::from_uuid(Uuid::from_u128(value))
+}
+
+fn track_id(value: u128) -> TrackId {
+    TrackId::from_uuid(Uuid::from_u128(value))
+}
+
+fn clip_id(value: u128) -> ClipId {
+    ClipId::from_uuid(Uuid::from_u128(value))
+}
+
+fn media_id(value: u128) -> MediaId {
+    MediaId::from_uuid(Uuid::from_u128(value))
+}
+
+fn instance_id(value: u128) -> InstanceId {
+    InstanceId::from_uuid(Uuid::from_u128(value))
+}
+
+fn lane_id(value: u128) -> AutomationLaneId {
+    AutomationLaneId::from_uuid(Uuid::from_u128(value))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generated_project(
+    name_suffix: u32,
+    bpm: f64,
+    rate: f64,
+    gain: f64,
+    pan: f64,
+    absolute_start: i64,
+    sample_len: i64,
+    beat_start: i64,
+    beat_len: i64,
+) -> Project {
+    let pool = vec![
+        MediaAsset::new(
+            media_id(100),
+            Some("media/original/copied.wav".into()),
+            "media/proxy/copied.wav",
+            "hash-copied",
+            MediaStorageMode::CopiedOriginal,
+        ),
+        MediaAsset::new(
+            media_id(101),
+            Some("/external/rate.wav".into()),
+            "media/proxy/rate.wav",
+            "hash-external",
+            MediaStorageMode::ExternalOriginalWithProxy,
+        ),
+        MediaAsset::new(
+            media_id(102),
+            None,
+            "media/proxy/recovered.wav",
+            "hash-recovered",
+            MediaStorageMode::ProxyOnlyRecovered,
+        ),
+    ];
+
+    let absolute_none = Clip::new(
+        clip_id(1_000),
+        ClipPlacement::Absolute {
+            start: SampleTime::new(absolute_start).unwrap(),
+        },
+        ClipExtent::samples(sample_len).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media_id(100),
+                SampleTime::new(absolute_start / 2).unwrap(),
+                sample_len.saturating_mul(2),
+                StretchMode::None,
+            )
+            .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::new(gain).unwrap(),
+    )
+    .unwrap();
+
+    let musical_rate = Clip::new(
+        clip_id(1_001),
+        ClipPlacement::Musical {
+            start: BeatTick::new(beat_start).unwrap(),
+        },
+        ClipExtent::Musical {
+            len: BeatTick::new(beat_len).unwrap(),
+        },
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media_id(101),
+                SampleTime::new(17).unwrap(),
+                sample_len,
+                StretchMode::rate(rate).unwrap(),
+            )
+            .unwrap(),
+        ),
+        ClipFades {
+            fade_in: Some(
+                Fade::new(
+                    DurationValue::Musical(BeatTick::new(beat_len / 4).unwrap()),
+                    FadeCurve::Linear,
+                )
+                .unwrap(),
+            ),
+            fade_out: None,
+        },
+        Db::new(-3.25).unwrap(),
+    )
+    .unwrap();
+
+    let absolute_fit = Clip::new(
+        clip_id(1_002),
+        ClipPlacement::Absolute {
+            start: SampleTime::new(absolute_start.saturating_add(sample_len)).unwrap(),
+        },
+        ClipExtent::samples(sample_len.saturating_mul(2)).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media_id(102),
+                SampleTime::ZERO,
+                sample_len,
+                StretchMode::FitMusicalLength,
+            )
+            .unwrap(),
+        ),
+        ClipFades {
+            fade_in: None,
+            fade_out: Some(
+                Fade::new(
+                    DurationValue::Samples(sample_len / 3),
+                    FadeCurve::EqualPower,
+                )
+                .unwrap(),
+            ),
+        },
+        Db::new(1.5).unwrap(),
+    )
+    .unwrap();
+
+    let midi = Clip::new(
+        clip_id(1_003),
+        ClipPlacement::Musical {
+            start: BeatTick::new(beat_start / 2).unwrap(),
+        },
+        ClipExtent::Musical {
+            len: BeatTick::new(beat_len).unwrap(),
+        },
+        ClipContent::Midi(MidiClipContent {
+            notes: vec![Note {
+                start: BeatTick::new(beat_len / 8).unwrap(),
+                len: BeatTick::new(beat_len / 4).unwrap(),
+                key: 64,
+                velocity: 100,
+            }],
+            local_start: BeatTick::ZERO,
+            local_len: BeatTick::new(beat_len).unwrap(),
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+
+    let tracks = vec![
+        Track::from_parts(
+            track_id(1),
+            TrackKind::Audio,
+            format!("Absolute {name_suffix}"),
+            vec![absolute_none],
+            vec![EffectInstance::placeholder(instance_id(500))],
+            vec![AutomationLane::placeholder(lane_id(600))],
+            TrackMixState {
+                volume: Db::new(gain).unwrap(),
+                pan: Pan::new(pan).unwrap(),
+                mute: name_suffix % 2 == 0,
+                solo: false,
+            },
+        ),
+        Track::with_clips(
+            track_id(2),
+            TrackKind::Audio,
+            "Musical rate",
+            vec![musical_rate],
+            TrackMixState::default(),
+        ),
+        Track::with_clips(
+            track_id(3),
+            TrackKind::Audio,
+            "Absolute fit",
+            vec![absolute_fit],
+            TrackMixState::default(),
+        ),
+        Track::with_clips(
+            track_id(4),
+            TrackKind::Midi,
+            "MIDI",
+            vec![midi],
+            TrackMixState::default(),
+        ),
+        Track::new(track_id(9), TrackKind::Master, "Master"),
+    ];
+    let meta = ProjectMeta::new(
+        SCHEMA_VERSION,
+        project_id(42),
+        48_000,
+        TempoMap::constant(48_000, bpm).unwrap(),
+        TimeSignature::new(7, 8).unwrap(),
+    )
+    .unwrap();
+    Project::new(meta, tracks, MixerState::new(Some(track_id(9))), pool).unwrap()
+}
+
+fn simple_project(name: &str) -> Project {
+    let meta = ProjectMeta::new(
+        SCHEMA_VERSION,
+        project_id(7),
+        48_000,
+        TempoMap::constant(48_000, 120.0).unwrap(),
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    Project::new(
+        meta,
+        vec![Track::new(track_id(7), TrackKind::Audio, name)],
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+fn project_dir(temp: &TempDir) -> std::path::PathBuf {
+    temp.path().join("MySong.floatproj")
+}
+
+fn assert_loaded_name(outcome: &float_persist::LoadOutcome, expected: &str) {
+    assert_eq!(
+        outcome.loaded().unwrap().project().tracks()[0].name(),
+        expected
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(PROPERTY_CASES))]
+
+    #[test]
+    fn save_load_roundtrip_preserves_complete_project(
+        name_suffix in any::<u32>(),
+        bpm in 20.0f64..=400.0,
+        rate in 0.25f64..=4.0,
+        gain in -90.0f64..=24.0,
+        pan in -1.0f64..=1.0,
+        absolute_start in 0..=2_000_000i64,
+        sample_len in 12..=200_000i64,
+        beat_start in 0..=10_000_000i64,
+        beat_len in 8..=2_000_000i64,
+        revision in any::<u64>(),
+    ) {
+        let project = generated_project(
+            name_suffix,
+            bpm,
+            rate,
+            gain,
+            pan,
+            absolute_start,
+            sample_len,
+            beat_start,
+            beat_len,
+        );
+        let revision = ProjectRevision::new(revision);
+        let temp = TempDir::new().unwrap();
+        let dir = project_dir(&temp);
+
+        save_project(&dir, &project, revision, "0.1.0-test").unwrap();
+        let outcome = load_project(&dir);
+
+        prop_assert_eq!(outcome.decision(), &LoadDecision::UseCurrent);
+        let loaded = outcome.loaded().unwrap();
+        prop_assert_eq!(loaded.project(), &project);
+        prop_assert_eq!(loaded.revision(), revision);
+        prop_assert_eq!(loaded.app_version(), "0.1.0-test");
+    }
+}
+
+#[test]
+fn crash_point_matrix_matches_phase0_load_rules() {
+    let first = simple_project("first");
+    let second = simple_project("second");
+
+    let complete = TempDir::new().unwrap();
+    let complete_dir = project_dir(&complete);
+    save_project(&complete_dir, &first, ProjectRevision::new(1), "0.1.0").unwrap();
+    assert_eq!(
+        load_project(&complete_dir).decision(),
+        &LoadDecision::UseCurrent
+    );
+
+    let tmp_only = TempDir::new().unwrap();
+    let tmp_dir = project_dir(&tmp_only);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::write(
+        tmp_dir.join("project.json.tmp"),
+        serialize_project_json(&first, ProjectRevision::new(1), "0.1.0").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        load_project(&tmp_dir).decision(),
+        &LoadDecision::EnterRecovery {
+            reason: RecoveryReason::NoValidProject {
+                current: CurrentFailureReason::ManifestMissing,
+                backup: BackupFailureReason::Missing,
+            },
+        }
+    );
+
+    let corrupt_current = TempDir::new().unwrap();
+    let corrupt_current_dir = project_dir(&corrupt_current);
+    save_project(
+        &corrupt_current_dir,
+        &first,
+        ProjectRevision::new(1),
+        "0.1.0",
+    )
+    .unwrap();
+    save_project(
+        &corrupt_current_dir,
+        &second,
+        ProjectRevision::new(2),
+        "0.1.0",
+    )
+    .unwrap();
+    fs::write(corrupt_current_dir.join("project.json"), b"{broken").unwrap();
+    let outcome = load_project(&corrupt_current_dir);
+    assert!(matches!(
+        outcome.decision(),
+        LoadDecision::UseProjectBak {
+            reason: CurrentFailureReason::ProjectHashMismatch { .. }
+        }
+    ));
+    assert_loaded_name(&outcome, "first");
+
+    let stale_manifest = TempDir::new().unwrap();
+    let stale_manifest_dir = project_dir(&stale_manifest);
+    save_project(
+        &stale_manifest_dir,
+        &first,
+        ProjectRevision::new(1),
+        "0.1.0",
+    )
+    .unwrap();
+    let old_manifest = fs::read(stale_manifest_dir.join("manifests/current.json")).unwrap();
+    save_project(
+        &stale_manifest_dir,
+        &second,
+        ProjectRevision::new(2),
+        "0.1.0",
+    )
+    .unwrap();
+    fs::write(
+        stale_manifest_dir.join("manifests/current.json"),
+        old_manifest,
+    )
+    .unwrap();
+    let outcome = load_project(&stale_manifest_dir);
+    assert!(matches!(
+        outcome.decision(),
+        LoadDecision::UseProjectBak {
+            reason: CurrentFailureReason::ProjectHashMismatch { .. }
+        }
+    ));
+    assert_loaded_name(&outcome, "first");
+
+    let corrupt_manifest = TempDir::new().unwrap();
+    let corrupt_manifest_dir = project_dir(&corrupt_manifest);
+    save_project(
+        &corrupt_manifest_dir,
+        &first,
+        ProjectRevision::new(1),
+        "0.1.0",
+    )
+    .unwrap();
+    save_project(
+        &corrupt_manifest_dir,
+        &second,
+        ProjectRevision::new(2),
+        "0.1.0",
+    )
+    .unwrap();
+    fs::write(
+        corrupt_manifest_dir.join("manifests/current.json"),
+        b"not-json",
+    )
+    .unwrap();
+    let outcome = load_project(&corrupt_manifest_dir);
+    assert!(matches!(
+        outcome.decision(),
+        LoadDecision::UseProjectBak {
+            reason: CurrentFailureReason::ManifestInvalid(_)
+        }
+    ));
+    assert_loaded_name(&outcome, "first");
+}
+
+#[test]
+fn hash_mismatch_never_silently_uses_current() {
+    let first = simple_project("manifest project");
+    let replacement = simple_project("uncommitted replacement");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    save_project(&dir, &first, ProjectRevision::new(1), "0.1.0").unwrap();
+    fs::write(
+        dir.join("project.json"),
+        serialize_project_json(&replacement, ProjectRevision::new(2), "0.1.0").unwrap(),
+    )
+    .unwrap();
+
+    let outcome = load_project(&dir);
+    assert!(matches!(
+        outcome.decision(),
+        LoadDecision::EnterRecovery {
+            reason: RecoveryReason::NoValidProject {
+                current: CurrentFailureReason::ProjectHashMismatch { .. },
+                backup: BackupFailureReason::Missing,
+            }
+        }
+    ));
+    assert!(outcome.loaded().is_none());
+}
+
+#[test]
+fn backup_retains_exactly_the_previous_saved_generation() {
+    let first = simple_project("generation one");
+    let second = simple_project("generation two");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+
+    save_project(&dir, &first, ProjectRevision::new(10), "0.1.0").unwrap();
+    save_project(&dir, &second, ProjectRevision::new(11), "0.1.0").unwrap();
+    fs::write(dir.join("project.json"), b"corrupt current").unwrap();
+
+    let outcome = load_project(&dir);
+    assert!(matches!(
+        outcome.decision(),
+        LoadDecision::UseProjectBak { .. }
+    ));
+    let loaded = outcome.loaded().unwrap();
+    assert_eq!(loaded.project(), &first);
+    assert_eq!(loaded.revision(), ProjectRevision::new(10));
+}
+
+#[test]
+fn manifest_hash_matches_exact_project_bytes() {
+    let project = simple_project("hash");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    let result = save_project(&dir, &project, ProjectRevision::new(1), "0.1.0").unwrap();
+    let bytes = fs::read(dir.join("project.json")).unwrap();
+
+    assert_eq!(
+        result.manifest().project_json_hash(),
+        blake3::hash(&bytes).to_hex().as_str()
+    );
+}
+
+#[test]
+fn schema_mismatch_enters_recovery_in_phase0() {
+    let project = simple_project("schema");
+    let temp = TempDir::new().unwrap();
+    let dir = project_dir(&temp);
+    save_project(&dir, &project, ProjectRevision::new(1), "0.1.0").unwrap();
+
+    let manifest_path = dir.join("manifests/current.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["schema_version"] = Value::from(2);
+    fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    assert_eq!(
+        load_project(&dir).decision(),
+        &LoadDecision::EnterRecovery {
+            reason: RecoveryReason::SchemaMismatch {
+                found: 2,
+                supported: SCHEMA_VERSION,
+            },
+        }
+    );
+}

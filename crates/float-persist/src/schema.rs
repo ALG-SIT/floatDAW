@@ -1,0 +1,263 @@
+//! v3 §8.1 stable project JSON envelope and validated reconstruction.
+
+use float_core::{
+    AutomationLane, Clip, Db, EffectInstance, MediaAsset, MixerState, Pan, Project, ProjectError,
+    ProjectId, ProjectMeta, ProjectRevision, TempoMap, TimeSignature, Track, TrackId, TrackKind,
+    TrackMixState,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// v3.3 §6 Phase 0 project schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Errors raised while encoding or reconstructing the v3 §8.1 project envelope.
+#[derive(Debug, Error)]
+pub enum SchemaError {
+    /// The file uses a schema for which Phase 0 has no migration chain.
+    #[error("schema version {found} is not supported; expected {supported}")]
+    SchemaMismatch {
+        /// Version found in the persisted document.
+        found: u32,
+        /// Version supported by this build.
+        supported: u32,
+    },
+    /// The application version string was empty.
+    #[error("app_version must not be empty")]
+    EmptyAppVersion,
+    /// JSON encoding or decoding failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Reconstructed project state violated a core invariant.
+    #[error(transparent)]
+    Project(#[from] ProjectError),
+}
+
+/// v3 §8.1 `project.json` root.
+///
+/// Arc-backed aggregate state is copied into value vectors here. Arc identity and sharing
+/// never appear in the persisted representation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectEnvelope {
+    schema_version: u32,
+    app_version: String,
+    project_id: ProjectId,
+    sample_rate: u32,
+    tempo_map: TempoMap,
+    time_signature: TimeSignatureEnvelope,
+    tracks: Vec<TrackEnvelope>,
+    mixer: MixerEnvelope,
+    pool: Vec<MediaAsset>,
+    project_revision: u64,
+}
+
+impl ProjectEnvelope {
+    /// v3 §8.1: snapshots a core project into the schema-versioned value envelope.
+    pub fn from_project(
+        project: &Project,
+        revision: ProjectRevision,
+        app_version: impl Into<String>,
+    ) -> Result<Self, SchemaError> {
+        if project.meta().schema_version() != SCHEMA_VERSION {
+            return Err(SchemaError::SchemaMismatch {
+                found: project.meta().schema_version(),
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let app_version = app_version.into();
+        if app_version.trim().is_empty() {
+            return Err(SchemaError::EmptyAppVersion);
+        }
+
+        let signature = project.meta().time_signature();
+        Ok(Self {
+            schema_version: SCHEMA_VERSION,
+            app_version,
+            project_id: project.meta().project_id(),
+            sample_rate: project.meta().sample_rate(),
+            tempo_map: project.meta().tempo_map().clone(),
+            time_signature: TimeSignatureEnvelope {
+                numerator: signature.numerator(),
+                denominator: signature.denominator(),
+            },
+            tracks: project.tracks().iter().map(TrackEnvelope::from).collect(),
+            mixer: MixerEnvelope {
+                master_track: project.mixer().master_track(),
+            },
+            pool: project.pool().to_vec(),
+            project_revision: revision.get(),
+        })
+    }
+
+    /// Returns the schema version stored at the JSON root.
+    pub const fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Returns the application version that wrote the document.
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    /// Returns the committed project revision stored with this snapshot.
+    pub const fn project_revision(&self) -> ProjectRevision {
+        ProjectRevision::new(self.project_revision)
+    }
+
+    /// v3 §8.1: reconstructs validated core state and fresh Arc ownership.
+    pub fn into_loaded(self) -> Result<LoadedProject, SchemaError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(SchemaError::SchemaMismatch {
+                found: self.schema_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if self.app_version.trim().is_empty() {
+            return Err(SchemaError::EmptyAppVersion);
+        }
+
+        let time_signature = TimeSignature::new(
+            self.time_signature.numerator,
+            self.time_signature.denominator,
+        )?;
+        let meta = ProjectMeta::new(
+            self.schema_version,
+            self.project_id,
+            self.sample_rate,
+            self.tempo_map,
+            time_signature,
+        )?;
+        let tracks = self
+            .tracks
+            .into_iter()
+            .map(TrackEnvelope::into_track)
+            .collect();
+        let project = Project::new(
+            meta,
+            tracks,
+            MixerState::new(self.mixer.master_track),
+            self.pool,
+        )?;
+
+        Ok(LoadedProject {
+            project,
+            revision: ProjectRevision::new(self.project_revision),
+            app_version: self.app_version,
+        })
+    }
+}
+
+/// v3 §8.1 loaded project snapshot and its persisted metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedProject {
+    project: Project,
+    revision: ProjectRevision,
+    app_version: String,
+}
+
+impl LoadedProject {
+    /// Returns the reconstructed core project.
+    pub const fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Returns the persisted committed revision.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.revision
+    }
+
+    /// Returns the application version that wrote the selected snapshot.
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    /// Consumes the load result and returns the reconstructed core project.
+    pub fn into_project(self) -> Project {
+        self.project
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TimeSignatureEnvelope {
+    numerator: u8,
+    denominator: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct MixerEnvelope {
+    master_track: Option<TrackId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TrackEnvelope {
+    id: TrackId,
+    kind: TrackKind,
+    name: String,
+    clips: Vec<Clip>,
+    chain: Vec<EffectInstance>,
+    automation: Vec<AutomationLane>,
+    volume: Db,
+    pan: Pan,
+    mute: bool,
+    solo: bool,
+}
+
+impl From<&Track> for TrackEnvelope {
+    fn from(track: &Track) -> Self {
+        Self {
+            id: track.id(),
+            kind: track.kind(),
+            name: track.name().to_owned(),
+            clips: track.clips().to_vec(),
+            chain: track.chain().to_vec(),
+            automation: track.automation().to_vec(),
+            volume: track.volume(),
+            pan: track.pan(),
+            mute: track.mute(),
+            solo: track.solo(),
+        }
+    }
+}
+
+impl TrackEnvelope {
+    fn into_track(self) -> Track {
+        Track::from_parts(
+            self.id,
+            self.kind,
+            self.name,
+            self.clips,
+            self.chain,
+            self.automation,
+            TrackMixState {
+                volume: self.volume,
+                pan: self.pan,
+                mute: self.mute,
+                solo: self.solo,
+            },
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct SchemaProbe {
+    schema_version: u32,
+}
+
+pub(crate) fn encode(envelope: &ProjectEnvelope) -> Result<Vec<u8>, SchemaError> {
+    // Production parsing enables serde_json's `float_roundtrip` feature. This preserves
+    // the exact f64 bits for BPM, gain, pan, and stretch-rate values found in report 0001.
+    let mut bytes = serde_json::to_vec_pretty(envelope)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<LoadedProject, SchemaError> {
+    let probe: SchemaProbe = serde_json::from_slice(bytes)?;
+    if probe.schema_version != SCHEMA_VERSION {
+        return Err(SchemaError::SchemaMismatch {
+            found: probe.schema_version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    serde_json::from_slice::<ProjectEnvelope>(bytes)?.into_loaded()
+}

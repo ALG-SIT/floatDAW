@@ -1,0 +1,155 @@
+//! v3 §3.4 shared history records and snapshot-based undo state.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Command, Project, StructuredDiff};
+
+/// v3 §3.4: stable monotonic identifier for one in-memory history entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HistoryEntryId(u64);
+
+impl HistoryEntryId {
+    /// Creates an identifier from a CommandBus-owned sequence number.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying sequence number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// v3 §3.4: externally supplied timestamp value.
+///
+/// Float Core does not read a clock. Callers choose the epoch and unit and must use
+/// one convention consistently when persisting or displaying entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Timestamp(i64);
+
+impl Timestamp {
+    /// Wraps an externally obtained timestamp.
+    pub const fn new(value: i64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the caller-defined timestamp value.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// v3 §3.4: human and AI operations share the same history representation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Actor {
+    /// A human-originated UI or control operation.
+    User,
+    /// An AI-originated operation for one external session.
+    AI {
+        /// Stable session identifier supplied by the caller.
+        session_id: String,
+    },
+}
+
+/// v3 §3.4: cheap immutable project snapshot reference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotRef(Project);
+
+impl SnapshotRef {
+    /// Captures an already structurally shared project snapshot.
+    pub fn new(project: Project) -> Self {
+        Self(project)
+    }
+
+    /// Returns the immutable captured project.
+    pub const fn project(&self) -> &Project {
+        &self.0
+    }
+}
+
+/// v3 §3.4: undo representation selected at commit time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UndoStrategy {
+    /// Cheap exact inverse commands for a future optimization path.
+    InverseCommands(Vec<Command>),
+    /// Phase 0 default: exact structurally shared before/after snapshots.
+    Snapshot {
+        /// Project immediately before the commit.
+        before: SnapshotRef,
+        /// Project immediately after the commit.
+        after: SnapshotRef,
+    },
+}
+
+/// v3 §3.4: one committed human or AI editing transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    id: HistoryEntryId,
+    actor: Actor,
+    label: String,
+    forward_commands: Vec<Command>,
+    structured_diff: StructuredDiff,
+    undo_strategy: UndoStrategy,
+    timestamp: Timestamp,
+}
+
+impl HistoryEntry {
+    /// Constructs one CommandBus-owned history entry.
+    pub(crate) fn new(
+        id: HistoryEntryId,
+        actor: Actor,
+        label: String,
+        forward_commands: Vec<Command>,
+        structured_diff: StructuredDiff,
+        undo_strategy: UndoStrategy,
+        timestamp: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            actor,
+            label,
+            forward_commands,
+            structured_diff,
+            undo_strategy,
+            timestamp,
+        }
+    }
+
+    /// Returns the monotonic entry identifier.
+    pub const fn id(&self) -> HistoryEntryId {
+        self.id
+    }
+
+    /// Returns the operation actor.
+    pub const fn actor(&self) -> &Actor {
+        &self.actor
+    }
+
+    /// Returns the user-facing batch label.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Returns the committed forward commands.
+    pub fn forward_commands(&self) -> &[Command] {
+        &self.forward_commands
+    }
+
+    /// Returns the structured explanation and permission diff.
+    pub const fn structured_diff(&self) -> &StructuredDiff {
+        &self.structured_diff
+    }
+
+    /// Returns the selected undo strategy.
+    pub const fn undo_strategy(&self) -> &UndoStrategy {
+        &self.undo_strategy
+    }
+
+    /// Returns the externally supplied timestamp.
+    pub const fn timestamp(&self) -> Timestamp {
+        self.timestamp
+    }
+}

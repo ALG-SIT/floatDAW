@@ -1,0 +1,437 @@
+//! Integer timeline domains and tempo-map conversion.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use thiserror::Error;
+
+/// v3.2 §1.2: musical ticks per quarter note.
+pub const TICKS_PER_QUARTER: i64 = 960_000;
+
+/// Errors raised while constructing or editing the v3.2 §1 time model.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum TimeModelError {
+    /// A timeline value was negative.
+    #[error("{kind} must be non-negative, got {value}")]
+    NegativeTime {
+        /// Name of the rejected time type.
+        kind: &'static str,
+        /// Rejected raw value.
+        value: i64,
+    },
+    /// Integer timeline arithmetic overflowed.
+    #[error("{kind} arithmetic overflow")]
+    ArithmeticOverflow {
+        /// Name of the time type that overflowed.
+        kind: &'static str,
+    },
+    /// A sample rate of zero was supplied.
+    #[error("sample rate must be greater than zero")]
+    ZeroSampleRate,
+    /// A tempo value was non-finite or not positive.
+    #[error("tempo must be finite and greater than zero, got {0}")]
+    InvalidTempo(f64),
+    /// A tempo map contained no segments.
+    #[error("tempo map must contain at least one segment")]
+    EmptyTempoMap,
+    /// The first segment did not anchor both domains at zero.
+    #[error("tempo map must start at beat 0 and sample 0")]
+    TempoMapMustStartAtZero,
+    /// Segment beat anchors were not strictly increasing.
+    #[error("tempo segment {index} does not have a strictly increasing beat anchor")]
+    BeatSegmentsNotOrdered {
+        /// Index of the invalid segment.
+        index: usize,
+    },
+    /// Segment sample anchors moved backwards.
+    #[error("tempo segment {index} moves backwards in sample time")]
+    SampleSegmentsNotOrdered {
+        /// Index of the invalid segment.
+        index: usize,
+    },
+    /// A segment sample anchor was inconsistent with the preceding segment.
+    #[error(
+        "tempo segment {index} has sample anchor {actual}, expected {expected} from the prior segment"
+    )]
+    DiscontinuousSampleAnchor {
+        /// Index of the invalid segment.
+        index: usize,
+        /// Sample anchor implied by the preceding segment.
+        expected: i64,
+        /// Supplied sample anchor.
+        actual: i64,
+    },
+}
+
+/// v3.2 §1.2: non-negative musical time at `TICKS_PER_QUARTER` resolution.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct BeatTick(i64);
+
+impl BeatTick {
+    /// The timeline origin.
+    pub const ZERO: Self = Self(0);
+
+    /// Constructs a validated musical time.
+    pub const fn new(value: i64) -> Result<Self, TimeModelError> {
+        if value < 0 {
+            return Err(TimeModelError::NegativeTime {
+                kind: "BeatTick",
+                value,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the integer tick value.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Re-validates this value at an API boundary.
+    pub const fn validate(self) -> Result<(), TimeModelError> {
+        if self.0 < 0 {
+            return Err(TimeModelError::NegativeTime {
+                kind: "BeatTick",
+                value: self.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds a signed tick delta without permitting a negative result.
+    pub const fn checked_add(self, delta: i64) -> Result<Self, TimeModelError> {
+        match self.0.checked_add(delta) {
+            Some(value) => Self::new(value),
+            None => Err(TimeModelError::ArithmeticOverflow { kind: "BeatTick" }),
+        }
+    }
+}
+
+impl TryFrom<i64> for BeatTick {
+    type Error = TimeModelError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<BeatTick> for i64 {
+    fn from(value: BeatTick) -> Self {
+        value.get()
+    }
+}
+
+/// v3.2 §1.2: non-negative absolute sample position at the project sample rate.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(try_from = "i64", into = "i64")]
+pub struct SampleTime(i64);
+
+impl SampleTime {
+    /// The timeline origin.
+    pub const ZERO: Self = Self(0);
+
+    /// Constructs a validated absolute sample position.
+    pub const fn new(value: i64) -> Result<Self, TimeModelError> {
+        if value < 0 {
+            return Err(TimeModelError::NegativeTime {
+                kind: "SampleTime",
+                value,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the integer sample position.
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// Re-validates this value at an API boundary.
+    pub const fn validate(self) -> Result<(), TimeModelError> {
+        if self.0 < 0 {
+            return Err(TimeModelError::NegativeTime {
+                kind: "SampleTime",
+                value: self.0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Adds a signed sample delta without permitting a negative result.
+    pub const fn checked_add(self, delta: i64) -> Result<Self, TimeModelError> {
+        match self.0.checked_add(delta) {
+            Some(value) => Self::new(value),
+            None => Err(TimeModelError::ArithmeticOverflow { kind: "SampleTime" }),
+        }
+    }
+}
+
+impl TryFrom<i64> for SampleTime {
+    type Error = TimeModelError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SampleTime> for i64 {
+    fn from(value: SampleTime) -> Self {
+        value.get()
+    }
+}
+
+/// v3.1 A.2: supported tempo interpolation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TempoCurve {
+    /// Constant BPM until the next segment.
+    #[default]
+    Constant,
+}
+
+/// v3.1 A.2 / v3.2 §1.4: one anchored section of a tempo map.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TempoSegment {
+    start_beat: BeatTick,
+    start_sample: SampleTime,
+    bpm: f64,
+    curve: TempoCurve,
+}
+
+impl TempoSegment {
+    /// Creates a constant-tempo segment with explicit beat and sample anchors.
+    pub fn new(
+        start_beat: BeatTick,
+        start_sample: SampleTime,
+        bpm: f64,
+    ) -> Result<Self, TimeModelError> {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return Err(TimeModelError::InvalidTempo(bpm));
+        }
+        Ok(Self {
+            start_beat,
+            start_sample,
+            bpm,
+            curve: TempoCurve::Constant,
+        })
+    }
+
+    /// Returns the segment's musical anchor.
+    pub const fn start_beat(&self) -> BeatTick {
+        self.start_beat
+    }
+
+    /// Returns the persisted absolute sample anchor.
+    pub const fn start_sample(&self) -> SampleTime {
+        self.start_sample
+    }
+
+    /// Returns the constant tempo in beats per minute.
+    pub const fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    /// Returns the interpolation mode.
+    pub const fn curve(&self) -> TempoCurve {
+        self.curve
+    }
+}
+
+#[derive(Deserialize)]
+struct TempoSegmentRepr {
+    start_beat: BeatTick,
+    start_sample: SampleTime,
+    bpm: f64,
+    curve: TempoCurve,
+}
+
+impl<'de> Deserialize<'de> for TempoSegment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = TempoSegmentRepr::deserialize(deserializer)?;
+        if repr.curve != TempoCurve::Constant {
+            return Err(serde::de::Error::custom("unsupported tempo curve"));
+        }
+        Self::new(repr.start_beat, repr.start_sample, repr.bpm).map_err(serde::de::Error::custom)
+    }
+}
+
+/// v3.1 A.2 / v3.2 §1.4: ordered tempo segments for one project sample rate.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TempoMap {
+    sample_rate: u32,
+    segments: Vec<TempoSegment>,
+}
+
+impl TempoMap {
+    /// Creates and validates an anchored tempo map.
+    pub fn new(sample_rate: u32, segments: Vec<TempoSegment>) -> Result<Self, TimeModelError> {
+        if sample_rate == 0 {
+            return Err(TimeModelError::ZeroSampleRate);
+        }
+        let Some(first) = segments.first() else {
+            return Err(TimeModelError::EmptyTempoMap);
+        };
+        if first.start_beat != BeatTick::ZERO || first.start_sample != SampleTime::ZERO {
+            return Err(TimeModelError::TempoMapMustStartAtZero);
+        }
+
+        for (index, pair) in segments.windows(2).enumerate() {
+            let previous = &pair[0];
+            let current = &pair[1];
+            let current_index = index + 1;
+            if current.start_beat <= previous.start_beat {
+                return Err(TimeModelError::BeatSegmentsNotOrdered {
+                    index: current_index,
+                });
+            }
+            if current.start_sample < previous.start_sample {
+                return Err(TimeModelError::SampleSegmentsNotOrdered {
+                    index: current_index,
+                });
+            }
+            let delta_ticks = current.start_beat.get() - previous.start_beat.get();
+            let expected = previous.start_sample.get().saturating_add(round_to_i64(
+                delta_ticks as f64 * samples_per_tick(sample_rate, previous.bpm),
+            ));
+            if current.start_sample.get() != expected {
+                return Err(TimeModelError::DiscontinuousSampleAnchor {
+                    index: current_index,
+                    expected,
+                    actual: current.start_sample.get(),
+                });
+            }
+        }
+
+        Ok(Self {
+            sample_rate,
+            segments,
+        })
+    }
+
+    /// Creates a one-segment constant-tempo map.
+    pub fn constant(sample_rate: u32, bpm: f64) -> Result<Self, TimeModelError> {
+        Self::new(
+            sample_rate,
+            vec![TempoSegment::new(BeatTick::ZERO, SampleTime::ZERO, bpm)?],
+        )
+    }
+
+    /// Returns the project sample rate.
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Returns the anchored segments in ascending beat order.
+    pub fn segments(&self) -> &[TempoSegment] {
+        &self.segments
+    }
+
+    /// v3.1 A.2 / v3.2 §1.4: resolves musical time to an absolute sample.
+    ///
+    /// This Rust implementation is the sole canonical beat-to-sample conversion.
+    /// UI, Tool API, persistence, and foreign-language code must consume converted
+    /// values instead of porting this formula.
+    pub fn beat_to_sample(&self, beat: BeatTick) -> SampleTime {
+        let segment = self.segment_containing_beat(beat);
+        let delta_ticks = beat.get() - segment.start_beat.get();
+        let offset =
+            round_to_i64(delta_ticks as f64 * samples_per_tick(self.sample_rate, segment.bpm));
+        SampleTime(segment.start_sample.get().saturating_add(offset))
+    }
+
+    /// v3.1 A.2 / v3.2 §1.4: quantizes an absolute sample to the nearest tick.
+    ///
+    /// This Rust implementation is the sole canonical sample-to-beat conversion.
+    /// Rounding is round-half-away-from-zero through `f64::round`.
+    pub fn sample_to_beat(&self, sample: SampleTime) -> BeatTick {
+        let segment = self.segment_containing_sample(sample);
+        let delta_samples = sample.get() - segment.start_sample.get();
+        let ticks_per_sample = 1.0 / samples_per_tick(self.sample_rate, segment.bpm);
+        let offset = round_to_i64(delta_samples as f64 * ticks_per_sample);
+        BeatTick(segment.start_beat.get().saturating_add(offset))
+    }
+
+    fn segment_containing_beat(&self, beat: BeatTick) -> &TempoSegment {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.start_beat <= beat)
+            .saturating_sub(1);
+        &self.segments[index]
+    }
+
+    fn segment_containing_sample(&self, sample: SampleTime) -> &TempoSegment {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.start_sample <= sample)
+            .saturating_sub(1);
+        &self.segments[index]
+    }
+}
+
+#[derive(Deserialize)]
+struct TempoMapRepr {
+    sample_rate: u32,
+    segments: Vec<TempoSegment>,
+}
+
+impl<'de> Deserialize<'de> for TempoMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = TempoMapRepr::deserialize(deserializer)?;
+        Self::new(repr.sample_rate, repr.segments).map_err(serde::de::Error::custom)
+    }
+}
+
+fn samples_per_tick(sample_rate: u32, bpm: f64) -> f64 {
+    (f64::from(sample_rate) * 60.0) / (bpm * TICKS_PER_QUARTER as f64)
+}
+
+fn round_to_i64(value: f64) -> i64 {
+    value.round() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beat_to_sample_rounds_positive_half_away_from_zero() {
+        let map = TempoMap::constant(48_000, 6.0).unwrap();
+        assert_eq!(map.beat_to_sample(BeatTick::new(1).unwrap()).get(), 1);
+        assert_eq!(map.beat_to_sample(BeatTick::new(3).unwrap()).get(), 2);
+    }
+
+    #[test]
+    fn sample_to_beat_rounds_positive_half_away_from_zero() {
+        let map = TempoMap::constant(48_000, 1.5).unwrap();
+        assert_eq!(map.sample_to_beat(SampleTime::new(1).unwrap()).get(), 1);
+        assert_eq!(map.sample_to_beat(SampleTime::new(3).unwrap()).get(), 2);
+    }
+
+    #[test]
+    fn segment_anchor_contains_rounding_error() {
+        let first = TempoSegment::new(BeatTick::ZERO, SampleTime::ZERO, 123.0).unwrap();
+        let boundary_beat = BeatTick::new(960_000).unwrap();
+        let first_map = TempoMap::new(48_000, vec![first.clone()]).unwrap();
+        let boundary_sample = first_map.beat_to_sample(boundary_beat);
+        let second = TempoSegment::new(boundary_beat, boundary_sample, 97.0).unwrap();
+        let map = TempoMap::new(48_000, vec![first, second]).unwrap();
+
+        assert_eq!(map.beat_to_sample(boundary_beat), boundary_sample);
+        assert_eq!(map.sample_to_beat(boundary_sample), boundary_beat);
+    }
+
+    #[test]
+    fn serde_rejects_negative_time() {
+        assert!(serde_json::from_str::<BeatTick>("-1").is_err());
+        assert!(serde_json::from_str::<SampleTime>("-1").is_err());
+    }
+}

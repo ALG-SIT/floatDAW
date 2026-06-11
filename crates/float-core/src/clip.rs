@@ -1,0 +1,512 @@
+//! v3.3 clip placement, extent, source content, fade, and timebase conversion.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::time::{BeatTick, SampleTime, TempoMap, TimeModelError};
+
+/// Errors raised while constructing or editing the v3.3 clip model.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum ClipModelError {
+    /// Timeline arithmetic or validation failed.
+    #[error(transparent)]
+    Time(#[from] TimeModelError),
+    /// A sample-domain duration was negative.
+    #[error("{field} must be non-negative, got {value}")]
+    NegativeDuration {
+        /// Name of the rejected duration field.
+        field: &'static str,
+        /// Rejected raw value.
+        value: i64,
+    },
+    /// A floating-point value was non-finite.
+    #[error("{field} must be finite, got {value}")]
+    NonFiniteValue {
+        /// Name of the rejected field.
+        field: &'static str,
+        /// Rejected value.
+        value: f64,
+    },
+    /// A playback-rate value was not positive.
+    #[error("stretch rate must be greater than zero, got {0}")]
+    InvalidStretchRate(f64),
+    /// A sample nudge was requested for a musical placement.
+    #[error("sample nudge requires an absolute clip placement")]
+    SampleNudgeRequiresAbsolutePlacement,
+}
+
+/// v3.3 §1.2: stable opaque identifier for a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ClipId(Uuid);
+
+impl ClipId {
+    /// Creates an ID from an already allocated UUID.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// v3.3 §1.2: stable opaque identifier for source media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MediaId(Uuid);
+
+impl MediaId {
+    /// Creates an ID from an already allocated UUID.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// v3.3 §1.2: clip gain in decibels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Db(f64);
+
+impl Db {
+    /// Unity gain.
+    pub const UNITY: Self = Self(0.0);
+
+    /// Constructs a finite decibel value.
+    pub fn new(value: f64) -> Result<Self, ClipModelError> {
+        if !value.is_finite() {
+            return Err(ClipModelError::NonFiniteValue {
+                field: "gain",
+                value,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the decibel value.
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for Db {
+    type Error = ClipModelError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<Db> for f64 {
+    fn from(value: Db) -> Self {
+        value.get()
+    }
+}
+
+/// v3.3 §1.1: derived timeline behavior for a clip placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeBase {
+    /// Position follows the musical grid when tempo changes.
+    Musical,
+    /// Position remains fixed at an absolute sample.
+    AbsoluteSample,
+}
+
+/// v3.3 §1.1: a clip start whose representation cannot contradict its timebase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipPlacement {
+    /// A musical-grid-relative start.
+    Musical {
+        /// Start tick on the project timeline.
+        start: BeatTick,
+    },
+    /// A sample-accurate absolute start.
+    Absolute {
+        /// Start sample on the project timeline.
+        start: SampleTime,
+    },
+}
+
+impl ClipPlacement {
+    /// v3.3 §1.1: derives the timebase; it is never persisted as a separate field.
+    pub const fn timebase(self) -> TimeBase {
+        match self {
+            Self::Musical { .. } => TimeBase::Musical,
+            Self::Absolute { .. } => TimeBase::AbsoluteSample,
+        }
+    }
+
+    /// v3.3 §1.1: resolves this placement through the canonical Rust tempo map.
+    pub fn resolve_to_sample(self, tempo_map: &TempoMap) -> SampleTime {
+        match self {
+            Self::Musical { start } => tempo_map.beat_to_sample(start),
+            Self::Absolute { start } => start,
+        }
+    }
+
+    /// v3.2 §1.5: nudges an absolute placement by an integer sample delta.
+    pub fn nudge_samples(&mut self, delta: i64) -> Result<(), ClipModelError> {
+        let Self::Absolute { start } = self else {
+            return Err(ClipModelError::SampleNudgeRequiresAbsolutePlacement);
+        };
+        *start = start.checked_add(delta)?;
+        Ok(())
+    }
+}
+
+/// v3.3 §1.2: a timeline duration independent from source duration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipExtent {
+    /// Duration follows musical time.
+    Musical {
+        /// Length in musical ticks.
+        len: BeatTick,
+    },
+    /// Duration remains fixed in samples.
+    Samples {
+        /// Length in timeline samples.
+        len: i64,
+    },
+}
+
+impl ClipExtent {
+    /// Creates a validated sample-domain timeline extent.
+    pub fn samples(len: i64) -> Result<Self, ClipModelError> {
+        validate_duration("clip extent", len)?;
+        Ok(Self::Samples { len })
+    }
+
+    /// Validates sample-domain lengths contained by this extent.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        match self {
+            Self::Musical { len } => len.validate().map_err(Into::into),
+            Self::Samples { len } => validate_duration("clip extent", len),
+        }
+    }
+}
+
+/// v3.3 §3: duration value shared by fades and future range-bearing models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum DurationValue {
+    /// Length in musical ticks.
+    Musical(BeatTick),
+    /// Length in samples.
+    Samples(i64),
+}
+
+impl DurationValue {
+    /// Creates a validated sample-domain duration.
+    pub fn samples(len: i64) -> Result<Self, ClipModelError> {
+        validate_duration("duration", len)?;
+        Ok(Self::Samples(len))
+    }
+
+    /// Validates sample-domain lengths contained by this duration.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        match self {
+            Self::Musical(len) => len.validate().map_err(Into::into),
+            Self::Samples(len) => validate_duration("duration", len),
+        }
+    }
+}
+
+/// v3.3 §3: supported fade shapes for persisted clip fades.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FadeCurve {
+    /// Linear amplitude interpolation.
+    #[default]
+    Linear,
+    /// Equal-power interpolation suitable for overlap-style fades.
+    EqualPower,
+}
+
+/// v3.3 §3: one clip-edge fade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fade {
+    /// Fade duration in its explicit domain.
+    pub len: DurationValue,
+    /// Fade interpolation shape.
+    pub curve: FadeCurve,
+}
+
+impl Fade {
+    /// Creates and validates a fade.
+    pub fn new(len: DurationValue, curve: FadeCurve) -> Result<Self, ClipModelError> {
+        len.validate()?;
+        Ok(Self { len, curve })
+    }
+
+    /// Validates the fade duration.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        self.len.validate()
+    }
+}
+
+/// v3.3 §3: optional fades at both clip edges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFades {
+    /// Optional fade from silence at the clip start.
+    pub fade_in: Option<Fade>,
+    /// Optional fade to silence at the clip end.
+    pub fade_out: Option<Fade>,
+}
+
+impl ClipFades {
+    /// Validates both optional fades.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        if let Some(fade) = self.fade_in {
+            fade.validate()?;
+        }
+        if let Some(fade) = self.fade_out {
+            fade.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// v3.3 §1.2: relationship between source duration and timeline duration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum StretchMode {
+    /// Source plays at its native rate.
+    None,
+    /// Source plays at an explicit positive rate multiplier.
+    Rate(f64),
+    /// Source is stretched to a musical timeline extent.
+    FitMusicalLength,
+}
+
+impl StretchMode {
+    /// Creates a validated explicit playback-rate mode.
+    pub fn rate(value: f64) -> Result<Self, ClipModelError> {
+        let mode = Self::Rate(value);
+        mode.validate()?;
+        Ok(mode)
+    }
+
+    /// Validates finite, positive explicit playback rates.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        if let Self::Rate(rate) = self {
+            if !rate.is_finite() {
+                return Err(ClipModelError::NonFiniteValue {
+                    field: "stretch rate",
+                    value: rate,
+                });
+            }
+            if rate <= 0.0 {
+                return Err(ClipModelError::InvalidStretchRate(rate));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// v3.3 §1.2: sample-domain source reference for audio content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioClipContent {
+    /// Referenced media asset.
+    pub media_id: MediaId,
+    /// Source offset in media/proxy samples, never musical time.
+    pub source_start: SampleTime,
+    /// Source length in media/proxy samples, independent from timeline extent.
+    pub source_len: i64,
+    /// Explicit source-to-timeline stretch behavior.
+    pub stretch: StretchMode,
+}
+
+impl AudioClipContent {
+    /// Creates and validates sample-domain audio source content.
+    pub fn new(
+        media_id: MediaId,
+        source_start: SampleTime,
+        source_len: i64,
+        stretch: StretchMode,
+    ) -> Result<Self, ClipModelError> {
+        let content = Self {
+            media_id,
+            source_start,
+            source_len,
+            stretch,
+        };
+        content.validate()?;
+        Ok(content)
+    }
+
+    /// Validates source length and stretch settings.
+    pub fn validate(&self) -> Result<(), ClipModelError> {
+        self.source_start.validate()?;
+        validate_duration("audio source length", self.source_len)?;
+        self.stretch.validate()
+    }
+}
+
+/// v3.3 §1.2: one clip-local MIDI note in musical time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    /// Note-on position relative to the MIDI content.
+    pub start: BeatTick,
+    /// Note duration in musical ticks.
+    pub len: BeatTick,
+    /// MIDI key number.
+    pub key: u8,
+    /// MIDI note-on velocity.
+    pub velocity: u8,
+}
+
+/// v3.3 §1.2: clip-local MIDI content whose times are all musical.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiClipContent {
+    /// Clip-local musical notes.
+    pub notes: Vec<Note>,
+    /// Musical offset into the MIDI content.
+    pub local_start: BeatTick,
+    /// Musical length of the MIDI content.
+    pub local_len: BeatTick,
+}
+
+/// v3.3 §1.2: source content separated from timeline placement and extent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ClipContent {
+    /// Audio media whose source range is always sample-domain.
+    Audio(AudioClipContent),
+    /// MIDI data whose local events are musical-domain.
+    Midi(MidiClipContent),
+}
+
+impl ClipContent {
+    /// Validates content-specific invariants.
+    pub fn validate(&self) -> Result<(), ClipModelError> {
+        match self {
+            Self::Audio(audio) => audio.validate(),
+            Self::Midi(midi) => {
+                midi.local_start.validate()?;
+                midi.local_len.validate()?;
+                for note in &midi.notes {
+                    note.start.validate()?;
+                    note.len.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// v3.3 §1.2: complete clip model with timeline and source domains kept separate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clip {
+    /// Stable clip identifier.
+    pub id: ClipId,
+    /// Timeline start and its type-safe timebase.
+    pub placement: ClipPlacement,
+    /// Timeline duration, independent from source duration.
+    pub extent: ClipExtent,
+    /// Audio or MIDI source content.
+    pub content: ClipContent,
+    /// Optional edge fades with explicit duration domains.
+    pub fades: ClipFades,
+    /// Clip gain in decibels.
+    pub gain: Db,
+}
+
+impl Clip {
+    /// Creates a validated clip.
+    pub fn new(
+        id: ClipId,
+        placement: ClipPlacement,
+        extent: ClipExtent,
+        content: ClipContent,
+        fades: ClipFades,
+        gain: Db,
+    ) -> Result<Self, ClipModelError> {
+        let clip = Self {
+            id,
+            placement,
+            extent,
+            content,
+            fades,
+            gain,
+        };
+        clip.validate()?;
+        Ok(clip)
+    }
+
+    /// Validates all duration, source, fade, and gain invariants.
+    pub fn validate(&self) -> Result<(), ClipModelError> {
+        self.extent.validate()?;
+        self.content.validate()?;
+        self.fades.validate()?;
+        Db::new(self.gain.get())?;
+        Ok(())
+    }
+}
+
+/// v3.3 §2: structured result of changing one clip's placement timebase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetClipTimebaseDiff {
+    /// Clip that was changed.
+    pub clip: ClipId,
+    /// Placement before conversion.
+    pub old_placement: ClipPlacement,
+    /// Placement after conversion.
+    pub new_placement: ClipPlacement,
+    /// For Absolute→Musical, `old_sample - new_resolved_sample`; otherwise zero.
+    pub quantize_error_samples: i64,
+}
+
+/// v3.3 §2: changes a clip timebase and returns the exact placement diff.
+///
+/// Musical→Absolute preserves the resolved sample exactly. Absolute→Musical
+/// quantizes to the nearest tick. Its residual convention guarantees:
+/// `original_sample == new_placement.resolve_to_sample(map) + quantize_error_samples`.
+pub fn set_clip_timebase(
+    clip: &mut Clip,
+    target: TimeBase,
+    tempo_map: &TempoMap,
+) -> SetClipTimebaseDiff {
+    let old_placement = clip.placement;
+    let new_placement = match (old_placement, target) {
+        (ClipPlacement::Musical { .. }, TimeBase::Musical)
+        | (ClipPlacement::Absolute { .. }, TimeBase::AbsoluteSample) => old_placement,
+        (ClipPlacement::Musical { start }, TimeBase::AbsoluteSample) => ClipPlacement::Absolute {
+            start: tempo_map.beat_to_sample(start),
+        },
+        (ClipPlacement::Absolute { start }, TimeBase::Musical) => ClipPlacement::Musical {
+            start: tempo_map.sample_to_beat(start),
+        },
+    };
+
+    let quantize_error_samples = match (old_placement, new_placement) {
+        (ClipPlacement::Absolute { start: old }, ClipPlacement::Musical { .. }) => {
+            old.get() - new_placement.resolve_to_sample(tempo_map).get()
+        }
+        _ => 0,
+    };
+
+    clip.placement = new_placement;
+    SetClipTimebaseDiff {
+        clip: clip.id,
+        old_placement,
+        new_placement,
+        quantize_error_samples,
+    }
+}
+
+fn validate_duration(field: &'static str, value: i64) -> Result<(), ClipModelError> {
+    if value < 0 {
+        return Err(ClipModelError::NegativeDuration { field, value });
+    }
+    Ok(())
+}

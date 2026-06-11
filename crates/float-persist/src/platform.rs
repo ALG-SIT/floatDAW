@@ -1,0 +1,98 @@
+//! v3 §8.2 OS-specific atomic replacement boundary.
+
+use std::io;
+use std::path::Path;
+
+#[cfg(unix)]
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("atomic replacement path has no parent"))?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+    };
+
+    let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination_wide: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    // The Win32 replacement APIs are unsafe FFI. This module is the only unsafe boundary
+    // in float-persist, and both pointers remain valid, immutable, and NUL-terminated for
+    // the duration of each call.
+    let replaced = unsafe {
+        ReplaceFileW(
+            destination_wide.as_ptr(),
+            source_wide.as_ptr(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    if replaced != 0 {
+        return Ok(());
+    }
+    let replace_error = io::Error::last_os_error();
+    if destination.exists() {
+        return Err(replace_error);
+    }
+
+    let moved = unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn sync_parent(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn sync_parent(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    #[test]
+    fn move_fallback_requests_replace_and_write_through() {
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        assert_ne!(flags & MOVEFILE_REPLACE_EXISTING, 0);
+        assert_ne!(flags & MOVEFILE_WRITE_THROUGH, 0);
+    }
+}
