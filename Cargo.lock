@@ -993,6 +993,7 @@ dependencies = [
  "float-media",
  "float-tools",
  "hound",
+ "rubato",
  "serde",
  "serde_json",
  "tauri",

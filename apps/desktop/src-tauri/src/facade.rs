@@ -20,6 +20,17 @@ use uuid::Uuid;
 
 const MAX_UI_BATCH_SIZE: usize = 64;
 
+/// SR mode reported in the backend status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SrModeView {
+    /// Whether a rubato resampler is active between the engine and the device output.
+    pub is_resampled: bool,
+    /// Device output sample rate (may differ from project SR when resampled).
+    pub device_sr: u32,
+    /// Project timeline sample rate.
+    pub project_sr: u32,
+}
+
 /// Audio backend status exposed without CPAL types.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendStatusView {
@@ -29,6 +40,8 @@ pub struct BackendStatusView {
     pub detail: String,
     /// Recent structured backend events rendered as diagnostics.
     pub events: Vec<String>,
+    /// Sample rate negotiation result.
+    pub sr_mode: SrModeView,
 }
 
 /// Core-derived bar, beat, and tick position.
@@ -273,6 +286,29 @@ impl DesktopFacade {
             user_context(PermissionLevel::ExecuteSafe, false),
         )?;
         Ok(CommitView::from(result))
+    }
+
+    /// Returns binary waveform peak data: `bins × 8` bytes (min_f32_LE, max_f32_LE per bin).
+    pub fn query_peaks(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Result<Vec<u8>, DesktopError> {
+        self.service
+            .query_peaks(media_id, channel, start_frame, end_frame, bins)
+            .map_err(DesktopError::Service)?
+            .ok_or_else(|| {
+                DesktopError::Tool(
+                    float_tools::ToolError::new(
+                        float_tools::ToolErrorCode::NotFound,
+                        "Media asset not found or channel out of range.",
+                    )
+                    .with_detail("media_id", serde_json::json!(media_id)),
+                )
+            })
     }
 
     /// Atomically saves the current project and returns the saved revision.

@@ -75,6 +75,7 @@ pub fn run() {
             commands::subscribe_events,
             commands::import_media,
             commands::save_project,
+            commands::query_peaks,
             commands::transport_control,
             commands::list_drafts,
             commands::adopt_draft,
@@ -94,6 +95,7 @@ pub fn run() {
                 state: "starting".to_owned(),
                 detail: "Opening default audio output".to_owned(),
                 events: Vec::new(),
+                sr_mode: Default::default(),
             }));
             let audio = AudioHost::start(rt, sample_rate, Arc::clone(&backend));
             let drafts = DraftStore::default();
