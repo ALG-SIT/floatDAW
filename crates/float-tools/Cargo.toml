@@ -8,3 +8,18 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+float-core = { path = "../float-core" }
+float-engine = { path = "../float-engine" }
+float-media = { path = "../float-media" }
+float-persist = { path = "../float-persist" }
+rmcp = { version = "1.7.0", features = ["transport-io"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.52.3", features = ["io-std", "macros", "rt-multi-thread"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27"

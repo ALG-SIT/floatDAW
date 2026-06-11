@@ -6,7 +6,8 @@ use std::thread::{self, JoinHandle};
 
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
-    CommandError, CommandPolicy, CommitResult, MediaId, ProjectRevision, Timestamp,
+    CommandError, CommandPolicy, CommitResult, Draft, HistoryEntry, MediaId, Project,
+    ProjectRevision, Timestamp,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -40,6 +41,31 @@ pub enum EngineServiceError {
     /// Event validation or queueing failed.
     #[error(transparent)]
     Event(#[from] EventQueueError),
+}
+
+/// v3 §6.2 immutable state returned to read-only Tool API queries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineSnapshot {
+    project: Project,
+    revision: ProjectRevision,
+    history: Vec<HistoryEntry>,
+}
+
+impl EngineSnapshot {
+    /// Returns the current immutable project snapshot.
+    pub const fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Returns the current committed project revision.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.revision
+    }
+
+    /// Returns committed history entries in oldest-first order.
+    pub fn history(&self) -> &[HistoryEntry] {
+        &self.history
+    }
 }
 
 /// v3 §2 control/Service-side owner of project state and graph publication.
@@ -80,6 +106,15 @@ impl EngineService {
     /// Returns the current committed revision.
     pub const fn revision(&self) -> ProjectRevision {
         self.bus.revision()
+    }
+
+    /// Copies the structurally shared project and retained history for Tool API reads.
+    pub fn snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            project: self.bus.project().clone(),
+            revision: self.bus.revision(),
+            history: self.bus.history().to_vec(),
+        }
     }
 
     /// Returns runtime-only transport control.
@@ -123,6 +158,40 @@ impl EngineService {
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
         Ok(result)
+    }
+
+    /// Validates and compiles a proposal without committing project state.
+    pub fn propose_batch(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<Draft, EngineServiceError> {
+        if context.mode() != ApplyMode::Propose {
+            return Err(EngineServiceError::ExecuteContextRequired);
+        }
+        let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
+            unreachable!("propose context must return a draft");
+        };
+        self.compiler
+            .compile(draft.project(), &self.media, self.next_generation)?;
+        Ok(draft)
+    }
+
+    /// Applies a batch only while the Service-owned revision matches a draft base.
+    pub fn apply_batch_at_revision(
+        &mut self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        if self.bus.revision() != expected_revision {
+            return Err(CommandError::StaleDraft {
+                base: expected_revision.get(),
+                current: self.bus.revision().get(),
+            }
+            .into());
+        }
+        self.apply_batch(batch, context)
     }
 
     /// Imports a WAV, registers its `MediaAsset` through CommandBus, and retains its proxy.
@@ -209,8 +278,22 @@ pub enum EngineServiceThreadError {
 }
 
 enum ServiceRequest {
+    Snapshot {
+        response: mpsc::SyncSender<EngineSnapshot>,
+    },
+    Propose {
+        batch: Batch,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<Draft, EngineServiceError>>,
+    },
     Apply {
         batch: Batch,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
+    },
+    ApplyAtRevision {
+        batch: Batch,
+        expected_revision: ProjectRevision,
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
@@ -277,6 +360,36 @@ impl EngineServiceThread {
         self.transport.clone()
     }
 
+    /// Returns a structurally shared project/history snapshot from the Service thread.
+    pub fn snapshot(&self) -> Result<EngineSnapshot, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Snapshot { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Produces a compiled, uncommitted draft on the Service thread.
+    pub fn propose_batch(
+        &self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<Draft, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Propose {
+                batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
     /// Commits a batch and waits for graph publication on the Service thread.
     pub fn apply_batch(
         &self,
@@ -287,6 +400,27 @@ impl EngineServiceThread {
         self.requests
             .send(ServiceRequest::Apply {
                 batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Commits only if the Service revision still matches the proposal base revision.
+    pub fn apply_batch_at_revision(
+        &self,
+        batch: Batch,
+        expected_revision: ProjectRevision,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyAtRevision {
+                batch,
+                expected_revision,
                 context,
                 response,
             })
@@ -391,12 +525,34 @@ impl EngineServiceThread {
 fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<ServiceRequest>) {
     while let Ok(request) = requests.recv() {
         match request {
+            ServiceRequest::Snapshot { response } => {
+                let _ = response.send(service.snapshot());
+            }
+            ServiceRequest::Propose {
+                batch,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.propose_batch(batch, context));
+            }
             ServiceRequest::Apply {
                 batch,
                 context,
                 response,
             } => {
                 let _ = response.send(service.apply_batch(batch, context));
+            }
+            ServiceRequest::ApplyAtRevision {
+                batch,
+                expected_revision,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.apply_batch_at_revision(
+                    batch,
+                    expected_revision,
+                    context,
+                ));
             }
             ServiceRequest::Import {
                 importer,

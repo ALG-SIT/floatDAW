@@ -234,6 +234,16 @@ impl MediaImportService {
     }
 }
 
+/// v3 §10 / Phase 0: loads an existing project-owned WAV proxy into playback memory.
+pub fn load_wav_buffer(path: impl AsRef<Path>) -> Result<MediaBuffer, MediaError> {
+    let decoded = decode_wav(read(path.as_ref())?)?;
+    MediaBuffer::new(
+        Arc::<[f32]>::from(decoded.samples),
+        decoded.channels,
+        decoded.sample_rate,
+    )
+}
+
 struct DecodedAudio {
     samples: Vec<f32>,
     channels: u16,

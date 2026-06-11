@@ -1,3 +1,14 @@
-//! Placeholder for the Float DAW Tool API crate.
+//! v3 §6 and §11 Tool API plus the Phase 0 MCP stdio adapter.
 
+#![deny(missing_docs)]
 #![forbid(unsafe_code)]
+
+mod api;
+mod mcp;
+mod project;
+mod schema;
+
+pub use api::*;
+pub use mcp::*;
+pub use project::*;
+pub use schema::*;
