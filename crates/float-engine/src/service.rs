@@ -6,8 +6,8 @@ use std::thread::{self, JoinHandle};
 
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
-    CommandError, CommandPolicy, CommitResult, Draft, HistoryEntry, MediaId, Project,
-    ProjectRevision, Timestamp,
+    CommandError, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult, MediaId,
+    Project, ProjectRevision, Timestamp,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -49,6 +49,7 @@ pub struct EngineSnapshot {
     project: Project,
     revision: ProjectRevision,
     history: Vec<HistoryEntry>,
+    history_cursor: usize,
 }
 
 impl EngineSnapshot {
@@ -64,7 +65,17 @@ impl EngineSnapshot {
 
     /// Returns committed history entries in oldest-first order.
     pub fn history(&self) -> &[HistoryEntry] {
-        &self.history
+        &self.history[..self.history_cursor]
+    }
+
+    /// Returns whether one applied history entry can be undone.
+    pub const fn can_undo(&self) -> bool {
+        self.history_cursor > 0
+    }
+
+    /// Returns whether one retained history entry can be redone.
+    pub fn can_redo(&self) -> bool {
+        self.history_cursor < self.history.len()
     }
 }
 
@@ -114,6 +125,7 @@ impl EngineService {
             project: self.bus.project().clone(),
             revision: self.bus.revision(),
             history: self.bus.history().to_vec(),
+            history_cursor: self.bus.history_cursor(),
         }
     }
 
@@ -220,6 +232,58 @@ impl EngineService {
         Ok(imported)
     }
 
+    /// Registers imported playback media and commits its caller-built project batch atomically.
+    pub fn apply_imported_media(
+        &mut self,
+        imported: ImportedMedia,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        let media_id = imported.asset().id();
+        self.media.insert(media_id, imported.buffer().clone());
+        match self.apply_batch(batch, context) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.media.remove(&media_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Applies one snapshot undo only after the candidate graph compiles.
+    pub fn undo(
+        &mut self,
+        policy: &CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceError> {
+        let mut candidate = self.bus.clone();
+        let result = candidate.undo(policy, confirmed)?;
+        let graph =
+            self.compiler
+                .compile(candidate.project(), &self.media, self.next_generation)?;
+        self.bus = candidate;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(result)
+    }
+
+    /// Applies one snapshot redo only after the candidate graph compiles.
+    pub fn redo(
+        &mut self,
+        policy: &CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceError> {
+        let mut candidate = self.bus.clone();
+        let result = candidate.redo(policy, confirmed)?;
+        let graph =
+            self.compiler
+                .compile(candidate.project(), &self.media, self.next_generation)?;
+        self.bus = candidate;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(result)
+    }
+
     /// Adds or replaces one already loaded project-rate proxy before recompilation.
     pub fn register_playback_media(&mut self, media_id: MediaId, buffer: float_media::MediaBuffer) {
         self.media.insert(media_id, buffer);
@@ -303,6 +367,22 @@ enum ServiceRequest {
         media_id: MediaId,
         context: ApplyContext,
         response: mpsc::SyncSender<Result<ImportedMedia, EngineServiceError>>,
+    },
+    ApplyImported {
+        imported: ImportedMedia,
+        batch: Batch,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
+    },
+    Undo {
+        policy: CommandPolicy,
+        confirmed: bool,
+        response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
+    },
+    Redo {
+        policy: CommandPolicy,
+        confirmed: bool,
+        response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
     },
     SendEvent {
         block_frames: u32,
@@ -453,6 +533,65 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Registers imported media and commits one prevalidated project batch.
+    pub fn apply_imported_media(
+        &self,
+        imported: ImportedMedia,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyImported {
+                imported,
+                batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Applies one snapshot undo on the Service thread.
+    pub fn undo(
+        &self,
+        policy: CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Undo {
+                policy,
+                confirmed,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Applies one snapshot redo on the Service thread.
+    pub fn redo(
+        &self,
+        policy: CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Redo {
+                policy,
+                confirmed,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
     /// Enqueues one validated sample-offset event from the Service thread.
     pub fn send_event(
         &self,
@@ -522,6 +661,23 @@ impl EngineServiceThread {
     }
 }
 
+impl Drop for EngineServiceThread {
+    fn drop(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        let (response, result) = mpsc::sync_channel(1);
+        if self
+            .requests
+            .send(ServiceRequest::Shutdown { response })
+            .is_ok()
+        {
+            let _ = result.recv();
+        }
+        let _ = join.join();
+    }
+}
+
 fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<ServiceRequest>) {
     while let Ok(request) = requests.recv() {
         match request {
@@ -562,6 +718,28 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.import_wav(&importer, source, media_id, context));
+            }
+            ServiceRequest::ApplyImported {
+                imported,
+                batch,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.apply_imported_media(imported, batch, context));
+            }
+            ServiceRequest::Undo {
+                policy,
+                confirmed,
+                response,
+            } => {
+                let _ = response.send(service.undo(&policy, confirmed));
+            }
+            ServiceRequest::Redo {
+                policy,
+                confirmed,
+                response,
+            } => {
+                let _ = response.send(service.redo(&policy, confirmed));
             }
             ServiceRequest::SendEvent {
                 block_frames,
