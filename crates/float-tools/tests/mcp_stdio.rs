@@ -46,7 +46,7 @@ fn call_tool(
 }
 
 #[test]
-fn stdio_initialize_list_capabilities_propose_and_adopt() {
+fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     let temp = tempdir().unwrap();
     let project = temp.path().join("stdio.floatproj");
     let mut child = Command::new(env!("CARGO_BIN_EXE_float-daw"))
@@ -158,10 +158,14 @@ fn stdio_initialize_list_capabilities_propose_and_adopt() {
         "adopt_draft",
         json!({ "draft_id": draft_id }),
     );
-    assert_eq!(adopted["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(adopted["result"]["structuredContent"]["ok"], json!(false));
     assert_eq!(
-        adopted["result"]["structuredContent"]["result"]["revision"],
-        json!(1)
+        adopted["result"]["structuredContent"]["error"]["code"],
+        json!("permission_denied")
+    );
+    assert_eq!(
+        adopted["result"]["structuredContent"]["error"]["hint"],
+        json!("Wait for a user to adopt the proposal in the Float DAW UI.")
     );
 
     drop(stdin);

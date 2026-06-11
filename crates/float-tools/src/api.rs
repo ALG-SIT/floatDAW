@@ -62,6 +62,14 @@ pub struct ToolError {
     hint: Option<String>,
 }
 
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
 impl ToolError {
     /// Creates an error with a controlled, project-independent message.
     pub fn new(code: ToolErrorCode, message: impl Into<String>) -> Self {
@@ -141,9 +149,46 @@ impl ProjectPersistence {
 
 #[derive(Clone)]
 struct StoredDraft {
+    session_id: String,
     batch: Batch,
     base_revision: ProjectRevision,
     destructive: bool,
+    diff: StructuredDiff,
+}
+
+/// Process-wide proposal store shared by MCP connections and the trusted desktop UI.
+#[derive(Clone, Default)]
+pub struct DraftStore {
+    drafts: Arc<Mutex<HashMap<Uuid, StoredDraft>>>,
+}
+
+impl DraftStore {
+    /// Returns all pending drafts in stable identifier order.
+    pub fn list(&self) -> ToolResult<Vec<DraftView>> {
+        let mut drafts: Vec<_> = self
+            .lock()?
+            .iter()
+            .map(|(draft_id, draft)| DraftView {
+                draft_id: *draft_id,
+                session_id: draft.session_id.clone(),
+                label: draft.batch.label.clone(),
+                base_revision: draft.base_revision.get(),
+                destructive: draft.destructive,
+                diff: draft.diff.clone(),
+            })
+            .collect();
+        drafts.sort_by_key(|draft| draft.draft_id);
+        Ok(drafts)
+    }
+
+    fn lock(&self) -> ToolResult<MutexGuard<'_, HashMap<Uuid, StoredDraft>>> {
+        self.drafts.lock().map_err(|_| {
+            ToolError::new(
+                ToolErrorCode::Internal,
+                "The process-wide draft store could not be accessed.",
+            )
+        })
+    }
 }
 
 /// v3 §6.2 single semantic implementation shared by MCP and future Tauri IPC.
@@ -151,7 +196,7 @@ pub struct ToolApi {
     service: Arc<EngineServiceThread>,
     session_id: String,
     policy: CommandPolicy,
-    drafts: Mutex<HashMap<Uuid, StoredDraft>>,
+    drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
 }
 
@@ -163,11 +208,28 @@ impl ToolApi {
         permission_level: PermissionLevel,
         persistence: Option<ProjectPersistence>,
     ) -> Self {
+        Self::new_with_draft_store(
+            service,
+            session_id,
+            permission_level,
+            persistence,
+            DraftStore::default(),
+        )
+    }
+
+    /// Creates a connection-scoped API backed by a process-wide proposal store.
+    pub fn new_with_draft_store(
+        service: Arc<EngineServiceThread>,
+        session_id: impl Into<String>,
+        permission_level: PermissionLevel,
+        persistence: Option<ProjectPersistence>,
+        drafts: DraftStore,
+    ) -> Self {
         Self {
             service,
             session_id: session_id.into(),
             policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE),
-            drafts: Mutex::new(HashMap::new()),
+            drafts,
             persistence,
         }
     }
@@ -175,6 +237,11 @@ impl ToolApi {
     /// Returns the connection-scoped AI session identifier.
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Returns the process-wide proposal store used by this connection.
+    pub fn draft_store(&self) -> DraftStore {
+        self.drafts.clone()
     }
 
     /// Returns tempo, meter, sample rate, tracks, length, and recent mixed-actor history.
@@ -262,12 +329,14 @@ impl ToolApi {
         let destructive = batch_is_destructive(&batch)
             || draft.structured_diff().impact().destructive_effects() > 0;
         let draft_id = Uuid::new_v4();
-        self.drafts()?.insert(
+        self.drafts.lock()?.insert(
             draft_id,
             StoredDraft {
+                session_id: self.session_id.clone(),
                 batch,
                 base_revision: draft.base_revision(),
                 destructive,
+                diff: draft.structured_diff().clone(),
             },
         );
         Ok(ProposalResult {
@@ -294,23 +363,32 @@ impl ToolApi {
         Ok(CommitView::from(result))
     }
 
-    /// Commits a non-stale safe draft through the same Service apply path.
-    ///
-    /// Phase 0 intentionally rejects destructive drafts here because no trusted UI
-    /// confirmation surface exists yet (v3 §11.3).
+    /// Commits a non-stale safe draft for an ExecuteSafe connection.
     pub fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView> {
+        if self.policy.permission_level() == PermissionLevel::ProposeOnly {
+            return Err(ToolError::new(
+                ToolErrorCode::PermissionDenied,
+                "ProposeOnly connections cannot adopt drafts.",
+            )
+            .with_detail("draft_id", json!(draft_id))
+            .with_hint("Wait for a user to adopt the proposal in the Float DAW UI."));
+        }
         let draft = self
-            .drafts()?
+            .drafts
+            .lock()?
             .get(&draft_id)
             .cloned()
             .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        if draft.session_id != self.session_id {
+            return Err(not_found("draft", json!(draft_id)));
+        }
         if draft.destructive {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
-                "Destructive draft adoption is disabled in Phase 0.",
+                "Destructive draft adoption requires the trusted Float DAW UI.",
             )
             .with_detail("draft_id", json!(draft_id))
-            .with_hint("Use the future trusted Float DAW UI confirmation flow."));
+            .with_hint("Wait for a user to review the native confirmation dialog."));
         }
         let result = self
             .service
@@ -324,14 +402,82 @@ impl ToolApi {
                 ),
             )
             .map_err(map_service_thread_error)?;
-        self.drafts()?.remove(&draft_id);
+        self.drafts.lock()?.remove(&draft_id);
         self.persist_after_commit()?;
         Ok(CommitView::from(result))
     }
 
+    /// Commits a proposal after a trusted UI decision.
+    ///
+    /// The `confirmed` value is intentionally accepted only by this in-process method.
+    /// No MCP or WebView request type contains a caller-controlled confirmation field.
+    pub fn adopt_draft_from_trusted_ui(
+        &self,
+        draft_id: Uuid,
+        confirmed: bool,
+    ) -> ToolResult<CommitView> {
+        let draft = self
+            .drafts
+            .lock()?
+            .get(&draft_id)
+            .cloned()
+            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        if draft.destructive && !confirmed {
+            return Err(ToolError::new(
+                ToolErrorCode::ConfirmationRequired,
+                "The destructive proposal was not confirmed by the native UI.",
+            )
+            .with_detail("draft_id", json!(draft_id)));
+        }
+        let policy_level = if draft.destructive {
+            PermissionLevel::ExecuteDestructiveRequiresConfirm
+        } else {
+            PermissionLevel::ExecuteSafe
+        };
+        let result = self
+            .service
+            .apply_batch_at_revision(
+                draft.batch,
+                draft.base_revision,
+                float_core::ApplyContext::execute(
+                    Actor::AI {
+                        session_id: draft.session_id,
+                    },
+                    now_timestamp(),
+                    CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
+                )
+                .with_confirmation(confirmed),
+            )
+            .map_err(map_service_thread_error)?;
+        self.drafts.lock()?.remove(&draft_id);
+        self.persist_after_commit()?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Lists all process-wide pending proposals for the trusted desktop UI.
+    pub fn list_drafts(&self) -> ToolResult<Vec<DraftView>> {
+        self.drafts.list()
+    }
+
     /// Discards one connection-owned proposal.
     pub fn reject_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
-        let removed = self.drafts()?.remove(&draft_id);
+        let mut drafts = self.drafts.lock()?;
+        let owned = drafts
+            .get(&draft_id)
+            .is_some_and(|draft| draft.session_id == self.session_id);
+        let removed = owned.then(|| drafts.remove(&draft_id)).flatten();
+        if removed.is_none() {
+            return Err(not_found("draft", json!(draft_id)));
+        }
+        Ok(RejectDraftResult {
+            draft_id,
+            rejected: true,
+        })
+    }
+
+    /// Discards any pending proposal after a trusted UI decision.
+    pub fn reject_draft_from_trusted_ui(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
+        let removed = self.drafts.lock()?.remove(&draft_id);
         if removed.is_none() {
             return Err(not_found("draft", json!(draft_id)));
         }
@@ -408,15 +554,6 @@ impl ToolApi {
         self.service.snapshot().map_err(map_service_thread_error)
     }
 
-    fn drafts(&self) -> ToolResult<MutexGuard<'_, HashMap<Uuid, StoredDraft>>> {
-        self.drafts.lock().map_err(|_| {
-            ToolError::new(
-                ToolErrorCode::Internal,
-                "The draft store could not be accessed.",
-            )
-        })
-    }
-
     fn persist_after_commit(&self) -> ToolResult<()> {
         let Some(persistence) = &self.persistence else {
             return Ok(());
@@ -440,7 +577,7 @@ impl ToolApi {
 }
 
 /// Project overview returned as structured data.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectOverview {
     /// Current committed revision.
     pub revision: u64,
@@ -459,7 +596,7 @@ pub struct ProjectOverview {
 }
 
 /// JSON view of a time signature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TimeSignatureView {
     /// Beats per measure.
     pub numerator: u8,
@@ -477,7 +614,7 @@ impl From<TimeSignature> for TimeSignatureView {
 }
 
 /// One track in a project overview.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackSummary {
     /// Stable track identifier.
     pub track_id: TrackId,
@@ -498,7 +635,7 @@ pub struct TrackSummary {
 }
 
 /// Detailed structured track state.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackDetail {
     /// Stable track identifier.
     pub track_id: TrackId,
@@ -519,7 +656,7 @@ pub struct TrackDetail {
 }
 
 /// Detailed clip state without explanatory prose.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClipDetail {
     /// Stable clip identifier.
     pub clip_id: ClipId,
@@ -536,7 +673,7 @@ pub struct ClipDetail {
 }
 
 /// Newest-first history query result.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryResult {
     /// Current project revision.
     pub revision: u64,
@@ -545,7 +682,7 @@ pub struct HistoryResult {
 }
 
 /// One committed history item with structured diff facts.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HistoryEntryView {
     /// Monotonic history identifier.
     pub history_entry_id: HistoryEntryId,
@@ -562,7 +699,7 @@ pub struct HistoryEntryView {
 }
 
 /// Compact structured diff counts.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffSummary {
     /// Number of ordered changes.
     pub change_count: usize,
@@ -575,7 +712,7 @@ pub struct DiffSummary {
 }
 
 /// Result of proposal generation.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposalResult {
     /// Connection-owned opaque draft identifier.
     pub draft_id: Uuid,
@@ -585,8 +722,25 @@ pub struct ProposalResult {
     pub diff: StructuredDiff,
 }
 
+/// One process-wide pending proposal visible to the trusted desktop UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftView {
+    /// Opaque proposal identifier.
+    pub draft_id: Uuid,
+    /// AI session that created the proposal.
+    pub session_id: String,
+    /// Untrusted proposal label.
+    pub label: String,
+    /// Revision used to validate the proposal.
+    pub base_revision: u64,
+    /// Whether native confirmation is required before adoption.
+    pub destructive: bool,
+    /// Complete proposed structured change.
+    pub diff: StructuredDiff,
+}
+
 /// Result of a committed execute or adopt operation.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CommitView {
     /// New project revision.
     pub revision: u64,
@@ -607,7 +761,7 @@ impl From<float_core::CommitResult> for CommitView {
 }
 
 /// Result of discarding a draft.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RejectDraftResult {
     /// Discarded draft identifier.
     pub draft_id: Uuid,
@@ -616,7 +770,7 @@ pub struct RejectDraftResult {
 }
 
 /// Runtime-only transport state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TransportStateView {
     /// Whether timeline advancement is enabled.
     pub playing: bool,
@@ -634,7 +788,7 @@ impl TransportStateView {
 }
 
 /// Tool API and command capability negotiation result.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Capabilities {
     /// Tool API semantic version.
     pub tool_api_version: String,
@@ -653,7 +807,7 @@ pub struct Capabilities {
 }
 
 /// One command kind's JSON Schema document.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CommandSchemaResult {
     /// Requested command kind.
     pub kind: CommandKind,

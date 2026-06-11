@@ -18,6 +18,84 @@ use crate::{
     RejectDraftResult, ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
 };
 
+/// Backend contract used by the MCP adapter for local and bridged Tool API calls.
+pub trait ToolApiBackend: Send + Sync {
+    /// Returns project summary state.
+    fn get_project_overview(&self) -> ToolResult<ProjectOverview>;
+    /// Returns one track's detailed state.
+    fn get_track_detail(&self, track_id: TrackId) -> ToolResult<TrackDetail>;
+    /// Returns recent mixed-actor history.
+    fn get_history(&self, n: usize) -> ToolResult<HistoryResult>;
+    /// Creates an uncommitted proposal.
+    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult>;
+    /// Executes a policy-allowed batch.
+    fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView>;
+    /// Adopts a connection-owned proposal when policy allows.
+    fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView>;
+    /// Rejects a connection-owned proposal.
+    fn reject_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult>;
+    /// Starts playback.
+    fn transport_play(&self) -> ToolResult<TransportStateView>;
+    /// Stops playback.
+    fn transport_stop(&self) -> ToolResult<TransportStateView>;
+    /// Seeks playback.
+    fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView>;
+    /// Returns negotiated capabilities.
+    fn get_capabilities(&self) -> ToolResult<Capabilities>;
+    /// Returns one command schema.
+    fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult>;
+}
+
+impl ToolApiBackend for ToolApi {
+    fn get_project_overview(&self) -> ToolResult<ProjectOverview> {
+        ToolApi::get_project_overview(self)
+    }
+
+    fn get_track_detail(&self, track_id: TrackId) -> ToolResult<TrackDetail> {
+        ToolApi::get_track_detail(self, track_id)
+    }
+
+    fn get_history(&self, n: usize) -> ToolResult<HistoryResult> {
+        ToolApi::get_history(self, n)
+    }
+
+    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
+        ToolApi::propose_commands(self, batch)
+    }
+
+    fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
+        ToolApi::execute_commands(self, batch)
+    }
+
+    fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView> {
+        ToolApi::adopt_draft(self, draft_id)
+    }
+
+    fn reject_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
+        ToolApi::reject_draft(self, draft_id)
+    }
+
+    fn transport_play(&self) -> ToolResult<TransportStateView> {
+        ToolApi::transport_play(self)
+    }
+
+    fn transport_stop(&self) -> ToolResult<TransportStateView> {
+        ToolApi::transport_stop(self)
+    }
+
+    fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView> {
+        ToolApi::transport_seek(self, sample)
+    }
+
+    fn get_capabilities(&self) -> ToolResult<Capabilities> {
+        ToolApi::get_capabilities(self)
+    }
+
+    fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult> {
+        ToolApi::get_command_schema(self, kind)
+    }
+}
+
 /// Uniform structured MCP result envelope.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct ToolResponse<T: JsonSchema> {
@@ -91,13 +169,13 @@ pub struct CommandSchemaInput {
 /// Phase 0 MCP server whose methods contain no Tool API semantics.
 #[derive(Clone)]
 pub struct FloatMcpServer {
-    api: Arc<ToolApi>,
+    api: Arc<dyn ToolApiBackend>,
     tool_router: ToolRouter<Self>,
 }
 
 impl FloatMcpServer {
     /// Wraps one connection-scoped Tool API.
-    pub fn new(api: Arc<ToolApi>) -> Self {
+    pub fn new(api: Arc<dyn ToolApiBackend>) -> Self {
         Self {
             api,
             tool_router: Self::tool_router(),
@@ -249,7 +327,7 @@ impl ServerHandler for FloatMcpServer {
 }
 
 /// Serves one Tool API connection over MCP stdio until the client disconnects.
-pub async fn serve_stdio(api: Arc<ToolApi>) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn serve_stdio(api: Arc<dyn ToolApiBackend>) -> Result<(), Box<dyn std::error::Error>> {
     FloatMcpServer::new(api)
         .serve(rmcp::transport::stdio())
         .await?

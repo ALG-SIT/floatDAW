@@ -72,11 +72,11 @@ fn user_context(timestamp: i64) -> ApplyContext {
 
 #[test]
 fn all_tool_api_operations_have_normal_paths() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-normal");
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-normal");
     let track = TrackId::from_uuid(id(10));
 
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(capabilities.permission_level, PermissionLevel::ProposeOnly);
+    assert_eq!(capabilities.permission_level, PermissionLevel::ExecuteSafe);
     assert!(
         capabilities
             .allowed_command_kinds
@@ -156,7 +156,7 @@ fn planned_commands_return_structured_not_available_errors() {
 
 #[test]
 fn invalid_batches_and_unknown_drafts_return_distinct_errors() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-invalid");
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-invalid");
     let validation = api
         .propose_commands(Batch::new("Empty", Vec::new()))
         .unwrap_err();
@@ -169,7 +169,7 @@ fn invalid_batches_and_unknown_drafts_return_distinct_errors() {
 
 #[test]
 fn stale_draft_is_detected_after_an_intervening_commit() {
-    let (service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-stale");
+    let (service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-stale");
     let proposal = api
         .propose_commands(add_track_batch(
             TrackId::from_uuid(id(30)),
@@ -187,6 +187,25 @@ fn stale_draft_is_detected_after_an_intervening_commit() {
     assert_eq!(error.code(), ToolErrorCode::StaleDraft);
     assert_eq!(error.details()["base_revision"], 0);
     assert_eq!(error.details()["current_revision"], 1);
+}
+
+#[test]
+fn propose_only_connections_must_wait_for_trusted_ui_adoption() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-propose");
+    let proposal = api
+        .propose_commands(add_track_batch(
+            TrackId::from_uuid(id(32)),
+            "Await UI adoption",
+        ))
+        .unwrap();
+
+    let error = api.adopt_draft(proposal.draft_id).unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::PermissionDenied);
+    assert_eq!(
+        error.hint(),
+        Some("Wait for a user to adopt the proposal in the Float DAW UI.")
+    );
+    assert_eq!(api.list_drafts().unwrap().len(), 1);
 }
 
 #[test]
