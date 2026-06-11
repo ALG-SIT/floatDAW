@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use float_core::PermissionLevel;
 use float_engine::{AudioBackendAdapter, AudioOutputStream, CpalBackend, StreamRequest};
-use float_tools::{ProjectPersistence, ToolApi, open_project_service, serve_stdio};
+use float_tools::{
+    BridgeClient, ProjectPersistence, ToolApi, ToolApiBackend, open_project_service, serve_stdio,
+};
 use uuid::Uuid;
 
 struct Args {
@@ -25,6 +27,16 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let app_version = env!("CARGO_PKG_VERSION");
+    if let Some(bridge) = BridgeClient::discover(&args.project)? {
+        eprintln!(
+            "float-daw: project={:?} mode=resident-desktop-bridge permission=ProposeOnly",
+            args.project
+        );
+        let backend: Arc<dyn ToolApiBackend> = Arc::new(bridge);
+        serve_stdio(backend).await?;
+        return Ok(());
+    }
+
     let (service, rt, decision) = open_project_service(&args.project, app_version)?;
     eprintln!(
         "float-daw: project={:?} load_decision={decision:?}",
@@ -62,7 +74,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         args.permission,
         Some(ProjectPersistence::new(&args.project, app_version)),
     ));
-    serve_stdio(api).await?;
+    let backend: Arc<dyn ToolApiBackend> = api;
+    serve_stdio(backend).await?;
 
     drop(audio_stream);
     if let Ok(service) = Arc::try_unwrap(service) {

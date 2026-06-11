@@ -1,0 +1,511 @@
+//! Local Phase 0 bridge between MCP stdio and the resident desktop Tool API.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use float_core::{Batch, CommandKind, PermissionLevel, TrackId};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{
+    Capabilities, CommandSchemaResult, CommitView, DraftStore, HistoryResult, ProjectOverview,
+    ProjectPersistence, ProposalResult, RejectDraftResult, ToolApi, ToolApiBackend, ToolError,
+    ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
+};
+
+const BRIDGE_DIR: &str = ".floatdaw";
+const DISCOVERY_FILE: &str = "bridge.json";
+
+/// On-disk discovery data for one running desktop project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeDiscovery {
+    /// Absolute local socket path.
+    pub socket_path: PathBuf,
+    /// Per-desktop-launch bearer token.
+    pub token: String,
+    /// Desktop process identifier for diagnostics.
+    pub pid: u32,
+}
+
+/// Local bridge startup, discovery, or transport failure.
+#[derive(Debug, Error)]
+pub enum BridgeError {
+    /// A filesystem or local socket operation failed.
+    #[error("{operation} failed for {path}: {source}")]
+    Io {
+        /// Operation being attempted.
+        operation: &'static str,
+        /// Path involved in the operation.
+        path: PathBuf,
+        /// Underlying operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Discovery JSON was invalid.
+    #[error("invalid bridge discovery file {path}: {source}")]
+    Discovery {
+        /// Invalid discovery file.
+        path: PathBuf,
+        /// JSON decoding failure.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The bridge returned malformed data.
+    #[error("invalid bridge response: {0}")]
+    Protocol(String),
+    /// Windows named-pipe transport is intentionally deferred to Phase 1.
+    #[error("the Windows named-pipe bridge is not implemented in Phase 0")]
+    WindowsNamedPipePlanned,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BridgeEnvelope {
+    token: String,
+    session_id: String,
+    request: BridgeRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", content = "input", rename_all = "snake_case")]
+enum BridgeRequest {
+    GetProjectOverview,
+    GetTrackDetail { track_id: TrackId },
+    GetHistory { n: usize },
+    ProposeCommands { batch: Batch },
+    ExecuteCommands { batch: Batch },
+    AdoptDraft { draft_id: Uuid },
+    RejectDraft { draft_id: Uuid },
+    TransportPlay,
+    TransportStop,
+    TransportSeek { sample: u64 },
+    GetCapabilities,
+    GetCommandSchema { kind: CommandKind },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BridgeReply {
+    result: Option<Value>,
+    error: Option<ToolError>,
+}
+
+impl BridgeReply {
+    fn from_result<T: Serialize>(result: ToolResult<T>) -> Self {
+        match result {
+            Ok(value) => match serde_json::to_value(value) {
+                Ok(value) => Self {
+                    result: Some(value),
+                    error: None,
+                },
+                Err(error) => Self::error(protocol_tool_error(error.to_string())),
+            },
+            Err(error) => Self::error(error),
+        }
+    }
+
+    fn error(error: ToolError) -> Self {
+        Self {
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// MCP-side client that forwards Tool API calls to a running desktop process.
+#[derive(Clone, Debug)]
+pub struct BridgeClient {
+    discovery: BridgeDiscovery,
+    session_id: String,
+}
+
+impl BridgeClient {
+    /// Discovers a resident desktop bridge for the requested project.
+    pub fn discover(project_dir: impl AsRef<Path>) -> Result<Option<Self>, BridgeError> {
+        let path = discovery_path(project_dir.as_ref());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(BridgeError::Io {
+                    operation: "read bridge discovery",
+                    path,
+                    source,
+                });
+            }
+        };
+        let discovery: BridgeDiscovery =
+            serde_json::from_slice(&bytes).map_err(|source| BridgeError::Discovery {
+                path: path.clone(),
+                source,
+            })?;
+        if !discovery.socket_path.exists() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        if std::os::unix::net::UnixStream::connect(&discovery.socket_path).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            discovery,
+            session_id: Uuid::new_v4().to_string(),
+        }))
+    }
+
+    #[cfg(unix)]
+    fn call<T: DeserializeOwned>(&self, request: BridgeRequest) -> ToolResult<T> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+
+        let mut stream = UnixStream::connect(&self.discovery.socket_path).map_err(|error| {
+            protocol_tool_error(format!("failed to connect to resident bridge: {error}"))
+        })?;
+        let envelope = BridgeEnvelope {
+            token: self.discovery.token.clone(),
+            session_id: self.session_id.clone(),
+            request,
+        };
+        serde_json::to_writer(&mut stream, &envelope)
+            .and_then(|()| {
+                stream.write_all(b"\n").map_err(serde_json::Error::io)?;
+                stream.flush().map_err(serde_json::Error::io)
+            })
+            .map_err(|error| protocol_tool_error(error.to_string()))?;
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .map_err(|error| protocol_tool_error(error.to_string()))?;
+        let reply: BridgeReply =
+            serde_json::from_str(&line).map_err(|error| protocol_tool_error(error.to_string()))?;
+        if let Some(error) = reply.error {
+            return Err(error);
+        }
+        serde_json::from_value(
+            reply
+                .result
+                .ok_or_else(|| protocol_tool_error("bridge response had no result"))?,
+        )
+        .map_err(|error| protocol_tool_error(error.to_string()))
+    }
+
+    #[cfg(windows)]
+    fn call<T: DeserializeOwned>(&self, _request: BridgeRequest) -> ToolResult<T> {
+        Err(protocol_tool_error(
+            BridgeError::WindowsNamedPipePlanned.to_string(),
+        ))
+    }
+}
+
+impl ToolApiBackend for BridgeClient {
+    fn get_project_overview(&self) -> ToolResult<ProjectOverview> {
+        self.call(BridgeRequest::GetProjectOverview)
+    }
+
+    fn get_track_detail(&self, track_id: TrackId) -> ToolResult<TrackDetail> {
+        self.call(BridgeRequest::GetTrackDetail { track_id })
+    }
+
+    fn get_history(&self, n: usize) -> ToolResult<HistoryResult> {
+        self.call(BridgeRequest::GetHistory { n })
+    }
+
+    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
+        self.call(BridgeRequest::ProposeCommands { batch })
+    }
+
+    fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
+        self.call(BridgeRequest::ExecuteCommands { batch })
+    }
+
+    fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView> {
+        self.call(BridgeRequest::AdoptDraft { draft_id })
+    }
+
+    fn reject_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
+        self.call(BridgeRequest::RejectDraft { draft_id })
+    }
+
+    fn transport_play(&self) -> ToolResult<TransportStateView> {
+        self.call(BridgeRequest::TransportPlay)
+    }
+
+    fn transport_stop(&self) -> ToolResult<TransportStateView> {
+        self.call(BridgeRequest::TransportStop)
+    }
+
+    fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView> {
+        self.call(BridgeRequest::TransportSeek { sample })
+    }
+
+    fn get_capabilities(&self) -> ToolResult<Capabilities> {
+        self.call(BridgeRequest::GetCapabilities)
+    }
+
+    fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult> {
+        self.call(BridgeRequest::GetCommandSchema { kind })
+    }
+}
+
+/// Resident local bridge server and discovery-file lifetime guard.
+pub struct BridgeServer {
+    #[cfg(unix)]
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    thread: Option<std::thread::JoinHandle<()>>,
+    discovery_path: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl BridgeServer {
+    /// Starts a project-local discovery endpoint backed by the resident Service thread.
+    #[cfg(unix)]
+    pub fn start(
+        project_dir: impl AsRef<Path>,
+        service: Arc<float_engine::EngineServiceThread>,
+        drafts: DraftStore,
+        persistence: Option<ProjectPersistence>,
+    ) -> Result<Self, BridgeError> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let project_dir = project_dir.as_ref();
+        let bridge_dir = project_dir.join(BRIDGE_DIR);
+        std::fs::create_dir_all(&bridge_dir).map_err(|source| BridgeError::Io {
+            operation: "create bridge directory",
+            path: bridge_dir.clone(),
+            source,
+        })?;
+        let socket_path = std::env::temp_dir().join(format!("float-daw-{}.sock", Uuid::new_v4()));
+        let listener = UnixListener::bind(&socket_path).map_err(|source| BridgeError::Io {
+            operation: "bind Unix bridge socket",
+            path: socket_path.clone(),
+            source,
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| BridgeError::Io {
+                operation: "configure Unix bridge socket",
+                path: socket_path.clone(),
+                source,
+            })?;
+
+        let discovery = BridgeDiscovery {
+            socket_path: socket_path.clone(),
+            token: Uuid::new_v4().to_string(),
+            pid: std::process::id(),
+        };
+        let discovery_path = discovery_path(project_dir);
+        let discovery_tmp = bridge_dir.join("bridge.json.tmp");
+        let mut discovery_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&discovery_tmp)
+            .map_err(|source| BridgeError::Io {
+                operation: "create bridge discovery",
+                path: discovery_tmp.clone(),
+                source,
+            })?;
+        serde_json::to_writer_pretty(&mut discovery_file, &discovery).map_err(|source| {
+            BridgeError::Discovery {
+                path: discovery_tmp.clone(),
+                source,
+            }
+        })?;
+        discovery_file
+            .write_all(b"\n")
+            .and_then(|()| discovery_file.sync_all())
+            .map_err(|source| BridgeError::Io {
+                operation: "write bridge discovery",
+                path: discovery_tmp.clone(),
+                source,
+            })?;
+        std::fs::rename(&discovery_tmp, &discovery_path).map_err(|source| BridgeError::Io {
+            operation: "publish bridge discovery",
+            path: discovery_path.clone(),
+            source,
+        })?;
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let token = discovery.token;
+        let thread = std::thread::Builder::new()
+            .name("float-mcp-bridge".to_owned())
+            .spawn(move || {
+                bridge_accept_loop(listener, stop_thread, token, service, drafts, persistence);
+            })
+            .map_err(|source| BridgeError::Io {
+                operation: "spawn bridge server",
+                path: socket_path.clone(),
+                source,
+            })?;
+
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+            discovery_path,
+            socket_path,
+        })
+    }
+
+    /// Windows named-pipe transport placeholder for Phase 1.
+    #[cfg(windows)]
+    pub fn start(
+        project_dir: impl AsRef<Path>,
+        _service: Arc<float_engine::EngineServiceThread>,
+        _drafts: DraftStore,
+        _persistence: Option<ProjectPersistence>,
+    ) -> Result<Self, BridgeError> {
+        Ok(Self {
+            discovery_path: discovery_path(project_dir.as_ref()),
+            socket_path: PathBuf::new(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn bridge_accept_loop(
+    listener: std::os::unix::net::UnixListener,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    token: String,
+    service: Arc<float_engine::EngineServiceThread>,
+    drafts: DraftStore,
+    persistence: Option<ProjectPersistence>,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let service = Arc::clone(&service);
+                let drafts = drafts.clone();
+                let persistence = persistence.clone();
+                let token = token.clone();
+                let _ = std::thread::Builder::new()
+                    .name("float-mcp-bridge-client".to_owned())
+                    .spawn(move || {
+                        handle_bridge_stream(stream, &token, service, drafts, persistence);
+                    });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn handle_bridge_stream(
+    mut stream: std::os::unix::net::UnixStream,
+    token: &str,
+    service: Arc<float_engine::EngineServiceThread>,
+    drafts: DraftStore,
+    persistence: Option<ProjectPersistence>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut line = String::new();
+    let read = stream
+        .try_clone()
+        .map(BufReader::new)
+        .and_then(|mut reader| reader.read_line(&mut line));
+    let reply = match read {
+        Ok(0) => return,
+        Ok(_) => match serde_json::from_str::<BridgeEnvelope>(&line) {
+            Ok(envelope) if envelope.token == token => {
+                let api = ToolApi::new_with_draft_store(
+                    service,
+                    envelope.session_id,
+                    PermissionLevel::ProposeOnly,
+                    persistence,
+                    drafts,
+                );
+                dispatch(&api, envelope.request)
+            }
+            Ok(_) => BridgeReply::error(
+                ToolError::new(
+                    ToolErrorCode::PermissionDenied,
+                    "The local bridge token was rejected.",
+                )
+                .with_hint("Rediscover the running Float DAW project."),
+            ),
+            Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
+        },
+        Err(error) => BridgeReply::error(protocol_tool_error(error.to_string())),
+    };
+    if serde_json::to_writer(&mut stream, &reply).is_ok() {
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+    }
+}
+
+fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
+    match request {
+        BridgeRequest::GetProjectOverview => BridgeReply::from_result(api.get_project_overview()),
+        BridgeRequest::GetTrackDetail { track_id } => {
+            BridgeReply::from_result(api.get_track_detail(track_id))
+        }
+        BridgeRequest::GetHistory { n } => BridgeReply::from_result(api.get_history(n)),
+        BridgeRequest::ProposeCommands { batch } => {
+            BridgeReply::from_result(api.propose_commands(batch))
+        }
+        BridgeRequest::ExecuteCommands { batch } => {
+            BridgeReply::from_result(api.execute_commands(batch))
+        }
+        BridgeRequest::AdoptDraft { draft_id } => {
+            BridgeReply::from_result(api.adopt_draft(draft_id))
+        }
+        BridgeRequest::RejectDraft { draft_id } => {
+            BridgeReply::from_result(api.reject_draft(draft_id))
+        }
+        BridgeRequest::TransportPlay => BridgeReply::from_result(api.transport_play()),
+        BridgeRequest::TransportStop => BridgeReply::from_result(api.transport_stop()),
+        BridgeRequest::TransportSeek { sample } => {
+            BridgeReply::from_result(api.transport_seek(sample))
+        }
+        BridgeRequest::GetCapabilities => BridgeReply::from_result(api.get_capabilities()),
+        BridgeRequest::GetCommandSchema { kind } => {
+            BridgeReply::from_result(api.get_command_schema(kind))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        self.stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket_path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.discovery_path);
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.discovery_path);
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn discovery_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(BRIDGE_DIR).join(DISCOVERY_FILE)
+}
+
+fn protocol_tool_error(message: impl Into<String>) -> ToolError {
+    ToolError::new(
+        ToolErrorCode::Internal,
+        "The resident Float DAW bridge could not complete the request.",
+    )
+    .with_detail("reason", Value::String(message.into()))
+}

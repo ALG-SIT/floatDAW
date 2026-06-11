@@ -4,11 +4,13 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod bridge;
 mod mcp;
 mod project;
 mod schema;
 
 pub use api::*;
+pub use bridge::*;
 pub use mcp::*;
 pub use project::*;
 pub use schema::*;

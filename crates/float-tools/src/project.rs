@@ -8,7 +8,7 @@ use float_core::{
     CommandBus, MixerState, Project, ProjectId, ProjectMeta, ProjectRevision, TimeSignature,
 };
 use float_engine::{EngineService, EngineServiceThread, RtProcessor};
-use float_persist::LoadDecision;
+use float_persist::{CurrentFailureReason, LoadDecision, LoadedProject, RecoveryReason};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -21,6 +21,27 @@ pub enum ProjectOpenDecision {
     LoadedCurrent,
     /// The validated one-generation backup was loaded explicitly.
     LoadedBackup,
+}
+
+/// Caller-visible plan used to avoid silent backup or recovery selection.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjectOpenPlan {
+    /// No persisted state exists and a new project may be created.
+    CreateNew,
+    /// The committed current generation validated.
+    LoadCurrent(LoadedProject),
+    /// The current generation failed and a validated backup is available.
+    LoadBackup {
+        /// Validated backup candidate.
+        loaded: LoadedProject,
+        /// Reason the current generation was rejected.
+        reason: CurrentFailureReason,
+    },
+    /// No candidate can be selected without recovery work.
+    EnterRecovery {
+        /// Structured recovery reason.
+        reason: RecoveryReason,
+    },
 }
 
 /// Failures while opening a standalone MCP project.
@@ -61,26 +82,62 @@ pub fn open_project_service(
     app_version: &str,
 ) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
     let project_dir = project_dir.as_ref();
+    let plan = plan_project_open(project_dir);
+    open_project_service_from_plan(project_dir, app_version, plan)
+}
+
+/// Inspects persisted state without silently accepting a backup or recovery candidate.
+pub fn plan_project_open(project_dir: impl AsRef<Path>) -> ProjectOpenPlan {
+    let project_dir = project_dir.as_ref();
     let has_persisted_state = project_dir.join("project.json").exists()
         || project_dir.join("manifests/current.json").exists()
         || project_dir.join("project.json.bak").exists();
-    let (project, revision, decision) = if has_persisted_state {
-        let outcome = float_persist::load_project(project_dir);
-        let decision = match outcome.decision() {
-            LoadDecision::UseCurrent => ProjectOpenDecision::LoadedCurrent,
-            LoadDecision::UseProjectBak { .. } => ProjectOpenDecision::LoadedBackup,
-            LoadDecision::EnterRecovery { reason } => {
-                return Err(ProjectOpenError::Recovery(format!("{reason:?}")));
-            }
-        };
-        let loaded = outcome.into_loaded().ok_or_else(|| {
-            ProjectOpenError::Recovery("no validated project selected".to_owned())
-        })?;
-        (loaded.project().clone(), loaded.revision(), decision)
-    } else {
-        let project = new_project()?;
-        float_persist::save_project(project_dir, &project, ProjectRevision::ZERO, app_version)?;
-        (project, ProjectRevision::ZERO, ProjectOpenDecision::Created)
+    if !has_persisted_state {
+        return ProjectOpenPlan::CreateNew;
+    }
+    let outcome = float_persist::load_project(project_dir);
+    match outcome.decision().clone() {
+        LoadDecision::UseCurrent => ProjectOpenPlan::LoadCurrent(
+            outcome
+                .into_loaded()
+                .expect("UseCurrent must include a validated project"),
+        ),
+        LoadDecision::UseProjectBak { reason } => ProjectOpenPlan::LoadBackup {
+            loaded: outcome
+                .into_loaded()
+                .expect("UseProjectBak must include a validated project"),
+            reason,
+        },
+        LoadDecision::EnterRecovery { reason } => ProjectOpenPlan::EnterRecovery { reason },
+    }
+}
+
+/// Opens the exact caller-approved plan and starts the Engine Service thread.
+pub fn open_project_service_from_plan(
+    project_dir: impl AsRef<Path>,
+    app_version: &str,
+    plan: ProjectOpenPlan,
+) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
+    let project_dir = project_dir.as_ref();
+    let (project, revision, decision) = match plan {
+        ProjectOpenPlan::CreateNew => {
+            let project = new_project()?;
+            float_persist::save_project(project_dir, &project, ProjectRevision::ZERO, app_version)?;
+            (project, ProjectRevision::ZERO, ProjectOpenDecision::Created)
+        }
+        ProjectOpenPlan::LoadCurrent(loaded) => (
+            loaded.project().clone(),
+            loaded.revision(),
+            ProjectOpenDecision::LoadedCurrent,
+        ),
+        ProjectOpenPlan::LoadBackup { loaded, .. } => (
+            loaded.project().clone(),
+            loaded.revision(),
+            ProjectOpenDecision::LoadedBackup,
+        ),
+        ProjectOpenPlan::EnterRecovery { reason } => {
+            return Err(ProjectOpenError::Recovery(format!("{reason:?}")));
+        }
     };
 
     let mut playback_media = HashMap::new();
