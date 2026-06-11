@@ -23,11 +23,12 @@ cpal = "0.18.1"
 hound = "3.5.1"
 rtrb = "0.3.4"
 rubato = "0.16.2"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+schemars = { version = "1.2.1", features = ["uuid1"] }
 symphonia = { version = "0.6.0", default-features = false, features = ["pcm", "wav"] }
 thiserror = "2.0"
-uuid = { version = "1.16", features = ["serde"] }
+uuid = { version = "1.16", features = ["serde", "v4"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -1,5 +1,6 @@
 //! Integer timeline domains and tempo-map conversion.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
@@ -63,7 +64,18 @@ pub enum TimeModelError {
 
 /// v3.2 §1.2: non-negative musical time at `TICKS_PER_QUARTER` resolution.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(try_from = "i64", into = "i64")]
 pub struct BeatTick(i64);
@@ -124,7 +136,18 @@ impl From<BeatTick> for i64 {
 
 /// v3.2 §1.2: non-negative absolute sample position at the project sample rate.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(try_from = "i64", into = "i64")]
 pub struct SampleTime(i64);
@@ -184,7 +207,7 @@ impl From<SampleTime> for i64 {
 }
 
 /// v3.1 A.2: supported tempo interpolation mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TempoCurve {
     /// Constant BPM until the next segment.
@@ -193,7 +216,7 @@ pub enum TempoCurve {
 }
 
 /// v3.1 A.2 / v3.2 §1.4: one anchored section of a tempo map.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct TempoSegment {
     start_beat: BeatTick,
     start_sample: SampleTime,
@@ -262,7 +285,7 @@ impl<'de> Deserialize<'de> for TempoSegment {
 }
 
 /// v3.1 A.2 / v3.2 §1.4: ordered tempo segments for one project sample rate.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct TempoMap {
     sample_rate: u32,
     segments: Vec<TempoSegment>,

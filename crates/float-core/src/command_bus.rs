@@ -33,7 +33,10 @@ impl ProjectRevision {
 }
 
 /// v3 §11: caller permission mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionLevel {
     /// State queries only; proposals and execution are denied.
     ReadOnly,

@@ -1,5 +1,6 @@
 //! v3.3 clip placement, extent, source content, fade, and timebase conversion.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -37,7 +38,7 @@ pub enum ClipModelError {
 }
 
 /// v3.3 §1.2: stable opaque identifier for a clip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ClipId(Uuid);
 
@@ -54,7 +55,7 @@ impl ClipId {
 }
 
 /// v3.3 §1.2: stable opaque identifier for source media.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct MediaId(Uuid);
 
@@ -71,7 +72,9 @@ impl MediaId {
 }
 
 /// v3.3 §1.2: clip gain in decibels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "f64", into = "f64")]
 pub struct Db(f64);
 
@@ -111,7 +114,7 @@ impl From<Db> for f64 {
 }
 
 /// v3.3 §1.1: derived timeline behavior for a clip placement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TimeBase {
     /// Position follows the musical grid when tempo changes.
@@ -121,7 +124,7 @@ pub enum TimeBase {
 }
 
 /// v3.3 §1.1: a clip start whose representation cannot contradict its timebase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClipPlacement {
     /// A musical-grid-relative start.
@@ -164,7 +167,7 @@ impl ClipPlacement {
 }
 
 /// v3.3 §1.2: a timeline duration independent from source duration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClipExtent {
     /// Duration follows musical time.
@@ -196,7 +199,7 @@ impl ClipExtent {
 }
 
 /// v3.3 §3: duration value shared by fades and future range-bearing models.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum DurationValue {
     /// Length in musical ticks.
@@ -222,7 +225,7 @@ impl DurationValue {
 }
 
 /// v3.3 §3: supported fade shapes for persisted clip fades.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FadeCurve {
     /// Linear amplitude interpolation.
@@ -233,7 +236,7 @@ pub enum FadeCurve {
 }
 
 /// v3.3 §3: one clip-edge fade.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Fade {
     /// Fade duration in its explicit domain.
     pub len: DurationValue,
@@ -255,7 +258,7 @@ impl Fade {
 }
 
 /// v3.3 §3: optional fades at both clip edges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ClipFades {
     /// Optional fade from silence at the clip start.
     pub fade_in: Option<Fade>,
@@ -277,7 +280,7 @@ impl ClipFades {
 }
 
 /// v3.3 §1.2: relationship between source duration and timeline duration.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum StretchMode {
     /// Source plays at its native rate.
@@ -314,7 +317,7 @@ impl StretchMode {
 }
 
 /// v3.3 §1.2: sample-domain source reference for audio content.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AudioClipContent {
     /// Referenced media asset.
     pub media_id: MediaId,
@@ -353,7 +356,7 @@ impl AudioClipContent {
 }
 
 /// v3.3 §1.2: one clip-local MIDI note in musical time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Note {
     /// Note-on position relative to the MIDI content.
     pub start: BeatTick,
@@ -366,7 +369,7 @@ pub struct Note {
 }
 
 /// v3.3 §1.2: clip-local MIDI content whose times are all musical.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MidiClipContent {
     /// Clip-local musical notes.
     pub notes: Vec<Note>,
@@ -377,7 +380,7 @@ pub struct MidiClipContent {
 }
 
 /// v3.3 §1.2: source content separated from timeline placement and extent.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ClipContent {
     /// Audio media whose source range is always sample-domain.
@@ -405,7 +408,7 @@ impl ClipContent {
 }
 
 /// v3.3 §1.2: complete clip model with timeline and source domains kept separate.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Clip {
     /// Stable clip identifier.
     pub id: ClipId,
@@ -454,7 +457,7 @@ impl Clip {
 }
 
 /// v3.3 §2: structured result of changing one clip's placement timebase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetClipTimebaseDiff {
     /// Clip that was changed.
     pub clip: ClipId,

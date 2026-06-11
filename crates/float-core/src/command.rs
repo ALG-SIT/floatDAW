@@ -1,5 +1,8 @@
 //! v3 §3.2-§3.3 Phase 0 command language and structured diffs.
 
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -140,7 +143,7 @@ pub enum CommandError {
 }
 
 /// v2 §3.2 / v3 §3.3: stable command vocabulary used by policy and capability queries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandKind {
     /// Register one imported media asset in the project pool.
@@ -216,7 +219,8 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum CommandAvailability {
     /// Fully implemented and executable subject to policy.
     Available,
@@ -235,7 +239,8 @@ pub enum CommandAvailability {
 }
 
 /// v3 §3.3 / §11: coarse command permission class.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionClass {
     /// Non-destructive edit under normal Phase 0 semantics.
     Safe,
@@ -244,7 +249,7 @@ pub enum PermissionClass {
 }
 
 /// v3 §3.3: one queryable command capability.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CommandCapability {
     kind: CommandKind,
     availability: CommandAvailability,
@@ -298,7 +303,8 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
 }
 
 /// v3 §3.2: typed track parameter update.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum TrackParam {
     /// Track gain.
     Volume(Db),
@@ -311,7 +317,7 @@ pub enum TrackParam {
 }
 
 /// v2 §3.2: clip or fade edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Edge {
     /// Timeline start.
@@ -321,7 +327,7 @@ pub enum Edge {
 }
 
 /// v3 §3.2: add an empty deterministic track.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddTrack {
     /// Caller-allocated stable track identifier.
     pub id: TrackId,
@@ -332,21 +338,21 @@ pub struct AddTrack {
 }
 
 /// v3 §10: register one Service-resolved media record without performing I/O in Core.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddMediaAsset {
     /// Complete imported asset with project-relative references.
     pub asset: MediaAsset,
 }
 
 /// v2 §3.2: destructive track deletion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeleteTrack {
     /// Track to delete.
     pub track: TrackId,
 }
 
 /// v2 §3.2: typed replacement of one track parameter.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetTrackParam {
     /// Track to edit.
     pub track: TrackId,
@@ -355,7 +361,7 @@ pub struct SetTrackParam {
 }
 
 /// v3.3 §1 / Phase 0 import placement: add one explicit clip.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddClip {
     /// Destination track.
     pub track: TrackId,
@@ -370,7 +376,7 @@ pub struct AddClip {
 }
 
 /// v2 §3.2 adapted to v3.3 placement typing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MoveClip {
     /// Clip to move.
     pub clip: ClipId,
@@ -381,7 +387,7 @@ pub struct MoveClip {
 }
 
 /// v2 §3.2 adapted to a v3.3 relative duration split point.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SplitClip {
     /// Clip to split.
     pub clip: ClipId,
@@ -392,7 +398,7 @@ pub struct SplitClip {
 }
 
 /// v2 §3.2 adapted to an explicit v3.3 target extent.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrimClip {
     /// Clip to trim.
     pub clip: ClipId,
@@ -403,7 +409,7 @@ pub struct TrimClip {
 }
 
 /// v2 §3.2 adapted to v3.3 duration typing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetFade {
     /// Clip to edit.
     pub clip: ClipId,
@@ -414,7 +420,7 @@ pub struct SetFade {
 }
 
 /// v3.3 §1.2: change clip gain.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetClipGain {
     /// Clip to edit.
     pub clip: ClipId,
@@ -423,7 +429,7 @@ pub struct SetClipGain {
 }
 
 /// v3.3 §2: change placement representation and report quantization.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetClipTimebase {
     /// Clip to convert.
     pub clip: ClipId,
@@ -432,14 +438,14 @@ pub struct SetClipTimebase {
 }
 
 /// v2 §3.2: destructive clip deletion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DeleteClip {
     /// Clip to delete.
     pub clip: ClipId,
 }
 
 /// v2 §3.2: planned tempo edit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetTempo {
     /// New constant tempo.
     pub bpm: f64,
@@ -448,7 +454,7 @@ pub struct SetTempo {
 }
 
 /// v2 §3.2: planned MIDI note insertion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddNotes {
     /// MIDI clip to edit.
     pub clip: ClipId,
@@ -457,7 +463,7 @@ pub struct AddNotes {
 }
 
 /// v2 §3.2: planned effect insertion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InsertEffect {
     /// Destination track.
     pub track: TrackId,
@@ -470,7 +476,7 @@ pub struct InsertEffect {
 }
 
 /// v2 §3.2: planned effect parameter edit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetEffectParam {
     /// Effect instance.
     pub instance: InstanceId,
@@ -481,7 +487,7 @@ pub struct SetEffectParam {
 }
 
 /// v2 §3.2: planned effect bypass edit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetEffectEnabled {
     /// Effect instance.
     pub instance: InstanceId,
@@ -490,7 +496,7 @@ pub struct SetEffectEnabled {
 }
 
 /// v2 §3.2: planned preset load.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LoadPluginPreset {
     /// Effect instance.
     pub instance: InstanceId,
@@ -499,7 +505,7 @@ pub struct LoadPluginPreset {
 }
 
 /// v2 §3.2: planned destructive chain replacement.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplacePluginChain {
     /// Track whose chain would be replaced.
     pub track: TrackId,
@@ -508,7 +514,7 @@ pub struct ReplacePluginChain {
 }
 
 /// v2 §3.2: planned automation point insertion.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddAutomationPoint {
     /// Stable provider-defined target reference.
     pub target: String,
@@ -519,7 +525,7 @@ pub struct AddAutomationPoint {
 }
 
 /// v2 §3.2: planned automation curve replacement.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetAutomationCurve {
     /// Stable provider-defined target reference.
     pub target: String,
@@ -528,7 +534,7 @@ pub struct SetAutomationCurve {
 }
 
 /// v2 §3.2: planned destructive automation clear.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClearAutomation {
     /// Stable provider-defined target reference.
     pub target: String,
@@ -537,7 +543,8 @@ pub struct ClearAutomation {
 }
 
 /// v3 §3.2: the shared human/AI editing language.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum Command {
     /// Register an imported media asset.
     AddMediaAsset(AddMediaAsset),
@@ -585,8 +592,40 @@ pub enum Command {
     ClearAutomation(ClearAutomation),
 }
 
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+enum PublishedCommandSchema {
+    AddMediaAsset(AddMediaAsset),
+    AddTrack(AddTrack),
+    DeleteTrack(DeleteTrack),
+    SetTrackParam(SetTrackParam),
+    AddClip(AddClip),
+    MoveClip(MoveClip),
+    SplitClip(SplitClip),
+    TrimClip(TrimClip),
+    SetFade(SetFade),
+    SetClipGain(SetClipGain),
+    SetClipTimebase(SetClipTimebase),
+    DeleteClip(DeleteClip),
+}
+
+impl JsonSchema for Command {
+    fn schema_name() -> Cow<'static, str> {
+        "Command".into()
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        concat!(module_path!(), "::Command").into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        PublishedCommandSchema::json_schema(generator)
+    }
+}
+
 /// v3 §4: one transactional, explanatory, and undoable command unit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Batch {
     /// User-visible history and proposal label.
     pub label: String,
@@ -608,7 +647,8 @@ impl Batch {
 pub type CommandBatch = Batch;
 
 /// v3 §3.2: structured diff target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "id", rename_all = "snake_case")]
 pub enum DiffTarget {
     /// Whole-project metadata or policy-visible state.
     Project,
@@ -621,7 +661,8 @@ pub enum DiffTarget {
 }
 
 /// v3 §3.2: structured edit operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffOperation {
     /// Entity creation.
     Add,
@@ -640,7 +681,7 @@ pub enum DiffOperation {
 }
 
 /// v3 §3.2: immutable clip plus owning track for before/after values.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClipState {
     /// Owning track.
     pub track: TrackId,
@@ -649,7 +690,8 @@ pub struct ClipState {
 }
 
 /// v3 §3.2: typed before/after payload.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum DiffValue {
     /// Full media-pool record.
     MediaAsset(MediaAsset),
@@ -670,7 +712,7 @@ pub enum DiffValue {
 }
 
 /// v3 §3.2 / v3.3 §2: one structured target operation and before/after pair.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffChange {
     /// Changed target.
     pub target: DiffTarget,
@@ -685,7 +727,7 @@ pub struct DiffChange {
 }
 
 /// v3 §4: policy-visible size and destructive effect summary.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffImpact {
     affected_entities: usize,
     destructive_effects: usize,
@@ -704,7 +746,7 @@ impl DiffImpact {
 }
 
 /// v3 §3.2 / §4: machine-readable explanation and permission input.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StructuredDiff {
     changes: Vec<DiffChange>,
     impact: DiffImpact,

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -78,7 +79,7 @@ pub enum ProjectError {
 }
 
 /// v3 §3.1: stable opaque project identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ProjectId(Uuid);
 
@@ -95,7 +96,7 @@ impl ProjectId {
 }
 
 /// v3 §3.1: stable opaque track identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct TrackId(Uuid);
 
@@ -112,7 +113,7 @@ impl TrackId {
 }
 
 /// v3 §3.1: stable opaque effect-instance placeholder identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct InstanceId(Uuid);
 
@@ -129,7 +130,7 @@ impl InstanceId {
 }
 
 /// v3 §3.1: stable opaque automation-lane placeholder identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct AutomationLaneId(Uuid);
 
@@ -146,7 +147,7 @@ impl AutomationLaneId {
 }
 
 /// v3 §3.1: project meter used by the Phase 0 timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TimeSignature {
     numerator: u8,
     denominator: u8,
@@ -242,7 +243,7 @@ impl ProjectMeta {
 }
 
 /// v3 §3.1: track roles known to Phase 0; MIDI is typed but not command-enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrackKind {
     /// Audio clip lane.
@@ -256,7 +257,9 @@ pub enum TrackKind {
 }
 
 /// v3 §3.1: normalized stereo pan where -1 is left and 1 is right.
-#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "f64", into = "f64")]
 pub struct Pan(f64);
 
@@ -293,7 +296,7 @@ impl From<Pan> for f64 {
 }
 
 /// v3 §3.1: copyable Phase 0 track mixer parameters.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TrackMixState {
     /// Track gain.
     pub volume: Db,
@@ -317,7 +320,7 @@ impl Default for TrackMixState {
 }
 
 /// v3 §3.1: empty Phase 0 effect-chain placeholder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EffectInstance {
     id: InstanceId,
 }
@@ -335,7 +338,7 @@ impl EffectInstance {
 }
 
 /// v3 §3.1: empty Phase 0 automation-lane placeholder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AutomationLane {
     id: AutomationLaneId,
 }
@@ -353,7 +356,7 @@ impl AutomationLane {
 }
 
 /// v3 §3.1: immutable track view with copy-on-write clip storage.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Track {
     id: TrackId,
     kind: TrackKind,
@@ -493,7 +496,7 @@ impl Track {
 }
 
 /// v3 §10.1: persistence ownership mode for one media asset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaStorageMode {
     /// The original media is copied into the project.
@@ -505,7 +508,7 @@ pub enum MediaStorageMode {
 }
 
 /// v3 §3.1 / §10: minimum Phase 0 media-pool record without file I/O.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MediaAsset {
     id: MediaId,
     original_ref: Option<String>,

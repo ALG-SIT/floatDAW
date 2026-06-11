@@ -1,11 +1,14 @@
 //! v3 §3.4 shared history records and snapshot-based undo state.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{Command, Project, StructuredDiff};
 
 /// v3 §3.4: stable monotonic identifier for one in-memory history entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct HistoryEntryId(u64);
 
@@ -25,7 +28,9 @@ impl HistoryEntryId {
 ///
 /// Float Core does not read a clock. Callers choose the epoch and unit and must use
 /// one convention consistently when persisting or displaying entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct Timestamp(i64);
 
@@ -42,12 +47,13 @@ impl Timestamp {
 }
 
 /// v3 §3.4: human and AI operations share the same history representation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Actor {
     /// A human-originated UI or control operation.
     User,
     /// An AI-originated operation for one external session.
+    #[serde(rename = "ai")]
     AI {
         /// Stable session identifier supplied by the caller.
         session_id: String,
