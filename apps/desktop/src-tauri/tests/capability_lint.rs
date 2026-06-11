@@ -8,6 +8,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "subscribe_events",
     "import_media",
     "save_project",
+    "query_peaks",
     "transport_control",
     "list_drafts",
     "adopt_draft",

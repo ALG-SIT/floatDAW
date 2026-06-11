@@ -1,4 +1,4 @@
-use float_core::Batch;
+use float_core::{Batch, MediaId};
 use float_tools::{CommitView, DraftView, RejectDraftResult, TransportStateView};
 use serde::Serialize;
 use tauri::State;
@@ -58,6 +58,23 @@ pub fn import_media(
 #[tauri::command]
 pub fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
+}
+
+/// Returns waveform peak data as a binary `ArrayBuffer` (`bins × 8` bytes: min_f32_LE + max_f32_LE).
+#[tauri::command]
+pub fn query_peaks(
+    state: State<'_, DesktopRuntime>,
+    media_id: MediaId,
+    channel: u16,
+    start_frame: u64,
+    end_frame: u64,
+    bins: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = state
+        .facade
+        .query_peaks(media_id, channel, start_frame, end_frame, bins)
+        .map_err(error_string)?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

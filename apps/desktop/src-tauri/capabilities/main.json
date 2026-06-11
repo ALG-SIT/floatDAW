@@ -11,6 +11,7 @@
     "allow-subscribe-events",
     "allow-import-media",
     "allow-save-project",
+    "allow-query-peaks",
     "allow-transport-control",
     "allow-list-drafts",
     "allow-adopt-draft",

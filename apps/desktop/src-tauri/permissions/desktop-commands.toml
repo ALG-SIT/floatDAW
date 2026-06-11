@@ -26,6 +26,11 @@ description = "Allows the main editor to request atomic project save."
 commands.allow = ["save_project"]
 
 [[permission]]
+identifier = "allow-query-peaks"
+description = "Allows the main editor to request binary waveform peak data for a media asset."
+commands.allow = ["query_peaks"]
+
+[[permission]]
 identifier = "allow-transport-control"
 description = "Allows the main editor to control runtime transport."
 commands.allow = ["transport_control"]
