@@ -1,0 +1,170 @@
+//! MCP stdio process-level integration test.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use uuid::Uuid;
+
+fn send(stdin: &mut impl Write, message: Value) {
+    writeln!(stdin, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+    stdin.flush().unwrap();
+}
+
+fn response_with_id(reader: &mut impl BufRead, expected_id: u64) -> Value {
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return value;
+        }
+    }
+}
+
+fn call_tool(
+    stdin: &mut impl Write,
+    reader: &mut impl BufRead,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    send(
+        stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        }),
+    );
+    response_with_id(reader, id)
+}
+
+#[test]
+fn stdio_initialize_list_capabilities_propose_and_adopt() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("stdio.floatproj");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_float-daw"))
+        .args([
+            "--mcp-stdio",
+            "--project",
+            project.to_str().unwrap(),
+            "--no-audio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "float-tools-integration-test",
+                    "version": "0.1.0"
+                }
+            }
+        }),
+    );
+    let initialize = response_with_id(&mut stdout, 1);
+    assert_eq!(initialize["result"]["protocolVersion"], json!("2025-11-25"));
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        }),
+    );
+
+    send(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let listed = response_with_id(&mut stdout, 2);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"get_capabilities"));
+    assert!(names.contains(&"propose_commands"));
+    assert!(names.contains(&"adopt_draft"));
+    let propose_schema = &tools
+        .iter()
+        .find(|tool| tool["name"] == "propose_commands")
+        .unwrap()["inputSchema"];
+    assert!(
+        !serde_json::to_string(propose_schema)
+            .unwrap()
+            .contains("set_tempo")
+    );
+
+    let capabilities = call_tool(&mut stdin, &mut stdout, 3, "get_capabilities", json!({}));
+    assert_eq!(
+        capabilities["result"]["structuredContent"]["result"]["permission_level"],
+        "propose_only"
+    );
+
+    let track_id = Uuid::from_u128(100);
+    let proposal = call_tool(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "propose_commands",
+        json!({
+            "batch": {
+                "label": "MCP integration track",
+                "commands": [{
+                    "kind": "add_track",
+                    "payload": {
+                        "id": track_id,
+                        "kind": "audio",
+                        "name": "MCP track"
+                    }
+                }]
+            }
+        }),
+    );
+    assert_eq!(proposal["result"]["structuredContent"]["ok"], json!(true));
+    let draft_id = proposal["result"]["structuredContent"]["result"]["draft_id"]
+        .as_str()
+        .unwrap();
+
+    let adopted = call_tool(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "adopt_draft",
+        json!({ "draft_id": draft_id }),
+    );
+    assert_eq!(adopted["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(
+        adopted["result"]["structuredContent"]["result"]["revision"],
+        json!(1)
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert!(project.join("project.json").is_file());
+}
