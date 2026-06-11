@@ -37,10 +37,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     } else {
         let mut backend = CpalBackend::new();
-        let stream =
-            backend.open_output(StreamRequest::stereo(sample_rate, 256), rt.into_callback())?;
-        stream.start()?;
-        Some(stream)
+        match backend.open_output(StreamRequest::stereo(sample_rate, 256), rt.into_callback()) {
+            Ok(stream) => match stream.start() {
+                Ok(()) => Some(stream),
+                Err(error) => {
+                    eprintln!(
+                        "float-daw: audio output unavailable; continuing transport-only: {error}"
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "float-daw: audio output unavailable; continuing transport-only: {error}"
+                );
+                None
+            }
+        }
     };
 
     let api = Arc::new(ToolApi::new(
