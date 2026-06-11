@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use float_core::{
-    AddTrack, Batch, Command, DeleteTrack, PermissionLevel, SetTrackParam, TrackId, TrackKind,
-    TrackParam,
+    AddTrack, Batch, ClipId, Command, DeleteTrack, DurationValue, PermissionLevel, SetTrackParam,
+    SplitClip, TrackId, TrackKind, TrackParam,
 };
 use float_desktop::{BackendStatusView, DesktopFacade};
 use float_tools::{
@@ -171,4 +171,52 @@ fn phase_zero_import_mix_transport_undo_and_save_flow() {
     );
     assert_eq!(facade.save_project().unwrap(), 3);
     assert!(temp.path().join("facade.floatproj/project.json").is_file());
+}
+
+#[test]
+fn split_clip_round_trips_through_undo_and_redo() {
+    let (temp, _service, facade, _drafts) = setup();
+    let wav = temp.path().join("split-flow.wav");
+    let mut writer = hound::WavWriter::create(
+        &wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for _ in 0..4_800 {
+        writer.write_sample::<i16>(0).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    facade.import_media_path(&wav).unwrap();
+    let imported = facade.query_state().unwrap();
+    let track = &imported.tracks[0];
+    let clip = track.clips[0].clip_id;
+    let right = ClipId::from_uuid(Uuid::new_v4());
+
+    facade
+        .apply_batch(Batch::new(
+            "Split imported clip",
+            vec![Command::SplitClip(SplitClip {
+                clip,
+                right_clip: right,
+                at: DurationValue::Samples(2_400),
+            })],
+        ))
+        .unwrap();
+
+    let split = facade.query_state().unwrap();
+    assert_eq!(split.tracks[0].clips.len(), 2);
+
+    facade.undo(false).unwrap();
+    let undone = facade.query_state().unwrap();
+    assert_eq!(undone.tracks[0].clips.len(), 1);
+
+    facade.redo(false).unwrap();
+    let redone = facade.query_state().unwrap();
+    assert_eq!(redone.tracks[0].clips.len(), 2);
 }

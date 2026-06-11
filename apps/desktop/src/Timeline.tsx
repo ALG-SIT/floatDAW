@@ -20,12 +20,15 @@ const MAX_SAMPLES_PER_PIXEL = 96000 * 60;
 interface Props {
   tracks: TrackDetail[];
   sampleRate: number;
+  revision: number;
   playheadSample: number;
   selectedClipId: string | null;
   snapMusical: boolean;
   onSelectClip: (id: string | null) => void;
   onApplyBatch: (batch: Batch) => void;
 }
+
+const DEFAULT_TEMPO_BPM = 120;
 
 interface ViewState {
   startSample: number;
@@ -47,6 +50,7 @@ interface DragState {
 export default function Timeline({
   tracks,
   sampleRate,
+  revision,
   playheadSample,
   selectedClipId,
   snapMusical,
@@ -67,6 +71,28 @@ export default function Timeline({
   });
   const [dragPreview, setDragPreview] = useState<number | null>(null); // delta in samples
 
+  const quantizeSampleToBeat = useCallback(
+    (sample: number): number => {
+      if (!snapMusical) return sample;
+      // Phase 0 keeps one constant tempo map (120 BPM); snap quantizes by beat in sample domain.
+      const beatSamples = Math.max(
+        1,
+        Math.round((sampleRate * 60) / DEFAULT_TEMPO_BPM),
+      );
+      return Math.round(sample / beatSamples) * beatSamples;
+    },
+    [sampleRate, snapMusical],
+  );
+
+  const findSelectedClip = useCallback((): ClipDetail | null => {
+    if (!selectedClipId) return null;
+    for (const track of tracks) {
+      const clip = track.clips.find((c) => c.clip_id === selectedClipId);
+      if (clip) return clip;
+    }
+    return null;
+  }, [selectedClipId, tracks]);
+
   // Initialize renderer
   useLayoutEffect(() => {
     const gl = glRef.current!;
@@ -82,6 +108,13 @@ export default function Timeline({
       rendererRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    // Invalidate all peak cache entries on revision changes (undo/redo/import/edits).
+    peaksRef.current.clear();
+    pendingPeaksRef.current.clear();
+    rendererRef.current?.clearPeaks();
+  }, [revision]);
 
   // Build viewport from canvas dimensions + view state
   const buildViewport = useCallback((): Viewport | null => {
@@ -354,6 +387,43 @@ export default function Timeline({
   // Delete selected clip via destructive confirm
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.target instanceof HTMLElement
+        && (event.target.tagName === "INPUT"
+          || event.target.tagName === "TEXTAREA"
+          || event.target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (event.key.toLowerCase() === "s" && !event.metaKey && !event.ctrlKey) {
+        const clip = findSelectedClip();
+        if (!clip) return;
+        const splitSample = quantizeSampleToBeat(playheadSample);
+        const clipStart = clip.placement.start;
+        const clipLen = clip.extent.len;
+        const relative = splitSample - clipStart;
+        const canSplit = relative > 0 && relative < clipLen;
+        if (!canSplit) {
+          return;
+        }
+        event.preventDefault();
+        onApplyBatch({
+          label: "Split clip",
+          commands: [
+            {
+              kind: "split_clip",
+              payload: {
+                clip: clip.clip_id,
+                right_clip: crypto.randomUUID(),
+                at: { type: "samples", value: relative },
+              },
+            },
+          ],
+        });
+        return;
+      }
+
       if (event.key !== "Delete" && event.key !== "Backspace") return;
       if (!selectedClipId) return;
       for (const track of tracks) {
@@ -369,7 +439,15 @@ export default function Timeline({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedClipId, tracks, onApplyBatch, onSelectClip]);
+  }, [
+    selectedClipId,
+    tracks,
+    playheadSample,
+    onApplyBatch,
+    onSelectClip,
+    findSelectedClip,
+    quantizeSampleToBeat,
+  ]);
 
   const totalHeight = RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX;
 

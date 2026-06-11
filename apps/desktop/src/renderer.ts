@@ -49,6 +49,9 @@ export interface TimelineRenderer {
   /** Supply freshly loaded peak data for one media asset. */
   updatePeaks(mediaId: string, peaks: PeakData): void;
 
+  /** Drops cached peak buffers, forcing lazy reload for visible media. */
+  clearPeaks(): void;
+
   /** Called once when the renderer is no longer needed. */
   destroy(): void;
 }

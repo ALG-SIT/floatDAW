@@ -18,12 +18,11 @@ const WAV = process.env.FLOAT_WAV ?? "/tmp/float-e2e-test.wav";
 export const config: Options.Testrunner = {
   runner: "local",
   port: 4445,
-  specs: ["./e2e/**/*.spec.ts"],
+  specs: ["./**/*.spec.ts"],
   exclude: [],
   maxInstances: 1,
   capabilities: [
     {
-      // tauri-driver exposes a WebDriver endpoint that wraps the desktop app
       "tauri:options": {
         application: APP,
         args: ["--project", PROJECT],
@@ -41,8 +40,6 @@ export const config: Options.Testrunner = {
       "tauri",
       {
         tauriDriverPath: "tauri-driver",
-        // Project file is created by the test if it doesn't exist yet.
-        createApplicationArgs: [],
       },
     ],
   ],

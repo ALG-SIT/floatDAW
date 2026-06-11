@@ -98,6 +98,10 @@ export class WebGL2Renderer implements TimelineRenderer {
     this.peaks.set(mediaId, peaks);
   }
 
+  clearPeaks(): void {
+    this.peaks.clear();
+  }
+
   draw(
     vp: Viewport,
     tracks: TrackDetail[],

@@ -251,6 +251,7 @@ export default function App() {
             <Timeline
               tracks={tracks}
               sampleRate={ui.project.sample_rate}
+              revision={ui.project.revision}
               playheadSample={transport?.position_sample ?? 0}
               selectedClipId={selectedClipId}
               snapMusical={snapMusical}

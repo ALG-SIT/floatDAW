@@ -297,7 +297,7 @@ impl BridgeServer {
             pid: std::process::id(),
         };
         let discovery_path = discovery_path(project_dir);
-        let discovery_tmp = bridge_dir.join("bridge.json.tmp");
+        let discovery_tmp = bridge_dir.join(format!("bridge-{}.tmp", Uuid::new_v4()));
         let mut discovery_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -394,7 +394,20 @@ fn bridge_accept_loop(
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
