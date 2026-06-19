@@ -10,3 +10,5 @@ apps/desktop/src-tauri/icons/StoreLogo.png
 .idea/
 .vscode/
 *.swp
+external/
+

@@ -1,12 +1,16 @@
 [workspace]
 members = [
     "crates/float-core",
+    "crates/float-clap-host-adapter",
     "crates/float-dsp",
     "crates/float-engine",
     "crates/float-ffi",
     "crates/float-media",
     "crates/float-persist",
     "crates/float-plugin",
+    "crates/float-plugin-sandbox",
+    "crates/float-vst3",
+    "crates/float-self-clap",
     "crates/float-tools",
     "apps/desktop/src-tauri",
 ]
@@ -15,7 +19,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
