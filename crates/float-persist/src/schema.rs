@@ -2,8 +2,8 @@
 
 use float_core::{
     AutomationLane, Clip, Db, EffectInstance, MediaAsset, MixerState, Pan, Project, ProjectError,
-    ProjectId, ProjectMeta, ProjectRevision, TempoMap, TimeSignature, Track, TrackId, TrackKind,
-    TrackMixState,
+    ProjectId, ProjectMeta, ProjectRevision, SendRoute, TempoMap, TimeSignature, Track, TrackId,
+    TrackKind, TrackMixState,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -83,6 +83,7 @@ impl ProjectEnvelope {
             tracks: project.tracks().iter().map(TrackEnvelope::from).collect(),
             mixer: MixerEnvelope {
                 master_track: project.mixer().master_track(),
+                sends: project.mixer().sends().to_vec(),
             },
             pool: project.pool().to_vec(),
             project_revision: revision.get(),
@@ -135,7 +136,7 @@ impl ProjectEnvelope {
         let project = Project::new(
             meta,
             tracks,
-            MixerState::new(self.mixer.master_track),
+            MixerState::with_sends(self.mixer.master_track, self.mixer.sends),
             self.pool,
         )?;
 
@@ -186,6 +187,8 @@ struct TimeSignatureEnvelope {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct MixerEnvelope {
     master_track: Option<TrackId>,
+    #[serde(default)]
+    sends: Vec<SendRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

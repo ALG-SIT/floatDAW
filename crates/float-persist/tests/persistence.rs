@@ -194,7 +194,7 @@ fn generated_project(
             TrackMixState {
                 volume: Db::new(gain).unwrap(),
                 pan: Pan::new(pan).unwrap(),
-                mute: name_suffix % 2 == 0,
+                mute: name_suffix.is_multiple_of(2),
                 solo: false,
             },
         ),
