@@ -9,7 +9,8 @@ use float_core::{
     Timestamp, TrackId, TrackKind,
 };
 use float_engine::{
-    AudioBackendAdapter, EngineService, EngineServiceThread, NullBackend, StreamRequest,
+    AudioBackendAdapter, CallbackTimingSummary, EngineService, EngineServiceThread, NullBackend,
+    StreamRequest,
 };
 use float_media::MediaImportService;
 use tempfile::tempdir;
@@ -168,4 +169,39 @@ fn dedicated_service_thread_commits_and_publishes_before_rt_continues() {
     let metrics = service_thread.shutdown().unwrap();
     assert_eq!(metrics.graph_swaps, 1);
     assert_eq!(metrics.graphs_retired, 2);
+}
+
+#[test]
+fn resident_service_thread_accepts_backend_timing_summaries() {
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(20)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    let (service_thread, rt) = EngineServiceThread::spawn(service).unwrap();
+    drop(rt);
+    service_thread
+        .record_callback_timing(CallbackTimingSummary {
+            median_ns: 2_600_000,
+            p99_ns: 2_750_000,
+            max_ns: 3_000_000,
+            xrun_count: 2,
+            sample_count: 128,
+        })
+        .unwrap();
+    let metrics = service_thread.shutdown().unwrap();
+    assert_eq!(metrics.callback_median_ns, 2_600_000);
+    assert_eq!(metrics.callback_p99_ns, 2_750_000);
+    assert_eq!(metrics.callback_worst_ns, 3_000_000);
+    assert_eq!(metrics.xrun_count, 2);
 }

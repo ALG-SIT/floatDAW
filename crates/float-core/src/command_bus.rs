@@ -92,7 +92,12 @@ impl CommandPolicy {
                 permission_level,
                 true,
                 true,
-                vec![CommandKind::DeleteTrack, CommandKind::DeleteClip],
+                vec![
+                    CommandKind::DeleteTrack,
+                    CommandKind::DeleteClip,
+                    CommandKind::ReplacePluginChain,
+                    CommandKind::ClearAutomation,
+                ],
                 max_batch_size,
             ),
         }

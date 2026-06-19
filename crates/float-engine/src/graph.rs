@@ -1,17 +1,24 @@
 //! v3 §5 Phase 0 Track(ClipPlayer→Gain/Pan→Mute/Solo)→Master graph compiler.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use float_clap_host_adapter::{RetainedClapChain, RetainedClapSpec, RetainedParameterEvent};
 use float_core::{
-    BeatTick, ClipExtent, ClipPlacement, DurationValue, Fade, FadeCurve, MediaId, Project,
-    StretchMode, TrackId, TrackKind,
+    AutomationLaneState, BeatTick, ClipExtent, ClipPlacement, DurationValue, Fade, FadeCurve,
+    InstanceId, MediaId, Project, StretchMode, TrackId, TrackKind,
 };
 use float_media::MediaBuffer;
+use float_plugin::RtPluginProcessor;
+use float_plugin_sandbox::{PluginHealth, SandboxGainChain, SandboxParameterEvent};
 use thiserror::Error;
 
-use crate::{BlockEvent, RtEvent, RtTrackParameter};
+use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
+
+const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
+const MAX_HOSTED_EVENTS: usize = 4_096;
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -38,16 +45,59 @@ pub enum GraphCompileError {
     /// A timeline value overflowed or could not be represented.
     #[error("invalid compiled timeline range")]
     InvalidTimelineRange,
+    /// A BuiltIn processor could not be instantiated from persisted project data.
+    #[error("plug-in {plugin_id} could not be compiled: {message}")]
+    Plugin {
+        /// Stable plug-in identifier.
+        plugin_id: String,
+        /// Structured backend error rendered without retaining an allocation-prone source.
+        message: String,
+    },
+    /// A content-addressed plug-in state could not be loaded or verified.
+    #[error("plug-in state {hash} could not be loaded: {message}")]
+    PluginState {
+        /// Requested state digest.
+        hash: String,
+        /// Persistence or state-decoding failure.
+        message: String,
+    },
+}
+
+/// One effect that was bypassed while compiling a playable degraded graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphCompileWarning {
+    /// Stable machine-readable warning code.
+    pub code: &'static str,
+    /// Affected effect instance.
+    pub instance_id: InstanceId,
+}
+
+/// Runtime health for one plug-in instance in the compiled graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginHealthSnapshot {
+    /// Affected effect instance.
+    pub instance_id: InstanceId,
+    /// Current sandbox health classification.
+    pub health: PluginHealth,
 }
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
 #[derive(Default)]
-pub struct GraphCompiler;
+pub struct GraphCompiler {
+    project_dir: Option<PathBuf>,
+}
 
 impl GraphCompiler {
     /// Creates a stateless Phase 0 compiler.
     pub const fn new() -> Self {
-        Self
+        Self { project_dir: None }
+    }
+
+    /// Creates a compiler that can resolve content-addressed plug-in state.
+    pub fn with_project_dir(project_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            project_dir: Some(project_dir.into()),
+        }
     }
 
     /// Resolves every clip placement and embeds media `Arc` references into the graph.
@@ -62,11 +112,294 @@ impl GraphCompiler {
             .iter()
             .any(|track| track.kind() == TrackKind::Audio && track.solo());
         let mut tracks = Vec::new();
+        let mut warnings = Vec::new();
         for track in project
             .tracks()
             .iter()
-            .filter(|track| track.kind() == TrackKind::Audio)
+            .filter(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Bus))
         {
+            let mut processors = Vec::new();
+            let enabled_effects = track
+                .chain()
+                .iter()
+                .filter(|effect| effect.enabled())
+                .collect::<Vec<_>>();
+            let clap_only = !enabled_effects.is_empty()
+                && enabled_effects.iter().all(|effect| {
+                    effect.plugin_id().backend == float_core::PluginBackendKind::Clap
+                });
+            let mut hosted_specs = Vec::new();
+            let mut hosted_processors = Vec::new();
+            for effect in track.chain().iter().filter(|effect| effect.enabled()) {
+                let state = if let Some(state_ref) = effect.state_ref() {
+                    let Some(project_dir) = &self.project_dir else {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_state_load_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    };
+                    match float_persist::load_plugin_state(project_dir, state_ref) {
+                        Ok(state) => Some(state),
+                        Err(_) => {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_state_load_failed",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if effect.plugin_id().backend == float_core::PluginBackendKind::Clap {
+                    if !clap_only {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_mixed_backend_chain_unsupported",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    let Some(kind) = HostedProcessorKind::from_plugin_id(&effect.plugin_id().id)
+                    else {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_instantiate_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    };
+                    let mut initial_parameters = Vec::with_capacity(effect.params().len());
+                    let mut invalid_parameter = false;
+                    for (parameter, value) in effect.params() {
+                        let Some(parameter_id) = kind.parameter_id(parameter) else {
+                            invalid_parameter = true;
+                            break;
+                        };
+                        initial_parameters.push((parameter_id, *value));
+                    }
+                    if invalid_parameter {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_parameter_invalid",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    let chain_index = hosted_specs.len();
+                    hosted_specs.push(RetainedClapSpec {
+                        plugin_id: effect.plugin_id().id.clone(),
+                        state,
+                        initial_parameters,
+                    });
+                    hosted_processors.push(CompiledProcessor {
+                        instance_id: effect.id(),
+                        latency_samples: 0,
+                        processor: CompiledProcessorKind::Hosted { chain_index, kind },
+                    });
+                    continue;
+                }
+                if effect.plugin_id().backend == float_core::PluginBackendKind::Vst3 {
+                    if effect.plugin_id().id == "dev.floatdaw.sandbox-gain" {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_unavailable",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    if effect.plugin_id().id == "dev.steinberg.again" {
+                        let Some(bundle) = discover_again_bundle() else {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_unavailable",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        };
+                        let Ok(chain) = SandboxGainChain::new_vst3_again(bundle) else {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_instantiate_failed",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        };
+                        let processor = CompiledProcessor {
+                            instance_id: effect.id(),
+                            latency_samples: chain.latency_samples(),
+                            processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
+                        };
+                        let mut valid = true;
+                        for (parameter, value) in effect.params() {
+                            if !processor.set_parameter_rt(None, parameter, *value, 0) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if valid {
+                            processors.push(processor);
+                        } else {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_parameter_invalid",
+                                instance_id: effect.id(),
+                            });
+                        }
+                        continue;
+                    }
+                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test" {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_instantiate_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    let processor = CompiledProcessor {
+                        instance_id: effect.id(),
+                        latency_samples: effect.latency_samples().saturating_add(
+                            float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
+                                * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+                        ),
+                        processor: CompiledProcessorKind::SandboxGain(Box::new(
+                            SandboxGainChain::new(effect.latency_samples()),
+                        )),
+                    };
+                    let mut valid = true;
+                    for (parameter, value) in effect.params() {
+                        if !processor.set_parameter_rt(None, parameter, *value, 0) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid {
+                        processors.push(processor);
+                    } else {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_parameter_invalid",
+                            instance_id: effect.id(),
+                        });
+                    }
+                    continue;
+                }
+                let processor = match effect.plugin_id().backend {
+                    float_core::PluginBackendKind::BuiltIn => match state.as_deref() {
+                        Some(state) => RtPluginProcessor::builtin_from_state(
+                            &effect.plugin_id().id,
+                            project.meta().sample_rate(),
+                            state,
+                            effect.latency_samples(),
+                        ),
+                        None => RtPluginProcessor::builtin(
+                            &effect.plugin_id().id,
+                            project.meta().sample_rate(),
+                            effect.params(),
+                            effect.latency_samples(),
+                        ),
+                    },
+                    _ => Err(float_plugin::PluginError::NotFound(
+                        effect.plugin_id().id.clone(),
+                    )),
+                };
+                match processor {
+                    Ok(processor) => processors.push(CompiledProcessor {
+                        instance_id: effect.id(),
+                        latency_samples: effect.latency_samples(),
+                        processor: CompiledProcessorKind::BuiltIn(processor),
+                    }),
+                    Err(float_plugin::PluginError::InvalidState) => {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_state_load_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_instantiate_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
+                }
+                if let Some(processor) = processors.last() {
+                    for (parameter, value) in effect.params() {
+                        if !processor.set_parameter_rt(None, parameter, *value, 0) {
+                            processors.pop();
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_parameter_invalid",
+                                instance_id: effect.id(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            let hosted_chain = if hosted_specs.len() == enabled_effects.len() && clap_only {
+                match self_clap_binary_path().and_then(|path| {
+                    RetainedClapChain::load(
+                        path,
+                        project.meta().sample_rate(),
+                        MAX_HOSTED_BLOCK_FRAMES,
+                        MAX_HOSTED_EVENTS,
+                        &hosted_specs,
+                    )
+                    .ok()
+                }) {
+                    Some(chain) => {
+                        processors = hosted_processors;
+                        Some(chain)
+                    }
+                    None => {
+                        for effect in enabled_effects {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_instantiate_failed",
+                                instance_id: effect.id(),
+                            });
+                        }
+                        processors.clear();
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let mut automation = Vec::new();
+            for lane in track
+                .automation()
+                .iter()
+                .filter(|lane| lane.state() == &AutomationLaneState::Active)
+            {
+                let Some(processor) = processors
+                    .iter()
+                    .position(|processor| processor.instance_id == lane.target().instance_id)
+                else {
+                    continue;
+                };
+                let mut points = lane
+                    .points()
+                    .iter()
+                    .map(|point| CompiledAutomationPoint {
+                        sample: point
+                            .at
+                            .resolve_to_sample(project.meta().tempo_map())
+                            .get()
+                            .max(0) as u64,
+                        value: point.value,
+                    })
+                    .collect::<Vec<_>>();
+                points.sort_by_key(|point| point.sample);
+                if !points.is_empty()
+                    && processors[processor].set_parameter_rt(
+                        hosted_chain.as_ref(),
+                        lane.target().param_id.as_str(),
+                        points[0].value,
+                        0,
+                    )
+                {
+                    automation.push(CompiledAutomation {
+                        processor,
+                        parameter: lane.target().param_id.clone(),
+                        points,
+                        write_state: AtomicU8::new(0),
+                        manual_value: AtomicU64::new(0.0_f64.to_bits()),
+                    });
+                }
+            }
             let mut clips = Vec::new();
             for clip in track.clips() {
                 let float_core::ClipContent::Audio(audio) = &clip.content else {
@@ -113,7 +446,7 @@ impl GraphCompiler {
                     timeline_len,
                     source_start,
                     source_len,
-                    samples: buffer.shared_samples(),
+                    buffer: buffer.clone(),
                     channels: buffer.channels(),
                     gain: db_to_gain(clip.gain.get()),
                     fade_in,
@@ -121,17 +454,58 @@ impl GraphCompiler {
                 });
             }
             tracks.push(CompiledTrack {
+                chain_latency: hosted_chain.as_ref().map_or_else(
+                    || {
+                        processors
+                            .iter()
+                            .map(CompiledProcessor::latency_samples)
+                            .sum()
+                    },
+                    RetainedClapChain::latency_samples,
+                ),
                 id: track.id(),
+                kind: track.kind(),
                 clips,
+                processors,
+                automation,
+                hosted_chain,
+                compensated_delay: 0,
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
                 pan_bits: AtomicU64::new(track.pan().get().to_bits()),
                 mute: track.mute(),
                 audible_by_solo: !any_solo || track.solo(),
             });
         }
+        let maximum_latency = tracks
+            .iter()
+            .map(|track| track.chain_latency)
+            .max()
+            .unwrap_or(0);
+        for track in &mut tracks {
+            track.compensated_delay = maximum_latency.saturating_sub(track.chain_latency);
+        }
+        let sends = project
+            .mixer()
+            .sends()
+            .iter()
+            .filter_map(|send| {
+                let source = tracks.iter().position(|track| track.id == send.source)?;
+                let destination = tracks
+                    .iter()
+                    .position(|track| track.id == send.destination)?;
+                Some(CompiledSend {
+                    source,
+                    destination,
+                    gain: db_to_gain(send.gain.get()),
+                    enabled: send.enabled,
+                })
+            })
+            .collect();
         Ok(CompiledGraph {
             generation,
             tracks,
+            sends,
+            warnings,
             drop_audit: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -141,6 +515,8 @@ impl GraphCompiler {
 pub struct CompiledGraph {
     generation: u64,
     tracks: Vec<CompiledTrack>,
+    sends: Vec<CompiledSend>,
+    warnings: Vec<GraphCompileWarning>,
     drop_audit: Arc<AtomicBool>,
 }
 
@@ -150,8 +526,56 @@ impl CompiledGraph {
         self.generation
     }
 
+    /// Returns effects bypassed during degraded compilation.
+    pub fn warnings(&self) -> &[GraphCompileWarning] {
+        &self.warnings
+    }
+
+    /// Polls non-RT sandbox process state and returns health for UI/API surfacing.
+    pub fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
+        let mut health = Vec::new();
+        for warning in &self.warnings {
+            if matches!(
+                warning.code,
+                "plugin_unavailable" | "plugin_instantiate_failed" | "plugin_state_load_failed"
+            ) {
+                health.push(PluginHealthSnapshot {
+                    instance_id: warning.instance_id,
+                    health: PluginHealth::Unavailable,
+                });
+            }
+        }
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    health.push(PluginHealthSnapshot {
+                        instance_id: processor.instance_id,
+                        health: chain.poll_health(),
+                    });
+                }
+            }
+        }
+        health
+    }
+
     pub(crate) fn drop_audit(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.drop_audit)
+    }
+
+    pub(crate) fn start_processing(&self) {
+        for track in &self.tracks {
+            if let Some(chain) = &track.hosted_chain {
+                let _ = chain.start_processing();
+            }
+        }
+    }
+
+    pub(crate) fn stop_processing(&self) {
+        for track in &self.tracks {
+            if let Some(chain) = &track.hosted_chain {
+                chain.stop_processing();
+            }
+        }
     }
 
     pub(crate) fn render_block(
@@ -160,15 +584,41 @@ impl CompiledGraph {
         output: &mut [f32],
         events: &mut crate::event::RtEventReceiver,
     ) {
+        self.render_block_impl(timeline_start, output, Some(events));
+    }
+
+    /// Renders through the same compiled graph code without an RT event source.
+    pub fn render_offline_block(&self, timeline_start: u64, output: &mut [f32]) {
+        self.render_block_impl(timeline_start, output, None);
+    }
+
+    fn render_block_impl(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+        mut events: Option<&mut crate::event::RtEventReceiver>,
+    ) {
         output.fill(0.0);
         let frames = output.len() / 2;
+        for track in &self.tracks {
+            if let Some(chain) = &track.hosted_chain {
+                let _ = chain.begin_block(frames);
+            }
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    let _ = chain.begin_block(frames);
+                }
+            }
+        }
         for frame_offset in 0..frames {
-            while events
-                .peek()
-                .is_some_and(|event| event.sample_offset as usize <= frame_offset)
-            {
-                if let Some(event) = events.pop() {
-                    self.apply_event(event);
+            if let Some(receiver) = events.as_deref_mut() {
+                while receiver
+                    .peek()
+                    .is_some_and(|event| event.sample_offset as usize <= frame_offset)
+                {
+                    if let Some(event) = receiver.pop() {
+                        self.apply_event(event);
+                    }
                 }
             }
             let Some(timeline_sample) = timeline_start.checked_add(frame_offset as u64) else {
@@ -180,10 +630,63 @@ impl CompiledGraph {
             let mut left = 0.0;
             let mut right = 0.0;
             for track in &self.tracks {
-                track.render_sample(timeline_sample, &mut left, &mut right);
+                if track.kind == TrackKind::Audio {
+                    if track.hosted_chain.is_some() {
+                        track.render_hosted_input_sample(timeline_sample, frame_offset);
+                    } else if track.has_sandbox_gain() {
+                        track.render_sandbox_input_sample(timeline_sample, frame_offset);
+                    } else {
+                        track.render_sample(timeline_sample, &mut left, &mut right);
+                    }
+                }
+            }
+            for send in &self.sends {
+                if !send.enabled {
+                    continue;
+                }
+                let mut send_left = 0.0;
+                let mut send_right = 0.0;
+                self.tracks[send.source].render_sample(
+                    timeline_sample,
+                    &mut send_left,
+                    &mut send_right,
+                );
+                send_left *= send.gain;
+                send_right *= send.gain;
+                self.tracks[send.destination].apply_mix(&mut send_left, &mut send_right);
+                left += send_left;
+                right += send_right;
             }
             output[frame_offset * 2] = left;
             output[frame_offset * 2 + 1] = right;
+        }
+        for track in &self.tracks {
+            let Some(chain) = &track.hosted_chain else {
+                continue;
+            };
+            let _ = chain.process();
+            for frame in 0..frames {
+                let Some((mut left, mut right)) = chain.output_frame(frame) else {
+                    continue;
+                };
+                track.apply_mix(&mut left, &mut right);
+                output[frame * 2] += left;
+                output[frame * 2 + 1] += right;
+            }
+        }
+        for track in &self.tracks {
+            let Some(chain) = track.sandbox_gain_chain() else {
+                continue;
+            };
+            let _ = chain.process_block_rt(frames);
+            for frame in 0..frames {
+                let Some((mut left, mut right)) = chain.output_frame(frame) else {
+                    continue;
+                };
+                track.apply_mix(&mut left, &mut right);
+                output[frame * 2] += left;
+                output[frame * 2 + 1] += right;
+            }
         }
     }
 
@@ -205,12 +708,57 @@ impl CompiledGraph {
                     }
                 }
             }
+            RtEvent::SetPluginParam {
+                instance,
+                parameter,
+                value,
+                write,
+            } => {
+                for track in &self.tracks {
+                    let Some(processor) = track
+                        .processors
+                        .iter()
+                        .position(|candidate| candidate.instance_id == instance)
+                    else {
+                        continue;
+                    };
+                    let Some(parameter_name) = parameter.builtin_id() else {
+                        track.processors[processor].set_parameter_event_rt(
+                            track.hosted_chain.as_ref(),
+                            parameter,
+                            value,
+                            event.sample_offset,
+                        );
+                        return;
+                    };
+                    if let Some(lane) = track.automation.iter().find(|lane| {
+                        lane.processor == processor && lane.parameter == parameter_name
+                    }) {
+                        lane.apply_write(write, value);
+                    } else {
+                        track.processors[processor].set_parameter_rt(
+                            track.hosted_chain.as_ref(),
+                            parameter_name,
+                            value,
+                            event.sample_offset,
+                        );
+                    }
+                    return;
+                }
+            }
         }
     }
 }
 
 impl Drop for CompiledGraph {
     fn drop(&mut self) {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    chain.shutdown_child();
+                }
+            }
+        }
         assert!(
             !self.drop_audit.swap(true, Ordering::AcqRel),
             "compiled graph dropped more than once"
@@ -220,7 +768,13 @@ impl Drop for CompiledGraph {
 
 struct CompiledTrack {
     id: TrackId,
+    kind: TrackKind,
     clips: Vec<CompiledClip>,
+    processors: Vec<CompiledProcessor>,
+    automation: Vec<CompiledAutomation>,
+    hosted_chain: Option<RetainedClapChain>,
+    chain_latency: u32,
+    compensated_delay: u32,
     gain_db_bits: AtomicU64,
     pan_bits: AtomicU64,
     mute: bool,
@@ -234,17 +788,315 @@ impl CompiledTrack {
         }
         let mut track_left = 0.0;
         let mut track_right = 0.0;
+        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
         for clip in &self.clips {
-            clip.render_sample(timeline_sample, &mut track_left, &mut track_right);
+            clip.render_sample(source_sample, &mut track_left, &mut track_right);
+        }
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    self.hosted_chain.as_ref(),
+                    &lane.parameter,
+                    value,
+                    0,
+                );
+            }
+        }
+        for processor in &self.processors {
+            processor.process_frame(&mut track_left, &mut track_right);
+        }
+        self.apply_mix(&mut track_left, &mut track_right);
+        *left += track_left;
+        *right += track_right;
+    }
+
+    fn render_hosted_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
+        if self.mute || !self.audible_by_solo {
+            return;
+        }
+        let Some(chain) = &self.hosted_chain else {
+            return;
+        };
+        let mut left = 0.0;
+        let mut right = 0.0;
+        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
+        for clip in &self.clips {
+            clip.render_sample(source_sample, &mut left, &mut right);
+        }
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    Some(chain),
+                    &lane.parameter,
+                    value,
+                    frame_offset as u32,
+                );
+            }
+        }
+        let _ = chain.set_input_frame(frame_offset, left, right);
+    }
+
+    fn has_sandbox_gain(&self) -> bool {
+        self.sandbox_gain_chain().is_some()
+    }
+
+    fn sandbox_gain_chain(&self) -> Option<&SandboxGainChain> {
+        self.processors.iter().find_map(|processor| {
+            if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                Some(chain.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn render_sandbox_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
+        if self.mute || !self.audible_by_solo {
+            return;
+        }
+        let Some(chain) = self.sandbox_gain_chain() else {
+            return;
+        };
+        let mut left = 0.0;
+        let mut right = 0.0;
+        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
+        for clip in &self.clips {
+            clip.render_sample(source_sample, &mut left, &mut right);
+        }
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    self.hosted_chain.as_ref(),
+                    &lane.parameter,
+                    value,
+                    frame_offset as u32,
+                );
+            }
+        }
+        let _ = chain.set_input_frame(frame_offset, left, right);
+    }
+
+    fn apply_mix(&self, left: &mut f32, right: &mut f32) {
+        if self.mute || !self.audible_by_solo {
+            *left = 0.0;
+            *right = 0.0;
+            return;
         }
         let gain_db = f64::from_bits(self.gain_db_bits.load(Ordering::Acquire));
         let gain = db_to_gain(gain_db);
         let pan = f64::from_bits(self.pan_bits.load(Ordering::Acquire)) as f32;
         let left_pan = if pan > 0.0 { 1.0 - pan } else { 1.0 };
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };
-        *left += apply_gain(track_left, gain * left_pan);
-        *right += apply_gain(track_right, gain * right_pan);
+        *left = apply_gain(*left, gain * left_pan);
+        *right = apply_gain(*right, gain * right_pan);
     }
+}
+
+struct CompiledProcessor {
+    instance_id: InstanceId,
+    latency_samples: u32,
+    processor: CompiledProcessorKind,
+}
+
+enum CompiledProcessorKind {
+    BuiltIn(RtPluginProcessor),
+    SandboxGain(Box<SandboxGainChain>),
+    Hosted {
+        chain_index: usize,
+        kind: HostedProcessorKind,
+    },
+}
+
+impl CompiledProcessor {
+    fn latency_samples(&self) -> u32 {
+        self.latency_samples
+    }
+
+    fn set_parameter_event_rt(
+        &self,
+        hosted_chain: Option<&RetainedClapChain>,
+        parameter: crate::event::RtPluginParameter,
+        value: f64,
+        sample_offset: u32,
+    ) -> bool {
+        if let Some(parameter) = parameter.builtin_id() {
+            return self.set_parameter_rt(hosted_chain, parameter, value, sample_offset);
+        }
+        match (&self.processor, parameter) {
+            (
+                CompiledProcessorKind::SandboxGain(processor),
+                crate::event::RtPluginParameter::Vst3ParamId(parameter_id),
+            ) => processor.push_parameter_event(SandboxParameterEvent {
+                sample_offset,
+                parameter_id,
+                value,
+            }),
+            (
+                CompiledProcessorKind::Hosted { chain_index, .. },
+                crate::event::RtPluginParameter::ClapParamId(parameter_id),
+            ) => hosted_chain.is_some_and(|chain| {
+                chain.push_parameter_event(
+                    *chain_index,
+                    RetainedParameterEvent {
+                        sample_offset,
+                        parameter_id,
+                        value,
+                    },
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    fn set_parameter_rt(
+        &self,
+        hosted_chain: Option<&RetainedClapChain>,
+        parameter: &str,
+        value: f64,
+        sample_offset: u32,
+    ) -> bool {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => {
+                processor.set_parameter_rt(parameter, value)
+            }
+            CompiledProcessorKind::SandboxGain(processor) => {
+                if parameter != "gain" {
+                    return false;
+                }
+                processor.push_parameter_event(SandboxParameterEvent {
+                    sample_offset,
+                    parameter_id: 0,
+                    value,
+                })
+            }
+            CompiledProcessorKind::Hosted { chain_index, kind } => {
+                let Some(parameter_id) = kind.parameter_id(parameter) else {
+                    return false;
+                };
+                hosted_chain.is_some_and(|chain| {
+                    chain.push_parameter_event(
+                        *chain_index,
+                        RetainedParameterEvent {
+                            sample_offset,
+                            parameter_id,
+                            value,
+                        },
+                    )
+                })
+            }
+        }
+    }
+
+    fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => processor.process_frame(left, right),
+            CompiledProcessorKind::SandboxGain(_) => {}
+            CompiledProcessorKind::Hosted { .. } => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HostedProcessorKind {
+    Eq,
+    Compressor,
+}
+
+impl HostedProcessorKind {
+    fn from_plugin_id(plugin_id: &str) -> Option<Self> {
+        match plugin_id {
+            "dev.floatdaw.self-eq" => Some(Self::Eq),
+            "dev.floatdaw.self-comp" => Some(Self::Compressor),
+            _ => None,
+        }
+    }
+
+    fn parameter_id(self, parameter: &str) -> Option<u32> {
+        match (self, parameter) {
+            (Self::Eq, "low_gain_db") => Some(0),
+            (Self::Eq, "mid_gain_db") => Some(1),
+            (Self::Eq, "mid_frequency_hz") => Some(2),
+            (Self::Eq, "high_gain_db") => Some(3),
+            (Self::Compressor, "threshold_db") => Some(0),
+            (Self::Compressor, "ratio") => Some(1),
+            (Self::Compressor, "attack_ms") => Some(2),
+            (Self::Compressor, "release_ms") => Some(3),
+            (Self::Compressor, "makeup_gain_db") => Some(4),
+            _ => None,
+        }
+    }
+}
+
+struct CompiledAutomation {
+    processor: usize,
+    parameter: String,
+    points: Vec<CompiledAutomationPoint>,
+    write_state: AtomicU8,
+    manual_value: AtomicU64,
+}
+
+impl CompiledAutomation {
+    fn value_at(&self, sample: u64) -> Option<f64> {
+        let first = self.points.first()?;
+        if sample <= first.sample {
+            return Some(first.value);
+        }
+        let index = self.points.partition_point(|point| point.sample <= sample);
+        let Some(right) = self.points.get(index) else {
+            return self.points.last().map(|point| point.value);
+        };
+        let left = self.points[index - 1];
+        let span = right.sample.saturating_sub(left.sample);
+        if span == 0 {
+            return Some(right.value);
+        }
+        let position = sample.saturating_sub(left.sample);
+        let amount = position as f64 / span as f64;
+        Some(left.value + (right.value - left.value) * amount)
+    }
+
+    fn apply_write(&self, write: AutomationWrite, value: f64) {
+        match write {
+            AutomationWrite::Touch => {
+                self.manual_value.store(value.to_bits(), Ordering::Release);
+                self.write_state.store(1, Ordering::Release);
+            }
+            AutomationWrite::TouchEnd | AutomationWrite::Resume => {
+                self.write_state.store(0, Ordering::Release);
+            }
+            AutomationWrite::Latch | AutomationWrite::LatchEnd => {
+                if write == AutomationWrite::Latch {
+                    self.manual_value.store(value.to_bits(), Ordering::Release);
+                }
+                self.write_state.store(2, Ordering::Release);
+            }
+            AutomationWrite::Suspend => {
+                self.manual_value.store(value.to_bits(), Ordering::Release);
+                self.write_state.store(3, Ordering::Release);
+            }
+        }
+    }
+
+    fn rendered_value(&self, sample: u64) -> Option<f64> {
+        match self.write_state.load(Ordering::Acquire) {
+            0 => self.value_at(sample),
+            1..=3 => Some(f64::from_bits(self.manual_value.load(Ordering::Acquire))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CompiledAutomationPoint {
+    sample: u64,
+    value: f64,
+}
+
+struct CompiledSend {
+    source: usize,
+    destination: usize,
+    gain: f32,
+    enabled: bool,
 }
 
 struct CompiledClip {
@@ -252,7 +1104,7 @@ struct CompiledClip {
     timeline_len: usize,
     source_start: usize,
     source_len: usize,
-    samples: Arc<[f32]>,
+    buffer: MediaBuffer,
     channels: u16,
     gain: f32,
     fade_in: Option<CompiledFade>,
@@ -272,17 +1124,11 @@ impl CompiledClip {
             return;
         };
         let channels = usize::from(self.channels);
-        let Some(index) = source_frame.checked_mul(channels) else {
-            return;
-        };
-        if index >= self.samples.len() {
-            return;
-        }
-        let source_left = self.samples[index];
+        let source_left = self.buffer.sample_at(source_frame, 0);
         let source_right = if channels == 1 {
             source_left
         } else {
-            *self.samples.get(index + 1).unwrap_or(&0.0)
+            self.buffer.sample_at(source_frame, 1)
         };
         let fade = self.fade_gain(relative);
         let gain = self.gain * fade;
@@ -384,4 +1230,45 @@ fn db_to_gain(db: f64) -> f32 {
 
 fn apply_gain(sample: f32, gain: f32) -> f32 {
     if gain == 1.0 { sample } else { sample * gain }
+}
+
+fn self_clap_binary_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("FLOAT_SELF_CLAP_PATH").map(PathBuf::from)
+        && path.is_file()
+    {
+        return Some(path);
+    }
+    let file_name = format!(
+        "{}float_self_clap{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let executable_sibling = std::env::current_exe().ok().map(|mut path| {
+        while path
+            .file_name()
+            .is_some_and(|name| name != "debug" && name != "release")
+        {
+            path.pop();
+        }
+        path.join(&file_name)
+    });
+    [
+        executable_sibling,
+        Some(PathBuf::from("dist/FloatDSP.clap")),
+        Some(PathBuf::from("target/debug").join(&file_name)),
+        Some(PathBuf::from("target/release").join(&file_name)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| path.is_file())
+}
+
+fn discover_again_bundle() -> Option<PathBuf> {
+    std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("STEINBERG_VST3_SDK_BUILD_DIR")
+                .map(|dir| PathBuf::from(dir).join("VST3/AGain.vst3"))
+        })
+        .filter(|path| path.exists())
 }

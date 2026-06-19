@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
-use crate::{CompiledGraph, RtCallback, TransportControl};
+use crate::{CompiledGraph, PluginHealthSnapshot, RtCallback, TransportControl};
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,6 +19,14 @@ pub struct RuntimeMetrics {
     pub graphs_retired: u64,
     /// Number of processed RT blocks.
     pub processed_blocks: u64,
+    /// Service-aggregated callback deadline misses and proxy underruns.
+    pub xrun_count: u64,
+    /// Worst callback duration supplied by backend instrumentation, in nanoseconds.
+    pub callback_worst_ns: u64,
+    /// Median backend-native callback interval in nanoseconds.
+    pub callback_median_ns: u64,
+    /// 99th percentile backend-native callback interval in nanoseconds.
+    pub callback_p99_ns: u64,
 }
 
 /// Error returned when shutdown ordering violates v3.2 §2 ownership.
@@ -103,6 +111,11 @@ impl GraphRuntime {
         }
     }
 
+    fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
+        let graph = self.current.get();
+        graph.plugin_health()
+    }
+
     fn shutdown(self) -> Result<(u64, u64), RuntimeShutdownError> {
         if Arc::strong_count(&self.current) != 1 {
             return Err(RuntimeShutdownError::RtStillAttached);
@@ -184,6 +197,7 @@ impl PlaybackRuntime {
     pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
         self.event_receiver.take().map(|events| RtProcessor {
             current: Arc::clone(&self.graph.current),
+            active_graph: None,
             transport: Arc::clone(&self.rt_transport),
             events,
             processed_blocks: 0,
@@ -206,7 +220,16 @@ impl PlaybackRuntime {
             graph_swaps: self.graph.graph_swaps,
             graphs_retired: self.graph.graphs_retired,
             processed_blocks: 0,
+            xrun_count: 0,
+            callback_worst_ns: 0,
+            callback_median_ns: 0,
+            callback_p99_ns: 0,
         }
+    }
+
+    /// Returns current plug-in health from the published graph.
+    pub fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
+        self.graph.plugin_health()
     }
 
     /// Performs v3.2 §2 ordered final retirement after the backend stream is dropped.
@@ -216,6 +239,10 @@ impl PlaybackRuntime {
             graph_swaps,
             graphs_retired,
             processed_blocks: 0,
+            xrun_count: 0,
+            callback_worst_ns: 0,
+            callback_median_ns: 0,
+            callback_p99_ns: 0,
         })
     }
 }
@@ -223,6 +250,7 @@ impl PlaybackRuntime {
 /// RT-owned processor. Only this type reads `SharedCell` and consumes block events.
 pub struct RtProcessor {
     current: Arc<SharedCell<CompiledGraph>>,
+    active_graph: Option<Shared<CompiledGraph>>,
     transport: Arc<TransportState>,
     events: RtEventReceiver,
     processed_blocks: u64,
@@ -231,7 +259,7 @@ pub struct RtProcessor {
 impl RtProcessor {
     /// Processes one interleaved stereo callback without allocation, locking, or I/O.
     pub fn process(&mut self, output: &mut [f32]) {
-        if output.len() % 2 != 0 {
+        if !output.len().is_multiple_of(2) {
             output.fill(0.0);
             return;
         }
@@ -240,9 +268,25 @@ impl RtProcessor {
             return;
         }
         let position = self.transport.position();
-        let graph = self.current.get();
-        graph.render_block(position, output, &mut self.events);
-        drop(graph);
+        let published = self.current.get();
+        let changed = self
+            .active_graph
+            .as_ref()
+            .is_none_or(|active| active.generation() != published.generation());
+        if changed {
+            if let Some(active) = self.active_graph.take() {
+                active.stop_processing();
+                drop(active);
+            }
+            published.start_processing();
+            self.active_graph = Some(published);
+        } else {
+            drop(published);
+        }
+        self.active_graph
+            .as_ref()
+            .expect("active graph was just installed")
+            .render_block(position, output, &mut self.events);
         let frames = (output.len() / 2) as u64;
         self.transport.advance_to(position.saturating_add(frames));
         self.processed_blocks = self.processed_blocks.saturating_add(1);
@@ -256,5 +300,13 @@ impl RtProcessor {
     /// Converts this processor into the backend-neutral callback type.
     pub fn into_callback(mut self) -> RtCallback {
         Box::new(move |output| self.process(output))
+    }
+}
+
+impl Drop for RtProcessor {
+    fn drop(&mut self) {
+        if let Some(active) = self.active_graph.take() {
+            active.stop_processing();
+        }
     }
 }

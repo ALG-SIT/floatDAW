@@ -12,8 +12,10 @@ use float_core::{
     ProjectRevision, StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind,
     command_capability,
 };
+use float_dsp::{AnalysisKind, AnalysisSummary};
 use float_engine::{
     EngineServiceError, EngineServiceThread, EngineServiceThreadError, GraphCompileError,
+    PluginHealth,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -154,19 +156,42 @@ struct StoredDraft {
     base_revision: ProjectRevision,
     destructive: bool,
     diff: StructuredDiff,
+    created_at_ms: i64,
+    expires_at_ms: i64,
+    status: DraftStatus,
 }
 
 /// Process-wide proposal store shared by MCP connections and the trusted desktop UI.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DraftStore {
     drafts: Arc<Mutex<HashMap<Uuid, StoredDraft>>>,
+    subscribers: Arc<Mutex<Vec<std::sync::mpsc::Sender<()>>>>,
+    max_entries: usize,
+    expiry_ms: i64,
+}
+
+impl Default for DraftStore {
+    fn default() -> Self {
+        Self {
+            drafts: Arc::new(Mutex::new(HashMap::new())),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+            max_entries: 100,
+            expiry_ms: 30 * 60 * 1_000,
+        }
+    }
 }
 
 impl DraftStore {
     /// Returns all pending drafts in stable identifier order.
     pub fn list(&self) -> ToolResult<Vec<DraftView>> {
-        let mut drafts: Vec<_> = self
-            .lock()?
+        let now = now_millis();
+        let mut store = self.lock()?;
+        for draft in store.values_mut() {
+            if draft.status == DraftStatus::Pending && draft.expires_at_ms <= now {
+                draft.status = DraftStatus::Expired;
+            }
+        }
+        let mut drafts: Vec<_> = store
             .iter()
             .map(|(draft_id, draft)| DraftView {
                 draft_id: *draft_id,
@@ -175,6 +200,9 @@ impl DraftStore {
                 base_revision: draft.base_revision.get(),
                 destructive: draft.destructive,
                 diff: draft.diff.clone(),
+                created_at_ms: draft.created_at_ms,
+                expires_at_ms: draft.expires_at_ms,
+                status: draft.status,
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -188,6 +216,78 @@ impl DraftStore {
                 "The process-wide draft store could not be accessed.",
             )
         })
+    }
+
+    fn get(&self, draft_id: Uuid) -> ToolResult<StoredDraft> {
+        let mut store = self.lock()?;
+        let draft = store
+            .get(&draft_id)
+            .cloned()
+            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        if draft.status != DraftStatus::Pending || draft.expires_at_ms <= now_millis() {
+            if let Some(stored) = store.get_mut(&draft_id) {
+                stored.status = DraftStatus::Expired;
+            }
+            return Err(ToolError::new(
+                ToolErrorCode::NotFound,
+                "The requested draft is no longer pending.",
+            )
+            .with_detail("draft_id", json!(draft_id)));
+        }
+        Ok(draft)
+    }
+
+    /// Removes retained rejected and expired records.
+    pub fn clean_inactive(&self) -> ToolResult<usize> {
+        let mut drafts = self.lock()?;
+        let before = drafts.len();
+        drafts.retain(|_, draft| draft.status == DraftStatus::Pending);
+        let removed = before - drafts.len();
+        drop(drafts);
+        if removed > 0 {
+            self.notify();
+        }
+        Ok(removed)
+    }
+
+    fn insert(&self, draft_id: Uuid, draft: StoredDraft) -> ToolResult<()> {
+        let mut drafts = self.lock()?;
+        if drafts.len() >= self.max_entries {
+            let oldest_inactive = drafts
+                .iter()
+                .filter(|(_, draft)| draft.status != DraftStatus::Pending)
+                .min_by_key(|(_, draft)| draft.created_at_ms)
+                .map(|(id, _)| *id);
+            if let Some(id) = oldest_inactive {
+                drafts.remove(&id);
+            }
+        }
+        if drafts.len() >= self.max_entries {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "The process-wide draft limit has been reached.",
+            )
+            .with_detail("max_entries", json!(self.max_entries)));
+        }
+        drafts.insert(draft_id, draft);
+        drop(drafts);
+        self.notify();
+        Ok(())
+    }
+
+    /// Subscribes to lifecycle changes without polling.
+    pub fn subscribe(&self) -> std::sync::mpsc::Receiver<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        if let Ok(mut subscribers) = self.subscribers.lock() {
+            subscribers.push(sender);
+        }
+        receiver
+    }
+
+    fn notify(&self) {
+        if let Ok(mut subscribers) = self.subscribers.lock() {
+            subscribers.retain(|subscriber| subscriber.send(()).is_ok());
+        }
     }
 }
 
@@ -249,6 +349,7 @@ impl ToolApi {
         let snapshot = self.snapshot()?;
         let project = snapshot.project();
         let signature = project.meta().time_signature();
+        let plugin_health = plugin_health_views(snapshot.plugin_health());
         let tracks = project
             .tracks()
             .iter()
@@ -261,6 +362,7 @@ impl ToolApi {
                 pan: track.pan().get(),
                 mute: track.mute(),
                 solo: track.solo(),
+                plugin_health: plugin_health_for_effects(&plugin_health, track.chain()),
             })
             .collect();
         Ok(ProjectOverview {
@@ -269,6 +371,7 @@ impl ToolApi {
             tempo_segments: project.meta().tempo_map().segments().to_vec(),
             time_signature: TimeSignatureView::from(signature),
             tracks,
+            plugin_health,
             length_samples: project_length_samples(project),
             recent_history: history_views(snapshot.history(), 10),
         })
@@ -289,6 +392,12 @@ impl ToolApi {
             pan: track.pan().get(),
             mute: track.mute(),
             solo: track.solo(),
+            effects: track.chain().to_vec(),
+            plugin_health: plugin_health_for_effects(
+                &plugin_health_views(snapshot.plugin_health()),
+                track.chain(),
+            ),
+            automation: track.automation().to_vec(),
             clips: track
                 .clips()
                 .iter()
@@ -313,6 +422,120 @@ impl ToolApi {
         })
     }
 
+    /// Returns a structured DSP analysis for a clip, track, or explicit sample range.
+    pub fn analyze_audio(
+        &self,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+    ) -> ToolResult<AnalyzeAudioResult> {
+        let snapshot = self.snapshot()?;
+        let range = resolve_analysis_range(snapshot.project(), target)?;
+        let render = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        Ok(AnalyzeAudioResult {
+            target,
+            range,
+            fidelity,
+            analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
+        })
+    }
+
+    /// Renders and analyzes the current state without mutating the project.
+    pub fn render_preview(&self, range: SampleRange) -> ToolResult<PreviewResult> {
+        validate_range(range)?;
+        let snapshot = self.snapshot()?;
+        let render = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        Ok(preview_result(range, render, fidelity))
+    }
+
+    /// Compares the current state with a stored draft. The draft is rendered from
+    /// its dry-run Project snapshot and is never committed or published to RT.
+    pub fn compare_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+    ) -> ToolResult<ComparePreviewResult> {
+        validate_range(range)?;
+        let draft = self.drafts.get(draft_id)?;
+        let snapshot = self.snapshot()?;
+        let base = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let (_proposed_draft, proposed) = self
+            .service
+            .render_draft(
+                draft.batch,
+                float_core::ApplyContext::propose(
+                    Actor::AI {
+                        session_id: draft.session_id,
+                    },
+                    now_timestamp(),
+                    self.policy.clone(),
+                ),
+                range.start_sample,
+                range.end_sample,
+            )
+            .map_err(map_service_thread_error)?;
+        let base_fidelity = preview_fidelity_with_health(&base.warnings, snapshot.plugin_health());
+        let proposed_fidelity = preview_fidelity(&proposed.warnings);
+        let base = preview_result(range, base, base_fidelity);
+        let proposed = preview_result(range, proposed, proposed_fidelity);
+        let fidelity = merge_fidelity(&base.fidelity, &proposed.fidelity);
+        Ok(ComparePreviewResult {
+            fidelity,
+            delta: AnalysisDelta::between(&base.analysis, &proposed.analysis),
+            base,
+            proposed,
+        })
+    }
+
+    /// Returns the last committed engine-owned structured diff without prose.
+    pub fn explain_last_change(&self) -> ToolResult<ExplainResult> {
+        let snapshot = self.snapshot()?;
+        let entry = snapshot.history().last().ok_or_else(|| {
+            ToolError::new(
+                ToolErrorCode::NotFound,
+                "There is no committed change to explain.",
+            )
+        })?;
+        Ok(ExplainResult {
+            base_revision: snapshot.revision().get().saturating_sub(1),
+            diff: entry.structured_diff().clone(),
+        })
+    }
+
+    /// Dry-runs a batch and returns its engine-owned structured diff without commit.
+    pub fn explain_command_batch(&self, batch: Batch) -> ToolResult<ExplainResult> {
+        let draft = self
+            .service
+            .propose_batch(
+                batch,
+                float_core::ApplyContext::propose(
+                    self.actor(),
+                    now_timestamp(),
+                    self.policy.clone(),
+                ),
+            )
+            .map_err(map_service_thread_error)?;
+        Ok(ExplainResult {
+            base_revision: draft.base_revision().get(),
+            diff: draft.structured_diff().clone(),
+        })
+    }
+
+    /// Returns stable metadata for every currently editable parameter.
+    pub fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
+        Ok(parameter_metadata())
+    }
+
     /// Runs the transactional pipeline and stores an uncommitted compiled draft.
     pub fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
         let draft = self
@@ -329,7 +552,8 @@ impl ToolApi {
         let destructive = batch_is_destructive(&batch)
             || draft.structured_diff().impact().destructive_effects() > 0;
         let draft_id = Uuid::new_v4();
-        self.drafts.lock()?.insert(
+        let now = now_millis();
+        self.drafts.insert(
             draft_id,
             StoredDraft {
                 session_id: self.session_id.clone(),
@@ -337,8 +561,11 @@ impl ToolApi {
                 base_revision: draft.base_revision(),
                 destructive,
                 diff: draft.structured_diff().clone(),
+                created_at_ms: now,
+                expires_at_ms: now.saturating_add(self.drafts.expiry_ms),
+                status: DraftStatus::Pending,
             },
-        );
+        )?;
         Ok(ProposalResult {
             draft_id,
             base_revision: draft.base_revision().get(),
@@ -373,12 +600,7 @@ impl ToolApi {
             .with_detail("draft_id", json!(draft_id))
             .with_hint("Wait for a user to adopt the proposal in the Float DAW UI."));
         }
-        let draft = self
-            .drafts
-            .lock()?
-            .get(&draft_id)
-            .cloned()
-            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        let draft = self.drafts.get(draft_id)?;
         if draft.session_id != self.session_id {
             return Err(not_found("draft", json!(draft_id)));
         }
@@ -403,6 +625,7 @@ impl ToolApi {
             )
             .map_err(map_service_thread_error)?;
         self.drafts.lock()?.remove(&draft_id);
+        self.drafts.notify();
         self.persist_after_commit()?;
         Ok(CommitView::from(result))
     }
@@ -416,12 +639,7 @@ impl ToolApi {
         draft_id: Uuid,
         confirmed: bool,
     ) -> ToolResult<CommitView> {
-        let draft = self
-            .drafts
-            .lock()?
-            .get(&draft_id)
-            .cloned()
-            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        let draft = self.drafts.get(draft_id)?;
         if draft.destructive && !confirmed {
             return Err(ToolError::new(
                 ToolErrorCode::ConfirmationRequired,
@@ -450,6 +668,7 @@ impl ToolApi {
             )
             .map_err(map_service_thread_error)?;
         self.drafts.lock()?.remove(&draft_id);
+        self.drafts.notify();
         self.persist_after_commit()?;
         Ok(CommitView::from(result))
     }
@@ -465,10 +684,15 @@ impl ToolApi {
         let owned = drafts
             .get(&draft_id)
             .is_some_and(|draft| draft.session_id == self.session_id);
-        let removed = owned.then(|| drafts.remove(&draft_id)).flatten();
-        if removed.is_none() {
+        if !owned {
             return Err(not_found("draft", json!(draft_id)));
         }
+        drafts
+            .get_mut(&draft_id)
+            .expect("owned draft exists")
+            .status = DraftStatus::Rejected;
+        drop(drafts);
+        self.drafts.notify();
         Ok(RejectDraftResult {
             draft_id,
             rejected: true,
@@ -477,10 +701,13 @@ impl ToolApi {
 
     /// Discards any pending proposal after a trusted UI decision.
     pub fn reject_draft_from_trusted_ui(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
-        let removed = self.drafts.lock()?.remove(&draft_id);
-        if removed.is_none() {
+        let mut drafts = self.drafts.lock()?;
+        let Some(draft) = drafts.get_mut(&draft_id) else {
             return Err(not_found("draft", json!(draft_id)));
-        }
+        };
+        draft.status = DraftStatus::Rejected;
+        drop(drafts);
+        self.drafts.notify();
         Ok(RejectDraftResult {
             draft_id,
             rejected: true,
@@ -532,6 +759,13 @@ impl ToolApi {
             permission_level: self.policy.permission_level(),
             allowed_command_kinds,
             availability,
+            supported_analysis_kinds: vec![
+                AnalysisKind::Full,
+                AnalysisKind::Loudness,
+                AnalysisKind::Spectrum,
+                AnalysisKind::Diagnostics,
+            ],
+            plugin_health: plugin_health_views(self.snapshot()?.plugin_health()),
         })
     }
 
@@ -589,6 +823,8 @@ pub struct ProjectOverview {
     pub time_signature: TimeSignatureView,
     /// Track summaries with untrusted names isolated as data.
     pub tracks: Vec<TrackSummary>,
+    /// Runtime plug-in health keyed by effect instance.
+    pub plugin_health: Vec<PluginHealthView>,
     /// Maximum resolved clip end in project samples.
     pub length_samples: u64,
     /// Newest-first mixed User/AI history.
@@ -632,6 +868,8 @@ pub struct TrackSummary {
     pub mute: bool,
     /// Solo state.
     pub solo: bool,
+    /// Runtime health for effects on this track.
+    pub plugin_health: Vec<PluginHealthView>,
 }
 
 /// Detailed structured track state.
@@ -651,8 +889,39 @@ pub struct TrackDetail {
     pub mute: bool,
     /// Solo state.
     pub solo: bool,
+    /// Ordered effect chain.
+    pub effects: Vec<float_core::EffectInstance>,
+    /// Runtime health for effects on this track.
+    pub plugin_health: Vec<PluginHealthView>,
+    /// Persisted automation lanes, including orphaned lanes.
+    pub automation: Vec<float_core::AutomationLane>,
     /// Ordered clip state.
     pub clips: Vec<ClipDetail>,
+}
+
+/// Serializable sandbox plug-in health classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginHealthStatus {
+    /// Child process heartbeat is fresh.
+    Available,
+    /// RT has bypassed the child after deadline misses, but a later poll may recover.
+    BypassedUnhealthy,
+    /// Child process exited unexpectedly or stopped heartbeating while still alive.
+    Crashed,
+    /// The plug-in could not be instantiated or is missing from the host environment.
+    Unavailable,
+    /// The engine deliberately closed the instance.
+    IntentionallyClosed,
+}
+
+/// Health for one effect instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginHealthView {
+    /// Stable effect instance identifier.
+    pub instance_id: String,
+    /// Controlled health status.
+    pub status: PluginHealthStatus,
 }
 
 /// Detailed clip state without explanatory prose.
@@ -737,6 +1006,26 @@ pub struct DraftView {
     pub destructive: bool,
     /// Complete proposed structured change.
     pub diff: StructuredDiff,
+    /// Creation time as Unix milliseconds.
+    pub created_at_ms: i64,
+    /// Automatic expiry time as Unix milliseconds.
+    pub expires_at_ms: i64,
+    /// Lifecycle state retained for UI cleanup.
+    pub status: DraftStatus,
+}
+
+/// Draft lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftStatus {
+    /// Available for preview or adoption.
+    Pending,
+    /// Adopted through a policy-approved path.
+    Adopted,
+    /// Explicitly rejected.
+    Rejected,
+    /// Expired before adoption.
+    Expired,
 }
 
 /// Result of a committed execute or adopt operation.
@@ -804,6 +1093,171 @@ pub struct Capabilities {
     pub allowed_command_kinds: Vec<CommandKind>,
     /// Full catalog, including Planned kinds hidden from command schemas.
     pub availability: Vec<CommandCapability>,
+    /// DSP analysis kinds supported by this build.
+    pub supported_analysis_kinds: Vec<AnalysisKind>,
+    /// Current runtime plug-in health keyed by effect instance.
+    pub plugin_health: Vec<PluginHealthView>,
+}
+
+/// Sample range used by analysis and previews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SampleRange {
+    /// First project sample.
+    pub start_sample: u64,
+    /// Exclusive end project sample.
+    pub end_sample: u64,
+}
+
+/// Structured analysis target. Project strings never occur in this selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AnalysisTarget {
+    /// One clip's resolved timeline extent.
+    Clip {
+        /// Stable clip identifier.
+        clip_id: ClipId,
+    },
+    /// The full resolved span of one track.
+    Track {
+        /// Stable track identifier.
+        track_id: TrackId,
+    },
+    /// An explicit project sample range.
+    Range {
+        /// Explicit interval.
+        range: SampleRange,
+    },
+}
+
+/// Fidelity status attached to every preview-derived result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PreviewFidelity {
+    /// Every currently modeled element was reproduced.
+    Full,
+    /// Rendering continued with explicitly listed bypasses.
+    Degraded {
+        /// Reproduction omissions.
+        warnings: Vec<PreviewWarning>,
+    },
+    /// No preview audio could be produced.
+    Failed {
+        /// Controlled failure category.
+        error: String,
+    },
+}
+
+/// Structured preview degradation warning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewWarning {
+    /// Stable machine-readable warning category.
+    pub code: String,
+    /// Optional affected instance identifier as untrusted data.
+    pub instance_id: Option<String>,
+}
+
+/// Result of `analyze_audio`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AnalyzeAudioResult {
+    /// Requested target.
+    pub target: AnalysisTarget,
+    /// Resolved sample interval.
+    pub range: SampleRange,
+    /// Reproduction fidelity.
+    pub fidelity: PreviewFidelity,
+    /// Numeric DSP summary.
+    pub analysis: AnalysisSummary,
+}
+
+/// Offline preview and its numeric summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewResult {
+    /// Rendered sample interval.
+    pub range: SampleRange,
+    /// Reproduction fidelity.
+    pub fidelity: PreviewFidelity,
+    /// Numeric DSP summary.
+    pub analysis: AnalysisSummary,
+    /// Interleaved stereo PCM for trusted local A/B playback.
+    pub audio: Vec<f32>,
+}
+
+/// Numeric difference between two analyses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AnalysisDelta {
+    /// Proposed minus base integrated LUFS.
+    pub integrated_lufs: Option<f64>,
+    /// Proposed minus base true peak dBTP.
+    pub true_peak_dbtp: Option<f64>,
+    /// Proposed minus base five-band dB energies.
+    pub band_energy_db: Option<[f64; 5]>,
+    /// Proposed minus base spectral centroid.
+    pub centroid_hz: Option<f64>,
+}
+
+impl AnalysisDelta {
+    fn between(base: &AnalysisSummary, proposed: &AnalysisSummary) -> Self {
+        let loudness = base.loudness.as_ref().zip(proposed.loudness.as_ref());
+        let spectrum = base.spectrum.as_ref().zip(proposed.spectrum.as_ref());
+        Self {
+            integrated_lufs: loudness.and_then(|(base, proposed)| {
+                base.integrated_lufs
+                    .zip(proposed.integrated_lufs)
+                    .map(|(base, proposed)| proposed - base)
+            }),
+            true_peak_dbtp: loudness
+                .map(|(base, proposed)| proposed.true_peak_dbtp - base.true_peak_dbtp),
+            band_energy_db: spectrum.map(|(base, proposed)| {
+                [
+                    proposed.bands.low_db - base.bands.low_db,
+                    proposed.bands.low_mid_db - base.bands.low_mid_db,
+                    proposed.bands.mid_db - base.bands.mid_db,
+                    proposed.bands.high_mid_db - base.bands.high_mid_db,
+                    proposed.bands.high_db - base.bands.high_db,
+                ]
+            }),
+            centroid_hz: spectrum.map(|(base, proposed)| proposed.centroid_hz - base.centroid_hz),
+        }
+    }
+}
+
+/// Base/draft preview comparison.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ComparePreviewResult {
+    /// Combined fidelity.
+    pub fidelity: PreviewFidelity,
+    /// Numeric proposed-minus-base difference.
+    pub delta: AnalysisDelta,
+    /// Current state result.
+    pub base: PreviewResult,
+    /// Draft state result.
+    pub proposed: PreviewResult,
+}
+
+/// Structured diff explanation fact set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExplainResult {
+    /// Revision against which the diff was computed.
+    pub base_revision: u64,
+    /// Engine-owned facts. Natural-language generation is intentionally absent.
+    pub diff: StructuredDiff,
+}
+
+/// Stable parameter metadata exposed to UI and AI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ParameterMetadata {
+    /// Stable identifier.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Unit label.
+    pub unit: String,
+    /// Inclusive minimum.
+    pub minimum: f64,
+    /// Inclusive maximum.
+    pub maximum: f64,
+    /// Controlled plain-language description.
+    pub description: String,
 }
 
 /// One command kind's JSON Schema document.
@@ -872,6 +1326,250 @@ fn project_length_samples(project: &Project) -> u64 {
         .unwrap_or(0)
 }
 
+fn plugin_health_status(health: PluginHealth) -> PluginHealthStatus {
+    match health {
+        PluginHealth::Available => PluginHealthStatus::Available,
+        PluginHealth::BypassedUnhealthy => PluginHealthStatus::BypassedUnhealthy,
+        PluginHealth::Crashed => PluginHealthStatus::Crashed,
+        PluginHealth::Unavailable => PluginHealthStatus::Unavailable,
+        PluginHealth::IntentionallyClosed => PluginHealthStatus::IntentionallyClosed,
+    }
+}
+
+fn plugin_health_views(health: &[float_engine::PluginHealthSnapshot]) -> Vec<PluginHealthView> {
+    health
+        .iter()
+        .map(|entry| PluginHealthView {
+            instance_id: entry.instance_id.as_uuid().to_string(),
+            status: plugin_health_status(entry.health),
+        })
+        .collect()
+}
+
+fn plugin_health_for_effects(
+    health: &[PluginHealthView],
+    effects: &[float_core::EffectInstance],
+) -> Vec<PluginHealthView> {
+    health
+        .iter()
+        .filter(|entry| {
+            effects
+                .iter()
+                .any(|effect| effect.id().as_uuid().to_string() == entry.instance_id)
+        })
+        .cloned()
+        .collect()
+}
+
+fn validate_range(range: SampleRange) -> ToolResult<()> {
+    if range.start_sample >= range.end_sample {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The sample range must have a positive length.",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_analysis_range(project: &Project, target: AnalysisTarget) -> ToolResult<SampleRange> {
+    let range = match target {
+        AnalysisTarget::Range { range } => range,
+        AnalysisTarget::Clip { clip_id } => {
+            let (_, clip) = project
+                .clip(clip_id)
+                .ok_or_else(|| not_found("clip", json!(clip_id)))?;
+            let start = clip
+                .placement
+                .resolve_to_sample(project.meta().tempo_map())
+                .get()
+                .max(0) as u64;
+            let end = project_length_for_clip(project, clip).saturating_add(start);
+            SampleRange {
+                start_sample: start,
+                end_sample: end,
+            }
+        }
+        AnalysisTarget::Track { track_id } => {
+            let track = project
+                .track(track_id)
+                .ok_or_else(|| not_found("track", json!(track_id)))?;
+            let start = track
+                .clips()
+                .iter()
+                .map(|clip| {
+                    clip.placement
+                        .resolve_to_sample(project.meta().tempo_map())
+                        .get()
+                        .max(0) as u64
+                })
+                .min()
+                .unwrap_or(0);
+            let end = track
+                .clips()
+                .iter()
+                .map(|clip| {
+                    let clip_start = clip
+                        .placement
+                        .resolve_to_sample(project.meta().tempo_map())
+                        .get()
+                        .max(0) as u64;
+                    clip_start.saturating_add(project_length_for_clip(project, clip))
+                })
+                .max()
+                .unwrap_or(start);
+            SampleRange {
+                start_sample: start,
+                end_sample: end,
+            }
+        }
+    };
+    validate_range(range)?;
+    Ok(range)
+}
+
+fn project_length_for_clip(project: &Project, clip: &float_core::Clip) -> u64 {
+    match clip.extent {
+        ClipExtent::Samples { len } => len.max(0) as u64,
+        ClipExtent::Musical { len } => {
+            let map = project.meta().tempo_map();
+            let start = clip.placement.resolve_to_sample(map);
+            let start_beat = match clip.placement {
+                ClipPlacement::Musical { start } => start,
+                ClipPlacement::Absolute { start } => map.sample_to_beat(start),
+            };
+            start_beat
+                .checked_add(len.get())
+                .map(|end| {
+                    map.beat_to_sample(end)
+                        .get()
+                        .saturating_sub(start.get())
+                        .max(0) as u64
+                })
+                .unwrap_or(0)
+        }
+    }
+}
+
+fn preview_result(
+    range: SampleRange,
+    render: float_engine::OfflineRender,
+    fidelity: PreviewFidelity,
+) -> PreviewResult {
+    PreviewResult {
+        range,
+        fidelity,
+        analysis: float_dsp::analyze_interleaved(
+            &render.samples,
+            2,
+            render.sample_rate,
+            AnalysisKind::Full,
+        ),
+        audio: render.samples,
+    }
+}
+
+fn preview_fidelity(graph_warnings: &[float_engine::GraphCompileWarning]) -> PreviewFidelity {
+    let warnings: Vec<_> = graph_warnings
+        .iter()
+        .map(|warning| PreviewWarning {
+            code: warning.code.to_owned(),
+            instance_id: Some(warning.instance_id.as_uuid().to_string()),
+        })
+        .collect();
+    if warnings.is_empty() {
+        PreviewFidelity::Full
+    } else {
+        PreviewFidelity::Degraded { warnings }
+    }
+}
+
+fn preview_fidelity_with_health(
+    graph_warnings: &[float_engine::GraphCompileWarning],
+    health: &[float_engine::PluginHealthSnapshot],
+) -> PreviewFidelity {
+    let mut fidelity = preview_fidelity(graph_warnings);
+    let mut health_warnings = health
+        .iter()
+        .filter_map(|entry| {
+            let code = match entry.health {
+                PluginHealth::Available | PluginHealth::IntentionallyClosed => return None,
+                PluginHealth::BypassedUnhealthy => "plugin_bypassed_unhealthy",
+                PluginHealth::Crashed => "plugin_crashed",
+                PluginHealth::Unavailable => "plugin_unavailable",
+            };
+            Some(PreviewWarning {
+                code: code.to_owned(),
+                instance_id: Some(entry.instance_id.as_uuid().to_string()),
+            })
+        })
+        .collect::<Vec<_>>();
+    if health_warnings.is_empty() {
+        return fidelity;
+    }
+    match &mut fidelity {
+        PreviewFidelity::Full => PreviewFidelity::Degraded {
+            warnings: health_warnings,
+        },
+        PreviewFidelity::Degraded { warnings } => {
+            warnings.append(&mut health_warnings);
+            fidelity
+        }
+        PreviewFidelity::Failed { .. } => fidelity,
+    }
+}
+
+fn merge_fidelity(left: &PreviewFidelity, right: &PreviewFidelity) -> PreviewFidelity {
+    let mut warnings = Vec::new();
+    if let PreviewFidelity::Degraded { warnings: values } = left {
+        warnings.extend(values.clone());
+    }
+    if let PreviewFidelity::Degraded { warnings: values } = right {
+        warnings.extend(values.clone());
+    }
+    if warnings.is_empty() {
+        PreviewFidelity::Full
+    } else {
+        PreviewFidelity::Degraded { warnings }
+    }
+}
+
+fn parameter_metadata() -> Vec<ParameterMetadata> {
+    vec![
+        ParameterMetadata {
+            id: "track.gain_db".to_owned(),
+            name: "Track gain".to_owned(),
+            unit: "dB".to_owned(),
+            minimum: -60.0,
+            maximum: 12.0,
+            description: "Adjusts the track level before the master sum.".to_owned(),
+        },
+        ParameterMetadata {
+            id: "track.pan".to_owned(),
+            name: "Track pan".to_owned(),
+            unit: "normalized".to_owned(),
+            minimum: -1.0,
+            maximum: 1.0,
+            description: "Balances the track between left and right channels.".to_owned(),
+        },
+        ParameterMetadata {
+            id: "clip.gain_db".to_owned(),
+            name: "Clip gain".to_owned(),
+            unit: "dB".to_owned(),
+            minimum: -60.0,
+            maximum: 12.0,
+            description: "Adjusts one clip before track gain.".to_owned(),
+        },
+        ParameterMetadata {
+            id: "clip.fade_samples".to_owned(),
+            name: "Clip fade length".to_owned(),
+            unit: "samples".to_owned(),
+            minimum: 0.0,
+            maximum: i32::MAX as f64,
+            description: "Sets a sample-accurate fade at one clip edge.".to_owned(),
+        },
+    ]
+}
+
 fn batch_is_destructive(batch: &Batch) -> bool {
     batch.commands.iter().any(|command| {
         command_capability(command.kind()).permission_class() == PermissionClass::Destructive
@@ -884,6 +1582,10 @@ fn now_timestamp() -> Timestamp {
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
     Timestamp::new(i64::try_from(millis).unwrap_or(i64::MAX))
+}
+
+fn now_millis() -> i64 {
+    now_timestamp().get()
 }
 
 fn not_found(target_type: &'static str, target_id: Value) -> ToolError {

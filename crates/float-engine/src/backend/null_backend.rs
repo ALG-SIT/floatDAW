@@ -4,6 +4,7 @@ use super::{
     AudioBackendAdapter, AudioError, AudioOutputStream, AudioSampleFormat, BackendCapabilities,
     BackendEvent, CapabilitySupport, DeviceInfo, RtCallback, StreamRequest, SupportedBufferSize,
 };
+use crate::CallbackTimingProbe;
 
 /// v3 §5.1 device-free manual callback backend.
 #[derive(Default)]
@@ -27,6 +28,8 @@ impl NullBackend {
 pub struct NullOutputStream {
     request: StreamRequest,
     callback: RtCallback,
+    timing: CallbackTimingProbe,
+    last_timing_sample_count: usize,
 }
 
 impl NullOutputStream {
@@ -52,11 +55,23 @@ impl NullOutputStream {
         Ok(())
     }
 
+    /// Drives one callback and records a caller-supplied synthetic native timestamp.
+    pub fn process_block_at(
+        &mut self,
+        output: &mut [f32],
+        timestamp_ns: u64,
+    ) -> Result<(), AudioError> {
+        let deadline_ns = u64::from(self.request.block_size).saturating_mul(1_000_000_000)
+            / u64::from(self.request.sample_rate.max(1));
+        self.timing.record_timestamp(timestamp_ns, deadline_ns);
+        self.process_block(output)
+    }
+
     /// Drives consecutive fixed blocks into an already allocated output slice.
     pub fn process_blocks(&mut self, output: &mut [f32]) -> Result<(), AudioError> {
         let block_samples =
             usize::from(self.request.channels).saturating_mul(self.request.block_size as usize);
-        if block_samples == 0 || output.len() % block_samples != 0 {
+        if block_samples == 0 || !output.len().is_multiple_of(block_samples) {
             return Err(AudioError::new(
                 super::AudioErrorKind::UnsupportedConfiguration,
                 "output length must be a whole number of NullBackend blocks",
@@ -79,7 +94,13 @@ impl AudioOutputStream for NullOutputStream {
     }
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
-        Vec::new()
+        let timing = self.timing.summary();
+        if timing.sample_count == self.last_timing_sample_count {
+            Vec::new()
+        } else {
+            self.last_timing_sample_count = timing.sample_count;
+            vec![BackendEvent::CallbackTiming(timing)]
+        }
     }
 }
 
@@ -123,7 +144,12 @@ impl AudioBackendAdapter for NullBackend {
                 "sample rate, channels, and block size must be non-zero",
             ));
         }
-        Ok(NullOutputStream { request, callback })
+        Ok(NullOutputStream {
+            request,
+            callback,
+            timing: CallbackTimingProbe::new(),
+            last_timing_sample_count: 0,
+        })
     }
 
     fn poll_events(&mut self) -> Result<Vec<BackendEvent>, AudioError> {

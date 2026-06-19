@@ -7,16 +7,19 @@ use std::thread;
 use std::time::Instant;
 
 use float_core::{
-    Actor, ApplyContext, AudioClipContent, Batch, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
-    ClipPlacement, Command, CommandBus, CommandPolicy, Db, MediaAsset, MediaId, MediaStorageMode,
-    MixerState, Pan, PermissionLevel, Project, ProjectId, ProjectMeta, SampleTime, SetTrackParam,
+    Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, Clip, ClipContent,
+    ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db,
+    DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
+    MediaAsset, MediaId, MediaStorageMode, MixerState, Pan, PermissionLevel, PluginBackendKind,
+    PluginId, Project, ProjectId, ProjectMeta, SampleTime, SetEffectParam, SetTrackParam,
     StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
-    AudioBackendAdapter, BlockEvent, EngineService, NullBackend, PlaybackMedia, RtEvent,
-    RtTrackParameter, StreamRequest,
+    AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, NullBackend, PlaybackMedia,
+    RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest,
 };
 use float_media::MediaBuffer;
+use float_plugin::{BackendKind, BuiltInBackend, PluginBackend as _, PluginId as RuntimePluginId};
 use uuid::Uuid;
 
 #[global_allocator]
@@ -117,6 +120,888 @@ fn build_service(project: Project, media: PlaybackMedia) -> EngineService {
     EngineService::new(CommandBus::new(project), media, 64).unwrap()
 }
 
+#[test]
+fn pdc_aligns_tracks_through_a_live_latency_processor_exactly() {
+    let media = media_id(700);
+    let impulse = [1.0_f32, 0.0, 0.0, 0.0];
+    let left = Track::from_parts(
+        track_id(701),
+        TrackKind::Audio,
+        "Left",
+        vec![audio_clip(701, media, 0, 0, 4)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(-1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let right = Track::from_parts(
+        track_id(702),
+        TrackKind::Audio,
+        "Right",
+        vec![audio_clip(702, media, 0, 0, 4)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(703)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "test.latency".to_owned(),
+            },
+            "latency-slot",
+            32,
+        )],
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let project = build_project(vec![left, right], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &impulse)]));
+    let (rendered, service) = render(service, 0, 1, 64);
+    let left_peak = rendered.chunks_exact(2).position(|frame| frame[0] == 1.0);
+    let right_peak = rendered.chunks_exact(2).position(|frame| frame[1] == 1.0);
+    assert_eq!(left_peak, Some(32));
+    assert_eq!(right_peak, Some(32));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn builtin_effect_chain_changes_audio_and_offline_matches_rt_exactly() {
+    let media = media_id(704);
+    let source = [0.9_f32; 128];
+    let track = Track::from_parts(
+        track_id(704),
+        TrackKind::Audio,
+        "Compressed",
+        vec![audio_clip(704, media, 0, 0, 128)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(705)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".to_owned(),
+            },
+            "compressor-slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &source)]));
+    let offline = service.render_current(0, 128).unwrap();
+    assert!(
+        offline
+            .samples
+            .iter()
+            .zip(stereo(&source))
+            .any(|(actual, dry)| actual.to_bits() != dry.to_bits())
+    );
+    let (rt, service) = render(service, 0, 1, 128);
+    assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn self_clap_backend_runs_in_shared_offline_and_rt_graph_path() {
+    let media = media_id(7_040);
+    let source: Vec<f32> = (0..128)
+        .map(|frame| ((frame as f32) * 0.05).sin() * 0.4)
+        .collect();
+    let track = Track::from_parts(
+        track_id(7_040),
+        TrackKind::Audio,
+        "Self CLAP",
+        vec![audio_clip(7_040, media, 0, 0, 128)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(7_041)),
+            PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "dev.floatdaw.self-eq".to_owned(),
+            },
+            "clap-eq-slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &source)]));
+    let offline = service.render_current(0, 128).unwrap();
+    assert!(offline.warnings.is_empty());
+    let (rt, service) = render(service, 0, 1, 128);
+    assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
+    let media = media_id(7_030);
+    let source = [0.5_f32; 128];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_031));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+        },
+        "sandbox-vst3-gain",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 0.25);
+    let track = Track::from_parts(
+        track_id(7_030),
+        TrackKind::Audio,
+        "VST3 sandbox gain",
+        vec![audio_clip(7_030, media, 0, 0, 128)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let offline = service.render_current(0, 256).unwrap();
+    assert!(offline.warnings.is_empty());
+    assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
+    assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
+    let (rt, service) = render(service, 0, 2, 128);
+    assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
+    if std::env::var_os("FLOAT_PLUGIN_HOST").is_none()
+        || std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE").is_none()
+    {
+        return;
+    }
+    let media = media_id(7_032);
+    let source = [0.5_f32; 128];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_033));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.steinberg.again".to_owned(),
+        },
+        "sdk-again",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 0.25);
+    let track = Track::from_parts(
+        track_id(7_032),
+        TrackKind::Audio,
+        "SDK AGain",
+        vec![audio_clip(7_032, media, 0, 0, 128)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let offline = service.render_current(0, 256).unwrap();
+    assert!(offline.warnings.is_empty());
+    assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
+    assert!(
+        offline.samples[256..]
+            .iter()
+            .all(|sample| (*sample - 0.125).abs() < 1.0e-6),
+        "first processed samples: {:?}",
+        &offline.samples[256..264]
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn backend_neutral_vst3_param_id_drives_sandbox_gain_test_live() {
+    let media = media_id(7_035);
+    let source = [0.5_f32; 128];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_036));
+    let effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+        },
+        "sandbox-vst3-param-id",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(7_035),
+        TrackKind::Audio,
+        "VST3 sandbox param id",
+        vec![audio_clip(7_035, media, 0, 0, 128)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    service
+        .event_sender()
+        .send(
+            128,
+            BlockEvent {
+                sample_offset: 0,
+                event: RtEvent::SetPluginParam {
+                    instance,
+                    parameter: RtPluginParameter::Vst3ParamId(0),
+                    value: 0.25,
+                    write: AutomationWrite::Touch,
+                },
+            },
+        )
+        .unwrap();
+    let transport = service.transport();
+    transport.seek(0);
+    transport.play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut first = [0.0; 256];
+    stream.process_block(&mut first).unwrap();
+    thread::sleep(std::time::Duration::from_millis(20));
+    let mut second = [0.0; 256];
+    stream.process_block(&mut second).unwrap();
+    assert!(first.iter().all(|sample| *sample == 0.0));
+    assert!(
+        second.iter().all(|sample| *sample == 0.125),
+        "first output samples after fixed latency: {:?}",
+        &second[..8]
+    );
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly() {
+    let media = media_id(7_040);
+    let impulse = [1.0_f32, 0.0, 0.0, 0.0];
+    let left = Track::from_parts(
+        track_id(7_041),
+        TrackKind::Audio,
+        "Left",
+        vec![audio_clip(7_041, media, 0, 0, 4)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(-1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let right = Track::from_parts(
+        track_id(7_042),
+        TrackKind::Audio,
+        "Right",
+        vec![audio_clip(7_042, media, 0, 0, 4)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(7_043)),
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+            },
+            "sandbox-latency",
+            32,
+        )],
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let project = build_project(vec![left, right], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &impulse)]));
+    let (rendered, service) = render(service, 0, 2, 128);
+    let left_peak = rendered.chunks_exact(2).position(|frame| frame[0] == 1.0);
+    let right_peak = rendered.chunks_exact(2).position(|frame| frame[1] == 1.0);
+    assert_eq!(left_peak, Some(160));
+    assert_eq!(right_peak, Some(160));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn host_loaded_eq_comp_chain_matches_builtin_and_offline_rt() {
+    let media = media_id(7_060);
+    let source: Vec<f32> = (0..512)
+        .map(|frame| ((frame as f32) * 0.037).sin() * 0.85)
+        .collect();
+    let build_chain = |backend: PluginBackendKind, eq_id: &str, comp_id: &str| {
+        let eq = InstanceId::from_uuid(Uuid::from_u128(
+            7_061 + u128::from(backend == PluginBackendKind::Clap),
+        ));
+        let comp = InstanceId::from_uuid(Uuid::from_u128(
+            7_063 + u128::from(backend == PluginBackendKind::Clap),
+        ));
+        let track = audio_track(
+            7_060,
+            vec![audio_clip(7_060, media, 0, 0, 512)],
+            TrackMixState::default(),
+        );
+        let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+        let prefix = match backend {
+            PluginBackendKind::BuiltIn => "builtin",
+            PluginBackendKind::Clap => "clap",
+            _ => unreachable!(),
+        };
+        let mut commands = vec![
+            Command::InsertEffect(InsertEffect {
+                track: track_id(7_060),
+                instance: eq,
+                plugin_id: format!("{prefix}:{eq_id}"),
+                at: 0,
+            }),
+            Command::InsertEffect(InsertEffect {
+                track: track_id(7_060),
+                instance: comp,
+                plugin_id: format!("{prefix}:{comp_id}"),
+                at: 1,
+            }),
+        ];
+        for (instance, parameter, value) in [
+            (eq, "low_gain_db", 4.0),
+            (eq, "mid_gain_db", -3.5),
+            (eq, "mid_frequency_hz", 2_200.0),
+            (eq, "high_gain_db", 2.5),
+            (comp, "threshold_db", -22.0),
+            (comp, "ratio", 5.0),
+            (comp, "attack_ms", 6.0),
+            (comp, "release_ms", 160.0),
+            (comp, "makeup_gain_db", 2.0),
+        ] {
+            commands.push(Command::SetEffectParam(SetEffectParam {
+                instance,
+                param_id: parameter.to_owned(),
+                value,
+            }));
+        }
+        bus.apply_batch(
+            Batch::new("Configure EQ and compressor", commands),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 32),
+            ),
+        )
+        .unwrap();
+        bus
+    };
+    let media = media_map(&[(media, 1, &source)]);
+    let builtin = EngineService::new(
+        build_chain(PluginBackendKind::BuiltIn, "float.eq", "float.comp"),
+        media.clone(),
+        64,
+    )
+    .unwrap();
+    let clap = EngineService::new(
+        build_chain(
+            PluginBackendKind::Clap,
+            "dev.floatdaw.self-eq",
+            "dev.floatdaw.self-comp",
+        ),
+        media,
+        64,
+    )
+    .unwrap();
+    let builtin_offline = builtin.render_current(0, 512).unwrap();
+    let clap_offline = clap.render_current(0, 512).unwrap();
+    assert!(clap_offline.warnings.is_empty());
+    assert_tolerance(&builtin_offline.samples, &clap_offline.samples);
+    let (clap_rt, clap) = render(clap, 0, 4, 128);
+    assert_samples_bit_exact(&clap_rt, &clap_offline.samples);
+    builtin.shutdown().unwrap();
+    clap.shutdown().unwrap();
+}
+
+#[test]
+fn block_events_reach_retained_clap_in_order_without_callback_allocations() {
+    let media = media_id(7_070);
+    let source = [0.4_f32; 128];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_071));
+    let track = Track::from_parts(
+        track_id(7_070),
+        TrackKind::Audio,
+        "CLAP events",
+        vec![audio_clip(7_070, media, 0, 0, 128)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Clap,
+                id: "dev.floatdaw.self-eq".to_owned(),
+            },
+            "clap-eq-events",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        1,
+    )
+    .unwrap();
+    for value in [-6.0, 3.0, 6.0] {
+        service
+            .event_sender()
+            .send(
+                128,
+                BlockEvent {
+                    sample_offset: 64,
+                    event: RtEvent::SetPluginParam {
+                        instance,
+                        parameter: RtPluginParameter::EqMidGainDb,
+                        value,
+                        write: AutomationWrite::Touch,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    assert!(output[64 * 2] > output[63 * 2]);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unavailable_builtin_is_bypassed_with_typed_degraded_warning() {
+    let media = media_id(7_050);
+    let source = [0.25_f32; 16];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_051));
+    let track = Track::from_parts(
+        track_id(7_050),
+        TrackKind::Audio,
+        "Degraded BuiltIn",
+        vec![audio_clip(7_050, media, 0, 0, 16)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.missing".to_owned(),
+            },
+            "missing-slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &source)]));
+    let offline = service.render_current(0, 16).unwrap();
+    assert_samples_bit_exact(&offline.samples, &stereo(&source));
+    assert_eq!(offline.warnings.len(), 1);
+    assert_eq!(offline.warnings[0].code, "plugin_instantiate_failed");
+    assert_eq!(offline.warnings[0].instance_id, instance);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unavailable_sdk_vst3_is_bypassed_with_typed_degraded_warning() {
+    let media = media_id(7_055);
+    let source = [0.25_f32; 16];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_056));
+    let track = Track::from_parts(
+        track_id(7_055),
+        TrackKind::Audio,
+        "Unavailable SDK VST3",
+        vec![audio_clip(7_055, media, 0, 0, 16)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain".to_owned(),
+            },
+            "sdk-vst3-slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &source)]));
+    let offline = service.render_current(0, 16).unwrap();
+    assert_samples_bit_exact(&offline.samples, &stereo(&source));
+    assert_eq!(offline.warnings.len(), 1);
+    assert_eq!(offline.warnings[0].code, "plugin_unavailable");
+    assert_eq!(offline.warnings[0].instance_id, instance);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn builtin_effect_callback_path_is_allocation_free() {
+    let media = media_id(706);
+    let source = [0.75_f32; 128];
+    let track = Track::from_parts(
+        track_id(706),
+        TrackKind::Audio,
+        "Effect allocation gate",
+        vec![audio_clip(706, media, 0, 0, 128)],
+        vec![
+            EffectInstance::new(
+                InstanceId::from_uuid(Uuid::from_u128(707)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "eq-slot",
+                0,
+            ),
+            EffectInstance::new(
+                InstanceId::from_uuid(Uuid::from_u128(708)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.comp".to_owned(),
+                },
+                "comp-slot",
+                0,
+            ),
+        ],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let mut service = build_service(project, media_map(&[(media, 1, &source)]));
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..256 {
+            stream.process_block(&mut output).unwrap();
+        }
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn automation_is_sample_accurate_and_overrides_the_manual_parameter() {
+    let media = media_id(709);
+    let source = [0.1_f32; 4];
+    let track = audio_track(
+        709,
+        vec![audio_clip(709, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(710));
+    let target = format!("{}:makeup_gain_db", instance.as_uuid());
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Automate compressor makeup",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: track_id(709),
+                    instance,
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    at: 0,
+                }),
+                Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "makeup_gain_db".to_owned(),
+                    value: -6.0,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: 0.0,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target,
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(3).unwrap(),
+                    },
+                    value: 6.0,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 32),
+        )
+        .with_confirmation(true),
+    )
+    .unwrap();
+    let service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+    let offline = service.render_current(0, 4).unwrap();
+    let left: Vec<_> = offline
+        .samples
+        .chunks_exact(2)
+        .map(|frame| frame[0])
+        .collect();
+    assert_eq!(left[0].to_bits(), 0.1_f32.to_bits());
+    assert!(left.windows(2).all(|window| window[1] > window[0]));
+    let (rt, service) = render(service, 0, 1, 4);
+    assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn automation_touch_latch_and_suspend_follow_lane_priority() {
+    let media = media_id(711);
+    let source = [0.1_f32; 4];
+    let track = audio_track(
+        711,
+        vec![audio_clip(711, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(712));
+    let target = format!("{}:makeup_gain_db", instance.as_uuid());
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Create constant automation",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: track_id(711),
+                    instance,
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    at: 0,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target,
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: 0.0,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 32),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    for (sample_offset, value, write) in [
+        (0, -6.0, AutomationWrite::Suspend),
+        (1, 0.0, AutomationWrite::Resume),
+        (2, 6.0, AutomationWrite::Touch),
+        (3, 0.0, AutomationWrite::TouchEnd),
+    ] {
+        service
+            .event_sender()
+            .send(
+                4,
+                BlockEvent {
+                    sample_offset,
+                    event: RtEvent::SetPluginParam {
+                        instance,
+                        parameter: RtPluginParameter::CompressorMakeupGainDb,
+                        value,
+                        write,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let (touch, service) = render(service, 0, 1, 4);
+    let touch_left: Vec<_> = touch.chunks_exact(2).map(|frame| frame[0]).collect();
+    assert!(touch_left[0] < 0.1);
+    assert_eq!(touch_left[1].to_bits(), 0.1_f32.to_bits());
+    assert!(touch_left[2] > 0.1);
+    assert_eq!(touch_left[3].to_bits(), 0.1_f32.to_bits());
+    service.shutdown().unwrap();
+
+    let track = audio_track(
+        711,
+        vec![audio_clip(713, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Create latch automation",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: track_id(711),
+                    instance,
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    at: 0,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: format!("{}:makeup_gain_db", instance.as_uuid()),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: 0.0,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(2),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 32),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 16).unwrap();
+    for (sample_offset, write) in [(1, AutomationWrite::Latch), (2, AutomationWrite::LatchEnd)] {
+        service
+            .event_sender()
+            .send(
+                4,
+                BlockEvent {
+                    sample_offset,
+                    event: RtEvent::SetPluginParam {
+                        instance,
+                        parameter: RtPluginParameter::CompressorMakeupGainDb,
+                        value: 6.0,
+                        write,
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let (latch, service) = render(service, 0, 1, 4);
+    let latch_left: Vec<_> = latch.chunks_exact(2).map(|frame| frame[0]).collect();
+    assert_eq!(latch_left[0].to_bits(), 0.1_f32.to_bits());
+    assert!(latch_left[1] > 0.1);
+    assert_eq!(latch_left[2].to_bits(), latch_left[1].to_bits());
+    assert_eq!(latch_left[3].to_bits(), latch_left[1].to_bits());
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn preset_load_graph_swaps_and_undo_restores_state_ref_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let media = media_id(714);
+    let source = [0.1_f32; 4];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(715));
+    let track = Track::from_parts(
+        track_id(714),
+        TrackKind::Audio,
+        "Preset graph swap",
+        vec![audio_clip(714, media, 0, 0, 4)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.comp".to_owned(),
+            },
+            "preset-slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+
+    let mut preset = BuiltInBackend
+        .instantiate(
+            &RuntimePluginId {
+                backend: BackendKind::BuiltIn,
+                id: "float.comp".to_owned(),
+            },
+            SAMPLE_RATE,
+        )
+        .unwrap();
+    preset.set_parameter("makeup_gain_db", 6.0).unwrap();
+    let state = preset.save_state().unwrap();
+    let state_ref = float_persist::store_plugin_state(temp.path(), &state).unwrap();
+
+    let mut service = EngineService::new_with_project_dir(
+        CommandBus::new(project),
+        media_map(&[(media, 1, &source)]),
+        16,
+        temp.path(),
+    )
+    .unwrap();
+    let transport = service.transport();
+    transport.play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 4), rt.into_callback())
+        .unwrap();
+    let mut dry = [0.0; 8];
+    stream.process_block(&mut dry).unwrap();
+    assert_eq!(dry[0].to_bits(), 0.1_f32.to_bits());
+
+    service
+        .apply_batch(
+            Batch::new(
+                "Load compressor preset",
+                vec![Command::LoadPluginPreset(LoadPluginPreset {
+                    instance,
+                    preset_ref: state_ref.hash.clone(),
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    transport.seek(0);
+    let mut wet = [0.0; 8];
+    stream.process_block(&mut wet).unwrap();
+    assert!(wet[0] > dry[0]);
+    assert_eq!(
+        service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .unwrap()
+            .hash,
+        state_ref.hash
+    );
+
+    service
+        .undo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            false,
+        )
+        .unwrap();
+    transport.seek(0);
+    let mut restored = [0.0; 8];
+    stream.process_block(&mut restored).unwrap();
+    assert_samples_bit_exact(&restored, &dry);
+    assert!(
+        service.project().tracks()[0].chain()[0]
+            .state_ref()
+            .is_none()
+    );
+    drop(stream);
+    service.collect_retired();
+    let metrics = service.shutdown().unwrap();
+    assert_eq!(metrics.graph_swaps, 2);
+    assert_eq!(metrics.graphs_retired, 3);
+}
+
 fn render(
     mut service: EngineService,
     seek: u64,
@@ -156,6 +1041,26 @@ fn assert_samples_bit_exact(actual: &[f32], expected: &[f32]) {
             "sample {index} differs: actual={actual:?}, expected={expected:?}"
         );
     }
+}
+
+fn assert_tolerance(expected: &[f32], actual: &[f32]) {
+    let peak = expected
+        .iter()
+        .zip(actual)
+        .map(|(left, right)| (left - right).abs())
+        .fold(0.0_f32, f32::max);
+    let rms = (expected
+        .iter()
+        .zip(actual)
+        .map(|(left, right)| {
+            let error = f64::from(left - right);
+            error * error
+        })
+        .sum::<f64>()
+        / expected.len() as f64)
+        .sqrt();
+    assert!(peak <= 1.0e-6, "peak error {peak}");
+    assert!(rms <= 1.0e-7, "RMS error {rms}");
 }
 
 #[test]
@@ -535,14 +1440,35 @@ fn graph_swap_stress_remains_allocation_free_on_rt_thread() {
 fn rt_block_time_distribution_is_reported() {
     let id = media_id(20);
     let source = vec![0.125; 128 * 10_000];
-    let project = build_project(
-        vec![audio_track(
-            30,
-            vec![audio_clip(42, id, 0, 0, source.len() as i64)],
-            TrackMixState::default(),
-        )],
-        &[id],
+    let track = Track::from_parts(
+        track_id(30),
+        TrackKind::Audio,
+        "RT effect benchmark",
+        vec![audio_clip(42, id, 0, 0, source.len() as i64)],
+        vec![
+            EffectInstance::new(
+                InstanceId::from_uuid(Uuid::from_u128(720)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "benchmark-eq",
+                0,
+            ),
+            EffectInstance::new(
+                InstanceId::from_uuid(Uuid::from_u128(721)),
+                PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.comp".to_owned(),
+                },
+                "benchmark-comp",
+                0,
+            ),
+        ],
+        Vec::new(),
+        TrackMixState::default(),
     );
+    let project = build_project(vec![track], &[id]);
     let mut service = build_service(project, media_map(&[(id, 1, &source)]));
     service.transport().play();
     let rt = service.take_rt_processor().unwrap();
@@ -563,10 +1489,217 @@ fn rt_block_time_distribution_is_reported() {
     let p99 = durations[durations.len() * 99 / 100];
     let max = *durations.last().unwrap();
     println!(
-        "phase0_rt block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
+        "phase3_rt effects=eq+comp block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
         assert_no_alloc::violation_count()
     );
     assert_eq!(assert_no_alloc::violation_count(), 0);
     drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn sixty_four_track_effect_project_is_measured() {
+    let id = media_id(722);
+    let source = vec![0.001; 128 * 1_000];
+    let tracks = (0..64)
+        .map(|index| {
+            Track::from_parts(
+                track_id(10_000 + index),
+                TrackKind::Audio,
+                format!("64 track {index}"),
+                vec![audio_clip(20_000 + index, id, 0, 0, source.len() as i64)],
+                vec![
+                    EffectInstance::new(
+                        InstanceId::from_uuid(Uuid::from_u128(30_000 + index * 2)),
+                        PluginId {
+                            backend: PluginBackendKind::BuiltIn,
+                            id: "float.eq".to_owned(),
+                        },
+                        format!("eq-{index}"),
+                        0,
+                    ),
+                    EffectInstance::new(
+                        InstanceId::from_uuid(Uuid::from_u128(30_001 + index * 2)),
+                        PluginId {
+                            backend: PluginBackendKind::BuiltIn,
+                            id: "float.comp".to_owned(),
+                        },
+                        format!("comp-{index}"),
+                        0,
+                    ),
+                ],
+                Vec::new(),
+                TrackMixState::default(),
+            )
+        })
+        .collect();
+    let project = build_project(tracks, &[id]);
+    let mut service = build_service(project, media_map(&[(id, 1, &source)]));
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+    let mut durations = Vec::with_capacity(1_000);
+    assert_no_alloc::reset_violation_count();
+    for _ in 0..1_000 {
+        let started = Instant::now();
+        assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+        durations.push(started.elapsed().as_nanos() as u64);
+        std::hint::black_box(&output);
+    }
+    durations.sort_unstable();
+    let median = durations[durations.len() / 2];
+    let p99 = durations[durations.len() * 99 / 100];
+    let max = *durations.last().unwrap();
+    let average = durations
+        .iter()
+        .map(|value| u128::from(*value))
+        .sum::<u128>()
+        / 1_000;
+    println!(
+        "phase3_64_track tracks=64 effects_per_track=2 blocks=1000 avg_block_ns={average} median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
+        assert_no_alloc::violation_count()
+    );
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "release-only retained CLAP measurement"]
+fn retained_clap_rt_block_time_distribution_is_reported() {
+    measure_retained_clap_tracks(1, 10_000);
+}
+
+#[test]
+#[ignore = "release-only retained CLAP measurement"]
+fn retained_clap_sixty_four_track_project_is_measured() {
+    measure_retained_clap_tracks(64, 1_000);
+}
+
+fn measure_retained_clap_tracks(track_count: usize, blocks: usize) {
+    let id = media_id(40_000 + track_count as u128);
+    let source = vec![0.001; 128 * blocks];
+    let tracks = (0..track_count)
+        .map(|index| {
+            let index = index as u128;
+            Track::from_parts(
+                track_id(41_000 + index),
+                TrackKind::Audio,
+                format!("retained CLAP track {index}"),
+                vec![audio_clip(42_000 + index, id, 0, 0, source.len() as i64)],
+                vec![
+                    EffectInstance::new(
+                        InstanceId::from_uuid(Uuid::from_u128(43_000 + index * 2)),
+                        PluginId {
+                            backend: PluginBackendKind::Clap,
+                            id: "dev.floatdaw.self-eq".to_owned(),
+                        },
+                        format!("clap-eq-{index}"),
+                        0,
+                    ),
+                    EffectInstance::new(
+                        InstanceId::from_uuid(Uuid::from_u128(43_001 + index * 2)),
+                        PluginId {
+                            backend: PluginBackendKind::Clap,
+                            id: "dev.floatdaw.self-comp".to_owned(),
+                        },
+                        format!("clap-comp-{index}"),
+                        0,
+                    ),
+                ],
+                Vec::new(),
+                TrackMixState::default(),
+            )
+        })
+        .collect();
+    let mut service = build_service(build_project(tracks, &[id]), media_map(&[(id, 1, &source)]));
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+    let mut durations = Vec::with_capacity(blocks);
+    assert_no_alloc::reset_violation_count();
+    for _ in 0..blocks {
+        let started = Instant::now();
+        assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+        durations.push(started.elapsed().as_nanos() as u64);
+        std::hint::black_box(&output);
+    }
+    durations.sort_unstable();
+    let median = durations[durations.len() / 2];
+    let p99 = durations[durations.len() * 99 / 100];
+    let max = *durations.last().unwrap();
+    let average = durations.iter().sum::<u64>() / durations.len() as u64;
+    println!(
+        "phase3_retained_clap tracks={track_count} effects_per_track=2 blocks={blocks} avg_block_ns={average} median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
+        assert_no_alloc::violation_count()
+    );
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+/// Phase 1: clip gain and edge fades shape the RT output sample-exactly.
+#[test]
+fn clip_gain_and_fades_shape_rt_output() {
+    const CLIP_LEN: usize = 64;
+    const FADE_LEN: usize = 16;
+    let id = media_id(40);
+    let source = vec![1.0f32; CLIP_LEN];
+    let clip = Clip::new(
+        clip_id(41),
+        ClipPlacement::Absolute {
+            start: SampleTime::ZERO,
+        },
+        ClipExtent::samples(CLIP_LEN as i64).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(id, SampleTime::ZERO, CLIP_LEN as i64, StretchMode::None)
+                .unwrap(),
+        ),
+        ClipFades {
+            fade_in: Some(
+                Fade::new(DurationValue::Samples(FADE_LEN as i64), FadeCurve::Linear).unwrap(),
+            ),
+            fade_out: Some(
+                Fade::new(
+                    DurationValue::Samples(FADE_LEN as i64),
+                    FadeCurve::EqualPower,
+                )
+                .unwrap(),
+            ),
+        },
+        Db::new(-6.0).unwrap(),
+    )
+    .unwrap();
+    let project = build_project(
+        vec![audio_track(42, vec![clip], TrackMixState::default())],
+        &[id],
+    );
+    let service = build_service(project, media_map(&[(id, 1, &source)]));
+    let (output, service) = render(service, 0, 1, CLIP_LEN as u32);
+
+    let gain = 10.0f64.powf(-6.0 / 20.0) as f32;
+    for frame in 0..CLIP_LEN {
+        let mut fade = 1.0f32;
+        if frame < FADE_LEN {
+            fade *= (frame + 1) as f32 / FADE_LEN as f32;
+        }
+        let remaining = CLIP_LEN - frame;
+        if remaining <= FADE_LEN {
+            fade *= (remaining as f32 / FADE_LEN as f32 * std::f32::consts::FRAC_PI_2).sin();
+        }
+        let expected = 1.0f32 * (gain * fade);
+        assert!(
+            (output[frame * 2] - expected).abs() <= 1e-6,
+            "frame {frame}: got {} expected {expected}",
+            output[frame * 2]
+        );
+        assert_eq!(output[frame * 2], output[frame * 2 + 1]);
+    }
     service.shutdown().unwrap();
 }

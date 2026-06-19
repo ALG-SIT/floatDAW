@@ -10,15 +10,19 @@ workspace = true
 
 [dependencies]
 float-core = { path = "../float-core" }
+float-dsp = { path = "../float-dsp" }
 float-engine = { path = "../float-engine" }
 float-media = { path = "../float-media" }
 float-persist = { path = "../float-persist" }
-rmcp = { version = "1.7.0", features = ["transport-io"] }
+axum = "0.8"
+rmcp = { version = "1.7.0", features = ["transport-io", "transport-streamable-http-server"] }
+nix = { version = "0.30.1", features = ["socket", "user"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1.52.3", features = ["io-std", "macros", "rt-multi-thread"] }
+tokio = { version = "1.52.3", features = ["io-std", "macros", "net", "rt-multi-thread", "time"] }
+tokio-util = "0.7"
 uuid.workspace = true
 
 [dev-dependencies]

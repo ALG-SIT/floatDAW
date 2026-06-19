@@ -346,26 +346,200 @@ fn result_diff_can_make_a_safe_command_destructive() {
 }
 
 #[test]
-fn planned_command_returns_phase_in_not_available_error() {
-    let mut bus = CommandBus::new(project(Vec::new()));
-    let error = bus
+fn phase3_effect_and_automation_commands_are_available() {
+    assert_eq!(
+        float_core::command_capability(CommandKind::InsertEffect).availability(),
+        &float_core::CommandAvailability::Available
+    );
+    assert_eq!(
+        float_core::command_capability(CommandKind::AddAutomationPoint).availability(),
+        &float_core::CommandAvailability::Available
+    );
+}
+
+#[test]
+fn phase3_effect_commands_commit_through_the_command_bus() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(900));
+    let result = bus
         .apply_batch(
             Batch::new(
-                "tempo",
-                vec![Command::SetTempo(SetTempo {
-                    bpm: 90.0,
-                    at: None,
+                "Insert effect",
+                vec![Command::InsertEffect(float_core::InsertEffect {
+                    track: track_id(2),
+                    instance,
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    at: 0,
                 })],
             ),
             user_context(1, permissive_policy(16)),
         )
-        .unwrap_err();
+        .unwrap();
+    assert!(matches!(result, float_core::ApplyBatchResult::Committed(_)));
+    assert_eq!(bus.project().tracks()[0].chain()[0].id(), instance);
+}
 
+#[test]
+fn automation_reconnect_uses_exact_slot_plugin_then_orphan_priority() {
+    let original_instance = float_core::InstanceId::from_uuid(Uuid::from_u128(910));
+    let plugin_id = float_core::PluginId {
+        backend: float_core::PluginBackendKind::BuiltIn,
+        id: "float.eq".to_owned(),
+    };
+    let target = float_core::AutomationTarget {
+        instance_id: original_instance,
+        stable_slot_id: "slot-a".to_owned(),
+        plugin_id: plugin_id.clone(),
+        param_id: "mid_gain_db".to_owned(),
+    };
+    let mut lane = float_core::AutomationLane::new(
+        float_core::AutomationLaneId::from_uuid(Uuid::from_u128(911)),
+        target,
+        float_core::AutomationTimebase::Musical,
+    );
+    let exact = float_core::EffectInstance::new(original_instance, plugin_id.clone(), "slot-a", 0);
+    assert_eq!(
+        float_core::reconnect_automation_lane(&mut lane, &[exact]),
+        float_core::AutomationReconnect::ExactInstance
+    );
+
+    let replacement = float_core::EffectInstance::new(
+        float_core::InstanceId::from_uuid(Uuid::from_u128(912)),
+        plugin_id.clone(),
+        "slot-a",
+        0,
+    );
+    assert_eq!(
+        float_core::reconnect_automation_lane(&mut lane, &[replacement]),
+        float_core::AutomationReconnect::StableSlot
+    );
+
+    let another_slot = float_core::EffectInstance::new(
+        float_core::InstanceId::from_uuid(Uuid::from_u128(913)),
+        plugin_id,
+        "slot-b",
+        0,
+    );
+    assert!(matches!(
+        float_core::reconnect_automation_lane(&mut lane, &[another_slot]),
+        float_core::AutomationReconnect::NeedsUserConfirmation(_)
+    ));
+    assert_eq!(
+        float_core::reconnect_automation_lane(&mut lane, &[]),
+        float_core::AutomationReconnect::Orphaned
+    );
+}
+
+#[test]
+fn set_tempo_moves_musical_clips_and_round_trips_through_undo() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let clip = Command::AddClip(AddClip {
+        track: track_id(2),
+        clip: clip_id(40),
+        placement: ClipPlacement::Musical {
+            start: float_core::BeatTick::new(960_000 * 4).unwrap(),
+        },
+        extent: ClipExtent::Samples { len: 48_000 },
+        content: ClipContent::Audio(AudioClipContent {
+            media_id: media_id(10),
+            source_start: SampleTime::new(0).unwrap(),
+            source_len: 48_000,
+            stretch: StretchMode::None,
+        }),
+    });
+    bus.apply_batch(
+        Batch::new("clip", vec![clip]),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+
+    let resolved_at_120 = bus
+        .project()
+        .clip(clip_id(40))
+        .unwrap()
+        .1
+        .placement
+        .resolve_to_sample(bus.project().meta().tempo_map())
+        .get();
+    // 4 beats at 120 BPM / 48 kHz = 2 s = 96,000 samples.
+    assert_eq!(resolved_at_120, 96_000);
+
+    bus.apply_batch(
+        Batch::new(
+            "tempo",
+            vec![Command::SetTempo(SetTempo {
+                bpm: 60.0,
+                at: None,
+            })],
+        ),
+        user_context(2, permissive_policy(16)),
+    )
+    .unwrap();
+
+    let resolved_at_60 = bus
+        .project()
+        .clip(clip_id(40))
+        .unwrap()
+        .1
+        .placement
+        .resolve_to_sample(bus.project().meta().tempo_map())
+        .get();
+    // Same 4 beats at 60 BPM take twice as many samples.
+    assert_eq!(resolved_at_60, 192_000);
+
+    bus.undo(&permissive_policy(16), false).unwrap();
+    assert_eq!(
+        bus.project()
+            .meta()
+            .tempo_map()
+            .segments()
+            .first()
+            .unwrap()
+            .bpm(),
+        120.0
+    );
+}
+
+#[test]
+fn set_media_storage_transitions_to_proxy_only_recovered() {
+    let mut bus = CommandBus::new(project(Vec::new()));
+    bus.apply_batch(
+        Batch::new(
+            "media recovery",
+            vec![Command::SetMediaStorage(float_core::SetMediaStorage {
+                media: media_id(10),
+                storage_mode: MediaStorageMode::ProxyOnlyRecovered,
+                original_ref: None,
+            })],
+        ),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+
+    let asset = bus.project().media_asset(media_id(10)).unwrap();
+    assert_eq!(asset.storage_mode(), MediaStorageMode::ProxyOnlyRecovered);
+    assert_eq!(asset.original_ref(), None);
+
+    // Relinking back to an original requires an original reference.
+    let error = bus
+        .apply_batch(
+            Batch::new(
+                "bad relink",
+                vec![Command::SetMediaStorage(float_core::SetMediaStorage {
+                    media: media_id(10),
+                    storage_mode: MediaStorageMode::ExternalOriginalWithProxy,
+                    original_ref: None,
+                })],
+            ),
+            user_context(2, permissive_policy(16)),
+        )
+        .unwrap_err();
     assert_eq!(
         error,
-        CommandError::NotAvailable {
-            kind: CommandKind::SetTempo,
-            planned_phase: Some(1),
+        CommandError::MissingOriginalRef {
+            mode: MediaStorageMode::ExternalOriginalWithProxy,
         }
     );
 }

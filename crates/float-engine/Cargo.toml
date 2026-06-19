@@ -13,8 +13,12 @@ asio = ["cpal/asio"]
 basedrop = "=0.1.3"
 cpal.workspace = true
 float-core = { path = "../float-core" }
+float-clap-host-adapter = { path = "../float-clap-host-adapter" }
+float-dsp = { path = "../float-dsp" }
 float-media = { path = "../float-media" }
 float-persist = { path = "../float-persist" }
+float-plugin = { path = "../float-plugin" }
+float-plugin-sandbox = { path = "../float-plugin-sandbox" }
 rtrb.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

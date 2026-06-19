@@ -5,11 +5,14 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
-    BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError, ClipPlacement, Db,
-    DurationValue, Fade, InstanceId, MediaAsset, MediaId, MidiClipContent, Note, Pan, Project,
-    ProjectError, TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase,
+    AutomationLane, AutomationLaneId, AutomationLaneState, AutomationPoint, AutomationTarget,
+    AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
+    ClipPlacement, Db, DurationValue, EffectInstance, Fade, InstanceId, MediaAsset, MediaId,
+    MidiClipContent, Note, Pan, PluginBackendKind, PluginId, Project, ProjectError, SendRoute,
+    StateBlobRef, TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase,
     track_accepts_clip,
 };
 
@@ -59,6 +62,24 @@ pub enum CommandError {
     /// An audio clip referenced media outside the project pool.
     #[error("media {0:?} was not found in the project pool")]
     MediaNotFound(MediaId),
+    /// A referenced effect instance did not exist.
+    #[error("effect instance {0:?} was not found")]
+    EffectNotFound(InstanceId),
+    /// An effect identifier did not contain a supported backend prefix.
+    #[error("plug-in id must use builtin:, clap:, vst3:, or au: prefix")]
+    InvalidPluginId,
+    /// An automation target was not `instance-uuid:param-id`.
+    #[error("automation target must use instance-uuid:param-id")]
+    InvalidAutomationTarget,
+    /// A storage mode that keeps an original was set without an original reference.
+    #[error("storage mode {mode:?} requires an original reference")]
+    MissingOriginalRef {
+        /// Rejected storage mode.
+        mode: crate::MediaStorageMode,
+    },
+    /// Phase 1 tempo edits support a single constant tempo only.
+    #[error("tempo anchors are not supported before Phase 3 tempo maps")]
+    TempoAnchorUnsupported,
     /// A duration domain did not match the edited extent.
     #[error("duration domain does not match clip extent")]
     DurationDomainMismatch,
@@ -148,6 +169,8 @@ pub enum CommandError {
 pub enum CommandKind {
     /// Register one imported media asset in the project pool.
     AddMediaAsset,
+    /// Update storage ownership of one pool asset after Service-side resolution.
+    SetMediaStorage,
     /// Add an empty track.
     AddTrack,
     /// Delete a track and all of its clips.
@@ -190,11 +213,16 @@ pub enum CommandKind {
     SetAutomationCurve,
     /// Clear automation.
     ClearAutomation,
+    /// Add or replace a send route.
+    UpsertSend,
+    /// Remove a send route.
+    RemoveSend,
 }
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
 pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::AddMediaAsset,
+    CommandKind::SetMediaStorage,
     CommandKind::AddTrack,
     CommandKind::DeleteTrack,
     CommandKind::SetTrackParam,
@@ -216,6 +244,8 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::AddAutomationPoint,
     CommandKind::SetAutomationCurve,
     CommandKind::ClearAutomation,
+    CommandKind::UpsertSend,
+    CommandKind::RemoveSend,
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
@@ -273,26 +303,18 @@ impl CommandCapability {
     }
 }
 
-/// v3 §3.3: returns the Phase 0 capability for one command kind.
+/// v3 §3.3: returns the current command capability for one command kind.
 pub fn command_capability(kind: CommandKind) -> CommandCapability {
     let availability = match kind {
-        CommandKind::SetTempo => CommandAvailability::Planned { phase: 1 },
         CommandKind::AddNotes => CommandAvailability::Planned { phase: 4 },
-        CommandKind::InsertEffect
-        | CommandKind::SetEffectParam
-        | CommandKind::SetEffectEnabled
-        | CommandKind::LoadPluginPreset
-        | CommandKind::ReplacePluginChain
-        | CommandKind::AddAutomationPoint
-        | CommandKind::SetAutomationCurve
-        | CommandKind::ClearAutomation => CommandAvailability::Planned { phase: 3 },
         _ => CommandAvailability::Available,
     };
     let permission_class = match kind {
         CommandKind::DeleteTrack
         | CommandKind::DeleteClip
         | CommandKind::ReplacePluginChain
-        | CommandKind::ClearAutomation => PermissionClass::Destructive,
+        | CommandKind::ClearAutomation
+        | CommandKind::RemoveSend => PermissionClass::Destructive,
         _ => PermissionClass::Safe,
     };
     CommandCapability {
@@ -342,6 +364,18 @@ pub struct AddTrack {
 pub struct AddMediaAsset {
     /// Complete imported asset with project-relative references.
     pub asset: MediaAsset,
+}
+
+/// v3 §10.2 / Phase 1: record one Service-resolved storage transition (relink, proxy
+/// continuation after original loss, or copy-in) without performing I/O in Core.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetMediaStorage {
+    /// Pool asset to update.
+    pub media: MediaId,
+    /// New ownership mode.
+    pub storage_mode: crate::MediaStorageMode,
+    /// New original reference; required unless the mode is `ProxyOnlyRecovered`.
+    pub original_ref: Option<String>,
 }
 
 /// v2 §3.2: destructive track deletion.
@@ -542,12 +576,36 @@ pub struct ClearAutomation {
     pub range: Option<DurationValue>,
 }
 
+/// Adds or replaces one source-to-bus send.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpsertSend {
+    /// Source audio track.
+    pub source: TrackId,
+    /// Destination bus track.
+    pub destination: TrackId,
+    /// Send gain.
+    pub gain: Db,
+    /// Whether the route is active.
+    pub enabled: bool,
+}
+
+/// Removes one source-to-bus send.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoveSend {
+    /// Source audio track.
+    pub source: TrackId,
+    /// Destination bus track.
+    pub destination: TrackId,
+}
+
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum Command {
     /// Register an imported media asset.
     AddMediaAsset(AddMediaAsset),
+    /// Record a Service-resolved media storage transition.
+    SetMediaStorage(SetMediaStorage),
     /// Add an empty track.
     AddTrack(AddTrack),
     /// Delete a track.
@@ -590,6 +648,10 @@ pub enum Command {
     SetAutomationCurve(SetAutomationCurve),
     /// Planned automation clear.
     ClearAutomation(ClearAutomation),
+    /// Add or replace a mixer send.
+    UpsertSend(UpsertSend),
+    /// Remove a mixer send.
+    RemoveSend(RemoveSend),
 }
 
 #[allow(dead_code)]
@@ -597,6 +659,7 @@ pub enum Command {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 enum PublishedCommandSchema {
     AddMediaAsset(AddMediaAsset),
+    SetMediaStorage(SetMediaStorage),
     AddTrack(AddTrack),
     DeleteTrack(DeleteTrack),
     SetTrackParam(SetTrackParam),
@@ -608,6 +671,17 @@ enum PublishedCommandSchema {
     SetClipGain(SetClipGain),
     SetClipTimebase(SetClipTimebase),
     DeleteClip(DeleteClip),
+    SetTempo(SetTempo),
+    InsertEffect(InsertEffect),
+    SetEffectParam(SetEffectParam),
+    SetEffectEnabled(SetEffectEnabled),
+    LoadPluginPreset(LoadPluginPreset),
+    ReplacePluginChain(ReplacePluginChain),
+    AddAutomationPoint(AddAutomationPoint),
+    SetAutomationCurve(SetAutomationCurve),
+    ClearAutomation(ClearAutomation),
+    UpsertSend(UpsertSend),
+    RemoveSend(RemoveSend),
 }
 
 impl JsonSchema for Command {
@@ -707,6 +781,8 @@ pub enum DiffValue {
     Fade(Option<Fade>),
     /// Clip gain.
     Gain(Db),
+    /// Constant project tempo in beats per minute.
+    Tempo(f64),
     /// Clip placement.
     Placement(ClipPlacement),
 }
@@ -848,6 +924,7 @@ macro_rules! impl_command {
 
 impl_command!(AddTrack, AddTrack, AddTrack);
 impl_command!(AddMediaAsset, AddMediaAsset, AddMediaAsset);
+impl_command!(SetMediaStorage, SetMediaStorage, SetMediaStorage);
 impl_command!(DeleteTrack, DeleteTrack, DeleteTrack);
 impl_command!(SetTrackParam, SetTrackParam, SetTrackParam);
 impl_command!(AddClip, AddClip, AddClip);
@@ -868,6 +945,8 @@ impl_command!(ReplacePluginChain, ReplacePluginChain, ReplacePluginChain);
 impl_command!(AddAutomationPoint, AddAutomationPoint, AddAutomationPoint);
 impl_command!(SetAutomationCurve, SetAutomationCurve, SetAutomationCurve);
 impl_command!(ClearAutomation, ClearAutomation, ClearAutomation);
+impl_command!(UpsertSend, UpsertSend, UpsertSend);
+impl_command!(RemoveSend, RemoveSend, RemoveSend);
 
 pub(crate) fn ensure_available(command: &Command, proposing: bool) -> Result<(), CommandError> {
     let capability = command_capability(command.kind());
@@ -904,6 +983,21 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
     match command {
         Command::AddMediaAsset(command) => {
             project.pool_mut().push(command.asset.clone());
+        }
+        Command::SetMediaStorage(command) => {
+            let asset = project
+                .media_asset_mut(command.media)
+                .ok_or(CommandError::MediaNotFound(command.media))?;
+            asset.set_storage_mode(command.storage_mode);
+            asset.set_original_ref(command.original_ref.clone());
+        }
+        Command::SetTempo(command) => {
+            if command.at.is_some() {
+                return Err(CommandError::TempoAnchorUnsupported);
+            }
+            let sample_rate = project.meta().sample_rate();
+            let tempo_map = crate::TempoMap::constant(sample_rate, command.bpm)?;
+            project.meta_mut().set_tempo_map(tempo_map)?;
         }
         Command::AddTrack(command) => {
             project
@@ -989,17 +1083,137 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .ok_or(CommandError::ClipNotFound(command.clip))?;
             track.clips_mut().remove(index);
         }
-        _ => {
-            let capability = command_capability(command.kind());
-            let phase = match capability.availability {
-                CommandAvailability::Planned { phase } => Some(phase),
-                _ => None,
-            };
-            return Err(CommandError::NotAvailable {
-                kind: command.kind(),
-                planned_phase: phase,
+        Command::InsertEffect(command) => {
+            let track = project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            track.chain_mut().insert(
+                command.at,
+                EffectInstance::new(
+                    command.instance,
+                    parse_plugin_id(&command.plugin_id)?,
+                    format!("{}:{}", command.track.as_uuid(), command.at),
+                    0,
+                ),
+            );
+        }
+        Command::SetEffectParam(command) => {
+            find_effect_mut(project, command.instance)?
+                .set_param(command.param_id.clone(), command.value);
+        }
+        Command::SetEffectEnabled(command) => {
+            find_effect_mut(project, command.instance)?.set_enabled(command.enabled);
+        }
+        Command::LoadPluginPreset(command) => {
+            find_effect_mut(project, command.instance)?.set_state_ref(StateBlobRef {
+                hash: command.preset_ref.clone(),
             });
         }
+        Command::ReplacePluginChain(command) => {
+            let track = project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            for lane in track.automation_mut() {
+                lane.set_state(AutomationLaneState::OrphanedMissingTarget);
+            }
+            let mut replacement = Vec::with_capacity(command.plugin_ids.len());
+            for (index, plugin_id) in command.plugin_ids.iter().enumerate() {
+                replacement.push(EffectInstance::new(
+                    derived_instance_id(command.track, index),
+                    parse_plugin_id(plugin_id)?,
+                    format!("{}:{index}", command.track.as_uuid()),
+                    0,
+                ));
+            }
+            *track.chain_mut() = replacement;
+        }
+        Command::AddAutomationPoint(command) => {
+            let (instance_id, param_id) = parse_automation_target(&command.target)?;
+            let (track_id, target) = {
+                let (track_id, effect) = find_effect_with_track(project, instance_id)?;
+                (
+                    track_id,
+                    AutomationTarget {
+                        instance_id,
+                        stable_slot_id: effect.stable_slot_id().to_owned(),
+                        plugin_id: effect.plugin_id().clone(),
+                        param_id,
+                    },
+                )
+            };
+            let timebase = match command.at {
+                ClipPlacement::Musical { .. } => AutomationTimebase::Musical,
+                ClipPlacement::Absolute { .. } => AutomationTimebase::AbsoluteSample,
+            };
+            let track = project
+                .track_mut(track_id)
+                .ok_or(CommandError::TrackNotFound(track_id))?;
+            let lane_index = track
+                .automation()
+                .iter()
+                .position(|lane| lane.target() == &target);
+            let lane = if let Some(index) = lane_index {
+                &mut track.automation_mut()[index]
+            } else {
+                track.automation_mut().push(AutomationLane::new(
+                    derived_lane_id(instance_id, target.param_id.as_bytes()),
+                    target,
+                    timebase,
+                ));
+                track
+                    .automation_mut()
+                    .last_mut()
+                    .expect("automation lane was just inserted")
+            };
+            lane.points_mut().push(AutomationPoint {
+                at: command.at,
+                value: command.value,
+            });
+            lane.points_mut().sort_by_key(|point| match point.at {
+                ClipPlacement::Musical { start } => start.get(),
+                ClipPlacement::Absolute { start } => start.get(),
+            });
+        }
+        Command::SetAutomationCurve(command) => {
+            find_lane_mut(project, &command.target)?
+                .points_mut()
+                .truncate(command.point_count);
+        }
+        Command::ClearAutomation(command) => {
+            if command.range.is_some() {
+                return Err(CommandError::DurationDomainMismatch);
+            }
+            find_lane_mut(project, &command.target)?
+                .points_mut()
+                .clear();
+        }
+        Command::UpsertSend(command) => {
+            let sends = project.mixer_mut().sends_mut();
+            if let Some(route) = sends.iter_mut().find(|route| {
+                route.source == command.source && route.destination == command.destination
+            }) {
+                route.gain = command.gain;
+                route.enabled = command.enabled;
+            } else {
+                sends.push(SendRoute {
+                    source: command.source,
+                    destination: command.destination,
+                    gain: command.gain,
+                    enabled: command.enabled,
+                });
+            }
+        }
+        Command::RemoveSend(command) => {
+            let sends = project.mixer_mut().sends_mut();
+            let index = sends
+                .iter()
+                .position(|route| {
+                    route.source == command.source && route.destination == command.destination
+                })
+                .ok_or(CommandError::InvalidAutomationTarget)?;
+            sends.remove(index);
+        }
+        Command::AddNotes(_) => unreachable!("availability rejects Phase 4 command"),
     }
     project.validate()?;
     Ok(())
@@ -1010,6 +1224,9 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::AddMediaAsset(command) => {
             require_non_empty("media proxy reference", command.asset.proxy_ref())?;
             require_non_empty("media hash", command.asset.hash())?;
+        }
+        Command::SetMediaStorage(command) => {
+            validate_media_storage(command)?;
         }
         Command::AddTrack(command) => {
             require_non_empty("track name", &command.name)?;
@@ -1053,6 +1270,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::InsertEffect(command) => {
             require_non_empty("plugin id", &command.plugin_id)?;
+            parse_plugin_id(&command.plugin_id)?;
         }
         Command::SetEffectParam(command) => {
             require_non_empty("parameter id", &command.param_id)?;
@@ -1074,6 +1292,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::AddAutomationPoint(command) => {
             require_non_empty("automation target", &command.target)?;
+            parse_automation_target(&command.target)?;
             if !command.value.is_finite() {
                 return Err(ClipModelError::NonFiniteValue {
                     field: "automation value",
@@ -1084,9 +1303,11 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::SetAutomationCurve(command) => {
             require_non_empty("automation target", &command.target)?;
+            parse_automation_target(&command.target)?;
         }
         Command::ClearAutomation(command) => {
             require_non_empty("automation target", &command.target)?;
+            parse_automation_target(&command.target)?;
             if let Some(range) = command.range {
                 range.validate()?;
             }
@@ -1096,7 +1317,27 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         | Command::SetClipTimebase(_)
         | Command::DeleteClip(_)
         | Command::AddNotes(_)
-        | Command::SetEffectEnabled(_) => {}
+        | Command::SetEffectEnabled(_)
+        | Command::RemoveSend(_) => {}
+        Command::UpsertSend(command) => {
+            Db::new(command.gain.get())?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_media_storage(command: &SetMediaStorage) -> Result<(), CommandError> {
+    match command.storage_mode {
+        crate::MediaStorageMode::ProxyOnlyRecovered => {}
+        mode => {
+            let has_ref = command
+                .original_ref
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+            if !has_ref {
+                return Err(CommandError::MissingOriginalRef { mode });
+            }
+        }
     }
     Ok(())
 }
@@ -1106,6 +1347,17 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::AddMediaAsset(command) => {
             if project.media_asset(command.asset.id()).is_some() {
                 return Err(CommandError::DuplicateMedia(command.asset.id()));
+            }
+        }
+        Command::SetMediaStorage(command) => {
+            if project.media_asset(command.media).is_none() {
+                return Err(CommandError::MediaNotFound(command.media));
+            }
+            validate_media_storage(command)?;
+        }
+        Command::SetTempo(command) => {
+            if command.at.is_some() {
+                return Err(CommandError::TempoAnchorUnsupported);
             }
         }
         Command::AddTrack(command) => {
@@ -1192,7 +1444,55 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteClip(command) => {
             require_clip(project, command.clip)?;
         }
-        _ => {}
+        Command::InsertEffect(command) => {
+            let track = require_track(project, command.track)?;
+            if command.at > track.chain().len() {
+                return Err(CommandError::InvalidPluginId);
+            }
+            if find_effect(project, command.instance).is_ok() {
+                return Err(CommandError::EffectNotFound(command.instance));
+            }
+        }
+        Command::SetEffectParam(command) => {
+            find_effect(project, command.instance)?;
+        }
+        Command::SetEffectEnabled(command) => {
+            find_effect(project, command.instance)?;
+        }
+        Command::LoadPluginPreset(command) => {
+            find_effect(project, command.instance)?;
+        }
+        Command::ReplacePluginChain(command) => {
+            require_track(project, command.track)?;
+        }
+        Command::AddAutomationPoint(command) => {
+            let (instance, _) = parse_automation_target(&command.target)?;
+            find_effect(project, instance)?;
+        }
+        Command::SetAutomationCurve(command) => {
+            find_lane(project, &command.target)?;
+        }
+        Command::ClearAutomation(command) => {
+            find_lane(project, &command.target)?;
+        }
+        Command::UpsertSend(command) => {
+            let source = require_track(project, command.source)?;
+            let destination = require_track(project, command.destination)?;
+            if source.kind() != TrackKind::Audio || destination.kind() != TrackKind::Bus {
+                return Err(CommandError::IncompatibleTrack {
+                    track: command.destination,
+                    kind: destination.kind(),
+                });
+            }
+        }
+        Command::RemoveSend(command) => {
+            if !project.mixer().sends().iter().any(|route| {
+                route.source == command.source && route.destination == command.destination
+            }) {
+                return Err(CommandError::InvalidAutomationTarget);
+            }
+        }
+        Command::AddNotes(_) => {}
     }
     Ok(())
 }
@@ -1200,6 +1500,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
 fn command_kind(command: &Command) -> CommandKind {
     match command {
         Command::AddMediaAsset(_) => CommandKind::AddMediaAsset,
+        Command::SetMediaStorage(_) => CommandKind::SetMediaStorage,
         Command::AddTrack(_) => CommandKind::AddTrack,
         Command::DeleteTrack(_) => CommandKind::DeleteTrack,
         Command::SetTrackParam(_) => CommandKind::SetTrackParam,
@@ -1221,6 +1522,8 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::AddAutomationPoint(_) => CommandKind::AddAutomationPoint,
         Command::SetAutomationCurve(_) => CommandKind::SetAutomationCurve,
         Command::ClearAutomation(_) => CommandKind::ClearAutomation,
+        Command::UpsertSend(_) => CommandKind::UpsertSend,
+        Command::RemoveSend(_) => CommandKind::RemoveSend,
     }
 }
 
@@ -1239,6 +1542,31 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .media_asset(command.asset.id())
                 .cloned()
                 .map(DiffValue::MediaAsset),
+            quantize_error_samples: None,
+        },
+        Command::SetMediaStorage(command) => DiffChange {
+            target: DiffTarget::Media(command.media),
+            operation: DiffOperation::Set,
+            before: project
+                .media_asset(command.media)
+                .cloned()
+                .map(DiffValue::MediaAsset),
+            after: after
+                .media_asset(command.media)
+                .cloned()
+                .map(DiffValue::MediaAsset),
+            quantize_error_samples: None,
+        },
+        Command::SetTempo(command) => DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Set,
+            before: project
+                .meta()
+                .tempo_map()
+                .segments()
+                .first()
+                .map(|segment| DiffValue::Tempo(segment.bpm())),
+            after: Some(DiffValue::Tempo(command.bpm)),
             quantize_error_samples: None,
         },
         Command::AddTrack(command) => DiffChange {
@@ -1387,6 +1715,115 @@ fn require_media(project: &Project, id: MediaId) -> Result<(), CommandError> {
     } else {
         Err(CommandError::MediaNotFound(id))
     }
+}
+
+fn parse_plugin_id(value: &str) -> Result<PluginId, CommandError> {
+    let (backend, id) = value.split_once(':').ok_or(CommandError::InvalidPluginId)?;
+    if id.trim().is_empty() {
+        return Err(CommandError::InvalidPluginId);
+    }
+    let backend = match backend {
+        "builtin" => PluginBackendKind::BuiltIn,
+        "clap" => PluginBackendKind::Clap,
+        "vst3" => PluginBackendKind::Vst3,
+        "au" => PluginBackendKind::Au,
+        _ => return Err(CommandError::InvalidPluginId),
+    };
+    Ok(PluginId {
+        backend,
+        id: id.to_owned(),
+    })
+}
+
+fn parse_automation_target(value: &str) -> Result<(InstanceId, String), CommandError> {
+    let (instance, param_id) = value
+        .split_once(':')
+        .ok_or(CommandError::InvalidAutomationTarget)?;
+    if param_id.trim().is_empty() {
+        return Err(CommandError::InvalidAutomationTarget);
+    }
+    let instance = Uuid::parse_str(instance).map_err(|_| CommandError::InvalidAutomationTarget)?;
+    Ok((InstanceId::from_uuid(instance), param_id.to_owned()))
+}
+
+fn find_effect(project: &Project, id: InstanceId) -> Result<&EffectInstance, CommandError> {
+    project
+        .tracks()
+        .iter()
+        .flat_map(Track::chain)
+        .find(|effect| effect.id() == id)
+        .ok_or(CommandError::EffectNotFound(id))
+}
+
+fn find_effect_with_track(
+    project: &Project,
+    id: InstanceId,
+) -> Result<(TrackId, &EffectInstance), CommandError> {
+    project
+        .tracks()
+        .iter()
+        .find_map(|track| {
+            track
+                .chain()
+                .iter()
+                .find(|effect| effect.id() == id)
+                .map(|effect| (track.id(), effect))
+        })
+        .ok_or(CommandError::EffectNotFound(id))
+}
+
+fn find_effect_mut(
+    project: &mut Project,
+    id: InstanceId,
+) -> Result<&mut EffectInstance, CommandError> {
+    for track in project.tracks_mut() {
+        if let Some(index) = track.chain().iter().position(|effect| effect.id() == id) {
+            return Ok(&mut track.chain_mut()[index]);
+        }
+    }
+    Err(CommandError::EffectNotFound(id))
+}
+
+fn find_lane<'a>(project: &'a Project, target: &str) -> Result<&'a AutomationLane, CommandError> {
+    let (instance, param_id) = parse_automation_target(target)?;
+    project
+        .tracks()
+        .iter()
+        .flat_map(Track::automation)
+        .find(|lane| lane.target().instance_id == instance && lane.target().param_id == param_id)
+        .ok_or(CommandError::InvalidAutomationTarget)
+}
+
+fn find_lane_mut<'a>(
+    project: &'a mut Project,
+    target: &str,
+) -> Result<&'a mut AutomationLane, CommandError> {
+    let (instance, param_id) = parse_automation_target(target)?;
+    for track in project.tracks_mut() {
+        if let Some(index) = track.automation().iter().position(|lane| {
+            lane.target().instance_id == instance && lane.target().param_id == param_id
+        }) {
+            return Ok(&mut track.automation_mut()[index]);
+        }
+    }
+    Err(CommandError::InvalidAutomationTarget)
+}
+
+fn derived_instance_id(track: TrackId, index: usize) -> InstanceId {
+    InstanceId::from_uuid(Uuid::from_u128(
+        track.as_uuid().as_u128() ^ (index as u128).wrapping_add(1),
+    ))
+}
+
+fn derived_lane_id(instance: InstanceId, parameter: &[u8]) -> AutomationLaneId {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in parameter {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    AutomationLaneId::from_uuid(Uuid::from_u128(
+        instance.as_uuid().as_u128() ^ u128::from(hash),
+    ))
 }
 
 fn require_non_empty(field: &'static str, value: &str) -> Result<(), CommandError> {

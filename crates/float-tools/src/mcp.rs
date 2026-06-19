@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    Capabilities, CommandSchemaResult, CommitView, HistoryResult, ProjectOverview, ProposalResult,
-    RejectDraftResult, ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
+    AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
+    ComparePreviewResult, ExplainResult, HistoryResult, ParameterMetadata, PreviewResult,
+    ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, ToolApi, ToolError,
+    ToolResult, TrackDetail, TransportStateView,
 };
+use float_dsp::AnalysisKind;
 
 /// Backend contract used by the MCP adapter for local and bridged Tool API calls.
 pub trait ToolApiBackend: Send + Sync {
@@ -26,6 +29,26 @@ pub trait ToolApiBackend: Send + Sync {
     fn get_track_detail(&self, track_id: TrackId) -> ToolResult<TrackDetail>;
     /// Returns recent mixed-actor history.
     fn get_history(&self, n: usize) -> ToolResult<HistoryResult>;
+    /// Runs DSP analysis.
+    fn analyze_audio(
+        &self,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+    ) -> ToolResult<AnalyzeAudioResult>;
+    /// Renders current-state preview.
+    fn render_preview(&self, range: SampleRange) -> ToolResult<PreviewResult>;
+    /// Compares current state with a draft.
+    fn compare_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+    ) -> ToolResult<ComparePreviewResult>;
+    /// Returns the last structured diff.
+    fn explain_last_change(&self) -> ToolResult<ExplainResult>;
+    /// Dry-runs and explains a batch.
+    fn explain_command_batch(&self, batch: Batch) -> ToolResult<ExplainResult>;
+    /// Returns editable parameter metadata.
+    fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>>;
     /// Creates an uncommitted proposal.
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult>;
     /// Executes a policy-allowed batch.
@@ -57,6 +80,38 @@ impl ToolApiBackend for ToolApi {
 
     fn get_history(&self, n: usize) -> ToolResult<HistoryResult> {
         ToolApi::get_history(self, n)
+    }
+
+    fn analyze_audio(
+        &self,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+    ) -> ToolResult<AnalyzeAudioResult> {
+        ToolApi::analyze_audio(self, target, kind)
+    }
+
+    fn render_preview(&self, range: SampleRange) -> ToolResult<PreviewResult> {
+        ToolApi::render_preview(self, range)
+    }
+
+    fn compare_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+    ) -> ToolResult<ComparePreviewResult> {
+        ToolApi::compare_preview(self, draft_id, range)
+    }
+
+    fn explain_last_change(&self) -> ToolResult<ExplainResult> {
+        ToolApi::explain_last_change(self)
+    }
+
+    fn explain_command_batch(&self, batch: Batch) -> ToolResult<ExplainResult> {
+        ToolApi::explain_command_batch(self, batch)
+    }
+
+    fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
+        ToolApi::get_parameter_metadata(self)
     }
 
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
@@ -166,6 +221,31 @@ pub struct CommandSchemaInput {
     pub kind: CommandKind,
 }
 
+/// Input for DSP analysis.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct AnalyzeAudioInput {
+    /// Clip, track, or range selector.
+    pub target: AnalysisTarget,
+    /// DSP analysis selector.
+    pub kind: AnalysisKind,
+}
+
+/// Input for one current-state preview.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct PreviewInput {
+    /// Project sample interval.
+    pub range: SampleRange,
+}
+
+/// Input for current/draft preview comparison.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ComparePreviewInput {
+    /// Process-wide draft identifier.
+    pub draft_id: Uuid,
+    /// Project sample interval.
+    pub range: SampleRange,
+}
+
 /// Phase 0 MCP server whose methods contain no Tool API semantics.
 #[derive(Clone)]
 pub struct FloatMcpServer {
@@ -216,6 +296,76 @@ impl FloatMcpServer {
         input: Parameters<GetHistoryInput>,
     ) -> Json<ToolResponse<HistoryResult>> {
         Json(self.api.get_history(input.0.n).into())
+    }
+
+    /// Runs structured DSP analysis.
+    #[tool(
+        name = "analyze_audio",
+        description = "Analyze a clip, track, or sample range and return structured numeric DSP data with preview fidelity."
+    )]
+    async fn analyze_audio(
+        &self,
+        input: Parameters<AnalyzeAudioInput>,
+    ) -> Json<ToolResponse<AnalyzeAudioResult>> {
+        Json(self.api.analyze_audio(input.0.target, input.0.kind).into())
+    }
+
+    /// Renders current state and returns analysis plus local PCM.
+    #[tool(
+        name = "render_preview",
+        description = "Render the current state over a sample range and return structured analysis and fidelity."
+    )]
+    async fn render_preview(
+        &self,
+        input: Parameters<PreviewInput>,
+    ) -> Json<ToolResponse<PreviewResult>> {
+        Json(self.api.render_preview(input.0.range).into())
+    }
+
+    /// Compares current and draft renders.
+    #[tool(
+        name = "compare_preview",
+        description = "Compare current state with a stored draft using numeric analysis deltas and fidelity."
+    )]
+    async fn compare_preview(
+        &self,
+        input: Parameters<ComparePreviewInput>,
+    ) -> Json<ToolResponse<ComparePreviewResult>> {
+        Json(
+            self.api
+                .compare_preview(input.0.draft_id, input.0.range)
+                .into(),
+        )
+    }
+
+    /// Returns the most recent structured diff.
+    #[tool(
+        name = "explain_last_change",
+        description = "Return engine-owned structured facts for the latest committed change without generated prose."
+    )]
+    async fn explain_last_change(&self) -> Json<ToolResponse<ExplainResult>> {
+        Json(self.api.explain_last_change().into())
+    }
+
+    /// Dry-runs and returns a structured diff.
+    #[tool(
+        name = "explain_command_batch",
+        description = "Dry-run a command batch and return engine-owned structured diff facts without committing."
+    )]
+    async fn explain_command_batch(
+        &self,
+        input: Parameters<BatchInput>,
+    ) -> Json<ToolResponse<ExplainResult>> {
+        Json(self.api.explain_command_batch(input.0.batch).into())
+    }
+
+    /// Returns stable editable parameter metadata.
+    #[tool(
+        name = "get_parameter_metadata",
+        description = "Return parameter ids, names, units, ranges, and controlled descriptions."
+    )]
+    async fn get_parameter_metadata(&self) -> Json<ToolResponse<Vec<ParameterMetadata>>> {
+        Json(self.api.get_parameter_metadata().into())
     }
 
     /// Creates a compiled, uncommitted project draft.

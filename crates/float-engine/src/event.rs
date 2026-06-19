@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use float_core::TrackId;
+use float_core::{InstanceId, TrackId};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use thiserror::Error;
 use uuid::Uuid;
@@ -15,6 +15,67 @@ pub enum RtTrackParameter {
     GainDb,
     /// Normalized balance pan in `[-1, 1]`.
     Pan,
+}
+
+/// BuiltIn plug-in parameter address carried without heap-owned strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtPluginParameter {
+    /// EQ low shelf gain.
+    EqLowGainDb,
+    /// EQ mid gain.
+    EqMidGainDb,
+    /// EQ mid center frequency.
+    EqMidFrequencyHz,
+    /// EQ high shelf gain.
+    EqHighGainDb,
+    /// Compressor threshold.
+    CompressorThresholdDb,
+    /// Compressor ratio.
+    CompressorRatio,
+    /// Compressor attack.
+    CompressorAttackMs,
+    /// Compressor release.
+    CompressorReleaseMs,
+    /// Compressor makeup gain.
+    CompressorMakeupGainDb,
+    /// Backend-neutral CLAP parameter id.
+    ClapParamId(u32),
+    /// Backend-neutral VST3 parameter id.
+    Vst3ParamId(u32),
+}
+
+impl RtPluginParameter {
+    pub(crate) const fn builtin_id(self) -> Option<&'static str> {
+        match self {
+            Self::EqLowGainDb => Some("low_gain_db"),
+            Self::EqMidGainDb => Some("mid_gain_db"),
+            Self::EqMidFrequencyHz => Some("mid_frequency_hz"),
+            Self::EqHighGainDb => Some("high_gain_db"),
+            Self::CompressorThresholdDb => Some("threshold_db"),
+            Self::CompressorRatio => Some("ratio"),
+            Self::CompressorAttackMs => Some("attack_ms"),
+            Self::CompressorReleaseMs => Some("release_ms"),
+            Self::CompressorMakeupGainDb => Some("makeup_gain_db"),
+            Self::ClapParamId(_) | Self::Vst3ParamId(_) => None,
+        }
+    }
+}
+
+/// Manual-write interaction with an active automation lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomationWrite {
+    /// Begin or update a temporary touch override.
+    Touch,
+    /// Release touch and resume lane evaluation.
+    TouchEnd,
+    /// Begin or update a latched override.
+    Latch,
+    /// End the gesture while retaining the latched value.
+    LatchEnd,
+    /// Suspend lane evaluation at the supplied manual value.
+    Suspend,
+    /// Resume lane evaluation.
+    Resume,
 }
 
 /// v3.3 §4 minimal Phase 0 processor event.
@@ -29,6 +90,17 @@ pub enum RtEvent {
         /// New finite value.
         value: f64,
     },
+    /// Set one BuiltIn parameter at a block-local sample.
+    SetPluginParam {
+        /// Stable effect instance target.
+        instance: InstanceId,
+        /// Allocation-free BuiltIn parameter address.
+        parameter: RtPluginParameter,
+        /// Display-domain parameter value.
+        value: f64,
+        /// Touch, latch, or suspend behavior.
+        write: AutomationWrite,
+    },
 }
 
 /// v3.3 §4 event already converted to a callback-local offset.
@@ -38,6 +110,36 @@ pub struct BlockEvent {
     pub sample_offset: u32,
     /// Event applied before rendering that sample.
     pub event: RtEvent,
+}
+
+/// Service-side event positioned on the absolute project timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScheduledEvent {
+    /// Absolute project sample at which the event takes effect.
+    pub absolute_sample: u64,
+    /// Event payload.
+    pub event: RtEvent,
+}
+
+/// Converts events in one half-open callback block to block-local offsets.
+///
+/// Events before or after the block are left for another block. Input order is
+/// preserved for events at the same sample.
+pub fn scheduled_events_for_block(
+    block_start: u64,
+    block_frames: u32,
+    events: &[ScheduledEvent],
+) -> Vec<BlockEvent> {
+    let block_end = block_start.saturating_add(u64::from(block_frames));
+    events
+        .iter()
+        .filter(|event| (block_start..block_end).contains(&event.absolute_sample))
+        .map(|event| BlockEvent {
+            sample_offset: u32::try_from(event.absolute_sample - block_start)
+                .expect("offset is bounded by block_frames"),
+            event: event.event,
+        })
+        .collect()
 }
 
 /// Errors raised before an event enters the fixed-capacity SPSC queue.
@@ -56,6 +158,12 @@ pub enum EventQueueError {
     InvalidValue {
         /// Parameter being changed.
         parameter: RtTrackParameter,
+        /// Rejected value.
+        value: f64,
+    },
+    /// A plug-in parameter event contained a non-finite value.
+    #[error("invalid plug-in parameter value {value}")]
+    InvalidPluginValue {
         /// Rejected value.
         value: f64,
     },
@@ -89,6 +197,10 @@ impl RtEventSender {
                 return Err(EventQueueError::InvalidValue { parameter, value });
             }
             RtEvent::SetParam { .. } => {}
+            RtEvent::SetPluginParam { value, .. } if !value.is_finite() => {
+                return Err(EventQueueError::InvalidPluginValue { value });
+            }
+            RtEvent::SetPluginParam { .. } => {}
         }
         match self.producer.push(event) {
             Ok(()) => Ok(()),
@@ -206,9 +318,11 @@ struct LatestSetParamSlot {
     state: AtomicU8,
     sequence: AtomicU64,
     sample_offset: AtomicU32,
-    track_high: AtomicU64,
-    track_low: AtomicU64,
-    parameter: AtomicU8,
+    target_high: AtomicU64,
+    target_low: AtomicU64,
+    event_kind: AtomicU8,
+    parameter: AtomicU64,
+    write: AtomicU8,
     value_bits: AtomicU64,
 }
 
@@ -218,25 +332,24 @@ impl LatestSetParamSlot {
             state: AtomicU8::new(0),
             sequence: AtomicU64::new(0),
             sample_offset: AtomicU32::new(0),
-            track_high: AtomicU64::new(0),
-            track_low: AtomicU64::new(0),
-            parameter: AtomicU8::new(0),
+            target_high: AtomicU64::new(0),
+            target_low: AtomicU64::new(0),
+            event_kind: AtomicU8::new(0),
+            parameter: AtomicU64::new(0),
+            write: AtomicU8::new(0),
             value_bits: AtomicU64::new(0),
         }
     }
 
-    fn matches(&self, track: u128, parameter: RtTrackParameter) -> bool {
+    fn matches(&self, key: OverflowKey) -> bool {
         self.state.load(Ordering::Acquire) == 2
-            && self.track_high.load(Ordering::Relaxed) == (track >> 64) as u64
-            && self.track_low.load(Ordering::Relaxed) == track as u64
-            && self.parameter.load(Ordering::Relaxed)
-                == match parameter {
-                    RtTrackParameter::GainDb => 0,
-                    RtTrackParameter::Pan => 1,
-                }
+            && self.target_high.load(Ordering::Relaxed) == (key.target >> 64) as u64
+            && self.target_low.load(Ordering::Relaxed) == key.target as u64
+            && self.event_kind.load(Ordering::Relaxed) == key.event_kind
+            && self.parameter.load(Ordering::Relaxed) == key.parameter
     }
 
-    fn try_claim(&self, track: u128, parameter: RtTrackParameter) -> bool {
+    fn try_claim(&self, key: OverflowKey) -> bool {
         if self
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -244,26 +357,25 @@ impl LatestSetParamSlot {
         {
             return false;
         }
-        self.track_high
-            .store((track >> 64) as u64, Ordering::Relaxed);
-        self.track_low.store(track as u64, Ordering::Relaxed);
-        self.parameter.store(
-            match parameter {
-                RtTrackParameter::GainDb => 0,
-                RtTrackParameter::Pan => 1,
-            },
-            Ordering::Relaxed,
-        );
+        self.target_high
+            .store((key.target >> 64) as u64, Ordering::Relaxed);
+        self.target_low.store(key.target as u64, Ordering::Relaxed);
+        self.event_kind.store(key.event_kind, Ordering::Relaxed);
+        self.parameter.store(key.parameter, Ordering::Relaxed);
         self.state.store(2, Ordering::Release);
         true
     }
 
     fn publish(&self, event: BlockEvent) {
-        let RtEvent::SetParam { value, .. } = event.event;
+        let (value, write) = match event.event {
+            RtEvent::SetParam { value, .. } => (value, 0),
+            RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
+        };
         self.sequence.fetch_add(1, Ordering::AcqRel);
         self.sample_offset
             .store(event.sample_offset, Ordering::Relaxed);
         self.value_bits.store(value.to_bits(), Ordering::Relaxed);
+        self.write.store(write, Ordering::Relaxed);
         self.sequence.fetch_add(1, Ordering::Release);
     }
 
@@ -272,34 +384,77 @@ impl LatestSetParamSlot {
             return None;
         }
         let before = self.sequence.load(Ordering::Acquire);
-        if before == 0 || before == consumed_sequence || before % 2 != 0 {
+        if before == 0 || before == consumed_sequence || !before.is_multiple_of(2) {
             return None;
         }
         let sample_offset = self.sample_offset.load(Ordering::Relaxed);
-        let track_high = self.track_high.load(Ordering::Relaxed);
-        let track_low = self.track_low.load(Ordering::Relaxed);
+        let target_high = self.target_high.load(Ordering::Relaxed);
+        let target_low = self.target_low.load(Ordering::Relaxed);
+        let event_kind = self.event_kind.load(Ordering::Relaxed);
         let parameter = self.parameter.load(Ordering::Relaxed);
+        let write = self.write.load(Ordering::Relaxed);
         let value_bits = self.value_bits.load(Ordering::Relaxed);
         let after = self.sequence.load(Ordering::Acquire);
-        if before != after || after % 2 != 0 {
+        if before != after || !after.is_multiple_of(2) {
             return None;
         }
-        let track = ((track_high as u128) << 64) | track_low as u128;
+        let target = ((target_high as u128) << 64) | target_low as u128;
+        let event = if event_kind == 0 {
+            RtEvent::SetParam {
+                track: TrackId::from_uuid(Uuid::from_u128(target)),
+                parameter: if parameter == 0 {
+                    RtTrackParameter::GainDb
+                } else {
+                    RtTrackParameter::Pan
+                },
+                value: f64::from_bits(value_bits),
+            }
+        } else {
+            RtEvent::SetPluginParam {
+                instance: InstanceId::from_uuid(Uuid::from_u128(target)),
+                parameter: plugin_parameter_from_code(parameter)?,
+                value: f64::from_bits(value_bits),
+                write: write_from_code(write)?,
+            }
+        };
         Some((
             after,
             BlockEvent {
                 sample_offset,
-                event: RtEvent::SetParam {
-                    track: TrackId::from_uuid(Uuid::from_u128(track)),
-                    parameter: if parameter == 0 {
-                        RtTrackParameter::GainDb
-                    } else {
-                        RtTrackParameter::Pan
-                    },
-                    value: f64::from_bits(value_bits),
-                },
+                event,
             },
         ))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OverflowKey {
+    target: u128,
+    event_kind: u8,
+    parameter: u64,
+}
+
+fn overflow_key(event: BlockEvent) -> OverflowKey {
+    match event.event {
+        RtEvent::SetParam {
+            track, parameter, ..
+        } => OverflowKey {
+            target: track.as_uuid().as_u128(),
+            event_kind: 0,
+            parameter: match parameter {
+                RtTrackParameter::GainDb => 0,
+                RtTrackParameter::Pan => 1,
+            },
+        },
+        RtEvent::SetPluginParam {
+            instance,
+            parameter,
+            ..
+        } => OverflowKey {
+            target: instance.as_uuid().as_u128(),
+            event_kind: 1,
+            parameter: plugin_parameter_code(parameter),
+        },
     }
 }
 
@@ -307,23 +462,76 @@ fn publish_overflow(
     mailboxes: &[LatestSetParamSlot],
     event: BlockEvent,
 ) -> Result<(), EventQueueError> {
-    let RtEvent::SetParam {
-        track, parameter, ..
-    } = event.event;
-    let track = track.as_uuid().as_u128();
-    if let Some(mailbox) = mailboxes
-        .iter()
-        .find(|mailbox| mailbox.matches(track, parameter))
-    {
+    let key = overflow_key(event);
+    if let Some(mailbox) = mailboxes.iter().find(|mailbox| mailbox.matches(key)) {
         mailbox.publish(event);
         return Ok(());
     }
-    if let Some(mailbox) = mailboxes
-        .iter()
-        .find(|mailbox| mailbox.try_claim(track, parameter))
-    {
+    if let Some(mailbox) = mailboxes.iter().find(|mailbox| mailbox.try_claim(key)) {
         mailbox.publish(event);
         return Ok(());
     }
     Err(EventQueueError::OverflowMailboxesExhausted)
+}
+
+const BUILTIN_PARAMETER_NAMESPACE: u64 = 0;
+const CLAP_PARAMETER_NAMESPACE: u64 = 1_u64 << 32;
+const VST3_PARAMETER_NAMESPACE: u64 = 2_u64 << 32;
+
+const fn plugin_parameter_code(parameter: RtPluginParameter) -> u64 {
+    match parameter {
+        RtPluginParameter::EqLowGainDb => BUILTIN_PARAMETER_NAMESPACE,
+        RtPluginParameter::EqMidGainDb => BUILTIN_PARAMETER_NAMESPACE + 1,
+        RtPluginParameter::EqMidFrequencyHz => BUILTIN_PARAMETER_NAMESPACE + 2,
+        RtPluginParameter::EqHighGainDb => BUILTIN_PARAMETER_NAMESPACE + 3,
+        RtPluginParameter::CompressorThresholdDb => BUILTIN_PARAMETER_NAMESPACE + 4,
+        RtPluginParameter::CompressorRatio => BUILTIN_PARAMETER_NAMESPACE + 5,
+        RtPluginParameter::CompressorAttackMs => BUILTIN_PARAMETER_NAMESPACE + 6,
+        RtPluginParameter::CompressorReleaseMs => BUILTIN_PARAMETER_NAMESPACE + 7,
+        RtPluginParameter::CompressorMakeupGainDb => BUILTIN_PARAMETER_NAMESPACE + 8,
+        RtPluginParameter::ClapParamId(id) => CLAP_PARAMETER_NAMESPACE | id as u64,
+        RtPluginParameter::Vst3ParamId(id) => VST3_PARAMETER_NAMESPACE | id as u64,
+    }
+}
+
+const fn plugin_parameter_from_code(code: u64) -> Option<RtPluginParameter> {
+    match code >> 32 {
+        1 => Some(RtPluginParameter::ClapParamId(code as u32)),
+        2 => Some(RtPluginParameter::Vst3ParamId(code as u32)),
+        _ => match code {
+            0 => Some(RtPluginParameter::EqLowGainDb),
+            1 => Some(RtPluginParameter::EqMidGainDb),
+            2 => Some(RtPluginParameter::EqMidFrequencyHz),
+            3 => Some(RtPluginParameter::EqHighGainDb),
+            4 => Some(RtPluginParameter::CompressorThresholdDb),
+            5 => Some(RtPluginParameter::CompressorRatio),
+            6 => Some(RtPluginParameter::CompressorAttackMs),
+            7 => Some(RtPluginParameter::CompressorReleaseMs),
+            8 => Some(RtPluginParameter::CompressorMakeupGainDb),
+            _ => None,
+        },
+    }
+}
+
+const fn write_code(write: AutomationWrite) -> u8 {
+    match write {
+        AutomationWrite::Touch => 0,
+        AutomationWrite::TouchEnd => 1,
+        AutomationWrite::Latch => 2,
+        AutomationWrite::LatchEnd => 3,
+        AutomationWrite::Suspend => 4,
+        AutomationWrite::Resume => 5,
+    }
+}
+
+const fn write_from_code(code: u8) -> Option<AutomationWrite> {
+    match code {
+        0 => Some(AutomationWrite::Touch),
+        1 => Some(AutomationWrite::TouchEnd),
+        2 => Some(AutomationWrite::Latch),
+        3 => Some(AutomationWrite::LatchEnd),
+        4 => Some(AutomationWrite::Suspend),
+        5 => Some(AutomationWrite::Resume),
+        _ => None,
+    }
 }

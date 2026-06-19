@@ -1,5 +1,6 @@
 //! v3 §3.1 Phase 0 project state with copy-on-write structural sharing.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -7,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{Clip, ClipContent, ClipId, ClipModelError, Db, MediaId, TempoMap, TimeModelError};
+use crate::{
+    Clip, ClipContent, ClipId, ClipModelError, ClipPlacement, Db, MediaId, TempoMap, TimeModelError,
+};
 
 /// Errors raised while constructing or validating v3 §3.1 project state.
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -240,6 +243,17 @@ impl ProjectMeta {
     pub const fn time_signature(&self) -> TimeSignature {
         self.time_signature
     }
+
+    pub(crate) fn set_tempo_map(&mut self, tempo_map: TempoMap) -> Result<(), ProjectError> {
+        if self.sample_rate != tempo_map.sample_rate() {
+            return Err(ProjectError::TempoMapSampleRateMismatch {
+                project_sample_rate: self.sample_rate,
+                tempo_sample_rate: tempo_map.sample_rate(),
+            });
+        }
+        self.tempo_map = tempo_map;
+        Ok(())
+    }
 }
 
 /// v3 §3.1: track roles known to Phase 0; MIDI is typed but not command-enabled.
@@ -319,40 +333,335 @@ impl Default for TrackMixState {
     }
 }
 
-/// v3 §3.1: empty Phase 0 effect-chain placeholder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Plug-in backend embedded in a project plug-in identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginBackendKind {
+    /// Native Rust built-in.
+    BuiltIn,
+    /// CLAP audio effect.
+    Clap,
+    /// Experimental VST3 effect.
+    Vst3,
+    /// Future Audio Unit.
+    Au,
+}
+
+/// Backend-qualified stable plug-in identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct PluginId {
+    /// Backend used to instantiate the processor.
+    pub backend: PluginBackendKind,
+    /// Provider-defined stable identifier.
+    pub id: String,
+}
+
+impl Default for PluginId {
+    fn default() -> Self {
+        Self {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.placeholder".to_owned(),
+        }
+    }
+}
+
+/// Content-addressed plug-in state reference.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct StateBlobRef {
+    /// Lowercase BLAKE3 digest.
+    pub hash: String,
+}
+
+/// v3 §3.1 effect instance persisted independently of its runtime processor.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EffectInstance {
     id: InstanceId,
+    #[serde(default)]
+    plugin_id: PluginId,
+    #[serde(default)]
+    stable_slot_id: String,
+    #[serde(default)]
+    params: BTreeMap<String, f64>,
+    #[serde(default)]
+    state_ref: Option<StateBlobRef>,
+    #[serde(default)]
+    latency_samples: u32,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+const fn default_enabled() -> bool {
+    true
 }
 
 impl EffectInstance {
-    /// Creates a placeholder effect instance.
-    pub const fn placeholder(id: InstanceId) -> Self {
-        Self { id }
+    /// Creates a backward-compatible inert placeholder effect instance.
+    pub fn placeholder(id: InstanceId) -> Self {
+        Self::new(
+            id,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.placeholder".to_owned(),
+            },
+            format!("slot-{}", id.as_uuid()),
+            0,
+        )
+    }
+
+    /// Creates one active effect instance.
+    pub fn new(
+        id: InstanceId,
+        plugin_id: PluginId,
+        stable_slot_id: impl Into<String>,
+        latency_samples: u32,
+    ) -> Self {
+        Self {
+            id,
+            plugin_id,
+            stable_slot_id: stable_slot_id.into(),
+            params: BTreeMap::new(),
+            state_ref: None,
+            latency_samples,
+            enabled: true,
+        }
     }
 
     /// Returns the stable instance identifier.
     pub const fn id(&self) -> InstanceId {
         self.id
     }
+
+    /// Returns the backend-qualified plug-in identifier.
+    pub const fn plugin_id(&self) -> &PluginId {
+        &self.plugin_id
+    }
+
+    /// Returns the stable chain slot identifier.
+    pub fn stable_slot_id(&self) -> &str {
+        &self.stable_slot_id
+    }
+
+    /// Returns persisted display-domain parameters.
+    pub const fn params(&self) -> &BTreeMap<String, f64> {
+        &self.params
+    }
+
+    /// Returns the current content-addressed state.
+    pub const fn state_ref(&self) -> Option<&StateBlobRef> {
+        self.state_ref.as_ref()
+    }
+
+    /// Returns reported latency.
+    pub const fn latency_samples(&self) -> u32 {
+        self.latency_samples
+    }
+
+    /// Returns whether processing is enabled.
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Sets or replaces one persisted display-domain parameter value.
+    pub fn set_param(&mut self, id: String, value: f64) {
+        self.params.insert(id, value);
+    }
+
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub(crate) fn set_state_ref(&mut self, state_ref: StateBlobRef) {
+        self.state_ref = Some(state_ref);
+    }
 }
 
-/// v3 §3.1: empty Phase 0 automation-lane placeholder.
+/// Automation point timebase selected independently per lane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationTimebase {
+    /// Points follow the musical grid.
+    #[default]
+    Musical,
+    /// Points remain at absolute project samples.
+    AbsoluteSample,
+}
+
+/// One automation point in the lane's selected domain.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AutomationPoint {
+    /// Timeline position matching the lane timebase.
+    pub at: ClipPlacement,
+    /// Display-domain parameter value.
+    pub value: f64,
+}
+
+/// Automation target stability information.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AutomationTarget {
+    /// Preferred exact effect instance.
+    pub instance_id: InstanceId,
+    /// Stable chain slot used as the second reconnect key.
+    pub stable_slot_id: String,
+    /// Backend-qualified plug-in identity.
+    pub plugin_id: PluginId,
+    /// Stable plug-in parameter identifier.
+    pub param_id: String,
+}
+
+impl Default for AutomationTarget {
+    fn default() -> Self {
+        Self {
+            instance_id: InstanceId::from_uuid(Uuid::nil()),
+            stable_slot_id: String::new(),
+            plugin_id: PluginId::default(),
+            param_id: String::new(),
+        }
+    }
+}
+
+/// Automation lane connection state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AutomationLaneState {
+    /// Target is connected and evaluated.
+    Active,
+    /// Target is missing; points remain persisted.
+    #[default]
+    OrphanedMissingTarget,
+    /// User explicitly suspended the lane.
+    SuspendedByUser,
+    /// Target exists but the parameter contract changed.
+    IncompatibleParam {
+        /// Human-readable incompatibility reason.
+        reason: String,
+    },
+}
+
+/// Result of applying the v3.2 automation reconnect priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomationReconnect {
+    /// Priority 1: exact instance and parameter.
+    ExactInstance,
+    /// Priority 2: stable slot, plug-in, and parameter.
+    StableSlot,
+    /// Priority 3: same plug-in and parameter requires user confirmation.
+    NeedsUserConfirmation(InstanceId),
+    /// Priority 4: no target matched.
+    Orphaned,
+}
+
+/// v3 automation lane with stable reconnect metadata.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AutomationLane {
     id: AutomationLaneId,
+    #[serde(default)]
+    target: AutomationTarget,
+    #[serde(default)]
+    timebase: AutomationTimebase,
+    #[serde(default)]
+    state: AutomationLaneState,
+    #[serde(default)]
+    points: Vec<AutomationPoint>,
 }
 
 impl AutomationLane {
-    /// Creates a placeholder automation lane.
-    pub const fn placeholder(id: AutomationLaneId) -> Self {
-        Self { id }
+    /// Creates an inert backward-compatible placeholder lane.
+    pub fn placeholder(id: AutomationLaneId) -> Self {
+        Self {
+            id,
+            target: AutomationTarget {
+                instance_id: InstanceId::from_uuid(Uuid::nil()),
+                stable_slot_id: String::new(),
+                plugin_id: PluginId {
+                    backend: PluginBackendKind::BuiltIn,
+                    id: "float.placeholder".to_owned(),
+                },
+                param_id: String::new(),
+            },
+            timebase: AutomationTimebase::Musical,
+            state: AutomationLaneState::OrphanedMissingTarget,
+            points: Vec::new(),
+        }
+    }
+
+    /// Creates an active lane with no points.
+    pub fn new(
+        id: AutomationLaneId,
+        target: AutomationTarget,
+        timebase: AutomationTimebase,
+    ) -> Self {
+        Self {
+            id,
+            target,
+            timebase,
+            state: AutomationLaneState::Active,
+            points: Vec::new(),
+        }
     }
 
     /// Returns the stable lane identifier.
     pub const fn id(&self) -> AutomationLaneId {
         self.id
     }
+
+    /// Returns reconnect metadata.
+    pub const fn target(&self) -> &AutomationTarget {
+        &self.target
+    }
+
+    /// Returns the persisted lane timebase.
+    pub const fn timebase(&self) -> AutomationTimebase {
+        self.timebase
+    }
+
+    /// Returns current connection state.
+    pub const fn state(&self) -> &AutomationLaneState {
+        &self.state
+    }
+
+    /// Returns points in timeline order.
+    pub fn points(&self) -> &[AutomationPoint] {
+        &self.points
+    }
+
+    pub(crate) fn points_mut(&mut self) -> &mut Vec<AutomationPoint> {
+        &mut self.points
+    }
+
+    pub(crate) fn set_state(&mut self, state: AutomationLaneState) {
+        self.state = state;
+    }
+}
+
+/// Applies reconnect priorities 1, 2, 3, then Orphaned to one lane.
+pub fn reconnect_automation_lane(
+    lane: &mut AutomationLane,
+    effects: &[EffectInstance],
+) -> AutomationReconnect {
+    if effects
+        .iter()
+        .any(|effect| effect.id() == lane.target.instance_id)
+    {
+        lane.state = AutomationLaneState::Active;
+        return AutomationReconnect::ExactInstance;
+    }
+    if let Some(effect) = effects.iter().find(|effect| {
+        effect.stable_slot_id == lane.target.stable_slot_id
+            && effect.plugin_id == lane.target.plugin_id
+    }) {
+        lane.target.instance_id = effect.id;
+        lane.state = AutomationLaneState::Active;
+        return AutomationReconnect::StableSlot;
+    }
+    if let Some(effect) = effects
+        .iter()
+        .find(|effect| effect.plugin_id == lane.target.plugin_id)
+    {
+        lane.state = AutomationLaneState::OrphanedMissingTarget;
+        return AutomationReconnect::NeedsUserConfirmation(effect.id);
+    }
+    lane.state = AutomationLaneState::OrphanedMissingTarget;
+    AutomationReconnect::Orphaned
 }
 
 /// v3 §3.1: immutable track view with copy-on-write clip storage.
@@ -493,6 +802,14 @@ impl Track {
     pub(crate) fn set_solo(&mut self, value: bool) {
         self.solo = value;
     }
+
+    pub(crate) fn chain_mut(&mut self) -> &mut Vec<EffectInstance> {
+        Arc::make_mut(&mut self.chain)
+    }
+
+    pub(crate) fn automation_mut(&mut self) -> &mut Vec<AutomationLane> {
+        Arc::make_mut(&mut self.automation)
+    }
 }
 
 /// v3 §10.1: persistence ownership mode for one media asset.
@@ -559,18 +876,52 @@ impl MediaAsset {
     pub const fn storage_mode(&self) -> MediaStorageMode {
         self.storage_mode
     }
+
+    pub(crate) fn set_storage_mode(&mut self, mode: MediaStorageMode) {
+        self.storage_mode = mode;
+    }
+
+    pub(crate) fn set_original_ref(&mut self, original_ref: Option<String>) {
+        self.original_ref = original_ref;
+    }
 }
 
 /// v3 §3.1: minimum Phase 0 mixer routing state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One pre-fader stereo send to a bus track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SendRoute {
+    /// Source track.
+    pub source: TrackId,
+    /// Destination bus track.
+    pub destination: TrackId,
+    /// Send gain.
+    pub gain: Db,
+    /// Send mute state.
+    pub enabled: bool,
+}
+
+/// v3 §3.1 mixer routing state.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MixerState {
     master_track: Option<TrackId>,
+    sends: Arc<Vec<SendRoute>>,
 }
 
 impl MixerState {
     /// Creates mixer state with an optional master track.
-    pub const fn new(master_track: Option<TrackId>) -> Self {
-        Self { master_track }
+    pub fn new(master_track: Option<TrackId>) -> Self {
+        Self {
+            master_track,
+            sends: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Reconstructs persisted mixer state.
+    pub fn with_sends(master_track: Option<TrackId>, sends: Vec<SendRoute>) -> Self {
+        Self {
+            master_track,
+            sends: Arc::new(sends),
+        }
     }
 
     /// Returns the designated master track.
@@ -578,8 +929,17 @@ impl MixerState {
         self.master_track
     }
 
+    /// Returns all send routes.
+    pub fn sends(&self) -> &[SendRoute] {
+        &self.sends
+    }
+
     pub(crate) fn set_master_track(&mut self, value: Option<TrackId>) {
         self.master_track = value;
+    }
+
+    pub(crate) fn sends_mut(&mut self) -> &mut Vec<SendRoute> {
+        Arc::make_mut(&mut self.sends)
     }
 }
 
@@ -683,13 +1043,12 @@ impl Project {
         if master_count > 1 {
             return Err(ProjectError::MultipleMasterTracks);
         }
-        if let Some(master) = self.mixer.master_track {
-            if self
+        if let Some(master) = self.mixer.master_track
+            && self
                 .track(master)
                 .is_none_or(|track| track.kind != TrackKind::Master)
-            {
-                return Err(ProjectError::InvalidMixerMaster(master));
-            }
+        {
+            return Err(ProjectError::InvalidMixerMaster(master));
         }
 
         for (index, asset) in self.pool.iter().enumerate() {
@@ -712,13 +1071,13 @@ impl Project {
                         track_kind: track.kind,
                     });
                 }
-                if let ClipContent::Audio(audio) = &clip.content {
-                    if !self.pool.iter().any(|asset| asset.id == audio.media_id) {
-                        return Err(ProjectError::MissingMedia {
-                            clip: clip.id,
-                            media: audio.media_id,
-                        });
-                    }
+                if let ClipContent::Audio(audio) = &clip.content
+                    && !self.pool.iter().any(|asset| asset.id == audio.media_id)
+                {
+                    return Err(ProjectError::MissingMedia {
+                        clip: clip.id,
+                        media: audio.media_id,
+                    });
                 }
                 if matches!(&clip.content, ClipContent::Midi(_))
                     && (!matches!(clip.placement, crate::ClipPlacement::Musical { .. })
@@ -743,6 +1102,14 @@ impl Project {
         Arc::make_mut(&mut self.pool)
     }
 
+    pub(crate) fn meta_mut(&mut self) -> &mut ProjectMeta {
+        Arc::make_mut(&mut self.meta)
+    }
+
+    pub(crate) fn media_asset_mut(&mut self, id: MediaId) -> Option<&mut MediaAsset> {
+        self.pool_mut().iter_mut().find(|asset| asset.id == id)
+    }
+
     pub(crate) fn track_mut(&mut self, id: TrackId) -> Option<&mut Track> {
         self.tracks_mut().iter_mut().find(|track| track.id == id)
     }
@@ -763,4 +1130,22 @@ pub(crate) fn track_accepts_clip(kind: TrackKind, content: &ClipContent) -> bool
         (kind, content),
         (TrackKind::Audio, ClipContent::Audio(_)) | (TrackKind::Midi, ClipContent::Midi(_))
     )
+}
+
+#[cfg(test)]
+mod phase3_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn phase2_placeholder_effect_and_lane_json_remain_loadable() {
+        let effect_id = Uuid::from_u128(1);
+        let lane_id = Uuid::from_u128(2);
+        let effect: EffectInstance =
+            serde_json::from_value(serde_json::json!({ "id": effect_id })).unwrap();
+        let lane: AutomationLane =
+            serde_json::from_value(serde_json::json!({ "id": lane_id })).unwrap();
+        assert_eq!(effect.plugin_id().id, "float.placeholder");
+        assert!(effect.enabled());
+        assert_eq!(lane.state(), &AutomationLaneState::OrphanedMissingTarget);
+    }
 }

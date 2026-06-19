@@ -11,10 +11,13 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Capabilities, CommandSchemaResult, CommitView, DraftStore, HistoryResult, ProjectOverview,
-    ProjectPersistence, ProposalResult, RejectDraftResult, ToolApi, ToolApiBackend, ToolError,
-    ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
+    AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
+    ComparePreviewResult, DraftStore, ExplainResult, HistoryResult, ParameterMetadata,
+    PreviewResult, ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult,
+    SampleRange, ToolApi, ToolApiBackend, ToolError, ToolErrorCode, ToolResult, TrackDetail,
+    TransportStateView,
 };
+use float_dsp::AnalysisKind;
 
 const BRIDGE_DIR: &str = ".floatdaw";
 const DISCOVERY_FILE: &str = "bridge.json";
@@ -72,17 +75,49 @@ struct BridgeEnvelope {
 #[serde(tag = "op", content = "input", rename_all = "snake_case")]
 enum BridgeRequest {
     GetProjectOverview,
-    GetTrackDetail { track_id: TrackId },
-    GetHistory { n: usize },
-    ProposeCommands { batch: Batch },
-    ExecuteCommands { batch: Batch },
-    AdoptDraft { draft_id: Uuid },
-    RejectDraft { draft_id: Uuid },
+    GetTrackDetail {
+        track_id: TrackId,
+    },
+    GetHistory {
+        n: usize,
+    },
+    AnalyzeAudio {
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+    },
+    RenderPreview {
+        range: SampleRange,
+    },
+    ComparePreview {
+        draft_id: Uuid,
+        range: SampleRange,
+    },
+    ExplainLastChange,
+    ExplainCommandBatch {
+        batch: Batch,
+    },
+    GetParameterMetadata,
+    ProposeCommands {
+        batch: Batch,
+    },
+    ExecuteCommands {
+        batch: Batch,
+    },
+    AdoptDraft {
+        draft_id: Uuid,
+    },
+    RejectDraft {
+        draft_id: Uuid,
+    },
     TransportPlay,
     TransportStop,
-    TransportSeek { sample: u64 },
+    TransportSeek {
+        sample: u64,
+    },
     GetCapabilities,
-    GetCommandSchema { kind: CommandKind },
+    GetCommandSchema {
+        kind: CommandKind,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,6 +243,38 @@ impl ToolApiBackend for BridgeClient {
 
     fn get_history(&self, n: usize) -> ToolResult<HistoryResult> {
         self.call(BridgeRequest::GetHistory { n })
+    }
+
+    fn analyze_audio(
+        &self,
+        target: AnalysisTarget,
+        kind: AnalysisKind,
+    ) -> ToolResult<AnalyzeAudioResult> {
+        self.call(BridgeRequest::AnalyzeAudio { target, kind })
+    }
+
+    fn render_preview(&self, range: SampleRange) -> ToolResult<PreviewResult> {
+        self.call(BridgeRequest::RenderPreview { range })
+    }
+
+    fn compare_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+    ) -> ToolResult<ComparePreviewResult> {
+        self.call(BridgeRequest::ComparePreview { draft_id, range })
+    }
+
+    fn explain_last_change(&self) -> ToolResult<ExplainResult> {
+        self.call(BridgeRequest::ExplainLastChange)
+    }
+
+    fn explain_command_batch(&self, batch: Batch) -> ToolResult<ExplainResult> {
+        self.call(BridgeRequest::ExplainCommandBatch { batch })
+    }
+
+    fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
+        self.call(BridgeRequest::GetParameterMetadata)
     }
 
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
@@ -422,6 +489,17 @@ fn handle_bridge_stream(
 ) {
     use std::io::{BufRead, BufReader, Write};
 
+    if !peer_is_same_user(&stream) {
+        let reply = BridgeReply::error(ToolError::new(
+            ToolErrorCode::PermissionDenied,
+            "The local bridge peer user was rejected.",
+        ));
+        if serde_json::to_writer(&mut stream, &reply).is_ok() {
+            let _ = stream.write_all(b"\n");
+        }
+        return;
+    }
+
     let mut line = String::new();
     let read = stream
         .try_clone()
@@ -457,6 +535,32 @@ fn handle_bridge_stream(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
+    nix::unistd::getpeereid(stream)
+        .map(|(uid, _)| uid == nix::unistd::geteuid())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
+    use nix::sys::socket::{PeerCredentials, getsockopt};
+
+    getsockopt(stream, PeerCredentials)
+        .map(|credentials| credentials.uid() == nix::unistd::geteuid().as_raw())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "linux"
+)))]
+fn peer_is_same_user(_stream: &std::os::unix::net::UnixStream) -> bool {
+    false
+}
+
 fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
     match request {
         BridgeRequest::GetProjectOverview => BridgeReply::from_result(api.get_project_overview()),
@@ -464,6 +568,22 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
             BridgeReply::from_result(api.get_track_detail(track_id))
         }
         BridgeRequest::GetHistory { n } => BridgeReply::from_result(api.get_history(n)),
+        BridgeRequest::AnalyzeAudio { target, kind } => {
+            BridgeReply::from_result(api.analyze_audio(target, kind))
+        }
+        BridgeRequest::RenderPreview { range } => {
+            BridgeReply::from_result(api.render_preview(range))
+        }
+        BridgeRequest::ComparePreview { draft_id, range } => {
+            BridgeReply::from_result(api.compare_preview(draft_id, range))
+        }
+        BridgeRequest::ExplainLastChange => BridgeReply::from_result(api.explain_last_change()),
+        BridgeRequest::ExplainCommandBatch { batch } => {
+            BridgeReply::from_result(api.explain_command_batch(batch))
+        }
+        BridgeRequest::GetParameterMetadata => {
+            BridgeReply::from_result(api.get_parameter_metadata())
+        }
         BridgeRequest::ProposeCommands { batch } => {
             BridgeReply::from_result(api.propose_commands(batch))
         }

@@ -6,16 +6,30 @@ use std::thread::{self, JoinHandle};
 
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
-    CommandError, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult, MediaId,
-    Project, ProjectRevision, Timestamp,
+    CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
+    MediaId, Project, ProjectRevision, Timestamp,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
 
 use crate::{
     BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia, PlaybackRuntime,
-    RtEventSender, RtProcessor, RuntimeMetrics, RuntimeShutdownError, TransportControl,
+    PluginHealthSnapshot, RtEventSender, RtProcessor, RuntimeMetrics, RuntimeShutdownError,
+    TransportControl,
 };
+
+/// One stereo offline render produced by the normal graph compiler and processor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OfflineRender {
+    /// First rendered project sample.
+    pub start_sample: u64,
+    /// Project timeline sample rate.
+    pub sample_rate: u32,
+    /// Interleaved stereo samples.
+    pub samples: Vec<f32>,
+    /// Effects bypassed while building the render graph.
+    pub warnings: Vec<crate::GraphCompileWarning>,
+}
 
 /// Integrated Phase 0 Service error.
 #[derive(Debug, Error)]
@@ -50,6 +64,7 @@ pub struct EngineSnapshot {
     revision: ProjectRevision,
     history: Vec<HistoryEntry>,
     history_cursor: usize,
+    plugin_health: Vec<PluginHealthSnapshot>,
 }
 
 impl EngineSnapshot {
@@ -77,6 +92,11 @@ impl EngineSnapshot {
     pub fn can_redo(&self) -> bool {
         self.history_cursor < self.history.len()
     }
+
+    /// Returns current runtime plug-in health keyed by effect instance.
+    pub fn plugin_health(&self) -> &[PluginHealthSnapshot] {
+        &self.plugin_health
+    }
 }
 
 /// v3 §2 control/Service-side owner of project state and graph publication.
@@ -87,8 +107,12 @@ pub struct EngineService {
     bus: CommandBus,
     compiler: GraphCompiler,
     media: PlaybackMedia,
+    peaks: std::collections::HashMap<MediaId, float_media::PeakPyramid>,
     runtime: PlaybackRuntime,
     next_generation: u64,
+    history_log_dir: Option<PathBuf>,
+    revision_subscribers: Vec<mpsc::Sender<ProjectRevision>>,
+    callback_timing: crate::CallbackTimingSummary,
 }
 
 impl EngineService {
@@ -100,13 +124,92 @@ impl EngineService {
     ) -> Result<Self, EngineServiceError> {
         let compiler = GraphCompiler::new();
         let initial = compiler.compile(bus.project(), &media, 0)?;
+        let peaks = media
+            .iter()
+            .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
+            .collect();
         Ok(Self {
             bus,
             compiler,
             media,
+            peaks,
             runtime: PlaybackRuntime::new(initial, event_capacity),
             next_generation: 1,
+            history_log_dir: None,
+            revision_subscribers: Vec::new(),
+            callback_timing: crate::CallbackTimingSummary::default(),
         })
+    }
+
+    /// Constructs the runtime with project-local plug-in state resolution enabled.
+    pub fn new_with_project_dir(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        project_dir: impl Into<PathBuf>,
+    ) -> Result<Self, EngineServiceError> {
+        let project_dir = project_dir.into();
+        let compiler = GraphCompiler::with_project_dir(project_dir.clone());
+        let initial = compiler.compile(bus.project(), &media, 0)?;
+        let peaks = media
+            .iter()
+            .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
+            .collect();
+        Ok(Self {
+            bus,
+            compiler,
+            media,
+            peaks,
+            runtime: PlaybackRuntime::new(initial, event_capacity),
+            next_generation: 1,
+            history_log_dir: Some(project_dir),
+            revision_subscribers: Vec::new(),
+            callback_timing: crate::CallbackTimingSummary::default(),
+        })
+    }
+
+    /// v3 §8.1 Phase 1: appends every committed transaction to `history.jsonl`.
+    ///
+    /// The log is an audit aid, never a required recovery path; append failures are
+    /// therefore reported on stderr but do not fail the commit.
+    pub fn enable_history_log(&mut self, project_dir: impl Into<PathBuf>) {
+        self.history_log_dir = Some(project_dir.into());
+    }
+
+    fn log_committed_entry(&self, revision: ProjectRevision) {
+        let Some(project_dir) = &self.history_log_dir else {
+            return;
+        };
+        let Some(entry) = self.bus.history().last() else {
+            return;
+        };
+        let actor = match entry.actor() {
+            Actor::User => float_persist::HistoryActorLog::User,
+            Actor::AI { session_id } => float_persist::HistoryActorLog::Ai {
+                session_id: session_id.clone(),
+            },
+        };
+        let record = float_persist::HistoryLogRecord {
+            entry_id: entry.id().get(),
+            revision: revision.get(),
+            actor,
+            label: entry.label().to_owned(),
+            command_kinds: entry
+                .forward_commands()
+                .iter()
+                .map(|command| kind_to_snake_case(command.kind()))
+                .collect(),
+            timestamp: entry.timestamp().get(),
+        };
+        if let Err(error) = float_persist::append_history_record(project_dir, &record) {
+            eprintln!("float-engine: history.jsonl append failed: {error}");
+        }
+    }
+
+    fn notify_revision(&mut self) {
+        let revision = self.bus.revision();
+        self.revision_subscribers
+            .retain(|subscriber| subscriber.send(revision).is_ok());
     }
 
     /// Returns the current immutable project snapshot.
@@ -126,6 +229,7 @@ impl EngineService {
             revision: self.bus.revision(),
             history: self.bus.history().to_vec(),
             history_cursor: self.bus.history_cursor(),
+            plugin_health: self.runtime.plugin_health(),
         }
     }
 
@@ -169,6 +273,8 @@ impl EngineService {
         let result = self.bus.commit_draft(draft, context)?;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        self.log_committed_entry(result.revision());
+        self.notify_revision();
         Ok(result)
     }
 
@@ -187,6 +293,67 @@ impl EngineService {
         self.compiler
             .compile(draft.project(), &self.media, self.next_generation)?;
         Ok(draft)
+    }
+
+    /// Recompiles and republishes the current project without changing committed state.
+    pub fn reinstantiate_plugins(&mut self) -> Result<ProjectRevision, EngineServiceError> {
+        let graph = self
+            .compiler
+            .compile(self.bus.project(), &self.media, self.next_generation)?;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(self.bus.revision())
+    }
+
+    /// Renders a project snapshot through the same compiler and graph execution code as RT.
+    pub fn render_project(
+        &self,
+        project: &Project,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<OfflineRender, EngineServiceError> {
+        let frames = end_sample.saturating_sub(start_sample);
+        let frame_count =
+            usize::try_from(frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+        let mut samples = vec![0.0; frame_count.saturating_mul(2)];
+        let graph = self
+            .compiler
+            .compile(project, &self.media, self.next_generation)?;
+        let warnings = graph.warnings().to_vec();
+        graph.start_processing();
+        for (block_index, block) in samples.chunks_mut(128 * 2).enumerate() {
+            let block_start = start_sample.saturating_add((block_index * 128) as u64);
+            graph.render_offline_block(block_start, block);
+        }
+        graph.stop_processing();
+        Ok(OfflineRender {
+            start_sample,
+            sample_rate: project.meta().sample_rate(),
+            samples,
+            warnings,
+        })
+    }
+
+    /// Renders the current committed state.
+    pub fn render_current(
+        &self,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<OfflineRender, EngineServiceError> {
+        self.render_project(self.bus.project(), start_sample, end_sample)
+    }
+
+    /// Dry-runs a batch and renders its immutable draft without committing it.
+    pub fn render_draft(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<(Draft, OfflineRender), EngineServiceError> {
+        let draft = self.propose_batch(batch, context)?;
+        let render = self.render_project(draft.project(), start_sample, end_sample)?;
+        Ok((draft, render))
     }
 
     /// Applies a batch only while the Service-owned revision matches a draft base.
@@ -229,6 +396,8 @@ impl EngineService {
             self.media.remove(&media_id);
             return Err(error);
         }
+        self.peaks
+            .insert(media_id, float_media::PeakPyramid::build(imported.buffer()));
         Ok(imported)
     }
 
@@ -242,7 +411,11 @@ impl EngineService {
         let media_id = imported.asset().id();
         self.media.insert(media_id, imported.buffer().clone());
         match self.apply_batch(batch, context) {
-            Ok(result) => Ok(result),
+            Ok(result) => {
+                self.peaks
+                    .insert(media_id, float_media::PeakPyramid::build(imported.buffer()));
+                Ok(result)
+            }
             Err(error) => {
                 self.media.remove(&media_id);
                 Err(error)
@@ -264,6 +437,7 @@ impl EngineService {
         self.bus = candidate;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        self.notify_revision();
         Ok(result)
     }
 
@@ -281,12 +455,31 @@ impl EngineService {
         self.bus = candidate;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        self.notify_revision();
         Ok(result)
     }
 
     /// Adds or replaces one already loaded project-rate proxy before recompilation.
     pub fn register_playback_media(&mut self, media_id: MediaId, buffer: float_media::MediaBuffer) {
+        self.peaks
+            .insert(media_id, float_media::PeakPyramid::build(&buffer));
         self.media.insert(media_id, buffer);
+    }
+
+    /// Registers media together with an externally loaded peak pyramid (cache hit).
+    pub fn register_playback_media_with_peaks(
+        &mut self,
+        media_id: MediaId,
+        buffer: float_media::MediaBuffer,
+        pyramid: float_media::PeakPyramid,
+    ) {
+        self.peaks.insert(media_id, pyramid);
+        self.media.insert(media_id, buffer);
+    }
+
+    /// Returns the in-memory peak pyramid for one media, when present.
+    pub fn peak_pyramid(&self, media_id: MediaId) -> Option<&float_media::PeakPyramid> {
+        self.peaks.get(&media_id)
     }
 
     /// Runs deferred graph reclamation from the Service thread.
@@ -296,7 +489,22 @@ impl EngineService {
 
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
-        self.runtime.metrics()
+        let mut metrics = self.runtime.metrics();
+        metrics.xrun_count = self
+            .media
+            .values()
+            .map(float_media::MediaBuffer::underruns)
+            .sum::<u64>()
+            .saturating_add(self.callback_timing.xrun_count);
+        metrics.callback_median_ns = self.callback_timing.median_ns;
+        metrics.callback_p99_ns = self.callback_timing.p99_ns;
+        metrics.callback_worst_ns = self.callback_timing.max_ns;
+        metrics
+    }
+
+    /// Merges one backend-native callback timing snapshot into Service metrics.
+    pub fn record_callback_timing(&mut self, timing: crate::CallbackTimingSummary) {
+        self.callback_timing = timing;
     }
 
     /// Saves the current CommandBus snapshot and revision through float-persist.
@@ -313,10 +521,28 @@ impl EngineService {
         )?)
     }
 
+    /// v3 §8 Phase 1: writes one rotating autosave generation (never the commit point).
+    pub fn autosave_project(
+        &self,
+        project_dir: impl AsRef<Path>,
+        app_version: &str,
+        sequence: u64,
+        max_generations: usize,
+    ) -> Result<PathBuf, EngineServiceError> {
+        Ok(float_persist::write_autosave(
+            project_dir,
+            self.bus.project(),
+            self.bus.revision(),
+            app_version,
+            sequence,
+            max_generations,
+        )?)
+    }
+
     /// Returns decimated min/max peak pairs as raw f32 bytes for the given media and range.
     ///
-    /// Phase 0 note: decimation runs on the memory-resident proxy buffer on-demand.
-    /// Peak pyramid (.fpk) caching is a Phase 1 task.
+    /// Phase 1: coarse zoom levels are served from the precomputed peak pyramid;
+    /// zoomed-in queries below the pyramid base bin fall back to raw decimation.
     pub fn query_peaks(
         &self,
         media_id: MediaId,
@@ -325,6 +551,16 @@ impl EngineService {
         end_frame: u64,
         bins: u32,
     ) -> Option<Vec<u8>> {
+        if let Some(pyramid) = self.peaks.get(&media_id)
+            && pyramid.can_serve(start_frame, end_frame, bins)
+            && let Some(pairs) = pyramid.query(channel, start_frame, end_frame, bins)
+        {
+            let mut result = Vec::with_capacity(pairs.len() * 4);
+            for value in pairs {
+                result.extend_from_slice(&value.to_le_bytes());
+            }
+            return Some(result);
+        }
         let buffer = self.media.get(&media_id)?;
         let channels = usize::from(buffer.channels());
         let ch = usize::from(channel);
@@ -347,15 +583,24 @@ impl EngineService {
         let mut result = Vec::with_capacity(bins * 8);
         for bin in 0..bins {
             let bin_start = start + bin * frame_count / bins;
-            let bin_end = (start + (bin + 1) * frame_count / bins).max(bin_start + 1).min(end);
+            let bin_end = (start + (bin + 1) * frame_count / bins)
+                .max(bin_start + 1)
+                .min(end);
             let mut min_val = f32::INFINITY;
             let mut max_val = f32::NEG_INFINITY;
             for frame in bin_start..bin_end {
                 let s = samples[frame * channels + ch];
-                if s < min_val { min_val = s; }
-                if s > max_val { max_val = s; }
+                if s < min_val {
+                    min_val = s;
+                }
+                if s > max_val {
+                    max_val = s;
+                }
             }
-            if min_val == f32::INFINITY { min_val = 0.0; max_val = 0.0; }
+            if min_val == f32::INFINITY {
+                min_val = 0.0;
+                max_val = 0.0;
+            }
             result.extend_from_slice(&min_val.to_le_bytes());
             result.extend_from_slice(&max_val.to_le_bytes());
         }
@@ -364,8 +609,36 @@ impl EngineService {
 
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
-        Ok(self.runtime.shutdown()?)
+        let xrun_count = self
+            .media
+            .values()
+            .map(float_media::MediaBuffer::underruns)
+            .sum::<u64>()
+            .saturating_add(self.callback_timing.xrun_count);
+        let mut metrics = self.runtime.shutdown()?;
+        metrics.xrun_count = xrun_count;
+        metrics.callback_median_ns = self.callback_timing.median_ns;
+        metrics.callback_p99_ns = self.callback_timing.p99_ns;
+        metrics.callback_worst_ns = self.callback_timing.max_ns;
+        Ok(metrics)
     }
+}
+
+/// Renders one stable command kind in its serialized snake_case form without serde.
+fn kind_to_snake_case(kind: float_core::CommandKind) -> String {
+    let debug = format!("{kind:?}");
+    let mut snake = String::with_capacity(debug.len() + 4);
+    for (index, character) in debug.chars().enumerate() {
+        if character.is_ascii_uppercase() {
+            if index > 0 {
+                snake.push('_');
+            }
+            snake.push(character.to_ascii_lowercase());
+        } else {
+            snake.push(character);
+        }
+    }
+    snake
 }
 
 /// Convenience constructor for a user-originated execute context.
@@ -443,6 +716,13 @@ enum ServiceRequest {
         app_version: String,
         response: mpsc::SyncSender<Result<float_persist::SaveResult, EngineServiceError>>,
     },
+    Autosave {
+        project_dir: PathBuf,
+        app_version: String,
+        sequence: u64,
+        max_generations: usize,
+        response: mpsc::SyncSender<Result<PathBuf, EngineServiceError>>,
+    },
     QueryPeaks {
         media_id: MediaId,
         channel: u16,
@@ -450,6 +730,28 @@ enum ServiceRequest {
         end_frame: u64,
         bins: u32,
         response: mpsc::SyncSender<Option<Vec<u8>>>,
+    },
+    SubscribeRevision {
+        subscriber: mpsc::Sender<ProjectRevision>,
+    },
+    RenderCurrent {
+        start_sample: u64,
+        end_sample: u64,
+        response: mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>,
+    },
+    RenderDraft {
+        batch: Batch,
+        context: ApplyContext,
+        start_sample: u64,
+        end_sample: u64,
+        response: mpsc::SyncSender<Result<(Draft, OfflineRender), EngineServiceError>>,
+    },
+    RecordCallbackTiming {
+        timing: crate::CallbackTimingSummary,
+        response: mpsc::SyncSender<()>,
+    },
+    ReinstantiatePlugins {
+        response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
     Collect,
     Shutdown {
@@ -689,6 +991,30 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Writes one rotating autosave generation from the Service thread.
+    pub fn autosave_project(
+        &self,
+        project_dir: impl AsRef<Path>,
+        app_version: impl Into<String>,
+        sequence: u64,
+        max_generations: usize,
+    ) -> Result<PathBuf, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::Autosave {
+                project_dir: project_dir.as_ref().to_path_buf(),
+                app_version: app_version.into(),
+                sequence,
+                max_generations,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?
+            .map_err(EngineServiceThreadError::from)
+    }
+
     /// Returns decimated min/max peak bytes for the given media range.
     pub fn query_peaks(
         &self,
@@ -712,6 +1038,84 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Subscribes to committed revision changes without polling snapshots.
+    pub fn subscribe_revision(
+        &self,
+    ) -> Result<mpsc::Receiver<ProjectRevision>, EngineServiceThreadError> {
+        let (subscriber, receiver) = mpsc::channel();
+        self.requests
+            .send(ServiceRequest::SubscribeRevision { subscriber })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(receiver)
+    }
+
+    /// Renders the current state through the shared graph execution path.
+    pub fn render_current(
+        &self,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<OfflineRender, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RenderCurrent {
+                start_sample,
+                end_sample,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Dry-runs and renders a draft without changing the committed project or RT graph.
+    pub fn render_draft(
+        &self,
+        batch: Batch,
+        context: ApplyContext,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<(Draft, OfflineRender), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RenderDraft {
+                batch,
+                context,
+                start_sample,
+                end_sample,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Forwards one backend-native timing summary to resident Service metrics.
+    pub fn record_callback_timing(
+        &self,
+        timing: crate::CallbackTimingSummary,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RecordCallbackTiming { timing, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Recompiles and republishes the current project without a project edit.
+    pub fn reinstantiate_plugins(&self) -> Result<ProjectRevision, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ReinstantiatePlugins { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
     /// Asks the Service thread to run deferred collection without blocking for a response.
@@ -837,6 +1241,20 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             } => {
                 let _ = response.send(service.save_project(project_dir, &app_version));
             }
+            ServiceRequest::Autosave {
+                project_dir,
+                app_version,
+                sequence,
+                max_generations,
+                response,
+            } => {
+                let _ = response.send(service.autosave_project(
+                    project_dir,
+                    &app_version,
+                    sequence,
+                    max_generations,
+                ));
+            }
             ServiceRequest::QueryPeaks {
                 media_id,
                 channel,
@@ -845,7 +1263,40 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 bins,
                 response,
             } => {
-                let _ = response.send(service.query_peaks(media_id, channel, start_frame, end_frame, bins));
+                let _ = response.send(service.query_peaks(
+                    media_id,
+                    channel,
+                    start_frame,
+                    end_frame,
+                    bins,
+                ));
+            }
+            ServiceRequest::SubscribeRevision { subscriber } => {
+                service.revision_subscribers.push(subscriber);
+            }
+            ServiceRequest::RenderCurrent {
+                start_sample,
+                end_sample,
+                response,
+            } => {
+                let _ = response.send(service.render_current(start_sample, end_sample));
+            }
+            ServiceRequest::RenderDraft {
+                batch,
+                context,
+                start_sample,
+                end_sample,
+                response,
+            } => {
+                let _ =
+                    response.send(service.render_draft(batch, context, start_sample, end_sample));
+            }
+            ServiceRequest::RecordCallbackTiming { timing, response } => {
+                service.record_callback_timing(timing);
+                let _ = response.send(());
+            }
+            ServiceRequest::ReinstantiatePlugins { response } => {
+                let _ = response.send(service.reinstantiate_plugins());
             }
             ServiceRequest::Collect => service.collect_retired(),
             ServiceRequest::Shutdown { response } => {

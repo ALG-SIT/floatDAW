@@ -8,11 +8,14 @@ mod event;
 mod graph;
 mod runtime;
 mod service;
+mod timing;
 mod transport;
 
 pub use backend::*;
 pub use event::*;
+pub use float_plugin_sandbox::PluginHealth;
 pub use graph::*;
 pub use runtime::*;
 pub use service::*;
+pub use timing::*;
 pub use transport::*;

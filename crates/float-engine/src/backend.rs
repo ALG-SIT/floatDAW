@@ -8,6 +8,7 @@ pub use null_backend::{NullBackend, NullOutputStream};
 
 use std::fmt;
 
+use crate::CallbackTimingSummary;
 use thiserror::Error;
 
 /// v3.2 §12 backend sample format exposed without leaking CPAL types.
@@ -152,6 +153,8 @@ pub enum BackendEvent {
         /// Configured frame capacity.
         maximum_frames: usize,
     },
+    /// Backend-native callback interval statistics gathered without RT allocation.
+    CallbackTiming(CallbackTimingSummary),
 }
 
 /// v3 §5.1 stable backend error category.

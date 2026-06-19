@@ -140,20 +140,24 @@ pub fn open_project_service_from_plan(
         }
     };
 
+    // v3 §8.1 Phase 1: cut a corrupted history.jsonl suffix before the session appends.
+    let _ = float_persist::repair_history_log(project_dir);
+
     let mut playback_media = HashMap::new();
+    let sample_rate = project.meta().sample_rate();
     for asset in project.pool() {
-        let proxy_path = project_dir.join(asset.proxy_ref());
-        let buffer = float_media::load_wav_buffer(&proxy_path).map_err(|source| {
-            ProjectOpenError::Media {
-                path: proxy_path,
+        // v3 §10.2 Phase 1: a missing proxy no longer blocks the open; the silent
+        // placeholder keeps the timeline playable while the resolver UI handles it.
+        let buffer = float_media::load_playback_buffer(project_dir, asset, 2, 1, sample_rate)
+            .map_err(|source| ProjectOpenError::Media {
+                path: project_dir.join(asset.proxy_ref()),
                 source,
-            }
-        })?;
+            })?;
         playback_media.insert(asset.id(), buffer);
     }
 
     let bus = CommandBus::with_revision(project, revision);
-    let service = EngineService::new(bus, playback_media, 256)?;
+    let service = EngineService::new_with_project_dir(bus, playback_media, 256, project_dir)?;
     let (service, rt) = EngineServiceThread::spawn(service)?;
     Ok((Arc::new(service), rt, decision))
 }

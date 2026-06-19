@@ -12,6 +12,7 @@ use super::{
     BackendCapabilities, BackendEvent, CapabilitySupport, DeviceInfo, RtCallback, StreamRequest,
     SupportedBufferSize,
 };
+use crate::CallbackTimingProbe;
 
 const NO_STREAM_ERROR: u8 = 0;
 const CALLBACK_TOO_LARGE: u8 = 1;
@@ -89,6 +90,8 @@ pub struct CpalOutputStream {
     error_code: Arc<AtomicU8>,
     callback_too_large: Arc<AtomicBool>,
     maximum_frames: usize,
+    timing: CallbackTimingProbe,
+    last_timing_sample_count: usize,
 }
 
 impl AudioOutputStream for CpalOutputStream {
@@ -114,6 +117,11 @@ impl AudioOutputStream for CpalOutputStream {
             events.push(BackendEvent::CallbackBufferTooLarge {
                 maximum_frames: self.maximum_frames,
             });
+        }
+        let timing = self.timing.summary();
+        if timing.sample_count != self.last_timing_sample_count {
+            self.last_timing_sample_count = timing.sample_count;
+            events.push(BackendEvent::CallbackTiming(timing));
         }
         events
     }
@@ -225,7 +233,7 @@ impl AudioBackendAdapter for CpalBackend {
             })?;
         let error_code = Arc::new(AtomicU8::new(NO_STREAM_ERROR));
         let callback_too_large = Arc::new(AtomicBool::new(false));
-        let stream = match sample_format {
+        let (stream, timing) = match sample_format {
             cpal::SampleFormat::I8 => build_stream::<i8>(
                 &device,
                 config,
@@ -333,6 +341,8 @@ impl AudioBackendAdapter for CpalBackend {
             error_code,
             callback_too_large,
             maximum_frames,
+            timing,
+            last_timing_sample_count: 0,
         })
     }
 
@@ -383,17 +393,28 @@ fn build_stream<T>(
     maximum_samples: usize,
     error_code: &Arc<AtomicU8>,
     callback_too_large: &Arc<AtomicBool>,
-) -> Result<cpal::Stream, AudioError>
+) -> Result<(cpal::Stream, CallbackTimingProbe), AudioError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let mut scratch = vec![0.0; maximum_samples];
+    let timing = CallbackTimingProbe::new();
+    let callback_timing = timing.clone();
+    let callback_frames = match config.buffer_size {
+        cpal::BufferSize::Fixed(frames) => frames,
+        cpal::BufferSize::Default => 0,
+    };
+    let deadline_ns = u64::from(callback_frames).saturating_mul(1_000_000_000)
+        / u64::from(config.sample_rate.max(1));
     let overflow = Arc::clone(callback_too_large);
     let errors = Arc::clone(error_code);
     device
         .build_output_stream::<T, _, _>(
             config,
-            move |output, _| {
+            move |output, info| {
+                let timestamp = info.timestamp().callback.as_nanos();
+                callback_timing
+                    .record_timestamp(u64::try_from(timestamp).unwrap_or(u64::MAX), deadline_ns);
                 if output.len() > scratch.len() {
                     output.fill(<T as cpal::Sample>::EQUILIBRIUM);
                     overflow.store(true, Ordering::Release);
@@ -410,6 +431,7 @@ where
             },
             None,
         )
+        .map(|stream| (stream, timing))
         .map_err(map_cpal_error)
 }
 

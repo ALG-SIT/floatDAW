@@ -102,7 +102,7 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     );
     let listed = response_with_id(&mut stdout, 2);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 18);
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -110,15 +110,20 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     assert!(names.contains(&"get_capabilities"));
     assert!(names.contains(&"propose_commands"));
     assert!(names.contains(&"adopt_draft"));
+    assert!(names.contains(&"analyze_audio"));
+    assert!(names.contains(&"compare_preview"));
+    assert!(names.contains(&"explain_command_batch"));
     let propose_schema = &tools
         .iter()
         .find(|tool| tool["name"] == "propose_commands")
         .unwrap()["inputSchema"];
-    assert!(
-        !serde_json::to_string(propose_schema)
-            .unwrap()
-            .contains("set_tempo")
-    );
+    let propose_schema_text = serde_json::to_string(propose_schema).unwrap();
+    // Phase 3 effect and automation commands share the published command schema.
+    assert!(propose_schema_text.contains("set_tempo"));
+    assert!(propose_schema_text.contains("set_media_storage"));
+    assert!(propose_schema_text.contains("insert_effect"));
+    assert!(propose_schema_text.contains("add_automation_point"));
+    assert!(propose_schema_text.contains("upsert_send"));
 
     let capabilities = call_tool(&mut stdin, &mut stdout, 3, "get_capabilities", json!({}));
     assert_eq!(
