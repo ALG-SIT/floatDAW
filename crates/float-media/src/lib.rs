@@ -1,7 +1,19 @@
-//! v3 §10 Phase 0 WAV import, copied originals, and project-owned PCM f32 proxies.
+//! v3 §10 WAV import, copied/referenced originals, project-owned PCM f32 proxies,
+//! Phase 1 peak pyramids, and the missing-file resolver.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+
+mod peaks;
+mod streaming;
+mod verify;
+
+pub use peaks::{PEAK_BASE_BIN, PEAKS_CACHE_DIR, PeakPyramid, peaks_cache_path};
+pub use streaming::StreamingProxy;
+pub use verify::{
+    MediaIssue, MissingFileResolution, load_playback_buffer, resolve_media_ref,
+    resolve_missing_original, silent_buffer, verify_media_asset, verify_pool,
+};
 
 use std::fs;
 use std::io::Cursor;
@@ -55,6 +67,24 @@ pub enum MediaError {
     /// The f32 WAV proxy could not be encoded.
     #[error("proxy WAV encode failed: {0}")]
     ProxyEncode(String),
+    /// A relink candidate's content hash did not match the import record.
+    #[error("relink hash mismatch: expected {expected}, found {actual}")]
+    RelinkHashMismatch {
+        /// Hash recorded at import.
+        expected: String,
+        /// Hash of the candidate file.
+        actual: String,
+    },
+}
+
+/// v3 §10.1: ownership choice made at import time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportOwnership {
+    /// Copy the original into `media/original/` (default).
+    CopyOriginal,
+    /// Reference the external original in place; the project proxy becomes the
+    /// de-facto playback source (`ExternalOriginalWithProxy`).
+    ReferenceOriginal,
 }
 
 /// v3 §10 / Phase 0 playback buffer loaded entirely before RT processing.
@@ -63,9 +93,15 @@ pub enum MediaError {
 /// mmap and read-ahead streaming remain Phase 1 work.
 #[derive(Clone, Debug)]
 pub struct MediaBuffer {
-    samples: Arc<[f32]>,
+    storage: MediaStorage,
     channels: u16,
     sample_rate: u32,
+}
+
+#[derive(Clone, Debug)]
+enum MediaStorage {
+    Resident(Arc<[f32]>),
+    Streaming(Arc<StreamingProxy>),
 }
 
 impl MediaBuffer {
@@ -84,20 +120,50 @@ impl MediaBuffer {
             return Err(MediaError::InvalidAudioLayout);
         }
         Ok(Self {
-            samples,
+            storage: MediaStorage::Resident(samples),
             channels,
             sample_rate,
         })
     }
 
-    /// Returns channel-interleaved normalized f32 samples.
-    pub fn samples(&self) -> &[f32] {
-        &self.samples
+    /// Creates a buffer backed by a mapped proxy and fixed read-ahead ring.
+    pub fn from_streaming(stream: StreamingProxy) -> Self {
+        Self {
+            channels: stream.channels(),
+            sample_rate: stream.sample_rate(),
+            storage: MediaStorage::Streaming(Arc::new(stream)),
+        }
     }
 
-    /// Clones the shared sample allocation for direct embedding in a compiled graph.
-    pub fn shared_samples(&self) -> Arc<[f32]> {
-        Arc::clone(&self.samples)
+    /// Returns channel-interleaved normalized f32 samples.
+    pub fn samples(&self) -> &[f32] {
+        match &self.storage {
+            MediaStorage::Resident(samples) => samples,
+            MediaStorage::Streaming(stream) => stream.mapped_samples(),
+        }
+    }
+
+    /// Reads one sample without allocation, locking, or filesystem access.
+    pub fn sample_at(&self, frame: usize, channel: usize) -> f32 {
+        match &self.storage {
+            MediaStorage::Resident(samples) => samples
+                .get(
+                    frame
+                        .saturating_mul(usize::from(self.channels))
+                        .saturating_add(channel),
+                )
+                .copied()
+                .unwrap_or(0.0),
+            MediaStorage::Streaming(stream) => stream.sample_at(frame as u64, channel),
+        }
+    }
+
+    /// Returns detected streaming underruns.
+    pub fn underruns(&self) -> u64 {
+        match &self.storage {
+            MediaStorage::Resident(_) => 0,
+            MediaStorage::Streaming(stream) => stream.underruns(),
+        }
     }
 
     /// Returns the channel count stored in the proxy.
@@ -112,7 +178,10 @@ impl MediaBuffer {
 
     /// Returns the number of sample frames.
     pub fn frames(&self) -> usize {
-        self.samples.len() / usize::from(self.channels)
+        match &self.storage {
+            MediaStorage::Resident(samples) => samples.len() / usize::from(self.channels),
+            MediaStorage::Streaming(stream) => stream.frames() as usize,
+        }
     }
 }
 
@@ -175,6 +244,16 @@ impl MediaImportService {
         source: impl AsRef<Path>,
         media_id: MediaId,
     ) -> Result<ImportedMedia, MediaError> {
+        self.import_wav_with_ownership(source, media_id, ImportOwnership::CopyOriginal)
+    }
+
+    /// v3 §10.1: imports one WAV with an explicit copy/reference ownership choice.
+    pub fn import_wav_with_ownership(
+        &self,
+        source: impl AsRef<Path>,
+        media_id: MediaId,
+        ownership: ImportOwnership,
+    ) -> Result<ImportedMedia, MediaError> {
         let source = source.as_ref();
         let original_bytes = read(source)?;
         if !is_wave_file(&original_bytes) {
@@ -185,12 +264,26 @@ impl MediaImportService {
         let original_relative = PathBuf::from(ORIGINAL_DIR).join(format!("{hash}.wav"));
         let proxy_relative =
             PathBuf::from(PROXY_DIR).join(format!("{hash}-{}.wav", self.project_sample_rate));
-        let original_path = self.project_dir.join(&original_relative);
         let proxy_path = self.project_dir.join(&proxy_relative);
-
-        create_parent(&original_path)?;
         create_parent(&proxy_path)?;
-        write(&original_path, &original_bytes)?;
+
+        let (original_path, original_ref, storage_mode) = match ownership {
+            ImportOwnership::CopyOriginal => {
+                let original_path = self.project_dir.join(&original_relative);
+                create_parent(&original_path)?;
+                write(&original_path, &original_bytes)?;
+                (
+                    original_path,
+                    path_ref(&original_relative),
+                    MediaStorageMode::CopiedOriginal,
+                )
+            }
+            ImportOwnership::ReferenceOriginal => (
+                source.to_path_buf(),
+                source.to_string_lossy().replace('\\', "/"),
+                MediaStorageMode::ExternalOriginalWithProxy,
+            ),
+        };
 
         let decoded = decode_wav(original_bytes)?;
         let source_sample_rate = decoded.sample_rate;
@@ -218,10 +311,10 @@ impl MediaImportService {
         )?;
         let asset = MediaAsset::new(
             media_id,
-            Some(path_ref(&original_relative)),
+            Some(original_ref),
             path_ref(&proxy_relative),
             hash,
-            MediaStorageMode::CopiedOriginal,
+            storage_mode,
         );
 
         Ok(ImportedMedia {
@@ -236,12 +329,10 @@ impl MediaImportService {
 
 /// v3 §10 / Phase 0: loads an existing project-owned WAV proxy into playback memory.
 pub fn load_wav_buffer(path: impl AsRef<Path>) -> Result<MediaBuffer, MediaError> {
-    let decoded = decode_wav(read(path.as_ref())?)?;
-    MediaBuffer::new(
-        Arc::<[f32]>::from(decoded.samples),
-        decoded.channels,
-        decoded.sample_rate,
-    )
+    Ok(MediaBuffer::from_streaming(StreamingProxy::open(
+        path.as_ref(),
+        16_384,
+    )?))
 }
 
 struct DecodedAudio {
