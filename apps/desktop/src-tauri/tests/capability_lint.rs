@@ -5,17 +5,27 @@ use std::collections::BTreeSet;
 const EXPECTED_COMMANDS: &[&str] = &[
     "apply_batch",
     "query_state",
+    "reinstantiate_plugins",
     "subscribe_events",
     "import_media",
     "save_project",
+    "resolve_missing_media",
+    "relink_missing_media",
     "query_peaks",
     "transport_control",
     "list_drafts",
+    "render_preview",
+    "compare_preview",
+    "clean_drafts",
+    "get_parameter_metadata",
     "adopt_draft",
     "reject_draft",
     "undo",
     "redo",
     "confirm_destructive",
+    "approve_http_grant",
+    "list_http_grants",
+    "revoke_http_grant",
 ];
 
 #[test]

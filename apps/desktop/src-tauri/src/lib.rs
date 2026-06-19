@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use float_engine::EngineServiceThread;
 use float_tools::{
-    BridgeServer, DraftStore, ProjectOpenPlan, ToolApi, open_project_service_from_plan,
-    plan_project_open,
+    BridgeServer, DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi,
+    open_project_service_from_plan, plan_project_open,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -27,12 +27,28 @@ pub use facade::{
 
 use runtime::AudioHost;
 
+pub use runtime::ResidentHttpServer;
+
 /// Managed lifetime state for the resident engine, audio host, and local MCP bridge.
 pub struct DesktopRuntime {
     audio: Mutex<Option<AudioHost>>,
     bridge: Mutex<Option<BridgeServer>>,
+    http: Mutex<Option<ResidentHttpServer>>,
     facade: DesktopFacade,
+    session: Mutex<Option<float_persist::SessionGuard>>,
+    http_auth: HttpAuthRegistry,
     _service: Arc<EngineServiceThread>,
+}
+
+impl DesktopRuntime {
+    /// v3 §8 Phase 1: removes the session lock so the next open skips recovery.
+    pub fn close_session(&self) {
+        if let Ok(mut session) = self.session.lock()
+            && let Some(guard) = session.take()
+        {
+            let _ = guard.close();
+        }
+    }
 }
 
 impl Drop for DesktopRuntime {
@@ -42,6 +58,9 @@ impl Drop for DesktopRuntime {
         }
         if let Ok(bridge) = self.bridge.get_mut() {
             bridge.take();
+        }
+        if let Ok(http) = self.http.get_mut() {
+            http.take();
         }
     }
 }
@@ -59,6 +78,9 @@ enum DesktopEvent {
     Transport {
         transport: TransportView,
     },
+    PluginHealth {
+        plugin_health: Vec<float_tools::PluginHealthView>,
+    },
     Backend {
         backend: BackendStatusView,
     },
@@ -72,20 +94,38 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::apply_batch,
             commands::query_state,
+            commands::reinstantiate_plugins,
             commands::subscribe_events,
             commands::import_media,
             commands::save_project,
+            commands::resolve_missing_media,
+            commands::relink_missing_media,
             commands::query_peaks,
             commands::transport_control,
             commands::list_drafts,
+            commands::render_preview,
+            commands::compare_preview,
+            commands::clean_drafts,
+            commands::get_parameter_metadata,
             commands::adopt_draft,
             commands::reject_draft,
             commands::undo,
             commands::redo,
             commands::confirm_destructive,
+            commands::approve_http_grant,
+            commands::list_http_grants,
+            commands::revoke_http_grant,
         ])
         .setup(|app| {
             let project_dir = select_project_dir(app.handle())?;
+
+            // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
+            let (session_guard, session_state) =
+                float_persist::SessionGuard::acquire(&project_dir, now_unix_seconds())?;
+            if session_state == float_persist::SessionState::PreviousUnclean {
+                propose_autosave_recovery(app.handle(), &project_dir)?;
+            }
+
             let (plan, load_notice) = approve_load_plan(app.handle(), &project_dir)?;
             let app_version = app.package_info().version.to_string();
             let (service, rt, decision) =
@@ -97,7 +137,8 @@ pub fn run() {
                 events: Vec::new(),
                 sr_mode: Default::default(),
             }));
-            let audio = AudioHost::start(rt, sample_rate, Arc::clone(&backend));
+            let audio =
+                AudioHost::start(rt, sample_rate, Arc::clone(&backend), Arc::clone(&service));
             let drafts = DraftStore::default();
             let tool_api = Arc::new(ToolApi::new_with_draft_store(
                 Arc::clone(&service),
@@ -106,6 +147,9 @@ pub fn run() {
                 None,
                 drafts.clone(),
             ));
+            let http_auth = HttpAuthRegistry::default();
+            let http_api: Arc<dyn float_tools::ToolApiBackend> = tool_api.clone();
+            let http = ResidentHttpServer::start(http_api, http_auth.clone())?;
             let facade = DesktopFacade::new(
                 Arc::clone(&service),
                 tool_api,
@@ -118,14 +162,108 @@ pub fn run() {
             app.manage(DesktopRuntime {
                 audio: Mutex::new(Some(audio)),
                 bridge: Mutex::new(Some(bridge)),
+                http: Mutex::new(Some(http)),
                 facade: facade.clone(),
+                session: Mutex::new(Some(session_guard)),
+                http_auth,
                 _service: service,
             });
+            spawn_autosave_timer(facade.clone());
             spawn_event_pump(app.handle().clone(), facade);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run Float DAW desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to build Float DAW desktop")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(runtime) = app_handle.try_state::<DesktopRuntime>()
+            {
+                // Clean shutdown marker: only an actual crash leaves the lock behind.
+                runtime.close_session();
+            }
+        });
+}
+
+fn now_unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// v3 §8: offers the newest valid autosave after an unclean shutdown. Accepting it
+/// commits the autosave as the new current generation through the full save
+/// transaction before the normal load plan runs.
+fn propose_autosave_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    project_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(candidate) = float_persist::latest_valid_autosave(project_dir) else {
+        return Ok(());
+    };
+    let committed_revision = float_persist::load_project(project_dir)
+        .loaded()
+        .map(|loaded| loaded.revision().get());
+    if committed_revision.is_some_and(|revision| candidate.revision.get() <= revision) {
+        return Ok(());
+    }
+    let unreflected = float_persist::read_history_log(project_dir)
+        .records
+        .into_iter()
+        .filter(|record| Some(record.revision) > committed_revision)
+        .map(|record| format!("- {}", record.label))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let message = format!(
+        "The previous session did not close cleanly.\n\nAn autosave with newer, unsaved work was found (revision {} vs saved {}).\nUnsaved operations:\n{}\n\nRestore the autosave?",
+        candidate.revision.get(),
+        committed_revision.unwrap_or(0),
+        if unreflected.is_empty() {
+            "(unknown)".to_owned()
+        } else {
+            unreflected
+        },
+    );
+    let accepted = app
+        .dialog()
+        .message(&message)
+        .title("Float DAW recovery")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNo)
+        .blocking_show();
+    if accepted {
+        float_persist::save_project(
+            project_dir,
+            candidate.loaded.project(),
+            candidate.revision,
+            candidate.loaded.app_version(),
+        )?;
+    }
+    Ok(())
+}
+
+/// v3 §8: rotating autosave every 2 minutes when the revision advanced.
+fn spawn_autosave_timer(facade: DesktopFacade) {
+    std::thread::Builder::new()
+        .name("float-autosave".to_owned())
+        .spawn(move || {
+            let mut sequence = 0u64;
+            let mut last_revision = None;
+            loop {
+                std::thread::sleep(Duration::from_secs(120));
+                let Ok(revision) = facade.revision() else {
+                    break;
+                };
+                if last_revision == Some(revision) {
+                    continue;
+                }
+                sequence = sequence.wrapping_add(1);
+                if facade.autosave(sequence).is_ok() {
+                    last_revision = Some(revision);
+                }
+            }
+        })
+        .expect("failed to spawn autosave timer");
 }
 
 fn select_project_dir<R: tauri::Runtime>(
@@ -191,14 +329,17 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
     std::thread::Builder::new()
         .name("float-ui-events".to_owned())
         .spawn(move || {
-            let mut revision = None;
-            let mut draft_ids = Vec::new();
+            let Ok(revisions) = facade.subscribe_revisions() else {
+                return;
+            };
+            let draft_changes = facade.subscribe_drafts();
             let mut backend = None;
+            let mut plugin_health = Vec::new();
             loop {
                 let Ok(state) = facade.query_state() else {
                     break;
                 };
-                if revision != Some(state.revision) {
+                while let Ok(revision) = revisions.try_recv() {
                     let summary = state
                         .history
                         .first()
@@ -206,21 +347,20 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                     let _ = app.emit(
                         commands::event_name(),
                         DesktopEvent::Revision {
-                            revision: state.revision,
+                            revision: revision.get(),
                             summary,
                         },
                     );
-                    revision = Some(state.revision);
                 }
-                if let Ok(drafts) = facade.list_drafts() {
-                    let ids: Vec<_> = drafts.iter().map(|draft| draft.draft_id).collect();
-                    if ids != draft_ids {
-                        let _ = app.emit(
-                            commands::event_name(),
-                            DesktopEvent::DraftsChanged { drafts },
-                        );
-                        draft_ids = ids;
-                    }
+                let mut drafts_changed = false;
+                while draft_changes.try_recv().is_ok() {
+                    drafts_changed = true;
+                }
+                if drafts_changed && let Ok(drafts) = facade.list_drafts() {
+                    let _ = app.emit(
+                        commands::event_name(),
+                        DesktopEvent::DraftsChanged { drafts },
+                    );
                 }
                 let _ = app.emit(
                     commands::event_name(),
@@ -228,6 +368,20 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                         transport: state.transport,
                     },
                 );
+                let current_health = state
+                    .tracks
+                    .iter()
+                    .flat_map(|track| track.plugin_health.clone())
+                    .collect::<Vec<_>>();
+                if current_health != plugin_health {
+                    let _ = app.emit(
+                        commands::event_name(),
+                        DesktopEvent::PluginHealth {
+                            plugin_health: current_health.clone(),
+                        },
+                    );
+                    plugin_health = current_health;
+                }
                 if backend.as_ref() != Some(&state.backend) {
                     let _ = app.emit(
                         commands::event_name(),

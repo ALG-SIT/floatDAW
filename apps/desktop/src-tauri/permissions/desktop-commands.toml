@@ -11,6 +11,11 @@ description = "Allows the main editor to read the immutable desktop state view."
 commands.allow = ["query_state"]
 
 [[permission]]
+identifier = "allow-reinstantiate-plugins"
+description = "Allows the main editor to manually retry sandbox plug-in instantiation."
+commands.allow = ["reinstantiate_plugins"]
+
+[[permission]]
 identifier = "allow-subscribe-events"
 description = "Allows the main editor to discover the event stream."
 commands.allow = ["subscribe_events"]
@@ -26,6 +31,16 @@ description = "Allows the main editor to request atomic project save."
 commands.allow = ["save_project"]
 
 [[permission]]
+identifier = "allow-resolve-missing-media"
+description = "Allows the main editor to apply one missing-file resolver decision."
+commands.allow = ["resolve_missing_media"]
+
+[[permission]]
+identifier = "allow-relink-missing-media"
+description = "Allows the main editor to relink a missing original through a native file dialog."
+commands.allow = ["relink_missing_media"]
+
+[[permission]]
 identifier = "allow-query-peaks"
 description = "Allows the main editor to request binary waveform peak data for a media asset."
 commands.allow = ["query_peaks"]
@@ -39,6 +54,26 @@ commands.allow = ["transport_control"]
 identifier = "allow-list-drafts"
 description = "Allows the main editor to list pending process-wide proposals."
 commands.allow = ["list_drafts"]
+
+[[permission]]
+identifier = "allow-render-preview"
+description = "Allows the main editor to request a current-state offline preview."
+commands.allow = ["render_preview"]
+
+[[permission]]
+identifier = "allow-compare-preview"
+description = "Allows the main editor to compare current and draft offline previews."
+commands.allow = ["compare_preview"]
+
+[[permission]]
+identifier = "allow-clean-drafts"
+description = "Allows the main editor to remove retained rejected and expired drafts."
+commands.allow = ["clean_drafts"]
+
+[[permission]]
+identifier = "allow-get-parameter-metadata"
+description = "Allows the main editor to read controlled parameter metadata."
+commands.allow = ["get_parameter_metadata"]
 
 [[permission]]
 identifier = "allow-adopt-draft"
@@ -64,3 +99,18 @@ commands.allow = ["redo"]
 identifier = "allow-confirm-destructive"
 description = "Allows the main editor to submit a destructive batch to a Core-owned native confirmation."
 commands.allow = ["confirm_destructive"]
+
+[[permission]]
+identifier = "allow-approve-http-grant"
+description = "Allows the trusted desktop UI to approve one loopback MCP HTTP client."
+commands.allow = ["approve_http_grant"]
+
+[[permission]]
+identifier = "allow-list-http-grants"
+description = "Allows the trusted desktop UI to list active loopback MCP HTTP grants."
+commands.allow = ["list_http_grants"]
+
+[[permission]]
+identifier = "allow-revoke-http-grant"
+description = "Allows the trusted desktop UI to revoke one loopback MCP HTTP grant."
+commands.allow = ["revoke_http_grant"]

@@ -1,12 +1,15 @@
 use float_core::{Batch, MediaId};
-use float_tools::{CommitView, DraftView, RejectDraftResult, TransportStateView};
+use float_tools::{
+    CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
+    RejectDraftResult, SampleRange, TransportStateView,
+};
 use serde::Serialize;
 use tauri::State;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
 use crate::DesktopRuntime;
-use crate::facade::{DesktopStateView, HistoryMoveView, TransportAction};
+use crate::facade::{DesktopStateView, HistoryMoveView, MediaResolutionAction, TransportAction};
 
 const EVENT_NAME: &str = "float://event";
 
@@ -14,6 +17,28 @@ const EVENT_NAME: &str = "float://event";
 pub struct SubscriptionView {
     event_name: &'static str,
     transport_hz: u8,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ApprovedHttpGrant {
+    grant: HttpGrant,
+    token: String,
+}
+
+#[tauri::command]
+pub fn approve_http_grant(state: State<'_, DesktopRuntime>, label: String) -> ApprovedHttpGrant {
+    let (grant, token) = state.http_auth.issue_named_connection_token(label);
+    ApprovedHttpGrant { grant, token }
+}
+
+#[tauri::command]
+pub fn list_http_grants(state: State<'_, DesktopRuntime>) -> Vec<HttpGrant> {
+    state.http_auth.grants()
+}
+
+#[tauri::command]
+pub fn revoke_http_grant(state: State<'_, DesktopRuntime>, grant_id: String) -> bool {
+    state.http_auth.revoke_grant(&grant_id)
 }
 
 #[tauri::command]
@@ -24,6 +49,11 @@ pub fn apply_batch(state: State<'_, DesktopRuntime>, batch: Batch) -> Result<Com
 #[tauri::command]
 pub fn query_state(state: State<'_, DesktopRuntime>) -> Result<DesktopStateView, String> {
     state.facade.query_state().map_err(error_string)
+}
+
+#[tauri::command]
+pub fn reinstantiate_plugins(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
+    state.facade.reinstantiate_plugins().map_err(error_string)
 }
 
 #[tauri::command]
@@ -60,6 +90,42 @@ pub fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
 }
 
+/// v3 §10.2 Phase 1: applies one non-relink missing-file resolver decision.
+#[tauri::command]
+pub fn resolve_missing_media(
+    state: State<'_, DesktopRuntime>,
+    media_id: MediaId,
+    action: MediaResolutionAction,
+) -> Result<CommitView, String> {
+    state
+        .facade
+        .resolve_missing_media(media_id, action)
+        .map_err(error_string)
+}
+
+/// v3 §10.2 Phase 1: native file dialog → hash-verified relink of one original.
+#[tauri::command]
+pub fn relink_missing_media(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntime>,
+    media_id: MediaId,
+) -> Result<Option<CommitView>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .add_filter("WAV audio", &["wav", "wave"])
+        .blocking_pick_file();
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let path = selected.into_path().map_err(error_string)?;
+    state
+        .facade
+        .resolve_missing_media(media_id, MediaResolutionAction::Relink { path })
+        .map(Some)
+        .map_err(error_string)
+}
+
 /// Returns waveform peak data as a binary `ArrayBuffer` (`bins × 8` bytes: min_f32_LE + max_f32_LE).
 #[tauri::command]
 pub fn query_peaks(
@@ -88,6 +154,38 @@ pub fn transport_control(
 #[tauri::command]
 pub fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftView>, String> {
     state.facade.list_drafts().map_err(error_string)
+}
+
+#[tauri::command]
+pub fn render_preview(
+    state: State<'_, DesktopRuntime>,
+    range: SampleRange,
+) -> Result<PreviewResult, String> {
+    state.facade.render_preview(range).map_err(error_string)
+}
+
+#[tauri::command]
+pub fn compare_preview(
+    state: State<'_, DesktopRuntime>,
+    draft_id: Uuid,
+    range: SampleRange,
+) -> Result<ComparePreviewResult, String> {
+    state
+        .facade
+        .compare_preview(draft_id, range)
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub fn clean_drafts(state: State<'_, DesktopRuntime>) -> Result<usize, String> {
+    state.facade.clean_drafts().map_err(error_string)
+}
+
+#[tauri::command]
+pub fn get_parameter_metadata(
+    state: State<'_, DesktopRuntime>,
+) -> Result<Vec<ParameterMetadata>, String> {
+    state.facade.parameter_metadata().map_err(error_string)
 }
 
 #[tauri::command]

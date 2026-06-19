@@ -10,9 +10,11 @@ use float_core::{
 };
 use float_engine::{EngineServiceThread, EngineServiceThreadError};
 use float_media::MediaImportService;
+use float_media::MissingFileResolution;
 use float_tools::{
-    CommitView, DiffSummary, DraftView, HistoryEntryView, ProjectOverview, RejectDraftResult,
-    ToolApi, ToolError, TrackDetail, TransportStateView,
+    CommitView, ComparePreviewResult, DiffSummary, DraftView, HistoryEntryView, ParameterMetadata,
+    PreviewResult, ProjectOverview, RejectDraftResult, SampleRange, ToolApi, ToolError,
+    TrackDetail, TransportStateView,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -77,6 +79,8 @@ pub struct DesktopStateView {
     pub revision: u64,
     /// Project timeline sample rate.
     pub sample_rate: u32,
+    /// Constant project tempo (Phase 1 tempo model).
+    pub tempo_bpm: f64,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
     /// Newest-first applied User/AI history.
@@ -89,6 +93,40 @@ pub struct DesktopStateView {
     pub transport: TransportView,
     /// Backend-neutral audio status.
     pub backend: BackendStatusView,
+    /// v3 §10.2 Phase 1: pool assets with missing originals or proxies.
+    pub media_issues: Vec<MediaIssueView>,
+}
+
+/// One missing-media report routed to the resolver UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaIssueView {
+    /// Affected pool asset.
+    pub media_id: MediaId,
+    /// Project-relative proxy reference.
+    pub proxy_ref: String,
+    /// Whether the proxy file is missing.
+    pub proxy_missing: bool,
+    /// Recorded original reference, when any.
+    pub original_ref: Option<String>,
+    /// Whether the referenced original is missing.
+    pub original_missing: bool,
+    /// Current storage ownership mode (serialized snake_case).
+    pub storage_mode: float_core::MediaStorageMode,
+}
+
+/// UI-selected missing-file resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MediaResolutionAction {
+    /// Re-link the original to a relocated file (hash verified).
+    Relink {
+        /// New original path.
+        path: PathBuf,
+    },
+    /// Keep playing from the proxy (`ProxyOnlyRecovered`).
+    ContinueWithProxy,
+    /// Detach the original and keep a placeholder.
+    SilencePlaceholder,
 }
 
 /// Runtime transport action accepted by the thin façade.
@@ -188,18 +226,105 @@ impl DesktopFacade {
             .lock()
             .map_err(|_| DesktopError::StateLock)?
             .clone();
+        let media_issues = self.media_issues_for(snapshot.project());
+        let tempo_bpm = overview
+            .tempo_segments
+            .first()
+            .map_or(120.0, float_core::TempoSegment::bpm);
         Ok(DesktopStateView {
             project_path: self.project_dir.clone(),
             load_notice: self.load_notice.clone(),
             revision: overview.revision,
             sample_rate: overview.sample_rate,
+            tempo_bpm,
             tracks,
             history,
             can_undo: snapshot.can_undo(),
             can_redo: snapshot.can_redo(),
             transport,
             backend,
+            media_issues,
         })
+    }
+
+    fn media_issues_for(&self, project: &float_core::Project) -> Vec<MediaIssueView> {
+        float_persist::check_media_presence(&self.project_dir, project)
+            .into_iter()
+            .map(|presence| MediaIssueView {
+                media_id: presence.media_id,
+                proxy_ref: presence.proxy_ref,
+                proxy_missing: presence.proxy_missing,
+                original_ref: presence.original_ref,
+                original_missing: presence.original_missing,
+                storage_mode: presence.storage_mode,
+            })
+            .collect()
+    }
+
+    /// v3 §10.2 Phase 1: applies one missing-file resolution as a normal safe command.
+    pub fn resolve_missing_media(
+        &self,
+        media_id: MediaId,
+        action: MediaResolutionAction,
+    ) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let asset = snapshot
+            .project()
+            .media_asset(media_id)
+            .ok_or_else(|| {
+                DesktopError::Tool(
+                    ToolError::new(
+                        float_tools::ToolErrorCode::NotFound,
+                        "Media asset not found.",
+                    )
+                    .with_detail("media_id", serde_json::json!(media_id)),
+                )
+            })?
+            .clone();
+        let resolution = match action {
+            MediaResolutionAction::Relink { path } => {
+                MissingFileResolution::Relink { new_original: path }
+            }
+            MediaResolutionAction::ContinueWithProxy => MissingFileResolution::ContinueWithProxy,
+            MediaResolutionAction::SilencePlaceholder => MissingFileResolution::SilencePlaceholder,
+        };
+        let command =
+            float_media::resolve_missing_original(&self.project_dir, &asset, &resolution)?;
+        let batch = Batch::new(
+            "Resolve missing media",
+            vec![Command::SetMediaStorage(command)],
+        );
+        let result = self
+            .service
+            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+        Ok(CommitView::from(result))
+    }
+
+    /// v3 §8 Phase 1: writes one rotating autosave generation.
+    pub fn autosave(&self, sequence: u64) -> Result<PathBuf, DesktopError> {
+        Ok(self.service.autosave_project(
+            &self.project_dir,
+            self.app_version.clone(),
+            sequence,
+            float_persist::DEFAULT_AUTOSAVE_GENERATIONS,
+        )?)
+    }
+
+    /// Returns the current committed revision without building the full state view.
+    pub fn revision(&self) -> Result<u64, DesktopError> {
+        Ok(self.service.snapshot()?.revision().get())
+    }
+
+    /// Subscribes to committed revisions from the Service thread.
+    pub fn subscribe_revisions(
+        &self,
+    ) -> Result<std::sync::mpsc::Receiver<float_core::ProjectRevision>, DesktopError> {
+        Ok(self.service.subscribe_revision()?)
+    }
+
+    /// Subscribes to process-wide draft lifecycle changes.
+    pub fn subscribe_drafts(&self) -> std::sync::mpsc::Receiver<()> {
+        self.tool_api.draft_store().subscribe()
     }
 
     /// Applies a safe untrusted WebView batch through the normal Service pipeline.
@@ -216,6 +341,11 @@ impl DesktopFacade {
             .service
             .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
         Ok(CommitView::from(result))
+    }
+
+    /// Manually retries sandbox plug-in instantiation without changing project data.
+    pub fn reinstantiate_plugins(&self) -> Result<u64, DesktopError> {
+        Ok(self.service.reinstantiate_plugins()?.get())
     }
 
     /// Applies a destructive batch only with an internally supplied confirmation result.
@@ -335,6 +465,30 @@ impl DesktopFacade {
     /// Lists process-wide MCP proposals.
     pub fn list_drafts(&self) -> Result<Vec<DraftView>, DesktopError> {
         Ok(self.tool_api.list_drafts()?)
+    }
+
+    /// Renders current-state preview audio for trusted local A/B playback.
+    pub fn render_preview(&self, range: SampleRange) -> Result<PreviewResult, DesktopError> {
+        Ok(self.tool_api.render_preview(range)?)
+    }
+
+    /// Compares current and draft states without committing or swapping the RT graph.
+    pub fn compare_preview(
+        &self,
+        draft_id: Uuid,
+        range: SampleRange,
+    ) -> Result<ComparePreviewResult, DesktopError> {
+        Ok(self.tool_api.compare_preview(draft_id, range)?)
+    }
+
+    /// Removes retained rejected and expired drafts.
+    pub fn clean_drafts(&self) -> Result<usize, DesktopError> {
+        Ok(self.tool_api.draft_store().clean_inactive()?)
+    }
+
+    /// Returns stable editable parameter metadata.
+    pub fn parameter_metadata(&self) -> Result<Vec<ParameterMetadata>, DesktopError> {
+        Ok(self.tool_api.get_parameter_metadata()?)
     }
 
     /// Adopts one proposal after a trusted UI decision.

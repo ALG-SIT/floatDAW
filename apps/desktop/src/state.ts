@@ -48,6 +48,27 @@ export function reduceUiState(state: UiState, action: UiAction): UiState {
       if (action.event.type === "transport") {
         return { ...state, transport: action.event.transport };
       }
+      if (action.event.type === "plugin_health") {
+        if (!state.project) {
+          return state;
+        }
+        const pluginHealth = action.event.plugin_health;
+        return {
+          ...state,
+          project: {
+            ...state.project,
+            tracks: state.project.tracks.map((track) => {
+              const instanceIds = new Set(track.effects.map((effect) => effect.id));
+              return {
+                ...track,
+                plugin_health: pluginHealth.filter((entry) =>
+                  instanceIds.has(entry.instance_id),
+                ),
+              };
+            }),
+          },
+        };
+      }
       if (action.event.type === "backend") {
         return { ...state, backend: action.event.backend };
       }

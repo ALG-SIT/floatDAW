@@ -3,9 +3,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use float_engine::{
-    AudioBackendAdapter, AudioOutputStream, BackendEvent, CpalBackend, RtCallback, RtProcessor,
-    StreamRequest,
+    AudioBackendAdapter, AudioOutputStream, BackendEvent, CpalBackend, EngineServiceThread,
+    RtCallback, RtProcessor, StreamRequest,
 };
+use float_tools::{HttpAuthRegistry, StreamableHttpHandle, ToolApiBackend, serve_streamable_http};
 use rubato::{FftFixedOut, Resampler};
 
 use crate::facade::{BackendStatusView, SrModeView};
@@ -13,17 +14,69 @@ use crate::facade::{BackendStatusView, SrModeView};
 const BLOCK_FRAMES: u32 = 256;
 const STEREO: usize = 2;
 
+/// Desktop-owned Tokio runtime and resident Streamable HTTP server handle.
+pub struct ResidentHttpServer {
+    runtime: tokio::runtime::Runtime,
+    handle: Option<StreamableHttpHandle>,
+}
+
+impl ResidentHttpServer {
+    /// Starts the loopback server with the same registry used by trusted UI commands.
+    pub fn start(
+        api: Arc<dyn ToolApiBackend>,
+        auth: HttpAuthRegistry,
+    ) -> Result<Self, std::io::Error> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let handle = runtime.block_on(serve_streamable_http(
+            api,
+            auth,
+            vec![
+                "http://127.0.0.1".to_owned(),
+                "http://localhost".to_owned(),
+                "tauri://localhost".to_owned(),
+            ],
+        ))?;
+        Ok(Self {
+            runtime,
+            handle: Some(handle),
+        })
+    }
+
+    /// Returns the bound loopback address while the server is resident.
+    pub fn address(&self) -> Option<std::net::SocketAddr> {
+        self.handle.as_ref().map(|handle| handle.address)
+    }
+}
+
+impl Drop for ResidentHttpServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = self.runtime.block_on(handle.shutdown());
+        }
+    }
+}
+
 pub struct AudioHost {
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
+struct AudioHostControl {
+    status: Arc<Mutex<BackendStatusView>>,
+    service: Arc<EngineServiceThread>,
+}
+
 impl AudioHost {
-    pub fn start(rt: RtProcessor, sample_rate: u32, status: Arc<Mutex<BackendStatusView>>) -> Self {
+    pub fn start(
+        rt: RtProcessor,
+        sample_rate: u32,
+        status: Arc<Mutex<BackendStatusView>>,
+        service: Arc<EngineServiceThread>,
+    ) -> Self {
         let (stop, receiver) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("float-audio-host".to_owned())
-            .spawn(move || run_audio_host(rt, sample_rate, receiver, status))
+            .spawn(move || run_audio_host(rt, sample_rate, receiver, status, service))
             .ok();
         Self {
             stop: Some(stop),
@@ -48,8 +101,10 @@ fn run_audio_host(
     project_sr: u32,
     receiver: mpsc::Receiver<()>,
     status: Arc<Mutex<BackendStatusView>>,
+    service: Arc<EngineServiceThread>,
 ) {
     let mut backend = CpalBackend::new();
+    let control = AudioHostControl { status, service };
 
     // Query the device default SR before converting rt so we can choose the path without losing
     // ownership of the processor if native open_output would fail.
@@ -65,7 +120,7 @@ fn run_audio_host(
         let callback = match build_resampled_callback(rt.into_callback(), project_sr, device_sr) {
             Ok(cb) => cb,
             Err(msg) => {
-                update_status(&status, "transport_only", msg);
+                update_status(&control.status, "transport_only", msg);
                 return;
             }
         };
@@ -74,7 +129,7 @@ fn run_audio_host(
             device_sr,
             callback,
             &receiver,
-            &status,
+            &control,
             SrModeView {
                 is_resampled: true,
                 device_sr,
@@ -89,7 +144,7 @@ fn run_audio_host(
             project_sr,
             rt.into_callback(),
             &receiver,
-            &status,
+            &control,
             SrModeView {
                 is_resampled: false,
                 device_sr: project_sr,
@@ -105,23 +160,32 @@ fn open_and_run(
     sample_rate: u32,
     callback: RtCallback,
     receiver: &mpsc::Receiver<()>,
-    status: &Arc<Mutex<BackendStatusView>>,
+    control: &AudioHostControl,
     sr_mode: SrModeView,
     detail: String,
 ) {
-    let mut stream = match backend.open_output(StreamRequest::stereo(sample_rate, BLOCK_FRAMES), callback) {
-        Ok(s) => s,
-        Err(error) => {
-            update_status(status, "transport_only", format!("Audio output unavailable: {error}"));
-            return;
-        }
-    };
+    let mut stream =
+        match backend.open_output(StreamRequest::stereo(sample_rate, BLOCK_FRAMES), callback) {
+            Ok(s) => s,
+            Err(error) => {
+                update_status(
+                    &control.status,
+                    "transport_only",
+                    format!("Audio output unavailable: {error}"),
+                );
+                return;
+            }
+        };
     if let Err(error) = stream.start() {
-        update_status(status, "transport_only", format!("Audio output could not start: {error}"));
+        update_status(
+            &control.status,
+            "transport_only",
+            format!("Audio output could not start: {error}"),
+        );
         return;
     }
-    set_sr_mode(status, "running", detail, sr_mode);
-    run_stream_loop(&mut stream, receiver, status);
+    set_sr_mode(&control.status, "running", detail, sr_mode);
+    run_stream_loop(&mut stream, receiver, control);
     let _ = stream.stop();
 }
 
@@ -133,9 +197,14 @@ fn build_resampled_callback(
     project_sr: u32,
     device_sr: u32,
 ) -> Result<RtCallback, String> {
-    let mut resampler =
-        FftFixedOut::<f32>::new(project_sr as usize, device_sr as usize, BLOCK_FRAMES as usize, 2, STEREO)
-            .map_err(|error| format!("Resampler init failed: {error}"))?;
+    let mut resampler = FftFixedOut::<f32>::new(
+        project_sr as usize,
+        device_sr as usize,
+        BLOCK_FRAMES as usize,
+        2,
+        STEREO,
+    )
+    .map_err(|error| format!("Resampler init failed: {error}"))?;
 
     let input_max = resampler.input_frames_max();
     // Interleaved project-SR buffer filled by the RT processor.
@@ -143,8 +212,9 @@ fn build_resampled_callback(
     // Planar input channels; rubato reads first input_frames_next() frames.
     let mut planar_in: Vec<Vec<f32>> = (0..STEREO).map(|_| vec![0f32; input_max]).collect();
     // Planar output channels; rubato writes exactly BLOCK_FRAMES frames.
-    let mut planar_out: Vec<Vec<f32>> =
-        (0..STEREO).map(|_| vec![0f32; BLOCK_FRAMES as usize]).collect();
+    let mut planar_out: Vec<Vec<f32>> = (0..STEREO)
+        .map(|_| vec![0f32; BLOCK_FRAMES as usize])
+        .collect();
 
     Ok(Box::new(move |output: &mut [f32]| {
         let n = resampler.input_frames_next();
@@ -172,14 +242,17 @@ fn build_resampled_callback(
 fn run_stream_loop(
     stream: &mut impl AudioOutputStream,
     receiver: &mpsc::Receiver<()>,
-    status: &Arc<Mutex<BackendStatusView>>,
+    control: &AudioHostControl,
 ) {
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 for event in stream.poll_events() {
-                    record_event(status, event);
+                    if let BackendEvent::CallbackTiming(timing) = event {
+                        let _ = control.service.record_callback_timing(timing);
+                    }
+                    record_event(&control.status, event);
                 }
             }
         }

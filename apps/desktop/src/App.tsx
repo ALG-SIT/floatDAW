@@ -11,11 +11,17 @@ import { initialUiState, reduceUiState } from "./state";
 import Timeline from "./Timeline";
 import type {
   Batch,
+  ClipDetail,
   DesktopEvent,
   DesktopState,
   DiffChange,
   Draft,
+  Fade,
+  MediaIssue,
   TrackDetail,
+  ComparePreviewResult,
+  PreviewResult,
+  PluginHealthStatus,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -33,11 +39,55 @@ function diffLine(change: DiffChange): string {
   return `${change.operation} ${target}`;
 }
 
+function pluginHealthLabel(status: PluginHealthStatus): string {
+  switch (status) {
+    case "available":
+      return "Available";
+    case "bypassed_unhealthy":
+      return "Bypassed";
+    case "crashed":
+      return "Not responding";
+    case "unavailable":
+      return "Unavailable";
+    case "intentionally_closed":
+      return "Closed";
+  }
+}
+
+function pluginHealthDetail(status: PluginHealthStatus): string {
+  switch (status) {
+    case "available":
+      return "running";
+    case "bypassed_unhealthy":
+      return "deadline miss, bypass active";
+    case "crashed":
+      return "crashed or hung, bypass active";
+    case "unavailable":
+      return "instantiate failed or missing";
+    case "intentionally_closed":
+      return "closed by host";
+  }
+}
+
+function canRetryPlugin(status: PluginHealthStatus): boolean {
+  return status === "crashed" || status === "unavailable";
+}
+
 type TrackParamValue =
   | { type: "volume"; value: number }
   | { type: "pan"; value: number }
   | { type: "mute"; value: boolean }
   | { type: "solo"; value: boolean };
+
+interface HttpGrant {
+  id: string;
+  label: string;
+}
+
+interface ApprovedHttpGrant {
+  grant: HttpGrant;
+  token: string;
+}
 
 function makeSetTrackCommand(
   track: string,
@@ -49,11 +99,225 @@ function makeSetTrackCommand(
   };
 }
 
+function fadeMs(fade: Fade | null, sampleRate: number): number {
+  if (!fade || fade.len.type !== "samples") {
+    return 0;
+  }
+  return Math.round((fade.len.value / sampleRate) * 1000);
+}
+
+function makeFade(ms: number, curve: Fade["curve"], sampleRate: number): Fade | null {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return null;
+  }
+  return {
+    len: { type: "samples", value: Math.round((ms / 1000) * sampleRate) },
+    curve,
+  };
+}
+
+interface ClipInspectorProps {
+  clip: ClipDetail;
+  trackName: string;
+  sampleRate: number;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+}
+
+function ClipInspector({
+  clip,
+  trackName,
+  sampleRate,
+  busy,
+  onApplyBatch,
+}: ClipInspectorProps) {
+  const [gain, setGain] = useState(clip.gain_db);
+  const [fadeInMs, setFadeInMs] = useState(() => fadeMs(clip.fades.fade_in, sampleRate));
+  const [fadeOutMs, setFadeOutMs] = useState(() => fadeMs(clip.fades.fade_out, sampleRate));
+  const [fadeInCurve, setFadeInCurve] = useState<Fade["curve"]>(
+    clip.fades.fade_in?.curve ?? "linear",
+  );
+  const [fadeOutCurve, setFadeOutCurve] = useState<Fade["curve"]>(
+    clip.fades.fade_out?.curve ?? "equal_power",
+  );
+
+  const commitGain = () => {
+    if (gain !== clip.gain_db) {
+      onApplyBatch({
+        label: "Set clip gain",
+        commands: [
+          { kind: "set_clip_gain", payload: { clip: clip.clip_id, gain } },
+        ],
+      });
+    }
+  };
+  const commitFade = (edge: "start" | "end") => {
+    const ms = edge === "start" ? fadeInMs : fadeOutMs;
+    const curve = edge === "start" ? fadeInCurve : fadeOutCurve;
+    onApplyBatch({
+      label: edge === "start" ? "Set fade in" : "Set fade out",
+      commands: [
+        {
+          kind: "set_fade",
+          payload: {
+            clip: clip.clip_id,
+            edge,
+            fade: makeFade(ms, curve, sampleRate),
+          },
+        },
+      ],
+    });
+  };
+
+  return (
+    <section className="clip-inspector">
+      <div className="section-heading">
+        <div>
+          <h2>Clip</h2>
+          <span>
+            {trackName} · {clip.clip_id.slice(0, 8)}
+          </span>
+        </div>
+      </div>
+      <div className="mix-grid">
+        <label>
+          <span>Clip gain {gain.toFixed(1)} dB</span>
+          <input
+            type="range"
+            min="-60"
+            max="12"
+            step="0.5"
+            value={gain}
+            disabled={busy}
+            onChange={(event) => setGain(Number(event.target.value))}
+            onPointerUp={commitGain}
+            onBlur={commitGain}
+          />
+        </label>
+        <label>
+          <span>Fade in (ms)</span>
+          <input
+            type="number"
+            min="0"
+            step="10"
+            value={fadeInMs}
+            disabled={busy}
+            onChange={(event) => setFadeInMs(Number(event.target.value))}
+            onBlur={() => commitFade("start")}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                commitFade("start");
+              }
+            }}
+          />
+        </label>
+        <label>
+          <span>Curve</span>
+          <select
+            value={fadeInCurve}
+            disabled={busy}
+            onChange={(event) => {
+              setFadeInCurve(event.target.value as Fade["curve"]);
+            }}
+            onBlur={() => commitFade("start")}
+          >
+            <option value="linear">Linear</option>
+            <option value="equal_power">Equal power</option>
+          </select>
+        </label>
+        <label>
+          <span>Fade out (ms)</span>
+          <input
+            type="number"
+            min="0"
+            step="10"
+            value={fadeOutMs}
+            disabled={busy}
+            onChange={(event) => setFadeOutMs(Number(event.target.value))}
+            onBlur={() => commitFade("end")}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                commitFade("end");
+              }
+            }}
+          />
+        </label>
+        <label>
+          <span>Curve</span>
+          <select
+            value={fadeOutCurve}
+            disabled={busy}
+            onChange={(event) => {
+              setFadeOutCurve(event.target.value as Fade["curve"]);
+            }}
+            onBlur={() => commitFade("end")}
+          >
+            <option value="linear">Linear</option>
+            <option value="equal_power">Equal power</option>
+          </select>
+        </label>
+      </div>
+    </section>
+  );
+}
+
+interface MediaIssuesProps {
+  issues: MediaIssue[];
+  busy: boolean;
+  onRelink: (mediaId: string) => void;
+  onContinueWithProxy: (mediaId: string) => void;
+}
+
+function MediaIssuesBanner({
+  issues,
+  busy,
+  onRelink,
+  onContinueWithProxy,
+}: MediaIssuesProps) {
+  if (issues.length === 0) {
+    return null;
+  }
+  return (
+    <div className="notice media-issues">
+      <strong>Missing media files</strong>
+      {issues.map((issue) => (
+        <div className="media-issue-row" key={issue.media_id}>
+          <span>
+            {issue.original_missing ? "Original missing" : "Proxy missing"} ·{" "}
+            {issue.original_ref ?? issue.proxy_ref} ({issue.storage_mode})
+          </span>
+          {issue.original_missing && (
+            <>
+              <button disabled={busy} onClick={() => onRelink(issue.media_id)}>
+                Relink…
+              </button>
+              <button
+                disabled={busy}
+                className="secondary"
+                onClick={() => onContinueWithProxy(issue.media_id)}
+              >
+                Continue with proxy
+              </button>
+            </>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
   const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [snapMusical, setSnapMusical] = useState(false);
+  const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
+  const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
+  const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
+
+  const refreshHttpGrants = useCallback(async () => {
+    setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
+  }, []);
 
   const refresh = useCallback(async () => {
     const [project, drafts] = await Promise.all([
@@ -85,6 +349,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     void (async () => {
       await refresh();
+      await refreshHttpGrants();
       unlisten = await listen<DesktopEvent>("float://event", (message) => {
         dispatch({ type: "event", event: message.payload });
         if (
@@ -99,7 +364,7 @@ export default function App() {
       dispatch({ type: "error", error: errorMessage(error) });
     });
     return () => unlisten?.();
-  }, [refresh]);
+  }, [refresh, refreshHttpGrants]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -116,6 +381,28 @@ export default function App() {
   const tracks = ui.project?.tracks ?? [];
   const history = ui.project?.history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
+  const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
+  const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
+
+  const playPreview = useCallback(
+    async (preview: PreviewResult) => {
+      const context = new AudioContext({ sampleRate: ui.project?.sample_rate });
+      const frames = Math.floor(preview.audio.length / 2);
+      const buffer = context.createBuffer(2, frames, ui.project?.sample_rate ?? 48_000);
+      const left = buffer.getChannelData(0);
+      const right = buffer.getChannelData(1);
+      for (let frame = 0; frame < frames; frame += 1) {
+        left[frame] = preview.audio[frame * 2] ?? 0;
+        right[frame] = preview.audio[frame * 2 + 1] ?? 0;
+      }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      source.addEventListener("ended", () => void context.close());
+      source.start();
+    },
+    [ui.project?.sample_rate],
+  );
 
   const pendingMix = useMemo(() => {
     const values: Record<string, { gain: number; pan: number }> = {};
@@ -130,6 +417,16 @@ export default function App() {
 
   const applyBatch = (batch: Batch) =>
     run(() => invoke("apply_batch", { batch }));
+
+  const selectedClip = useMemo(() => {
+    for (const track of tracks) {
+      const clip = track.clips.find((candidate) => candidate.clip_id === selectedClipId);
+      if (clip) {
+        return { track, clip };
+      }
+    }
+    return null;
+  }, [tracks, selectedClipId]);
 
   const commitMix = (track: TrackDetail, type: "volume" | "pan") => {
     const pending = pendingMix[track.track_id];
@@ -181,6 +478,21 @@ export default function App() {
           <div className="notice">{ui.project.load_notice}</div>
         )}
         {ui.error && <div className="error">{ui.error}</div>}
+        <MediaIssuesBanner
+          issues={ui.project.media_issues ?? []}
+          busy={ui.busy}
+          onRelink={(mediaId) =>
+            void run(() => invoke("relink_missing_media", { mediaId }))
+          }
+          onContinueWithProxy={(mediaId) =>
+            void run(() =>
+              invoke("resolve_missing_media", {
+                mediaId,
+                action: { action: "continue_with_proxy" },
+              }),
+            )
+          }
+        />
 
         <nav className="transport">
           <button
@@ -215,6 +527,30 @@ export default function App() {
             {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.
             {transport?.musical.tick ?? 0}
           </span>
+          <label className="tempo-control">
+            <input
+              key={`tempo-${ui.project.tempo_bpm}`}
+              type="number"
+              min="20"
+              max="400"
+              step="0.1"
+              defaultValue={ui.project.tempo_bpm}
+              disabled={ui.busy}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter") {
+                  return;
+                }
+                const bpm = Number((event.target as HTMLInputElement).value);
+                if (Number.isFinite(bpm) && bpm > 0 && bpm !== ui.project?.tempo_bpm) {
+                  void applyBatch({
+                    label: `Set tempo ${bpm} BPM`,
+                    commands: [{ kind: "set_tempo", payload: { bpm, at: null } }],
+                  });
+                }
+              }}
+            />
+            BPM
+          </label>
           <span className="spacer" />
           <button
             disabled={!ui.project.can_undo || ui.busy}
@@ -268,6 +604,17 @@ export default function App() {
             />
           )}
         </section>
+
+        {selectedClip && (
+          <ClipInspector
+            key={`${selectedClip.clip.clip_id}-${ui.project.revision}`}
+            clip={selectedClip.clip}
+            trackName={selectedClip.track.name}
+            sampleRate={ui.project.sample_rate}
+            busy={ui.busy}
+            onApplyBatch={(batch) => void applyBatch(batch)}
+          />
+        )}
 
         <section className="tracks">
           <div className="section-heading">
@@ -402,6 +749,44 @@ export default function App() {
                     Solo
                   </button>
                 </div>
+                <div className="automation-lanes">
+                  <div className="lane-heading">
+                    <strong>Effects & Automation</strong>
+                    <span>processing integration pending</span>
+                  </div>
+                  {track.effects.map((effect) => {
+                    const lane = track.automation.find(
+                      (candidate) =>
+                        candidate.target.instance_id === effect.id &&
+                        candidate.target.param_id === "mid_gain_db",
+                    );
+                    const health =
+                      track.plugin_health.find((entry) => entry.instance_id === effect.id)
+                        ?.status ?? "available";
+                    return (
+                      <div className="automation-lane" key={effect.id}>
+                        <span>
+                          {effect.plugin_id.id} · mid gain ·{" "}
+                          {lane?.points.length ?? 0} points
+                        </span>
+                        <span className={`plugin-health ${health}`}>
+                          {pluginHealthLabel(health)} · {pluginHealthDetail(health)}
+                        </span>
+                        {canRetryPlugin(health) && (
+                          <button
+                            className="secondary retry-plugin"
+                            disabled={ui.busy}
+                            onClick={() =>
+                              void run(() => invoke("reinstantiate_plugins"))
+                            }
+                          >
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </article>
             ))
           )}
@@ -413,14 +798,14 @@ export default function App() {
           <div className="section-heading">
             <div>
               <h2>AI Proposals</h2>
-              <span>{ui.drafts.length} pending</span>
+              <span>{pendingDrafts.length} pending</span>
             </div>
           </div>
           <div className="proposal-list">
-            {ui.drafts.length === 0 ? (
+            {pendingDrafts.length === 0 ? (
               <p className="muted">MCP proposals appear here immediately.</p>
             ) : (
-              ui.drafts.map((draft) => (
+              pendingDrafts.map((draft) => (
                 <article className="proposal-card" key={draft.draft_id}>
                   <div className="proposal-meta">
                     <span>AI · {draft.session_id.slice(0, 8)}</span>
@@ -432,7 +817,59 @@ export default function App() {
                       <li key={`${draft.draft_id}-${index}`}>{diffLine(change)}</li>
                     ))}
                   </ul>
+                  {previews[draft.draft_id] && (
+                    <div className="preview-summary">
+                      <strong>
+                        Fidelity: {previews[draft.draft_id].fidelity.status}
+                      </strong>
+                      {previews[draft.draft_id].fidelity.status !== "full" && (
+                        <p>このプレビューは完全な再現ではありません</p>
+                      )}
+                      <span>
+                        Δ LUFS{" "}
+                        {previews[draft.draft_id].delta.integrated_lufs?.toFixed(2) ?? "n/a"} ·
+                        Δ Peak{" "}
+                        {previews[draft.draft_id].delta.true_peak_dbtp?.toFixed(2) ?? "n/a"} dB
+                      </span>
+                    </div>
+                  )}
                   <div className="card-actions">
+                    <button
+                      className="secondary"
+                      onClick={() =>
+                        void run(async () => {
+                          const result = await invoke<ComparePreviewResult>("compare_preview", {
+                            draftId: draft.draft_id,
+                            range: {
+                              start_sample: 0,
+                              end_sample: Math.max(1, (ui.project?.sample_rate ?? 48_000) * 10),
+                            },
+                          });
+                          setPreviews((current) => ({
+                            ...current,
+                            [draft.draft_id]: result,
+                          }));
+                        }, false)
+                      }
+                    >
+                      A/B Render
+                    </button>
+                    {previews[draft.draft_id] && (
+                      <>
+                        <button
+                          className="secondary"
+                          onClick={() => void playPreview(previews[draft.draft_id].base)}
+                        >
+                          A Current
+                        </button>
+                        <button
+                          className="secondary"
+                          onClick={() => void playPreview(previews[draft.draft_id].proposed)}
+                        >
+                          B Proposed
+                        </button>
+                      </>
+                    )}
                     <button
                       onClick={() =>
                         void run(() =>
@@ -456,6 +893,65 @@ export default function App() {
                 </article>
               ))
             )}
+          </div>
+          {inactiveDrafts.length > 0 && (
+            <div className="inactive-drafts">
+              <span>
+                {inactiveDrafts.length} expired/rejected/adopted drafts retained for review
+              </span>
+              <button
+                className="secondary"
+                onClick={() => void run(() => invoke("clean_drafts"))}
+              >
+                Clean
+              </button>
+            </div>
+          )}
+        </section>
+
+        <section className="http-grants">
+          <div className="section-heading">
+            <div>
+              <h2>Local HTTP Access</h2>
+              <span>{httpGrants.length} active grants</span>
+            </div>
+            <button
+              onClick={() =>
+                void run(async () => {
+                  const approved = await invoke<ApprovedHttpGrant>("approve_http_grant", {
+                    label: "Local MCP client",
+                  });
+                  setNewHttpToken(approved.token);
+                  await refreshHttpGrants();
+                }, false)
+              }
+            >
+              Approve client
+            </button>
+          </div>
+          {newHttpToken && (
+            <div className="notice">
+              <strong>New bearer token (shown once)</strong>
+              <code>{newHttpToken}</code>
+            </div>
+          )}
+          <div className="grant-list">
+            {httpGrants.map((grant) => (
+              <div key={grant.id}>
+                <span>{grant.label}</span>
+                <button
+                  className="secondary"
+                  onClick={() =>
+                    void run(async () => {
+                      await invoke("revoke_http_grant", { grantId: grant.id });
+                      await refreshHttpGrants();
+                    }, false)
+                  }
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
           </div>
         </section>
 

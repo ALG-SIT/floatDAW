@@ -8,16 +8,26 @@
     "core:event:allow-unlisten",
     "allow-apply-batch",
     "allow-query-state",
+    "allow-reinstantiate-plugins",
     "allow-subscribe-events",
     "allow-import-media",
     "allow-save-project",
+    "allow-resolve-missing-media",
+    "allow-relink-missing-media",
     "allow-query-peaks",
     "allow-transport-control",
     "allow-list-drafts",
+    "allow-render-preview",
+    "allow-compare-preview",
+    "allow-clean-drafts",
+    "allow-get-parameter-metadata",
     "allow-adopt-draft",
     "allow-reject-draft",
     "allow-undo",
     "allow-redo",
-    "allow-confirm-destructive"
+    "allow-confirm-destructive",
+    "allow-approve-http-grant",
+    "allow-list-http-grants",
+    "allow-revoke-http-grant"
   ]
 }

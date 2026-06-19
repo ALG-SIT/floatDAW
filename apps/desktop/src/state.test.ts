@@ -13,7 +13,10 @@ describe("reduceUiState", () => {
             session_id: "session",
             label: "Add track",
             base_revision: 0,
-            destructive: false,
+      destructive: false,
+      created_at_ms: 0,
+      expires_at_ms: 1,
+      status: "pending",
             diff: {
               changes: [],
               impact: { affected_entities: 1, destructive_effects: 0 },

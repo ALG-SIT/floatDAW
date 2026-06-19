@@ -340,3 +340,130 @@ p {
   color: #aab5c5;
   text-align: center;
 }
+
+/* --- Phase 1 --- */
+
+.tempo-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted, #9aa3b2);
+}
+
+.tempo-control input {
+  width: 64px;
+  padding: 2px 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  color: inherit;
+}
+
+.clip-inspector {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+}
+
+.clip-inspector .mix-grid {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
+.clip-inspector input[type="number"],
+.clip-inspector select {
+  width: 100%;
+  padding: 4px 6px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+  color: inherit;
+}
+
+.media-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.media-issue-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.media-issue-row span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automation-lanes {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #2d3748;
+}
+
+.lane-heading,
+.automation-lane {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.automation-lane {
+  padding: 8px;
+  border-radius: 6px;
+  color: #a8b3c4;
+  background: #111722;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.plugin-health {
+  min-width: 0;
+  color: #8fe7c8;
+}
+
+.plugin-health.bypassed_unhealthy {
+  color: #ffd166;
+}
+
+.plugin-health.crashed,
+.plugin-health.unavailable {
+  color: #ff9eaa;
+}
+
+.plugin-health.intentionally_closed {
+  color: #8fa0b8;
+}
+
+.retry-plugin {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.grant-list {
+  display: grid;
+  gap: 6px;
+}
+
+.grant-list > div,
+.http-grants .notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.http-grants code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  user-select: all;
+}

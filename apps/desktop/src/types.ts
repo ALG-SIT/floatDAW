@@ -49,9 +49,16 @@ export type ClipExtent =
   | { type: "musical"; len: number }
   | { type: "samples"; len: number };
 
+export type FadeCurve = "linear" | "equal_power";
+
+export interface Fade {
+  len: DurationValue;
+  curve: FadeCurve;
+}
+
 export interface ClipFades {
-  fade_in_samples: number;
-  fade_out_samples: number;
+  fade_in: Fade | null;
+  fade_out: Fade | null;
 }
 
 export type ClipContent =
@@ -83,7 +90,49 @@ export interface TrackDetail {
   pan: number;
   mute: boolean;
   solo: boolean;
+  effects: EffectInstance[];
+  plugin_health: PluginHealthView[];
+  automation: AutomationLane[];
   clips: ClipDetail[];
+}
+
+export type PluginHealthStatus =
+  | "available"
+  | "bypassed_unhealthy"
+  | "crashed"
+  | "unavailable"
+  | "intentionally_closed";
+
+export interface PluginHealthView {
+  instance_id: string;
+  status: PluginHealthStatus;
+}
+
+export interface EffectInstance {
+  id: string;
+  plugin_id: { backend: "built_in" | "clap" | "vst3" | "au"; id: string };
+  stable_slot_id: string;
+  params: Record<string, number>;
+  state_ref: { hash: string } | null;
+  latency_samples: number;
+  enabled: boolean;
+}
+
+export interface AutomationLane {
+  id: string;
+  target: {
+    instance_id: string;
+    stable_slot_id: string;
+    plugin_id: { backend: string; id: string };
+    param_id: string;
+  };
+  timebase: "musical" | "absolute_sample";
+  state:
+    | { state: "active" }
+    | { state: "orphaned_missing_target" }
+    | { state: "suspended_by_user" }
+    | { state: "incompatible_param"; reason: string };
+  points: { at: ClipPlacement; value: number }[];
 }
 
 export interface MusicalPosition {
@@ -111,17 +160,33 @@ export interface BackendStatus {
   sr_mode: SrModeView;
 }
 
+export type MediaStorageMode =
+  | "copied_original"
+  | "external_original_with_proxy"
+  | "proxy_only_recovered";
+
+export interface MediaIssue {
+  media_id: string;
+  proxy_ref: string;
+  proxy_missing: boolean;
+  original_ref: string | null;
+  original_missing: boolean;
+  storage_mode: MediaStorageMode;
+}
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
   revision: number;
   sample_rate: number;
+  tempo_bpm: number;
   tracks: TrackDetail[];
   history: HistoryEntry[];
   can_undo: boolean;
   can_redo: boolean;
   transport: TransportView;
   backend: BackendStatus;
+  media_issues: MediaIssue[];
 }
 
 export interface Draft {
@@ -131,6 +196,51 @@ export interface Draft {
   base_revision: number;
   destructive: boolean;
   diff: StructuredDiff;
+  created_at_ms: number;
+  expires_at_ms: number;
+  status: "pending" | "adopted" | "rejected" | "expired";
+}
+
+export interface AnalysisSummary {
+  loudness: {
+    integrated_lufs: number | null;
+    max_short_term_lufs: number | null;
+    true_peak_dbtp: number;
+  } | null;
+  spectrum: {
+    bands: {
+      low_db: number;
+      low_mid_db: number;
+      mid_db: number;
+      high_mid_db: number;
+      high_db: number;
+    };
+    centroid_hz: number;
+    crest_factor_db: number;
+  } | null;
+}
+
+export type PreviewFidelity =
+  | { status: "full" }
+  | { status: "degraded"; warnings: { code: string; instance_id: string | null }[] }
+  | { status: "failed"; error: string };
+
+export interface PreviewResult {
+  fidelity: PreviewFidelity;
+  analysis: AnalysisSummary;
+  audio: number[];
+}
+
+export interface ComparePreviewResult {
+  fidelity: PreviewFidelity;
+  delta: {
+    integrated_lufs: number | null;
+    true_peak_dbtp: number | null;
+    band_energy_db: number[] | null;
+    centroid_hz: number | null;
+  };
+  base: PreviewResult;
+  proposed: PreviewResult;
 }
 
 export interface Batch {
@@ -184,6 +294,33 @@ export type Command =
   | {
       kind: "delete_clip";
       payload: { clip: string };
+    }
+  | {
+      kind: "set_clip_gain";
+      payload: { clip: string; gain: number };
+    }
+  | {
+      kind: "set_fade";
+      // fade: null clears the edge fade
+      payload: { clip: string; edge: "start" | "end"; fade: Fade | null };
+    }
+  | {
+      kind: "set_tempo";
+      // Phase 1 supports constant tempo only (at must be null)
+      payload: { bpm: number; at: null };
+    }
+  | {
+      kind: "insert_effect";
+      payload: {
+        track: string;
+        instance: string;
+        plugin_id: string;
+        at: number;
+      };
+    }
+  | {
+      kind: "add_automation_point";
+      payload: { target: string; at: ClipPlacement; value: number };
     };
 
 export type DurationValue =
@@ -194,4 +331,5 @@ export type DesktopEvent =
   | { type: "revision"; revision: number; summary: DiffSummary | null }
   | { type: "drafts_changed"; drafts: Draft[] }
   | { type: "transport"; transport: TransportView }
+  | { type: "plugin_health"; plugin_health: PluginHealthView[] }
   | { type: "backend"; backend: BackendStatus };

@@ -1,14 +1,17 @@
 //! Headless desktop façade, destructive confirmation, and resident bridge tests.
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use float_core::{
     AddTrack, Batch, ClipId, Command, DeleteTrack, DurationValue, PermissionLevel, SetTrackParam,
     SplitClip, TrackId, TrackKind, TrackParam,
 };
-use float_desktop::{BackendStatusView, DesktopFacade};
+use float_desktop::{BackendStatusView, DesktopFacade, ResidentHttpServer};
 use float_tools::{
-    BridgeClient, BridgeServer, DraftStore, ToolApi, ToolApiBackend, open_project_service,
+    BridgeClient, BridgeServer, DraftStore, HttpAuthRegistry, ToolApi, ToolApiBackend,
+    open_project_service,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -122,6 +125,75 @@ fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
         float_core::Actor::AI { session_id } if !session_id.is_empty()
     ));
     assert_eq!(history.entries[0].label, "MCP proposed track");
+}
+
+#[test]
+fn resident_http_server_revalidates_grants_on_every_request() {
+    let (_temp, service, _facade, drafts) = setup();
+    let api: Arc<dyn ToolApiBackend> = Arc::new(ToolApi::new_with_draft_store(
+        service,
+        "resident-http-test",
+        PermissionLevel::ProposeOnly,
+        None,
+        drafts,
+    ));
+    let auth = HttpAuthRegistry::default();
+    let (grant, token) = auth.issue_named_connection_token("Resident E2E");
+    let server = ResidentHttpServer::start(api, auth.clone()).unwrap();
+    let address = server.address().expect("resident HTTP address");
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "desktop-resident-e2e", "version": "1"}
+        }
+    })
+    .to_string();
+
+    assert_ne!(
+        send_http_request(address, "http://127.0.0.1", &token, &body),
+        401
+    );
+    assert_ne!(
+        send_http_request(address, "http://127.0.0.1", &token, &body),
+        401
+    );
+    assert!((400..500).contains(&send_http_request(
+        address,
+        "https://attacker.invalid",
+        &token,
+        &body,
+    )));
+    assert!(auth.revoke_grant(&grant.id));
+    assert_eq!(
+        send_http_request(address, "http://127.0.0.1", &token, &body),
+        401
+    );
+}
+
+fn send_http_request(address: SocketAddr, origin: &str, token: &str, body: &str) -> u16 {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        address.port(),
+        body.len()
+    )
+    .unwrap();
+    let mut response = [0_u8; 4_096];
+    let read = stream.read(&mut response).unwrap();
+    String::from_utf8_lossy(&response[..read])
+        .lines()
+        .next()
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .and_then(|status| status.parse().ok())
+        .unwrap()
 }
 
 #[test]

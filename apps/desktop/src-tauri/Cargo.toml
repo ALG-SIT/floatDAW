@@ -23,6 +23,7 @@ tauri-build = { version = "2.6.2", features = [] }
 float-core = { path = "../../../crates/float-core" }
 float-engine = { path = "../../../crates/float-engine" }
 float-media = { path = "../../../crates/float-media" }
+float-persist = { path = "../../../crates/float-persist" }
 float-tools = { path = "../../../crates/float-tools" }
 rubato.workspace = true
 serde.workspace = true
@@ -30,6 +31,7 @@ serde_json.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
 thiserror.workspace = true
+tokio = { version = "1.52.3", features = ["rt-multi-thread"] }
 uuid.workspace = true
 
 [dev-dependencies]
