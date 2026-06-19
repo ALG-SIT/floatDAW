@@ -1,0 +1,1040 @@
+//! Process-isolated foreign plug-in sandbox control and RT bridge primitives.
+//!
+//! The Phase 4 deterministic test tenant is a stereo gain plus fixed-delay
+//! processor running in a child process. Host and child exchange fixed-size
+//! audio blocks through a locked memory mapping.
+
+#![deny(missing_docs)]
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use memmap2::{MmapMut, MmapOptions};
+use thiserror::Error;
+
+/// Fixed processing quantum used by the sandbox bridge.
+pub const DEFAULT_SANDBOX_BLOCK_FRAMES: usize = 128;
+/// Number of fixed blocks in the shared-memory ring.
+pub const SANDBOX_RING_BLOCKS: usize = 8;
+/// Fixed cross-process transport latency used to make jitter PDC deterministic.
+pub const SANDBOX_TRANSPORT_LATENCY_BLOCKS: u32 = 1;
+
+const CHANNELS: usize = 2;
+const BLOCK_SAMPLES: usize = DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS;
+const MAX_SANDBOX_LATENCY_SAMPLES: usize = 4_096;
+const HEADER_U64: usize = 8;
+const INPUT_BASE: usize = 64;
+const RING_SAMPLES: usize = SANDBOX_RING_BLOCKS * BLOCK_SAMPLES;
+const OUTPUT_BASE: usize = INPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
+const MAP_LEN: usize = OUTPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
+const INPUT_SEQUENCE: usize = 0;
+const OUTPUT_SEQUENCE: usize = 8;
+const INPUT_FRAMES: usize = 16;
+const HEALTH: usize = 20;
+const CHILD_DELAY_SAMPLES: usize = 24;
+const HEARTBEAT_SEQUENCE: usize = 32;
+static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(1);
+const GAIN_BITS: usize = 40;
+const DETERMINISTIC_GAIN_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-gain";
+const VST3_AGAIN_TENANT: &str = "vst3:dev.steinberg.again";
+/// Child heartbeat cadence used by sandbox audio loops.
+pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
+/// Service-side heartbeat deadline used to classify a live but hung child as crashed.
+pub const SANDBOX_HEARTBEAT_DEADLINE: Duration = Duration::from_millis(500);
+
+const HEALTH_AVAILABLE: u32 = 1;
+const HEALTH_BYPASSED_UNHEALTHY: u32 = 2;
+const HEALTH_CRASHED: u32 = 3;
+const HEALTH_UNAVAILABLE: u32 = 4;
+const HEALTH_INTENTIONALLY_CLOSED: u32 = 5;
+
+/// Sandbox lifecycle, shared-memory, and IPC failures.
+#[derive(Debug, Error)]
+pub enum SandboxError {
+    /// Child process I/O failed.
+    #[error("sandbox process I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    /// Shared-memory mapping failed.
+    #[error("sandbox shared memory failed: {0}")]
+    SharedMemory(String),
+    /// The child exited or did not report readiness.
+    #[error("sandbox process is not healthy")]
+    Unhealthy,
+    /// A parameter was not known by the tenant.
+    #[error("unknown sandbox parameter {0}")]
+    UnknownParameter(String),
+}
+
+/// Coarse health state surfaced to UI and AI layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginHealth {
+    /// Child process heartbeat is fresh.
+    Available,
+    /// RT has bypassed the child after deadline misses, but a later poll may recover.
+    BypassedUnhealthy,
+    /// Child process exited unexpectedly or stopped heartbeating while still alive.
+    Crashed,
+    /// The plug-in could not be instantiated or is missing from the host environment.
+    Unavailable,
+    /// The engine deliberately closed the instance, for example during graph teardown.
+    IntentionallyClosed,
+}
+
+impl PluginHealth {
+    fn from_code(value: u32) -> Self {
+        match value {
+            HEALTH_AVAILABLE => Self::Available,
+            HEALTH_BYPASSED_UNHEALTHY => Self::BypassedUnhealthy,
+            HEALTH_CRASHED => Self::Crashed,
+            HEALTH_INTENTIONALLY_CLOSED => Self::IntentionallyClosed,
+            _ => Self::Unavailable,
+        }
+    }
+
+    const fn code(self) -> u32 {
+        match self {
+            Self::Available => HEALTH_AVAILABLE,
+            Self::BypassedUnhealthy => HEALTH_BYPASSED_UNHEALTHY,
+            Self::Crashed => HEALTH_CRASHED,
+            Self::Unavailable => HEALTH_UNAVAILABLE,
+            Self::IntentionallyClosed => HEALTH_INTENTIONALLY_CLOSED,
+        }
+    }
+}
+
+/// Non-RT supervisor for one foreign plug-in sandbox process.
+pub struct SandboxSupervisor {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    last_heartbeat: Instant,
+    heartbeat_timeout: Duration,
+    health: PluginHealth,
+    intentional_shutdown: bool,
+}
+
+impl SandboxSupervisor {
+    /// Spawns one sandbox process for one plug-in tenant.
+    pub fn spawn(
+        executable: impl AsRef<Path>,
+        tenant: &str,
+        heartbeat_timeout: Duration,
+    ) -> Result<Self, SandboxError> {
+        let mut child = Command::new(executable.as_ref())
+            .arg("--tenant")
+            .arg(tenant)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.trim() != "ready" {
+            return Err(SandboxError::Unhealthy);
+        }
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            last_heartbeat: Instant::now(),
+            heartbeat_timeout,
+            health: PluginHealth::Available,
+            intentional_shutdown: false,
+        })
+    }
+
+    /// Polls process state. This is a Service-side operation and is not RT safe.
+    pub fn poll_health(&mut self) -> PluginHealth {
+        self.health = match self.child.try_wait() {
+            Ok(Some(_)) | Err(_) if self.intentional_shutdown => PluginHealth::IntentionallyClosed,
+            Ok(Some(_)) | Err(_) => PluginHealth::Crashed,
+            Ok(None) if self.last_heartbeat.elapsed() <= self.heartbeat_timeout => {
+                PluginHealth::Available
+            }
+            Ok(None) => PluginHealth::Crashed,
+        };
+        self.health
+    }
+
+    /// Sends a shutdown request and waits for child teardown.
+    pub fn shutdown(mut self) -> Result<(), SandboxError> {
+        self.intentional_shutdown = true;
+        self.health = PluginHealth::IntentionallyClosed;
+        if let Some(stdin) = &mut self.stdin {
+            stdin.write_all(b"quit\n")?;
+        }
+        let _status = self.child.wait()?;
+        Ok(())
+    }
+}
+
+impl Drop for SandboxSupervisor {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// One sample-accurate parameter event delivered across the sandbox bridge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SandboxParameterEvent {
+    /// Block-local sample offset.
+    pub sample_offset: u32,
+    /// Stable numeric parameter identifier.
+    pub parameter_id: u32,
+    /// Display-domain value.
+    pub value: f64,
+}
+
+/// Wait-free host-side bridge for one stereo sandbox tenant.
+pub struct SandboxGainChain {
+    latency_samples: u32,
+    transport: SandboxTransport,
+    child: Mutex<Option<Child>>,
+    cross_process: bool,
+    monitor: Mutex<SandboxHealthMonitor>,
+    input_sequence: AtomicU64,
+    output_sequence: AtomicU64,
+    last_event_offset: AtomicU32,
+    last_event_id: AtomicU32,
+    underruns: AtomicU64,
+    local_delay_cursor: AtomicUsize,
+    local_delay_left: [AtomicU32; MAX_SANDBOX_LATENCY_SAMPLES],
+    local_delay_right: [AtomicU32; MAX_SANDBOX_LATENCY_SAMPLES],
+    input_block: [AtomicU32; BLOCK_SAMPLES],
+    output_block: [AtomicU32; BLOCK_SAMPLES],
+}
+
+impl SandboxGainChain {
+    /// Creates an active sandbox gain tenant by discovering `float-plugin-host`.
+    pub fn new(latency_samples: u32) -> Self {
+        if let Some(path) = discover_host_binary()
+            && let Ok(chain) = Self::spawn(path, latency_samples)
+        {
+            return chain;
+        }
+        Self::local_fallback(latency_samples)
+    }
+
+    /// Creates an SDK-backed AGain tenant if the child binary and bundle are configured.
+    pub fn new_vst3_again(bundle: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
+        Self::spawn_vst3_again(path, bundle)
+    }
+
+    /// Creates an active sandbox gain tenant using an explicit child binary.
+    pub fn spawn(executable: impl AsRef<Path>, latency_samples: u32) -> Result<Self, SandboxError> {
+        Self::spawn_tenant(executable, DETERMINISTIC_GAIN_TENANT, latency_samples)
+    }
+
+    /// Creates an active sandbox tenant with an explicit test tenant id.
+    pub fn spawn_tenant(
+        executable: impl AsRef<Path>,
+        tenant: &str,
+        latency_samples: u32,
+    ) -> Result<Self, SandboxError> {
+        let transport = SandboxTransport::create(latency_samples)?;
+        let mut child = Command::new(executable.as_ref())
+            .arg("--tenant")
+            .arg(tenant)
+            .arg("--audio-shm")
+            .arg(transport.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.trim() != "ready" {
+            return Err(SandboxError::Unhealthy);
+        }
+        Ok(Self::from_transport(
+            latency_samples,
+            transport,
+            Some(child),
+        ))
+    }
+
+    /// Creates an active SDK-backed AGain tenant using an explicit child binary and bundle path.
+    pub fn spawn_vst3_again(
+        executable: impl AsRef<Path>,
+        bundle: impl AsRef<Path>,
+    ) -> Result<Self, SandboxError> {
+        let transport = SandboxTransport::create(0)?;
+        let mut child = Command::new(executable.as_ref())
+            .arg("--tenant")
+            .arg(VST3_AGAIN_TENANT)
+            .arg("--audio-shm")
+            .arg(transport.path())
+            .arg("--vst3-bundle")
+            .arg(bundle.as_ref())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let latency_samples = parse_ready_latency(&line).ok_or(SandboxError::Unhealthy)?;
+        transport.child_delay_samples().store(
+            latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+            Ordering::Release,
+        );
+        Ok(Self::from_transport(
+            latency_samples,
+            transport,
+            Some(child),
+        ))
+    }
+
+    /// Creates the legacy deterministic fallback used only when no child binary is available.
+    pub fn local_fallback(latency_samples: u32) -> Self {
+        let transport = SandboxTransport::anonymous(latency_samples)
+            .expect("anonymous sandbox transport must be creatable");
+        Self::from_transport(latency_samples, transport, None)
+    }
+
+    fn from_transport(
+        latency_samples: u32,
+        transport: SandboxTransport,
+        child: Option<Child>,
+    ) -> Self {
+        let cross_process = child.is_some();
+        Self {
+            latency_samples: latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
+                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+            transport,
+            child: Mutex::new(child),
+            cross_process,
+            monitor: Mutex::new(SandboxHealthMonitor::new()),
+            input_sequence: AtomicU64::new(0),
+            output_sequence: AtomicU64::new(0),
+            last_event_offset: AtomicU32::new(u32::MAX),
+            last_event_id: AtomicU32::new(u32::MAX),
+            underruns: AtomicU64::new(0),
+            local_delay_cursor: AtomicUsize::new(0),
+            local_delay_left: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            local_delay_right: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            input_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            output_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+        }
+    }
+
+    /// Returns the latency reported to PDC.
+    pub const fn latency_samples(&self) -> u32 {
+        self.latency_samples
+    }
+
+    /// Returns how many RT blocks fell back because the child was late or dead.
+    pub fn underrun_count(&self) -> u64 {
+        self.underruns.load(Ordering::Acquire)
+    }
+
+    /// Returns true when this chain is backed by a child process.
+    pub const fn is_cross_process(&self) -> bool {
+        self.cross_process
+    }
+
+    /// Kills the child process for crash-containment tests.
+    pub fn kill_child_for_test(&mut self) {
+        let Ok(mut child) = self.child.lock() else {
+            return;
+        };
+        if let Some(child) = &mut *child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Marks the child process unhealthy; subsequent RT calls bypass.
+    pub fn mark_unhealthy(&self) {
+        self.set_health(PluginHealth::Unavailable);
+    }
+
+    /// Marks the instance as deliberately closed before engine-owned teardown.
+    pub fn mark_intentionally_closed(&self) {
+        self.set_health(PluginHealth::IntentionallyClosed);
+    }
+
+    /// Returns the current coarse health state.
+    pub fn health(&self) -> PluginHealth {
+        PluginHealth::from_code(self.transport.health().load(Ordering::Acquire))
+    }
+
+    /// Polls child process and heartbeat state from a non-RT owner.
+    pub fn poll_health(&self) -> PluginHealth {
+        let current = self.health();
+        if matches!(
+            current,
+            PluginHealth::Crashed | PluginHealth::Unavailable | PluginHealth::IntentionallyClosed
+        ) {
+            return current;
+        }
+        let mut child = match self.child.lock() {
+            Ok(child) => child,
+            Err(_) => {
+                self.set_health(PluginHealth::Crashed);
+                return PluginHealth::Crashed;
+            }
+        };
+        let Some(child) = &mut *child else {
+            return PluginHealth::Available;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                let health = if current == PluginHealth::IntentionallyClosed {
+                    PluginHealth::IntentionallyClosed
+                } else {
+                    PluginHealth::Crashed
+                };
+                self.set_health(health);
+                return health;
+            }
+            Ok(None) => {}
+        }
+        let mut monitor = match self.monitor.lock() {
+            Ok(monitor) => monitor,
+            Err(_) => {
+                self.set_health(PluginHealth::Crashed);
+                return PluginHealth::Crashed;
+            }
+        };
+        let heartbeat = self.transport.heartbeat_sequence().load(Ordering::Acquire);
+        if monitor.observe_heartbeat(heartbeat, SANDBOX_HEARTBEAT_DEADLINE) {
+            self.set_health(PluginHealth::Crashed);
+            return PluginHealth::Crashed;
+        }
+        let underruns = self.underrun_count();
+        let health = if monitor.observe_underruns(underruns) {
+            PluginHealth::BypassedUnhealthy
+        } else {
+            PluginHealth::Available
+        };
+        self.set_health(health);
+        health
+    }
+
+    fn set_health(&self, health: PluginHealth) {
+        self.transport
+            .health()
+            .store(health.code(), Ordering::Release);
+    }
+
+    /// Returns true when this chain is backed by a child process.
+    pub fn has_child_process(&self) -> bool {
+        self.child.lock().is_ok_and(|child| child.is_some())
+    }
+
+    /// Sends a deliberate child termination request for non-RT graph teardown.
+    pub fn shutdown_child(&self) {
+        self.mark_intentionally_closed();
+        let Ok(mut child) = self.child.lock() else {
+            return;
+        };
+        if let Some(child) = &mut *child
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Applies one sample-accurate parameter event without allocation or locks.
+    pub fn push_parameter_event(&self, event: SandboxParameterEvent) -> bool {
+        if event.parameter_id != 0 {
+            return false;
+        }
+        self.last_event_offset
+            .store(event.sample_offset, Ordering::Release);
+        self.last_event_id
+            .store(event.parameter_id, Ordering::Release);
+        self.transport
+            .gain_bits()
+            .store(event.value.to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Last accepted event offset, exposed for bridge timing tests.
+    pub fn last_event_offset(&self) -> Option<u32> {
+        let value = self.last_event_offset.load(Ordering::Acquire);
+        (value != u32::MAX).then_some(value)
+    }
+
+    /// Begins a fixed-size block accumulation.
+    pub fn begin_block(&self, frames: usize) -> bool {
+        if frames > DEFAULT_SANDBOX_BLOCK_FRAMES {
+            return false;
+        }
+        for sample in &self.input_block {
+            sample.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Sets one stereo input frame for the current block.
+    pub fn set_input_frame(&self, frame: usize, left: f32, right: f32) -> bool {
+        if frame >= DEFAULT_SANDBOX_BLOCK_FRAMES {
+            return false;
+        }
+        let offset = frame * CHANNELS;
+        self.input_block[offset].store(left.to_bits(), Ordering::Relaxed);
+        self.input_block[offset + 1].store(right.to_bits(), Ordering::Relaxed);
+        true
+    }
+
+    /// Publishes the input block and reads the fixed-latency output block if available.
+    pub fn process_block_rt(&self, frames: usize) -> bool {
+        let frames = frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        if self.health() != PluginHealth::Available {
+            self.copy_input_to_output(frames);
+            return false;
+        }
+        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        self.transport
+            .write_input(sequence, frames, &self.input_block);
+        if !self.cross_process {
+            self.process_locally(sequence, frames);
+        }
+        let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
+        if expected == 0 {
+            self.clear_output(frames);
+            return false;
+        }
+        if self.transport.output_sequence().load(Ordering::Acquire) < expected {
+            self.underruns.fetch_add(1, Ordering::AcqRel);
+            self.copy_input_to_output(frames);
+            return false;
+        }
+        self.transport
+            .read_output(expected, frames, &self.output_block);
+        self.output_sequence.store(expected, Ordering::Release);
+        true
+    }
+
+    /// Returns one stereo output frame from the last processed block.
+    pub fn output_frame(&self, frame: usize) -> Option<(f32, f32)> {
+        if frame >= DEFAULT_SANDBOX_BLOCK_FRAMES {
+            return None;
+        }
+        let offset = frame * CHANNELS;
+        Some((
+            f32::from_bits(self.output_block[offset].load(Ordering::Acquire)),
+            f32::from_bits(self.output_block[offset + 1].load(Ordering::Acquire)),
+        ))
+    }
+
+    /// Processes one interleaved stereo block through the RT contract.
+    pub fn process_interleaved_block_rt(&self, input: &[f32], output: &mut [f32]) -> bool {
+        let samples = input.len().min(output.len()).min(BLOCK_SAMPLES);
+        let frames = samples / CHANNELS;
+        let _ = self.begin_block(frames);
+        for frame in 0..frames {
+            let offset = frame * CHANNELS;
+            let _ = self.set_input_frame(frame, input[offset], input[offset + 1]);
+        }
+        let ready = self.process_block_rt(frames);
+        for frame in 0..frames {
+            let offset = frame * CHANNELS;
+            if let Some((left, right)) = self.output_frame(frame) {
+                output[offset] = left;
+                output[offset + 1] = right;
+            }
+        }
+        ready
+    }
+
+    fn copy_input_to_output(&self, frames: usize) {
+        for sample in 0..frames * CHANNELS {
+            self.output_block[sample].store(
+                self.input_block[sample].load(Ordering::Relaxed),
+                Ordering::Release,
+            );
+        }
+    }
+
+    fn clear_output(&self, frames: usize) {
+        for sample in 0..frames * CHANNELS {
+            self.output_block[sample].store(0.0_f32.to_bits(), Ordering::Release);
+        }
+    }
+
+    fn process_locally(&self, sequence: u64, frames: usize) {
+        let gain = f64::from_bits(self.transport.gain_bits().load(Ordering::Acquire)) as f32;
+        let delay = self
+            .transport
+            .child_delay_samples()
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_LATENCY_SAMPLES as u32) as usize;
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            for channel in 0..CHANNELS {
+                let sample = frame * CHANNELS + channel;
+                let value = f32::from_bits(self.input_block[sample].load(Ordering::Acquire)) * gain;
+                let output = if delay == 0 {
+                    value
+                } else {
+                    let cursor = self.local_delay_cursor.load(Ordering::Acquire) % delay;
+                    let line = if channel == 0 {
+                        &self.local_delay_left
+                    } else {
+                        &self.local_delay_right
+                    };
+                    let delayed =
+                        f32::from_bits(line[cursor].swap(value.to_bits(), Ordering::AcqRel));
+                    if channel == 1 {
+                        self.local_delay_cursor.fetch_add(1, Ordering::AcqRel);
+                    }
+                    delayed
+                };
+                self.transport
+                    .output_sample(block, sample)
+                    .store(output.to_bits(), Ordering::Release);
+            }
+        }
+        self.transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+    }
+}
+
+impl Drop for SandboxGainChain {
+    fn drop(&mut self) {
+        self.mark_intentionally_closed();
+        if let Ok(mut child) = self.child.lock()
+            && let Some(child) = &mut *child
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Runs the deterministic audio child loop.
+pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    println!("ready");
+    std::io::stdout().flush()?;
+    let mut last_sequence = 0_u64;
+    let mut last_heartbeat = Instant::now();
+    let mut delay = FixedDelay::new(
+        transport
+            .child_delay_samples()
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+    );
+    while transport.health().load(Ordering::Acquire) == 1 {
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            std::thread::yield_now();
+            continue;
+        }
+        let frames = transport.input_frames().load(Ordering::Acquire) as usize;
+        let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire)) as f32;
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES) {
+            for channel in 0..CHANNELS {
+                let sample = frame * CHANNELS + channel;
+                let input = f32::from_bits(
+                    transport
+                        .input_sample(input_block, sample)
+                        .load(Ordering::Acquire),
+                );
+                let processed = delay.process(channel, input * gain);
+                transport
+                    .output_sample(output_block, sample)
+                    .store(processed.to_bits(), Ordering::Release);
+            }
+        }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
+/// Runs a test child that stays alive but never heartbeats or processes audio.
+pub fn run_hung_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    println!("ready");
+    std::io::stdout().flush()?;
+    while transport.health().load(Ordering::Acquire) == 1 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Runs an SDK-backed VST3 audio child loop.
+#[cfg(feature = "vst3-child")]
+pub fn run_vst3_audio_child(
+    path: impl AsRef<Path>,
+    bundle: impl AsRef<Path>,
+) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    let mut processor = float_vst3::Vst3Processor::load(
+        bundle.as_ref(),
+        48_000.0,
+        DEFAULT_SANDBOX_BLOCK_FRAMES as i32,
+    )
+    .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    println!("ready latency {}", processor.latency_samples());
+    std::io::stdout().flush()?;
+    let mut last_sequence = 0_u64;
+    let mut left_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut right_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut left_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut right_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut last_heartbeat = Instant::now();
+    while transport.health().load(Ordering::Acquire) == 1 {
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            std::thread::yield_now();
+            continue;
+        }
+        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
+            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire));
+        processor
+            .set_parameter_normalized(0, gain)
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            left_in[frame] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample)
+                    .load(Ordering::Acquire),
+            );
+            right_in[frame] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample + 1)
+                    .load(Ordering::Acquire),
+            );
+        }
+        processor
+            .process(
+                &left_in[..frames],
+                &right_in[..frames],
+                &mut left_out[..frames],
+                &mut right_out[..frames],
+            )
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            transport
+                .output_sample(output_block, sample)
+                .store(left_out[frame].to_bits(), Ordering::Release);
+            transport
+                .output_sample(output_block, sample + 1)
+                .store(right_out[frame].to_bits(), Ordering::Release);
+        }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
+struct FixedDelay {
+    latency: usize,
+    cursor: usize,
+    left: [f32; MAX_SANDBOX_LATENCY_SAMPLES],
+    right: [f32; MAX_SANDBOX_LATENCY_SAMPLES],
+}
+
+impl FixedDelay {
+    fn new(latency: u32) -> Self {
+        Self {
+            latency: latency as usize,
+            cursor: 0,
+            left: [0.0; MAX_SANDBOX_LATENCY_SAMPLES],
+            right: [0.0; MAX_SANDBOX_LATENCY_SAMPLES],
+        }
+    }
+
+    fn process(&mut self, channel: usize, input: f32) -> f32 {
+        if self.latency == 0 {
+            return input;
+        }
+        let index = self.cursor % self.latency;
+        if channel == 0 {
+            std::mem::replace(&mut self.left[index], input)
+        } else {
+            let output = std::mem::replace(&mut self.right[index], input);
+            self.cursor = self.cursor.wrapping_add(1);
+            output
+        }
+    }
+}
+
+struct SandboxTransport {
+    _file: File,
+    mmap: MmapMut,
+    path: PathBuf,
+}
+
+impl SandboxTransport {
+    fn create(latency_samples: u32) -> Result<Self, SandboxError> {
+        let path = unique_transport_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.set_len(MAP_LEN as u64)?;
+        let mmap = map_file_mut(&file)?;
+        let transport = Self {
+            _file: file,
+            mmap,
+            path,
+        };
+        transport.initialize(latency_samples);
+        Ok(transport)
+    }
+
+    fn anonymous(latency_samples: u32) -> Result<Self, SandboxError> {
+        let path = unique_transport_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)?;
+        file.set_len(MAP_LEN as u64)?;
+        let mmap = map_file_mut(&file)?;
+        let transport = Self {
+            _file: file,
+            mmap,
+            path,
+        };
+        transport.initialize(latency_samples);
+        Ok(transport)
+    }
+
+    fn open(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())?;
+        let mmap = map_file_mut(&file)?;
+        Ok(Self {
+            _file: file,
+            mmap,
+            path: path.as_ref().to_path_buf(),
+        })
+    }
+
+    fn initialize(&self, latency_samples: u32) {
+        self.input_sequence().store(0, Ordering::Release);
+        self.output_sequence().store(0, Ordering::Release);
+        self.input_frames()
+            .store(DEFAULT_SANDBOX_BLOCK_FRAMES as u32, Ordering::Release);
+        self.gain_bits().store(1.0_f64.to_bits(), Ordering::Release);
+        self.health()
+            .store(PluginHealth::Available.code(), Ordering::Release);
+        self.heartbeat_sequence().store(1, Ordering::Release);
+        self.child_delay_samples().store(
+            latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+            Ordering::Release,
+        );
+        for sample in 0..RING_SAMPLES {
+            self.input_sample(0, sample)
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.output_sample(0, sample)
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_input(&self, sequence: u64, frames: usize, input: &[AtomicU32; BLOCK_SAMPLES]) {
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for (sample, value) in input.iter().take(frames * CHANNELS).enumerate() {
+            self.input_sample(block, sample)
+                .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.input_frames().store(frames as u32, Ordering::Release);
+        self.input_sequence().store(sequence, Ordering::Release);
+    }
+
+    fn read_output(&self, sequence: u64, frames: usize, output: &[AtomicU32; BLOCK_SAMPLES]) {
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for (sample, target) in output.iter().take(frames * CHANNELS).enumerate() {
+            target.store(
+                self.output_sample(block, sample).load(Ordering::Acquire),
+                Ordering::Release,
+            );
+        }
+    }
+
+    fn input_sequence(&self) -> &AtomicU64 {
+        self.atomic_u64(INPUT_SEQUENCE)
+    }
+
+    fn output_sequence(&self) -> &AtomicU64 {
+        self.atomic_u64(OUTPUT_SEQUENCE)
+    }
+
+    fn input_frames(&self) -> &AtomicU32 {
+        self.atomic_u32(INPUT_FRAMES)
+    }
+
+    fn gain_bits(&self) -> &AtomicU64 {
+        self.atomic_u64(GAIN_BITS)
+    }
+
+    fn health(&self) -> &AtomicU32 {
+        self.atomic_u32(HEALTH)
+    }
+
+    fn heartbeat_sequence(&self) -> &AtomicU64 {
+        self.atomic_u64(HEARTBEAT_SEQUENCE)
+    }
+
+    fn child_delay_samples(&self) -> &AtomicU32 {
+        self.atomic_u32(CHILD_DELAY_SAMPLES)
+    }
+
+    fn input_sample(&self, block: usize, sample: usize) -> &AtomicU32 {
+        self.atomic_u32(INPUT_BASE + (block * BLOCK_SAMPLES + sample) * std::mem::size_of::<u32>())
+    }
+
+    fn output_sample(&self, block: usize, sample: usize) -> &AtomicU32 {
+        self.atomic_u32(OUTPUT_BASE + (block * BLOCK_SAMPLES + sample) * std::mem::size_of::<u32>())
+    }
+
+    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+        assert_eq!(offset % std::mem::align_of::<AtomicU64>(), 0);
+        assert!(offset + HEADER_U64 <= self.mmap.len());
+        // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
+        // atomics for cross-process synchronization.
+        unsafe { &*(self.mmap.as_ptr().add(offset).cast::<AtomicU64>()) }
+    }
+
+    fn atomic_u32(&self, offset: usize) -> &AtomicU32 {
+        assert_eq!(offset % std::mem::align_of::<AtomicU32>(), 0);
+        assert!(offset + std::mem::size_of::<AtomicU32>() <= self.mmap.len());
+        // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
+        // atomics for cross-process synchronization.
+        unsafe { &*(self.mmap.as_ptr().add(offset).cast::<AtomicU32>()) }
+    }
+}
+
+struct SandboxHealthMonitor {
+    last_heartbeat_sequence: u64,
+    last_heartbeat_at: Instant,
+    last_underruns: u64,
+}
+
+impl SandboxHealthMonitor {
+    fn new() -> Self {
+        Self {
+            last_heartbeat_sequence: 1,
+            last_heartbeat_at: Instant::now(),
+            last_underruns: 0,
+        }
+    }
+
+    fn observe_heartbeat(&mut self, sequence: u64, deadline: Duration) -> bool {
+        if sequence != self.last_heartbeat_sequence {
+            self.last_heartbeat_sequence = sequence;
+            self.last_heartbeat_at = Instant::now();
+            return false;
+        }
+        self.last_heartbeat_at.elapsed() > deadline
+    }
+
+    fn observe_underruns(&mut self, underruns: u64) -> bool {
+        let changed = underruns > self.last_underruns;
+        self.last_underruns = underruns;
+        changed
+    }
+}
+
+impl Drop for SandboxTransport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn map_file_mut(file: &File) -> Result<MmapMut, SandboxError> {
+    // SAFETY: the file is resized to MAP_LEN before mapping and held open for
+    // the mapping lifetime. All access is mediated by fixed atomic offsets.
+    let mmap = unsafe { MmapOptions::new().len(MAP_LEN).map_mut(file) }
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    lock_mapping(&mmap)?;
+    Ok(mmap)
+}
+
+fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
+    // SAFETY: the pointer and length come from a live mapping owned by `mmap`.
+    // This is called only during non-RT setup to remove major-fault/writeback
+    // risk from the later audio callback path.
+    let result = unsafe { libc::mlock(mmap.as_ptr().cast(), mmap.len()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(SandboxError::SharedMemory(
+            std::io::Error::last_os_error().to_string(),
+        ))
+    }
+}
+
+fn unique_transport_path() -> PathBuf {
+    let mut path = std::env::temp_dir();
+    let id = NEXT_TRANSPORT_ID.fetch_add(1, Ordering::AcqRel);
+    path.push(format!(
+        "float-sandbox-{}-{}-{}.shm",
+        std::process::id(),
+        id,
+        Instant::now().elapsed().as_nanos()
+    ));
+    path
+}
+
+fn parse_ready_latency(line: &str) -> Option<u32> {
+    let mut parts = line.split_whitespace();
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("ready"), Some("latency"), Some(value), None) => value.parse().ok(),
+        (Some("ready"), None, None, None) => Some(0),
+        _ => None,
+    }
+}
+
+fn discover_host_binary() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("FLOAT_PLUGIN_HOST") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}

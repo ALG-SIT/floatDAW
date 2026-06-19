@@ -1,0 +1,31 @@
+//! Minimal child process used by the Phase 4 sandbox supervisor tests.
+
+use std::io::{BufRead, Write};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.len() < 2 || args[0] != "--tenant" {
+        std::process::exit(2);
+    }
+    #[cfg(feature = "vst3-child")]
+    if args.len() == 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
+        return float_plugin_sandbox::run_vst3_audio_child(&args[3], &args[5])
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+    }
+    if args.len() == 4 && args[2] == "--audio-shm" {
+        if args[1] == "builtin-test:dev.floatdaw.sandbox-hang" {
+            return float_plugin_sandbox::run_hung_audio_child(&args[3])
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        }
+        return float_plugin_sandbox::run_audio_child(&args[3])
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+    }
+    println!("ready");
+    std::io::stdout().flush()?;
+    for line in std::io::stdin().lock().lines() {
+        if line?.trim() == "quit" {
+            break;
+        }
+    }
+    Ok(())
+}

@@ -8,3 +8,8 @@ license.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+float-dsp = { path = "../float-dsp" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,483 @@
+//! Child-process-only Steinberg VST3 SDK adapter boundary.
+//!
+//! This crate owns the VST3 C++ ABI/unsafe boundary. It is intended to be used
+//! by `float-plugin-host`; the main audio engine must not link or load VST3
+//! bundles directly.
+
+#![deny(missing_docs)]
+
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+/// Environment variable pointing at a local Steinberg VST3 SDK checkout.
+pub const VST3_SDK_DIR_ENV: &str = "STEINBERG_VST3_SDK_DIR";
+/// Environment variable pointing at a CMake build directory containing examples.
+pub const VST3_SDK_BUILD_DIR_ENV: &str = "STEINBERG_VST3_SDK_BUILD_DIR";
+/// Environment variable overriding the built AGain bundle path.
+pub const FLOAT_VST3_AGAIN_BUNDLE_ENV: &str = "FLOAT_VST3_AGAIN_BUNDLE";
+/// Environment variable overriding the built ADelay bundle path.
+pub const FLOAT_VST3_ADELAY_BUNDLE_ENV: &str = "FLOAT_VST3_ADELAY_BUNDLE";
+
+/// Minimal SDK discovery result used by the child process before loading VST3s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vst3Sdk {
+    root: PathBuf,
+}
+
+impl Vst3Sdk {
+    /// Discovers the SDK from [`VST3_SDK_DIR_ENV`].
+    pub fn discover() -> Result<Self, Vst3Error> {
+        let root = std::env::var_os(VST3_SDK_DIR_ENV).ok_or(Vst3Error::SdkUnavailable {
+            reason: "STEINBERG_VST3_SDK_DIR is not set".to_owned(),
+        })?;
+        Self::from_root(root)
+    }
+
+    /// Creates an SDK handle from an explicit checkout root.
+    pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, Vst3Error> {
+        let root = root.into();
+        let public_sdk = root.join("public.sdk");
+        let pluginterfaces = root.join("pluginterfaces");
+        if !public_sdk.is_dir() || !pluginterfaces.is_dir() {
+            return Err(Vst3Error::SdkUnavailable {
+                reason: format!(
+                    "{} does not look like a Steinberg VST3 SDK checkout",
+                    root.display()
+                ),
+            });
+        }
+        Ok(Self { root })
+    }
+
+    /// Returns the SDK checkout root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the conventional AGain example bundle path under an SDK build dir.
+    pub fn again_bundle(build_dir: impl AsRef<Path>) -> PathBuf {
+        build_dir.as_ref().join("VST3/AGain.vst3")
+    }
+
+    /// Returns the conventional ADelay example bundle path under an SDK build dir.
+    pub fn adelay_bundle(build_dir: impl AsRef<Path>) -> PathBuf {
+        build_dir.as_ref().join("VST3/ADelay.vst3")
+    }
+}
+
+/// Returns the configured AGain bundle path if present.
+pub fn discover_again_bundle() -> Option<PathBuf> {
+    std::env::var_os(FLOAT_VST3_AGAIN_BUNDLE_ENV)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(VST3_SDK_BUILD_DIR_ENV).map(Vst3Sdk::again_bundle))
+}
+
+/// Returns the configured ADelay bundle path if present.
+pub fn discover_adelay_bundle() -> Option<PathBuf> {
+    std::env::var_os(FLOAT_VST3_ADELAY_BUNDLE_ENV)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(VST3_SDK_BUILD_DIR_ENV).map(Vst3Sdk::adelay_bundle))
+}
+
+/// Returns the conventional HostChecker bundle path if an SDK build dir is configured.
+pub fn discover_hostchecker_bundle() -> Option<PathBuf> {
+    std::env::var_os("FLOAT_VST3_HOSTCHECKER_BUNDLE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(VST3_SDK_BUILD_DIR_ENV)
+                .map(|dir| PathBuf::from(dir).join("VST3/Release/host-checker.vst3"))
+        })
+}
+
+/// SDK-backed VST3 processor handle.
+pub struct Vst3Processor {
+    raw: *mut ffi::FloatVst3Handle,
+}
+
+impl Vst3Processor {
+    /// Loads a VST3 bundle and activates the first audio component.
+    pub fn load(
+        bundle_path: impl AsRef<Path>,
+        sample_rate: f64,
+        max_samples_per_block: i32,
+    ) -> Result<Self, Vst3Error> {
+        ffi::create(bundle_path.as_ref(), sample_rate, max_samples_per_block)
+            .map(|raw| Self { raw })
+    }
+
+    /// Returns the plugin-reported processing latency.
+    pub fn latency_samples(&self) -> u32 {
+        ffi::latency_samples(self.raw)
+    }
+
+    /// Sets a normalized VST3 parameter value.
+    pub fn set_parameter_normalized(
+        &mut self,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        ffi::set_parameter_normalized(self.raw, parameter_id, value)
+    }
+
+    /// Processes one stereo block.
+    pub fn process(
+        &mut self,
+        input_left: &[f32],
+        input_right: &[f32],
+        output_left: &mut [f32],
+        output_right: &mut [f32],
+    ) -> Result<(), Vst3Error> {
+        let frames = input_left
+            .len()
+            .min(input_right.len())
+            .min(output_left.len())
+            .min(output_right.len());
+        ffi::process(
+            self.raw,
+            &input_left[..frames],
+            &input_right[..frames],
+            &mut output_left[..frames],
+            &mut output_right[..frames],
+        )
+    }
+
+    /// Captures the component state bytes via `IComponent::getState`.
+    pub fn state(&self) -> Result<Vec<u8>, Vst3Error> {
+        ffi::get_state(self.raw)
+    }
+
+    /// Restores component state bytes via `IComponent::setState`.
+    pub fn set_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
+        ffi::set_state(self.raw, state)
+    }
+}
+
+impl Drop for Vst3Processor {
+    fn drop(&mut self) {
+        ffi::destroy(self.raw);
+    }
+}
+
+/// VST3 adapter errors surfaced as unavailable/degraded graph warnings.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum Vst3Error {
+    /// The SDK checkout or built example plug-in is not available.
+    #[error("VST3 SDK unavailable: {reason}")]
+    SdkUnavailable {
+        /// Human-readable reason suitable for non-RT logs.
+        reason: String,
+    },
+    /// Runtime loading or ABI invocation failed.
+    #[error("VST3 runtime failed: {reason}")]
+    Runtime {
+        /// Human-readable failure reason.
+        reason: String,
+    },
+}
+
+#[cfg(float_vst3_sdk_bridge)]
+mod ffi {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
+    use std::path::Path;
+    use std::ptr;
+
+    use super::Vst3Error;
+
+    #[repr(C)]
+    pub struct FloatVst3Handle {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct FloatVst3StateBytes {
+        ptr: *mut c_uchar,
+        len: usize,
+    }
+
+    unsafe extern "C" {
+        fn float_vst3_create(
+            bundle_path: *const c_char,
+            sample_rate: c_double,
+            max_block: c_int,
+            error: *mut c_char,
+            error_len: usize,
+        ) -> *mut FloatVst3Handle;
+        fn float_vst3_destroy(handle: *mut FloatVst3Handle);
+        fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
+        fn float_vst3_set_param(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            normalized: c_double,
+        ) -> c_int;
+        fn float_vst3_process(
+            handle: *mut FloatVst3Handle,
+            in_l: *const f32,
+            in_r: *const f32,
+            out_l: *mut f32,
+            out_r: *mut f32,
+            frames: c_int,
+        ) -> c_int;
+        fn float_vst3_get_state(handle: *mut FloatVst3Handle) -> FloatVst3StateBytes;
+        fn float_vst3_set_state(
+            handle: *mut FloatVst3Handle,
+            bytes: *const c_uchar,
+            len: usize,
+        ) -> c_int;
+        fn float_vst3_free_bytes(ptr: *mut c_uchar);
+    }
+
+    pub fn create(
+        path: &Path,
+        sample_rate: f64,
+        max_block: i32,
+    ) -> Result<*mut FloatVst3Handle, Vst3Error> {
+        let path =
+            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
+                reason: "bundle path contained NUL".to_owned(),
+            })?;
+        let mut error = vec![0_i8; 1024];
+        // SAFETY: C ABI receives a NUL-terminated path and a valid error buffer.
+        let raw = unsafe {
+            float_vst3_create(
+                path.as_ptr(),
+                sample_rate,
+                max_block,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            let reason = unsafe { CStr::from_ptr(error.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            Err(Vst3Error::Runtime { reason })
+        } else {
+            Ok(raw)
+        }
+    }
+
+    pub fn destroy(raw: *mut FloatVst3Handle) {
+        if !raw.is_null() {
+            // SAFETY: raw was returned by float_vst3_create and is owned by this wrapper.
+            unsafe { float_vst3_destroy(raw) };
+        }
+    }
+
+    pub fn latency_samples(raw: *mut FloatVst3Handle) -> u32 {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        unsafe { float_vst3_latency_samples(raw) }
+    }
+
+    pub fn set_parameter_normalized(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        if unsafe { float_vst3_set_param(raw, parameter_id, value) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "set parameter failed".to_owned(),
+            })
+        }
+    }
+
+    pub fn process(
+        raw: *mut FloatVst3Handle,
+        input_left: &[f32],
+        input_right: &[f32],
+        output_left: &mut [f32],
+        output_right: &mut [f32],
+    ) -> Result<(), Vst3Error> {
+        let frames = i32::try_from(input_left.len()).map_err(|_| Vst3Error::Runtime {
+            reason: "block too large".to_owned(),
+        })?;
+        // SAFETY: slices are at least frames long and non-overlap requirements are owned by caller.
+        if unsafe {
+            float_vst3_process(
+                raw,
+                input_left.as_ptr(),
+                input_right.as_ptr(),
+                output_left.as_mut_ptr(),
+                output_right.as_mut_ptr(),
+                frames,
+            )
+        } == 1
+        {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "process failed".to_owned(),
+            })
+        }
+    }
+
+    pub fn get_state(raw: *mut FloatVst3Handle) -> Result<Vec<u8>, Vst3Error> {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        let bytes = unsafe { float_vst3_get_state(raw) };
+        if bytes.ptr.is_null() && bytes.len != 0 {
+            return Err(Vst3Error::Runtime {
+                reason: "getState allocation failed".to_owned(),
+            });
+        }
+        let state = if bytes.len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: the bridge returns an owned allocation with len bytes.
+            unsafe { std::slice::from_raw_parts(bytes.ptr.cast::<u8>(), bytes.len) }.to_vec()
+        };
+        if !bytes.ptr.is_null() {
+            // SAFETY: pointer was allocated by bridge and must be released through bridge.
+            unsafe { float_vst3_free_bytes(bytes.ptr) };
+        }
+        Ok(state)
+    }
+
+    pub fn set_state(raw: *mut FloatVst3Handle, state: &[u8]) -> Result<(), Vst3Error> {
+        let ptr = if state.is_empty() {
+            ptr::null::<c_void>().cast::<c_uchar>()
+        } else {
+            state.as_ptr()
+        };
+        // SAFETY: state pointer is valid for len bytes for the duration of the call.
+        if unsafe { float_vst3_set_state(raw, ptr, state.len()) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "setState failed".to_owned(),
+            })
+        }
+    }
+}
+
+#[cfg(not(float_vst3_sdk_bridge))]
+mod ffi {
+    use std::path::Path;
+
+    use super::Vst3Error;
+
+    pub enum FloatVst3Handle {}
+
+    pub fn create(
+        _path: &Path,
+        _sample_rate: f64,
+        _max_block: i32,
+    ) -> Result<*mut FloatVst3Handle, Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn destroy(_raw: *mut FloatVst3Handle) {}
+
+    pub fn latency_samples(_raw: *mut FloatVst3Handle) -> u32 {
+        0
+    }
+
+    pub fn set_parameter_normalized(
+        _raw: *mut FloatVst3Handle,
+        _parameter_id: u32,
+        _value: f64,
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn process(
+        _raw: *mut FloatVst3Handle,
+        _input_left: &[f32],
+        _input_right: &[f32],
+        _output_left: &mut [f32],
+        _output_right: &mut [f32],
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn get_state(_raw: *mut FloatVst3Handle) -> Result<Vec<u8>, Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn set_state(_raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_sdk_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = Vst3Sdk::from_root(temp.path()).unwrap_err();
+        assert!(matches!(error, Vst3Error::SdkUnavailable { .. }));
+    }
+
+    #[test]
+    fn sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured() {
+        let Some(bundle) = discover_again_bundle() else {
+            return;
+        };
+        if !bundle.exists() {
+            return;
+        }
+        let mut first = Vst3Processor::load(&bundle, 48_000.0, 128).unwrap();
+        first.set_parameter_normalized(0, 0.25).unwrap();
+        let input = [0.5_f32; 128];
+        let mut first_left = [0.0_f32; 128];
+        let mut first_right = [0.0_f32; 128];
+        first
+            .process(&input, &input, &mut first_left, &mut first_right)
+            .unwrap();
+        assert!(
+            first_left
+                .iter()
+                .all(|sample| (*sample - 0.125).abs() < 1.0e-6)
+        );
+
+        let state = first.state().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let state_ref = float_persist::store_plugin_state(temp.path(), &state).unwrap();
+        let loaded = float_persist::load_plugin_state(temp.path(), &state_ref).unwrap();
+        assert_eq!(loaded, state);
+
+        let mut second = Vst3Processor::load(&bundle, 48_000.0, 128).unwrap();
+        second.set_state(&loaded).unwrap();
+        let mut second_left = [0.0_f32; 128];
+        let mut second_right = [0.0_f32; 128];
+        second
+            .process(&input, &input, &mut second_left, &mut second_right)
+            .unwrap();
+        assert_eq!(first_left, second_left);
+        assert_eq!(first_right, second_right);
+    }
+
+    #[test]
+    fn sdk_latency_query_uses_real_get_latency_samples_when_bundle_is_configured() {
+        let Some(hostchecker) = discover_hostchecker_bundle() else {
+            return;
+        };
+        if !hostchecker.exists() {
+            return;
+        }
+        let processor = Vst3Processor::load(&hostchecker, 48_000.0, 128).unwrap();
+        assert_eq!(processor.latency_samples(), 0);
+
+        if let Some(adelay) = discover_adelay_bundle()
+            && adelay.exists()
+        {
+            let adelay = Vst3Processor::load(&adelay, 48_000.0, 128).unwrap();
+            assert_eq!(adelay.latency_samples(), 0);
+        }
+    }
+}
