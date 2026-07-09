@@ -311,6 +311,7 @@ impl DraftStore {
 }
 
 /// v3 §6.2 single semantic implementation shared by MCP and future Tauri IPC.
+#[allow(clippy::type_complexity)]
 pub struct ToolApi {
     service: Arc<EngineServiceThread>,
     session_id: String,
@@ -318,6 +319,8 @@ pub struct ToolApi {
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
     semantic: Option<Arc<SemanticRuntime>>,
+    preference_embeddings: Arc<Mutex<HashMap<(float_core::CreativeIntentId, i64), Vec<f32>>>>,
+    estimated_vectors: Arc<Mutex<HashMap<String, Vec<f32>>>>,
 }
 
 impl ToolApi {
@@ -352,6 +355,8 @@ impl ToolApi {
             drafts,
             persistence,
             semantic: None,
+            preference_embeddings: Arc::new(Mutex::new(HashMap::new())),
+            estimated_vectors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -687,6 +692,7 @@ impl ToolApi {
     }
 
     /// Finds current-project audio ranges similar to a target by embedding distance.
+    #[allow(clippy::collapsible_if)]
     pub fn semantic_similarity_search(
         &self,
         target: AnalysisTarget,
@@ -708,6 +714,34 @@ impl ToolApi {
             });
         };
 
+        let mut intent_vector = None;
+        let scope = match target {
+            AnalysisTarget::Clip { clip_id } => {
+                if let Some((track_id, _)) = snapshot.project().clip(clip_id) {
+                    IntentScope::Track { track: track_id }
+                } else {
+                    IntentScope::Project
+                }
+            }
+            AnalysisTarget::Track { track_id } => IntentScope::Track { track: track_id },
+            AnalysisTarget::Range { range } => IntentScope::Section {
+                track: None,
+                start_sample: range.start_sample,
+                end_sample: range.end_sample,
+            },
+        };
+        let related = related_intents(snapshot.project(), &scope);
+        for intent in related {
+            if let Some(vector_ref) = intent.vector() {
+                if let Ok(vectors) = self.estimated_vectors.lock() {
+                    if let Some(v) = vectors.get(&vector_ref.hash) {
+                        intent_vector = Some(v.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut matches = Vec::new();
         for track in snapshot.project().tracks() {
             if track.kind() != TrackKind::Audio || track.clips().is_empty() {
@@ -726,9 +760,15 @@ impl ToolApi {
                 .map_err(map_service_thread_error)?;
             if let Some(embedding) = self.embed_rendered_audio(&render.samples, render.sample_rate)
             {
+                let mut distance = embedding_distance(&target_vector, &embedding.vector);
+                if let Some(ref iv) = intent_vector {
+                    let dot: f32 = embedding.vector.iter().zip(iv).map(|(a, b)| a * b).sum();
+                    let scale = 1.0 - 0.2 * dot.clamp(-1.0, 1.0);
+                    distance *= scale;
+                }
                 matches.push(SemanticSearchMatch {
                     target: candidate,
-                    distance: embedding_distance(&target_vector, &embedding.vector),
+                    distance,
                 });
             }
         }
@@ -799,7 +839,72 @@ impl ToolApi {
         })
     }
 
+    /// Public helper to retrieve estimated vector values for verification in tests.
+    pub fn get_estimated_vector(&self, hash: &str) -> Option<Vec<f32>> {
+        self.estimated_vectors.lock().ok()?.get(hash).cloned()
+    }
+
+    #[allow(clippy::collapsible_if)]
+    fn cache_preference_embedding(
+        &self,
+        intent_id: float_core::CreativeIntentId,
+        timestamp_ms: i64,
+        draft: &StoredDraft,
+    ) {
+        if let Some(vector) = &draft.semantic_embedding {
+            if let Ok(mut cache) = self.preference_embeddings.lock() {
+                cache.insert((intent_id, timestamp_ms), vector.clone());
+            }
+            return;
+        }
+
+        if self.semantic.is_none() {
+            return;
+        }
+
+        if let Ok(snapshot) = self.snapshot() {
+            if let Some(intent_state) = snapshot.project().creative_intent(intent_id) {
+                if let Ok(range) =
+                    resolve_intent_scope_range(snapshot.project(), intent_state.scope())
+                {
+                    let render_result = self.service.render_draft(
+                        draft.batch.clone(),
+                        float_core::ApplyContext::propose(
+                            self.actor(),
+                            Timestamp::new(timestamp_ms),
+                            self.policy.clone(),
+                        ),
+                        range.start_sample,
+                        range.end_sample,
+                    );
+                    if let Ok((_draft_out, render)) = render_result {
+                        if let Some(embedding) =
+                            self.embed_rendered_audio(&render.samples, render.sample_rate)
+                        {
+                            if let Ok(mut cache) = self.preference_embeddings.lock() {
+                                cache.insert((intent_id, timestamp_ms), embedding.vector);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Public test helper to inject custom mock embeddings for intent estimation.
+    pub fn cache_custom_embedding(
+        &self,
+        intent: float_core::CreativeIntentId,
+        timestamp_ms: i64,
+        vector: Vec<f32>,
+    ) {
+        if let Ok(mut cache) = self.preference_embeddings.lock() {
+            cache.insert((intent, timestamp_ms), vector);
+        }
+    }
+
     /// Estimates a creative-intent direction from preference history.
+    #[allow(clippy::collapsible_if)]
     pub fn estimate_intent_vector(
         &self,
         intent: float_core::CreativeIntentId,
@@ -809,35 +914,141 @@ impl ToolApi {
             .project()
             .creative_intent(intent)
             .ok_or_else(|| not_found("creative_intent", json!(intent)))?;
-        let range = resolve_intent_scope_range(snapshot.project(), intent_state.scope())?;
-        let render = self
-            .service
-            .render_current(range.start_sample, range.end_sample)
-            .map_err(map_service_thread_error)?;
-        let Some(embedding) = self.embed_rendered_audio(&render.samples, render.sample_rate) else {
+
+        if intent_state.preference_log().is_empty() || self.semantic.is_none() {
             return Ok(IntentVectorEstimate {
                 intent,
-                semantic_available: false,
+                semantic_available: self.semantic.is_some(),
                 vector_ref: None,
                 preference_events: intent_state.preference_log().len(),
                 confidence: 0.0,
             });
-        };
-        let weighted = preference_weight(intent_state.preference_log());
-        let vector: Vec<f32> = embedding
-            .vector
-            .iter()
-            .map(|value| value * weighted)
-            .collect();
+        }
+
+        let mut vectors_to_aggregate = Vec::new();
+        let mut weights = Vec::new();
+
+        for event in intent_state.preference_log() {
+            let mut vector_opt = None;
+            if let Ok(cache) = self.preference_embeddings.lock() {
+                if let Some(v) = cache.get(&(intent, event.timestamp_ms)) {
+                    vector_opt = Some(v.clone());
+                }
+            }
+
+            if vector_opt.is_none() {
+                if let Ok(store) = self.drafts.lock() {
+                    for draft in store.values() {
+                        if draft.intent_ref == Some(intent) && draft.semantic_embedding.is_some() {
+                            if draft.created_at_ms == event.timestamp_ms {
+                                vector_opt = draft.semantic_embedding.clone();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(vector) = vector_opt {
+                let w = match event.action {
+                    PreferenceAction::Adopted => 1.0,
+                    PreferenceAction::Rejected => -1.0,
+                    PreferenceAction::Refined(_) => 0.5,
+                    PreferenceAction::Abandoned => -0.25,
+                };
+                vectors_to_aggregate.push(vector);
+                weights.push(w);
+            }
+        }
+
+        if vectors_to_aggregate.is_empty() {
+            return Ok(IntentVectorEstimate {
+                intent,
+                semantic_available: true,
+                vector_ref: None,
+                preference_events: intent_state.preference_log().len(),
+                confidence: 0.0,
+            });
+        }
+
+        let dim = vectors_to_aggregate[0].len();
+        let mut sum_vector = vec![0.0f32; dim];
+        for (v, &w) in vectors_to_aggregate.iter().zip(weights.iter()) {
+            for (i, val) in v.iter().enumerate() {
+                sum_vector[i] += val * w;
+            }
+        }
+
+        let sq_sum: f32 = sum_vector.iter().map(|&x| x * x).sum();
+        let norm = sq_sum.sqrt();
+
+        if norm < 1e-5 {
+            return Ok(IntentVectorEstimate {
+                intent,
+                semantic_available: true,
+                vector_ref: None,
+                preference_events: intent_state.preference_log().len(),
+                confidence: 0.0,
+            });
+        }
+
+        let normalized_vector: Vec<f32> = sum_vector.iter().map(|&x| x / norm).collect();
         let vector_ref = float_core::StateBlobRef {
-            hash: hash_vector_ref(&vector),
+            hash: hash_vector_ref(&normalized_vector),
         };
+
+        if let Ok(mut est_vectors) = self.estimated_vectors.lock() {
+            est_vectors.insert(vector_ref.hash.clone(), normalized_vector);
+        }
+
+        let active_events: Vec<_> = intent_state
+            .preference_log()
+            .iter()
+            .filter(|event| {
+                let key = (intent, event.timestamp_ms);
+                let in_cache = self
+                    .preference_embeddings
+                    .lock()
+                    .map(|c| c.contains_key(&key))
+                    .unwrap_or(false);
+                let in_drafts = self
+                    .drafts
+                    .lock()
+                    .map(|d| {
+                        d.values().any(|dr| {
+                            dr.created_at_ms == event.timestamp_ms
+                                && dr.semantic_embedding.is_some()
+                        })
+                    })
+                    .unwrap_or(false);
+                in_cache || in_drafts
+            })
+            .cloned()
+            .collect();
+
+        let weighted = if active_events.is_empty() {
+            0.0
+        } else {
+            let sum: f32 = active_events
+                .iter()
+                .map(|event| match event.action {
+                    PreferenceAction::Adopted => 1.0,
+                    PreferenceAction::Rejected => -0.75,
+                    PreferenceAction::Refined(_) => 0.5,
+                    PreferenceAction::Abandoned => -0.25,
+                })
+                .sum();
+            (sum / active_events.len() as f32).clamp(-1.0, 1.0)
+        };
+
+        let confidence = (active_events.len() as f32 * 0.25).min(1.0) * weighted.abs().min(1.0);
+
         Ok(IntentVectorEstimate {
             intent,
             semantic_available: true,
             vector_ref: Some(vector_ref),
-            preference_events: intent_state.preference_log().len(),
-            confidence: weighted.abs().min(1.0),
+            preference_events: active_events.len(),
+            confidence: confidence.clamp(0.0, 1.0),
         })
     }
 
@@ -992,6 +1203,7 @@ impl ToolApi {
             let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
         }
         if let Some(intent_ref) = parent_draft.intent_ref {
+            self.cache_preference_embedding(intent_ref, now, &parent_draft);
             let _ =
                 self.service
                     .record_preference(intent_ref, PreferenceAction::Refined(routing), now);
@@ -1117,7 +1329,8 @@ impl ToolApi {
 
         // Build refinement lineage summary
         let lineage = self.build_lineage_summary(&draft);
-        let now = now_millis();
+        let timestamp = now_timestamp();
+        let now = timestamp.get();
 
         // Write Adopted preference to the refinement journal
         let journal_record = float_persist::JournalRecord {
@@ -1137,6 +1350,10 @@ impl ToolApi {
             let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
         }
 
+        if let Some(intent_ref) = draft.intent_ref {
+            self.cache_preference_embedding(intent_ref, now, &draft);
+        }
+
         let result = self
             .service
             .apply_batch_at_revision(
@@ -1144,7 +1361,7 @@ impl ToolApi {
                 draft.base_revision,
                 float_core::ApplyContext::execute(
                     self.actor(),
-                    now_timestamp(),
+                    timestamp,
                     CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
                 )
                 .with_lineage_summary(Some(lineage)),
@@ -1181,7 +1398,8 @@ impl ToolApi {
 
         // Build refinement lineage summary
         let lineage = self.build_lineage_summary(&draft);
-        let now = now_millis();
+        let timestamp = now_timestamp();
+        let now = timestamp.get();
 
         // Write Adopted preference to the refinement journal
         let journal_record = float_persist::JournalRecord {
@@ -1201,6 +1419,10 @@ impl ToolApi {
             let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
         }
 
+        if let Some(intent_ref) = draft.intent_ref {
+            self.cache_preference_embedding(intent_ref, now, &draft);
+        }
+
         let result = self
             .service
             .apply_batch_at_revision(
@@ -1210,7 +1432,7 @@ impl ToolApi {
                     Actor::AI {
                         session_id: draft.session_id,
                     },
-                    now_timestamp(),
+                    timestamp,
                     CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
                 )
                 .with_confirmation(confirmed)
@@ -1256,6 +1478,7 @@ impl ToolApi {
                     float_persist::append_journal_record(&persistence.project_dir, &journal_record);
             }
             if let Some(intent_ref) = draft.intent_ref {
+                self.cache_preference_embedding(intent_ref, now, &draft);
                 let _ = self.service.record_preference(
                     intent_ref,
                     float_core::PreferenceAction::Abandoned,
@@ -1312,6 +1535,7 @@ impl ToolApi {
             let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
         }
         if let Some(intent_ref) = draft.intent_ref {
+            self.cache_preference_embedding(intent_ref, now, draft);
             let _ = self
                 .service
                 .record_preference(intent_ref, PreferenceAction::Rejected, now);
@@ -1351,6 +1575,7 @@ impl ToolApi {
             let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
         }
         if let Some(intent_ref) = draft.intent_ref {
+            self.cache_preference_embedding(intent_ref, now, draft);
             let _ = self
                 .service
                 .record_preference(intent_ref, PreferenceAction::Rejected, now);
@@ -2560,22 +2785,6 @@ fn nearest_embedding_distance(
                 .map(|other| embedding_distance(vector, other))
         })
         .min_by(|left, right| left.total_cmp(right))
-}
-
-fn preference_weight(events: &[float_core::PreferenceEvent]) -> f32 {
-    if events.is_empty() {
-        return 0.25;
-    }
-    let sum: f32 = events
-        .iter()
-        .map(|event| match event.action {
-            PreferenceAction::Adopted => 1.0,
-            PreferenceAction::Rejected => -0.75,
-            PreferenceAction::Refined(_) => 0.5,
-            PreferenceAction::Abandoned => -0.25,
-        })
-        .sum();
-    (sum / events.len() as f32).clamp(-1.0, 1.0)
 }
 
 fn hash_vector_ref(vector: &[f32]) -> String {
