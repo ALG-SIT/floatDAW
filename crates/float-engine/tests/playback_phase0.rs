@@ -7,12 +7,13 @@ use std::thread;
 use std::time::Instant;
 
 use float_core::{
-    Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, Clip, ClipContent,
+    Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
     ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db,
     DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
-    MediaAsset, MediaId, MediaStorageMode, MixerState, Pan, PermissionLevel, PluginBackendKind,
-    PluginId, Project, ProjectId, ProjectMeta, SampleTime, SetEffectParam, SetTrackParam,
-    StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
+    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SetEffectParam,
+    SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
+    TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -76,6 +77,45 @@ fn audio_clip(id: u128, media: MediaId, timeline_start: i64, source_start: i64, 
         Db::UNITY,
     )
     .unwrap()
+}
+
+fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
+    Note {
+        start: BeatTick::new(start).unwrap(),
+        len: BeatTick::new(len).unwrap(),
+        key,
+        velocity,
+    }
+}
+
+fn midi_clip(id: u128, timeline_start: i64, len: i64, notes: Vec<Note>) -> Clip {
+    Clip::new(
+        clip_id(id),
+        ClipPlacement::Musical {
+            start: BeatTick::new(timeline_start).unwrap(),
+        },
+        ClipExtent::Musical {
+            len: BeatTick::new(len).unwrap(),
+        },
+        ClipContent::Midi(MidiClipContent {
+            notes,
+            local_start: BeatTick::ZERO,
+            local_len: BeatTick::new(len).unwrap(),
+        }),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap()
+}
+
+fn midi_track(id: u128, clips: Vec<Clip>, mix: TrackMixState) -> Track {
+    Track::with_clips(
+        track_id(id),
+        TrackKind::Midi,
+        format!("MIDI {id}"),
+        clips,
+        mix,
+    )
 }
 
 fn audio_track(id: u128, clips: Vec<Clip>, mix: TrackMixState) -> Track {
@@ -856,6 +896,70 @@ fn builtin_effect_callback_path_is_allocation_free() {
     assert_eq!(assert_no_alloc::violation_count(), 0);
     drop(stream);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn midi_note_synth_callback_path_is_allocation_free() {
+    let track = midi_track(
+        7_100,
+        vec![midi_clip(
+            7_101,
+            0,
+            1_920_000,
+            vec![
+                midi_note(0, 960_000, 60, 100),
+                midi_note(480_000, 960_000, 64, 96),
+            ],
+        )],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let mut service = build_service(project, HashMap::new());
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..64 {
+            stream.process_block(&mut output).unwrap();
+        }
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn midi_builtin_synth_is_bit_exact() {
+    let track = midi_track(
+        7_110,
+        vec![midi_clip(
+            7_111,
+            0,
+            1_920_000,
+            vec![
+                midi_note(0, 960_000, 60, 100),
+                midi_note(240_000, 960_000, 67, 80),
+            ],
+        )],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 0)
+        .unwrap();
+    let mut first = [0.0_f32; 512];
+    let mut second = [0.0_f32; 512];
+
+    graph.render_offline_block(0, &mut first);
+    graph.render_offline_block(0, &mut second);
+
+    assert_samples_bit_exact(&first, &second);
+    assert!(first.iter().any(|sample| *sample != 0.0));
 }
 
 #[test]

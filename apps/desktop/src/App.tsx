@@ -19,6 +19,7 @@ import type {
   Draft,
   Fade,
   MediaIssue,
+  MidiNote,
   ParameterMetadata,
   TrackDetail,
   ComparePreviewResult,
@@ -216,6 +217,50 @@ export function makeSetEffectParamCommand(
   };
 }
 
+const PIANO_ROLL_TICK_STEP = 240_000;
+const PIANO_ROLL_DEFAULT_LEN = 480_000;
+
+export function makeAddNoteCommand(clipId: string, note: MidiNote): Batch {
+  return {
+    label: "Add MIDI note",
+    commands: [{ kind: "add_notes", payload: { clip: clipId, notes: [note] } }],
+  };
+}
+
+export function makeDeleteNoteCommand(clipId: string, note: MidiNote): Batch {
+  return {
+    label: "Delete MIDI note",
+    commands: [{ kind: "delete_notes", payload: { clip: clipId, notes: [note] } }],
+  };
+}
+
+export function makeMoveNoteCommand(clipId: string, note: MidiNote, start: number): Batch {
+  return {
+    label: "Move MIDI note",
+    commands: [{ kind: "move_notes", payload: { clip: clipId, from: [note], start } }],
+  };
+}
+
+export function makeResizeNoteCommand(clipId: string, note: MidiNote, len: number): Batch {
+  return {
+    label: "Resize MIDI note",
+    commands: [{ kind: "resize_notes", payload: { clip: clipId, from: [note], len } }],
+  };
+}
+
+export function makeSetNoteVelocityCommand(
+  clipId: string,
+  note: MidiNote,
+  velocity: number,
+): Batch {
+  return {
+    label: "Set MIDI velocity",
+    commands: [
+      { kind: "set_note_velocity", payload: { clip: clipId, from: [note], velocity } },
+    ],
+  };
+}
+
 function fadeMs(fade: Fade | null, sampleRate: number): number {
   if (!fade || fade.len.type !== "samples") {
     return 0;
@@ -239,6 +284,154 @@ interface ClipInspectorProps {
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void;
+}
+
+interface PianoRollProps {
+  clip: ClipDetail;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+}
+
+function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
+  const content = clip.content.type === "midi" ? clip.content.value : null;
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  if (!content) {
+    return null;
+  }
+  const notes = content.notes;
+  const selected = notes[selectedIndex] ?? notes[0] ?? null;
+  const length = Math.max(
+    content.local_len,
+    ...notes.map((note) => note.start + note.len),
+    PIANO_ROLL_DEFAULT_LEN * 4,
+  );
+  const addNote = () => {
+    onApplyBatch(
+      makeAddNoteCommand(clip.clip_id, {
+        start: content.local_start,
+        len: PIANO_ROLL_DEFAULT_LEN,
+        key: 60,
+        velocity: 96,
+      }),
+    );
+  };
+
+  return (
+    <section className="piano-roll">
+      <div className="section-heading">
+        <div>
+          <h2>Piano Roll</h2>
+          <span>{notes.length} notes</span>
+        </div>
+        <button disabled={busy} onClick={addNote}>
+          Add Note
+        </button>
+      </div>
+      <div className="piano-grid" role="grid" aria-label="Piano roll notes">
+        {Array.from({ length: 25 }, (_, row) => 72 - row).map((key) => (
+          <div className="piano-key-row" key={key}>
+            <span>{key}</span>
+            <div>
+              {notes
+                .map((note, index) => ({ note, index }))
+                .filter(({ note }) => note.key === key)
+                .map(({ note, index }) => (
+                  <button
+                    key={`${note.start}-${note.len}-${note.key}-${note.velocity}-${index}`}
+                    className={`midi-note ${index === selectedIndex ? "selected" : ""}`}
+                    style={{
+                      left: `${(note.start / length) * 100}%`,
+                      width: `${Math.max((note.len / length) * 100, 1.5)}%`,
+                    }}
+                    disabled={busy}
+                    onClick={() => setSelectedIndex(index)}
+                    title={`key ${note.key} velocity ${note.velocity}`}
+                  />
+                ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="piano-controls">
+        <button
+          disabled={busy || !selected}
+          onClick={() =>
+            selected &&
+            onApplyBatch(
+              makeMoveNoteCommand(
+                clip.clip_id,
+                selected,
+                Math.max(0, selected.start - PIANO_ROLL_TICK_STEP),
+              ),
+            )
+          }
+        >
+          Left
+        </button>
+        <button
+          disabled={busy || !selected}
+          onClick={() =>
+            selected &&
+            onApplyBatch(
+              makeMoveNoteCommand(clip.clip_id, selected, selected.start + PIANO_ROLL_TICK_STEP),
+            )
+          }
+        >
+          Right
+        </button>
+        <button
+          disabled={busy || !selected}
+          onClick={() =>
+            selected &&
+            onApplyBatch(
+              makeResizeNoteCommand(
+                clip.clip_id,
+                selected,
+                Math.max(PIANO_ROLL_TICK_STEP, selected.len - PIANO_ROLL_TICK_STEP),
+              ),
+            )
+          }
+        >
+          Shorter
+        </button>
+        <button
+          disabled={busy || !selected}
+          onClick={() =>
+            selected &&
+            onApplyBatch(
+              makeResizeNoteCommand(clip.clip_id, selected, selected.len + PIANO_ROLL_TICK_STEP),
+            )
+          }
+        >
+          Longer
+        </button>
+        <label>
+          <span>Velocity</span>
+          <input
+            type="range"
+            min="1"
+            max="127"
+            step="1"
+            disabled={busy || !selected}
+            value={selected?.velocity ?? 1}
+            onChange={(event) =>
+              selected &&
+              onApplyBatch(
+                makeSetNoteVelocityCommand(clip.clip_id, selected, Number(event.target.value)),
+              )
+            }
+          />
+        </label>
+        <button
+          className="danger"
+          disabled={busy || !selected}
+          onClick={() => selected && onApplyBatch(makeDeleteNoteCommand(clip.clip_id, selected))}
+        >
+          Delete
+        </button>
+      </div>
+    </section>
+  );
 }
 
 function ClipInspector({
@@ -754,6 +947,15 @@ export default function App() {
           />
         )}
 
+        {selectedClip?.clip.content.type === "midi" && (
+          <PianoRoll
+            key={`piano-${selectedClip.clip.clip_id}-${ui.project.revision}`}
+            clip={selectedClip.clip}
+            busy={ui.busy}
+            onApplyBatch={(batch) => void applyBatch(batch)}
+          />
+        )}
+
         <section className="tracks">
           <div className="section-heading">
             <div>
@@ -778,6 +980,44 @@ export default function App() {
               }}
             >
               Add Track
+            </button>
+            <button
+              onClick={() => {
+                const track = crypto.randomUUID();
+                const clip = crypto.randomUUID();
+                void applyBatch({
+                  label: "Add MIDI track",
+                  commands: [
+                    {
+                      kind: "add_track",
+                      payload: {
+                        id: track,
+                        kind: "midi",
+                        name: `MIDI ${tracks.length + 1}`,
+                      },
+                    },
+                    {
+                      kind: "add_clip",
+                      payload: {
+                        track,
+                        clip,
+                        placement: { type: "musical", start: 0 },
+                        extent: { type: "musical", len: PIANO_ROLL_DEFAULT_LEN * 4 },
+                        content: {
+                          type: "midi",
+                          value: {
+                            notes: [],
+                            local_start: 0,
+                            local_len: PIANO_ROLL_DEFAULT_LEN * 4,
+                          },
+                        },
+                      },
+                    },
+                  ],
+                });
+              }}
+            >
+              Add MIDI
             </button>
           </div>
 

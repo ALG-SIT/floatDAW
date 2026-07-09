@@ -19,6 +19,7 @@ use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
 
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
+const MIDI_SYNTH_GAIN: f32 = 0.12;
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -111,17 +112,17 @@ impl GraphCompiler {
         media: &PlaybackMedia,
         generation: u64,
     ) -> Result<CompiledGraph, GraphCompileError> {
-        let any_solo = project
-            .tracks()
-            .iter()
-            .any(|track| track.kind() == TrackKind::Audio && track.solo());
+        let any_solo = project.tracks().iter().any(|track| {
+            matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
+        });
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
-        for track in project
-            .tracks()
-            .iter()
-            .filter(|track| matches!(track.kind(), TrackKind::Audio | TrackKind::Bus))
-        {
+        for track in project.tracks().iter().filter(|track| {
+            matches!(
+                track.kind(),
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+            )
+        }) {
             let mut processors = Vec::new();
             let enabled_effects = track
                 .chain()
@@ -411,57 +412,67 @@ impl GraphCompiler {
                 }
             }
             let mut clips = Vec::new();
+            let mut midi_notes = Vec::new();
             for clip in track.clips() {
-                let float_core::ClipContent::Audio(audio) = &clip.content else {
-                    continue;
-                };
-                if audio.stretch != StretchMode::None {
-                    return Err(GraphCompileError::UnsupportedStretch);
+                match &clip.content {
+                    float_core::ClipContent::Audio(audio) => {
+                        if audio.stretch != StretchMode::None {
+                            return Err(GraphCompileError::UnsupportedStretch);
+                        }
+                        let buffer = media
+                            .get(&audio.media_id)
+                            .ok_or(GraphCompileError::MissingMedia(audio.media_id))?;
+                        if buffer.sample_rate() != project.meta().sample_rate() {
+                            return Err(GraphCompileError::SampleRateMismatch {
+                                media: audio.media_id,
+                                expected: project.meta().sample_rate(),
+                                actual: buffer.sample_rate(),
+                            });
+                        }
+                        let timeline_start = clip
+                            .placement
+                            .resolve_to_sample(project.meta().tempo_map())
+                            .get();
+                        let timeline_len = resolve_extent_samples(
+                            clip.placement,
+                            clip.extent,
+                            project.meta().tempo_map(),
+                        )?;
+                        let source_start = usize::try_from(audio.source_start.get())
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        let source_len = usize::try_from(audio.source_len)
+                            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        let fade_in = resolve_fade_samples(
+                            clip.fades.fade_in,
+                            clip.placement,
+                            project.meta().tempo_map(),
+                        )?;
+                        let fade_out = resolve_fade_samples(
+                            clip.fades.fade_out,
+                            clip.placement,
+                            project.meta().tempo_map(),
+                        )?;
+                        clips.push(CompiledClip {
+                            timeline_start,
+                            timeline_len,
+                            source_start,
+                            source_len,
+                            buffer: buffer.clone(),
+                            channels: buffer.channels(),
+                            gain: db_to_gain(clip.gain.get()),
+                            fade_in,
+                            fade_out,
+                        });
+                    }
+                    float_core::ClipContent::Midi(midi) => {
+                        compile_midi_notes(
+                            clip.placement,
+                            midi,
+                            project.meta().tempo_map(),
+                            &mut midi_notes,
+                        )?;
+                    }
                 }
-                let buffer = media
-                    .get(&audio.media_id)
-                    .ok_or(GraphCompileError::MissingMedia(audio.media_id))?;
-                if buffer.sample_rate() != project.meta().sample_rate() {
-                    return Err(GraphCompileError::SampleRateMismatch {
-                        media: audio.media_id,
-                        expected: project.meta().sample_rate(),
-                        actual: buffer.sample_rate(),
-                    });
-                }
-                let timeline_start = clip
-                    .placement
-                    .resolve_to_sample(project.meta().tempo_map())
-                    .get();
-                let timeline_len = resolve_extent_samples(
-                    clip.placement,
-                    clip.extent,
-                    project.meta().tempo_map(),
-                )?;
-                let source_start = usize::try_from(audio.source_start.get())
-                    .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-                let source_len = usize::try_from(audio.source_len)
-                    .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-                let fade_in = resolve_fade_samples(
-                    clip.fades.fade_in,
-                    clip.placement,
-                    project.meta().tempo_map(),
-                )?;
-                let fade_out = resolve_fade_samples(
-                    clip.fades.fade_out,
-                    clip.placement,
-                    project.meta().tempo_map(),
-                )?;
-                clips.push(CompiledClip {
-                    timeline_start,
-                    timeline_len,
-                    source_start,
-                    source_len,
-                    buffer: buffer.clone(),
-                    channels: buffer.channels(),
-                    gain: db_to_gain(clip.gain.get()),
-                    fade_in,
-                    fade_out,
-                });
             }
             let chain_latency = hosted_chain.as_ref().map_or_else(
                 || {
@@ -477,6 +488,8 @@ impl GraphCompiler {
                 id: track.id(),
                 kind: track.kind(),
                 clips,
+                midi_notes,
+                sample_rate: project.meta().sample_rate(),
                 processors,
                 automation,
                 hosted_chain,
@@ -757,7 +770,7 @@ impl CompiledGraph {
             let mut left = 0.0;
             let mut right = 0.0;
             for track in &self.tracks {
-                if track.kind == TrackKind::Audio {
+                if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
                     if track.hosted_chain.is_some() {
                         track.render_hosted_input_sample(timeline_sample, frame_offset);
                     } else if track.has_sandbox_gain() {
@@ -873,6 +886,9 @@ impl CompiledGraph {
                     return;
                 }
             }
+            RtEvent::NoteOn { track, .. } | RtEvent::NoteOff { track, .. } => {
+                let _ = self.tracks.iter().find(|candidate| candidate.id == track);
+            }
         }
     }
 }
@@ -897,6 +913,8 @@ struct CompiledTrack {
     id: TrackId,
     kind: TrackKind,
     clips: Vec<CompiledClip>,
+    midi_notes: Vec<CompiledMidiNote>,
+    sample_rate: u32,
     processors: Vec<CompiledProcessor>,
     automation: Vec<CompiledAutomation>,
     hosted_chain: Option<RetainedClapChain>,
@@ -919,6 +937,14 @@ impl CompiledTrack {
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut track_left, &mut track_right);
+        }
+        for note in &self.midi_notes {
+            note.render_sample(
+                source_sample,
+                self.sample_rate,
+                &mut track_left,
+                &mut track_right,
+            );
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -951,6 +977,9 @@ impl CompiledTrack {
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
+        }
+        for note in &self.midi_notes {
+            note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -992,6 +1021,9 @@ impl CompiledTrack {
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
+        }
+        for note in &self.midi_notes {
+            note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -1251,6 +1283,39 @@ struct CompiledClip {
     fade_out: Option<CompiledFade>,
 }
 
+#[derive(Clone, Copy)]
+struct CompiledMidiNote {
+    start_sample: i64,
+    end_sample: i64,
+    key: u8,
+    velocity: u8,
+}
+
+impl CompiledMidiNote {
+    fn render_sample(
+        &self,
+        timeline_sample: i64,
+        sample_rate: u32,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
+        if timeline_sample < self.start_sample || timeline_sample >= self.end_sample {
+            return;
+        }
+        let relative = timeline_sample.saturating_sub(self.start_sample);
+        let duration = self.end_sample.saturating_sub(self.start_sample).max(1);
+        let frequency = 440.0_f64 * 2.0_f64.powf((f64::from(self.key) - 69.0) / 12.0);
+        let phase = std::f64::consts::TAU * frequency * (relative as f64 / f64::from(sample_rate));
+        let attack = (relative as f32 / 64.0).clamp(0.0, 1.0);
+        let release = ((duration - relative) as f32 / 64.0).clamp(0.0, 1.0);
+        let envelope = attack.min(release);
+        let amplitude = (f32::from(self.velocity) / 127.0) * MIDI_SYNTH_GAIN * envelope;
+        let sample = (phase.sin() as f32) * amplitude;
+        *left += sample;
+        *right += sample;
+    }
+}
+
 impl CompiledClip {
     fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
         let relative = timeline_sample.saturating_sub(self.timeline_start);
@@ -1336,6 +1401,46 @@ fn resolve_extent_samples(
                 .map_err(|_| GraphCompileError::InvalidTimelineRange)
         }
     }
+}
+
+fn compile_midi_notes(
+    placement: ClipPlacement,
+    midi: &float_core::MidiClipContent,
+    tempo_map: &float_core::TempoMap,
+    out: &mut Vec<CompiledMidiNote>,
+) -> Result<(), GraphCompileError> {
+    let clip_start_tick = match placement {
+        ClipPlacement::Musical { start } => start,
+        ClipPlacement::Absolute { start } => tempo_map.sample_to_beat(start),
+    };
+    for note in &midi.notes {
+        if note.velocity == 0 || note.len == BeatTick::ZERO {
+            continue;
+        }
+        let relative_start = note
+            .start
+            .get()
+            .checked_sub(midi.local_start.get())
+            .ok_or(GraphCompileError::InvalidTimelineRange)?;
+        let start_tick = clip_start_tick
+            .checked_add(relative_start)
+            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+        let end_tick = start_tick
+            .checked_add(note.len.get())
+            .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+        let start_sample = tempo_map.beat_to_sample(start_tick).get();
+        let end_sample = tempo_map.beat_to_sample(end_tick).get();
+        if end_sample > start_sample {
+            out.push(CompiledMidiNote {
+                start_sample,
+                end_sample,
+                key: note.key,
+                velocity: note.velocity,
+            });
+        }
+    }
+    out.sort_by_key(|note| (note.start_sample, note.key, note.end_sample));
+    Ok(())
 }
 
 fn resolve_fade_samples(

@@ -556,3 +556,74 @@ p {
   overflow-wrap: anywhere;
   user-select: all;
 }
+
+.piano-roll {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-top: 1px solid #263246;
+}
+
+.piano-grid {
+  display: grid;
+  border: 1px solid #2c384c;
+  background: #0c111a;
+  overflow: hidden;
+}
+
+.piano-key-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  min-height: 22px;
+  border-bottom: 1px solid #1b2534;
+}
+
+.piano-key-row:last-child {
+  border-bottom: 0;
+}
+
+.piano-key-row > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-right: 1px solid #2c384c;
+  color: #93a4bc;
+  background: #141c28;
+  font-size: 11px;
+}
+
+.piano-key-row > div {
+  position: relative;
+  min-width: 0;
+  background-image: linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 12.5% 100%;
+}
+
+.midi-note {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  min-width: 10px;
+  border: 1px solid #ffcf5a;
+  border-radius: 4px;
+  background: #f59f45;
+}
+
+.midi-note.selected {
+  border-color: #f8fafc;
+  background: #29c7ac;
+}
+
+.piano-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.piano-controls label {
+  display: grid;
+  grid-template-columns: auto 140px;
+  align-items: center;
+  gap: 8px;
+}

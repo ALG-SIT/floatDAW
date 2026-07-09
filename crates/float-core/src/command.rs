@@ -203,6 +203,14 @@ pub enum CommandKind {
     SetTempo,
     /// Add MIDI notes.
     AddNotes,
+    /// Delete MIDI notes by exact note value.
+    DeleteNotes,
+    /// Move MIDI notes by exact note value.
+    MoveNotes,
+    /// Resize MIDI notes by exact note value.
+    ResizeNotes,
+    /// Change MIDI note velocity by exact note value.
+    SetNoteVelocity,
     /// Insert an effect.
     InsertEffect,
     /// Change an effect parameter.
@@ -246,6 +254,10 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::DeleteClip,
     CommandKind::SetTempo,
     CommandKind::AddNotes,
+    CommandKind::DeleteNotes,
+    CommandKind::MoveNotes,
+    CommandKind::ResizeNotes,
+    CommandKind::SetNoteVelocity,
     CommandKind::InsertEffect,
     CommandKind::SetEffectParam,
     CommandKind::SetEffectEnabled,
@@ -317,10 +329,7 @@ impl CommandCapability {
 
 /// v3 §3.3: returns the current command capability for one command kind.
 pub fn command_capability(kind: CommandKind) -> CommandCapability {
-    let availability = match kind {
-        CommandKind::AddNotes => CommandAvailability::Planned { phase: 4 },
-        _ => CommandAvailability::Available,
-    };
+    let availability = CommandAvailability::Available;
     let permission_class = match kind {
         CommandKind::DeleteTrack
         | CommandKind::DeleteClip
@@ -508,6 +517,48 @@ pub struct AddNotes {
     pub notes: Vec<Note>,
 }
 
+/// Phase 4: delete MIDI notes by exact value match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteNotes {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Notes to remove. Each value removes one matching note.
+    pub notes: Vec<Note>,
+}
+
+/// Phase 4: move MIDI notes by exact value match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveNotes {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Notes to replace.
+    pub from: Vec<Note>,
+    /// Replacement note-on position.
+    pub start: BeatTick,
+}
+
+/// Phase 4: resize MIDI notes by exact value match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ResizeNotes {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Notes to replace.
+    pub from: Vec<Note>,
+    /// Replacement duration.
+    pub len: BeatTick,
+}
+
+/// Phase 4: change MIDI velocity by exact value match.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetNoteVelocity {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Notes to replace.
+    pub from: Vec<Note>,
+    /// Replacement velocity.
+    pub velocity: u8,
+}
+
 /// v2 §3.2: planned effect insertion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InsertEffect {
@@ -668,6 +719,14 @@ pub enum Command {
     SetTempo(SetTempo),
     /// Planned MIDI note edit.
     AddNotes(AddNotes),
+    /// Delete MIDI notes.
+    DeleteNotes(DeleteNotes),
+    /// Move MIDI notes.
+    MoveNotes(MoveNotes),
+    /// Resize MIDI notes.
+    ResizeNotes(ResizeNotes),
+    /// Set MIDI note velocity.
+    SetNoteVelocity(SetNoteVelocity),
     /// Planned effect insertion.
     InsertEffect(InsertEffect),
     /// Planned effect parameter edit.
@@ -712,6 +771,11 @@ enum PublishedCommandSchema {
     SetClipTimebase(SetClipTimebase),
     DeleteClip(DeleteClip),
     SetTempo(SetTempo),
+    AddNotes(AddNotes),
+    DeleteNotes(DeleteNotes),
+    MoveNotes(MoveNotes),
+    ResizeNotes(ResizeNotes),
+    SetNoteVelocity(SetNoteVelocity),
     InsertEffect(InsertEffect),
     SetEffectParam(SetEffectParam),
     SetEffectEnabled(SetEffectEnabled),
@@ -831,6 +895,8 @@ pub enum DiffValue {
     Tempo(f64),
     /// Clip placement.
     Placement(ClipPlacement),
+    /// Complete MIDI note list for one clip.
+    Notes(Vec<Note>),
     /// Full effect instance state.
     Effect(EffectInstance),
     /// One effect parameter value.
@@ -989,6 +1055,10 @@ impl_command!(SetClipTimebase, SetClipTimebase, SetClipTimebase);
 impl_command!(DeleteClip, DeleteClip, DeleteClip);
 impl_command!(SetTempo, SetTempo, SetTempo);
 impl_command!(AddNotes, AddNotes, AddNotes);
+impl_command!(DeleteNotes, DeleteNotes, DeleteNotes);
+impl_command!(MoveNotes, MoveNotes, MoveNotes);
+impl_command!(ResizeNotes, ResizeNotes, ResizeNotes);
+impl_command!(SetNoteVelocity, SetNoteVelocity, SetNoteVelocity);
 impl_command!(InsertEffect, InsertEffect, InsertEffect);
 impl_command!(SetEffectParam, SetEffectParam, SetEffectParam);
 impl_command!(SetEffectEnabled, SetEffectEnabled, SetEffectEnabled);
@@ -1126,6 +1196,33 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .clip_mut(command.clip)
                 .ok_or(CommandError::ClipNotFound(command.clip))?;
             set_clip_timebase(clip, command.timebase, &tempo_map);
+        }
+        Command::AddNotes(command) => {
+            midi_content_mut(project, command.clip)?
+                .notes
+                .extend(command.notes.iter().copied());
+            sort_notes(midi_content_mut(project, command.clip)?);
+        }
+        Command::DeleteNotes(command) => {
+            replace_notes(project, command.clip, &command.notes, |_| None)?;
+        }
+        Command::MoveNotes(command) => {
+            replace_notes(project, command.clip, &command.from, |mut note| {
+                note.start = command.start;
+                Some(note)
+            })?;
+        }
+        Command::ResizeNotes(command) => {
+            replace_notes(project, command.clip, &command.from, |mut note| {
+                note.len = command.len;
+                Some(note)
+            })?;
+        }
+        Command::SetNoteVelocity(command) => {
+            replace_notes(project, command.clip, &command.from, |mut note| {
+                note.velocity = command.velocity;
+                Some(note)
+            })?;
         }
         Command::DeleteClip(command) => {
             let (track_id, _) = project
@@ -1294,7 +1391,6 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .ok_or(CommandError::CreativeIntentNotFound(command.intent))?
                 .set_vector(command.vector.clone());
         }
-        Command::AddNotes(_) => unreachable!("availability rejects Phase 4 command"),
     }
     project.validate()?;
     Ok(())
@@ -1349,6 +1445,24 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 at.validate()?;
             }
         }
+        Command::AddNotes(command) => {
+            validate_notes(&command.notes)?;
+        }
+        Command::DeleteNotes(command) => {
+            validate_notes(&command.notes)?;
+        }
+        Command::MoveNotes(command) => {
+            validate_notes(&command.from)?;
+            command.start.validate()?;
+        }
+        Command::ResizeNotes(command) => {
+            validate_notes(&command.from)?;
+            command.len.validate()?;
+        }
+        Command::SetNoteVelocity(command) => {
+            validate_notes(&command.from)?;
+            validate_velocity(command.velocity)?;
+        }
         Command::InsertEffect(command) => {
             require_non_empty("plugin id", &command.plugin_id)?;
             parse_plugin_id(&command.plugin_id)?;
@@ -1397,7 +1511,6 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         | Command::MoveClip(_)
         | Command::SetClipTimebase(_)
         | Command::DeleteClip(_)
-        | Command::AddNotes(_)
         | Command::SetEffectEnabled(_)
         | Command::RemoveSend(_) => {}
         Command::UpsertSend(command) => {
@@ -1530,6 +1643,25 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteClip(command) => {
             require_clip(project, command.clip)?;
         }
+        Command::AddNotes(command) => {
+            midi_content(project, command.clip)?;
+            validate_notes(&command.notes)?;
+        }
+        Command::DeleteNotes(command) => {
+            ensure_notes_exist(project, command.clip, &command.notes)?;
+        }
+        Command::MoveNotes(command) => {
+            ensure_notes_exist(project, command.clip, &command.from)?;
+            command.start.validate()?;
+        }
+        Command::ResizeNotes(command) => {
+            ensure_notes_exist(project, command.clip, &command.from)?;
+            command.len.validate()?;
+        }
+        Command::SetNoteVelocity(command) => {
+            ensure_notes_exist(project, command.clip, &command.from)?;
+            validate_velocity(command.velocity)?;
+        }
         Command::InsertEffect(command) => {
             let track = require_track(project, command.track)?;
             if command.at > track.chain().len() {
@@ -1586,7 +1718,6 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 .creative_intent(command.intent)
                 .ok_or(CommandError::CreativeIntentNotFound(command.intent))?;
         }
-        Command::AddNotes(_) => {}
     }
     Ok(())
 }
@@ -1608,6 +1739,10 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::DeleteClip(_) => CommandKind::DeleteClip,
         Command::SetTempo(_) => CommandKind::SetTempo,
         Command::AddNotes(_) => CommandKind::AddNotes,
+        Command::DeleteNotes(_) => CommandKind::DeleteNotes,
+        Command::MoveNotes(_) => CommandKind::MoveNotes,
+        Command::ResizeNotes(_) => CommandKind::ResizeNotes,
+        Command::SetNoteVelocity(_) => CommandKind::SetNoteVelocity,
         Command::InsertEffect(_) => CommandKind::InsertEffect,
         Command::SetEffectParam(_) => CommandKind::SetEffectParam,
         Command::SetEffectEnabled(_) => CommandKind::SetEffectEnabled,
@@ -1771,6 +1906,11 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             after: None,
             quantize_error_samples: None,
         },
+        Command::AddNotes(command) => midi_note_change(project, &after, command.clip),
+        Command::DeleteNotes(command) => midi_note_change(project, &after, command.clip),
+        Command::MoveNotes(command) => midi_note_change(project, &after, command.clip),
+        Command::ResizeNotes(command) => midi_note_change(project, &after, command.clip),
+        Command::SetNoteVelocity(command) => midi_note_change(project, &after, command.clip),
         Command::InsertEffect(command) => DiffChange {
             target: DiffTarget::Effect(command.instance),
             operation: DiffOperation::Add,
@@ -1907,6 +2047,109 @@ fn require_media(project: &Project, id: MediaId) -> Result<(), CommandError> {
         Ok(())
     } else {
         Err(CommandError::MediaNotFound(id))
+    }
+}
+
+fn midi_content(project: &Project, id: ClipId) -> Result<&MidiClipContent, CommandError> {
+    let (track, clip) = require_clip(project, id)?;
+    match &clip.content {
+        ClipContent::Midi(midi) => Ok(midi),
+        _ => Err(CommandError::IncompatibleTrack {
+            track,
+            kind: TrackKind::Audio,
+        }),
+    }
+}
+
+fn midi_content_mut(
+    project: &mut Project,
+    id: ClipId,
+) -> Result<&mut MidiClipContent, CommandError> {
+    let (track, clip) = project.clip_mut(id).ok_or(CommandError::ClipNotFound(id))?;
+    match &mut clip.content {
+        ClipContent::Midi(midi) => Ok(midi),
+        _ => Err(CommandError::IncompatibleTrack {
+            track,
+            kind: TrackKind::Audio,
+        }),
+    }
+}
+
+fn validate_notes(notes: &[Note]) -> Result<(), CommandError> {
+    for note in notes {
+        note.start.validate()?;
+        note.len.validate()?;
+        validate_velocity(note.velocity)?;
+    }
+    Ok(())
+}
+
+fn validate_velocity(velocity: u8) -> Result<(), CommandError> {
+    if velocity == 0 {
+        return Err(ClipModelError::NegativeDuration {
+            field: "midi velocity",
+            value: 0,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn ensure_notes_exist(
+    project: &Project,
+    clip: ClipId,
+    requested: &[Note],
+) -> Result<(), CommandError> {
+    validate_notes(requested)?;
+    let mut remaining = midi_content(project, clip)?.notes.clone();
+    for note in requested {
+        let Some(index) = remaining.iter().position(|candidate| candidate == note) else {
+            return Err(CommandError::ClipNotFound(clip));
+        };
+        remaining.remove(index);
+    }
+    Ok(())
+}
+
+fn replace_notes(
+    project: &mut Project,
+    clip: ClipId,
+    requested: &[Note],
+    mut replacement: impl FnMut(Note) -> Option<Note>,
+) -> Result<(), CommandError> {
+    ensure_notes_exist(project, clip, requested)?;
+    let midi = midi_content_mut(project, clip)?;
+    for note in requested {
+        let index = midi
+            .notes
+            .iter()
+            .position(|candidate| candidate == note)
+            .ok_or(CommandError::ClipNotFound(clip))?;
+        let original = midi.notes.remove(index);
+        if let Some(note) = replacement(original) {
+            midi.notes.push(note);
+        }
+    }
+    sort_notes(midi);
+    Ok(())
+}
+
+fn sort_notes(midi: &mut MidiClipContent) {
+    midi.notes
+        .sort_by_key(|note| (note.start.get(), note.key, note.len.get(), note.velocity));
+}
+
+fn midi_note_change(project: &Project, after: &Project, clip: ClipId) -> DiffChange {
+    DiffChange {
+        target: DiffTarget::Clip(clip),
+        operation: DiffOperation::Set,
+        before: midi_content(project, clip)
+            .ok()
+            .map(|midi| DiffValue::Notes(midi.notes.clone())),
+        after: midi_content(after, clip)
+            .ok()
+            .map(|midi| DiffValue::Notes(midi.notes.clone())),
+        quantize_error_samples: None,
     }
 }
 

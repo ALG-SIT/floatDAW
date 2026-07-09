@@ -193,7 +193,7 @@ export default function Timeline({
         const track = currentTracks[ti];
         for (const clip of track.clips) {
           if (clip.content.type !== "audio") continue;
-          const mediaId = clip.content.media_id;
+          const mediaId = clip.content.value.media_id;
           if (peaksRef.current.has(mediaId)) continue;
           if (pendingPeaksRef.current.has(mediaId)) continue;
           const px = clipToPixels(clip, ti, vp);
@@ -204,7 +204,7 @@ export default function Timeline({
             mediaId,
             channel: 0,
             startFrame: 0,
-            endFrame: clip.content.source_len,
+            endFrame: clip.content.value.source_len,
             bins,
           }).then((buf) => {
             pendingPeaksRef.current.delete(mediaId);

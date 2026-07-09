@@ -243,11 +243,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v3_capabilities_publish_embedding_analysis() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v3");
+fn schema_v4_capabilities_publish_embedding_analysis() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v4");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 3);
-    assert_eq!(capabilities.command_schema_version, 3);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 4);
+    assert_eq!(capabilities.command_schema_version, 4);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -396,11 +396,14 @@ fn execute_safe_commits_but_propose_only_rejects_direct_execution() {
 }
 
 #[test]
-fn phase3_commands_are_published_and_future_commands_stay_hidden() {
+fn phase4_midi_commands_are_published() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-planned");
-    let schema_error = api.get_command_schema(CommandKind::AddNotes).unwrap_err();
-    assert_eq!(schema_error.code(), ToolErrorCode::NotAvailable);
 
+    assert!(api.get_command_schema(CommandKind::AddNotes).is_ok());
+    assert!(api.get_command_schema(CommandKind::DeleteNotes).is_ok());
+    assert!(api.get_command_schema(CommandKind::MoveNotes).is_ok());
+    assert!(api.get_command_schema(CommandKind::ResizeNotes).is_ok());
+    assert!(api.get_command_schema(CommandKind::SetNoteVelocity).is_ok());
     assert!(api.get_command_schema(CommandKind::InsertEffect).is_ok());
     assert!(
         api.get_command_schema(CommandKind::AddAutomationPoint)

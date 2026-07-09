@@ -143,7 +143,7 @@ export class WebGL2Renderer implements TimelineRenderer {
 
         // Waveform peaks
         if (clip.content.type === "audio") {
-          const mediaId = clip.content.media_id;
+          const mediaId = clip.content.value.media_id;
           const peak = this.peaks.get(mediaId) ?? _peaksMap.get(mediaId);
           if (peak && peak.bins > 0 && px.w > 1) {
             this.drawPeaks(peak, px.x, cy + 1, px.w, px.h - 2, vp);

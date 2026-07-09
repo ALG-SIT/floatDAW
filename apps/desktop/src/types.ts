@@ -64,12 +64,27 @@ export interface ClipFades {
 export type ClipContent =
   | {
       type: "audio";
-      media_id: string;
-      source_offset: number;
-      source_len: number;
-      stretch_mode: string;
+      value: {
+        media_id: string;
+        source_start: number;
+        source_len: number;
+        stretch: string;
+      };
     }
-  | { type: "midi" };
+  | { type: "midi"; value: MidiClipContent };
+
+export interface MidiNote {
+  start: number;
+  len: number;
+  key: number;
+  velocity: number;
+}
+
+export interface MidiClipContent {
+  notes: MidiNote[];
+  local_start: number;
+  local_len: number;
+}
 
 export interface ClipDetail {
   clip_id: string;
@@ -293,7 +308,17 @@ export interface Batch {
 export type Command =
   | {
       kind: "add_track";
-      payload: { id: string; kind: "audio"; name: string };
+      payload: { id: string; kind: "audio" | "midi"; name: string };
+    }
+  | {
+      kind: "add_clip";
+      payload: {
+        track: string;
+        clip: string;
+        placement: ClipPlacement;
+        extent: ClipExtent;
+        content: ClipContent;
+      };
     }
   | {
       kind: "delete_track";
@@ -350,6 +375,26 @@ export type Command =
       kind: "set_tempo";
       // Phase 1 supports constant tempo only (at must be null)
       payload: { bpm: number; at: null };
+    }
+  | {
+      kind: "add_notes";
+      payload: { clip: string; notes: MidiNote[] };
+    }
+  | {
+      kind: "delete_notes";
+      payload: { clip: string; notes: MidiNote[] };
+    }
+  | {
+      kind: "move_notes";
+      payload: { clip: string; from: MidiNote[]; start: number };
+    }
+  | {
+      kind: "resize_notes";
+      payload: { clip: string; from: MidiNote[]; len: number };
+    }
+  | {
+      kind: "set_note_velocity";
+      payload: { clip: string; from: MidiNote[]; velocity: number };
     }
   | {
       kind: "insert_effect";

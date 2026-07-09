@@ -101,6 +101,22 @@ pub enum RtEvent {
         /// Touch, latch, or suspend behavior.
         write: AutomationWrite,
     },
+    /// MIDI note-on at a block-local sample.
+    NoteOn {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// MIDI key number.
+        key: u8,
+        /// MIDI note-on velocity.
+        velocity: u8,
+    },
+    /// MIDI note-off at a block-local sample.
+    NoteOff {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// MIDI key number.
+        key: u8,
+    },
 }
 
 /// v3.3 §4 event already converted to a callback-local offset.
@@ -201,10 +217,17 @@ impl RtEventSender {
                 return Err(EventQueueError::InvalidPluginValue { value });
             }
             RtEvent::SetPluginParam { .. } => {}
+            RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => {}
         }
         match self.producer.push(event) {
             Ok(()) => Ok(()),
             Err(PushError::Full(event)) => {
+                if matches!(
+                    event.event,
+                    RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. }
+                ) {
+                    return Err(EventQueueError::OverflowMailboxesExhausted);
+                }
                 publish_overflow(&self.overflow, event)?;
                 self.overflow_generation.fetch_add(1, Ordering::Release);
                 Ok(())
@@ -370,6 +393,7 @@ impl LatestSetParamSlot {
         let (value, write) = match event.event {
             RtEvent::SetParam { value, .. } => (value, 0),
             RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
+            RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => return,
         };
         self.sequence.fetch_add(1, Ordering::AcqRel);
         self.sample_offset
@@ -434,27 +458,28 @@ struct OverflowKey {
     parameter: u64,
 }
 
-fn overflow_key(event: BlockEvent) -> OverflowKey {
+fn overflow_key(event: BlockEvent) -> Option<OverflowKey> {
     match event.event {
         RtEvent::SetParam {
             track, parameter, ..
-        } => OverflowKey {
+        } => Some(OverflowKey {
             target: track.as_uuid().as_u128(),
             event_kind: 0,
             parameter: match parameter {
                 RtTrackParameter::GainDb => 0,
                 RtTrackParameter::Pan => 1,
             },
-        },
+        }),
         RtEvent::SetPluginParam {
             instance,
             parameter,
             ..
-        } => OverflowKey {
+        } => Some(OverflowKey {
             target: instance.as_uuid().as_u128(),
             event_kind: 1,
             parameter: plugin_parameter_code(parameter),
-        },
+        }),
+        RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => None,
     }
 }
 
@@ -462,7 +487,9 @@ fn publish_overflow(
     mailboxes: &[LatestSetParamSlot],
     event: BlockEvent,
 ) -> Result<(), EventQueueError> {
-    let key = overflow_key(event);
+    let Some(key) = overflow_key(event) else {
+        return Err(EventQueueError::OverflowMailboxesExhausted);
+    };
     if let Some(mailbox) = mailboxes.iter().find(|mailbox| mailbox.matches(key)) {
         mailbox.publish(event);
         return Ok(());

@@ -8,6 +8,11 @@ import {
   MAX_PREVIEW_CACHE_BYTES,
   MAX_PREVIEW_CACHE_ENTRIES,
   makeSetEffectParamCommand,
+  makeAddNoteCommand,
+  makeDeleteNoteCommand,
+  makeMoveNoteCommand,
+  makeResizeNoteCommand,
+  makeSetNoteVelocityCommand,
   metadataForEffect,
   PluginHealthIndicator,
   proposalBranchKey,
@@ -226,6 +231,34 @@ describe("VST3 parameter editor helpers", () => {
           },
         },
       ],
+    });
+  });
+});
+
+describe("piano roll command helpers", () => {
+  const note = { start: 0, len: 480_000, key: 60, velocity: 96 };
+  const clip = "00000000-0000-0000-0000-000000000123";
+
+  it("creates MIDI note edit batches for the shared CommandBus path", () => {
+    expect(makeAddNoteCommand(clip, note).commands[0]).toEqual({
+      kind: "add_notes",
+      payload: { clip, notes: [note] },
+    });
+    expect(makeDeleteNoteCommand(clip, note).commands[0]).toEqual({
+      kind: "delete_notes",
+      payload: { clip, notes: [note] },
+    });
+    expect(makeMoveNoteCommand(clip, note, 240_000).commands[0]).toEqual({
+      kind: "move_notes",
+      payload: { clip, from: [note], start: 240_000 },
+    });
+    expect(makeResizeNoteCommand(clip, note, 960_000).commands[0]).toEqual({
+      kind: "resize_notes",
+      payload: { clip, from: [note], len: 960_000 },
+    });
+    expect(makeSetNoteVelocityCommand(clip, note, 80).commands[0]).toEqual({
+      kind: "set_note_velocity",
+      payload: { clip, from: [note], velocity: 80 },
     });
   });
 });
