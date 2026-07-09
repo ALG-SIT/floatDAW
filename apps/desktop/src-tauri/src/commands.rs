@@ -1,7 +1,7 @@
 use float_core::{Batch, MediaId};
 use float_tools::{
     CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
-    RejectDraftResult, SampleRange, TransportStateView,
+    ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
 };
 use serde::Serialize;
 use tauri::State;
@@ -179,6 +179,20 @@ pub fn compare_preview(
 #[tauri::command]
 pub fn clean_drafts(state: State<'_, DesktopRuntime>) -> Result<usize, String> {
     state.facade.clean_drafts().map_err(error_string)
+}
+
+#[tauri::command]
+pub fn refine_draft(
+    state: State<'_, DesktopRuntime>,
+    parent_draft_id: Uuid,
+    routing: float_core::RefineRouting,
+    batch_delta: Batch,
+    rationale_ref: Option<String>,
+) -> Result<ProposalResult, String> {
+    state
+        .facade
+        .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)
+        .map_err(error_string)
 }
 
 #[tauri::command]

@@ -111,7 +111,7 @@ fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
     let track = TrackId::from_uuid(Uuid::new_v4());
 
     let proposal = client
-        .propose_commands(add_track_batch(track, "MCP proposed track"))
+        .propose_commands(add_track_batch(track, "MCP proposed track"), None)
         .unwrap();
     assert_eq!(facade.list_drafts().unwrap().len(), 1);
 

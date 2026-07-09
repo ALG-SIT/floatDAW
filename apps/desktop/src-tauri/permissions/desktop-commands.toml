@@ -114,3 +114,8 @@ commands.allow = ["list_http_grants"]
 identifier = "allow-revoke-http-grant"
 description = "Allows the trusted desktop UI to revoke one loopback MCP HTTP grant."
 commands.allow = ["revoke_http_grant"]
+
+[[permission]]
+identifier = "allow-refine-draft"
+description = "Allows the main editor to refine a proposal."
+commands.allow = ["refine_draft"]

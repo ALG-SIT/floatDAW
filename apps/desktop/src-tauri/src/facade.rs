@@ -13,8 +13,8 @@ use float_media::MediaImportService;
 use float_media::MissingFileResolution;
 use float_tools::{
     CommitView, ComparePreviewResult, DiffSummary, DraftView, HistoryEntryView, ParameterMetadata,
-    PreviewResult, ProjectOverview, RejectDraftResult, SampleRange, ToolApi, ToolError,
-    TrackDetail, TransportStateView,
+    PreviewResult, ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, ToolApi,
+    ToolError, TrackDetail, TransportStateView,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -483,7 +483,20 @@ impl DesktopFacade {
 
     /// Removes retained rejected and expired drafts.
     pub fn clean_drafts(&self) -> Result<usize, DesktopError> {
-        Ok(self.tool_api.draft_store().clean_inactive()?)
+        Ok(self.tool_api.clean_inactive_drafts()?)
+    }
+
+    /// Refines an existing draft with parent linkage and routing validation.
+    pub fn refine_draft(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
+    ) -> Result<ProposalResult, DesktopError> {
+        Ok(self
+            .tool_api
+            .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)?)
     }
 
     /// Returns stable editable parameter metadata.

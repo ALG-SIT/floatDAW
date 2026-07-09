@@ -264,7 +264,7 @@ fn creative_intents_round_trip_through_project_json() {
         },
         None,
         vec![PreferenceEvent {
-            action: PreferenceAction::Refined,
+            action: PreferenceAction::Refined(float_core::RefineRouting::Replace),
             timestamp_ms: 11,
             note: Some("kept as derived cache".to_owned()),
         }],

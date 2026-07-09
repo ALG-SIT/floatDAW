@@ -7,6 +7,7 @@
 mod autosave;
 mod gc;
 mod history_log;
+mod journal;
 mod platform;
 mod schema;
 mod session;
@@ -27,6 +28,10 @@ pub use gc::{DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, read_gc_led
 pub use history_log::{
     HISTORY_LOG, HistoryActorLog, HistoryLogRecord, ReadHistoryLog, append_history_record,
     read_history_log, repair_history_log,
+};
+pub use journal::{
+    JournalRecord, REFINE_JOURNAL, REFINE_JOURNAL_SCHEMA_VERSION, ReadJournalLog,
+    append_journal_record, read_journal_log, repair_journal_log,
 };
 pub use schema::{LoadedProject, ProjectEnvelope, SCHEMA_VERSION, SchemaError};
 pub use session::{SessionGuard, SessionState, inspect_session};

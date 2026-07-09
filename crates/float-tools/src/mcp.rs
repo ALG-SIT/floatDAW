@@ -51,11 +51,27 @@ pub trait ToolApiBackend: Send + Sync {
     /// Returns editable parameter metadata.
     fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>>;
     /// Returns Fx proposal grounding data.
-    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext>;
+    fn get_fx_proposal_context(
+        &self,
+        scope: IntentScope,
+        parent_draft_id: Option<Uuid>,
+    ) -> ToolResult<FxProposalContext>;
     /// Creates an Fx proposal and measured comparison.
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult>;
     /// Creates an uncommitted proposal.
-    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult>;
+    fn propose_commands(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+    ) -> ToolResult<ProposalResult>;
+    /// Refines an existing draft.
+    fn refine_draft(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
+    ) -> ToolResult<ProposalResult>;
     /// Executes a policy-allowed batch.
     fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView>;
     /// Adopts a connection-owned proposal when policy allows.
@@ -119,16 +135,34 @@ impl ToolApiBackend for ToolApi {
         ToolApi::get_parameter_metadata(self)
     }
 
-    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
-        ToolApi::get_fx_proposal_context(self, scope)
+    fn get_fx_proposal_context(
+        &self,
+        scope: IntentScope,
+        parent_draft_id: Option<Uuid>,
+    ) -> ToolResult<FxProposalContext> {
+        ToolApi::get_fx_proposal_context(self, scope, parent_draft_id)
     }
 
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
         ToolApi::propose_fx_chain(self, request)
     }
 
-    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
-        ToolApi::propose_commands(self, batch)
+    fn propose_commands(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+    ) -> ToolResult<ProposalResult> {
+        ToolApi::propose_commands(self, batch, intent_ref)
+    }
+
+    fn refine_draft(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
+    ) -> ToolResult<ProposalResult> {
+        ToolApi::refine_draft(self, parent_draft_id, routing, batch_delta, rationale_ref)
     }
 
     fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
@@ -213,6 +247,16 @@ pub struct BatchInput {
     pub batch: Batch,
 }
 
+/// Input for propose_commands tool.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct ProposeCommandsInput {
+    /// Transactional labeled command batch.
+    pub batch: Batch,
+    /// Associated creative intent reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_ref: Option<float_core::CreativeIntentId>,
+}
+
 /// Input for draft adoption and rejection tools.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct DraftInput {
@@ -239,6 +283,9 @@ pub struct CommandSchemaInput {
 pub struct FxProposalContextInput {
     /// Project, track, or section scope.
     pub scope: IntentScope,
+    /// Optional parent draft identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_draft_id: Option<Uuid>,
 }
 
 /// Input for Fx-chain proposal.
@@ -246,6 +293,20 @@ pub struct FxProposalContextInput {
 pub struct FxChainProposalInput {
     /// Effect-only proposal request.
     pub request: FxChainProposal,
+}
+
+/// Input for refine_draft tool.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct RefineDraftInput {
+    /// Opaque parent proposal identifier to refine.
+    pub parent_draft_id: Uuid,
+    /// Refinement routing type.
+    pub routing: float_core::RefineRouting,
+    /// Labeled command batch representing the refinement delta.
+    pub batch_delta: Batch,
+    /// Optional natural language rationale reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rationale_ref: Option<String>,
 }
 
 /// Input for DSP analysis.
@@ -404,7 +465,11 @@ impl FloatMcpServer {
         &self,
         input: Parameters<FxProposalContextInput>,
     ) -> Json<ToolResponse<FxProposalContext>> {
-        Json(self.api.get_fx_proposal_context(input.0.scope).into())
+        Json(
+            self.api
+                .get_fx_proposal_context(input.0.scope, input.0.parent_draft_id)
+                .into(),
+        )
     }
 
     /// Creates an effect-only draft and immediately compares preview measurements.
@@ -426,9 +491,34 @@ impl FloatMcpServer {
     )]
     async fn propose_commands(
         &self,
-        input: Parameters<BatchInput>,
+        input: Parameters<ProposeCommandsInput>,
     ) -> Json<ToolResponse<ProposalResult>> {
-        Json(self.api.propose_commands(input.0.batch).into())
+        Json(
+            self.api
+                .propose_commands(input.0.batch, input.0.intent_ref)
+                .into(),
+        )
+    }
+
+    /// Refines an existing draft with parent linkage, explicit routing, and validation.
+    #[tool(
+        name = "refine_draft",
+        description = "Refine an existing draft with parent linkage, explicit routing (adjust, extend, replace), and core validation."
+    )]
+    async fn refine_draft(
+        &self,
+        input: Parameters<RefineDraftInput>,
+    ) -> Json<ToolResponse<ProposalResult>> {
+        Json(
+            self.api
+                .refine_draft(
+                    input.0.parent_draft_id,
+                    input.0.routing,
+                    input.0.batch_delta,
+                    input.0.rationale_ref,
+                )
+                .into(),
+        )
     }
 
     /// Immediately commits a safe batch when policy allows.

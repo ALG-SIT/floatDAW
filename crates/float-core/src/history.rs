@@ -90,6 +90,21 @@ pub enum UndoStrategy {
     },
 }
 
+/// Phase 3.5: summary of the refinement lineage that led to a committed entry.
+#[derive(
+    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct LineageSummary {
+    /// Number of refinement iterations performed before adoption.
+    pub refine_count: u32,
+    /// Ordered routing path (e.g. adjust, extend).
+    pub routing_path: Vec<crate::RefineRouting>,
+    /// Accumulated count of rejected/abandoned drafts in this sequence.
+    pub rejected_abandoned_count: u32,
+    /// Reference to the intent this lineage responded to.
+    pub intent_ref: Option<crate::CreativeIntentId>,
+}
+
 /// v3 §3.4: one committed human or AI editing transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryEntry {
@@ -100,10 +115,12 @@ pub struct HistoryEntry {
     structured_diff: StructuredDiff,
     undo_strategy: UndoStrategy,
     timestamp: Timestamp,
+    lineage: Option<LineageSummary>,
 }
 
 impl HistoryEntry {
     /// Constructs one CommandBus-owned history entry.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: HistoryEntryId,
         actor: Actor,
@@ -112,6 +129,7 @@ impl HistoryEntry {
         structured_diff: StructuredDiff,
         undo_strategy: UndoStrategy,
         timestamp: Timestamp,
+        lineage: Option<LineageSummary>,
     ) -> Self {
         Self {
             id,
@@ -121,6 +139,7 @@ impl HistoryEntry {
             structured_diff,
             undo_strategy,
             timestamp,
+            lineage,
         }
     }
 
@@ -157,5 +176,10 @@ impl HistoryEntry {
     /// Returns the externally supplied timestamp.
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
+    }
+
+    /// Returns the refinement lineage summary, if present.
+    pub const fn lineage(&self) -> Option<&LineageSummary> {
+        self.lineage.as_ref()
     }
 }

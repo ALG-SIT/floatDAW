@@ -99,12 +99,20 @@ enum BridgeRequest {
     GetParameterMetadata,
     GetFxProposalContext {
         scope: IntentScope,
+        parent_draft_id: Option<Uuid>,
     },
     ProposeFxChain {
         request: FxChainProposal,
     },
     ProposeCommands {
         batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+    },
+    RefineDraft {
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
     },
     ExecuteCommands {
         batch: Batch,
@@ -283,16 +291,42 @@ impl ToolApiBackend for BridgeClient {
         self.call(BridgeRequest::GetParameterMetadata)
     }
 
-    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
-        self.call(BridgeRequest::GetFxProposalContext { scope })
+    fn get_fx_proposal_context(
+        &self,
+        scope: IntentScope,
+        parent_draft_id: Option<Uuid>,
+    ) -> ToolResult<FxProposalContext> {
+        self.call(BridgeRequest::GetFxProposalContext {
+            scope,
+            parent_draft_id,
+        })
     }
 
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
         self.call(BridgeRequest::ProposeFxChain { request })
     }
 
-    fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
-        self.call(BridgeRequest::ProposeCommands { batch })
+    fn propose_commands(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+    ) -> ToolResult<ProposalResult> {
+        self.call(BridgeRequest::ProposeCommands { batch, intent_ref })
+    }
+
+    fn refine_draft(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
+    ) -> ToolResult<ProposalResult> {
+        self.call(BridgeRequest::RefineDraft {
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+        })
     }
 
     fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
@@ -598,15 +632,27 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
         BridgeRequest::GetParameterMetadata => {
             BridgeReply::from_result(api.get_parameter_metadata())
         }
-        BridgeRequest::GetFxProposalContext { scope } => {
-            BridgeReply::from_result(api.get_fx_proposal_context(scope))
-        }
+        BridgeRequest::GetFxProposalContext {
+            scope,
+            parent_draft_id,
+        } => BridgeReply::from_result(api.get_fx_proposal_context(scope, parent_draft_id)),
         BridgeRequest::ProposeFxChain { request } => {
             BridgeReply::from_result(api.propose_fx_chain(request))
         }
-        BridgeRequest::ProposeCommands { batch } => {
-            BridgeReply::from_result(api.propose_commands(batch))
+        BridgeRequest::ProposeCommands { batch, intent_ref } => {
+            BridgeReply::from_result(api.propose_commands(batch, intent_ref))
         }
+        BridgeRequest::RefineDraft {
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+        } => BridgeReply::from_result(api.refine_draft(
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+        )),
         BridgeRequest::ExecuteCommands { batch } => {
             BridgeReply::from_result(api.execute_commands(batch))
         }

@@ -201,6 +201,11 @@ export interface Draft {
   created_at_ms: number;
   expires_at_ms: number;
   status: "pending" | "adopted" | "rejected" | "expired";
+  parent?: string;
+  routing?: "replace" | "extend" | "adjust";
+  intent_ref?: string;
+  analysis_before?: AnalysisSummary;
+  analysis_after?: AnalysisSummary;
 }
 
 export interface AnalysisSummary {

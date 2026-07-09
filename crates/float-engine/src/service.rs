@@ -244,6 +244,16 @@ impl EngineService {
         }
     }
 
+    /// Phase 3.5: directly records a preference event to an intent's log.
+    pub fn record_preference(
+        &mut self,
+        intent_id: float_core::CreativeIntentId,
+        action: float_core::PreferenceAction,
+        timestamp_ms: i64,
+    ) {
+        self.bus.record_preference(intent_id, action, timestamp_ms);
+    }
+
     /// Kills one sandbox child process for crash-containment regression tests.
     #[doc(hidden)]
     pub fn kill_sandbox_child_for_test(&self, instance_id: float_core::InstanceId) -> bool {
@@ -771,6 +781,12 @@ enum ServiceRequest {
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
     Collect,
+    RecordPreference {
+        intent_id: float_core::CreativeIntentId,
+        action: float_core::PreferenceAction,
+        timestamp_ms: i64,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
     Shutdown {
         response: mpsc::SyncSender<Result<RuntimeMetrics, EngineServiceError>>,
     },
@@ -825,6 +841,28 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Phase 3.5: directly records a preference event to an intent's log on the Service thread.
+    pub fn record_preference(
+        &self,
+        intent_id: float_core::CreativeIntentId,
+        action: float_core::PreferenceAction,
+        timestamp_ms: i64,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RecordPreference {
+                intent_id,
+                action,
+                timestamp_ms,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?
+            .map_err(EngineServiceThreadError::Service)
     }
 
     /// Produces a compiled, uncommitted draft on the Service thread.
@@ -1316,6 +1354,15 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 let _ = response.send(service.reinstantiate_plugins());
             }
             ServiceRequest::Collect => service.collect_retired(),
+            ServiceRequest::RecordPreference {
+                intent_id,
+                action,
+                timestamp_ms,
+                response,
+            } => {
+                service.record_preference(intent_id, action, timestamp_ms);
+                let _ = response.send(Ok(()));
+            }
             ServiceRequest::Shutdown { response } => {
                 let _ = response.send(service.shutdown());
                 return;

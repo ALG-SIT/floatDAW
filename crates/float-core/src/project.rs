@@ -430,6 +430,18 @@ pub struct IntentStatement {
     pub timestamp_ms: i64,
 }
 
+/// Phase 3.5: routing categories for sequential refinement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefineRouting {
+    /// Command batch replacement (direction change).
+    Replace,
+    /// Command batch extension (appending commands).
+    Extend,
+    /// Parameter value adjustment only (structure remains invariant).
+    Adjust,
+}
+
 /// Phase 3.5: preference action recorded against an intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -439,7 +451,7 @@ pub enum PreferenceAction {
     /// A proposal matching the intent was rejected.
     Rejected,
     /// The intent or proposal was refined.
-    Refined,
+    Refined(RefineRouting),
     /// The intent was abandoned.
     Abandoned,
 }

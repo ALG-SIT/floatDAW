@@ -127,6 +127,9 @@ pub enum CommandError {
     /// Policy forbids all modifications.
     #[error("permission level is read-only")]
     ReadOnly,
+    /// Refinement routing declaration did not match the submitted batch.
+    #[error("routing violation: {0}")]
+    RoutingViolation(String),
     /// Policy forbids direct execution.
     #[error("policy allows proposals but not direct execution")]
     ExecuteNotAllowed,
@@ -2346,5 +2349,87 @@ fn fade_at(clip: &Clip, edge: Edge) -> Option<Fade> {
     match edge {
         Edge::Start => clip.fades.fade_in,
         Edge::End => clip.fades.fade_out,
+    }
+}
+
+impl CommandKind {
+    /// Returns true if this command kind represents a structural change rather than a parameter adjustment.
+    pub fn is_structural(self) -> bool {
+        !matches!(
+            self,
+            CommandKind::SetTrackParam
+                | CommandKind::SetFade
+                | CommandKind::SetClipGain
+                | CommandKind::SetEffectParam
+                | CommandKind::SetEffectEnabled
+                | CommandKind::LoadPluginPreset
+                | CommandKind::SetTempo
+                | CommandKind::AddAutomationPoint
+                | CommandKind::SetAutomationCurve
+                | CommandKind::SetCreativeIntent
+                | CommandKind::SetClipTimebase
+        )
+    }
+}
+
+/// Phase 3.5: Validate that a new command batch satisfies the refinement routing restrictions
+/// against a parent command batch.
+pub fn validate_refine_routing(
+    parent_batch: &crate::Batch,
+    new_batch: &crate::Batch,
+    routing: crate::RefineRouting,
+) -> Result<(), CommandError> {
+    match routing {
+        crate::RefineRouting::Replace => {
+            // Replace allows any structural or parameter changes.
+            Ok(())
+        }
+        crate::RefineRouting::Extend => {
+            // Extend requires that the new batch has at least the same number of commands
+            // as the parent batch, and the prefix of the new batch exactly matches the parent.
+            if new_batch.commands.len() < parent_batch.commands.len() {
+                return Err(CommandError::RoutingViolation(
+                    "Extend routing cannot delete commands from the parent batch".to_owned(),
+                ));
+            }
+            for (index, parent_command) in parent_batch.commands.iter().enumerate() {
+                if &new_batch.commands[index] != parent_command {
+                    return Err(CommandError::RoutingViolation(
+                        "Extend routing cannot modify existing commands in the parent batch"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        crate::RefineRouting::Adjust => {
+            // Adjust requires that the new batch has the exact same number of commands as the parent,
+            // the command kinds must match in order, and any structural command must be identical.
+            if new_batch.commands.len() != parent_batch.commands.len() {
+                return Err(CommandError::RoutingViolation(
+                    "Adjust routing must preserve the exact command count of the parent batch"
+                        .to_owned(),
+                ));
+            }
+            for (index, parent_command) in parent_batch.commands.iter().enumerate() {
+                let new_command = &new_batch.commands[index];
+                if parent_command.kind() != new_command.kind() {
+                    return Err(CommandError::RoutingViolation(format!(
+                        "Adjust routing cannot change command kind at index {} (expected {:?}, found {:?})",
+                        index,
+                        parent_command.kind(),
+                        new_command.kind()
+                    )));
+                }
+                if parent_command.kind().is_structural() && parent_command != new_command {
+                    return Err(CommandError::RoutingViolation(format!(
+                        "Adjust routing cannot modify structural command {:?} at index {}",
+                        parent_command.kind(),
+                        index
+                    )));
+                }
+            }
+            Ok(())
+        }
     }
 }

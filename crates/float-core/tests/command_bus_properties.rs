@@ -6,9 +6,9 @@ use float_core::{
     CommandError, CommandImpl, CommandKind, CommandPolicy, CreativeIntentId, Db, DeleteClip,
     DeleteTrack, DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement, MediaAsset,
     MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
-    ProjectMeta, SampleTime, SetClipGain, SetClipTimebase, SetCreativeIntent, SetFade, SetTempo,
-    SetTrackParam, SplitClip, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
-    TrackKind, TrackMixState, TrackParam, TrimClip,
+    ProjectMeta, RefineRouting, SampleTime, SetClipGain, SetClipTimebase, SetCreativeIntent,
+    SetFade, SetTempo, SetTrackParam, SplitClip, StretchMode, TimeBase, TimeSignature, Timestamp,
+    Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -761,6 +761,81 @@ fn propose_mode_returns_draft_without_mutating_bus() {
     assert_eq!(draft.base_revision().get(), 0);
     assert_eq!(draft.project().tracks().len(), 1);
     assert_eq!(bus, before);
+}
+
+#[test]
+fn refine_routing_rejects_adjust_structural_command_change() {
+    let parent = Batch::new(
+        "parent",
+        vec![Command::AddTrack(AddTrack {
+            id: track_id(2),
+            kind: TrackKind::Audio,
+            name: "A".into(),
+        })],
+    );
+    let changed = Batch::new(
+        "changed",
+        vec![Command::AddTrack(AddTrack {
+            id: track_id(3),
+            kind: TrackKind::Audio,
+            name: "B".into(),
+        })],
+    );
+
+    let error =
+        float_core::validate_refine_routing(&parent, &changed, RefineRouting::Adjust).unwrap_err();
+    assert!(matches!(error, CommandError::RoutingViolation(_)));
+}
+
+#[test]
+fn refine_routing_rejects_extend_parent_command_deletion_and_modification() {
+    let parent = Batch::new(
+        "parent",
+        vec![
+            Command::AddTrack(AddTrack {
+                id: track_id(2),
+                kind: TrackKind::Audio,
+                name: "A".into(),
+            }),
+            Command::SetTrackParam(SetTrackParam {
+                track: track_id(2),
+                value: TrackParam::Volume(Db::new(-3.0).unwrap()),
+            }),
+        ],
+    );
+    let deleted = Batch::new("deleted", vec![parent.commands[0].clone()]);
+    let modified = Batch::new(
+        "modified",
+        vec![
+            parent.commands[0].clone(),
+            Command::SetTrackParam(SetTrackParam {
+                track: track_id(2),
+                value: TrackParam::Volume(Db::new(-6.0).unwrap()),
+            }),
+        ],
+    );
+    let extended = Batch::new(
+        "extended",
+        vec![
+            parent.commands[0].clone(),
+            parent.commands[1].clone(),
+            Command::AddTrack(AddTrack {
+                id: track_id(3),
+                kind: TrackKind::Audio,
+                name: "B".into(),
+            }),
+        ],
+    );
+
+    assert!(matches!(
+        float_core::validate_refine_routing(&parent, &deleted, RefineRouting::Extend),
+        Err(CommandError::RoutingViolation(_))
+    ));
+    assert!(matches!(
+        float_core::validate_refine_routing(&parent, &modified, RefineRouting::Extend),
+        Err(CommandError::RoutingViolation(_))
+    ));
+    assert!(float_core::validate_refine_routing(&parent, &extended, RefineRouting::Extend).is_ok());
 }
 
 #[test]

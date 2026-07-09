@@ -74,6 +74,51 @@ function canRetryPlugin(status: PluginHealthStatus): boolean {
   return status === "crashed" || status === "unavailable";
 }
 
+export const MAX_PARALLEL_PROPOSALS_PER_INTENT = 3;
+export const MAX_PREVIEW_CACHE_ENTRIES = 3;
+export const MAX_PREVIEW_CACHE_BYTES = 512 * 1024 * 1024;
+
+export function proposalBranchKey(draft: Draft): string {
+  return draft.intent_ref ?? draft.draft_id;
+}
+
+export function selectParallelProposalDrafts(drafts: Draft[]): Draft[] {
+  const selected: Draft[] = [];
+  const counts = new Map<string, number>();
+  for (const draft of drafts) {
+    const branch = proposalBranchKey(draft);
+    const count = counts.get(branch) ?? 0;
+    if (count >= MAX_PARALLEL_PROPOSALS_PER_INTENT) {
+      continue;
+    }
+    counts.set(branch, count + 1);
+    selected.push(draft);
+  }
+  return selected;
+}
+
+export function estimatePreviewCacheBytes(preview: ComparePreviewResult): number {
+  return (preview.base.audio.length + preview.proposed.audio.length) * Float64Array.BYTES_PER_ELEMENT;
+}
+
+export function addPreviewToCacheBudget(
+  current: Record<string, ComparePreviewResult>,
+  draftId: string,
+  preview: ComparePreviewResult,
+): Record<string, ComparePreviewResult> {
+  const entries = Object.entries({ ...current, [draftId]: preview });
+  const retained: [string, ComparePreviewResult][] = [];
+  let totalBytes = 0;
+  for (const [id, cachedPreview] of entries.slice(-MAX_PREVIEW_CACHE_ENTRIES).reverse()) {
+    const bytes = estimatePreviewCacheBytes(cachedPreview);
+    if (retained.length < MAX_PREVIEW_CACHE_ENTRIES && totalBytes + bytes <= MAX_PREVIEW_CACHE_BYTES) {
+      retained.push([id, cachedPreview]);
+      totalBytes += bytes;
+    }
+  }
+  return Object.fromEntries(retained.reverse());
+}
+
 export function PluginHealthIndicator({
   healthEntry,
 }: {
@@ -332,6 +377,8 @@ export default function App() {
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
+  const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
+  const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
 
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
@@ -400,6 +447,10 @@ export default function App() {
   const history = ui.project?.history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
+  const visiblePendingDrafts = useMemo(
+    () => selectParallelProposalDrafts(pendingDrafts),
+    [pendingDrafts],
+  );
   const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
 
   const playPreview = useCallback(
@@ -821,8 +872,12 @@ export default function App() {
             {pendingDrafts.length === 0 ? (
               <p className="muted">MCP proposals appear here immediately.</p>
             ) : (
-              pendingDrafts.map((draft) => (
-                <article className="proposal-card" key={draft.draft_id}>
+              visiblePendingDrafts.map((draft) => (
+                <article
+                  className="proposal-card"
+                  key={draft.draft_id}
+                  data-proposal-branch={proposalBranchKey(draft)}
+                >
                   <div className="proposal-meta">
                     <span>AI · {draft.session_id.slice(0, 8)}</span>
                     {draft.destructive && <b>destructive</b>}
@@ -849,6 +904,93 @@ export default function App() {
                       </span>
                     </div>
                   )}
+                  {draft.analysis_before && draft.analysis_after && (
+                    <div className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
+                      <strong style={{ display: "block", marginBottom: "4px" }}>実測差分 (Analysis Comparison)</strong>
+                      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                        <thead>
+                          <tr style={{ borderBottom: "1px solid #ccc" }}>
+                            <th style={{ textAlign: "left", padding: "4px" }}>指標</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>現状 (Before)</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>提案 (After)</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>変化 (Delta)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr style={{ borderBottom: "1px solid #eee" }}>
+                            <td style={{ padding: "4px" }}>ラウドネス (LUFS)</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px", color: ((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "green" : "red" }}>
+                              {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
+                            </td>
+                          </tr>
+                          <tr style={{ borderBottom: "1px solid #eee" }}>
+                            <td style={{ padding: "4px" }}>スペクトル重心 (Hz)</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>
+                              {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {draft.parent && (
+                    <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "#f5f5f5", borderRadius: "4px", fontSize: "0.85em" }}>
+                      <strong>系譜: </strong>
+                      <span>元提案 ({draft.parent.slice(0, 8)})</span>
+                      <span style={{ margin: "0 6px" }}>➔</span>
+                      <span style={{ padding: "2px 6px", backgroundColor: "#e0e0e0", borderRadius: "3px", marginRight: "6px" }}>
+                        {draft.routing === "replace" ? "置き換え" : draft.routing === "extend" ? "追加" : draft.routing === "adjust" ? "調整" : draft.routing}
+                      </span>
+                      <span style={{ margin: "0 6px" }}>➔</span>
+                      <span style={{ fontWeight: "bold" }}>現在の提案</span>
+                    </div>
+                  )}
+                  <div className="refine-form" style={{ marginTop: "12px", borderTop: "1px solid #eee", paddingTop: "8px", paddingBottom: "8px" }}>
+                    <strong style={{ display: "block", marginBottom: "4px" }}>この提案を精錬する (Refine)</strong>
+                    <div style={{ display: "flex", gap: "8px" }}>
+                      <select
+                        value={refineRouting[draft.draft_id] ?? "adjust"}
+                        onChange={(e) => setRefineRouting(prev => ({ ...prev, [draft.draft_id]: e.target.value as any }))}
+                        style={{ padding: "4px", fontSize: "0.9em" }}
+                      >
+                        <option value="adjust">調整する</option>
+                        <option value="extend">追加する</option>
+                        <option value="replace">置き換える</option>
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="日本語で指示を入力（例: 高域をもう少し控えめに）"
+                        value={refineFeedback[draft.draft_id] ?? ""}
+                        onChange={(e) => setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: e.target.value }))}
+                        style={{ flex: 1, padding: "4px", fontSize: "0.9em" }}
+                      />
+                      <button
+                        onClick={() => {
+                          const feedback = refineFeedback[draft.draft_id] || "精錬指示";
+                          const routing = refineRouting[draft.draft_id] ?? "adjust";
+                          void run(async () => {
+                            await invoke("refine_draft", {
+                              parentDraftId: draft.draft_id,
+                              routing,
+                              batchDelta: {
+                                label: `Refine: ${feedback}`,
+                                commands: []
+                              },
+                              rationaleRef: feedback
+                            });
+                            setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: "" }));
+                          });
+                        }}
+                        style={{ padding: "4px 12px", fontSize: "0.9em" }}
+                      >
+                        精錬実行
+                      </button>
+                    </div>
+                  </div>
                   <div className="card-actions">
                     <button
                       className="secondary"
@@ -861,10 +1003,9 @@ export default function App() {
                               end_sample: Math.max(1, (ui.project?.sample_rate ?? 48_000) * 10),
                             },
                           });
-                          setPreviews((current) => ({
-                            ...current,
-                            [draft.draft_id]: result,
-                          }));
+                          setPreviews((current) =>
+                            addPreviewToCacheBudget(current, draft.draft_id, result),
+                          );
                         }, false)
                       }
                     >

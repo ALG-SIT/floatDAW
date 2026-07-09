@@ -146,6 +146,8 @@ pub struct ApplyContext {
     policy: CommandPolicy,
     mode: ApplyMode,
     confirmed: bool,
+    /// Refinement lineage summary associated with adoption.
+    pub lineage_summary: Option<crate::LineageSummary>,
 }
 
 impl ApplyContext {
@@ -157,6 +159,7 @@ impl ApplyContext {
             policy,
             mode: ApplyMode::Execute,
             confirmed: false,
+            lineage_summary: None,
         }
     }
 
@@ -168,12 +171,19 @@ impl ApplyContext {
             policy,
             mode: ApplyMode::Propose,
             confirmed: false,
+            lineage_summary: None,
         }
     }
 
     /// Records explicit confirmation for policy-gated execution.
     pub const fn with_confirmation(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
+        self
+    }
+
+    /// Attaches refinement lineage summary to this execution context.
+    pub fn with_lineage_summary(mut self, lineage_summary: Option<crate::LineageSummary>) -> Self {
+        self.lineage_summary = lineage_summary;
         self
     }
 
@@ -323,6 +333,24 @@ impl CommandBus {
     /// Returns the current immutable project snapshot.
     pub const fn project(&self) -> &Project {
         &self.project
+    }
+
+    /// Phase 3.5: directly records a preference event to an intent's log.
+    pub fn record_preference(
+        &mut self,
+        intent_id: crate::CreativeIntentId,
+        action: crate::PreferenceAction,
+        timestamp_ms: i64,
+    ) {
+        if let Some(intent) = self.project.creative_intent_mut(intent_id) {
+            let mut log = intent.preference_log().to_vec();
+            log.push(crate::PreferenceEvent {
+                action,
+                timestamp_ms,
+                note: None,
+            });
+            intent.set_preference_log(log);
+        }
     }
 
     /// Returns the current committed project revision.
@@ -475,15 +503,31 @@ impl CommandBus {
             .ok_or(CommandError::RevisionOverflow)?;
         let history_id = HistoryEntryId::new(self.next_history_id);
         let before = SnapshotRef::new(self.project.clone());
+
+        let mut draft_project = draft_project;
+        if let Some(refine) = &context.lineage_summary
+            && let Some(intent_ref) = refine.intent_ref
+            && let Some(intent) = draft_project.creative_intent_mut(intent_ref)
+        {
+            let mut log = intent.preference_log().to_vec();
+            log.push(crate::PreferenceEvent {
+                action: crate::PreferenceAction::Adopted,
+                timestamp_ms: context.timestamp.get(),
+                note: None,
+            });
+            intent.set_preference_log(log);
+        }
+
         let after = SnapshotRef::new(draft_project.clone());
         let entry = HistoryEntry::new(
             history_id,
-            context.actor,
+            context.actor.clone(),
             batch.label,
             batch.commands,
             structured_diff.clone(),
             UndoStrategy::Snapshot { before, after },
             context.timestamp,
+            context.lineage_summary,
         );
 
         self.history.truncate(self.history_cursor);

@@ -9,9 +9,9 @@ use float_core::{
     Actor, Batch, COMMAND_KINDS, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
     Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
     CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
-    IntentScope, PermissionClass, PermissionLevel, Project, ProjectRevision, SetEffectEnabled,
-    SetEffectParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind,
-    command_capability,
+    IntentScope, PermissionClass, PermissionLevel, PreferenceAction, Project, ProjectRevision,
+    SetEffectEnabled, SetEffectParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp,
+    TrackId, TrackKind, command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary};
 use float_engine::{
@@ -48,6 +48,8 @@ pub enum ToolErrorCode {
     ConfirmationRequired,
     /// A proposal no longer matches the current committed revision.
     StaleDraft,
+    /// A refinement routing rule was violated.
+    RoutingViolation,
     /// Playback graph compilation rejected the proposed state.
     CompileFailed,
     /// A committed write could not be persisted.
@@ -160,6 +162,11 @@ struct StoredDraft {
     created_at_ms: i64,
     expires_at_ms: i64,
     status: DraftStatus,
+    parent: Option<Uuid>,
+    routing: Option<float_core::RefineRouting>,
+    intent_ref: Option<float_core::CreativeIntentId>,
+    analysis_before: Option<float_dsp::AnalysisSummary>,
+    analysis_after: Option<float_dsp::AnalysisSummary>,
 }
 
 /// Process-wide proposal store shared by MCP connections and the trusted desktop UI.
@@ -185,13 +192,7 @@ impl Default for DraftStore {
 impl DraftStore {
     /// Returns all pending drafts in stable identifier order.
     pub fn list(&self) -> ToolResult<Vec<DraftView>> {
-        let now = now_millis();
-        let mut store = self.lock()?;
-        for draft in store.values_mut() {
-            if draft.status == DraftStatus::Pending && draft.expires_at_ms <= now {
-                draft.status = DraftStatus::Expired;
-            }
-        }
+        let store = self.lock()?;
         let mut drafts: Vec<_> = store
             .iter()
             .map(|(draft_id, draft)| DraftView {
@@ -204,6 +205,11 @@ impl DraftStore {
                 created_at_ms: draft.created_at_ms,
                 expires_at_ms: draft.expires_at_ms,
                 status: draft.status,
+                parent: draft.parent,
+                routing: draft.routing,
+                intent_ref: draft.intent_ref,
+                analysis_before: draft.analysis_before.clone(),
+                analysis_after: draft.analysis_after.clone(),
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -490,6 +496,16 @@ impl ToolApi {
         let base = preview_result(range, base, base_fidelity);
         let proposed = preview_result(range, proposed, proposed_fidelity);
         let fidelity = merge_fidelity(&base.fidelity, &proposed.fidelity);
+        let base_analysis = base.analysis.clone();
+        let proposed_analysis = proposed.analysis.clone();
+
+        if let Ok(mut store) = self.drafts.lock()
+            && let Some(d) = store.get_mut(&draft_id)
+        {
+            d.analysis_before = Some(base_analysis);
+            d.analysis_after = Some(proposed_analysis);
+        }
+
         Ok(ComparePreviewResult {
             fidelity,
             delta: AnalysisDelta::between(&base.analysis, &proposed.analysis),
@@ -556,7 +572,11 @@ impl ToolApi {
     }
 
     /// Returns structured grounding data for zero-shot/in-context Fx proposal.
-    pub fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
+    pub fn get_fx_proposal_context(
+        &self,
+        scope: IntentScope,
+        parent_draft_id: Option<Uuid>,
+    ) -> ToolResult<FxProposalContext> {
         let snapshot = self.snapshot()?;
         let range = resolve_intent_scope_range(snapshot.project(), &scope)?;
         let render = self
@@ -570,6 +590,14 @@ impl ToolApi {
             render.sample_rate,
             AnalysisKind::Full,
         );
+        let parent_draft_analysis = if let Some(parent_id) = parent_draft_id {
+            self.drafts
+                .get(parent_id)
+                .ok()
+                .and_then(|d| d.analysis_after)
+        } else {
+            None
+        };
         Ok(FxProposalContext {
             scope: scope.clone(),
             range,
@@ -578,6 +606,7 @@ impl ToolApi {
             applicable_fx: builtin_fx_parameter_metadata(),
             related_intents: related_intents(snapshot.project(), &scope),
             few_shot: trusted_fx_few_shots(),
+            parent_draft_analysis,
         })
     }
 
@@ -597,7 +626,8 @@ impl ToolApi {
                 }
             }
         }
-        let proposal = self.propose_commands(request.batch)?;
+        let intent_ref = request.intent_ref;
+        let proposal = self.propose_commands(request.batch, intent_ref)?;
         let comparison = self.compare_preview(proposal.draft_id, request.preview_range)?;
         Ok(FxProposalResult {
             proposal,
@@ -606,7 +636,11 @@ impl ToolApi {
     }
 
     /// Runs the transactional pipeline and stores an uncommitted compiled draft.
-    pub fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
+    pub fn propose_commands(
+        &self,
+        batch: Batch,
+        intent_ref: Option<float_core::CreativeIntentId>,
+    ) -> ToolResult<ProposalResult> {
         let draft = self
             .service
             .propose_batch(
@@ -633,8 +667,131 @@ impl ToolApi {
                 created_at_ms: now,
                 expires_at_ms: now.saturating_add(self.drafts.expiry_ms),
                 status: DraftStatus::Pending,
+                parent: None,
+                routing: None,
+                intent_ref,
+                analysis_before: None,
+                analysis_after: None,
             },
         )?;
+        Ok(ProposalResult {
+            draft_id,
+            base_revision: draft.base_revision().get(),
+            diff: draft.structured_diff().clone(),
+        })
+    }
+
+    /// Refines an existing draft with parent linkage, explicit routing, and validation.
+    pub fn refine_draft(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        _rationale_ref: Option<String>,
+    ) -> ToolResult<ProposalResult> {
+        let parent_draft = self.drafts.get(parent_draft_id)?;
+        if parent_draft.session_id != self.session_id {
+            return Err(not_found("draft", json!(parent_draft_id)));
+        }
+
+        // Validate parent is not stale
+        let current_revision = self.snapshot()?.revision();
+        if parent_draft.base_revision != current_revision {
+            return Err(ToolError::new(
+                ToolErrorCode::StaleDraft,
+                "The parent draft is based on a stale revision.",
+            )
+            .with_detail(
+                "parent_base_revision",
+                json!(parent_draft.base_revision.get()),
+            )
+            .with_detail("current_revision", json!(current_revision.get())));
+        }
+
+        // Verify routing constraints using Core policy verification
+        float_core::validate_refine_routing(&parent_draft.batch, &batch_delta, routing).map_err(
+            |err| {
+                if let float_core::CommandError::RoutingViolation(msg) = err {
+                    ToolError::new(
+                        ToolErrorCode::RoutingViolation,
+                        format!("Routing violation: {}", msg),
+                    )
+                    .with_detail("parent_draft_id", json!(parent_draft_id))
+                    .with_detail("routing", json!(routing))
+                } else {
+                    ToolError::new(ToolErrorCode::Validation, err.to_string())
+                }
+            },
+        )?;
+
+        // 1. Propose the refined batch
+        let draft = self
+            .service
+            .propose_batch(
+                batch_delta.clone(),
+                float_core::ApplyContext::propose(
+                    self.actor(),
+                    now_timestamp(),
+                    self.policy.clone(),
+                ),
+            )
+            .map_err(map_service_thread_error)?;
+
+        let destructive = batch_is_destructive(&batch_delta)
+            || draft.structured_diff().impact().destructive_effects() > 0;
+        let draft_id = Uuid::new_v4();
+        let now = now_millis();
+
+        // 2. Record preference Refined for the parent draft in journal and project preference_log
+        let journal_record = float_persist::JournalRecord {
+            schema_version: 1,
+            draft_id: parent_draft_id,
+            parent_draft_id: parent_draft.parent,
+            routing: parent_draft.routing,
+            batch: parent_draft.batch.clone(),
+            analysis_before: parent_draft.analysis_before.clone(),
+            analysis_after: parent_draft.analysis_after.clone(),
+            preference: PreferenceAction::Refined(routing),
+            intent_ref: parent_draft.intent_ref,
+            session_id: self.session_id.clone(),
+            timestamp_ms: now,
+        };
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
+        if let Some(intent_ref) = parent_draft.intent_ref {
+            let _ =
+                self.service
+                    .record_preference(intent_ref, PreferenceAction::Refined(routing), now);
+        }
+
+        // 3. Mark the parent draft as Expired (inactive) in DraftStore
+        if let Ok(mut store) = self.drafts.lock()
+            && let Some(d) = store.get_mut(&parent_draft_id)
+        {
+            d.status = DraftStatus::Expired;
+        }
+
+        // 4. Insert the new refined draft
+        self.drafts.insert(
+            draft_id,
+            StoredDraft {
+                session_id: self.session_id.clone(),
+                batch: batch_delta,
+                base_revision: draft.base_revision(),
+                destructive,
+                diff: draft.structured_diff().clone(),
+                created_at_ms: now,
+                expires_at_ms: now.saturating_add(self.drafts.expiry_ms),
+                status: DraftStatus::Pending,
+                parent: Some(parent_draft_id),
+                routing: Some(routing),
+                intent_ref: parent_draft.intent_ref,
+                analysis_before: None,
+                analysis_after: None,
+            },
+        )?;
+
         Ok(ProposalResult {
             draft_id,
             base_revision: draft.base_revision().get(),
@@ -659,6 +816,49 @@ impl ToolApi {
         Ok(CommitView::from(result))
     }
 
+    fn build_lineage_summary(&self, draft: &StoredDraft) -> float_core::LineageSummary {
+        let mut refine_count = 0;
+        let mut routing_path = Vec::new();
+        let mut current_parent = draft.parent;
+
+        if let Ok(store) = self.drafts.lock() {
+            while let Some(parent_id) = current_parent {
+                if let Some(parent) = store.get(&parent_id) {
+                    refine_count += 1;
+                    if let Some(r) = parent.routing {
+                        routing_path.push(r);
+                    }
+                    current_parent = parent.parent;
+                } else {
+                    break;
+                }
+            }
+        }
+        routing_path.reverse();
+
+        let mut rejected_abandoned_count = 0;
+        if let Some(intent_id) = draft.intent_ref
+            && let Ok(snapshot) = self.snapshot()
+            && let Some(intent) = snapshot.project().creative_intent(intent_id)
+        {
+            for event in intent.preference_log() {
+                match event.action {
+                    PreferenceAction::Rejected | PreferenceAction::Abandoned => {
+                        rejected_abandoned_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        float_core::LineageSummary {
+            refine_count,
+            routing_path,
+            rejected_abandoned_count,
+            intent_ref: draft.intent_ref,
+        }
+    }
+
     /// Commits a non-stale safe draft for an ExecuteSafe connection.
     pub fn adopt_draft(&self, draft_id: Uuid) -> ToolResult<CommitView> {
         if self.policy.permission_level() == PermissionLevel::ProposeOnly {
@@ -681,6 +881,29 @@ impl ToolApi {
             .with_detail("draft_id", json!(draft_id))
             .with_hint("Wait for a user to review the native confirmation dialog."));
         }
+
+        // Build refinement lineage summary
+        let lineage = self.build_lineage_summary(&draft);
+        let now = now_millis();
+
+        // Write Adopted preference to the refinement journal
+        let journal_record = float_persist::JournalRecord {
+            schema_version: 1,
+            draft_id,
+            parent_draft_id: draft.parent,
+            routing: draft.routing,
+            batch: draft.batch.clone(),
+            analysis_before: draft.analysis_before.clone(),
+            analysis_after: draft.analysis_after.clone(),
+            preference: PreferenceAction::Adopted,
+            intent_ref: draft.intent_ref,
+            session_id: draft.session_id.clone(),
+            timestamp_ms: now,
+        };
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
+
         let result = self
             .service
             .apply_batch_at_revision(
@@ -690,7 +913,8 @@ impl ToolApi {
                     self.actor(),
                     now_timestamp(),
                     CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
-                ),
+                )
+                .with_lineage_summary(Some(lineage)),
             )
             .map_err(map_service_thread_error)?;
         self.drafts.lock()?.remove(&draft_id);
@@ -721,6 +945,29 @@ impl ToolApi {
         } else {
             PermissionLevel::ExecuteSafe
         };
+
+        // Build refinement lineage summary
+        let lineage = self.build_lineage_summary(&draft);
+        let now = now_millis();
+
+        // Write Adopted preference to the refinement journal
+        let journal_record = float_persist::JournalRecord {
+            schema_version: 1,
+            draft_id,
+            parent_draft_id: draft.parent,
+            routing: draft.routing,
+            batch: draft.batch.clone(),
+            analysis_before: draft.analysis_before.clone(),
+            analysis_after: draft.analysis_after.clone(),
+            preference: PreferenceAction::Adopted,
+            intent_ref: draft.intent_ref,
+            session_id: draft.session_id.clone(),
+            timestamp_ms: now,
+        };
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
+
         let result = self
             .service
             .apply_batch_at_revision(
@@ -733,7 +980,8 @@ impl ToolApi {
                     now_timestamp(),
                     CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
                 )
-                .with_confirmation(confirmed),
+                .with_confirmation(confirmed)
+                .with_lineage_summary(Some(lineage)),
             )
             .map_err(map_service_thread_error)?;
         self.drafts.lock()?.remove(&draft_id);
@@ -742,24 +990,100 @@ impl ToolApi {
         Ok(CommitView::from(result))
     }
 
+    fn check_and_process_expired_drafts(&self) -> ToolResult<()> {
+        let now = now_millis();
+        let mut expired_drafts = Vec::new();
+
+        if let Ok(mut store) = self.drafts.lock() {
+            for (draft_id, draft) in store.iter_mut() {
+                if draft.status == DraftStatus::Pending && draft.expires_at_ms <= now {
+                    draft.status = DraftStatus::Expired;
+                    expired_drafts.push((*draft_id, draft.clone()));
+                }
+            }
+        }
+
+        let any_expired = !expired_drafts.is_empty();
+        for (draft_id, draft) in expired_drafts {
+            let journal_record = float_persist::JournalRecord {
+                schema_version: 1,
+                draft_id,
+                parent_draft_id: draft.parent,
+                routing: draft.routing,
+                batch: draft.batch.clone(),
+                analysis_before: draft.analysis_before.clone(),
+                analysis_after: draft.analysis_after.clone(),
+                preference: PreferenceAction::Abandoned,
+                intent_ref: draft.intent_ref,
+                session_id: draft.session_id.clone(),
+                timestamp_ms: now,
+            };
+            if let Some(persistence) = &self.persistence {
+                let _ =
+                    float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+            }
+            if let Some(intent_ref) = draft.intent_ref {
+                let _ = self.service.record_preference(
+                    intent_ref,
+                    float_core::PreferenceAction::Abandoned,
+                    now,
+                );
+            }
+        }
+
+        if any_expired {
+            self.drafts.notify();
+        }
+
+        Ok(())
+    }
+
+    /// Discards expired or inactive connection-owned proposals.
+    pub fn clean_inactive_drafts(&self) -> ToolResult<usize> {
+        let _ = self.check_and_process_expired_drafts();
+        self.drafts.clean_inactive()
+    }
+
     /// Lists all process-wide pending proposals for the trusted desktop UI.
     pub fn list_drafts(&self) -> ToolResult<Vec<DraftView>> {
+        let _ = self.check_and_process_expired_drafts();
         self.drafts.list()
     }
 
     /// Discards one connection-owned proposal.
     pub fn reject_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
         let mut drafts = self.drafts.lock()?;
-        let owned = drafts
-            .get(&draft_id)
-            .is_some_and(|draft| draft.session_id == self.session_id);
-        if !owned {
+        let draft = drafts
+            .get_mut(&draft_id)
+            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        if draft.session_id != self.session_id {
             return Err(not_found("draft", json!(draft_id)));
         }
-        drafts
-            .get_mut(&draft_id)
-            .expect("owned draft exists")
-            .status = DraftStatus::Rejected;
+        draft.status = DraftStatus::Rejected;
+
+        let now = now_millis();
+        let journal_record = float_persist::JournalRecord {
+            schema_version: 1,
+            draft_id,
+            parent_draft_id: draft.parent,
+            routing: draft.routing,
+            batch: draft.batch.clone(),
+            analysis_before: draft.analysis_before.clone(),
+            analysis_after: draft.analysis_after.clone(),
+            preference: PreferenceAction::Rejected,
+            intent_ref: draft.intent_ref,
+            session_id: draft.session_id.clone(),
+            timestamp_ms: now,
+        };
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
+        if let Some(intent_ref) = draft.intent_ref {
+            let _ = self
+                .service
+                .record_preference(intent_ref, PreferenceAction::Rejected, now);
+        }
+
         drop(drafts);
         self.drafts.notify();
         Ok(RejectDraftResult {
@@ -775,6 +1099,30 @@ impl ToolApi {
             return Err(not_found("draft", json!(draft_id)));
         };
         draft.status = DraftStatus::Rejected;
+
+        let now = now_millis();
+        let journal_record = float_persist::JournalRecord {
+            schema_version: 1,
+            draft_id,
+            parent_draft_id: draft.parent,
+            routing: draft.routing,
+            batch: draft.batch.clone(),
+            analysis_before: draft.analysis_before.clone(),
+            analysis_after: draft.analysis_after.clone(),
+            preference: PreferenceAction::Rejected,
+            intent_ref: draft.intent_ref,
+            session_id: draft.session_id.clone(),
+            timestamp_ms: now,
+        };
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
+        if let Some(intent_ref) = draft.intent_ref {
+            let _ = self
+                .service
+                .record_preference(intent_ref, PreferenceAction::Rejected, now);
+        }
+
         drop(drafts);
         self.drafts.notify();
         Ok(RejectDraftResult {
@@ -1087,6 +1435,21 @@ pub struct DraftView {
     pub expires_at_ms: i64,
     /// Lifecycle state retained for UI cleanup.
     pub status: DraftStatus,
+    /// Parent draft identifier if refined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Uuid>,
+    /// Refinement routing type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<float_core::RefineRouting>,
+    /// Associated creative intent reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_ref: Option<float_core::CreativeIntentId>,
+    /// Project analysis snapshot before this proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_before: Option<float_dsp::AnalysisSummary>,
+    /// Project analysis snapshot after this proposal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_after: Option<float_dsp::AnalysisSummary>,
 }
 
 /// Draft lifecycle state.
@@ -1221,6 +1584,9 @@ pub struct FxProposalContext {
     pub related_intents: Vec<CreativeIntent>,
     /// Trusted bundled examples.
     pub few_shot: Vec<FxFewShotExample>,
+    /// Optional parent draft measurements if this is a refinement context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_draft_analysis: Option<float_dsp::AnalysisSummary>,
 }
 
 /// Built-in effect metadata exposed to proposal clients.
@@ -1314,6 +1680,9 @@ pub struct FxChainProposal {
     pub batch: Batch,
     /// Range used for immediate before/after comparison.
     pub preview_range: SampleRange,
+    /// Associated creative intent reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_ref: Option<float_core::CreativeIntentId>,
 }
 
 /// Fx proposal result with structured diff and measured preview delta.
@@ -1811,11 +2180,50 @@ fn resolve_intent_scope_range(project: &Project, scope: &IntentScope) -> ToolRes
     }
 }
 
+fn scopes_overlap(_project: &Project, a: &IntentScope, b: &IntentScope) -> bool {
+    match (a, b) {
+        (IntentScope::Project, _) | (_, IntentScope::Project) => true,
+        (IntentScope::Track { track: t_a }, IntentScope::Track { track: t_b }) => t_a == t_b,
+        (
+            IntentScope::Section {
+                track: t_a,
+                start_sample: s_a,
+                end_sample: e_a,
+            },
+            IntentScope::Section {
+                track: t_b,
+                start_sample: s_b,
+                end_sample: e_b,
+            },
+        ) => {
+            if t_a.is_some() && t_b.is_some() && t_a != t_b {
+                return false;
+            }
+            s_a < e_b && s_b < e_a
+        }
+        (
+            IntentScope::Track { track: t_t },
+            IntentScope::Section {
+                track: Some(t_s), ..
+            },
+        )
+        | (
+            IntentScope::Section {
+                track: Some(t_s), ..
+            },
+            IntentScope::Track { track: t_t },
+        ) => t_t == t_s,
+        (IntentScope::Track { .. }, IntentScope::Section { track: None, .. })
+        | (IntentScope::Section { track: None, .. }, IntentScope::Track { .. }) => true,
+        _ => false,
+    }
+}
+
 fn related_intents(project: &Project, scope: &IntentScope) -> Vec<CreativeIntent> {
     project
         .creative_intents()
         .iter()
-        .filter(|intent| matches!(intent.scope(), IntentScope::Project) || intent.scope() == scope)
+        .filter(|intent| scopes_overlap(project, intent.scope(), scope))
         .cloned()
         .collect()
 }
@@ -2068,8 +2476,64 @@ fn map_command_error(error: CommandError) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use float_core::InstanceId;
-    use float_engine::{PluginHealth, PluginHealthSnapshot};
+    use float_core::{
+        AddTrack, Command, CreativeIntentId, InstanceId, IntentStatement, MixerState, ProjectId,
+        ProjectMeta, RefineRouting, SetCreativeIntent, TimeSignature, TrackId, TrackKind,
+    };
+    use float_engine::{EngineService, PluginHealth, PluginHealthSnapshot};
+    use std::collections::HashMap;
+
+    fn test_uuid(value: u128) -> Uuid {
+        Uuid::from_u128(value)
+    }
+
+    fn test_empty_project() -> Project {
+        Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(test_uuid(1)),
+                48_000,
+                float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    fn test_api_with_drafts(drafts: DraftStore) -> (Arc<EngineServiceThread>, ToolApi) {
+        let service = EngineService::new(
+            float_core::CommandBus::new(test_empty_project()),
+            HashMap::new(),
+            32,
+        )
+        .unwrap();
+        let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+        drop(rt);
+        let service = Arc::new(service);
+        let api = ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "preference-actions",
+            PermissionLevel::ExecuteSafe,
+            None,
+            drafts,
+        );
+        (service, api)
+    }
+
+    fn test_add_track_batch(id: u128, label: &str) -> Batch {
+        Batch::new(
+            label,
+            vec![Command::AddTrack(AddTrack {
+                id: TrackId::from_uuid(test_uuid(id)),
+                kind: TrackKind::Audio,
+                name: format!("Track {id}"),
+            })],
+        )
+    }
 
     #[test]
     fn test_plugin_health_views_mapping() {
@@ -2122,5 +2586,78 @@ mod tests {
         } else {
             panic!("Expected PreviewFidelity::Degraded, got {:?}", fidelity);
         }
+    }
+
+    #[test]
+    fn preference_log_records_adopted_rejected_refined_and_abandoned() {
+        let default_drafts = DraftStore::default();
+        let (service, api) = test_api_with_drafts(default_drafts.clone());
+        let intent = CreativeIntentId::from_uuid(test_uuid(500));
+        api.execute_commands(Batch::new(
+            "Set intent",
+            vec![Command::SetCreativeIntent(SetCreativeIntent {
+                intent,
+                scope: IntentScope::Project,
+                statement: IntentStatement {
+                    text: "prefer clearer alternatives".to_owned(),
+                    timestamp_ms: 1,
+                },
+                preference_log: Vec::new(),
+            })],
+        ))
+        .unwrap();
+
+        let rejected = api
+            .propose_commands(test_add_track_batch(501, "Rejected proposal"), Some(intent))
+            .unwrap();
+        api.reject_draft(rejected.draft_id).unwrap();
+
+        let parent = api
+            .propose_commands(test_add_track_batch(502, "Parent proposal"), Some(intent))
+            .unwrap();
+        api.refine_draft(
+            parent.draft_id,
+            RefineRouting::Adjust,
+            test_add_track_batch(502, "Adjusted proposal"),
+            Some("keep structure, adjust wording".to_owned()),
+        )
+        .unwrap();
+
+        let adopted = api
+            .propose_commands(test_add_track_batch(503, "Adopted proposal"), Some(intent))
+            .unwrap();
+        api.adopt_draft(adopted.draft_id).unwrap();
+
+        let expired_api = ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "preference-actions",
+            PermissionLevel::ExecuteSafe,
+            None,
+            DraftStore {
+                expiry_ms: -1,
+                ..DraftStore::default()
+            },
+        );
+        expired_api
+            .propose_commands(
+                test_add_track_batch(504, "Abandoned proposal"),
+                Some(intent),
+            )
+            .unwrap();
+        expired_api.list_drafts().unwrap();
+
+        let snapshot = service.snapshot().unwrap();
+        let actions: Vec<_> = snapshot
+            .project()
+            .creative_intent(intent)
+            .unwrap()
+            .preference_log()
+            .iter()
+            .map(|event| event.action)
+            .collect();
+        assert!(actions.contains(&PreferenceAction::Rejected));
+        assert!(actions.contains(&PreferenceAction::Refined(RefineRouting::Adjust)));
+        assert!(actions.contains(&PreferenceAction::Adopted));
+        assert!(actions.contains(&PreferenceAction::Abandoned));
     }
 }

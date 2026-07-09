@@ -26,6 +26,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "approve_http_grant",
     "list_http_grants",
     "revoke_http_grant",
+    "refine_draft",
 ];
 
 #[test]

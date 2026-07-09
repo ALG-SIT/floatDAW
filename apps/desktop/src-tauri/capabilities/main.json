@@ -28,6 +28,7 @@
     "allow-confirm-destructive",
     "allow-approve-http-grant",
     "allow-list-http-grants",
-    "allow-revoke-http-grant"
+    "allow-revoke-http-grant",
+    "allow-refine-draft"
   ]
 }

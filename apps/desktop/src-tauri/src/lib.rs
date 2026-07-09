@@ -106,6 +106,7 @@ pub fn run() {
             commands::render_preview,
             commands::compare_preview,
             commands::clean_drafts,
+            commands::refine_draft,
             commands::get_parameter_metadata,
             commands::adopt_draft,
             commands::reject_draft,
