@@ -1,11 +1,13 @@
 [workspace]
 members = [
+    "apps/ml-worker",
     "crates/float-core",
     "crates/float-clap-host-adapter",
     "crates/float-dsp",
     "crates/float-engine",
     "crates/float-ffi",
     "crates/float-media",
+    "crates/float-ml",
     "crates/float-persist",
     "crates/float-plugin",
     "crates/float-plugin-sandbox",

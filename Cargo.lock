@@ -1186,6 +1186,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "float-ml"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "float-ml-worker"
+version = "0.1.0"
+dependencies = [
+ "float-ml",
+]
+
+[[package]]
 name = "float-persist"
 version = "0.1.0"
 dependencies = [

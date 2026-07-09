@@ -1,0 +1,16 @@
+[package]
+name = "float-ml-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ml-worker"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+float-ml = { path = "../../crates/float-ml" }

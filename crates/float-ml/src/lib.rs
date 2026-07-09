@@ -1,0 +1,663 @@
+//! Non-RT ML worker process supervision and IPC primitives.
+//!
+//! This crate deliberately has no dependency on `float-engine`. All process I/O,
+//! heartbeat, and restart work is owned by Service/control code that opts into
+//! this API; the audio callback path has no route to the worker.
+
+#![deny(missing_docs)]
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// IPC protocol version spoken by this crate and `apps/ml-worker`.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+
+/// Worker process health as observed by the non-RT supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerHealth {
+    /// No request has required a child process yet.
+    NotStarted,
+    /// Child process is alive and responding before deadlines.
+    Available,
+    /// Child exited or failed an IPC/heartbeat operation.
+    Crashed,
+    /// Restart policy is exhausted; calls degrade without a worker.
+    PermanentlyUnavailable,
+    /// Shutdown was requested by the host.
+    IntentionallyClosed,
+}
+
+/// One execution provider candidate reported by the worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionProviderCandidate {
+    /// Provider name, for example `CoreML`, `DirectML`, `CUDA`, or `CPU`.
+    pub name: String,
+    /// Whether this entry came from runtime probing or static platform declaration.
+    pub detected: bool,
+    /// Human-readable detail for reports and diagnostics.
+    pub detail: String,
+}
+
+/// Capability payload returned by the worker handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerCapabilities {
+    /// Worker crate version.
+    pub worker_version: String,
+    /// IPC protocol version.
+    pub protocol_version: u32,
+    /// Operating system reported by the worker.
+    pub os: String,
+    /// Execution provider candidates in declared preference order.
+    pub execution_providers: Vec<ExecutionProviderCandidate>,
+    /// Planned provider order. This is only a declaration in task 0026.
+    pub planned_provider_order: Vec<String>,
+    /// Whether EP probing was performed dynamically.
+    pub ep_detection: EpDetectionMode,
+}
+
+/// How worker capabilities were determined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpDetectionMode {
+    /// Runtime provider probing was completed.
+    RuntimeProbe,
+    /// Static platform declaration was used; ONNX Runtime execution is not wired.
+    StaticDeclaration,
+}
+
+/// Requests sent from host to worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerRequest {
+    /// Capability handshake.
+    Handshake {
+        /// Host IPC protocol version.
+        protocol_version: u32,
+    },
+    /// Heartbeat/no-op request.
+    NoOp {
+        /// Correlation id.
+        id: u64,
+    },
+    /// Echo request used to prove request/response transport.
+    Echo {
+        /// Correlation id.
+        id: u64,
+        /// Payload returned unchanged by the worker.
+        payload: String,
+    },
+    /// Ask the worker to shut down gracefully over IPC.
+    Shutdown {
+        /// Correlation id.
+        id: u64,
+    },
+    /// Test-only crash injection command. Not exposed to product APIs.
+    DebugCrash {
+        /// Correlation id.
+        id: u64,
+    },
+    /// Test-only delay injection command. Not exposed to product APIs.
+    DebugSleep {
+        /// Correlation id.
+        id: u64,
+        /// Delay duration in milliseconds.
+        millis: u64,
+    },
+}
+
+/// Responses sent from worker to host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerResponse {
+    /// Capability handshake response.
+    Handshake {
+        /// Worker capabilities.
+        capabilities: WorkerCapabilities,
+    },
+    /// No-op response.
+    NoOpAck {
+        /// Correlation id.
+        id: u64,
+    },
+    /// Echo response.
+    Echo {
+        /// Correlation id.
+        id: u64,
+        /// Echoed payload.
+        payload: String,
+    },
+    /// Shutdown acknowledgement.
+    ShutdownAck {
+        /// Correlation id.
+        id: u64,
+    },
+    /// Error response.
+    Error {
+        /// Correlation id if available.
+        id: Option<u64>,
+        /// Worker-side message.
+        message: String,
+    },
+}
+
+/// ML worker lifecycle and IPC failures.
+#[derive(Debug, Error)]
+pub enum MlError {
+    /// Child process I/O failed.
+    #[error("ml-worker I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON serialization failed.
+    #[error("ml-worker JSON failed: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The worker response was malformed or unexpected.
+    #[error("ml-worker protocol error: {0}")]
+    Protocol(String),
+    /// The child did not answer before the configured deadline.
+    #[error("ml-worker request timed out")]
+    Timeout,
+    /// The restart policy has moved the supervisor to permanent degradation.
+    #[error("ml-worker is permanently unavailable")]
+    PermanentlyUnavailable,
+}
+
+/// Restart policy for the non-RT worker supervisor.
+#[derive(Clone, Debug)]
+pub struct RestartPolicy {
+    /// Maximum child process starts before permanent degradation.
+    pub max_starts: usize,
+    /// Backoff after a failed start or crashed request.
+    pub backoff: Duration,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            max_starts: 3,
+            backoff: Duration::from_millis(25),
+        }
+    }
+}
+
+/// Supervisor configuration.
+#[derive(Clone, Debug)]
+pub struct SupervisorConfig {
+    /// Worker executable path.
+    pub executable: PathBuf,
+    /// Per-request deadline.
+    pub request_timeout: Duration,
+    /// Grace period after SIGTERM before kill.
+    pub shutdown_timeout: Duration,
+    /// Restart policy.
+    pub restart_policy: RestartPolicy,
+}
+
+impl SupervisorConfig {
+    /// Creates a configuration for a worker executable.
+    pub fn new(executable: impl AsRef<Path>) -> Self {
+        Self {
+            executable: executable.as_ref().to_path_buf(),
+            request_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(500),
+            restart_policy: RestartPolicy::default(),
+        }
+    }
+}
+
+/// Non-RT supervisor for the ML worker child process.
+pub struct MlWorkerSupervisor {
+    config: SupervisorConfig,
+    session: Option<ChildSession>,
+    health: WorkerHealth,
+    start_count: usize,
+    last_capabilities: Option<WorkerCapabilities>,
+    next_id: u64,
+}
+
+impl MlWorkerSupervisor {
+    /// Creates a lazy supervisor. No child process is spawned until the first request.
+    pub fn new(config: SupervisorConfig) -> Self {
+        Self {
+            config,
+            session: None,
+            health: WorkerHealth::NotStarted,
+            start_count: 0,
+            last_capabilities: None,
+            next_id: 1,
+        }
+    }
+
+    /// Returns whether a child process currently exists.
+    pub fn is_spawned(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Returns the last observed health state.
+    pub fn health(&self) -> WorkerHealth {
+        self.health
+    }
+
+    /// Returns the most recent capabilities received from a worker handshake.
+    pub fn last_capabilities(&self) -> Option<&WorkerCapabilities> {
+        self.last_capabilities.as_ref()
+    }
+
+    /// Lazily starts the child if needed and returns worker capabilities.
+    pub fn get_capabilities(&mut self) -> Result<WorkerCapabilities, MlError> {
+        self.ensure_running()?;
+        self.last_capabilities
+            .clone()
+            .ok_or_else(|| MlError::Protocol("handshake did not return capabilities".to_owned()))
+    }
+
+    /// Sends a heartbeat no-op request to the worker.
+    pub fn heartbeat(&mut self) -> Result<(), MlError> {
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::NoOp { id })? {
+            WorkerResponse::NoOpAck { id: response_id } if response_id == id => Ok(()),
+            other => Err(MlError::Protocol(format!(
+                "unexpected heartbeat response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends an echo request through the worker IPC transport.
+    pub fn echo(&mut self, payload: impl Into<String>) -> Result<String, MlError> {
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::Echo {
+            id,
+            payload: payload.into(),
+        })? {
+            WorkerResponse::Echo {
+                id: response_id,
+                payload,
+            } if response_id == id => Ok(payload),
+            other => Err(MlError::Protocol(format!(
+                "unexpected echo response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Injects a crash command for supervisor tests.
+    pub fn debug_crash_for_test(&mut self) -> Result<(), MlError> {
+        let id = self.next_request_id();
+        let result = self.request(WorkerRequest::DebugCrash { id });
+        match result {
+            Ok(_) => Err(MlError::Protocol(
+                "debug crash unexpectedly returned a response".to_owned(),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Injects a worker-side sleep for timeout/degradation tests.
+    pub fn debug_sleep_for_test(&mut self, millis: u64) -> Result<(), MlError> {
+        let id = self.next_request_id();
+        let result = self.request(WorkerRequest::DebugSleep { id, millis });
+        match result {
+            Ok(WorkerResponse::NoOpAck { id: response_id }) if response_id == id => Ok(()),
+            Ok(other) => Err(MlError::Protocol(format!(
+                "unexpected debug sleep response: {other:?}"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Polls child process state without sending IPC.
+    pub fn poll_health(&mut self) -> WorkerHealth {
+        if let Some(session) = &mut self.session {
+            match session.child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    self.session = None;
+                    if self.health != WorkerHealth::IntentionallyClosed {
+                        self.health = WorkerHealth::Crashed;
+                    }
+                }
+                Ok(None) => {
+                    if self.health != WorkerHealth::IntentionallyClosed {
+                        self.health = WorkerHealth::Available;
+                    }
+                }
+            }
+        }
+        self.health
+    }
+
+    /// Gracefully shuts down the worker with SIGTERM, then kills after timeout.
+    pub fn shutdown(&mut self) -> Result<(), MlError> {
+        self.health = WorkerHealth::IntentionallyClosed;
+        if let Some(mut session) = self.session.take() {
+            terminate_child(&mut session.child)?;
+            wait_or_kill(&mut session.child, self.config.shutdown_timeout)?;
+            drop(session.stdin);
+            let _ = session.reader.join();
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, MlError> {
+        self.ensure_running()?;
+        let response = self.send_once(request);
+        match response {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                self.mark_crashed();
+                Err(error)
+            }
+        }
+    }
+
+    fn send_once(&mut self, request: WorkerRequest) -> Result<WorkerResponse, MlError> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| MlError::Protocol("worker is not running".to_owned()))?;
+        write_frame(&mut session.stdin, &request)?;
+        match session.rx.recv_timeout(self.config.request_timeout) {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => Err(MlError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => Err(MlError::Protocol(
+                "worker stdout reader disconnected".to_owned(),
+            )),
+        }
+    }
+
+    fn ensure_running(&mut self) -> Result<(), MlError> {
+        self.poll_health();
+        if self.health == WorkerHealth::PermanentlyUnavailable {
+            return Err(MlError::PermanentlyUnavailable);
+        }
+        if self.session.is_some() {
+            return Ok(());
+        }
+        if self.start_count >= self.config.restart_policy.max_starts {
+            self.health = WorkerHealth::PermanentlyUnavailable;
+            return Err(MlError::PermanentlyUnavailable);
+        }
+        if self.start_count > 0 {
+            std::thread::sleep(self.config.restart_policy.backoff);
+        }
+        self.start_count += 1;
+        let mut session = ChildSession::spawn(&self.config.executable)?;
+        write_frame(
+            &mut session.stdin,
+            &WorkerRequest::Handshake {
+                protocol_version: IPC_PROTOCOL_VERSION,
+            },
+        )?;
+        let capabilities = match session.rx.recv_timeout(self.config.request_timeout) {
+            Ok(Ok(WorkerResponse::Handshake { capabilities })) => capabilities,
+            Ok(Ok(other)) => {
+                let _ = session.child.kill();
+                return Err(MlError::Protocol(format!(
+                    "unexpected handshake response: {other:?}"
+                )));
+            }
+            Ok(Err(error)) => {
+                let _ = session.child.kill();
+                return Err(error);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = session.child.kill();
+                return Err(MlError::Timeout);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = session.child.kill();
+                return Err(MlError::Protocol(
+                    "worker stdout reader disconnected".to_owned(),
+                ));
+            }
+        };
+        if capabilities.protocol_version != IPC_PROTOCOL_VERSION {
+            let _ = session.child.kill();
+            return Err(MlError::Protocol(format!(
+                "unsupported worker protocol {}",
+                capabilities.protocol_version
+            )));
+        }
+        self.last_capabilities = Some(capabilities);
+        self.health = WorkerHealth::Available;
+        self.session = Some(session);
+        Ok(())
+    }
+
+    fn mark_crashed(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = session.child.kill();
+            let _ = session.child.wait();
+            drop(session.stdin);
+            let _ = session.reader.join();
+        }
+        if self.start_count >= self.config.restart_policy.max_starts {
+            self.health = WorkerHealth::PermanentlyUnavailable;
+        } else {
+            self.health = WorkerHealth::Crashed;
+        }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+}
+
+impl Drop for MlWorkerSupervisor {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+struct ChildSession {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Result<WorkerResponse, MlError>>,
+    reader: JoinHandle<()>,
+}
+
+impl ChildSession {
+    fn spawn(executable: &Path) -> Result<Self, MlError> {
+        let mut child = Command::new(executable)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MlError::Protocol("worker stdin unavailable".to_owned()))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| MlError::Protocol("worker stdout unavailable".to_owned()))?;
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            loop {
+                match read_frame::<WorkerResponse, _>(&mut stdout) {
+                    Ok(response) => {
+                        if tx.send(Ok(response)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            rx,
+            reader,
+        })
+    }
+}
+
+/// Writes one length-prefixed JSON frame.
+pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, value: &T) -> Result<(), MlError> {
+    let payload = serde_json::to_vec(value)?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| MlError::Protocol("frame exceeds u32 length".to_owned()))?;
+    if len > MAX_FRAME_BYTES {
+        return Err(MlError::Protocol("frame exceeds maximum length".to_owned()));
+    }
+    writer.write_all(&len.to_be_bytes())?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads one length-prefixed JSON frame.
+pub fn read_frame<T: for<'de> Deserialize<'de>, R: Read>(reader: &mut R) -> Result<T, MlError> {
+    let mut len_bytes = [0_u8; 4];
+    reader.read_exact(&mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes);
+    if len > MAX_FRAME_BYTES {
+        return Err(MlError::Protocol("frame exceeds maximum length".to_owned()));
+    }
+    let mut payload = vec![
+        0_u8;
+        usize::try_from(len).map_err(|_| MlError::Protocol(
+            "frame length conversion failed".to_owned()
+        ))?
+    ];
+    reader.read_exact(&mut payload)?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+/// Returns static EP candidates for the current OS without initializing ONNX Runtime.
+pub fn static_capabilities(worker_version: impl Into<String>) -> WorkerCapabilities {
+    let mut providers = Vec::new();
+    let os = std::env::consts::OS.to_owned();
+    match std::env::consts::OS {
+        "macos" => {
+            providers.push(ExecutionProviderCandidate {
+                name: "CoreML".to_owned(),
+                detected: false,
+                detail: "static declaration for Apple Neural Engine/CoreML candidate".to_owned(),
+            });
+            providers.push(cpu_provider());
+        }
+        "windows" => {
+            providers.push(ExecutionProviderCandidate {
+                name: "DirectML".to_owned(),
+                detected: false,
+                detail: "static declaration for GPU/NPU-capable DirectML candidate".to_owned(),
+            });
+            providers.push(ExecutionProviderCandidate {
+                name: "CUDA".to_owned(),
+                detected: false,
+                detail: "static declaration for CUDA GPU candidate".to_owned(),
+            });
+            providers.push(cpu_provider());
+        }
+        _ => providers.push(cpu_provider()),
+    }
+    WorkerCapabilities {
+        worker_version: worker_version.into(),
+        protocol_version: IPC_PROTOCOL_VERSION,
+        os,
+        planned_provider_order: providers
+            .iter()
+            .map(|provider| provider.name.clone())
+            .collect(),
+        execution_providers: providers,
+        ep_detection: EpDetectionMode::StaticDeclaration,
+    }
+}
+
+fn cpu_provider() -> ExecutionProviderCandidate {
+    ExecutionProviderCandidate {
+        name: "CPU".to_owned(),
+        detected: false,
+        detail: "static declaration; no ONNX Runtime EP probing in task 0026".to_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn terminate_child(child: &mut Child) -> Result<(), MlError> {
+    let status = Command::new("/bin/kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status()?;
+    if !status.success() {
+        return Err(MlError::Protocol(format!(
+            "SIGTERM command failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn terminate_child(child: &mut Child) -> Result<(), MlError> {
+    child.kill()?;
+    Ok(())
+}
+
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> Result<(), MlError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait()?;
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trips_length_prefixed_json() {
+        let request = WorkerRequest::Echo {
+            id: 42,
+            payload: "phase4".to_owned(),
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &request).unwrap();
+        assert!(bytes.len() > 4);
+        let decoded: WorkerRequest = read_frame(&mut bytes.as_slice()).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn static_capabilities_keep_embedding_execution_out_of_scope() {
+        let capabilities = static_capabilities("test");
+        assert_eq!(capabilities.protocol_version, IPC_PROTOCOL_VERSION);
+        assert_eq!(
+            capabilities.ep_detection,
+            EpDetectionMode::StaticDeclaration
+        );
+        assert!(
+            capabilities
+                .execution_providers
+                .iter()
+                .any(|provider| provider.name == "CPU")
+        );
+    }
+
+    #[test]
+    fn supervisor_is_lazy_until_first_request() {
+        let supervisor = MlWorkerSupervisor::new(SupervisorConfig::new("unused-worker"));
+        assert!(!supervisor.is_spawned());
+        assert_eq!(supervisor.health(), WorkerHealth::NotStarted);
+        assert!(supervisor.last_capabilities().is_none());
+    }
+}
