@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use float_clap_host_adapter::{ParameterEvent, ProcessConfig, process_stereo_binary_configured};
 use float_dsp::{Compressor, StereoProcessor, ThreeBandEq};
 
+const FLOAT_REQUIRE_SELF_CLAP_ENV: &str = "FLOAT_REQUIRE_SELF_CLAP";
+
 fn built_library_path() -> PathBuf {
     if let Some(path) = std::env::var_os("FLOAT_SELF_CLAP_PATH") {
         return PathBuf::from(path);
@@ -24,14 +26,36 @@ fn built_library_path() -> PathBuf {
     path
 }
 
+fn self_clap_or_skip(test_name: &str) -> Option<PathBuf> {
+    let built = built_library_path();
+    if built.is_file() {
+        eprintln!(
+            "running {test_name} with self CLAP binary={}",
+            built.display()
+        );
+        return Some(built);
+    }
+    let message = if std::env::var_os("FLOAT_SELF_CLAP_PATH").is_some() {
+        format!("FLOAT_SELF_CLAP_PATH is set, but self CLAP cdylib was not built: {built:?}")
+    } else {
+        format!("self CLAP cdylib was not built: {built:?}; run scripts/test-self-clap.sh")
+    };
+    if std::env::var_os("FLOAT_SELF_CLAP_PATH").is_some()
+        || std::env::var_os(FLOAT_REQUIRE_SELF_CLAP_ENV).is_some()
+    {
+        panic!("{test_name} requires self CLAP binary: {message}");
+    }
+    eprintln!("skipping {test_name}: {message}");
+    None
+}
+
 #[test]
 fn binary_loaded_self_clap_matches_builtin_eq_with_tolerance() {
-    let built = built_library_path();
-    if !built.is_file() && std::env::var_os("FLOAT_SELF_CLAP_PATH").is_none() {
-        eprintln!("self CLAP binary regression skipped; run scripts/test-self-clap.sh");
+    let Some(built) =
+        self_clap_or_skip("binary_loaded_self_clap_matches_builtin_eq_with_tolerance")
+    else {
         return;
-    }
-    assert!(built.is_file(), "self CLAP cdylib was not built: {built:?}");
+    };
     let temp = tempfile::tempdir().unwrap();
     let clap = temp.path().join("FloatDSP.clap");
     std::fs::copy(&built, &clap).unwrap();
@@ -73,11 +97,11 @@ fn binary_loaded_self_clap_matches_builtin_eq_with_tolerance() {
 
 #[test]
 fn binary_loaded_self_clap_extensions_and_events_match_builtin() {
-    let built = built_library_path();
-    if !built.is_file() && std::env::var_os("FLOAT_SELF_CLAP_PATH").is_none() {
-        eprintln!("self CLAP binary regression skipped; run scripts/test-self-clap.sh");
+    let Some(built) =
+        self_clap_or_skip("binary_loaded_self_clap_extensions_and_events_match_builtin")
+    else {
         return;
-    }
+    };
     let temp = tempfile::tempdir().unwrap();
     let clap = temp.path().join("FloatDSP.clap");
     std::fs::copy(&built, &clap).unwrap();
@@ -164,11 +188,11 @@ fn binary_loaded_self_clap_extensions_and_events_match_builtin() {
 
 #[test]
 fn binary_loaded_self_compressor_extensions_and_events_match_builtin() {
-    let built = built_library_path();
-    if !built.is_file() && std::env::var_os("FLOAT_SELF_CLAP_PATH").is_none() {
-        eprintln!("self CLAP binary regression skipped; run scripts/test-self-clap.sh");
+    let Some(built) =
+        self_clap_or_skip("binary_loaded_self_compressor_extensions_and_events_match_builtin")
+    else {
         return;
-    }
+    };
     let input: Vec<f32> = (0..512)
         .flat_map(|frame| {
             let sample = ((frame as f32) * 0.041).sin() * 0.85;

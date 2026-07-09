@@ -9,6 +9,7 @@
 #include "pluginterfaces/vst/vstspeaker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,8 +26,6 @@ using namespace Steinberg;
 using namespace Steinberg::Vst;
 
 namespace {
-
-constexpr uint32_t kGainParam = 0;
 
 void set_error(char* error, size_t error_len, const std::string& message) {
     if (!error || error_len == 0) {
@@ -127,14 +126,16 @@ private:
     uint32 refs {1};
 };
 
-class OneParamQueue final : public IParamValueQueue {
+class ParamPoint {
 public:
-    void set(ParamID id, ParamValue normalized) {
-        parameter = id;
-        value = normalized;
-        has_point = true;
-    }
-    void clear() { has_point = false; }
+    int32_t sample_offset;
+    ParamValue value;
+};
+
+class ParamValueQueue final : public IParamValueQueue {
+public:
+    ParamID parameter_id {0};
+    std::vector<ParamPoint> points;
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IParamValueQueue::iid) ||
@@ -148,34 +149,46 @@ public:
     }
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
-    ParamID PLUGIN_API getParameterId() override { return parameter; }
-    int32 PLUGIN_API getPointCount() override { return has_point ? 1 : 0; }
+    ParamID PLUGIN_API getParameterId() override { return parameter_id; }
+    int32 PLUGIN_API getPointCount() override { return static_cast<int32>(points.size()); }
     tresult PLUGIN_API getPoint(int32 index, int32& sample_offset, ParamValue& out) override {
-        if (!has_point || index != 0) {
+        if (index < 0 || index >= static_cast<int32>(points.size())) {
             return kResultFalse;
         }
-        sample_offset = 0;
-        out = value;
+        sample_offset = points[index].sample_offset;
+        out = points[index].value;
         return kResultOk;
     }
     tresult PLUGIN_API addPoint(int32 sample_offset, ParamValue in, int32& index) override {
-        (void)sample_offset;
-        value = in;
-        has_point = true;
-        index = 0;
+        ParamPoint pt { sample_offset, in };
+        points.push_back(pt);
+        index = static_cast<int32>(points.size()) - 1;
         return kResultOk;
     }
-
-private:
-    ParamID parameter {kGainParam};
-    ParamValue value {1.0};
-    bool has_point {false};
 };
 
-class OneParameterChanges final : public IParameterChanges {
+class ParameterChanges final : public IParameterChanges {
 public:
-    void set(ParamID id, ParamValue value) { queue.set(id, value); }
-    void clear() { queue.clear(); }
+    std::vector<ParamValueQueue> queues;
+
+    void clear() {
+        queues.clear();
+    }
+
+    void add_change(ParamID id, int32_t sample_offset, ParamValue value) {
+        for (auto& q : queues) {
+            if (q.parameter_id == id) {
+                ParamPoint pt { sample_offset, value };
+                q.points.push_back(pt);
+                return;
+            }
+        }
+        ParamValueQueue q;
+        q.parameter_id = id;
+        ParamPoint pt { sample_offset, value };
+        q.points.push_back(pt);
+        queues.push_back(q);
+    }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IParameterChanges::iid) ||
@@ -189,18 +202,26 @@ public:
     }
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
-    int32 PLUGIN_API getParameterCount() override { return queue.getPointCount() > 0 ? 1 : 0; }
+    int32 PLUGIN_API getParameterCount() override { return static_cast<int32>(queues.size()); }
     IParamValueQueue* PLUGIN_API getParameterData(int32 index) override {
-        return index == 0 && getParameterCount() == 1 ? &queue : nullptr;
+        if (index < 0 || index >= static_cast<int32>(queues.size())) {
+            return nullptr;
+        }
+        return &queues[index];
     }
     IParamValueQueue* PLUGIN_API addParameterData(const ParamID& id, int32& index) override {
-        queue.set(id, 0.0);
-        index = 0;
-        return &queue;
+        for (size_t i = 0; i < queues.size(); ++i) {
+            if (queues[i].parameter_id == id) {
+                index = static_cast<int32>(i);
+                return &queues[i];
+            }
+        }
+        ParamValueQueue q;
+        q.parameter_id = id;
+        queues.push_back(q);
+        index = static_cast<int32>(queues.size()) - 1;
+        return &queues[index];
     }
-
-private:
-    OneParamQueue queue;
 };
 
 struct LoadedModule {
@@ -287,23 +308,48 @@ struct LoadedModule {
 
     ~LoadedModule() {
         release_if(factory);
-#if defined(FLOAT_VST3_MACOS)
-        if (bundle) {
-            if (bundle_exit) {
-                bundle_exit();
-            }
-            CFBundleUnloadExecutable(bundle);
-            CFRelease(bundle);
-        }
-#else
-        if (handle) {
-            if (module_exit) {
-                module_exit();
-            }
-            dlclose(handle);
-        }
-#endif
+        // CFBundleUnloadExecutable or dlclose is intentionally omitted here to prevent
+        // POSIX static state corruption when same plug-in is loaded/unloaded multiple times
+        // within a single child process.
     }
+};
+
+class FloatComponentHandler final : public IComponentHandler {
+public:
+    explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
+        : restart_flags(restart_flags) {}
+
+    void set_restart_flags(std::atomic<uint32_t>* flags) {
+        restart_flags = flags;
+    }
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (FUnknownPrivate::iidEqual(iid, IComponentHandler::iid) ||
+            FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+            *obj = static_cast<IComponentHandler*>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return 1000; }
+    uint32 PLUGIN_API release() override { return 1000; }
+
+    tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
+    tresult PLUGIN_API performEdit(ParamID, ParamValue) override {
+        return kResultOk;
+    }
+    tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
+    tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (restart_flags) {
+            restart_flags->fetch_or(flags);
+        }
+        return kResultOk;
+    }
+
+private:
+    std::atomic<uint32_t>* restart_flags {nullptr};
 };
 
 struct FloatVst3Handle {
@@ -313,7 +359,8 @@ struct FloatVst3Handle {
     IEditController* controller {nullptr};
     IConnectionPoint* component_connection {nullptr};
     IConnectionPoint* controller_connection {nullptr};
-    OneParameterChanges input_params;
+    ParameterChanges input_params;
+    ParameterChanges output_params;
     ProcessContext context {};
     AudioBusBuffers input_bus {};
     AudioBusBuffers output_bus {};
@@ -321,6 +368,8 @@ struct FloatVst3Handle {
     Sample32* outputs[2] {};
     float last_gain {1.0f};
     uint32_t latency {0};
+    std::atomic<uint32_t>* restart_flags {nullptr};
+    FloatComponentHandler handler;
 
     ~FloatVst3Handle() {
         if (processor) {
@@ -336,6 +385,9 @@ struct FloatVst3Handle {
         }
         release_if(controller_connection);
         release_if(component_connection);
+        if (controller) {
+            controller->terminate();
+        }
         release_if(controller);
         release_if(processor);
         if (component) {
@@ -382,7 +434,9 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         if (handle.module.factory->createInstance(
                 controller_cid, IEditController::iid,
                 reinterpret_cast<void**>(&handle.controller)) == kResultOk) {
-            handle.controller->initialize(nullptr);
+            handle.handler.set_restart_flags(handle.restart_flags);
+            handle.controller->setComponentHandler(&handle.handler);
+            handle.controller->initialize(&handle.handler);
             if (handle.component->queryInterface(
                     IConnectionPoint::iid,
                     reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
@@ -434,8 +488,9 @@ struct FloatVst3StateBytes {
 };
 
 FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
-                                   char* error, size_t error_len) {
+                                   uint32_t* restart_flags, char* error, size_t error_len) {
     auto handle = new FloatVst3Handle();
+    handle->restart_flags = reinterpret_cast<std::atomic<uint32_t>*>(restart_flags);
     std::string message;
     if (!handle->module.load(bundle_path, message) || !create_component(*handle, message) ||
         !initialize(*handle, sample_rate, max_block, message)) {
@@ -448,14 +503,115 @@ FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, 
 }
 
 void float_vst3_destroy(FloatVst3Handle* handle) {
-    // The bridge is used inside a short-lived sandbox child. Some SDK examples
-    // perform module teardown work that is fragile when loaded by a minimal host,
-    // so object/module reclamation is intentionally left to process exit.
-    (void)handle;
+    delete handle;
 }
 
 uint32_t float_vst3_latency_samples(FloatVst3Handle* handle) {
     return handle ? handle->latency : 0;
+}
+
+int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
+    if (!handle) return 0;
+    if (handle->processor) {
+        handle->processor->setProcessing(false);
+    }
+    if (handle->component) {
+        handle->component->setActive(false);
+        handle->component->setActive(true);
+    }
+    if (handle->processor) {
+        auto processing_result = handle->processor->setProcessing(true);
+        (void)processing_result;
+        handle->latency = handle->processor->getLatencySamples();
+    }
+    return 1;
+}
+
+void float_vst3_clear_parameter_changes(FloatVst3Handle* handle) {
+    if (handle) {
+        handle->input_params.clear();
+    }
+}
+
+void float_vst3_add_parameter_change(FloatVst3Handle* handle, uint32_t param_id, int32_t sample_offset, double value) {
+    if (handle) {
+        handle->input_params.add_change(param_id, sample_offset, value);
+    }
+}
+
+int32_t float_vst3_get_parameter_count(FloatVst3Handle* handle) {
+    if (handle && handle->controller) {
+        return handle->controller->getParameterCount();
+    }
+    return 0;
+}
+
+struct FloatVst3ParameterInfo {
+    uint32_t id;
+    char name[128];
+    char title[128];
+    char units[128];
+    int32_t step_count;
+    double default_value;
+    int32_t flags;
+};
+
+void copy_tchar_to_utf8(const TChar* src, char* dst, size_t dst_len) {
+    if (!src || !dst || dst_len == 0) return;
+    std::string utf8;
+    for (int i = 0; src[i] != 0 && i < 127; ++i) {
+        uint32_t cp = src[i];
+        if (cp < 0x80) {
+            utf8.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            utf8.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            utf8.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        } else if (cp < 0x10000) {
+            utf8.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+            utf8.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+            utf8.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        } else {
+            utf8.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+            utf8.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+            utf8.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+            utf8.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        }
+    }
+    size_t len = std::min(utf8.size(), dst_len - 1);
+    std::memcpy(dst, utf8.data(), len);
+    dst[len] = '\0';
+}
+
+int32_t float_vst3_get_parameter_info(FloatVst3Handle* handle, int32_t index, FloatVst3ParameterInfo* info) {
+    if (!handle || !handle->controller || !info) {
+        return 0;
+    }
+    ParameterInfo vst_info {};
+    if (handle->controller->getParameterInfo(index, vst_info) != kResultOk) {
+        return 0;
+    }
+    info->id = vst_info.id;
+    copy_tchar_to_utf8(vst_info.title, info->title, sizeof(info->title));
+    copy_tchar_to_utf8(vst_info.title, info->name, sizeof(info->name));
+    copy_tchar_to_utf8(vst_info.units, info->units, sizeof(info->units));
+    info->step_count = vst_info.stepCount;
+    info->default_value = vst_info.defaultNormalizedValue;
+    info->flags = vst_info.flags;
+    return 1;
+}
+
+double float_vst3_plain_to_normalized(FloatVst3Handle* handle, uint32_t param_id, double plain) {
+    if (handle && handle->controller) {
+        return handle->controller->plainParamToNormalized(param_id, plain);
+    }
+    return plain;
+}
+
+double float_vst3_normalized_to_plain(FloatVst3Handle* handle, uint32_t param_id, double normalized) {
+    if (handle && handle->controller) {
+        return handle->controller->normalizedParamToPlain(param_id, normalized);
+    }
+    return normalized;
 }
 
 int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double normalized) {
@@ -466,7 +622,7 @@ int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double 
         handle->controller->setParamNormalized(param_id, normalized);
     }
     handle->last_gain = static_cast<float>(normalized);
-    handle->input_params.set(param_id, normalized);
+    handle->input_params.add_change(param_id, 0, normalized);
     return 1;
 }
 
@@ -486,6 +642,11 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     handle->output_bus.silenceFlags = 0;
     handle->output_bus.channelBuffers32 = handle->outputs;
 
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    handle->context.systemTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    handle->context.projectTimeSamples += frames;
+    handle->context.state = ProcessContext::kPlaying | ProcessContext::kSystemTimeValid | ProcessContext::kProjectTimeMusicValid;
+
     ProcessData data {};
     data.processMode = kRealtime;
     data.symbolicSampleSize = kSample32;
@@ -495,9 +656,29 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     data.inputs = &handle->input_bus;
     data.outputs = &handle->output_bus;
     data.inputParameterChanges = &handle->input_params;
+    data.outputParameterChanges = &handle->output_params;
     data.processContext = &handle->context;
     auto result = handle->processor->process(data);
     handle->input_params.clear();
+
+    if (result == kResultOk && handle->controller) {
+        int32_t num_params = handle->output_params.getParameterCount();
+        for (int32_t i = 0; i < num_params; ++i) {
+            if (auto* queue = handle->output_params.getParameterData(i)) {
+                ParamID id = queue->getParameterId();
+                int32_t num_points = queue->getPointCount();
+                if (num_points > 0) {
+                    ParamValue valueNormalized = 0;
+                    int32_t sampleOffset = 0;
+                    if (queue->getPoint(num_points - 1, sampleOffset, valueNormalized) == kResultOk) {
+                        handle->controller->setParamNormalized(id, valueNormalized);
+                    }
+                }
+            }
+        }
+    }
+    handle->output_params.clear();
+
     return result == kResultOk ? 1 : 0;
 }
 

@@ -9,6 +9,7 @@ use thiserror::Error;
 use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
 use crate::{CompiledGraph, PluginHealthSnapshot, RtCallback, TransportControl};
+use float_core::InstanceId;
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,6 +115,19 @@ impl GraphRuntime {
     fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
         let graph = self.current.get();
         graph.plugin_health()
+    }
+
+    fn plugin_parameters(
+        &self,
+    ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
+    {
+        let graph = self.current.get();
+        graph.plugin_parameters()
+    }
+
+    fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
+        let graph = self.current.get();
+        graph.kill_sandbox_child_for_test(instance_id)
     }
 
     fn shutdown(self) -> Result<(u64, u64), RuntimeShutdownError> {
@@ -230,6 +244,20 @@ impl PlaybackRuntime {
     /// Returns current plug-in health from the published graph.
     pub fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
         self.graph.plugin_health()
+    }
+
+    /// Returns dynamic plugin parameters from the published graph.
+    pub fn plugin_parameters(
+        &self,
+    ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
+    {
+        self.graph.plugin_parameters()
+    }
+
+    /// Kills one sandbox child process for crash-containment regression tests.
+    #[doc(hidden)]
+    pub fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
+        self.graph.kill_sandbox_child_for_test(instance_id)
     }
 
     /// Performs v3.2 §2 ordered final retirement after the backend stream is dropped.

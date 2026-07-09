@@ -22,6 +22,7 @@ import type {
   ComparePreviewResult,
   PreviewResult,
   PluginHealthStatus,
+  PluginHealthView,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -71,6 +72,23 @@ function pluginHealthDetail(status: PluginHealthStatus): string {
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
   return status === "crashed" || status === "unavailable";
+}
+
+export function PluginHealthIndicator({
+  healthEntry,
+}: {
+  healthEntry?: PluginHealthView;
+}) {
+  const status = healthEntry?.status ?? "available";
+  const isClamped = healthEntry?.latency_clamped ?? false;
+  const rawLatency = healthEntry?.raw_latency ?? 0;
+
+  return (
+    <span className={`plugin-health ${status}${isClamped ? " clamped" : ""}`}>
+      {pluginHealthLabel(status)} · {pluginHealthDetail(status)}
+      {isClamped && ` (Warning: 報告 latency ${rawLatency} samples / 補償上限 4096 samples)`}
+    </span>
+  );
 }
 
 type TrackParamValue =
@@ -760,19 +778,17 @@ export default function App() {
                         candidate.target.instance_id === effect.id &&
                         candidate.target.param_id === "mid_gain_db",
                     );
-                    const health =
-                      track.plugin_health.find((entry) => entry.instance_id === effect.id)
-                        ?.status ?? "available";
+                    const healthEntry =
+                      track.plugin_health.find((entry) => entry.instance_id === effect.id);
+                    const healthStatus = healthEntry?.status ?? "available";
                     return (
                       <div className="automation-lane" key={effect.id}>
                         <span>
                           {effect.plugin_id.id} · mid gain ·{" "}
                           {lane?.points.length ?? 0} points
                         </span>
-                        <span className={`plugin-health ${health}`}>
-                          {pluginHealthLabel(health)} · {pluginHealthDetail(health)}
-                        </span>
-                        {canRetryPlugin(health) && (
+                        <PluginHealthIndicator healthEntry={healthEntry} />
+                        {canRetryPlugin(healthStatus) && (
                           <button
                             className="secondary retry-plugin"
                             disabled={ui.busy}

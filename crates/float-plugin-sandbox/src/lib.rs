@@ -31,7 +31,21 @@ const HEADER_U64: usize = 8;
 const INPUT_BASE: usize = 64;
 const RING_SAMPLES: usize = SANDBOX_RING_BLOCKS * BLOCK_SAMPLES;
 const OUTPUT_BASE: usize = INPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
-const MAP_LEN: usize = OUTPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
+const AUDIO_MAP_LEN: usize = OUTPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
+
+const RESTART_COMPONENT_FLAGS: usize = 48;
+const LATENCY_CLAMPED: usize = 52;
+const RAW_LATENCY_SAMPLES: usize = 56;
+
+/// Maximum parameter changes recorded per block.
+pub const MAX_BLOCK_PARAM_EVENTS: usize = 16;
+const PARAM_EVENT_SIZE: usize = 16; // parameter_id (4) + sample_offset (4) + value (8)
+const PARAM_EVENTS_COUNT_BASE: usize = AUDIO_MAP_LEN;
+const PARAM_EVENTS_DATA_BASE: usize =
+    PARAM_EVENTS_COUNT_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU32>();
+const MAP_LEN: usize =
+    PARAM_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE;
+
 const INPUT_SEQUENCE: usize = 0;
 const OUTPUT_SEQUENCE: usize = 8;
 const INPUT_FRAMES: usize = 16;
@@ -193,6 +207,25 @@ pub struct SandboxParameterEvent {
     pub value: f64,
 }
 
+/// Parameter metadata exposed from a plugin instance.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+pub struct SandboxParameterInfo {
+    /// Numeric parameter ID.
+    pub id: u32,
+    /// Human-readable name.
+    pub name: String,
+    /// Step count (0 for continuous).
+    pub step_count: i32,
+    /// Default normalized value.
+    pub default_value: f64,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
+struct ReadyMessage {
+    latency: u32,
+    parameters: Vec<SandboxParameterInfo>,
+}
+
 /// Wait-free host-side bridge for one stereo sandbox tenant.
 pub struct SandboxGainChain {
     latency_samples: u32,
@@ -210,6 +243,7 @@ pub struct SandboxGainChain {
     local_delay_right: [AtomicU32; MAX_SANDBOX_LATENCY_SAMPLES],
     input_block: [AtomicU32; BLOCK_SAMPLES],
     output_block: [AtomicU32; BLOCK_SAMPLES],
+    plugin_parameters: Vec<SandboxParameterInfo>,
 }
 
 impl SandboxGainChain {
@@ -254,13 +288,12 @@ impl SandboxGainChain {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        if line.trim() != "ready" {
-            return Err(SandboxError::Unhealthy);
-        }
+        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
-            latency_samples,
+            ready.latency,
             transport,
             Some(child),
+            ready.parameters,
         ))
     }
 
@@ -285,15 +318,23 @@ impl SandboxGainChain {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        let latency_samples = parse_ready_latency(&line).ok_or(SandboxError::Unhealthy)?;
+        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
+        let is_clamped = ready.latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
         transport.child_delay_samples().store(
-            latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+            ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
             Ordering::Release,
         );
+        transport
+            .latency_clamped()
+            .store(if is_clamped { 1 } else { 0 }, Ordering::Release);
+        transport
+            .raw_latency_samples()
+            .store(ready.latency, Ordering::Release);
         Ok(Self::from_transport(
-            latency_samples,
+            ready.latency,
             transport,
             Some(child),
+            ready.parameters,
         ))
     }
 
@@ -301,13 +342,14 @@ impl SandboxGainChain {
     pub fn local_fallback(latency_samples: u32) -> Self {
         let transport = SandboxTransport::anonymous(latency_samples)
             .expect("anonymous sandbox transport must be creatable");
-        Self::from_transport(latency_samples, transport, None)
+        Self::from_transport(latency_samples, transport, None, Vec::new())
     }
 
     fn from_transport(
         latency_samples: u32,
         transport: SandboxTransport,
         child: Option<Child>,
+        plugin_parameters: Vec<SandboxParameterInfo>,
     ) -> Self {
         let cross_process = child.is_some();
         Self {
@@ -327,12 +369,28 @@ impl SandboxGainChain {
             local_delay_right: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             input_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             output_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            plugin_parameters,
         }
+    }
+
+    /// Returns the parameters supported by the child process plug-in.
+    pub fn plugin_parameters(&self) -> &[SandboxParameterInfo] {
+        &self.plugin_parameters
     }
 
     /// Returns the latency reported to PDC.
     pub const fn latency_samples(&self) -> u32 {
         self.latency_samples
+    }
+
+    /// Returns the dynamic latency reported by the child plug-in.
+    pub fn dynamic_latency_samples(&self) -> u32 {
+        if self.cross_process {
+            self.transport.child_delay_samples().load(Ordering::Acquire)
+                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32
+        } else {
+            self.latency_samples
+        }
     }
 
     /// Returns how many RT blocks fell back because the child was late or dead.
@@ -345,8 +403,18 @@ impl SandboxGainChain {
         self.cross_process
     }
 
+    /// Returns true if the child plugin's latency is clamped.
+    pub fn is_latency_clamped(&self) -> bool {
+        self.transport.latency_clamped().load(Ordering::Acquire) != 0
+    }
+
+    /// Returns the raw (unclamped) latency reported by the child plugin.
+    pub fn raw_latency_samples(&self) -> u32 {
+        self.transport.raw_latency_samples().load(Ordering::Acquire)
+    }
+
     /// Kills the child process for crash-containment tests.
-    pub fn kill_child_for_test(&mut self) {
+    pub fn kill_child_for_test(&self) {
         let Ok(mut child) = self.child.lock() else {
             return;
         };
@@ -441,26 +509,72 @@ impl SandboxGainChain {
         let Ok(mut child) = self.child.lock() else {
             return;
         };
-        if let Some(child) = &mut *child
-            && child.try_wait().ok().flatten().is_none()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = &mut *child {
+            let start = Instant::now();
+            let timeout = Duration::from_millis(500);
+            let mut exited = false;
+            while start.elapsed() < timeout {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
     /// Applies one sample-accurate parameter event without allocation or locks.
     pub fn push_parameter_event(&self, event: SandboxParameterEvent) -> bool {
-        if event.parameter_id != 0 {
-            return false;
+        if event.parameter_id == 0 {
+            self.transport
+                .gain_bits()
+                .store(event.value.to_bits(), Ordering::Release);
         }
+
+        let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
+        let block = next_sequence as usize % SANDBOX_RING_BLOCKS;
+
+        let mut current_count = self
+            .transport
+            .param_event_count(block)
+            .load(Ordering::Acquire);
+        loop {
+            if current_count >= MAX_BLOCK_PARAM_EVENTS as u32 {
+                return false;
+            }
+            match self
+                .transport
+                .param_event_count(block)
+                .compare_exchange_weak(
+                    current_count,
+                    current_count + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                Ok(_) => break,
+                Err(actual) => current_count = actual,
+            }
+        }
+
+        let index = current_count as usize;
+        self.transport
+            .param_event_id(block, index)
+            .store(event.parameter_id, Ordering::Release);
+        self.transport
+            .param_event_offset(block, index)
+            .store(event.sample_offset as i32, Ordering::Release);
+        self.transport
+            .param_event_value(block, index)
+            .store(event.value.to_bits(), Ordering::Release);
+
         self.last_event_offset
             .store(event.sample_offset, Ordering::Release);
         self.last_event_id
             .store(event.parameter_id, Ordering::Release);
-        self.transport
-            .gain_bits()
-            .store(event.value.to_bits(), Ordering::Release);
         true
     }
 
@@ -500,6 +614,13 @@ impl SandboxGainChain {
             return false;
         }
         let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+
+        // Pre-clear the next block's parameter event count to prepare for future push_parameter_event calls.
+        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
+        self.transport
+            .param_event_count(next_block)
+            .store(0, Ordering::Release);
+
         self.transport
             .write_input(sequence, frames, &self.input_block);
         if !self.cross_process {
@@ -689,14 +810,46 @@ pub fn run_vst3_audio_child(
     bundle: impl AsRef<Path>,
 ) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
+
+    // Clear restart flags before load
+    transport
+        .restart_component_flags()
+        .store(0, Ordering::Release);
+
+    let restart_flags_ptr = transport.restart_component_flags() as *const AtomicU32 as *mut u32;
     let mut processor = float_vst3::Vst3Processor::load(
         bundle.as_ref(),
         48_000.0,
         DEFAULT_SANDBOX_BLOCK_FRAMES as i32,
+        restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    println!("ready latency {}", processor.latency_samples());
+
+    // Gather parameter information
+    let mut params = Vec::new();
+    let count = processor.parameter_count();
+    for i in 0..count {
+        if let Some(info) = processor.parameter_info(i) {
+            let name = unsafe {
+                std::ffi::CStr::from_ptr(info.name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            params.push(SandboxParameterInfo {
+                id: info.id,
+                name,
+                step_count: info.step_count,
+                default_value: info.default_value,
+            });
+        }
+    }
+    let msg = ReadyMessage {
+        latency: processor.latency_samples(),
+        parameters: params,
+    };
+    println!("ready {}", serde_json::to_string(&msg).unwrap());
     std::io::stdout().flush()?;
+
     let mut last_sequence = 0_u64;
     let mut left_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
     let mut right_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
@@ -715,14 +868,60 @@ pub fn run_vst3_audio_child(
             std::thread::yield_now();
             continue;
         }
+
+        // Check for latency change flag from restartComponent
+        let flags = transport.restart_component_flags().load(Ordering::Acquire);
+        if flags & (1 << 3) != 0 {
+            processor.restart_component();
+            let new_latency = processor.latency_samples();
+            let is_clamped = new_latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
+            transport.child_delay_samples().store(
+                new_latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+                Ordering::Release,
+            );
+            transport
+                .latency_clamped()
+                .store(if is_clamped { 1 } else { 0 }, Ordering::Release);
+            transport
+                .raw_latency_samples()
+                .store(new_latency, Ordering::Release);
+            // clear the latency changed bit
+            transport
+                .restart_component_flags()
+                .fetch_and(!(1 << 3), Ordering::AcqRel);
+        }
+
         let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+
+        processor.clear_parameter_changes();
+
+        // Check if gain_bits changed (legacy/fallback parameter 0)
         let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire));
-        processor
-            .set_parameter_normalized(0, gain)
-            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        processor.add_parameter_change(0, 0, gain);
+
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+
+        // Apply shared memory parameter changes
+        let param_count = transport
+            .param_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..param_count as usize {
+            let param_id = transport
+                .param_event_id(input_block, index)
+                .load(Ordering::Acquire);
+            let offset = transport
+                .param_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let val_bits = transport
+                .param_event_value(input_block, index)
+                .load(Ordering::Acquire);
+            let value = f64::from_bits(val_bits);
+            processor.add_parameter_change(param_id, offset, value);
+        }
+
         for frame in 0..frames {
             let sample = frame * CHANNELS;
             left_in[frame] = f32::from_bits(
@@ -859,10 +1058,19 @@ impl SandboxTransport {
         self.health()
             .store(PluginHealth::Available.code(), Ordering::Release);
         self.heartbeat_sequence().store(1, Ordering::Release);
+        let is_clamped = latency_samples > MAX_SANDBOX_LATENCY_SAMPLES as u32;
         self.child_delay_samples().store(
             latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
             Ordering::Release,
         );
+        self.latency_clamped()
+            .store(if is_clamped { 1 } else { 0 }, Ordering::Release);
+        self.raw_latency_samples()
+            .store(latency_samples, Ordering::Release);
+        self.restart_component_flags().store(0, Ordering::Release);
+        for block in 0..SANDBOX_RING_BLOCKS {
+            self.param_event_count(block).store(0, Ordering::Release);
+        }
         for sample in 0..RING_SAMPLES {
             self.input_sample(0, sample)
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
@@ -923,6 +1131,52 @@ impl SandboxTransport {
         self.atomic_u32(CHILD_DELAY_SAMPLES)
     }
 
+    fn restart_component_flags(&self) -> &AtomicU32 {
+        self.atomic_u32(RESTART_COMPONENT_FLAGS)
+    }
+
+    fn latency_clamped(&self) -> &AtomicU32 {
+        self.atomic_u32(LATENCY_CLAMPED)
+    }
+
+    fn raw_latency_samples(&self) -> &AtomicU32 {
+        self.atomic_u32(RAW_LATENCY_SAMPLES)
+    }
+
+    fn param_event_count(&self, block: usize) -> &AtomicU32 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        self.atomic_u32(PARAM_EVENTS_COUNT_BASE + block * std::mem::size_of::<u32>())
+    }
+
+    fn param_event_id(&self, block: usize, index: usize) -> &AtomicU32 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        assert!(index < MAX_BLOCK_PARAM_EVENTS);
+        let offset = PARAM_EVENTS_DATA_BASE
+            + block * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE
+            + index * PARAM_EVENT_SIZE;
+        self.atomic_u32(offset)
+    }
+
+    fn param_event_offset(&self, block: usize, index: usize) -> &std::sync::atomic::AtomicI32 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        assert!(index < MAX_BLOCK_PARAM_EVENTS);
+        let offset = PARAM_EVENTS_DATA_BASE
+            + block * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE
+            + index * PARAM_EVENT_SIZE
+            + 4;
+        self.atomic_i32(offset)
+    }
+
+    fn param_event_value(&self, block: usize, index: usize) -> &AtomicU64 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        assert!(index < MAX_BLOCK_PARAM_EVENTS);
+        let offset = PARAM_EVENTS_DATA_BASE
+            + block * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE
+            + index * PARAM_EVENT_SIZE
+            + 8;
+        self.atomic_u64(offset)
+    }
+
     fn input_sample(&self, block: usize, sample: usize) -> &AtomicU32 {
         self.atomic_u32(INPUT_BASE + (block * BLOCK_SAMPLES + sample) * std::mem::size_of::<u32>())
     }
@@ -945,6 +1199,23 @@ impl SandboxTransport {
         // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
         // atomics for cross-process synchronization.
         unsafe { &*(self.mmap.as_ptr().add(offset).cast::<AtomicU32>()) }
+    }
+
+    fn atomic_i32(&self, offset: usize) -> &std::sync::atomic::AtomicI32 {
+        assert_eq!(
+            offset % std::mem::align_of::<std::sync::atomic::AtomicI32>(),
+            0
+        );
+        assert!(offset + std::mem::size_of::<std::sync::atomic::AtomicI32>() <= self.mmap.len());
+        // SAFETY: offsets are fixed, aligned, within the live mmap, and used only as
+        // atomics for cross-process synchronization.
+        unsafe {
+            &*(self
+                .mmap
+                .as_ptr()
+                .add(offset)
+                .cast::<std::sync::atomic::AtomicI32>())
+        }
     }
 }
 
@@ -1020,11 +1291,28 @@ fn unique_transport_path() -> PathBuf {
     path
 }
 
-fn parse_ready_latency(line: &str) -> Option<u32> {
+fn parse_ready_json(line: &str) -> Option<ReadyMessage> {
+    let line = line.trim();
+    if line.starts_with("ready {") {
+        let json_part = &line["ready ".len()..];
+        if let Ok(msg) = serde_json::from_str::<ReadyMessage>(json_part) {
+            return Some(msg);
+        }
+    }
+    // Fallback parser for plain text
     let mut parts = line.split_whitespace();
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("ready"), Some("latency"), Some(value), None) => value.parse().ok(),
-        (Some("ready"), None, None, None) => Some(0),
+        (Some("ready"), Some("latency"), Some(value), None) => {
+            let lat = value.parse().ok()?;
+            Some(ReadyMessage {
+                latency: lat,
+                parameters: Vec::new(),
+            })
+        }
+        (Some("ready"), None, None, None) => Some(ReadyMessage {
+            latency: 0,
+            parameters: Vec::new(),
+        }),
         _ => None,
     }
 }
@@ -1036,5 +1324,21 @@ fn discover_host_binary() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    None
+    let file_name = format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX);
+    [
+        std::env::current_exe().ok().map(|mut path| {
+            while path
+                .file_name()
+                .is_some_and(|name| name != "debug" && name != "release")
+            {
+                path.pop();
+            }
+            path.join(&file_name)
+        }),
+        Some(PathBuf::from("target/debug").join(&file_name)),
+        Some(PathBuf::from("target/release").join(&file_name)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| path.is_file())
 }

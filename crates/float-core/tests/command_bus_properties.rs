@@ -3,9 +3,10 @@
 use float_core::{
     Actor, AddClip, AddMediaAsset, AddTrack, ApplyBatchResult, ApplyContext, AudioClipContent,
     Batch, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus,
-    CommandError, CommandKind, CommandPolicy, Db, DeleteClip, DeleteTrack, DurationValue, Edge,
-    Fade, FadeCurve, MediaAsset, MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel,
-    Project, ProjectId, ProjectMeta, SampleTime, SetClipGain, SetClipTimebase, SetFade, SetTempo,
+    CommandError, CommandImpl, CommandKind, CommandPolicy, CreativeIntentId, Db, DeleteClip,
+    DeleteTrack, DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement, MediaAsset,
+    MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
+    ProjectMeta, SampleTime, SetClipGain, SetClipTimebase, SetCreativeIntent, SetFade, SetTempo,
     SetTrackParam, SplitClip, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
     TrackKind, TrackMixState, TrackParam, TrimClip,
 };
@@ -105,6 +106,58 @@ fn permissive_policy(max_batch_size: usize) -> CommandPolicy {
 
 fn user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[test]
+fn set_creative_intent_commits_diffs_history_and_undoes() {
+    let mut bus = CommandBus::new(project(vec![audio_track(2, Vec::new())]));
+    let intent = CreativeIntentId::from_uuid(Uuid::from_u128(24));
+    let batch = Batch::new(
+        "set intent",
+        vec![Command::SetCreativeIntent(SetCreativeIntent {
+            intent,
+            scope: IntentScope::Track { track: track_id(2) },
+            statement: IntentStatement {
+                text: "make this feel wider".to_owned(),
+                timestamp_ms: 100,
+            },
+            preference_log: Vec::new(),
+        })],
+    );
+    let result = bus
+        .apply_batch(batch, user_context(100, permissive_policy(8)))
+        .unwrap();
+    let ApplyBatchResult::Committed(commit) = result else {
+        panic!("execute context should commit");
+    };
+    assert_eq!(commit.structured_diff().changes().len(), 1);
+    assert_eq!(
+        bus.project()
+            .creative_intent(intent)
+            .unwrap()
+            .statement()
+            .text,
+        "make this feel wider"
+    );
+    assert!(
+        bus.project()
+            .creative_intent(intent)
+            .unwrap()
+            .vector()
+            .is_none()
+    );
+    assert_eq!(bus.history().len(), 1);
+    assert_eq!(
+        bus.history()[0].forward_commands()[0].kind(),
+        CommandKind::SetCreativeIntent
+    );
+
+    bus.undo(
+        &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        false,
+    )
+    .unwrap();
+    assert!(bus.project().creative_intent(intent).is_none());
 }
 
 #[test]

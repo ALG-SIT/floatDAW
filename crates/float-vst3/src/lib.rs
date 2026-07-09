@@ -18,6 +18,8 @@ pub const VST3_SDK_BUILD_DIR_ENV: &str = "STEINBERG_VST3_SDK_BUILD_DIR";
 pub const FLOAT_VST3_AGAIN_BUNDLE_ENV: &str = "FLOAT_VST3_AGAIN_BUNDLE";
 /// Environment variable overriding the built ADelay bundle path.
 pub const FLOAT_VST3_ADELAY_BUNDLE_ENV: &str = "FLOAT_VST3_ADELAY_BUNDLE";
+/// Environment variable that turns SDK-gated test skips into failures.
+pub const FLOAT_REQUIRE_VST3_SDK_ENV: &str = "FLOAT_REQUIRE_VST3_SDK";
 
 /// Minimal SDK discovery result used by the child process before loading VST3s.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +73,11 @@ pub fn discover_again_bundle() -> Option<PathBuf> {
     std::env::var_os(FLOAT_VST3_AGAIN_BUNDLE_ENV)
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(VST3_SDK_BUILD_DIR_ENV).map(Vst3Sdk::again_bundle))
+        .or_else(|| {
+            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+            let again = manifest.join("../../target/vst3sdk-xcode/VST3/Release/again.vst3");
+            again.exists().then_some(again)
+        })
 }
 
 /// Returns the configured ADelay bundle path if present.
@@ -78,6 +85,11 @@ pub fn discover_adelay_bundle() -> Option<PathBuf> {
     std::env::var_os(FLOAT_VST3_ADELAY_BUNDLE_ENV)
         .map(PathBuf::from)
         .or_else(|| std::env::var_os(VST3_SDK_BUILD_DIR_ENV).map(Vst3Sdk::adelay_bundle))
+        .or_else(|| {
+            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+            let adelay = manifest.join("../../target/vst3sdk-xcode/VST3/Release/adelay.vst3");
+            adelay.exists().then_some(adelay)
+        })
 }
 
 /// Returns the conventional HostChecker bundle path if an SDK build dir is configured.
@@ -88,6 +100,47 @@ pub fn discover_hostchecker_bundle() -> Option<PathBuf> {
             std::env::var_os(VST3_SDK_BUILD_DIR_ENV)
                 .map(|dir| PathBuf::from(dir).join("VST3/Release/host-checker.vst3"))
         })
+        .or_else(|| {
+            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+            let checker =
+                manifest.join("../../target/vst3sdk-xcode/VST3/Release/host-checker.vst3");
+            checker.exists().then_some(checker)
+        })
+}
+
+/// Returns a discovered SDK example bundle or skips/fails with an explicit reason.
+///
+/// When [`FLOAT_REQUIRE_VST3_SDK_ENV`] is set, missing SDK material is a hard
+/// failure so CI cannot hide SDK coverage gaps behind green skips.
+pub fn sdk_bundle_or_skip(name: &str, bundle: Option<PathBuf>) -> Option<PathBuf> {
+    match bundle {
+        Some(bundle) if bundle.exists() => {
+            eprintln!(
+                "running SDK-backed VST3 coverage for {name}: {}",
+                bundle.display()
+            );
+            Some(bundle)
+        }
+        Some(bundle) => {
+            let message = format!(
+                "SDK-backed VST3 coverage for {name} requires bundle at {}, but it does not exist",
+                bundle.display()
+            );
+            if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+                panic!("{message}; unset {FLOAT_REQUIRE_VST3_SDK_ENV} to allow an explicit skip");
+            }
+            eprintln!("skipping {message}");
+            None
+        }
+        None => {
+            let message = "SDK-backed VST3 coverage requires STEINBERG_VST3_SDK_DIR/STEINBERG_VST3_SDK_BUILD_DIR or FLOAT_VST3_*_BUNDLE; ADR-0029 auto-detects target/vst3sdk-xcode/VST3/Release/*.vst3";
+            if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+                panic!("{message}; unset {FLOAT_REQUIRE_VST3_SDK_ENV} to allow an explicit skip");
+            }
+            eprintln!("skipping SDK-backed VST3 coverage for {name}: {message}");
+            None
+        }
+    }
 }
 
 /// SDK-backed VST3 processor handle.
@@ -101,14 +154,25 @@ impl Vst3Processor {
         bundle_path: impl AsRef<Path>,
         sample_rate: f64,
         max_samples_per_block: i32,
+        restart_flags: *mut u32,
     ) -> Result<Self, Vst3Error> {
-        ffi::create(bundle_path.as_ref(), sample_rate, max_samples_per_block)
-            .map(|raw| Self { raw })
+        ffi::create(
+            bundle_path.as_ref(),
+            sample_rate,
+            max_samples_per_block,
+            restart_flags,
+        )
+        .map(|raw| Self { raw })
     }
 
     /// Returns the plugin-reported processing latency.
     pub fn latency_samples(&self) -> u32 {
         ffi::latency_samples(self.raw)
+    }
+
+    /// Restarts the component by cycling its active state (e.g. to update latency).
+    pub fn restart_component(&mut self) {
+        ffi::restart_component(self.raw);
     }
 
     /// Sets a normalized VST3 parameter value.
@@ -118,6 +182,36 @@ impl Vst3Processor {
         value: f64,
     ) -> Result<(), Vst3Error> {
         ffi::set_parameter_normalized(self.raw, parameter_id, value)
+    }
+
+    /// Clears any accumulated parameter changes.
+    pub fn clear_parameter_changes(&mut self) {
+        ffi::clear_parameter_changes(self.raw);
+    }
+
+    /// Accumulates one parameter change for the next processing block.
+    pub fn add_parameter_change(&mut self, parameter_id: u32, sample_offset: i32, value: f64) {
+        ffi::add_parameter_change(self.raw, parameter_id, sample_offset, value);
+    }
+
+    /// Returns the number of parameters.
+    pub fn parameter_count(&self) -> i32 {
+        ffi::get_parameter_count(self.raw)
+    }
+
+    /// Returns parameter metadata at the given index.
+    pub fn parameter_info(&self, index: i32) -> Option<ffi::FloatVst3ParameterInfo> {
+        ffi::get_parameter_info(self.raw, index)
+    }
+
+    /// Converts a plain parameter value to a normalized value.
+    pub fn plain_to_normalized(&self, parameter_id: u32, plain: f64) -> f64 {
+        ffi::plain_to_normalized(self.raw, parameter_id, plain)
+    }
+
+    /// Converts a normalized parameter value to a plain value.
+    pub fn normalized_to_plain(&self, parameter_id: u32, normalized: f64) -> f64 {
+        ffi::normalized_to_plain(self.raw, parameter_id, normalized)
     }
 
     /// Processes one stereo block.
@@ -196,21 +290,58 @@ mod ffi {
         len: usize,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FloatVst3ParameterInfo {
+        pub id: u32,
+        pub name: [c_char; 128],
+        pub title: [c_char; 128],
+        pub units: [c_char; 128],
+        pub step_count: c_int,
+        pub default_value: c_double,
+        pub flags: c_int,
+    }
+
     unsafe extern "C" {
         fn float_vst3_create(
             bundle_path: *const c_char,
             sample_rate: c_double,
             max_block: c_int,
+            restart_flags: *mut u32,
             error: *mut c_char,
             error_len: usize,
         ) -> *mut FloatVst3Handle;
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
+        fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
             normalized: c_double,
         ) -> c_int;
+        fn float_vst3_clear_parameter_changes(handle: *mut FloatVst3Handle);
+        fn float_vst3_add_parameter_change(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            sample_offset: c_int,
+            value: c_double,
+        );
+        fn float_vst3_get_parameter_count(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_get_parameter_info(
+            handle: *mut FloatVst3Handle,
+            index: c_int,
+            info: *mut FloatVst3ParameterInfo,
+        ) -> c_int;
+        fn float_vst3_plain_to_normalized(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            plain: c_double,
+        ) -> c_double;
+        fn float_vst3_normalized_to_plain(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            normalized: c_double,
+        ) -> c_double;
         fn float_vst3_process(
             handle: *mut FloatVst3Handle,
             in_l: *const f32,
@@ -232,6 +363,7 @@ mod ffi {
         path: &Path,
         sample_rate: f64,
         max_block: i32,
+        restart_flags: *mut u32,
     ) -> Result<*mut FloatVst3Handle, Vst3Error> {
         let path =
             CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
@@ -244,6 +376,7 @@ mod ffi {
                 path.as_ptr(),
                 sample_rate,
                 max_block,
+                restart_flags,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -268,6 +401,73 @@ mod ffi {
     pub fn latency_samples(raw: *mut FloatVst3Handle) -> u32 {
         // SAFETY: raw is a live processor handle while Vst3Processor is alive.
         unsafe { float_vst3_latency_samples(raw) }
+    }
+
+    pub fn restart_component(raw: *mut FloatVst3Handle) {
+        if !raw.is_null() {
+            unsafe { float_vst3_restart_component(raw) };
+        }
+    }
+
+    pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
+        if !raw.is_null() {
+            unsafe { float_vst3_clear_parameter_changes(raw) };
+        }
+    }
+
+    pub fn add_parameter_change(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        sample_offset: i32,
+        value: f64,
+    ) {
+        if !raw.is_null() {
+            unsafe { float_vst3_add_parameter_change(raw, parameter_id, sample_offset, value) };
+        }
+    }
+
+    pub fn get_parameter_count(raw: *mut FloatVst3Handle) -> i32 {
+        if raw.is_null() {
+            0
+        } else {
+            unsafe { float_vst3_get_parameter_count(raw) }
+        }
+    }
+
+    pub fn get_parameter_info(
+        raw: *mut FloatVst3Handle,
+        index: i32,
+    ) -> Option<FloatVst3ParameterInfo> {
+        if raw.is_null() {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<FloatVst3ParameterInfo>::uninit();
+        let res = unsafe { float_vst3_get_parameter_info(raw, index, info.as_mut_ptr()) };
+        if res == 1 {
+            Some(unsafe { info.assume_init() })
+        } else {
+            None
+        }
+    }
+
+    pub fn plain_to_normalized(raw: *mut FloatVst3Handle, parameter_id: u32, plain: f64) -> f64 {
+        if raw.is_null() {
+            plain
+        } else {
+            unsafe { float_vst3_plain_to_normalized(raw, parameter_id, plain) }
+        }
+    }
+
+    pub fn normalized_to_plain(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        normalized: f64,
+    ) -> f64 {
+        if raw.is_null() {
+            normalized
+        } else {
+            unsafe { float_vst3_normalized_to_plain(raw, parameter_id, normalized) }
+        }
     }
 
     pub fn set_parameter_normalized(
@@ -361,10 +561,23 @@ mod ffi {
 
     pub enum FloatVst3Handle {}
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct FloatVst3ParameterInfo {
+        pub id: u32,
+        pub name: [std::os::raw::c_char; 128],
+        pub title: [std::os::raw::c_char; 128],
+        pub units: [std::os::raw::c_char; 128],
+        pub step_count: std::os::raw::c_int,
+        pub default_value: std::os::raw::c_double,
+        pub flags: std::os::raw::c_int,
+    }
+
     pub fn create(
         _path: &Path,
         _sample_rate: f64,
         _max_block: i32,
+        _restart_flags: *mut u32,
     ) -> Result<*mut FloatVst3Handle, Vst3Error> {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
@@ -377,6 +590,8 @@ mod ffi {
         0
     }
 
+    pub fn restart_component(_raw: *mut FloatVst3Handle) {}
+
     pub fn set_parameter_normalized(
         _raw: *mut FloatVst3Handle,
         _parameter_id: u32,
@@ -385,6 +600,34 @@ mod ffi {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
         })
+    }
+
+    pub fn clear_parameter_changes(_raw: *mut FloatVst3Handle) {}
+    pub fn add_parameter_change(
+        _raw: *mut FloatVst3Handle,
+        _parameter_id: u32,
+        _sample_offset: i32,
+        _value: f64,
+    ) {
+    }
+    pub fn get_parameter_count(_raw: *mut FloatVst3Handle) -> i32 {
+        0
+    }
+    pub fn get_parameter_info(
+        _raw: *mut FloatVst3Handle,
+        _index: i32,
+    ) -> Option<FloatVst3ParameterInfo> {
+        None
+    }
+    pub fn plain_to_normalized(_raw: *mut FloatVst3Handle, _parameter_id: u32, plain: f64) -> f64 {
+        plain
+    }
+    pub fn normalized_to_plain(
+        _raw: *mut FloatVst3Handle,
+        _parameter_id: u32,
+        normalized: f64,
+    ) -> f64 {
+        normalized
     }
 
     pub fn process(
@@ -425,13 +668,10 @@ mod tests {
 
     #[test]
     fn sdk_backed_again_state_roundtrip_reproduces_output_when_bundle_is_configured() {
-        let Some(bundle) = discover_again_bundle() else {
+        let Some(bundle) = sdk_bundle_or_skip("AGain", discover_again_bundle()) else {
             return;
         };
-        if !bundle.exists() {
-            return;
-        }
-        let mut first = Vst3Processor::load(&bundle, 48_000.0, 128).unwrap();
+        let mut first = Vst3Processor::load(&bundle, 48_000.0, 128, std::ptr::null_mut()).unwrap();
         first.set_parameter_normalized(0, 0.25).unwrap();
         let input = [0.5_f32; 128];
         let mut first_left = [0.0_f32; 128];
@@ -451,7 +691,7 @@ mod tests {
         let loaded = float_persist::load_plugin_state(temp.path(), &state_ref).unwrap();
         assert_eq!(loaded, state);
 
-        let mut second = Vst3Processor::load(&bundle, 48_000.0, 128).unwrap();
+        let mut second = Vst3Processor::load(&bundle, 48_000.0, 128, std::ptr::null_mut()).unwrap();
         second.set_state(&loaded).unwrap();
         let mut second_left = [0.0_f32; 128];
         let mut second_right = [0.0_f32; 128];
@@ -464,19 +704,16 @@ mod tests {
 
     #[test]
     fn sdk_latency_query_uses_real_get_latency_samples_when_bundle_is_configured() {
-        let Some(hostchecker) = discover_hostchecker_bundle() else {
+        let Some(hostchecker) = sdk_bundle_or_skip("host-checker", discover_hostchecker_bundle())
+        else {
             return;
         };
-        if !hostchecker.exists() {
-            return;
-        }
-        let processor = Vst3Processor::load(&hostchecker, 48_000.0, 128).unwrap();
+        let processor =
+            Vst3Processor::load(&hostchecker, 48_000.0, 128, std::ptr::null_mut()).unwrap();
         assert_eq!(processor.latency_samples(), 0);
 
-        if let Some(adelay) = discover_adelay_bundle()
-            && adelay.exists()
-        {
-            let adelay = Vst3Processor::load(&adelay, 48_000.0, 128).unwrap();
+        if let Some(adelay) = sdk_bundle_or_skip("ADelay", discover_adelay_bundle()) {
+            let adelay = Vst3Processor::load(&adelay, 48_000.0, 128, std::ptr::null_mut()).unwrap();
             assert_eq!(adelay.latency_samples(), 0);
         }
     }

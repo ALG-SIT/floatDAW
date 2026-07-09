@@ -15,8 +15,8 @@ use float_core::{
     StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
-    AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, NullBackend, PlaybackMedia,
-    RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest,
+    AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
+    PlaybackMedia, RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest,
 };
 use float_media::MediaBuffer;
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend as _, PluginId as RuntimePluginId};
@@ -26,6 +26,9 @@ use uuid::Uuid;
 static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 const SAMPLE_RATE: u32 = 48_000;
+const FLOAT_REQUIRE_VST3_SDK_ENV: &str = "FLOAT_REQUIRE_VST3_SDK";
+const FLOAT_REQUIRE_SELF_CLAP_ENV: &str = "FLOAT_REQUIRE_SELF_CLAP";
+static SANDBOX_CHILD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn project_id(value: u128) -> ProjectId {
     ProjectId::from_uuid(Uuid::from_u128(value))
@@ -120,6 +123,79 @@ fn build_service(project: Project, media: PlaybackMedia) -> EngineService {
     EngineService::new(CommandBus::new(project), media, 64).unwrap()
 }
 
+fn configure_sdk_again_or_skip(test_name: &str) -> bool {
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let host = std::env::var_os("FLOAT_PLUGIN_HOST")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(workspace_root.join("target/debug/float-plugin-host")));
+    let bundle = std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE")
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(workspace_root.join("target/vst3sdk-xcode/VST3/Release/again.vst3")));
+    let Some(host) = host.filter(|path| path.is_file()) else {
+        let message = "FLOAT_PLUGIN_HOST is unset and target/debug/float-plugin-host is missing";
+        if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+            panic!("{test_name} requires SDK-backed VST3 host: {message}");
+        }
+        eprintln!("skipping {test_name}: {message}");
+        return false;
+    };
+    let Some(bundle) = bundle.filter(|path| path.exists()) else {
+        let message = "AGain bundle is missing; set FLOAT_VST3_AGAIN_BUNDLE or build ADR-0029 target/vst3sdk-xcode/VST3/Release/again.vst3";
+        if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+            panic!("{test_name} requires SDK-backed VST3 bundle: {message}");
+        }
+        eprintln!("skipping {test_name}: {message}");
+        return false;
+    };
+    eprintln!(
+        "running {test_name} with host={} bundle={}",
+        host.display(),
+        bundle.display()
+    );
+    true
+}
+
+fn require_self_clap_or_skip(test_name: &str) -> bool {
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let file_name = format!(
+        "{}float_self_clap{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let configured = std::env::var_os("FLOAT_SELF_CLAP_PATH").map(std::path::PathBuf::from);
+    let candidates = configured.clone().into_iter().chain([
+        workspace_root.join("target/debug").join(&file_name),
+        workspace_root.join("target/release").join(&file_name),
+        workspace_root.join("target/debug/deps").join(&file_name),
+        workspace_root.join("dist/FloatDSP.clap"),
+    ]);
+    if let Some(path) = candidates.into_iter().find(|path| path.is_file()) {
+        eprintln!(
+            "running {test_name} with self CLAP binary={}",
+            path.display()
+        );
+        return true;
+    }
+    let message = match &configured {
+        Some(path) => format!(
+            "FLOAT_SELF_CLAP_PATH is set to {}, but the file does not exist",
+            path.display()
+        ),
+        None => "self CLAP cdylib is missing; run cargo build -p float-self-clap or set FLOAT_SELF_CLAP_PATH".to_owned(),
+    };
+    if configured.is_some() || std::env::var_os(FLOAT_REQUIRE_SELF_CLAP_ENV).is_some() {
+        panic!("{test_name} requires self CLAP binary: {message}");
+    }
+    eprintln!("skipping {test_name}: {message}");
+    false
+}
+
+fn sandbox_child_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    SANDBOX_CHILD_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn pdc_aligns_tracks_through_a_live_latency_processor_exactly() {
     let media = media_id(700);
@@ -204,6 +280,9 @@ fn builtin_effect_chain_changes_audio_and_offline_matches_rt_exactly() {
 
 #[test]
 fn self_clap_backend_runs_in_shared_offline_and_rt_graph_path() {
+    if !require_self_clap_or_skip("self_clap_backend_runs_in_shared_offline_and_rt_graph_path") {
+        return;
+    }
     let media = media_id(7_040);
     let source: Vec<f32> = (0..128)
         .map(|frame| ((frame as f32) * 0.05).sin() * 0.4)
@@ -236,6 +315,7 @@ fn self_clap_backend_runs_in_shared_offline_and_rt_graph_path() {
 
 #[test]
 fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
+    let _guard = sandbox_child_test_guard();
     let media = media_id(7_030);
     let source = [0.5_f32; 128];
     let instance = InstanceId::from_uuid(Uuid::from_u128(7_031));
@@ -275,9 +355,10 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
 
 #[test]
 fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
-    if std::env::var_os("FLOAT_PLUGIN_HOST").is_none()
-        || std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE").is_none()
-    {
+    let _guard = sandbox_child_test_guard();
+    if !configure_sdk_again_or_skip(
+        "sdk_again_runs_in_child_over_shared_memory_live_compiled_graph",
+    ) {
         return;
     }
     let media = media_id(7_032);
@@ -308,21 +389,88 @@ fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
         64,
     )
     .unwrap();
-    let offline = service.render_current(0, 256).unwrap();
+    let first = service.render_current(0, 128).unwrap();
+    assert!(first.warnings.is_empty());
+    assert!(first.samples.iter().all(|sample| *sample == 0.0));
+    thread::sleep(std::time::Duration::from_millis(20));
+    let offline = service.render_current(128, 128).unwrap();
     assert!(offline.warnings.is_empty());
-    assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
     assert!(
-        offline.samples[256..]
+        offline
+            .samples
             .iter()
             .all(|sample| (*sample - 0.125).abs() < 1.0e-6),
         "first processed samples: {:?}",
-        &offline.samples[256..264]
+        &offline.samples[..8]
     );
     service.shutdown().unwrap();
 }
 
 #[test]
+fn sdk_again_sigkill_recovers_to_bypass_and_reports_crashed() {
+    let _guard = sandbox_child_test_guard();
+    if !configure_sdk_again_or_skip("sdk_again_sigkill_recovers_to_bypass_and_reports_crashed") {
+        return;
+    }
+    let media = media_id(7_040);
+    let source = [0.5_f32; 256];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_041));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.steinberg.again".to_owned(),
+        },
+        "sdk-again-sigkill",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 0.25);
+    let track = Track::from_parts(
+        track_id(7_040),
+        TrackKind::Audio,
+        "SDK AGain Sigkill",
+        vec![audio_clip(7_040, media, 0, 0, 256)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+
+    let _ = service.render_current(0, 128).unwrap();
+    let snapshot = service.snapshot();
+    assert_eq!(
+        snapshot.plugin_health()[0].health,
+        float_plugin_sandbox::PluginHealth::Available
+    );
+
+    assert!(service.kill_sandbox_child_for_test(instance));
+
+    thread::sleep(std::time::Duration::from_millis(150));
+    let snapshot = service.snapshot();
+    assert_eq!(
+        snapshot.plugin_health()[0].health,
+        float_plugin_sandbox::PluginHealth::Crashed
+    );
+
+    let offline = service.render_current(128, 128).unwrap();
+    assert!(
+        offline
+            .samples
+            .iter()
+            .all(|sample| (*sample - 0.5).abs() < 1.0e-6)
+    );
+
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn backend_neutral_vst3_param_id_drives_sandbox_gain_test_live() {
+    let _guard = sandbox_child_test_guard();
     let media = media_id(7_035);
     let source = [0.5_f32; 128];
     let instance = InstanceId::from_uuid(Uuid::from_u128(7_036));
@@ -389,6 +537,7 @@ fn backend_neutral_vst3_param_id_drives_sandbox_gain_test_live() {
 
 #[test]
 fn pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly() {
+    let _guard = sandbox_child_test_guard();
     let media = media_id(7_040);
     let impulse = [1.0_f32, 0.0, 0.0, 0.0];
     let left = Track::from_parts(
@@ -435,6 +584,9 @@ fn pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly() {
 
 #[test]
 fn host_loaded_eq_comp_chain_matches_builtin_and_offline_rt() {
+    if !require_self_clap_or_skip("host_loaded_eq_comp_chain_matches_builtin_and_offline_rt") {
+        return;
+    }
     let media = media_id(7_060);
     let source: Vec<f32> = (0..512)
         .map(|frame| ((frame as f32) * 0.037).sin() * 0.85)
@@ -528,6 +680,11 @@ fn host_loaded_eq_comp_chain_matches_builtin_and_offline_rt() {
 
 #[test]
 fn block_events_reach_retained_clap_in_order_without_callback_allocations() {
+    if !require_self_clap_or_skip(
+        "block_events_reach_retained_clap_in_order_without_callback_allocations",
+    ) {
+        return;
+    }
     let media = media_id(7_070);
     let source = [0.4_f32; 128];
     let instance = InstanceId::from_uuid(Uuid::from_u128(7_071));
@@ -699,6 +856,91 @@ fn builtin_effect_callback_path_is_allocation_free() {
     assert_eq!(assert_no_alloc::violation_count(), 0);
     drop(stream);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn pdc_resolve_during_callback_path_is_allocation_free() {
+    let media = media_id(7_058);
+    let source = [0.5_f32; 256];
+    let dry = audio_track(
+        7_058,
+        vec![audio_clip(7_058, media, 0, 0, 256)],
+        TrackMixState::default(),
+    );
+    let delayed = Track::from_parts(
+        track_id(7_059),
+        TrackKind::Audio,
+        "PDC allocation gate",
+        vec![audio_clip(7_059, media, 0, 0, 256)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(7_060)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "test.latency".to_owned(),
+            },
+            "latency-slot",
+            64,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let media = media_map(&[(media, 1, &source)]);
+    let project = build_project(vec![dry, delayed], &[media_id(7_058)]);
+    let graph = GraphCompiler::new().compile(&project, &media, 0).unwrap();
+    let mut output = [0.0_f32; 256];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        graph.render_offline_block(0, &mut output);
+        graph.resolve_pdc();
+        graph.render_offline_block(128, &mut output);
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+}
+
+#[test]
+fn pdc_resolve_with_clamped_sandbox_plugin_is_allocation_free() {
+    let media = media_id(7_078);
+    let source = [0.5_f32; 256];
+    let dry = audio_track(
+        7_078,
+        vec![audio_clip(7_078, media, 0, 0, 256)],
+        TrackMixState::default(),
+    );
+    let delayed_sandbox = Track::from_parts(
+        track_id(7_079),
+        TrackKind::Audio,
+        "PDC sandbox allocation gate",
+        vec![audio_clip(7_079, media, 0, 0, 256)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(7_080)),
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+            },
+            "sandbox-slot",
+            5000,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let media = media_map(&[(media, 1, &source)]);
+    let project = build_project(vec![dry, delayed_sandbox], &[media_id(7_078)]);
+    let graph = GraphCompiler::new().compile(&project, &media, 0).unwrap();
+    let mut output = [0.0_f32; 256];
+
+    let health = graph.plugin_health();
+    assert_eq!(health.len(), 1);
+    assert!(health[0].latency_clamped);
+    assert_eq!(health[0].raw_latency, 5000);
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        graph.render_offline_block(0, &mut output);
+        graph.resolve_pdc();
+        graph.render_offline_block(128, &mut output);
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
 }
 
 #[test]
@@ -1580,6 +1822,9 @@ fn retained_clap_sixty_four_track_project_is_measured() {
 }
 
 fn measure_retained_clap_tracks(track_count: usize, blocks: usize) {
+    if !require_self_clap_or_skip("measure_retained_clap_tracks") {
+        return;
+    }
     let id = media_id(40_000 + track_count as u128);
     let source = vec![0.001; 128 * blocks];
     let tracks = (0..track_count)

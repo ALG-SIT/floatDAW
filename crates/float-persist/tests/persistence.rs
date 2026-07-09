@@ -4,14 +4,15 @@ use std::fs;
 
 use float_core::{
     AudioClipContent, AutomationLane, AutomationLaneId, BeatTick, Clip, ClipContent, ClipExtent,
-    ClipFades, ClipId, ClipPlacement, Db, DurationValue, EffectInstance, Fade, FadeCurve,
-    InstanceId, MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan,
+    ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue,
+    EffectInstance, Fade, FadeCurve, InstanceId, IntentScope, IntentStatement, MediaAsset, MediaId,
+    MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PreferenceAction, PreferenceEvent,
     Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, StretchMode, TempoMap,
     TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
-    load_project, save_project, serialize_project_json,
+    deserialize_project_json, load_project, save_project, serialize_project_json,
 };
 use proptest::prelude::*;
 use serde_json::Value;
@@ -248,6 +249,42 @@ fn simple_project(name: &str) -> Project {
         Vec::new(),
     )
     .unwrap()
+}
+
+#[test]
+fn creative_intents_round_trip_through_project_json() {
+    let base = simple_project("intent track");
+    let track = base.tracks()[0].id();
+    let intent = CreativeIntent::from_parts(
+        CreativeIntentId::from_uuid(Uuid::from_u128(0x24)),
+        IntentScope::Track { track },
+        IntentStatement {
+            text: "warmer chorus lift".to_owned(),
+            timestamp_ms: 10,
+        },
+        None,
+        vec![PreferenceEvent {
+            action: PreferenceAction::Refined,
+            timestamp_ms: 11,
+            note: Some("kept as derived cache".to_owned()),
+        }],
+    );
+    let project = Project::with_creative_intents(
+        base.meta().clone(),
+        base.tracks().to_vec(),
+        base.mixer().clone(),
+        base.pool().to_vec(),
+        vec![intent.clone()],
+    )
+    .unwrap();
+
+    let bytes = serialize_project_json(&project, ProjectRevision::new(7), "0.1.0").unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["creative_intents"][0]["vector"], Value::Null);
+    let loaded = deserialize_project_json(&bytes).unwrap();
+    assert_eq!(loaded.revision(), ProjectRevision::new(7));
+    assert_eq!(loaded.project().creative_intents(), &[intent]);
+    assert!(loaded.project().creative_intents()[0].vector().is_none());
 }
 
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {

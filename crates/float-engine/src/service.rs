@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
     CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
-    MediaId, Project, ProjectRevision, Timestamp,
+    InstanceId, MediaId, Project, ProjectRevision, Timestamp,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -65,6 +65,8 @@ pub struct EngineSnapshot {
     history: Vec<HistoryEntry>,
     history_cursor: usize,
     plugin_health: Vec<PluginHealthSnapshot>,
+    plugin_parameters:
+        std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>,
 }
 
 impl EngineSnapshot {
@@ -96,6 +98,14 @@ impl EngineSnapshot {
     /// Returns current runtime plug-in health keyed by effect instance.
     pub fn plugin_health(&self) -> &[PluginHealthSnapshot] {
         &self.plugin_health
+    }
+
+    /// Returns dynamic plugin parameters keyed by instance.
+    pub const fn plugin_parameters(
+        &self,
+    ) -> &std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
+    {
+        &self.plugin_parameters
     }
 }
 
@@ -230,7 +240,14 @@ impl EngineService {
             history: self.bus.history().to_vec(),
             history_cursor: self.bus.history_cursor(),
             plugin_health: self.runtime.plugin_health(),
+            plugin_parameters: self.runtime.plugin_parameters(),
         }
+    }
+
+    /// Kills one sandbox child process for crash-containment regression tests.
+    #[doc(hidden)]
+    pub fn kill_sandbox_child_for_test(&self, instance_id: float_core::InstanceId) -> bool {
+        self.runtime.kill_sandbox_child_for_test(instance_id)
     }
 
     /// Returns runtime-only transport control.

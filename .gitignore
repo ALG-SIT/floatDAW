@@ -11,4 +11,4 @@ apps/desktop/src-tauri/icons/StoreLogo.png
 .vscode/
 *.swp
 external/
-
+test_out.txt

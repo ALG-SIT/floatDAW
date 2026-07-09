@@ -106,6 +106,8 @@ export type PluginHealthStatus =
 export interface PluginHealthView {
   instance_id: string;
   status: PluginHealthStatus;
+  latency_clamped?: boolean;
+  raw_latency?: number;
 }
 
 export interface EffectInstance {

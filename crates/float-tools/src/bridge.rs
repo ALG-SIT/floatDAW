@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use float_core::{Batch, CommandKind, PermissionLevel, TrackId};
+use float_core::{Batch, CommandKind, IntentScope, PermissionLevel, TrackId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
-    ComparePreviewResult, DraftStore, ExplainResult, HistoryResult, ParameterMetadata,
-    PreviewResult, ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult,
-    SampleRange, ToolApi, ToolApiBackend, ToolError, ToolErrorCode, ToolResult, TrackDetail,
-    TransportStateView,
+    ComparePreviewResult, DraftStore, ExplainResult, FxChainProposal, FxProposalContext,
+    FxProposalResult, HistoryResult, ParameterMetadata, PreviewResult, ProjectOverview,
+    ProjectPersistence, ProposalResult, RejectDraftResult, SampleRange, ToolApi, ToolApiBackend,
+    ToolError, ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -97,6 +97,12 @@ enum BridgeRequest {
         batch: Batch,
     },
     GetParameterMetadata,
+    GetFxProposalContext {
+        scope: IntentScope,
+    },
+    ProposeFxChain {
+        request: FxChainProposal,
+    },
     ProposeCommands {
         batch: Batch,
     },
@@ -275,6 +281,14 @@ impl ToolApiBackend for BridgeClient {
 
     fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
         self.call(BridgeRequest::GetParameterMetadata)
+    }
+
+    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
+        self.call(BridgeRequest::GetFxProposalContext { scope })
+    }
+
+    fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
+        self.call(BridgeRequest::ProposeFxChain { request })
     }
 
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
@@ -583,6 +597,12 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
         }
         BridgeRequest::GetParameterMetadata => {
             BridgeReply::from_result(api.get_parameter_metadata())
+        }
+        BridgeRequest::GetFxProposalContext { scope } => {
+            BridgeReply::from_result(api.get_fx_proposal_context(scope))
+        }
+        BridgeRequest::ProposeFxChain { request } => {
+            BridgeReply::from_result(api.propose_fx_chain(request))
         }
         BridgeRequest::ProposeCommands { batch } => {
             BridgeReply::from_result(api.propose_commands(batch))

@@ -79,6 +79,10 @@ pub struct PluginHealthSnapshot {
     pub instance_id: InstanceId,
     /// Current sandbox health classification.
     pub health: PluginHealth,
+    /// Whether the plugin's latency is clamped because it exceeds MAX_SANDBOX_LATENCY_SAMPLES.
+    pub latency_clamped: bool,
+    /// The raw (unclamped) latency reported by the plugin.
+    pub raw_latency: u32,
 }
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
@@ -192,7 +196,7 @@ impl GraphCompiler {
                     });
                     hosted_processors.push(CompiledProcessor {
                         instance_id: effect.id(),
-                        latency_samples: 0,
+                        latency_samples: std::sync::atomic::AtomicU32::new(0),
                         processor: CompiledProcessorKind::Hosted { chain_index, kind },
                     });
                     continue;
@@ -222,7 +226,9 @@ impl GraphCompiler {
                         };
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
-                            latency_samples: chain.latency_samples(),
+                            latency_samples: std::sync::atomic::AtomicU32::new(
+                                chain.latency_samples(),
+                            ),
                             processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
                         };
                         let mut valid = true;
@@ -251,9 +257,11 @@ impl GraphCompiler {
                     }
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
-                        latency_samples: effect.latency_samples().saturating_add(
-                            float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
-                                * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+                        latency_samples: std::sync::atomic::AtomicU32::new(
+                            effect.latency_samples().saturating_add(
+                                float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
+                                    * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+                            ),
                         ),
                         processor: CompiledProcessorKind::SandboxGain(Box::new(
                             SandboxGainChain::new(effect.latency_samples()),
@@ -298,7 +306,9 @@ impl GraphCompiler {
                 match processor {
                     Ok(processor) => processors.push(CompiledProcessor {
                         instance_id: effect.id(),
-                        latency_samples: effect.latency_samples(),
+                        latency_samples: std::sync::atomic::AtomicU32::new(
+                            effect.latency_samples(),
+                        ),
                         processor: CompiledProcessorKind::BuiltIn(processor),
                     }),
                     Err(float_plugin::PluginError::InvalidState) => {
@@ -453,23 +463,24 @@ impl GraphCompiler {
                     fade_out,
                 });
             }
+            let chain_latency = hosted_chain.as_ref().map_or_else(
+                || {
+                    processors
+                        .iter()
+                        .map(CompiledProcessor::latency_samples)
+                        .sum()
+                },
+                RetainedClapChain::latency_samples,
+            );
             tracks.push(CompiledTrack {
-                chain_latency: hosted_chain.as_ref().map_or_else(
-                    || {
-                        processors
-                            .iter()
-                            .map(CompiledProcessor::latency_samples)
-                            .sum()
-                    },
-                    RetainedClapChain::latency_samples,
-                ),
+                chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
                 clips,
                 processors,
                 automation,
                 hosted_chain,
-                compensated_delay: 0,
+                compensated_delay: std::sync::atomic::AtomicU32::new(0),
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
                 pan_bits: AtomicU64::new(track.pan().get().to_bits()),
                 mute: track.mute(),
@@ -478,11 +489,14 @@ impl GraphCompiler {
         }
         let maximum_latency = tracks
             .iter()
-            .map(|track| track.chain_latency)
+            .map(|track| track.chain_latency.load(Ordering::Acquire))
             .max()
             .unwrap_or(0);
         for track in &mut tracks {
-            track.compensated_delay = maximum_latency.saturating_sub(track.chain_latency);
+            let chain_lat = track.chain_latency.load(Ordering::Acquire);
+            track
+                .compensated_delay
+                .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
         }
         let sends = project
             .mixer()
@@ -542,20 +556,95 @@ impl CompiledGraph {
                 health.push(PluginHealthSnapshot {
                     instance_id: warning.instance_id,
                     health: PluginHealth::Unavailable,
+                    latency_clamped: false,
+                    raw_latency: 0,
                 });
             }
         }
+        let mut latency_changed = false;
         for track in &self.tracks {
             for processor in &track.processors {
                 if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    let health_state = chain.poll_health();
+                    let is_clamped = chain.is_latency_clamped();
+                    let raw_lat = chain.raw_latency_samples();
                     health.push(PluginHealthSnapshot {
                         instance_id: processor.instance_id,
-                        health: chain.poll_health(),
+                        health: health_state,
+                        latency_clamped: is_clamped,
+                        raw_latency: raw_lat,
                     });
+                    let current_lat = processor.latency_samples.load(Ordering::Acquire);
+                    let dynamic_lat = chain.dynamic_latency_samples();
+                    if current_lat != dynamic_lat {
+                        processor
+                            .latency_samples
+                            .store(dynamic_lat, Ordering::Release);
+                        latency_changed = true;
+                    }
                 }
             }
         }
+        if latency_changed {
+            self.resolve_pdc();
+        }
         health
+    }
+
+    /// Kills one sandbox child process for crash-containment regression tests.
+    #[doc(hidden)]
+    pub fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if processor.instance_id == instance_id
+                    && let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                {
+                    chain.kill_child_for_test();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Re-calculates and updates delay compensation offsets for all tracks.
+    pub fn resolve_pdc(&self) {
+        for track in &self.tracks {
+            let lat = if let Some(chain) = &track.hosted_chain {
+                chain.latency_samples()
+            } else {
+                track.processors.iter().map(|p| p.latency_samples()).sum()
+            };
+            track.chain_latency.store(lat, Ordering::Release);
+        }
+        let maximum_latency = self
+            .tracks
+            .iter()
+            .map(|track| track.chain_latency.load(Ordering::Acquire))
+            .max()
+            .unwrap_or(0);
+        for track in &self.tracks {
+            let chain_lat = track.chain_latency.load(Ordering::Acquire);
+            track
+                .compensated_delay
+                .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
+        }
+    }
+
+    /// Returns dynamic plugin parameters keyed by instance.
+    pub fn plugin_parameters(
+        &self,
+    ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
+    {
+        let mut map = std::collections::HashMap::new();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    map.insert(processor.instance_id, chain.plugin_parameters().to_vec());
+                }
+            }
+        }
+        map
     }
 
     pub(crate) fn drop_audit(&self) -> Arc<AtomicBool> {
@@ -773,8 +862,8 @@ struct CompiledTrack {
     processors: Vec<CompiledProcessor>,
     automation: Vec<CompiledAutomation>,
     hosted_chain: Option<RetainedClapChain>,
-    chain_latency: u32,
-    compensated_delay: u32,
+    chain_latency: std::sync::atomic::AtomicU32,
+    compensated_delay: std::sync::atomic::AtomicU32,
     gain_db_bits: AtomicU64,
     pan_bits: AtomicU64,
     mute: bool,
@@ -788,7 +877,8 @@ impl CompiledTrack {
         }
         let mut track_left = 0.0;
         let mut track_right = 0.0;
-        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
+        let source_sample = timeline_sample
+            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut track_left, &mut track_right);
         }
@@ -819,7 +909,8 @@ impl CompiledTrack {
         };
         let mut left = 0.0;
         let mut right = 0.0;
-        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
+        let source_sample = timeline_sample
+            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
@@ -859,7 +950,8 @@ impl CompiledTrack {
         };
         let mut left = 0.0;
         let mut right = 0.0;
-        let source_sample = timeline_sample.saturating_sub(i64::from(self.compensated_delay));
+        let source_sample = timeline_sample
+            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
@@ -894,7 +986,7 @@ impl CompiledTrack {
 
 struct CompiledProcessor {
     instance_id: InstanceId,
-    latency_samples: u32,
+    latency_samples: std::sync::atomic::AtomicU32,
     processor: CompiledProcessorKind,
 }
 
@@ -909,7 +1001,7 @@ enum CompiledProcessorKind {
 
 impl CompiledProcessor {
     fn latency_samples(&self) -> u32 {
-        self.latency_samples
+        self.latency_samples.load(Ordering::Acquire)
     }
 
     fn set_parameter_event_rt(
@@ -960,12 +1052,22 @@ impl CompiledProcessor {
                 processor.set_parameter_rt(parameter, value)
             }
             CompiledProcessorKind::SandboxGain(processor) => {
-                if parameter != "gain" {
-                    return false;
-                }
+                let parameter_id = if parameter == "gain" {
+                    0
+                } else if let Some(id_str) = parameter.strip_prefix("vst3:") {
+                    let Ok(id) = id_str.parse::<u32>() else {
+                        return false;
+                    };
+                    id
+                } else {
+                    let Ok(id) = parameter.parse::<u32>() else {
+                        return false;
+                    };
+                    id
+                };
                 processor.push_parameter_event(SandboxParameterEvent {
                     sample_offset,
-                    parameter_id: 0,
+                    parameter_id,
                     value,
                 })
             }
@@ -1269,6 +1371,10 @@ fn discover_again_bundle() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("STEINBERG_VST3_SDK_BUILD_DIR")
                 .map(|dir| PathBuf::from(dir).join("VST3/AGain.vst3"))
+        })
+        .or_else(|| {
+            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            Some(manifest.join("../../target/vst3sdk-xcode/VST3/Release/again.vst3"))
         })
         .filter(|path| path.exists())
 }

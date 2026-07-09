@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use float_core::{
     Actor, Batch, COMMAND_KINDS, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
-    CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind, CommandPolicy,
-    Db, DiffOperation, HistoryEntry, HistoryEntryId, PermissionClass, PermissionLevel, Project,
-    ProjectRevision, StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind,
+    Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
+    CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
+    IntentScope, PermissionClass, PermissionLevel, Project, ProjectRevision, SetEffectEnabled,
+    SetEffectParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind,
     command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary};
@@ -533,7 +534,75 @@ impl ToolApi {
 
     /// Returns stable metadata for every currently editable parameter.
     pub fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
-        Ok(parameter_metadata())
+        let snapshot = self.service.snapshot().map_err(map_service_thread_error)?;
+        let mut list = parameter_metadata();
+        for (instance_id, params) in snapshot.plugin_parameters() {
+            let instance_str = instance_id.as_uuid().to_string();
+            for param in params {
+                list.push(ParameterMetadata {
+                    id: format!("{}:vst3:{}", instance_str, param.id),
+                    name: format!("{} ({})", param.name, instance_str),
+                    unit: "normalized".to_owned(),
+                    minimum: 0.0,
+                    maximum: 1.0,
+                    description: format!(
+                        "VST3 parameter {} on effect instance {}. Default is {}.",
+                        param.id, instance_str, param.default_value
+                    ),
+                });
+            }
+        }
+        Ok(list)
+    }
+
+    /// Returns structured grounding data for zero-shot/in-context Fx proposal.
+    pub fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
+        let snapshot = self.snapshot()?;
+        let range = resolve_intent_scope_range(snapshot.project(), &scope)?;
+        let render = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        let current_measurement = float_dsp::analyze_interleaved(
+            &render.samples,
+            2,
+            render.sample_rate,
+            AnalysisKind::Full,
+        );
+        Ok(FxProposalContext {
+            scope: scope.clone(),
+            range,
+            fidelity,
+            current_measurement,
+            applicable_fx: builtin_fx_parameter_metadata(),
+            related_intents: related_intents(snapshot.project(), &scope),
+            few_shot: trusted_fx_few_shots(),
+        })
+    }
+
+    /// Creates a ProposeOnly Fx draft and returns its numeric before/after preview delta.
+    pub fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
+        for command in &request.batch.commands {
+            match command {
+                Command::InsertEffect(InsertEffect { .. })
+                | Command::SetEffectParam(SetEffectParam { .. })
+                | Command::SetEffectEnabled(SetEffectEnabled { .. }) => {}
+                _ => {
+                    return Err(ToolError::new(
+                        ToolErrorCode::Validation,
+                        "Fx proposals may contain only effect-chain commands.",
+                    )
+                    .with_detail("command_kind", json!(command.kind())));
+                }
+            }
+        }
+        let proposal = self.propose_commands(request.batch)?;
+        let comparison = self.compare_preview(proposal.draft_id, request.preview_range)?;
+        Ok(FxProposalResult {
+            proposal,
+            comparison,
+        })
     }
 
     /// Runs the transactional pipeline and stores an uncommitted compiled draft.
@@ -922,6 +991,12 @@ pub struct PluginHealthView {
     pub instance_id: String,
     /// Controlled health status.
     pub status: PluginHealthStatus,
+    /// Whether the plugin's latency is clamped because it exceeds MAX_SANDBOX_LATENCY_SAMPLES.
+    #[serde(default)]
+    pub latency_clamped: bool,
+    /// The raw (unclamped) latency reported by the plugin.
+    #[serde(default)]
+    pub raw_latency: u32,
 }
 
 /// Detailed clip state without explanatory prose.
@@ -1127,6 +1202,127 @@ pub enum AnalysisTarget {
         /// Explicit interval.
         range: SampleRange,
     },
+}
+
+/// Structured grounding bundle for external Fx proposal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxProposalContext {
+    /// Requested scope.
+    pub scope: IntentScope,
+    /// Resolved render interval.
+    pub range: SampleRange,
+    /// Preview fidelity for the current measurement.
+    pub fidelity: PreviewFidelity,
+    /// Current numeric DSP measurement.
+    pub current_measurement: AnalysisSummary,
+    /// Built-in Fx and parameter metadata available for proposals.
+    pub applicable_fx: Vec<FxPluginMetadata>,
+    /// Relevant untrusted creative intents as structured data.
+    pub related_intents: Vec<CreativeIntent>,
+    /// Trusted bundled examples.
+    pub few_shot: Vec<FxFewShotExample>,
+}
+
+/// Built-in effect metadata exposed to proposal clients.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxPluginMetadata {
+    /// Command plugin id, for example `builtin:float.eq`.
+    pub plugin_id: String,
+    /// Stable display name.
+    pub name: String,
+    /// Editable parameters.
+    pub parameters: Vec<FxParameterInfo>,
+}
+
+/// One effect parameter contract.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxParameterInfo {
+    /// Stable parameter id used by SetEffectParam.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Unit label.
+    pub unit: String,
+    /// Inclusive minimum in display domain.
+    pub minimum: f64,
+    /// Inclusive maximum in display domain.
+    pub maximum: f64,
+    /// Default value in display domain.
+    pub default_value: f64,
+    /// Controlled parameter description from bundled metadata.
+    pub description: String,
+}
+
+/// Trusted in-context example for an external model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxFewShotExample {
+    /// Trusted example intent text.
+    pub intent_text: String,
+    /// Numeric measurement features before the example action.
+    pub measurement: FxMeasurementFeatures,
+    /// Effect commands represented without instance-specific UUIDs.
+    pub chain: Vec<FxExampleCommand>,
+}
+
+/// Compact numeric DSP feature subset used by few-shot examples.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxMeasurementFeatures {
+    /// Integrated LUFS.
+    pub integrated_lufs: Option<f64>,
+    /// Maximum short-term LUFS.
+    pub short_term_lufs: Option<f64>,
+    /// True peak dBTP.
+    pub true_peak_dbtp: f64,
+    /// Five-band energy in dB.
+    pub band_energy_db: [f64; 5],
+    /// Spectral centroid in Hz.
+    pub spectral_centroid_hz: f64,
+    /// Crest factor in dB.
+    pub crest_factor_db: f64,
+    /// Fraction of frames inside detected silence ranges.
+    pub silence_ratio: f64,
+    /// Number of clipping ranges.
+    pub clip_count: usize,
+}
+
+/// UUID-free effect action used in trusted examples.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FxExampleCommand {
+    /// Insert a plug-in at a chain index.
+    InsertEffect {
+        /// Command plugin id.
+        plugin_id: String,
+        /// Chain index.
+        at: usize,
+    },
+    /// Set one parameter on the most recently inserted effect with matching plugin id.
+    SetParam {
+        /// Command plugin id.
+        plugin_id: String,
+        /// Parameter id.
+        param_id: String,
+        /// Display-domain value.
+        value: f64,
+    },
+}
+
+/// Fx proposal request accepted from an external AI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxChainProposal {
+    /// Effect-only command batch.
+    pub batch: Batch,
+    /// Range used for immediate before/after comparison.
+    pub preview_range: SampleRange,
+}
+
+/// Fx proposal result with structured diff and measured preview delta.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FxProposalResult {
+    /// Stored ProposeOnly draft.
+    pub proposal: ProposalResult,
+    /// Numeric current-vs-draft comparison.
+    pub comparison: ComparePreviewResult,
 }
 
 /// Fidelity status attached to every preview-derived result.
@@ -1342,6 +1538,8 @@ fn plugin_health_views(health: &[float_engine::PluginHealthSnapshot]) -> Vec<Plu
         .map(|entry| PluginHealthView {
             instance_id: entry.instance_id.as_uuid().to_string(),
             status: plugin_health_status(entry.health),
+            latency_clamped: entry.latency_clamped,
+            raw_latency: entry.raw_latency,
         })
         .collect()
 }
@@ -1490,17 +1688,36 @@ fn preview_fidelity_with_health(
     let mut fidelity = preview_fidelity(graph_warnings);
     let mut health_warnings = health
         .iter()
-        .filter_map(|entry| {
-            let code = match entry.health {
-                PluginHealth::Available | PluginHealth::IntentionallyClosed => return None,
-                PluginHealth::BypassedUnhealthy => "plugin_bypassed_unhealthy",
-                PluginHealth::Crashed => "plugin_crashed",
-                PluginHealth::Unavailable => "plugin_unavailable",
-            };
-            Some(PreviewWarning {
-                code: code.to_owned(),
-                instance_id: Some(entry.instance_id.as_uuid().to_string()),
-            })
+        .flat_map(|entry| {
+            let mut warnings = Vec::new();
+            if entry.latency_clamped {
+                warnings.push(PreviewWarning {
+                    code: "plugin_latency_clamped".to_owned(),
+                    instance_id: Some(entry.instance_id.as_uuid().to_string()),
+                });
+            }
+            match entry.health {
+                PluginHealth::Available | PluginHealth::IntentionallyClosed => {}
+                PluginHealth::BypassedUnhealthy => {
+                    warnings.push(PreviewWarning {
+                        code: "plugin_bypassed_unhealthy".to_owned(),
+                        instance_id: Some(entry.instance_id.as_uuid().to_string()),
+                    });
+                }
+                PluginHealth::Crashed => {
+                    warnings.push(PreviewWarning {
+                        code: "plugin_crashed".to_owned(),
+                        instance_id: Some(entry.instance_id.as_uuid().to_string()),
+                    });
+                }
+                PluginHealth::Unavailable => {
+                    warnings.push(PreviewWarning {
+                        code: "plugin_unavailable".to_owned(),
+                        instance_id: Some(entry.instance_id.as_uuid().to_string()),
+                    });
+                }
+            }
+            warnings
         })
         .collect::<Vec<_>>();
     if health_warnings.is_empty() {
@@ -1531,6 +1748,164 @@ fn merge_fidelity(left: &PreviewFidelity, right: &PreviewFidelity) -> PreviewFid
     } else {
         PreviewFidelity::Degraded { warnings }
     }
+}
+
+fn resolve_intent_scope_range(project: &Project, scope: &IntentScope) -> ToolResult<SampleRange> {
+    let fallback = SampleRange {
+        start_sample: 0,
+        end_sample: 1_024,
+    };
+    match scope {
+        IntentScope::Project => {
+            let end = project_length_samples(project).max(fallback.end_sample);
+            Ok(SampleRange {
+                start_sample: 0,
+                end_sample: end,
+            })
+        }
+        IntentScope::Track { track } => {
+            let track = project
+                .track(*track)
+                .ok_or_else(|| not_found("track", json!(track)))?;
+            let mut start = u64::MAX;
+            let mut end = 0_u64;
+            for clip in track.clips() {
+                let clip_start = clip
+                    .placement
+                    .resolve_to_sample(project.meta().tempo_map())
+                    .get()
+                    .max(0) as u64;
+                start = start.min(clip_start);
+                end = end.max(clip_start.saturating_add(project_length_for_clip(project, clip)));
+            }
+            if start == u64::MAX || start >= end {
+                Ok(fallback)
+            } else {
+                Ok(SampleRange {
+                    start_sample: start,
+                    end_sample: end,
+                })
+            }
+        }
+        IntentScope::Section {
+            track,
+            start_sample,
+            end_sample,
+        } => {
+            if let Some(track) = track
+                && project.track(*track).is_none()
+            {
+                return Err(not_found("track", json!(track)));
+            }
+            let range = SampleRange {
+                start_sample: *start_sample,
+                end_sample: *end_sample,
+            };
+            validate_range(range)?;
+            Ok(range)
+        }
+        _ => Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The requested intent scope is not supported by this build.",
+        )),
+    }
+}
+
+fn related_intents(project: &Project, scope: &IntentScope) -> Vec<CreativeIntent> {
+    project
+        .creative_intents()
+        .iter()
+        .filter(|intent| matches!(intent.scope(), IntentScope::Project) || intent.scope() == scope)
+        .cloned()
+        .collect()
+}
+
+fn builtin_fx_parameter_metadata() -> Vec<FxPluginMetadata> {
+    vec![
+        FxPluginMetadata {
+            plugin_id: "builtin:float.eq".to_owned(),
+            name: "Float EQ".to_owned(),
+            parameters: fx_parameters(float_dsp::EQ_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.comp".to_owned(),
+            name: "Float Compressor".to_owned(),
+            parameters: fx_parameters(float_dsp::COMPRESSOR_PARAMETERS),
+        },
+    ]
+}
+
+fn fx_parameters(parameters: &[float_dsp::ParameterMetadata]) -> Vec<FxParameterInfo> {
+    parameters
+        .iter()
+        .map(|parameter| FxParameterInfo {
+            id: parameter.id.to_owned(),
+            name: parameter.name.to_owned(),
+            unit: parameter.unit.to_owned(),
+            minimum: parameter.min,
+            maximum: parameter.max,
+            default_value: parameter.default,
+            description: parameter.description.to_owned(),
+        })
+        .collect()
+}
+
+fn trusted_fx_few_shots() -> Vec<FxFewShotExample> {
+    vec![
+        FxFewShotExample {
+            intent_text: "reduce harsh highs while keeping level stable".to_owned(),
+            measurement: FxMeasurementFeatures {
+                integrated_lufs: Some(-18.0),
+                short_term_lufs: Some(-16.5),
+                true_peak_dbtp: -2.0,
+                band_energy_db: [-42.0, -35.0, -28.0, -20.0, -16.0],
+                spectral_centroid_hz: 4_800.0,
+                crest_factor_db: 13.0,
+                silence_ratio: 0.0,
+                clip_count: 0,
+            },
+            chain: vec![
+                FxExampleCommand::InsertEffect {
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    at: 0,
+                },
+                FxExampleCommand::SetParam {
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    param_id: "high_gain_db".to_owned(),
+                    value: -3.0,
+                },
+            ],
+        },
+        FxFewShotExample {
+            intent_text: "make the performance more even without clipping".to_owned(),
+            measurement: FxMeasurementFeatures {
+                integrated_lufs: Some(-23.0),
+                short_term_lufs: Some(-14.0),
+                true_peak_dbtp: -0.8,
+                band_energy_db: [-31.0, -30.0, -29.0, -30.0, -35.0],
+                spectral_centroid_hz: 1_700.0,
+                crest_factor_db: 18.0,
+                silence_ratio: 0.05,
+                clip_count: 0,
+            },
+            chain: vec![
+                FxExampleCommand::InsertEffect {
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    at: 0,
+                },
+                FxExampleCommand::SetParam {
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    param_id: "threshold_db".to_owned(),
+                    value: -24.0,
+                },
+                FxExampleCommand::SetParam {
+                    plugin_id: "builtin:float.comp".to_owned(),
+                    param_id: "ratio".to_owned(),
+                    value: 3.0,
+                },
+            ],
+        },
+    ]
 }
 
 fn parameter_metadata() -> Vec<ParameterMetadata> {
@@ -1687,5 +2062,65 @@ fn map_command_error(error: CommandError) -> ToolError {
         )
         .with_detail("reason", json!(error.to_string()))
         .with_hint("Inspect identifiers and the command schema, then correct the batch."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use float_core::InstanceId;
+    use float_engine::{PluginHealth, PluginHealthSnapshot};
+
+    #[test]
+    fn test_plugin_health_views_mapping() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let snapshots = vec![
+            PluginHealthSnapshot {
+                instance_id: instance,
+                health: PluginHealth::Available,
+                latency_clamped: true,
+                raw_latency: 5000,
+            },
+            PluginHealthSnapshot {
+                instance_id: instance,
+                health: PluginHealth::Crashed,
+                latency_clamped: false,
+                raw_latency: 0,
+            },
+        ];
+
+        let views = plugin_health_views(&snapshots);
+        assert_eq!(views.len(), 2);
+
+        assert_eq!(views[0].status, PluginHealthStatus::Available);
+        assert!(views[0].latency_clamped);
+        assert_eq!(views[0].raw_latency, 5000);
+
+        assert_eq!(views[1].status, PluginHealthStatus::Crashed);
+        assert!(!views[1].latency_clamped);
+        assert_eq!(views[1].raw_latency, 0);
+    }
+
+    #[test]
+    fn test_preview_fidelity_with_health_clamped() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let health = vec![PluginHealthSnapshot {
+            instance_id: instance,
+            health: PluginHealth::Available,
+            latency_clamped: true,
+            raw_latency: 5000,
+        }];
+
+        let fidelity = preview_fidelity_with_health(&[], &health);
+        if let PreviewFidelity::Degraded { warnings } = fidelity {
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].code, "plugin_latency_clamped");
+            assert_eq!(
+                warnings[0].instance_id,
+                Some(instance.as_uuid().to_string())
+            );
+        } else {
+            panic!("Expected PreviewFidelity::Degraded, got {:?}", fidelity);
+        }
     }
 }

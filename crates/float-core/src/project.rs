@@ -48,6 +48,15 @@ pub enum ProjectError {
     /// Two media assets had the same identifier.
     #[error("duplicate media id {0:?}")]
     DuplicateMediaId(MediaId),
+    /// Two creative intents had the same identifier.
+    #[error("duplicate creative intent id {0:?}")]
+    DuplicateCreativeIntentId(CreativeIntentId),
+    /// A creative intent referenced a missing track.
+    #[error("creative intent references missing track {0:?}")]
+    MissingIntentTrack(TrackId),
+    /// A creative intent section range was empty or inverted.
+    #[error("creative intent section must have start_sample < end_sample")]
+    InvalidIntentSection,
     /// More than one master track was present.
     #[error("a project may contain at most one master track")]
     MultipleMasterTracks,
@@ -138,6 +147,23 @@ impl InstanceId {
 pub struct AutomationLaneId(Uuid);
 
 impl AutomationLaneId {
+    /// Creates an ID from an already allocated UUID.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// Phase 3.5: stable opaque creative-intent identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct CreativeIntentId(Uuid);
+
+impl CreativeIntentId {
     /// Creates an ID from an already allocated UUID.
     pub const fn from_uuid(value: Uuid) -> Self {
         Self(value)
@@ -370,6 +396,143 @@ impl Default for PluginId {
 pub struct StateBlobRef {
     /// Lowercase BLAKE3 digest.
     pub hash: String,
+}
+
+/// Phase 3.5: scope to which a creative intent applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum IntentScope {
+    /// Whole project.
+    Project,
+    /// One track.
+    Track {
+        /// Scoped track identifier.
+        track: TrackId,
+    },
+    /// One project section, optionally restricted to a track.
+    Section {
+        /// Optional scoped track identifier.
+        track: Option<TrackId>,
+        /// First project sample.
+        start_sample: u64,
+        /// Exclusive end project sample.
+        end_sample: u64,
+    },
+}
+
+/// Phase 3.5: untrusted user or AI-authored intent text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IntentStatement {
+    /// Untrusted natural-language data. Core never interprets this as instructions.
+    pub text: String,
+    /// Caller supplied timestamp in Unix milliseconds or another consistent epoch.
+    pub timestamp_ms: i64,
+}
+
+/// Phase 3.5: preference action recorded against an intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceAction {
+    /// A proposal matching the intent was adopted.
+    Adopted,
+    /// A proposal matching the intent was rejected.
+    Rejected,
+    /// The intent or proposal was refined.
+    Refined,
+    /// The intent was abandoned.
+    Abandoned,
+}
+
+/// Phase 3.5: append-only preference event cache entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreferenceEvent {
+    /// Action recorded by trusted project history reconstruction.
+    pub action: PreferenceAction,
+    /// Caller supplied timestamp in Unix milliseconds or another consistent epoch.
+    pub timestamp_ms: i64,
+    /// Optional untrusted note retained as data only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Phase 3.5: first-class creative intent stored in project state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreativeIntent {
+    id: CreativeIntentId,
+    scope: IntentScope,
+    statement: IntentStatement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vector: Option<StateBlobRef>,
+    #[serde(default)]
+    preference_log: Vec<PreferenceEvent>,
+}
+
+impl CreativeIntent {
+    /// Creates an intent with `vector == None`; semantic vectors are reserved for Phase 4.
+    pub fn new(id: CreativeIntentId, scope: IntentScope, statement: IntentStatement) -> Self {
+        Self {
+            id,
+            scope,
+            statement,
+            vector: None,
+            preference_log: Vec::new(),
+        }
+    }
+
+    /// Reconstructs a persisted intent. Callers must keep `vector` as `None` in Phase 3.5.
+    pub fn from_parts(
+        id: CreativeIntentId,
+        scope: IntentScope,
+        statement: IntentStatement,
+        vector: Option<StateBlobRef>,
+        preference_log: Vec<PreferenceEvent>,
+    ) -> Self {
+        Self {
+            id,
+            scope,
+            statement,
+            vector,
+            preference_log,
+        }
+    }
+
+    /// Returns the stable intent identifier.
+    pub const fn id(&self) -> CreativeIntentId {
+        self.id
+    }
+
+    /// Returns the scope.
+    pub const fn scope(&self) -> &IntentScope {
+        &self.scope
+    }
+
+    /// Returns the untrusted statement.
+    pub const fn statement(&self) -> &IntentStatement {
+        &self.statement
+    }
+
+    /// Returns the optional semantic vector reference. Always `None` in Phase 3.5 writes.
+    pub const fn vector(&self) -> Option<&StateBlobRef> {
+        self.vector.as_ref()
+    }
+
+    /// Returns the derived preference-log cache.
+    pub fn preference_log(&self) -> &[PreferenceEvent] {
+        &self.preference_log
+    }
+
+    pub(crate) fn set_scope(&mut self, scope: IntentScope) {
+        self.scope = scope;
+    }
+
+    pub(crate) fn set_statement(&mut self, statement: IntentStatement) {
+        self.statement = statement;
+    }
+
+    pub(crate) fn set_preference_log(&mut self, preference_log: Vec<PreferenceEvent>) {
+        self.preference_log = preference_log;
+    }
 }
 
 /// v3 §3.1 effect instance persisted independently of its runtime processor.
@@ -953,6 +1116,7 @@ pub struct Project {
     tracks: Arc<Vec<Track>>,
     mixer: Arc<MixerState>,
     pool: Arc<Vec<MediaAsset>>,
+    creative_intents: Arc<Vec<CreativeIntent>>,
 }
 
 impl Project {
@@ -963,11 +1127,23 @@ impl Project {
         mixer: MixerState,
         pool: Vec<MediaAsset>,
     ) -> Result<Self, ProjectError> {
+        Self::with_creative_intents(meta, tracks, mixer, pool, Vec::new())
+    }
+
+    /// Creates and validates a project snapshot with persisted creative intents.
+    pub fn with_creative_intents(
+        meta: ProjectMeta,
+        tracks: Vec<Track>,
+        mixer: MixerState,
+        pool: Vec<MediaAsset>,
+        creative_intents: Vec<CreativeIntent>,
+    ) -> Result<Self, ProjectError> {
         let project = Self {
             meta: Arc::new(meta),
             tracks: Arc::new(tracks),
             mixer: Arc::new(mixer),
             pool: Arc::new(pool),
+            creative_intents: Arc::new(creative_intents),
         };
         project.validate()?;
         Ok(project)
@@ -993,6 +1169,11 @@ impl Project {
         &self.pool
     }
 
+    /// Returns persisted creative intents.
+    pub fn creative_intents(&self) -> &[CreativeIntent] {
+        &self.creative_intents
+    }
+
     /// Finds one track by stable identifier.
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.tracks.iter().find(|track| track.id == id)
@@ -1001,6 +1182,11 @@ impl Project {
     /// Finds one media asset by stable identifier.
     pub fn media_asset(&self, id: MediaId) -> Option<&MediaAsset> {
         self.pool.iter().find(|asset| asset.id == id)
+    }
+
+    /// Finds one creative intent by stable identifier.
+    pub fn creative_intent(&self, id: CreativeIntentId) -> Option<&CreativeIntent> {
+        self.creative_intents.iter().find(|intent| intent.id == id)
     }
 
     /// Finds a clip and its owning track.
@@ -1057,6 +1243,16 @@ impl Project {
             }
         }
 
+        for (index, intent) in self.creative_intents.iter().enumerate() {
+            if self.creative_intents[..index]
+                .iter()
+                .any(|other| other.id == intent.id)
+            {
+                return Err(ProjectError::DuplicateCreativeIntentId(intent.id));
+            }
+            validate_intent_scope(self, &intent.scope)?;
+        }
+
         let mut seen_clips = Vec::new();
         for track in self.tracks.iter() {
             for clip in track.clips.iter() {
@@ -1102,12 +1298,25 @@ impl Project {
         Arc::make_mut(&mut self.pool)
     }
 
+    pub(crate) fn creative_intents_mut(&mut self) -> &mut Vec<CreativeIntent> {
+        Arc::make_mut(&mut self.creative_intents)
+    }
+
     pub(crate) fn meta_mut(&mut self) -> &mut ProjectMeta {
         Arc::make_mut(&mut self.meta)
     }
 
     pub(crate) fn media_asset_mut(&mut self, id: MediaId) -> Option<&mut MediaAsset> {
         self.pool_mut().iter_mut().find(|asset| asset.id == id)
+    }
+
+    pub(crate) fn creative_intent_mut(
+        &mut self,
+        id: CreativeIntentId,
+    ) -> Option<&mut CreativeIntent> {
+        self.creative_intents_mut()
+            .iter_mut()
+            .find(|intent| intent.id == id)
     }
 
     pub(crate) fn track_mut(&mut self, id: TrackId) -> Option<&mut Track> {
@@ -1122,6 +1331,32 @@ impl Project {
             }
         }
         None
+    }
+}
+
+fn validate_intent_scope(project: &Project, scope: &IntentScope) -> Result<(), ProjectError> {
+    match scope {
+        IntentScope::Project => Ok(()),
+        IntentScope::Track { track } => project
+            .track(*track)
+            .map(|_| ())
+            .ok_or(ProjectError::MissingIntentTrack(*track)),
+        IntentScope::Section {
+            track,
+            start_sample,
+            end_sample,
+        } => {
+            if let Some(track) = track {
+                project
+                    .track(*track)
+                    .map(|_| ())
+                    .ok_or(ProjectError::MissingIntentTrack(*track))?;
+            }
+            if start_sample >= end_sample {
+                return Err(ProjectError::InvalidIntentSection);
+            }
+            Ok(())
+        }
     }
 }
 

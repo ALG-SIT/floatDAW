@@ -1,5 +1,8 @@
 //! Minimal child process used by the Phase 4 sandbox supervisor tests.
 
+#[cfg(not(feature = "vst3-child"))]
+compile_error!("vst3-child feature is NOT enabled in float-plugin-host binary!");
+
 use std::io::{BufRead, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

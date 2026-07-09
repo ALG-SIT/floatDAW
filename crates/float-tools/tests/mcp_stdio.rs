@@ -102,7 +102,7 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     );
     let listed = response_with_id(&mut stdout, 2);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 20);
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -113,6 +113,8 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     assert!(names.contains(&"analyze_audio"));
     assert!(names.contains(&"compare_preview"));
     assert!(names.contains(&"explain_command_batch"));
+    assert!(names.contains(&"get_fx_proposal_context"));
+    assert!(names.contains(&"propose_fx_chain"));
     let propose_schema = &tools
         .iter()
         .find(|tool| tool["name"] == "propose_commands")

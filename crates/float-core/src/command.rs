@@ -10,10 +10,10 @@ use uuid::Uuid;
 use crate::{
     AutomationLane, AutomationLaneId, AutomationLaneState, AutomationPoint, AutomationTarget,
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
-    ClipPlacement, Db, DurationValue, EffectInstance, Fade, InstanceId, MediaAsset, MediaId,
-    MidiClipContent, Note, Pan, PluginBackendKind, PluginId, Project, ProjectError, SendRoute,
-    StateBlobRef, TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase,
-    track_accepts_clip,
+    ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue, EffectInstance, Fade,
+    InstanceId, IntentScope, IntentStatement, MediaAsset, MediaId, MidiClipContent, Note, Pan,
+    PluginBackendKind, PluginId, PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef,
+    TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -65,6 +65,9 @@ pub enum CommandError {
     /// A referenced effect instance did not exist.
     #[error("effect instance {0:?} was not found")]
     EffectNotFound(InstanceId),
+    /// A referenced creative intent did not exist.
+    #[error("creative intent {0:?} was not found")]
+    CreativeIntentNotFound(CreativeIntentId),
     /// An effect identifier did not contain a supported backend prefix.
     #[error("plug-in id must use builtin:, clap:, vst3:, or au: prefix")]
     InvalidPluginId,
@@ -217,6 +220,8 @@ pub enum CommandKind {
     UpsertSend,
     /// Remove a send route.
     RemoveSend,
+    /// Add or update a creative intent.
+    SetCreativeIntent,
 }
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
@@ -246,6 +251,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::ClearAutomation,
     CommandKind::UpsertSend,
     CommandKind::RemoveSend,
+    CommandKind::SetCreativeIntent,
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
@@ -598,6 +604,20 @@ pub struct RemoveSend {
     pub destination: TrackId,
 }
 
+/// Phase 3.5: add or update one first-class creative intent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetCreativeIntent {
+    /// Stable intent identifier.
+    pub intent: CreativeIntentId,
+    /// Project, track, or section scope.
+    pub scope: IntentScope,
+    /// Untrusted intent statement stored as data.
+    pub statement: IntentStatement,
+    /// Derived preference-log cache. Rebuildable from History; never policy input.
+    #[serde(default)]
+    pub preference_log: Vec<PreferenceEvent>,
+}
+
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -652,6 +672,8 @@ pub enum Command {
     UpsertSend(UpsertSend),
     /// Remove a mixer send.
     RemoveSend(RemoveSend),
+    /// Add or update a creative intent.
+    SetCreativeIntent(SetCreativeIntent),
 }
 
 #[allow(dead_code)]
@@ -682,6 +704,7 @@ enum PublishedCommandSchema {
     ClearAutomation(ClearAutomation),
     UpsertSend(UpsertSend),
     RemoveSend(RemoveSend),
+    SetCreativeIntent(SetCreativeIntent),
 }
 
 impl JsonSchema for Command {
@@ -732,6 +755,10 @@ pub enum DiffTarget {
     Track(TrackId),
     /// One clip.
     Clip(ClipId),
+    /// One effect instance.
+    Effect(InstanceId),
+    /// One creative intent.
+    CreativeIntent(CreativeIntentId),
 }
 
 /// v3 §3.2: structured edit operation.
@@ -785,6 +812,12 @@ pub enum DiffValue {
     Tempo(f64),
     /// Clip placement.
     Placement(ClipPlacement),
+    /// Full effect instance state.
+    Effect(EffectInstance),
+    /// One effect parameter value.
+    EffectParam(f64),
+    /// Full creative-intent state.
+    CreativeIntent(CreativeIntent),
 }
 
 /// v3 §3.2 / v3.3 §2: one structured target operation and before/after pair.
@@ -947,6 +980,7 @@ impl_command!(SetAutomationCurve, SetAutomationCurve, SetAutomationCurve);
 impl_command!(ClearAutomation, ClearAutomation, ClearAutomation);
 impl_command!(UpsertSend, UpsertSend, UpsertSend);
 impl_command!(RemoveSend, RemoveSend, RemoveSend);
+impl_command!(SetCreativeIntent, SetCreativeIntent, SetCreativeIntent);
 
 pub(crate) fn ensure_available(command: &Command, proposing: bool) -> Result<(), CommandError> {
     let capability = command_capability(command.kind());
@@ -1213,6 +1247,23 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .ok_or(CommandError::InvalidAutomationTarget)?;
             sends.remove(index);
         }
+        Command::SetCreativeIntent(command) => {
+            if let Some(intent) = project.creative_intent_mut(command.intent) {
+                intent.set_scope(command.scope.clone());
+                intent.set_statement(command.statement.clone());
+                intent.set_preference_log(command.preference_log.clone());
+            } else {
+                project
+                    .creative_intents_mut()
+                    .push(CreativeIntent::from_parts(
+                        command.intent,
+                        command.scope.clone(),
+                        command.statement.clone(),
+                        None,
+                        command.preference_log.clone(),
+                    ));
+            }
+        }
         Command::AddNotes(_) => unreachable!("availability rejects Phase 4 command"),
     }
     project.validate()?;
@@ -1321,6 +1372,10 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         | Command::RemoveSend(_) => {}
         Command::UpsertSend(command) => {
             Db::new(command.gain.get())?;
+        }
+        Command::SetCreativeIntent(command) => {
+            require_non_empty("creative intent text", &command.statement.text)?;
+            validate_intent_scope_structure(&command.scope)?;
         }
     }
     Ok(())
@@ -1492,6 +1547,9 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 return Err(CommandError::InvalidAutomationTarget);
             }
         }
+        Command::SetCreativeIntent(command) => {
+            validate_intent_scope(project, &command.scope)?;
+        }
         Command::AddNotes(_) => {}
     }
     Ok(())
@@ -1524,6 +1582,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::ClearAutomation(_) => CommandKind::ClearAutomation,
         Command::UpsertSend(_) => CommandKind::UpsertSend,
         Command::RemoveSend(_) => CommandKind::RemoveSend,
+        Command::SetCreativeIntent(_) => CommandKind::SetCreativeIntent,
     }
 }
 
@@ -1675,11 +1734,66 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             after: None,
             quantize_error_samples: None,
         },
+        Command::InsertEffect(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Add,
+            before: None,
+            after: find_effect(&after, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
+        Command::SetEffectParam(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Set,
+            before: find_effect(project, command.instance)
+                .ok()
+                .and_then(|effect| effect.params().get(&command.param_id).copied())
+                .map(DiffValue::EffectParam),
+            after: find_effect(&after, command.instance)
+                .ok()
+                .and_then(|effect| effect.params().get(&command.param_id).copied())
+                .map(DiffValue::EffectParam),
+            quantize_error_samples: None,
+        },
+        Command::SetEffectEnabled(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Set,
+            before: find_effect(project, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            after: find_effect(&after, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
+        Command::SetCreativeIntent(command) => DiffChange {
+            target: DiffTarget::CreativeIntent(command.intent),
+            operation: DiffOperation::Set,
+            before: project
+                .creative_intent(command.intent)
+                .cloned()
+                .map(DiffValue::CreativeIntent),
+            after: after
+                .creative_intent(command.intent)
+                .cloned()
+                .map(DiffValue::CreativeIntent),
+            quantize_error_samples: None,
+        },
         _ => return StructuredDiff::empty(),
     };
 
     let affected_entities = match command {
-        Command::AddMediaAsset(_) | Command::AddTrack(_) | Command::SetTrackParam(_) => 1,
+        Command::AddMediaAsset(_)
+        | Command::AddTrack(_)
+        | Command::SetTrackParam(_)
+        | Command::InsertEffect(_)
+        | Command::SetEffectParam(_)
+        | Command::SetEffectEnabled(_)
+        | Command::SetCreativeIntent(_) => 1,
         Command::DeleteTrack(command) => project
             .track(command.track)
             .map_or(1, |track| 1usize.saturating_add(track.clips().len())),
@@ -1698,6 +1812,34 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             affected_entities,
             destructive_effects,
         },
+    }
+}
+
+fn validate_intent_scope_structure(scope: &IntentScope) -> Result<(), CommandError> {
+    if let IntentScope::Section {
+        start_sample,
+        end_sample,
+        ..
+    } = scope
+        && start_sample >= end_sample
+    {
+        return Err(ProjectError::InvalidIntentSection.into());
+    }
+    Ok(())
+}
+
+fn validate_intent_scope(project: &Project, scope: &IntentScope) -> Result<(), CommandError> {
+    validate_intent_scope_structure(scope)?;
+    match scope {
+        IntentScope::Project => Ok(()),
+        IntentScope::Track { track }
+        | IntentScope::Section {
+            track: Some(track), ..
+        } => {
+            require_track(project, *track)?;
+            Ok(())
+        }
+        IntentScope::Section { track: None, .. } => Ok(()),
     }
 }
 

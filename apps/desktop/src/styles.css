@@ -431,6 +431,10 @@ p {
   color: #8fe7c8;
 }
 
+.plugin-health.clamped {
+  color: #ffb703;
+}
+
 .plugin-health.bypassed_unhealthy {
   color: #ffd166;
 }

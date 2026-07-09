@@ -66,7 +66,7 @@ fn cross_process_shared_memory_gain_returns_fixed_latency_output() {
 
 #[test]
 fn sigkill_child_falls_back_without_blocking_host() {
-    let mut chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
     assert!(chain.is_cross_process());
     let input = [0.25, -0.25, 0.5, -0.5];
     let mut output = [0.0; 4];
@@ -96,4 +96,170 @@ fn intentional_shutdown_is_not_reported_as_crash() {
     let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
     chain.shutdown_child();
     assert_eq!(chain.poll_health(), PluginHealth::IntentionallyClosed);
+}
+
+#[test]
+fn vst3_formal_teardown_does_not_crash() {
+    unsafe {
+        std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
+    }
+    let bundles = [
+        ("AGain", float_vst3::discover_again_bundle()),
+        ("ADelay", float_vst3::discover_adelay_bundle()),
+        ("host-checker", float_vst3::discover_hostchecker_bundle()),
+    ];
+    let mut covered = 0;
+    for (name, bundle) in bundles {
+        let Some(bundle) = float_vst3::sdk_bundle_or_skip(name, bundle) else {
+            continue;
+        };
+        let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &bundle).unwrap();
+        assert_eq!(chain.poll_health(), PluginHealth::Available, "{name}");
+        chain.shutdown_child();
+        assert_eq!(
+            chain.poll_health(),
+            PluginHealth::IntentionallyClosed,
+            "{name}"
+        );
+        covered += 1;
+    }
+    if covered == 0 {
+        eprintln!("skipping vst3_formal_teardown_does_not_crash: no SDK VST3 bundles found");
+    }
+}
+
+#[test]
+fn vst3_parameter_generalization() {
+    unsafe {
+        std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
+    }
+    let Some(bundle) = float_vst3::sdk_bundle_or_skip("AGain", float_vst3::discover_again_bundle())
+    else {
+        return;
+    };
+    let chain = SandboxGainChain::new_vst3_again(&bundle).unwrap();
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+
+    // AGain should expose parameters
+    let params = chain.plugin_parameters();
+    assert!(!params.is_empty());
+    // Find bypass or gain parameter
+    assert!(
+        params
+            .iter()
+            .any(|p| p.name.to_lowercase().contains("gain") || p.id == 0)
+    );
+
+    // Try driving parameter 0 (gain) sample-accurately
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 0,
+        value: 0.5,
+    }));
+
+    let input = [1.0, -1.0, 0.5, -0.5];
+    let mut output = [0.0; 4];
+    // Warm up block
+    let _ = chain.process_interleaved_block_rt(&input, &mut output);
+    std::thread::sleep(Duration::from_millis(20));
+    // Actually processed block
+    assert!(chain.process_interleaved_block_rt(&input, &mut output));
+    // The output should be scaled by 0.5
+    assert_eq!(output, [0.5, -0.5, 0.25, -0.25]);
+}
+
+#[test]
+fn vst3_dynamic_latency_pdc_resolution() {
+    unsafe {
+        std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
+    }
+    let Some(hostchecker) =
+        float_vst3::sdk_bundle_or_skip("host-checker", float_vst3::discover_hostchecker_bundle())
+    else {
+        return;
+    };
+    let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &hostchecker).unwrap();
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+
+    // Initial latency (default HostChecker should have 256 latency + bridge block latency)
+    let initial_lat = chain.dynamic_latency_samples();
+    println!("Plugin parameters: {:?}", chain.plugin_parameters());
+    println!("Initial latency: {}", initial_lat);
+
+    // Set Latency parameter (ID 1002) to 0.01 (which translates to non-zero latency samples)
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 1002, // Latency
+        value: 0.01,
+    }));
+
+    let input = [1.0; 256];
+    let mut output = [0.0; 256];
+    for _ in 0..10 {
+        let _ = chain.process_interleaved_block_rt(&input, &mut output);
+        std::thread::sleep(Duration::from_millis(15));
+        chain.poll_health();
+    }
+
+    let dynamic_lat = chain.dynamic_latency_samples();
+    assert_ne!(dynamic_lat, initial_lat);
+}
+
+#[test]
+fn vst3_latency_clamp_surfacing() {
+    unsafe {
+        std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
+    }
+    let Some(hostchecker) =
+        float_vst3::sdk_bundle_or_skip("host-checker", float_vst3::discover_hostchecker_bundle())
+    else {
+        return;
+    };
+    let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &hostchecker).unwrap();
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(!chain.is_latency_clamped());
+
+    // Set Latency parameter (ID 1002) to 0.5 (which should exceed 4096 samples)
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 1002, // Latency
+        value: 0.5,
+    }));
+
+    let input = [1.0; 256];
+    let mut output = [0.0; 256];
+    for _ in 0..15 {
+        let _ = chain.process_interleaved_block_rt(&input, &mut output);
+        std::thread::sleep(Duration::from_millis(15));
+        chain.poll_health();
+    }
+
+    // Verify clamp condition
+    assert!(chain.is_latency_clamped());
+    let raw_lat = chain.raw_latency_samples();
+    assert!(raw_lat > 4096);
+    // dynamic_latency_samples returns the clamped latency (4096 + transport blocks)
+    let clamped_lat = chain.dynamic_latency_samples();
+    assert_eq!(
+        clamped_lat,
+        4096 + float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
+            * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32
+    );
+
+    // Dynamic transition back to unclamped: Set Latency parameter (ID 1002) to 0.0
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 1002,
+        value: 0.0,
+    }));
+
+    for _ in 0..15 {
+        let _ = chain.process_interleaved_block_rt(&input, &mut output);
+        std::thread::sleep(Duration::from_millis(15));
+        chain.poll_health();
+    }
+
+    // Verify clamp flag is cleared
+    assert!(!chain.is_latency_clamped());
+    assert!(chain.raw_latency_samples() <= 4096);
 }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use float_core::{Batch, CommandKind, TrackId};
+use float_core::{Batch, CommandKind, IntentScope, TrackId};
 use rmcp::{
     Json, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -15,9 +15,10 @@ use uuid::Uuid;
 
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
-    ComparePreviewResult, ExplainResult, HistoryResult, ParameterMetadata, PreviewResult,
-    ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, ToolApi, ToolError,
-    ToolResult, TrackDetail, TransportStateView,
+    ComparePreviewResult, ExplainResult, FxChainProposal, FxProposalContext, FxProposalResult,
+    HistoryResult, ParameterMetadata, PreviewResult, ProjectOverview, ProposalResult,
+    RejectDraftResult, SampleRange, ToolApi, ToolError, ToolResult, TrackDetail,
+    TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -49,6 +50,10 @@ pub trait ToolApiBackend: Send + Sync {
     fn explain_command_batch(&self, batch: Batch) -> ToolResult<ExplainResult>;
     /// Returns editable parameter metadata.
     fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>>;
+    /// Returns Fx proposal grounding data.
+    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext>;
+    /// Creates an Fx proposal and measured comparison.
+    fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult>;
     /// Creates an uncommitted proposal.
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult>;
     /// Executes a policy-allowed batch.
@@ -112,6 +117,14 @@ impl ToolApiBackend for ToolApi {
 
     fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
         ToolApi::get_parameter_metadata(self)
+    }
+
+    fn get_fx_proposal_context(&self, scope: IntentScope) -> ToolResult<FxProposalContext> {
+        ToolApi::get_fx_proposal_context(self, scope)
+    }
+
+    fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
+        ToolApi::propose_fx_chain(self, request)
     }
 
     fn propose_commands(&self, batch: Batch) -> ToolResult<ProposalResult> {
@@ -219,6 +232,20 @@ pub struct TransportSeekInput {
 pub struct CommandSchemaInput {
     /// Published or typed command kind.
     pub kind: CommandKind,
+}
+
+/// Input for Fx proposal context.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct FxProposalContextInput {
+    /// Project, track, or section scope.
+    pub scope: IntentScope,
+}
+
+/// Input for Fx-chain proposal.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct FxChainProposalInput {
+    /// Effect-only proposal request.
+    pub request: FxChainProposal,
 }
 
 /// Input for DSP analysis.
@@ -366,6 +393,30 @@ impl FloatMcpServer {
     )]
     async fn get_parameter_metadata(&self) -> Json<ToolResponse<Vec<ParameterMetadata>>> {
         Json(self.api.get_parameter_metadata().into())
+    }
+
+    /// Returns structured grounding data for Fx proposals.
+    #[tool(
+        name = "get_fx_proposal_context",
+        description = "Return structured current DSP measurement, Fx parameter metadata, related creative intents, and trusted examples for Fx proposal."
+    )]
+    async fn get_fx_proposal_context(
+        &self,
+        input: Parameters<FxProposalContextInput>,
+    ) -> Json<ToolResponse<FxProposalContext>> {
+        Json(self.api.get_fx_proposal_context(input.0.scope).into())
+    }
+
+    /// Creates an effect-only draft and immediately compares preview measurements.
+    #[tool(
+        name = "propose_fx_chain",
+        description = "Validate an effect-only command batch as a ProposeOnly draft and return numeric preview deltas."
+    )]
+    async fn propose_fx_chain(
+        &self,
+        input: Parameters<FxChainProposalInput>,
+    ) -> Json<ToolResponse<FxProposalResult>> {
+        Json(self.api.propose_fx_chain(input.0.request).into())
     }
 
     /// Creates a compiled, uncommitted project draft.
