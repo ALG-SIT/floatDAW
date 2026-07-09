@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/ml-worker",
+    "apps/data-factory",
     "crates/float-core",
     "crates/float-clap-host-adapter",
     "crates/float-dsp",
@@ -14,6 +15,7 @@ members = [
     "crates/float-vst3",
     "crates/float-self-clap",
     "crates/float-tools",
+    "crates/float-datafactory",
     "apps/desktop/src-tauri",
 ]
 resolver = "2"

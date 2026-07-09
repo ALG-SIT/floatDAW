@@ -1,0 +1,19 @@
+[package]
+name = "data-factory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+float-datafactory = { path = "../../crates/float-datafactory" }
+float-core = { path = "../../crates/float-core" }
+float-engine = { path = "../../crates/float-engine" }
+float-media = { path = "../../crates/float-media" }
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4.4", features = ["derive"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
