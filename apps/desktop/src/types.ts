@@ -120,6 +120,15 @@ export interface EffectInstance {
   enabled: boolean;
 }
 
+export interface ParameterMetadata {
+  id: string;
+  name: string;
+  unit: string;
+  minimum: number;
+  maximum: number;
+  description: string;
+}
+
 export interface AutomationLane {
   id: string;
   target: {
@@ -350,6 +359,18 @@ export type Command =
         plugin_id: string;
         at: number;
       };
+    }
+  | {
+      kind: "set_effect_param";
+      payload: { instance: string; param_id: string; value: number };
+    }
+  | {
+      kind: "set_effect_enabled";
+      payload: { instance: string; enabled: boolean };
+    }
+  | {
+      kind: "load_plugin_preset";
+      payload: { instance: string; preset_ref: string };
     }
   | {
       kind: "add_automation_point";

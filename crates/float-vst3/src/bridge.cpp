@@ -1,5 +1,6 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
+#include "pluginterfaces/gui/iplugview.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -719,5 +720,54 @@ int32_t float_vst3_set_state(FloatVst3Handle* handle, const uint8_t* bytes, size
 }
 
 void float_vst3_free_bytes(uint8_t* ptr) { std::free(ptr); }
+
+IPlugView* float_vst3_view_create(FloatVst3Handle* handle) {
+    if (!handle || !handle->controller) {
+        return nullptr;
+    }
+    // IEditController::createView returns the IPlugView* directly (or null).
+    IPlugView* view = handle->controller->createView(ViewType::kEditor);
+    if (view) {
+        return view;
+    }
+    return nullptr;
+}
+
+void float_vst3_view_destroy(IPlugView* view) {
+    release_if(view);
+}
+
+int32_t float_vst3_view_get_size(IPlugView* view, int32_t* width, int32_t* height) {
+    if (!view || !width || !height) return 0;
+    ViewRect rect {};
+    if (view->getSize(&rect) == kResultOk) {
+        *width = rect.right - rect.left;
+        *height = rect.bottom - rect.top;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t float_vst3_view_on_size(IPlugView* view, int32_t width, int32_t height) {
+    if (!view) return 0;
+    ViewRect rect {0, 0, width, height};
+    return view->onSize(&rect) == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_view_attached(IPlugView* view, void* parent, const char* platform_type) {
+    if (!view) return 0;
+    FIDString type = kPlatformTypeHWND;
+    if (platform_type && std::strcmp(platform_type, "NSView") == 0) {
+        type = kPlatformTypeNSView;
+    } else if (platform_type && std::strcmp(platform_type, "UIView") == 0) {
+        type = kPlatformTypeUIView;
+    }
+    return view->attached(parent, type) == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_view_removed(IPlugView* view) {
+    if (!view) return 0;
+    return view->removed() == kResultOk ? 1 : 0;
+}
 
 } // extern "C"

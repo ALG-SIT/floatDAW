@@ -245,6 +245,105 @@ impl Vst3Processor {
     pub fn set_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
         ffi::set_state(self.raw, state)
     }
+
+    /// Creates the editor view for the plug-in if supported.
+    pub fn create_view(&self) -> Option<Vst3View> {
+        let raw_view = ffi::create_view(self.raw);
+        if raw_view.is_null() {
+            None
+        } else {
+            Some(Vst3View { raw: raw_view })
+        }
+    }
+}
+
+/// VST3 plug-in editor view handle.
+pub struct Vst3View {
+    raw: *mut std::ffi::c_void,
+}
+
+impl Vst3View {
+    /// Creates a view wrapper from a raw pointer.
+    pub fn from_raw(raw: *mut std::ffi::c_void) -> Self {
+        Self { raw }
+    }
+
+    /// Returns the raw view pointer.
+    pub fn as_raw(&self) -> *mut std::ffi::c_void {
+        self.raw
+    }
+
+    /// Gets the current size of the view.
+    pub fn size(&self) -> Result<(i32, i32), Vst3Error> {
+        let mut width = 0;
+        let mut height = 0;
+        // SAFETY: raw is a valid IPlugView and pointers are to local variables.
+        let ok = unsafe { ffi::float_vst3_view_get_size(self.raw, &mut width, &mut height) };
+        if ok == 1 {
+            Ok((width, height))
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "failed to get view size".to_owned(),
+            })
+        }
+    }
+
+    /// Notifies the view of a size change.
+    pub fn on_size(&self, width: i32, height: i32) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a valid IPlugView.
+        let ok = unsafe { ffi::float_vst3_view_on_size(self.raw, width, height) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "failed to resize view".to_owned(),
+            })
+        }
+    }
+
+    /// Attaches the view to an opaque native parent window handle.
+    pub fn attached(&self, parent_handle: usize, platform_type: &str) -> Result<(), Vst3Error> {
+        let c_platform = std::ffi::CString::new(platform_type).map_err(|_| Vst3Error::Runtime {
+            reason: "platform type contained NUL".to_owned(),
+        })?;
+        // SAFETY: raw is a valid IPlugView, parent can be null or a window handle, c_platform is valid.
+        let ok = unsafe {
+            ffi::float_vst3_view_attached(
+                self.raw,
+                parent_handle as *mut std::ffi::c_void,
+                c_platform.as_ptr(),
+            )
+        };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "failed to attach view".to_owned(),
+            })
+        }
+    }
+
+    /// Detaches the view from its parent window.
+    pub fn removed(&self) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a valid IPlugView.
+        let ok = unsafe { ffi::float_vst3_view_removed(self.raw) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "failed to remove view".to_owned(),
+            })
+        }
+    }
+}
+
+impl Drop for Vst3View {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: raw was returned by float_vst3_view_create and is owned by this wrapper.
+            unsafe { ffi::float_vst3_view_destroy(self.raw) };
+        }
+    }
 }
 
 impl Drop for Vst3Processor {
@@ -357,6 +456,20 @@ mod ffi {
             len: usize,
         ) -> c_int;
         fn float_vst3_free_bytes(ptr: *mut c_uchar);
+        pub fn float_vst3_view_create(handle: *mut FloatVst3Handle) -> *mut c_void;
+        pub fn float_vst3_view_destroy(view: *mut c_void);
+        pub fn float_vst3_view_get_size(
+            view: *mut c_void,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> c_int;
+        pub fn float_vst3_view_on_size(view: *mut c_void, width: c_int, height: c_int) -> c_int;
+        pub fn float_vst3_view_attached(
+            view: *mut c_void,
+            parent: *mut c_void,
+            platform_type: *const c_char,
+        ) -> c_int;
+        pub fn float_vst3_view_removed(view: *mut c_void) -> c_int;
     }
 
     pub fn create(
@@ -551,6 +664,14 @@ mod ffi {
             })
         }
     }
+
+    pub fn create_view(raw: *mut FloatVst3Handle) -> *mut std::ffi::c_void {
+        if raw.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { float_vst3_view_create(raw) }
+        }
+    }
 }
 
 #[cfg(not(float_vst3_sdk_bridge))]
@@ -652,6 +773,36 @@ mod ffi {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
         })
+    }
+
+    pub fn create_view(_raw: *mut FloatVst3Handle) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+
+    pub unsafe fn float_vst3_view_destroy(_view: *mut std::ffi::c_void) {}
+    pub unsafe fn float_vst3_view_get_size(
+        _view: *mut std::ffi::c_void,
+        _width: *mut std::os::raw::c_int,
+        _height: *mut std::os::raw::c_int,
+    ) -> std::os::raw::c_int {
+        0
+    }
+    pub unsafe fn float_vst3_view_on_size(
+        _view: *mut std::ffi::c_void,
+        _width: std::os::raw::c_int,
+        _height: std::os::raw::c_int,
+    ) -> std::os::raw::c_int {
+        0
+    }
+    pub unsafe fn float_vst3_view_attached(
+        _view: *mut std::ffi::c_void,
+        _parent: *mut std::ffi::c_void,
+        _platform_type: *const std::os::raw::c_char,
+    ) -> std::os::raw::c_int {
+        0
+    }
+    pub unsafe fn float_vst3_view_removed(_view: *mut std::ffi::c_void) -> std::os::raw::c_int {
+        0
     }
 }
 

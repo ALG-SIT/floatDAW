@@ -19,6 +19,7 @@ import type {
   Draft,
   Fade,
   MediaIssue,
+  ParameterMetadata,
   TrackDetail,
   ComparePreviewResult,
   PreviewResult,
@@ -153,6 +154,12 @@ interface ApprovedHttpGrant {
   token: string;
 }
 
+export interface EffectParameterView {
+  paramId: string;
+  metadata: ParameterMetadata;
+  value: number;
+}
+
 function makeSetTrackCommand(
   track: string,
   value: TrackParamValue,
@@ -160,6 +167,52 @@ function makeSetTrackCommand(
   return {
     label: `Set track ${value.type}`,
     commands: [{ kind: "set_track_param", payload: { track, value } }],
+  };
+}
+
+export function metadataForEffect(
+  effect: TrackDetail["effects"][number],
+  metadata: ParameterMetadata[],
+): EffectParameterView[] {
+  const byParam = new Map<string, ParameterMetadata>();
+  for (const item of metadata) {
+    const prefix = `${effect.id}:`;
+    if (item.id.startsWith(prefix)) {
+      byParam.set(item.id.slice(prefix.length), item);
+    }
+  }
+  for (const [paramId, value] of Object.entries(effect.params)) {
+    if (!byParam.has(paramId)) {
+      byParam.set(paramId, {
+        id: paramId,
+        name: paramId,
+        unit: "plain",
+        minimum: Math.min(0, value),
+        maximum: Math.max(1, value),
+        description: "",
+      });
+    }
+  }
+  return Array.from(byParam.entries()).map(([paramId, item]) => ({
+    paramId,
+    metadata: item,
+    value: effect.params[paramId] ?? item.minimum,
+  }));
+}
+
+export function makeSetEffectParamCommand(
+  effect: TrackDetail["effects"][number],
+  paramId: string,
+  value: number,
+): Batch {
+  return {
+    label: `Set ${effect.plugin_id.id} ${paramId}`,
+    commands: [
+      {
+        kind: "set_effect_param",
+        payload: { instance: effect.id, param_id: paramId, value },
+      },
+    ],
   };
 }
 
@@ -379,6 +432,8 @@ export default function App() {
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
+  const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
+  const [effectParamDraft, setEffectParamDraft] = useState<Record<string, number>>({});
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
 
@@ -387,13 +442,15 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [project, drafts, semantic] = await Promise.all([
+    const [project, drafts, semantic, parameters] = await Promise.all([
       invoke<DesktopState>("query_state"),
       invoke<Draft[]>("list_drafts"),
       invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
+      invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => []),
     ]);
     dispatch({ type: "loaded", project, drafts });
     setSemanticSummary(semantic);
+    setParameterMetadata(parameters);
   }, []);
 
   const run = useCallback(
@@ -509,6 +566,14 @@ export default function App() {
         | { type: "volume"; value: number }
         | { type: "pan"; value: number }),
     );
+  };
+
+  const commitEffectParam = (
+    effect: TrackDetail["effects"][number],
+    paramId: string,
+    value: number,
+  ) => {
+    void applyBatch(makeSetEffectParamCommand(effect, paramId, value));
   };
 
   if (!ui.project) {
@@ -828,31 +893,123 @@ export default function App() {
                     <span>processing integration pending</span>
                   </div>
                   {track.effects.map((effect) => {
-                    const lane = track.automation.find(
-                      (candidate) =>
-                        candidate.target.instance_id === effect.id &&
-                        candidate.target.param_id === "mid_gain_db",
-                    );
                     const healthEntry =
                       track.plugin_health.find((entry) => entry.instance_id === effect.id);
                     const healthStatus = healthEntry?.status ?? "available";
+                    const parameters = metadataForEffect(effect, parameterMetadata);
                     return (
                       <div className="automation-lane" key={effect.id}>
-                        <span>
-                          {effect.plugin_id.id} · mid gain ·{" "}
-                          {lane?.points.length ?? 0} points
-                        </span>
-                        <PluginHealthIndicator healthEntry={healthEntry} />
-                        {canRetryPlugin(healthStatus) && (
+                        <div className="effect-header">
+                          <span>
+                            {effect.plugin_id.backend} · {effect.plugin_id.id}
+                          </span>
+                          <PluginHealthIndicator healthEntry={healthEntry} />
                           <button
-                            className="secondary retry-plugin"
+                            className={effect.enabled ? "active" : "secondary"}
                             disabled={ui.busy}
                             onClick={() =>
-                              void run(() => invoke("reinstantiate_plugins"))
+                              void applyBatch({
+                                label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`,
+                                commands: [
+                                  {
+                                    kind: "set_effect_enabled",
+                                    payload: {
+                                      instance: effect.id,
+                                      enabled: !effect.enabled,
+                                    },
+                                  },
+                                ],
+                              })
                             }
                           >
-                            Retry
+                            {effect.enabled ? "Enabled" : "Bypassed"}
                           </button>
+                          {canRetryPlugin(healthStatus) && (
+                            <button
+                              className="secondary retry-plugin"
+                              disabled={ui.busy}
+                              onClick={() =>
+                                void run(() => invoke("reinstantiate_plugins"))
+                              }
+                            >
+                              Retry
+                            </button>
+                          )}
+                        </div>
+                        {effect.state_ref && (
+                          <code className="preset-ref">
+                            preset {effect.state_ref.hash.slice(0, 16)}
+                          </code>
+                        )}
+                        {parameters.length === 0 ? (
+                          <span className="muted">No editable parameters reported</span>
+                        ) : (
+                          <div className="effect-param-grid">
+                            {parameters.map(({ paramId, metadata: param, value }) => {
+                              const draftKey = `${effect.id}:${paramId}`;
+                              const currentValue = effectParamDraft[draftKey] ?? value;
+                              const step =
+                                param.maximum - param.minimum <= 2 ? 0.001 : 0.01;
+                              return (
+                                <label className="effect-param" key={draftKey}>
+                                  <span>
+                                    {param.name} {currentValue.toFixed(3)}
+                                    {param.unit && ` ${param.unit}`}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={param.minimum}
+                                    max={param.maximum}
+                                    step={step}
+                                    value={currentValue}
+                                    disabled={ui.busy || !effect.enabled}
+                                    onChange={(event) =>
+                                      setEffectParamDraft((current) => ({
+                                        ...current,
+                                        [draftKey]: Number(event.target.value),
+                                      }))
+                                    }
+                                    onPointerUp={() =>
+                                      commitEffectParam(effect, paramId, currentValue)
+                                    }
+                                    onBlur={() =>
+                                      commitEffectParam(effect, paramId, currentValue)
+                                    }
+                                  />
+                                  <input
+                                    type="number"
+                                    min={param.minimum}
+                                    max={param.maximum}
+                                    step={step}
+                                    value={currentValue}
+                                    disabled={ui.busy || !effect.enabled}
+                                    onChange={(event) =>
+                                      setEffectParamDraft((current) => ({
+                                        ...current,
+                                        [draftKey]: Number(event.target.value),
+                                      }))
+                                    }
+                                    onKeyDown={(event) => {
+                                      if (event.key === "Enter") {
+                                        commitEffectParam(
+                                          effect,
+                                          paramId,
+                                          Number((event.target as HTMLInputElement).value),
+                                        );
+                                      }
+                                    }}
+                                    onBlur={(event) =>
+                                      commitEffectParam(
+                                        effect,
+                                        paramId,
+                                        Number(event.target.value),
+                                      )
+                                    }
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
                         )}
                       </div>
                     );

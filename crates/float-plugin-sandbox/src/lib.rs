@@ -9,7 +9,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -218,6 +218,15 @@ pub struct SandboxParameterInfo {
     pub step_count: i32,
     /// Default normalized value.
     pub default_value: f64,
+    /// Default plain/display value.
+    #[serde(default)]
+    pub default_plain: f64,
+    /// Parameter unit.
+    pub unit: String,
+    /// Minimum plain value.
+    pub min_plain: f64,
+    /// Maximum plain value.
+    pub max_plain: f64,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug)]
@@ -244,6 +253,8 @@ pub struct SandboxGainChain {
     input_block: [AtomicU32; BLOCK_SAMPLES],
     output_block: [AtomicU32; BLOCK_SAMPLES],
     plugin_parameters: Vec<SandboxParameterInfo>,
+    child_stdin: Mutex<Option<ChildStdin>>,
+    child_stdout: Mutex<Option<BufReader<ChildStdout>>>,
 }
 
 impl SandboxGainChain {
@@ -280,10 +291,11 @@ impl SandboxGainChain {
             .arg(tenant)
             .arg("--audio-shm")
             .arg(transport.path())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -294,6 +306,8 @@ impl SandboxGainChain {
             transport,
             Some(child),
             ready.parameters,
+            stdin,
+            Some(reader),
         ))
     }
 
@@ -310,10 +324,11 @@ impl SandboxGainChain {
             .arg(transport.path())
             .arg("--vst3-bundle")
             .arg(bundle.as_ref())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -335,6 +350,8 @@ impl SandboxGainChain {
             transport,
             Some(child),
             ready.parameters,
+            stdin,
+            Some(reader),
         ))
     }
 
@@ -342,7 +359,7 @@ impl SandboxGainChain {
     pub fn local_fallback(latency_samples: u32) -> Self {
         let transport = SandboxTransport::anonymous(latency_samples)
             .expect("anonymous sandbox transport must be creatable");
-        Self::from_transport(latency_samples, transport, None, Vec::new())
+        Self::from_transport(latency_samples, transport, None, Vec::new(), None, None)
     }
 
     fn from_transport(
@@ -350,6 +367,8 @@ impl SandboxGainChain {
         transport: SandboxTransport,
         child: Option<Child>,
         plugin_parameters: Vec<SandboxParameterInfo>,
+        stdin: Option<ChildStdin>,
+        stdout: Option<BufReader<ChildStdout>>,
     ) -> Self {
         let cross_process = child.is_some();
         Self {
@@ -370,12 +389,167 @@ impl SandboxGainChain {
             input_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             output_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             plugin_parameters,
+            child_stdin: Mutex::new(stdin),
+            child_stdout: Mutex::new(stdout),
         }
     }
 
     /// Returns the parameters supported by the child process plug-in.
     pub fn plugin_parameters(&self) -> &[SandboxParameterInfo] {
         &self.plugin_parameters
+    }
+
+    fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
+        let mut stdin_lock = self
+            .child_stdin
+            .lock()
+            .map_err(|_| SandboxError::SharedMemory("stdin lock poisoned".to_owned()))?;
+        let mut stdout_lock = self
+            .child_stdout
+            .lock()
+            .map_err(|_| SandboxError::SharedMemory("stdout lock poisoned".to_owned()))?;
+
+        let stdin = stdin_lock.as_mut().ok_or(SandboxError::Unhealthy)?;
+        let stdout = stdout_lock.as_mut().ok_or(SandboxError::Unhealthy)?;
+
+        stdin.write_all(cmd.as_bytes())?;
+        stdin.flush()?;
+
+        let mut response = String::new();
+        stdout.read_line(&mut response)?;
+        if response.is_empty() {
+            return Err(SandboxError::Unhealthy);
+        }
+        Ok(response.trim().to_owned())
+    }
+
+    /// Saves the VST3 plug-in state from the child process.
+    pub fn save_state(&self) -> Result<Vec<u8>, SandboxError> {
+        if !self.cross_process {
+            return Ok(Vec::new());
+        }
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join(format!("vst3-state-save-{}.bin", uuid::Uuid::new_v4()));
+        let cmd = format!("save {}\n", path.display());
+        let res = self.send_command_and_wait(&cmd)?;
+        if res == "ok" {
+            let bytes = std::fs::read(&path)?;
+            let _ = std::fs::remove_file(&path);
+            Ok(bytes)
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Err(SandboxError::SharedMemory(format!(
+                "save state failed: {}",
+                res
+            )))
+        }
+    }
+
+    /// Loads the VST3 plug-in state into the child process.
+    pub fn load_state(&self, state: &[u8]) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Ok(());
+        }
+        let temp_dir = std::env::temp_dir();
+        let path = temp_dir.join(format!("vst3-state-load-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&path, state)?;
+        let cmd = format!("load {}\n", path.display());
+        let res = self.send_command_and_wait(&cmd)?;
+        let _ = std::fs::remove_file(&path);
+        if res == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "load state failed: {}",
+                res
+            )))
+        }
+    }
+
+    /// Creates the plug-in view and returns its size.
+    pub fn view_create(&self) -> Result<(i32, i32), SandboxError> {
+        if !self.cross_process {
+            return Ok((0, 0));
+        }
+        let res = self.send_command_and_wait("view_create\n")?;
+        if res.starts_with("ok ") {
+            let parts: Vec<&str> = res.split_whitespace().collect();
+            if parts.len() == 3 {
+                let w = parts[1].parse::<i32>().unwrap_or(0);
+                let h = parts[2].parse::<i32>().unwrap_or(0);
+                return Ok((w, h));
+            }
+        }
+        Err(SandboxError::SharedMemory(format!(
+            "view_create failed: {}",
+            res
+        )))
+    }
+
+    /// Attaches the view to a parent window handle.
+    pub fn view_attach(&self, parent_handle: usize, platform: &str) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Ok(());
+        }
+        let cmd = format!("view_attach {parent_handle:#x} {platform}\n");
+        let res = self.send_command_and_wait(&cmd)?;
+        if res == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "view_attach failed: {}",
+                res
+            )))
+        }
+    }
+
+    /// Resizes the view in the child process.
+    pub fn view_on_size(&self, width: i32, height: i32) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Ok(());
+        }
+        let cmd = format!("view_on_size {} {}\n", width, height);
+        let res = self.send_command_and_wait(&cmd)?;
+        if res == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "view_on_size failed: {}",
+                res
+            )))
+        }
+    }
+
+    /// Removes the view from its parent window.
+    pub fn view_removed(&self) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Ok(());
+        }
+        let res = self.send_command_and_wait("view_removed\n")?;
+        if res == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "view_removed failed: {}",
+                res
+            )))
+        }
+    }
+
+    /// Closes the view and releases resources in the child process.
+    pub fn view_close(&self) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Ok(());
+        }
+        let res = self.send_command_and_wait("view_close\n")?;
+        if res == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "view_close failed: {}",
+                res
+            )))
+        }
     }
 
     /// Returns the latency reported to PDC.
@@ -825,7 +999,20 @@ pub fn run_vst3_audio_child(
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
 
-    // Gather parameter information
+    // Start background stdin reader thread for non-RT commands
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut active_view: Option<float_vst3::Vst3View> = None;
+
+    // Gather parameter information with ranges
     let mut params = Vec::new();
     let count = processor.parameter_count();
     for i in 0..count {
@@ -835,11 +1022,22 @@ pub fn run_vst3_audio_child(
                     .to_string_lossy()
                     .into_owned()
             };
+            let unit = unsafe {
+                std::ffi::CStr::from_ptr(info.units.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let min_plain = processor.normalized_to_plain(info.id, 0.0);
+            let max_plain = processor.normalized_to_plain(info.id, 1.0);
             params.push(SandboxParameterInfo {
                 id: info.id,
                 name,
                 step_count: info.step_count,
                 default_value: info.default_value,
+                default_plain: processor.normalized_to_plain(info.id, info.default_value),
+                unit,
+                min_plain,
+                max_plain,
             });
         }
     }
@@ -857,6 +1055,132 @@ pub fn run_vst3_audio_child(
     let mut right_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
     let mut last_heartbeat = Instant::now();
     while transport.health().load(Ordering::Acquire) == 1 {
+        // Process non-RT view or state commands
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let cmd = cmd.trim();
+            if cmd == "quit" {
+                transport
+                    .health()
+                    .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                break;
+            }
+            let mut parts = cmd.splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("");
+            match action {
+                "save" => {
+                    match processor.state() {
+                        Ok(state) => {
+                            if std::fs::write(arg, state).is_ok() {
+                                println!("ok");
+                            } else {
+                                println!("error write_failed");
+                            }
+                        }
+                        Err(err) => {
+                            println!("error {err}");
+                        }
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "load" => {
+                    match std::fs::read(arg) {
+                        Ok(state) => {
+                            if processor.set_state(&state).is_ok() {
+                                println!("ok");
+                            } else {
+                                println!("error set_state_failed");
+                            }
+                        }
+                        Err(err) => {
+                            println!("error {err}");
+                        }
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "view_create" => {
+                    if active_view.is_some() {
+                        println!("error view_already_exists");
+                    } else if let Some(view) = processor.create_view() {
+                        match view.size() {
+                            Ok((w, h)) => {
+                                active_view = Some(view);
+                                println!("ok {} {}", w, h);
+                            }
+                            Err(err) => {
+                                println!("error {err}");
+                            }
+                        }
+                    } else {
+                        println!("error not_supported");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "view_attach" => {
+                    let mut attach_parts = arg.split_whitespace();
+                    let ptr_str = attach_parts.next().unwrap_or("");
+                    let platform = attach_parts.next().unwrap_or("NSView");
+                    let ptr_val = if let Some(stripped) = ptr_str.strip_prefix("0x") {
+                        u64::from_str_radix(stripped, 16).unwrap_or(0)
+                    } else {
+                        ptr_str.parse::<u64>().unwrap_or(0)
+                    };
+                    if let Some(view) = &active_view {
+                        if view.attached(ptr_val as usize, platform).is_ok() {
+                            println!("ok");
+                        } else {
+                            println!("error attach_failed");
+                        }
+                    } else {
+                        println!("error no_view");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "view_on_size" => {
+                    let mut size_parts = arg.split_whitespace();
+                    let w = size_parts
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    let h = size_parts
+                        .next()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(0);
+                    if let Some(view) = &active_view {
+                        if view.on_size(w, h).is_ok() {
+                            println!("ok");
+                        } else {
+                            println!("error resize_failed");
+                        }
+                    } else {
+                        println!("error no_view");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "view_removed" => {
+                    if let Some(view) = &active_view {
+                        if view.removed().is_ok() {
+                            println!("ok");
+                        } else {
+                            println!("error remove_failed");
+                        }
+                    } else {
+                        println!("error no_view");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "view_close" => {
+                    active_view = None;
+                    println!("ok");
+                    let _ = std::io::stdout().flush();
+                }
+                _ => {
+                    println!("error unknown_command");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+
         if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
             transport
                 .heartbeat_sequence()
@@ -918,8 +1242,11 @@ pub fn run_vst3_audio_child(
             let val_bits = transport
                 .param_event_value(input_block, index)
                 .load(Ordering::Acquire);
-            let value = f64::from_bits(val_bits);
-            processor.add_parameter_change(param_id, offset, value);
+            let plain = f64::from_bits(val_bits);
+            let normalized = processor
+                .plain_to_normalized(param_id, plain)
+                .clamp(0.0, 1.0);
+            processor.add_parameter_change(param_id, offset, normalized);
         }
 
         for frame in 0..frames {

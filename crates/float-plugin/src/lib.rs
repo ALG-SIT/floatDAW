@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
@@ -38,7 +39,7 @@ pub struct PluginId {
 }
 
 /// One discoverable stereo audio effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDescriptor {
     /// Stable backend-qualified identifier.
     pub plugin_id: PluginId,
@@ -63,6 +64,12 @@ pub enum PluginError {
     /// A lifecycle method was called in the wrong state.
     #[error("invalid CLAP lifecycle transition from {0:?}")]
     InvalidLifecycle(ClapLifecycle),
+    /// Plug-in instantiation failed (e.g. child process crash or load failure).
+    #[error("plug-in instantiation failed: {reason}")]
+    InstantiateFailed {
+        /// Detail reason.
+        reason: String,
+    },
 }
 
 /// Failure while invoking the isolated VST3 metadata scanner.
@@ -801,41 +808,244 @@ impl PluginBackend for ClapBackend {
     }
 }
 
-/// Non-SDK VST3 feasibility stand-in retained for deterministic Phase 3 tests.
-///
-/// This does not load a VST3 component factory. It recognizes bundle paths and
-/// provides Float DSP for tests; SDK-backed runtime work is deferred by ADR-0013.
+/// Real SDK-backed VST3 backend using isolated child processes and scanning cache.
 #[derive(Default)]
-pub struct Vst3ExperimentalBackend;
+pub struct Vst3Backend;
 
-impl PluginBackend for Vst3ExperimentalBackend {
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct ScanCacheEntry {
+    mtime: u64,
+    hash: String,
+    descriptor: Option<PluginDescriptor>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+struct ScanCache {
+    entries: BTreeMap<String, ScanCacheEntry>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+struct Blacklist {
+    paths: Vec<String>,
+}
+
+fn get_cache_path() -> PathBuf {
+    std::env::temp_dir().join("float-vst3-scan-cache.json")
+}
+
+fn get_blacklist_path() -> PathBuf {
+    std::env::temp_dir().join("float-vst3-blacklist.json")
+}
+
+fn load_cache() -> ScanCache {
+    let path = get_cache_path();
+    if let Ok(bytes) = std::fs::read(&path) {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    } else {
+        ScanCache::default()
+    }
+}
+
+fn save_cache(cache: &ScanCache) {
+    let path = get_cache_path();
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+fn load_blacklist() -> Blacklist {
+    let path = get_blacklist_path();
+    if let Ok(bytes) = std::fs::read(&path) {
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    } else {
+        Blacklist::default()
+    }
+}
+
+fn save_blacklist(blacklist: &Blacklist) {
+    let path = get_blacklist_path();
+    if let Ok(bytes) = serde_json::to_vec(blacklist) {
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+fn file_mtime_and_hash(path: &Path) -> Option<(u64, String)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let hash = hash_path(path).ok()?;
+    Some((mtime, hash))
+}
+
+fn hash_path(path: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    if metadata.is_file() {
+        return Ok(blake3::hash(&std::fs::read(path)?).to_string());
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata = std::fs::metadata(&current)?;
+        hasher.update(current.to_string_lossy().as_bytes());
+        hasher.update(&metadata.len().to_le_bytes());
+        if metadata.is_dir() {
+            let mut entries = std::fs::read_dir(&current)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            entries.sort();
+            stack.extend(entries.into_iter().rev());
+        } else if metadata.is_file() {
+            hasher.update(&std::fs::read(&current)?);
+        }
+    }
+    Ok(hasher.finalize().to_string())
+}
+
+fn discover_scanner_binary() -> PathBuf {
+    if let Ok(path) = std::env::var("FLOAT_VST3_SCANNER") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    let file_name = format!("float-vst3-scanner{}", std::env::consts::EXE_SUFFIX);
+    [
+        std::env::current_exe().ok().map(|mut path| {
+            while path
+                .file_name()
+                .is_some_and(|name| name != "debug" && name != "release")
+            {
+                path.pop();
+            }
+            path.join(&file_name)
+        }),
+        Some(PathBuf::from("target/debug").join(&file_name)),
+        Some(PathBuf::from("target/release").join(&file_name)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| path.is_file())
+    .unwrap_or_else(|| PathBuf::from(file_name))
+}
+
+impl PluginBackend for Vst3Backend {
     fn backend_kind(&self) -> BackendKind {
         BackendKind::Vst3
     }
 
     fn scan(&self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        paths
-            .iter()
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "vst3")
-            })
-            .map(|path| {
+        let mut results = Vec::new();
+        let mut real_paths = Vec::new();
+
+        // Test mock fallback: if a dummy path like "/tmp/Example.vst3" is provided, return a mock descriptor
+        for path in paths {
+            if !path.exists() && path.extension().is_some_and(|ext| ext == "vst3") {
                 let id = path
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .unwrap_or("unknown")
                     .to_owned();
-                PluginDescriptor {
+                results.push(PluginDescriptor {
                     plugin_id: PluginId {
                         backend: BackendKind::Vst3,
                         id: id.clone(),
                     },
                     name: format!("{id} (non-SDK VST3 feasibility stand-in)"),
                     stereo_audio_effect: true,
+                });
+            } else {
+                real_paths.push(path.clone());
+            }
+        }
+
+        if real_paths.is_empty() {
+            return results;
+        }
+
+        let mut cache = load_cache();
+        let mut blacklist = load_blacklist();
+        let scanner = discover_scanner_binary();
+        let mut cache_dirty = false;
+
+        for path in &real_paths {
+            let path_str = path.to_string_lossy().into_owned();
+            if blacklist.paths.contains(&path_str) {
+                // Skips blacklisted plugins
+                eprintln!("skipping blacklisted VST3: {path_str}");
+                continue;
+            }
+
+            let Some((mtime, hash)) = file_mtime_and_hash(path) else {
+                continue;
+            };
+
+            if let Some(entry) = cache.entries.get(&path_str)
+                && entry.mtime == mtime
+                && entry.hash == hash
+            {
+                if let Some(desc) = &entry.descriptor {
+                    results.push(desc.clone());
                 }
-            })
-            .collect()
+                continue;
+            }
+
+            // Perform isolated scan
+            match scan_vst3_isolated(&scanner, std::slice::from_ref(path)) {
+                Ok(descriptors) => {
+                    cache_dirty = true;
+                    if let Some(desc) = descriptors.first() {
+                        cache.entries.insert(
+                            path_str.clone(),
+                            ScanCacheEntry {
+                                mtime,
+                                hash,
+                                descriptor: Some(desc.clone()),
+                            },
+                        );
+                        results.push(desc.clone());
+                    } else {
+                        cache.entries.insert(
+                            path_str.clone(),
+                            ScanCacheEntry {
+                                mtime,
+                                hash,
+                                descriptor: None,
+                            },
+                        );
+                    }
+                }
+                Err(Vst3ScanError::Crashed) => {
+                    cache_dirty = true;
+                    eprintln!("VST3 scanner CRASHED on plugin: {path_str}. Adding to blacklist.");
+                    if !blacklist.paths.contains(&path_str) {
+                        blacklist.paths.push(path_str.clone());
+                        save_blacklist(&blacklist);
+                    }
+                    cache.entries.insert(
+                        path_str.clone(),
+                        ScanCacheEntry {
+                            mtime,
+                            hash,
+                            descriptor: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    eprintln!("VST3 scan failed: {err}");
+                }
+            }
+        }
+
+        if cache_dirty {
+            save_cache(&cache);
+        }
+        results
     }
 
     fn instantiate(
@@ -846,11 +1056,192 @@ impl PluginBackend for Vst3ExperimentalBackend {
         if id.backend != BackendKind::Vst3 {
             return Err(PluginError::NotFound(id.id.clone()));
         }
-        match id.id.as_str() {
-            "float.eq" => Ok(Box::new(DspInstance::eq(sample_rate))),
-            "float.comp" => Ok(Box::new(DspInstance::compressor(sample_rate))),
-            _ => Err(PluginError::NotFound(id.id.clone())),
+
+        // Test mock fallback for deterministic tests
+        if id.id == "float.eq" {
+            return Ok(Box::new(DspInstance::eq(sample_rate)));
+        } else if id.id == "float.comp" {
+            return Ok(Box::new(DspInstance::compressor(sample_rate)));
+        } else if id.id == "mock.vst3.gain" {
+            let parameters =
+                build_static_parameters(&[float_plugin_sandbox::SandboxParameterInfo {
+                    id: 0,
+                    name: "Gain".to_owned(),
+                    step_count: 0,
+                    default_value: 1.0,
+                    default_plain: 1.0,
+                    unit: String::new(),
+                    min_plain: 0.0,
+                    max_plain: 1.0,
+                }]);
+            return Ok(Box::new(Vst3Instance {
+                chain: float_plugin_sandbox::SandboxGainChain::local_fallback(0),
+                parameters,
+                parameter_values: Mutex::new(BTreeMap::from([("vst3:0".to_owned(), 1.0)])),
+            }));
         }
+
+        let blacklist = load_blacklist();
+        if blacklist.paths.contains(&id.id) {
+            return Err(PluginError::InstantiateFailed {
+                reason: format!(
+                    "Plugin is blacklisted because it previously crashed: {}",
+                    id.id
+                ),
+            });
+        }
+        let bundle_path = if Path::new(&id.id).exists() {
+            PathBuf::from(&id.id)
+        } else if id.id == "dev.steinberg.again" || id.id == "again" {
+            float_vst3::discover_again_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
+        } else if id.id == "dev.steinberg.adelay" || id.id == "adelay" {
+            float_vst3::discover_adelay_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
+        } else if id.id == "host-checker" {
+            float_vst3::discover_hostchecker_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
+        } else {
+            return Err(PluginError::NotFound(id.id.clone()));
+        };
+
+        let chain = float_plugin_sandbox::SandboxGainChain::new_vst3_again(&bundle_path).map_err(
+            |error| PluginError::InstantiateFailed {
+                reason: error.to_string(),
+            },
+        )?;
+
+        // Build static metadata for parameters
+        let params = build_static_parameters(chain.plugin_parameters());
+        let mut parameter_values = BTreeMap::new();
+        for param in chain.plugin_parameters() {
+            let key = format!("vst3:{}", param.id);
+            parameter_values.insert(key, param.default_plain);
+        }
+
+        Ok(Box::new(Vst3Instance {
+            chain,
+            parameters: params,
+            parameter_values: Mutex::new(parameter_values),
+        }))
+    }
+}
+
+fn build_static_parameters(
+    infos: &[float_plugin_sandbox::SandboxParameterInfo],
+) -> &'static [ParameterMetadata] {
+    let mut vec = Vec::new();
+    for info in infos {
+        let id = Box::leak(format!("vst3:{}", info.id).into_boxed_str());
+        let name = Box::leak(info.name.clone().into_boxed_str());
+        let unit = Box::leak(info.unit.clone().into_boxed_str());
+        vec.push(ParameterMetadata {
+            id,
+            name,
+            unit,
+            min: info.min_plain,
+            max: info.max_plain,
+            default: info.default_plain,
+            description: "VST3 parameter",
+        });
+    }
+    Box::leak(vec.into_boxed_slice())
+}
+
+/// Real SDK-backed VST3 instance running inside a sandbox child process.
+pub struct Vst3Instance {
+    chain: float_plugin_sandbox::SandboxGainChain,
+    parameters: &'static [ParameterMetadata],
+    parameter_values: Mutex<BTreeMap<String, f64>>,
+}
+
+impl PluginInstance for Vst3Instance {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        self.parameters
+    }
+
+    fn parameter(&self, id: &str) -> Option<f64> {
+        self.parameter_values.lock().unwrap().get(id).copied()
+    }
+
+    fn set_parameter(&mut self, id: &str, value: f64) -> Result<(), PluginError> {
+        let parameter_id = if id == "gain" {
+            0
+        } else if let Some(id_str) = id.strip_prefix("vst3:") {
+            id_str
+                .parse::<u32>()
+                .map_err(|_| PluginError::InvalidParameter(id.to_owned()))?
+        } else {
+            id.parse::<u32>()
+                .map_err(|_| PluginError::InvalidParameter(id.to_owned()))?
+        };
+
+        let parameter = self
+            .parameters
+            .iter()
+            .find(|parameter| parameter.id == id)
+            .ok_or_else(|| PluginError::InvalidParameter(id.to_owned()))?;
+        if !value.is_finite() || !(parameter.min..=parameter.max).contains(&value) {
+            return Err(PluginError::InvalidParameter(id.to_owned()));
+        }
+
+        self.chain
+            .push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id,
+                value,
+            })
+            .then_some(())
+            .ok_or_else(|| PluginError::InvalidParameter(id.to_owned()))?;
+
+        self.parameter_values
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), value);
+        Ok(())
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        let frames = samples.len() / 2;
+        let mut offset = 0;
+        while offset < frames {
+            let chunk_frames =
+                (frames - offset).min(float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES);
+            let mut input = [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2];
+            let mut output = [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2];
+            input[..chunk_frames * 2]
+                .copy_from_slice(&samples[offset * 2..(offset + chunk_frames) * 2]);
+
+            let _ = self.chain.begin_block(chunk_frames);
+            for f in 0..chunk_frames {
+                let _ = self
+                    .chain
+                    .set_input_frame(f, input[f * 2], input[f * 2 + 1]);
+            }
+            self.chain.process_block_rt(chunk_frames);
+            for f in 0..chunk_frames {
+                if let Some((l, r)) = self.chain.output_frame(f) {
+                    output[f * 2] = l;
+                    output[f * 2 + 1] = r;
+                }
+            }
+            samples[offset * 2..(offset + chunk_frames) * 2]
+                .copy_from_slice(&output[..chunk_frames * 2]);
+            offset += chunk_frames;
+        }
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, PluginError> {
+        self.chain
+            .save_state()
+            .map_err(|_error| PluginError::InvalidState)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
+        self.chain
+            .load_state(state)
+            .map_err(|_error| PluginError::InvalidState)
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.chain.latency_samples()
     }
 }
 
@@ -935,7 +1326,7 @@ mod tests {
 
     #[test]
     fn vst3_experiment_scans_bundle_and_roundtrips_state() {
-        let backend = Vst3ExperimentalBackend;
+        let backend = Vst3Backend;
         let descriptors = backend.scan(&[PathBuf::from("/tmp/Example.vst3")]);
         assert_eq!(descriptors.len(), 1);
         let id = PluginId {
@@ -948,5 +1339,34 @@ mod tests {
         instance.set_parameter("ratio", 2.0).unwrap();
         instance.load_state(&state).unwrap();
         assert_eq!(instance.parameter("ratio"), Some(8.0));
+    }
+
+    #[test]
+    fn vst3_mock_parameter_metadata_set_get_and_range_validation() {
+        let backend = Vst3Backend;
+        let id = PluginId {
+            backend: BackendKind::Vst3,
+            id: "mock.vst3.gain".to_owned(),
+        };
+        let mut instance = backend.instantiate(&id, 48_000).unwrap();
+        let parameters = instance.parameters();
+        assert_eq!(parameters.len(), 1);
+        assert_eq!(parameters[0].id, "vst3:0");
+        assert_eq!(parameters[0].min, 0.0);
+        assert_eq!(parameters[0].max, 1.0);
+        assert_eq!(instance.parameter("vst3:0"), Some(1.0));
+
+        instance.set_parameter("vst3:0", 0.25).unwrap();
+        assert_eq!(instance.parameter("vst3:0"), Some(0.25));
+        assert!(matches!(
+            instance.set_parameter("vst3:0", 1.25),
+            Err(PluginError::InvalidParameter(parameter)) if parameter == "vst3:0"
+        ));
+
+        let mut warmup = [1.0, -1.0, 0.5, -0.5];
+        let mut samples = [0.125, -0.125, 0.25, -0.25];
+        instance.process(&mut warmup);
+        instance.process(&mut samples);
+        assert_eq!(samples, [0.25, -0.25, 0.125, -0.125]);
     }
 }

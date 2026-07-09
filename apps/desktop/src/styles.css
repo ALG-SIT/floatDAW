@@ -438,8 +438,7 @@ p {
   border-top: 1px solid #2d3748;
 }
 
-.lane-heading,
-.automation-lane {
+.lane-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -447,12 +446,69 @@ p {
 }
 
 .automation-lane {
+  display: grid;
+  gap: 8px;
   padding: 8px;
   border-radius: 6px;
   color: #a8b3c4;
   background: #111722;
   font-size: 12px;
-  flex-wrap: wrap;
+}
+
+.effect-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.effect-header > span {
+  min-width: 0;
+  overflow: hidden;
+  color: #dbe3ef;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preset-ref {
+  overflow-wrap: anywhere;
+  color: #9fb0c5;
+}
+
+.effect-param-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.effect-param {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px;
+  gap: 6px;
+  align-items: center;
+}
+
+.effect-param span {
+  grid-column: 1 / -1;
+  overflow: hidden;
+  color: #a8b3c4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.effect-param input[type="range"] {
+  min-width: 0;
+  width: 100%;
+}
+
+.effect-param input[type="number"] {
+  width: 76px;
+  border: 1px solid #344056;
+  border-radius: 5px;
+  padding: 4px 5px;
+  color: #edf1f7;
+  background: #171f2c;
 }
 
 .plugin-health {

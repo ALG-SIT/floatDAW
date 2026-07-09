@@ -7,11 +7,19 @@ import {
   MAX_PARALLEL_PROPOSALS_PER_INTENT,
   MAX_PREVIEW_CACHE_BYTES,
   MAX_PREVIEW_CACHE_ENTRIES,
+  makeSetEffectParamCommand,
+  metadataForEffect,
   PluginHealthIndicator,
   proposalBranchKey,
   selectParallelProposalDrafts,
 } from "./App";
-import type { ComparePreviewResult, Draft, PluginHealthView } from "./types";
+import type {
+  ComparePreviewResult,
+  Draft,
+  EffectInstance,
+  ParameterMetadata,
+  PluginHealthView,
+} from "./types";
 
 function draftFixture(
   draft_id: string,
@@ -163,5 +171,61 @@ describe("preview cache budget", () => {
 
     expect(estimatePreviewCacheBytes(oversized)).toBeGreaterThan(MAX_PREVIEW_CACHE_BYTES);
     expect(addPreviewToCacheBudget({}, "draft-huge", oversized)).toEqual({});
+  });
+});
+
+describe("VST3 parameter editor helpers", () => {
+  const effect: EffectInstance = {
+    id: "00000000-0000-0000-0000-000000000001",
+    plugin_id: { backend: "vst3", id: "mock.vst3.gain" },
+    stable_slot_id: "slot-a",
+    params: { "vst3:0": 0.25 },
+    state_ref: { hash: "abc123" },
+    latency_samples: 128,
+    enabled: true,
+  };
+
+  it("maps instance-qualified VST3 metadata to effect-local parameter ids", () => {
+    const metadata: ParameterMetadata[] = [
+      {
+        id: `${effect.id}:vst3:0`,
+        name: "Gain",
+        unit: "dB",
+        minimum: -12,
+        maximum: 12,
+        description: "gain",
+      },
+      {
+        id: "other:vst3:0",
+        name: "Other",
+        unit: "",
+        minimum: 0,
+        maximum: 1,
+        description: "",
+      },
+    ];
+
+    const parameters = metadataForEffect(effect, metadata);
+
+    expect(parameters).toHaveLength(1);
+    expect(parameters[0].paramId).toBe("vst3:0");
+    expect(parameters[0].value).toBe(0.25);
+    expect(parameters[0].metadata.name).toBe("Gain");
+  });
+
+  it("creates set_effect_param batches for the existing Core command", () => {
+    expect(makeSetEffectParamCommand(effect, "vst3:0", 0.5)).toEqual({
+      label: "Set mock.vst3.gain vst3:0",
+      commands: [
+        {
+          kind: "set_effect_param",
+          payload: {
+            instance: effect.id,
+            param_id: "vst3:0",
+            value: 0.5,
+          },
+        },
+      ],
+    });
   });
 });
