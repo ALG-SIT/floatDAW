@@ -13,9 +13,9 @@ use uuid::Uuid;
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
     ComparePreviewResult, DraftStore, ExplainResult, FxChainProposal, FxProposalContext,
-    FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata, PreviewResult,
-    ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult, SampleRange,
-    SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolApiBackend, ToolError,
+    FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata, PartnerMetrics,
+    PreviewResult, ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult,
+    SampleRange, SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolApiBackend, ToolError,
     ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
@@ -144,6 +144,7 @@ enum BridgeRequest {
     GetCommandSchema {
         kind: CommandKind,
     },
+    GetPartnerMetrics,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -394,6 +395,10 @@ impl ToolApiBackend for BridgeClient {
 
     fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult> {
         self.call(BridgeRequest::GetCommandSchema { kind })
+    }
+
+    fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics> {
+        self.call(BridgeRequest::GetPartnerMetrics)
     }
 }
 
@@ -715,6 +720,7 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
         BridgeRequest::GetCommandSchema { kind } => {
             BridgeReply::from_result(api.get_command_schema(kind))
         }
+        BridgeRequest::GetPartnerMetrics => BridgeReply::from_result(api.get_partner_metrics()),
     }
 }
 

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{COMMAND_SCHEMA_VERSION, command_schema};
+use crate::{COMMAND_SCHEMA_VERSION, PartnerMetrics, calculate_partner_metrics, command_schema};
 
 /// Current semver of the in-process Tool API contract.
 pub const TOOL_API_VERSION: &str = "0.1.0";
@@ -1843,6 +1843,14 @@ impl ToolApi {
             command_schema_version: COMMAND_SCHEMA_VERSION,
             schema: command_schema(kind)?,
         })
+    }
+
+    /// Calculates partner validation metrics from the refinement journal.
+    pub fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(PartnerMetrics::default());
+        };
+        Ok(calculate_partner_metrics(&persistence.project_dir))
     }
 
     fn actor(&self) -> Actor {

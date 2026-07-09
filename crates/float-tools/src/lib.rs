@@ -7,6 +7,7 @@ mod api;
 mod bridge;
 mod http;
 mod mcp;
+mod metrics;
 mod project;
 mod schema;
 
@@ -14,5 +15,6 @@ pub use api::*;
 pub use bridge::*;
 pub use http::*;
 pub use mcp::*;
+pub use metrics::*;
 pub use project::*;
 pub use schema::*;

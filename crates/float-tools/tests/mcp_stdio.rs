@@ -102,11 +102,12 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     );
     let listed = response_with_id(&mut stdout, 2);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     let names: Vec<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert!(names.contains(&"get_partner_metrics"));
     assert!(names.contains(&"get_capabilities"));
     assert!(names.contains(&"propose_commands"));
     assert!(names.contains(&"adopt_draft"));

@@ -16,9 +16,9 @@ use uuid::Uuid;
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
     ComparePreviewResult, ExplainResult, FxChainProposal, FxProposalContext, FxProposalResult,
-    HistoryResult, IntentVectorEstimate, ParameterMetadata, PreviewResult, ProjectOverview,
-    ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult, SemanticSearchResult,
-    ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
+    HistoryResult, IntentVectorEstimate, ParameterMetadata, PartnerMetrics, PreviewResult,
+    ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult,
+    SemanticSearchResult, ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -105,6 +105,8 @@ pub trait ToolApiBackend: Send + Sync {
     fn get_capabilities(&self) -> ToolResult<Capabilities>;
     /// Returns one command schema.
     fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult>;
+    /// Returns partner validation metrics derived from the refinement journal.
+    fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics>;
 }
 
 impl ToolApiBackend for ToolApi {
@@ -235,6 +237,10 @@ impl ToolApiBackend for ToolApi {
 
     fn get_command_schema(&self, kind: CommandKind) -> ToolResult<CommandSchemaResult> {
         ToolApi::get_command_schema(self, kind)
+    }
+
+    fn get_partner_metrics(&self) -> ToolResult<PartnerMetrics> {
+        ToolApi::get_partner_metrics(self)
     }
 }
 
@@ -712,6 +718,15 @@ impl FloatMcpServer {
         input: Parameters<CommandSchemaInput>,
     ) -> Json<ToolResponse<CommandSchemaResult>> {
         Json(self.api.get_command_schema(input.0.kind).into())
+    }
+
+    /// Returns partner validation metrics derived from the refinement journal.
+    #[tool(
+        name = "get_partner_metrics",
+        description = "Return partner validation metrics containing convergence length, routing distribution, rephrase frequency, preference rates, and ownership proxy metrics derived from the refinement journal."
+    )]
+    async fn get_partner_metrics(&self) -> Json<ToolResponse<PartnerMetrics>> {
+        Json(self.api.get_partner_metrics().into())
     }
 }
 

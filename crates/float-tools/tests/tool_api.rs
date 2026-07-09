@@ -1150,3 +1150,154 @@ fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
         assert!(!diff_json.contains("vector"));
     }
 }
+
+#[test]
+fn test_partner_validation_metrics_calculation_and_degrade() {
+    use float_core::{CreativeIntentId, PreferenceAction, RefineRouting};
+    use float_persist::{JournalRecord, REFINE_JOURNAL_SCHEMA_VERSION, append_journal_record};
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+
+    // 1. Degrade (empty journal)
+    let metrics_empty = float_tools::calculate_partner_metrics(dir.path());
+    assert_eq!(metrics_empty.convergence_length.count, 0);
+    assert_eq!(metrics_empty.routing.replace_count, 0);
+    assert_eq!(metrics_empty.rephrase.total_intents, 0);
+    assert_eq!(metrics_empty.preference.total_count, 0);
+    assert_eq!(metrics_empty.ownership.human_involvement_ratio, 0.0);
+
+    // 2. Populated journal (deterministic calculations)
+    let session = "session-metrics-test".to_owned();
+    let intent_1 = CreativeIntentId::from_uuid(Uuid::new_v4());
+    let intent_2 = CreativeIntentId::from_uuid(Uuid::new_v4());
+
+    // Intent 1: d1 -> d2 (Extend) -> d3 (Adjust) -> Adopted
+    let d1 = Uuid::new_v4();
+    let r1 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: d1,
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("initial", vec![]),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Refined(RefineRouting::Extend),
+        intent_ref: Some(intent_1),
+        session_id: session.clone(),
+        timestamp_ms: 1000,
+    };
+    append_journal_record(dir.path(), &r1).unwrap();
+
+    let d2 = Uuid::new_v4();
+    let r2 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: d2,
+        parent_draft_id: Some(d1),
+        routing: Some(RefineRouting::Extend),
+        batch: Batch::new("extended", vec![]),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Refined(RefineRouting::Adjust),
+        intent_ref: Some(intent_1),
+        session_id: session.clone(),
+        timestamp_ms: 2000,
+    };
+    append_journal_record(dir.path(), &r2).unwrap();
+
+    let d3 = Uuid::new_v4();
+    let r3 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: d3,
+        parent_draft_id: Some(d2),
+        routing: Some(RefineRouting::Adjust),
+        batch: Batch::new("adjusted", vec![]),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(intent_1),
+        session_id: session.clone(),
+        timestamp_ms: 3000,
+    };
+    append_journal_record(dir.path(), &r3).unwrap();
+
+    // Intent 2: d4 -> Rejected (rephrase) -> d5 -> Adopted
+    let d4 = Uuid::new_v4();
+    let r4 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: d4,
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("intent2 init", vec![]),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Rejected,
+        intent_ref: Some(intent_2),
+        session_id: session.clone(),
+        timestamp_ms: 4000,
+    };
+    append_journal_record(dir.path(), &r4).unwrap();
+
+    let d5 = Uuid::new_v4();
+    let r5 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: d5,
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("intent2 retry", vec![]),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(intent_2),
+        session_id: session.clone(),
+        timestamp_ms: 5000,
+    };
+    append_journal_record(dir.path(), &r5).unwrap();
+
+    let metrics = float_tools::calculate_partner_metrics(dir.path());
+
+    // 1. Convergence Length
+    assert_eq!(metrics.convergence_length.count, 2);
+    // intent_1 length = 2, intent_2 length = 0
+    assert_eq!(metrics.convergence_length.mean, 1.0);
+    assert_eq!(metrics.convergence_length.p50, 1.0);
+    assert_eq!(metrics.convergence_length.p90, 1.8);
+    assert_eq!(metrics.convergence_length.p95, 1.9);
+    assert_eq!(metrics.convergence_length.p99, 1.98);
+
+    // 2. Routing Distribution
+    assert_eq!(metrics.routing.extend_count, 2);
+    assert_eq!(metrics.routing.adjust_count, 2);
+    assert_eq!(metrics.routing.replace_count, 0);
+    assert_eq!(metrics.routing.extend_rate, 0.5);
+    assert_eq!(metrics.routing.adjust_rate, 0.5);
+    assert_eq!(metrics.routing.replace_rate, 0.0);
+
+    // 3. Rephrase Frequency
+    assert_eq!(metrics.rephrase.total_intents, 2);
+    assert_eq!(metrics.rephrase.rephrase_count, 1);
+    assert_eq!(metrics.rephrase.mean_rephrases, 0.5);
+
+    // 4. Preference Rates
+    assert_eq!(metrics.preference.adopted_count, 2);
+    assert_eq!(metrics.preference.rejected_count, 1);
+    assert_eq!(metrics.preference.refined_count, 2);
+    assert_eq!(metrics.preference.abandoned_count, 0);
+    assert_eq!(metrics.preference.total_count, 5);
+    assert_eq!(metrics.preference.adopted_rate, 0.4);
+    assert_eq!(metrics.preference.rejected_rate, 0.2);
+    assert_eq!(metrics.preference.refined_rate, 0.4);
+    assert_eq!(metrics.preference.abandoned_rate, 0.0);
+
+    // 5. Ownership proxy: average of [2/(2+1), 0/(0+1)] = average of [2/3, 0] = 1/3
+    assert!((metrics.ownership.human_involvement_ratio - 1.0 / 3.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_partner_validation_metrics_surfaced_via_api() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-test-metrics-api");
+
+    // API is initially unpersisted or has empty metrics
+    let metrics = api.get_partner_metrics().unwrap();
+    assert_eq!(metrics.convergence_length.count, 0);
+}
