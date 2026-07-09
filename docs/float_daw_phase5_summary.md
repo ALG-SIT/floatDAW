@@ -87,7 +87,7 @@ apps/desktop              FLOAT_PARAM_MODEL 配線・最小表示
 | 意図推定の弁別能 | 実 CLAP 埋め込みモデル未統合のため方向推定は限定的(Phase 4 引き継ぎ) | 実モデル統合後 |
 | 実データ収集 | 系統B は本人の実運用 refine journal が育って初めて量が出る。系統A は権利クリア実コーパス投入が将来 | 実運用/将来 |
 | 共有チャネル・UI | opt-in 共有はスキーマ・ゲート・匿名化まで。実際の共有先(寄付先)・UI は未 | 将来(§8.3) |
-| refine モデル訓練 | audio-to-parameter を先行実装。軌跡データによる refine モデル(§9.3 退路の完全昇格)は将来 | 将来 |
+| refine モデル訓練 | 深化 0041 で実装済(系統B軌跡から refine 調整モデル → ml-worker 推論 → refine_draft 候補、routing 検証必須)。品質の実運用水準化は将来 | 0041 で達成 / 品質は将来 |
 | 実機/手動確認 | Phase 3 の 64 トラック実機サインオフ、desktop 手動確認は引き続き maluyuu 手動 | maluyuu 手動 |
 
 -----
@@ -95,3 +95,20 @@ apps/desktop              FLOAT_PARAM_MODEL 配線・最小表示
 ## 7. 判定
 
 Phase 5 のソフトウェア側スコープ(0035〜0039)は全て実装・検証・単独コミット済みで、workspace 全緑・RT allocation-gated 違反0・§2.4/§9.3 境界規律維持を満たす。二系統データの統一 → 訓練 → ONNX → ml-worker 推論 → propose 候補、という自己訓練ループが機構として端から端まで成立した。残課題は「モデル品質/実データ/共有チャネル/実機・手動確認」であり、いずれも Phase 5 ソフト完了をブロックしない。Phase 5 は本まとめに基づき、ソフトウェア完了扱いで切れる状態。
+
+-----
+
+## 8. 深化(0040〜0041)
+
+Phase 5 本体の後、同テーマを深めた2タスクを追加実装・検証・コミットした。
+
+| # | 内容 | 担当 | 主成果 | コミット |
+|---|---|---|---|---|
+| 0040 | 評価指標(§7 パートナー検証メトリクス) | Antigravity(→Claude 検証) | `float-tools/metrics.rs`: refine journal から収束長分布・routing 分布・言い直し頻度・選好率を算出する `PartnerMetrics` + Tool API read(`get_partner_metrics`)。目標値は設定せず導出可能性のみ(§7)。空 journal で degrade | 0fdd7bc |
+| 0041 | refine モデル訓練(§9.3 退路の完全昇格) | Antigravity(ドラフト)→ Codex(詰め)→ Claude 検証 | `training/refine_*.py`(系統B軌跡 + 系統A補完 → refine 調整モデル → ONNX、smoke/pytest)+ ml-worker refine 推論ジョブ + `refine_draft(use_model)` の候補接続。**モデル候補も `validate_refine_routing` を必ず通し routing 迂回なし・Adjust は RoutingViolation 維持・ProposeOnly 昇格なし**。model/worker/音声 不在で degrade | 2e3db1f |
+
+これにより §9.3 退路は audio-to-parameter(0036/0039)に加え refine 調整(0041)まで昇格し、パートナー性の評価指標(§7)も journal から算出可能になった。
+
+### 深化での運用知見(追補)
+- **0041 は「Gemini で量、GPT で詰める」の教科書例**: Antigravity がフルスタック(training/ml-worker/float-ml/float-tools)を一気に書いたが、report 欠落・fmt 未実行・1テスト失敗で残した。Claude が fmt/検証を回して失敗を特定し、Codex(usage 上限リセット後)に「詰め」を委譲。Codex は失敗の真因が**モデル I/O ではなく、テストが degrade で消費した親 draft を成功ケースで再利用+音声なしプロジェクトで render_current 前提が崩れ空 delta 化していた**点だと突き止め、空 delta が RoutingViolation を洗浄しないよう実装を締めた。**繊細な状態機械/前提条件の詰めは Codex が明確に強い。**
+- 検証は Claude が独立に(scope / fmt / clippy -D warnings / workspace test / routing 検証の非迂回 grep)必ず回してから単独コミット。
