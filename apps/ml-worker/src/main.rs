@@ -6,9 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_ml::{
-    EmbeddingInput, EmbeddingJob, EmbeddingOutput, EpDetectionMode, ExecutionProviderCandidate,
-    WorkerCapabilities, WorkerRequest, WorkerResponse, embedding_cache_key, read_frame,
-    static_capabilities, write_frame,
+    AudioInput, AudioStem, DenoiseJob, DenoiseMethod, DenoiseOutput, EmbeddingInput, EmbeddingJob,
+    EmbeddingOutput, EpDetectionMode, ExecutionProviderCandidate, ProcessedAudio, SeparationJob,
+    SeparationMethod, SeparationOutput, WorkerCapabilities, WorkerRequest, WorkerResponse,
+    embedding_cache_key, read_frame, static_capabilities, write_frame,
 };
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
@@ -31,6 +32,12 @@ struct WorkerState {
 struct LoadedSession {
     session: Session,
     ep_id: String,
+}
+
+struct AudioBuffer {
+    samples: Vec<f32>,
+    sample_rate_hz: u32,
+    channels: u16,
 }
 
 impl WorkerState {
@@ -88,6 +95,32 @@ impl WorkerState {
             ep_id: loaded.ep_id.clone(),
             cache_key,
             cache_hit: false,
+        })
+    }
+
+    fn denoise(&self, job: DenoiseJob) -> Result<DenoiseOutput, String> {
+        let input = load_audio(&job.input)?;
+        let samples = match job.method {
+            DenoiseMethod::ClassicalNoiseGate => classical_noise_gate(&input),
+        };
+        Ok(DenoiseOutput {
+            audio: ProcessedAudio {
+                samples,
+                sample_rate_hz: input.sample_rate_hz,
+                channels: input.channels,
+            },
+            method: job.method,
+        })
+    }
+
+    fn separate(&self, job: SeparationJob) -> Result<SeparationOutput, String> {
+        let input = load_audio(&job.input)?;
+        let stems = match job.method {
+            SeparationMethod::MidSideTwoStem => mid_side_two_stem(&input),
+        };
+        Ok(SeparationOutput {
+            stems,
+            method: job.method,
         })
     }
 }
@@ -156,6 +189,26 @@ fn run_stdio_worker(worker_version: &str) -> Result<(), Box<dyn std::error::Erro
             }
             WorkerRequest::Embed { id, job } => match state.embed(job) {
                 Ok(output) => write_frame(&mut writer, &WorkerResponse::Embedding { id, output })?,
+                Err(message) => write_frame(
+                    &mut writer,
+                    &WorkerResponse::Error {
+                        id: Some(id),
+                        message,
+                    },
+                )?,
+            },
+            WorkerRequest::Denoise { id, job } => match state.denoise(job) {
+                Ok(output) => write_frame(&mut writer, &WorkerResponse::Denoise { id, output })?,
+                Err(message) => write_frame(
+                    &mut writer,
+                    &WorkerResponse::Error {
+                        id: Some(id),
+                        message,
+                    },
+                )?,
+            },
+            WorkerRequest::Separate { id, job } => match state.separate(job) {
+                Ok(output) => write_frame(&mut writer, &WorkerResponse::Separation { id, output })?,
                 Err(message) => write_frame(
                     &mut writer,
                     &WorkerResponse::Error {
@@ -268,17 +321,32 @@ fn build_cpu_session(model_path: &Path) -> Result<Session, String> {
 fn load_embedding_input(input: &EmbeddingInput) -> Result<Vec<f32>, String> {
     let mut samples = match input {
         EmbeddingInput::Pcm { samples, .. } => samples.clone(),
-        EmbeddingInput::WavPath { path, .. } => read_wav_samples(path)?,
+        EmbeddingInput::WavPath { path, .. } => read_wav(path)?.samples,
     };
     samples.resize(FIXTURE_INPUT_SAMPLES, 0.0);
     samples.truncate(FIXTURE_INPUT_SAMPLES);
     Ok(samples)
 }
 
-fn read_wav_samples(path: &Path) -> Result<Vec<f32>, String> {
+fn load_audio(input: &AudioInput) -> Result<AudioBuffer, String> {
+    match input {
+        AudioInput::Pcm {
+            samples,
+            sample_rate_hz,
+            channels,
+        } => validate_audio(AudioBuffer {
+            samples: samples.clone(),
+            sample_rate_hz: *sample_rate_hz,
+            channels: *channels,
+        }),
+        AudioInput::WavPath { path } => read_wav(path),
+    }
+}
+
+fn read_wav(path: &Path) -> Result<AudioBuffer, String> {
     let mut reader = hound::WavReader::open(path).map_err(|error| error.to_string())?;
     let spec = reader.spec();
-    match spec.sample_format {
+    let samples = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .samples::<f32>()
             .collect::<Result<Vec<_>, _>>()
@@ -293,6 +361,119 @@ fn read_wav_samples(path: &Path) -> Result<Vec<f32>, String> {
             .map(|sample| sample.map(|value| value as f32 / i32::MAX as f32))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string()),
+    }?;
+    validate_audio(AudioBuffer {
+        samples,
+        sample_rate_hz: spec.sample_rate,
+        channels: spec.channels,
+    })
+}
+
+fn validate_audio(audio: AudioBuffer) -> Result<AudioBuffer, String> {
+    if audio.channels == 0 {
+        return Err("audio channel count must be greater than zero".to_owned());
+    }
+    if audio.sample_rate_hz == 0 {
+        return Err("audio sample rate must be greater than zero".to_owned());
+    }
+    if !audio
+        .samples
+        .len()
+        .is_multiple_of(usize::from(audio.channels))
+    {
+        return Err("interleaved sample count is not divisible by channel count".to_owned());
+    }
+    Ok(audio)
+}
+
+fn classical_noise_gate(input: &AudioBuffer) -> Vec<f32> {
+    if input.samples.is_empty() {
+        return Vec::new();
+    }
+
+    let channels = usize::from(input.channels);
+    let frame_len = ((input.sample_rate_hz as usize / 100).max(1)) * channels;
+    let mut frame_rms = input
+        .samples
+        .chunks(frame_len)
+        .map(rms)
+        .filter(|value| value.is_finite())
+        .collect::<Vec<_>>();
+    frame_rms.sort_by(f32::total_cmp);
+    let noise_floor = frame_rms
+        .get(frame_rms.len().saturating_sub(1) / 5)
+        .copied()
+        .unwrap_or(0.0);
+    let threshold = (noise_floor * 2.5).max(0.0005);
+
+    let mut output = Vec::with_capacity(input.samples.len());
+    for frame in input.samples.chunks(frame_len) {
+        let frame_gain = if rms(frame) < threshold { 0.25 } else { 1.0 };
+        output.extend(
+            frame
+                .iter()
+                .map(|sample| (sample * frame_gain).clamp(-1.0, 1.0)),
+        );
+    }
+    output
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let energy = samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
+    energy.sqrt()
+}
+
+fn mid_side_two_stem(input: &AudioBuffer) -> Vec<AudioStem> {
+    if input.channels == 2 {
+        let mut vocal = Vec::with_capacity(input.samples.len());
+        let mut accompaniment = Vec::with_capacity(input.samples.len());
+        for frame in input.samples.chunks_exact(2) {
+            let left = frame[0];
+            let right = frame[1];
+            let mid = (left + right) * 0.5;
+            let side_left = (left - right) * 0.5;
+            let side_right = (right - left) * 0.5;
+            vocal.extend([mid, mid]);
+            accompaniment.extend([side_left, side_right]);
+        }
+        return vec![
+            stem("vocal", vocal, input.sample_rate_hz, input.channels),
+            stem(
+                "accompaniment",
+                accompaniment,
+                input.sample_rate_hz,
+                input.channels,
+            ),
+        ];
+    }
+
+    vec![
+        stem(
+            "vocal",
+            input.samples.clone(),
+            input.sample_rate_hz,
+            input.channels,
+        ),
+        stem(
+            "accompaniment",
+            vec![0.0; input.samples.len()],
+            input.sample_rate_hz,
+            input.channels,
+        ),
+    ]
+}
+
+fn stem(name: &str, samples: Vec<f32>, sample_rate_hz: u32, channels: u16) -> AudioStem {
+    AudioStem {
+        name: name.to_owned(),
+        audio: ProcessedAudio {
+            samples,
+            sample_rate_hz,
+            channels,
+        },
     }
 }
 

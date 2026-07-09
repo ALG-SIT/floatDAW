@@ -112,6 +112,98 @@ pub enum EmbeddingInput {
     },
 }
 
+/// Audio payload for offline ML/DSP jobs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AudioInput {
+    /// Interleaved PCM samples supplied directly over IPC.
+    Pcm {
+        /// Interleaved floating point samples.
+        samples: Vec<f32>,
+        /// Sample rate in Hz.
+        sample_rate_hz: u32,
+        /// Channel count.
+        channels: u16,
+    },
+    /// Worker-readable wav/proxy file path.
+    WavPath {
+        /// Path to a wav/proxy file.
+        path: PathBuf,
+    },
+}
+
+/// Lightweight offline denoise implementation choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseMethod {
+    /// Deterministic classical noise gate used to prove the worker job path.
+    ClassicalNoiseGate,
+}
+
+/// Lightweight offline source separation implementation choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparationMethod {
+    /// Deterministic mid/side two-stem split for stereo material.
+    MidSideTwoStem,
+}
+
+/// Complete offline denoise request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DenoiseJob {
+    /// Audio input to process.
+    pub input: AudioInput,
+    /// Processing method. Real model-backed methods can be added later.
+    pub method: DenoiseMethod,
+}
+
+/// Complete offline source separation request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeparationJob {
+    /// Audio input to process.
+    pub input: AudioInput,
+    /// Processing method. Real model-backed methods can be added later.
+    pub method: SeparationMethod,
+}
+
+/// Processed audio returned from an offline job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcessedAudio {
+    /// Interleaved floating point samples.
+    pub samples: Vec<f32>,
+    /// Sample rate in Hz.
+    pub sample_rate_hz: u32,
+    /// Channel count.
+    pub channels: u16,
+}
+
+/// One source-separation stem.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioStem {
+    /// Stable stem label, for example `vocal` or `accompaniment`.
+    pub name: String,
+    /// Stem audio.
+    pub audio: ProcessedAudio,
+}
+
+/// Denoise output returned to non-RT callers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DenoiseOutput {
+    /// Processed audio.
+    pub audio: ProcessedAudio,
+    /// Method that produced the output.
+    pub method: DenoiseMethod,
+}
+
+/// Source separation output returned to non-RT callers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeparationOutput {
+    /// Multiple output stems.
+    pub stems: Vec<AudioStem>,
+    /// Method that produced the output.
+    pub method: SeparationMethod,
+}
+
 impl EmbeddingInput {
     /// Returns the proxy hash that participates in the embedding cache key.
     pub fn proxy_hash(&self) -> &str {
@@ -203,6 +295,20 @@ pub enum WorkerRequest {
         /// Embedding inference job.
         job: EmbeddingJob,
     },
+    /// Run offline denoise. This is non-RT, asynchronous host-side work.
+    Denoise {
+        /// Correlation id.
+        id: u64,
+        /// Offline denoise job.
+        job: DenoiseJob,
+    },
+    /// Run offline source separation. This is non-RT, asynchronous host-side work.
+    Separate {
+        /// Correlation id.
+        id: u64,
+        /// Offline separation job.
+        job: SeparationJob,
+    },
     /// Test-only embedding invocation counter.
     DebugEmbeddingInvocationCount {
         /// Correlation id.
@@ -249,6 +355,20 @@ pub enum WorkerResponse {
         id: u64,
         /// Embedding vector.
         output: EmbeddingOutput,
+    },
+    /// Denoise response.
+    Denoise {
+        /// Correlation id.
+        id: u64,
+        /// Processed audio output.
+        output: DenoiseOutput,
+    },
+    /// Source separation response.
+    Separation {
+        /// Correlation id.
+        id: u64,
+        /// Stem output.
+        output: SeparationOutput,
     },
     /// Test-only embedding invocation counter response.
     DebugEmbeddingInvocationCount {
@@ -449,6 +569,36 @@ impl MlWorkerSupervisor {
             WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
             other => Err(MlError::Protocol(format!(
                 "unexpected embedding response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs a non-RT offline denoise job in the worker process.
+    pub fn denoise(&mut self, job: DenoiseJob) -> Result<DenoiseOutput, MlError> {
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::Denoise { id, job })? {
+            WorkerResponse::Denoise {
+                id: response_id,
+                output,
+            } if response_id == id => Ok(output),
+            WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
+            other => Err(MlError::Protocol(format!(
+                "unexpected denoise response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs a non-RT offline source separation job in the worker process.
+    pub fn separate(&mut self, job: SeparationJob) -> Result<SeparationOutput, MlError> {
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::Separate { id, job })? {
+            WorkerResponse::Separation {
+                id: response_id,
+                output,
+            } if response_id == id => Ok(output),
+            WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
+            other => Err(MlError::Protocol(format!(
+                "unexpected separation response: {other:?}"
             ))),
         }
     }

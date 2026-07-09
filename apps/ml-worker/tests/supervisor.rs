@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_ml::{
-    EmbeddingInput, EmbeddingJob, EmbeddingModelSpec, EpDetectionMode, MlError, MlWorkerSupervisor,
+    AudioInput, DenoiseJob, DenoiseMethod, EmbeddingInput, EmbeddingJob, EmbeddingModelSpec,
+    EpDetectionMode, MlError, MlWorkerSupervisor, SeparationJob, SeparationMethod,
     SupervisorConfig, WorkerHealth,
 };
 
@@ -55,6 +56,51 @@ fn fixture_job(proxy_hash: &str) -> EmbeddingJob {
             proxy_hash: proxy_hash.to_owned(),
         },
     }
+}
+
+fn denoise_job() -> DenoiseJob {
+    let mut samples = vec![0.01; 480];
+    for (index, sample) in samples.iter_mut().enumerate().take(240).skip(120) {
+        let phase = index as f32 / 480.0 * std::f32::consts::TAU * 32.0;
+        *sample = phase.sin() * 0.5;
+    }
+    DenoiseJob {
+        input: AudioInput::Pcm {
+            samples,
+            sample_rate_hz: 48_000,
+            channels: 1,
+        },
+        method: DenoiseMethod::ClassicalNoiseGate,
+    }
+}
+
+fn stereo_separation_samples() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(960);
+    for index in 0..480 {
+        let center = (index as f32 / 480.0 * std::f32::consts::TAU * 8.0).sin() * 0.4;
+        let side = (index as f32 / 480.0 * std::f32::consts::TAU * 17.0).sin() * 0.2;
+        samples.extend([center + side, center - side]);
+    }
+    samples
+}
+
+fn write_stereo_fixture_wav(samples: &[f32]) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "float-ml-worker-separation-{}.wav",
+        std::process::id()
+    ));
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for sample in samples {
+        writer.write_sample(*sample).unwrap();
+    }
+    writer.finalize().unwrap();
+    path
 }
 
 #[test]
@@ -148,6 +194,72 @@ fn ep_initialization_failure_falls_back_to_cpu() {
     assert_eq!(output.ep_id, "CPU");
     assert_eq!(output.vector.len(), 4);
     assert_eq!(supervisor.health(), WorkerHealth::Available);
+}
+
+#[test]
+fn denoise_job_round_trips_over_ipc_and_returns_audio() {
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let output = supervisor.denoise(denoise_job()).unwrap();
+    assert_eq!(output.method, DenoiseMethod::ClassicalNoiseGate);
+    assert_eq!(output.audio.sample_rate_hz, 48_000);
+    assert_eq!(output.audio.channels, 1);
+    assert_eq!(output.audio.samples.len(), 480);
+    assert!(
+        output.audio.samples[0].abs() < 0.01,
+        "noise floor should be attenuated"
+    );
+}
+
+#[test]
+fn denoise_classical_method_is_deterministic() {
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let first = supervisor.denoise(denoise_job()).unwrap();
+    let second = supervisor.denoise(denoise_job()).unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
+fn separation_job_round_trips_over_ipc_and_returns_two_stems_from_wav() {
+    let samples = stereo_separation_samples();
+    let path = write_stereo_fixture_wav(&samples);
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let output = supervisor
+        .separate(SeparationJob {
+            input: AudioInput::WavPath { path: path.clone() },
+            method: SeparationMethod::MidSideTwoStem,
+        })
+        .unwrap();
+    let _ = std::fs::remove_file(path);
+
+    assert_eq!(output.method, SeparationMethod::MidSideTwoStem);
+    assert_eq!(output.stems.len(), 2);
+    assert_eq!(output.stems[0].name, "vocal");
+    assert_eq!(output.stems[1].name, "accompaniment");
+    for stem in &output.stems {
+        assert_eq!(stem.audio.sample_rate_hz, 48_000);
+        assert_eq!(stem.audio.channels, 2);
+        assert_eq!(stem.audio.samples.len(), samples.len());
+    }
+    assert!(
+        output.stems[1]
+            .audio
+            .samples
+            .iter()
+            .any(|sample| sample.abs() > 0.05),
+        "side material should be present in accompaniment stem"
+    );
+}
+
+#[test]
+fn offline_jobs_degrade_when_worker_is_unavailable() {
+    let mut config = SupervisorConfig::new("missing-ml-worker");
+    config.restart_policy.max_starts = 0;
+    let mut supervisor = MlWorkerSupervisor::new(config);
+    assert!(matches!(
+        supervisor.denoise(denoise_job()),
+        Err(MlError::PermanentlyUnavailable)
+    ));
+    assert_eq!(supervisor.health(), WorkerHealth::PermanentlyUnavailable);
 }
 
 #[test]
