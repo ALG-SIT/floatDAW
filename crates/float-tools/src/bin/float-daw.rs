@@ -68,12 +68,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let api = Arc::new(ToolApi::new(
+    let mut api = ToolApi::new(
         Arc::clone(&service),
         Uuid::new_v4().to_string(),
         args.permission,
         Some(ProjectPersistence::new(&args.project, app_version)),
-    ));
+    );
+    if let (Ok(worker), Ok(model)) = (
+        std::env::var("FLOAT_ML_WORKER"),
+        std::env::var("FLOAT_EMBEDDING_MODEL"),
+    ) {
+        api = api.with_embedding_worker(
+            float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(worker)),
+            float_ml::EmbeddingModelSpec {
+                model_id: "tool-api-embedding".to_owned(),
+                model_version: "env".to_owned(),
+                model_path: model.into(),
+            },
+        );
+    }
+    let api = Arc::new(api);
     let backend: Arc<dyn ToolApiBackend> = api;
     serve_stdio(backend).await?;
 

@@ -206,6 +206,7 @@ export interface Draft {
   intent_ref?: string;
   analysis_before?: AnalysisSummary;
   analysis_after?: AnalysisSummary;
+  semantic_distance?: { nearest_distance: number | null };
 }
 
 export interface AnalysisSummary {
@@ -248,6 +249,31 @@ export interface ComparePreviewResult {
   };
   base: PreviewResult;
   proposed: PreviewResult;
+}
+
+export type AnalysisTarget =
+  | { type: "clip"; clip_id: string }
+  | { type: "track"; track_id: string }
+  | { type: "range"; range: { start_sample: number; end_sample: number } };
+
+export interface SemanticSearchResult {
+  semantic_available: boolean;
+  matches: { target: AnalysisTarget; distance: number }[];
+}
+
+export interface SemanticDiversifyResult {
+  semantic_available: boolean;
+  proposals: {
+    draft_id: string;
+    nearest_distance: number | null;
+    diff: StructuredDiff;
+  }[];
+}
+
+export interface DesktopSemanticSummary {
+  semantic_available: boolean;
+  similarity: SemanticSearchResult;
+  diversification: SemanticDiversifyResult;
 }
 
 export interface Batch {

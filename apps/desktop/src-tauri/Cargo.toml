@@ -23,6 +23,7 @@ tauri-build = { version = "2.6.2", features = [] }
 float-core = { path = "../../../crates/float-core" }
 float-engine = { path = "../../../crates/float-engine" }
 float-media = { path = "../../../crates/float-media" }
+float-ml = { path = "../../../crates/float-ml" }
 float-persist = { path = "../../../crates/float-persist" }
 float-tools = { path = "../../../crates/float-tools" }
 rubato.workspace = true

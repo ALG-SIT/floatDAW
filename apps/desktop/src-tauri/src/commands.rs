@@ -9,7 +9,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
 use crate::DesktopRuntime;
-use crate::facade::{DesktopStateView, HistoryMoveView, MediaResolutionAction, TransportAction};
+use crate::facade::{
+    DesktopSemanticSummary, DesktopStateView, HistoryMoveView, MediaResolutionAction,
+    TransportAction,
+};
 
 const EVENT_NAME: &str = "float://event";
 
@@ -154,6 +157,13 @@ pub fn transport_control(
 #[tauri::command]
 pub fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftView>, String> {
     state.facade.list_drafts().map_err(error_string)
+}
+
+#[tauri::command]
+pub fn semantic_summary(
+    state: State<'_, DesktopRuntime>,
+) -> Result<DesktopSemanticSummary, String> {
+    state.facade.semantic_summary().map_err(error_string)
 }
 
 #[tauri::command]

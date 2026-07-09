@@ -191,11 +191,40 @@ p {
 
 .track-card,
 .proposal-card,
+.semantic-panel,
 .history-list article,
 .empty-state {
   border: 1px solid #2d3748;
   border-radius: 10px;
   background: #171e2a;
+}
+
+.semantic-panel {
+  margin-bottom: 18px;
+  padding: 14px;
+}
+
+.semantic-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: #a8b3c4;
+  font-size: 13px;
+}
+
+.semantic-row + .semantic-row {
+  margin-top: 8px;
+}
+
+.semantic-chip {
+  display: inline-block;
+  margin: 2px 0 8px;
+  border: 1px solid #355268;
+  border-radius: 6px;
+  padding: 3px 7px;
+  color: #a9d6ef;
+  background: #14283a;
+  font-size: 12px;
 }
 
 .track-card {

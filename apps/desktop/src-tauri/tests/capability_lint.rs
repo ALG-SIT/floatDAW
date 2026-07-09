@@ -14,6 +14,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "query_peaks",
     "transport_control",
     "list_drafts",
+    "semantic_summary",
     "render_preview",
     "compare_preview",
     "clean_drafts",

@@ -13,6 +13,7 @@ import type {
   Batch,
   ClipDetail,
   DesktopEvent,
+  DesktopSemanticSummary,
   DesktopState,
   DiffChange,
   Draft,
@@ -377,6 +378,7 @@ export default function App() {
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
+  const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
 
@@ -385,11 +387,13 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
-    const [project, drafts] = await Promise.all([
+    const [project, drafts, semantic] = await Promise.all([
       invoke<DesktopState>("query_state"),
       invoke<Draft[]>("list_drafts"),
+      invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
     ]);
     dispatch({ type: "loaded", project, drafts });
+    setSemanticSummary(semantic);
   }, []);
 
   const run = useCallback(
@@ -862,6 +866,33 @@ export default function App() {
 
       <aside className="ai-pane">
         <section>
+          <div className="semantic-panel">
+            <div className="section-heading">
+              <div>
+                <h2>Semantic</h2>
+                <span>{semanticSummary?.semantic_available ? "available" : "unavailable"}</span>
+              </div>
+            </div>
+            <div className="semantic-row">
+              <strong>Similar</strong>
+              <span>{semanticSummary?.similarity.matches.length ?? 0} matches</span>
+            </div>
+            <div className="semantic-row">
+              <strong>Proposal spacing</strong>
+              <span>
+                {semanticSummary?.diversification.proposals
+                  .map((proposal) =>
+                    proposal.nearest_distance === null
+                      ? "n/a"
+                      : proposal.nearest_distance.toFixed(3),
+                  )
+                  .join(" · ") || "n/a"}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <section>
           <div className="section-heading">
             <div>
               <h2>AI Proposals</h2>
@@ -883,6 +914,14 @@ export default function App() {
                     {draft.destructive && <b>destructive</b>}
                   </div>
                   <h3>{draft.label}</h3>
+                  {draft.semantic_distance && (
+                    <div className="semantic-chip">
+                      Semantic spacing{" "}
+                      {draft.semantic_distance.nearest_distance === null
+                        ? "n/a"
+                        : draft.semantic_distance.nearest_distance.toFixed(3)}
+                    </div>
+                  )}
                   <ul>
                     {draft.diff.changes.map((change, index) => (
                       <li key={`${draft.draft_id}-${index}`}>{diffLine(change)}</li>

@@ -7,8 +7,9 @@ use float_core::{
     DeleteTrack, DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement, MediaAsset,
     MediaId, MediaStorageMode, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
     ProjectMeta, RefineRouting, SampleTime, SetClipGain, SetClipTimebase, SetCreativeIntent,
-    SetFade, SetTempo, SetTrackParam, SplitClip, StretchMode, TimeBase, TimeSignature, Timestamp,
-    Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
+    SetCreativeIntentVector, SetFade, SetTempo, SetTrackParam, SplitClip, StateBlobRef,
+    StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
+    TrackParam, TrimClip,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -158,6 +159,56 @@ fn set_creative_intent_commits_diffs_history_and_undoes() {
     )
     .unwrap();
     assert!(bus.project().creative_intent(intent).is_none());
+}
+
+#[test]
+fn set_creative_intent_vector_updates_existing_intent() {
+    let mut bus = CommandBus::new(project(vec![audio_track(2, Vec::new())]));
+    let intent = CreativeIntentId::from_uuid(Uuid::from_u128(25));
+    bus.apply_batch(
+        Batch::new(
+            "set intent",
+            vec![Command::SetCreativeIntent(SetCreativeIntent {
+                intent,
+                scope: IntentScope::Track { track: track_id(2) },
+                statement: IntentStatement {
+                    text: "prefer cleaner separation".to_owned(),
+                    timestamp_ms: 100,
+                },
+                preference_log: Vec::new(),
+            })],
+        ),
+        user_context(100, permissive_policy(8)),
+    )
+    .unwrap();
+
+    let vector = StateBlobRef {
+        hash: "0123456789abcdef".to_owned(),
+    };
+    let result = bus
+        .apply_batch(
+            Batch::new(
+                "set intent vector",
+                vec![Command::SetCreativeIntentVector(SetCreativeIntentVector {
+                    intent,
+                    vector: Some(vector.clone()),
+                })],
+            ),
+            user_context(101, permissive_policy(8)),
+        )
+        .unwrap();
+    let ApplyBatchResult::Committed(commit) = result else {
+        panic!("execute context should commit");
+    };
+    assert_eq!(commit.structured_diff().changes().len(), 1);
+    assert_eq!(
+        bus.project().creative_intent(intent).unwrap().vector(),
+        Some(&vector)
+    );
+    assert_eq!(
+        bus.history()[1].forward_commands()[0].kind(),
+        CommandKind::SetCreativeIntentVector
+    );
 }
 
 #[test]

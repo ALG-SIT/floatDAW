@@ -13,11 +13,12 @@ use float_core::{
     SetEffectEnabled, SetEffectParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp,
     TrackId, TrackKind, command_capability,
 };
-use float_dsp::{AnalysisKind, AnalysisSummary};
+use float_dsp::{AnalysisKind, AnalysisSummary, EmbeddingSummary};
 use float_engine::{
     EngineServiceError, EngineServiceThread, EngineServiceThreadError, GraphCompileError,
     PluginHealth,
 };
+use float_ml::{EmbeddingInput, EmbeddingJob, EmbeddingModelSpec, MlWorkerSupervisor};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -167,6 +168,12 @@ struct StoredDraft {
     intent_ref: Option<float_core::CreativeIntentId>,
     analysis_before: Option<float_dsp::AnalysisSummary>,
     analysis_after: Option<float_dsp::AnalysisSummary>,
+    semantic_embedding: Option<Vec<f32>>,
+}
+
+struct SemanticRuntime {
+    supervisor: Mutex<MlWorkerSupervisor>,
+    model: EmbeddingModelSpec,
 }
 
 /// Process-wide proposal store shared by MCP connections and the trusted desktop UI.
@@ -210,6 +217,11 @@ impl DraftStore {
                 intent_ref: draft.intent_ref,
                 analysis_before: draft.analysis_before.clone(),
                 analysis_after: draft.analysis_after.clone(),
+                semantic_distance: draft.semantic_embedding.as_ref().map(|vector| {
+                    SemanticDistanceSummary {
+                        nearest_distance: nearest_embedding_distance(*draft_id, vector, &store),
+                    }
+                }),
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -305,6 +317,7 @@ pub struct ToolApi {
     policy: CommandPolicy,
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
+    semantic: Option<Arc<SemanticRuntime>>,
 }
 
 impl ToolApi {
@@ -338,7 +351,21 @@ impl ToolApi {
             policy: CommandPolicy::for_level(permission_level, DEFAULT_MAX_BATCH_SIZE),
             drafts,
             persistence,
+            semantic: None,
         }
+    }
+
+    /// Attaches the non-RT ML worker supervisor used for semantic embedding routes.
+    pub fn with_embedding_worker(
+        mut self,
+        supervisor: MlWorkerSupervisor,
+        model: EmbeddingModelSpec,
+    ) -> Self {
+        self.semantic = Some(Arc::new(SemanticRuntime {
+            supervisor: Mutex::new(supervisor),
+            model,
+        }));
+        self
     }
 
     /// Returns the connection-scoped AI session identifier.
@@ -442,11 +469,60 @@ impl ToolApi {
             .render_current(range.start_sample, range.end_sample)
             .map_err(map_service_thread_error)?;
         let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        if kind == AnalysisKind::Embedding {
+            let embedding = self.embed_rendered_audio(&render.samples, render.sample_rate);
+            return Ok(AnalyzeAudioResult {
+                target,
+                range,
+                fidelity,
+                analysis: AnalysisSummary {
+                    kind,
+                    sample_rate: render.sample_rate,
+                    channels: 2,
+                    frames: (render.samples.len() / 2) as u64,
+                    loudness: None,
+                    spectrum: None,
+                    diagnostics: None,
+                    embedding,
+                },
+            });
+        }
         Ok(AnalyzeAudioResult {
             target,
             range,
             fidelity,
             analysis: float_dsp::analyze_interleaved(&render.samples, 2, render.sample_rate, kind),
+        })
+    }
+
+    fn embed_rendered_audio(&self, samples: &[f32], sample_rate: u32) -> Option<EmbeddingSummary> {
+        let semantic = self.semantic.as_ref()?;
+        let mut supervisor = semantic.supervisor.lock().ok()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&sample_rate.to_le_bytes());
+        hasher.update(&2_u16.to_le_bytes());
+        for sample in samples {
+            hasher.update(&sample.to_le_bytes());
+        }
+        let proxy_hash = hasher.finalize().to_hex().to_string();
+        let output = supervisor
+            .embed(EmbeddingJob {
+                model: semantic.model.clone(),
+                input: EmbeddingInput::Pcm {
+                    samples: samples.to_vec(),
+                    sample_rate_hz: sample_rate,
+                    channels: 2,
+                    proxy_hash,
+                },
+            })
+            .ok()?;
+        Some(EmbeddingSummary {
+            vector: output.vector,
+            model_id: output.model_id,
+            model_version: output.model_version,
+            ep_id: output.ep_id,
+            cache_key: output.cache_key,
+            cache_hit: output.cache_hit,
         })
     }
 
@@ -610,6 +686,161 @@ impl ToolApi {
         })
     }
 
+    /// Finds current-project audio ranges similar to a target by embedding distance.
+    pub fn semantic_similarity_search(
+        &self,
+        target: AnalysisTarget,
+        limit: usize,
+    ) -> ToolResult<SemanticSearchResult> {
+        let snapshot = self.snapshot()?;
+        let target_range = resolve_analysis_range(snapshot.project(), target)?;
+        let Some(target_vector) = self
+            .service
+            .render_current(target_range.start_sample, target_range.end_sample)
+            .map_err(map_service_thread_error)
+            .ok()
+            .and_then(|render| self.embed_rendered_audio(&render.samples, render.sample_rate))
+            .map(|embedding| embedding.vector)
+        else {
+            return Ok(SemanticSearchResult {
+                semantic_available: false,
+                matches: Vec::new(),
+            });
+        };
+
+        let mut matches = Vec::new();
+        for track in snapshot.project().tracks() {
+            if track.kind() != TrackKind::Audio || track.clips().is_empty() {
+                continue;
+            }
+            let candidate = AnalysisTarget::Track {
+                track_id: track.id(),
+            };
+            let range = match resolve_analysis_range(snapshot.project(), candidate) {
+                Ok(range) if range != target_range => range,
+                _ => continue,
+            };
+            let render = self
+                .service
+                .render_current(range.start_sample, range.end_sample)
+                .map_err(map_service_thread_error)?;
+            if let Some(embedding) = self.embed_rendered_audio(&render.samples, render.sample_rate)
+            {
+                matches.push(SemanticSearchMatch {
+                    target: candidate,
+                    distance: embedding_distance(&target_vector, &embedding.vector),
+                });
+            }
+        }
+        matches.sort_by(|left, right| left.distance.total_cmp(&right.distance));
+        matches.truncate(limit.min(32));
+        Ok(SemanticSearchResult {
+            semantic_available: true,
+            matches,
+        })
+    }
+
+    /// Embeds selected drafts and reports spacing without exposing coordinates.
+    pub fn semantic_diversify_proposals(
+        &self,
+        draft_ids: Vec<Uuid>,
+        range: SampleRange,
+    ) -> ToolResult<SemanticDiversifyResult> {
+        validate_range(range)?;
+        if self.semantic.is_none() {
+            return Ok(SemanticDiversifyResult {
+                semantic_available: false,
+                proposals: Vec::new(),
+            });
+        }
+        let mut embedded = Vec::new();
+        for draft_id in draft_ids.into_iter().take(32) {
+            let draft = self.drafts.get(draft_id)?;
+            let (_draft, render) = self
+                .service
+                .render_draft(
+                    draft.batch.clone(),
+                    float_core::ApplyContext::propose(
+                        self.actor(),
+                        now_timestamp(),
+                        self.policy.clone(),
+                    ),
+                    range.start_sample,
+                    range.end_sample,
+                )
+                .map_err(map_service_thread_error)?;
+            if let Some(embedding) = self.embed_rendered_audio(&render.samples, render.sample_rate)
+            {
+                embedded.push((draft_id, draft.diff, embedding.vector));
+            }
+        }
+        if let Ok(mut store) = self.drafts.lock() {
+            for (draft_id, _, vector) in &embedded {
+                if let Some(draft) = store.get_mut(draft_id) {
+                    draft.semantic_embedding = Some(vector.clone());
+                }
+            }
+        }
+        let proposals = embedded
+            .iter()
+            .map(|(draft_id, diff, vector)| SemanticProposalDistance {
+                draft_id: *draft_id,
+                nearest_distance: embedded
+                    .iter()
+                    .filter(|(other_id, _, _)| other_id != draft_id)
+                    .map(|(_, _, other)| embedding_distance(vector, other))
+                    .min_by(|left, right| left.total_cmp(right)),
+                diff: diff.clone(),
+            })
+            .collect();
+        Ok(SemanticDiversifyResult {
+            semantic_available: true,
+            proposals,
+        })
+    }
+
+    /// Estimates a creative-intent direction from preference history.
+    pub fn estimate_intent_vector(
+        &self,
+        intent: float_core::CreativeIntentId,
+    ) -> ToolResult<IntentVectorEstimate> {
+        let snapshot = self.snapshot()?;
+        let intent_state = snapshot
+            .project()
+            .creative_intent(intent)
+            .ok_or_else(|| not_found("creative_intent", json!(intent)))?;
+        let range = resolve_intent_scope_range(snapshot.project(), intent_state.scope())?;
+        let render = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let Some(embedding) = self.embed_rendered_audio(&render.samples, render.sample_rate) else {
+            return Ok(IntentVectorEstimate {
+                intent,
+                semantic_available: false,
+                vector_ref: None,
+                preference_events: intent_state.preference_log().len(),
+                confidence: 0.0,
+            });
+        };
+        let weighted = preference_weight(intent_state.preference_log());
+        let vector: Vec<f32> = embedding
+            .vector
+            .iter()
+            .map(|value| value * weighted)
+            .collect();
+        let vector_ref = float_core::StateBlobRef {
+            hash: hash_vector_ref(&vector),
+        };
+        Ok(IntentVectorEstimate {
+            intent,
+            semantic_available: true,
+            vector_ref: Some(vector_ref),
+            preference_events: intent_state.preference_log().len(),
+            confidence: weighted.abs().min(1.0),
+        })
+    }
+
     /// Creates a ProposeOnly Fx draft and returns its numeric before/after preview delta.
     pub fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
         for command in &request.batch.commands {
@@ -672,6 +903,7 @@ impl ToolApi {
                 intent_ref,
                 analysis_before: None,
                 analysis_after: None,
+                semantic_embedding: None,
             },
         )?;
         Ok(ProposalResult {
@@ -789,6 +1021,7 @@ impl ToolApi {
                 intent_ref: parent_draft.intent_ref,
                 analysis_before: None,
                 analysis_after: None,
+                semantic_embedding: None,
             },
         )?;
 
@@ -1181,7 +1414,9 @@ impl ToolApi {
                 AnalysisKind::Loudness,
                 AnalysisKind::Spectrum,
                 AnalysisKind::Diagnostics,
+                AnalysisKind::Embedding,
             ],
+            semantic_available: self.semantic.is_some(),
             plugin_health: plugin_health_views(self.snapshot()?.plugin_health()),
         })
     }
@@ -1450,6 +1685,16 @@ pub struct DraftView {
     /// Project analysis snapshot after this proposal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_after: Option<float_dsp::AnalysisSummary>,
+    /// Embedding-space dispersion summary. Raw coordinates are intentionally hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_distance: Option<SemanticDistanceSummary>,
+}
+
+/// Embedding-space proposal spacing without exposing coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticDistanceSummary {
+    /// Distance to the closest other embedded proposal, when available.
+    pub nearest_distance: Option<f32>,
 }
 
 /// Draft lifecycle state.
@@ -1533,6 +1778,8 @@ pub struct Capabilities {
     pub availability: Vec<CommandCapability>,
     /// DSP analysis kinds supported by this build.
     pub supported_analysis_kinds: Vec<AnalysisKind>,
+    /// Whether this Tool API instance has an ML worker supervisor attached.
+    pub semantic_available: bool,
     /// Current runtime plug-in health keyed by effect instance.
     pub plugin_health: Vec<PluginHealthView>,
 }
@@ -1565,6 +1812,60 @@ pub enum AnalysisTarget {
         /// Explicit interval.
         range: SampleRange,
     },
+}
+
+/// Similarity search result. Coordinates are never exposed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticSearchResult {
+    /// Whether an ML worker embedding was available.
+    pub semantic_available: bool,
+    /// Ranked nearest candidates.
+    pub matches: Vec<SemanticSearchMatch>,
+}
+
+/// One similarity candidate described by a project selector and distance only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticSearchMatch {
+    /// Candidate target.
+    pub target: AnalysisTarget,
+    /// Embedding-space distance; lower means nearer.
+    pub distance: f32,
+}
+
+/// Proposal spacing result. Diffs remain the user-visible explanation facts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticDiversifyResult {
+    /// Whether an ML worker embedding was available.
+    pub semantic_available: bool,
+    /// Per-proposal spacing summaries.
+    pub proposals: Vec<SemanticProposalDistance>,
+}
+
+/// One proposal's distance from its nearest sibling plus its structured diff.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticProposalDistance {
+    /// Draft identifier.
+    pub draft_id: Uuid,
+    /// Distance to the closest other embedded proposal, when available.
+    pub nearest_distance: Option<f32>,
+    /// StructuredDiff remains the explainable product-facing description.
+    pub diff: StructuredDiff,
+}
+
+/// Preference-derived intent vector estimate. The vector itself remains internal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntentVectorEstimate {
+    /// Intent identifier.
+    pub intent: float_core::CreativeIntentId,
+    /// Whether an ML worker embedding was available.
+    pub semantic_available: bool,
+    /// Content-addressed reference for the internal vector, if estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_ref: Option<float_core::StateBlobRef>,
+    /// Number of preference events used for weighting.
+    pub preference_events: usize,
+    /// Bounded confidence score derived from preference evidence.
+    pub confidence: f32,
 }
 
 /// Structured grounding bundle for external Fx proposal.
@@ -2226,6 +2527,64 @@ fn related_intents(project: &Project, scope: &IntentScope) -> Vec<CreativeIntent
         .filter(|intent| scopes_overlap(project, intent.scope(), scope))
         .cloned()
         .collect()
+}
+
+fn embedding_distance(left: &[f32], right: &[f32]) -> f32 {
+    let len = left.len().min(right.len());
+    if len == 0 {
+        return f32::INFINITY;
+    }
+    left.iter()
+        .zip(right)
+        .take(len)
+        .map(|(a, b)| {
+            let delta = a - b;
+            delta * delta
+        })
+        .sum::<f32>()
+        .sqrt()
+}
+
+fn nearest_embedding_distance(
+    draft_id: Uuid,
+    vector: &[f32],
+    store: &HashMap<Uuid, StoredDraft>,
+) -> Option<f32> {
+    store
+        .iter()
+        .filter(|(other_id, draft)| **other_id != draft_id && draft.status == DraftStatus::Pending)
+        .filter_map(|(_, draft)| {
+            draft
+                .semantic_embedding
+                .as_ref()
+                .map(|other| embedding_distance(vector, other))
+        })
+        .min_by(|left, right| left.total_cmp(right))
+}
+
+fn preference_weight(events: &[float_core::PreferenceEvent]) -> f32 {
+    if events.is_empty() {
+        return 0.25;
+    }
+    let sum: f32 = events
+        .iter()
+        .map(|event| match event.action {
+            PreferenceAction::Adopted => 1.0,
+            PreferenceAction::Rejected => -0.75,
+            PreferenceAction::Refined(_) => 0.5,
+            PreferenceAction::Abandoned => -0.25,
+        })
+        .sum();
+    (sum / events.len() as f32).clamp(-1.0, 1.0)
+}
+
+fn hash_vector_ref(vector: &[f32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"float-intent-vector-v1");
+    for value in vector {
+        hasher.update(&value.to_le_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn builtin_fx_parameter_metadata() -> Vec<FxPluginMetadata> {

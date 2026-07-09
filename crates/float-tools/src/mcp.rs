@@ -16,9 +16,9 @@ use uuid::Uuid;
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
     ComparePreviewResult, ExplainResult, FxChainProposal, FxProposalContext, FxProposalResult,
-    HistoryResult, ParameterMetadata, PreviewResult, ProjectOverview, ProposalResult,
-    RejectDraftResult, SampleRange, ToolApi, ToolError, ToolResult, TrackDetail,
-    TransportStateView,
+    HistoryResult, IntentVectorEstimate, ParameterMetadata, PreviewResult, ProjectOverview,
+    ProposalResult, RejectDraftResult, SampleRange, SemanticDiversifyResult, SemanticSearchResult,
+    ToolApi, ToolError, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -56,6 +56,23 @@ pub trait ToolApiBackend: Send + Sync {
         scope: IntentScope,
         parent_draft_id: Option<Uuid>,
     ) -> ToolResult<FxProposalContext>;
+    /// Finds similar audio by embedding distance.
+    fn semantic_similarity_search(
+        &self,
+        target: AnalysisTarget,
+        limit: usize,
+    ) -> ToolResult<SemanticSearchResult>;
+    /// Reports embedding-space spacing across proposals.
+    fn semantic_diversify_proposals(
+        &self,
+        draft_ids: Vec<Uuid>,
+        range: SampleRange,
+    ) -> ToolResult<SemanticDiversifyResult>;
+    /// Estimates an internal semantic vector for one creative intent.
+    fn estimate_intent_vector(
+        &self,
+        intent: float_core::CreativeIntentId,
+    ) -> ToolResult<IntentVectorEstimate>;
     /// Creates an Fx proposal and measured comparison.
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult>;
     /// Creates an uncommitted proposal.
@@ -141,6 +158,29 @@ impl ToolApiBackend for ToolApi {
         parent_draft_id: Option<Uuid>,
     ) -> ToolResult<FxProposalContext> {
         ToolApi::get_fx_proposal_context(self, scope, parent_draft_id)
+    }
+
+    fn semantic_similarity_search(
+        &self,
+        target: AnalysisTarget,
+        limit: usize,
+    ) -> ToolResult<SemanticSearchResult> {
+        ToolApi::semantic_similarity_search(self, target, limit)
+    }
+
+    fn semantic_diversify_proposals(
+        &self,
+        draft_ids: Vec<Uuid>,
+        range: SampleRange,
+    ) -> ToolResult<SemanticDiversifyResult> {
+        ToolApi::semantic_diversify_proposals(self, draft_ids, range)
+    }
+
+    fn estimate_intent_vector(
+        &self,
+        intent: float_core::CreativeIntentId,
+    ) -> ToolResult<IntentVectorEstimate> {
+        ToolApi::estimate_intent_vector(self, intent)
     }
 
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
@@ -286,6 +326,31 @@ pub struct FxProposalContextInput {
     /// Optional parent draft identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_draft_id: Option<Uuid>,
+}
+
+/// Input for semantic similarity search.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SemanticSearchInput {
+    /// Clip, track, or range selector.
+    pub target: AnalysisTarget,
+    /// Maximum number of candidates to return.
+    pub limit: usize,
+}
+
+/// Input for proposal semantic spacing.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct SemanticDiversifyInput {
+    /// Draft identifiers to compare.
+    pub draft_ids: Vec<Uuid>,
+    /// Shared render interval.
+    pub range: SampleRange,
+}
+
+/// Input for intent vector estimation.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct IntentVectorInput {
+    /// Creative intent identifier.
+    pub intent: float_core::CreativeIntentId,
 }
 
 /// Input for Fx-chain proposal.
@@ -470,6 +535,50 @@ impl FloatMcpServer {
                 .get_fx_proposal_context(input.0.scope, input.0.parent_draft_id)
                 .into(),
         )
+    }
+
+    /// Finds similar current-project audio by embedding distance.
+    #[tool(
+        name = "semantic_similarity_search",
+        description = "Find similar current-project audio by embedding distance. Returns selectors and distances only, never embedding coordinates."
+    )]
+    async fn semantic_similarity_search(
+        &self,
+        input: Parameters<SemanticSearchInput>,
+    ) -> Json<ToolResponse<SemanticSearchResult>> {
+        Json(
+            self.api
+                .semantic_similarity_search(input.0.target, input.0.limit)
+                .into(),
+        )
+    }
+
+    /// Reports semantic spacing among draft proposals.
+    #[tool(
+        name = "semantic_diversify_proposals",
+        description = "Embed draft previews and report proposal spacing with StructuredDiff facts. Coordinates are not exposed."
+    )]
+    async fn semantic_diversify_proposals(
+        &self,
+        input: Parameters<SemanticDiversifyInput>,
+    ) -> Json<ToolResponse<SemanticDiversifyResult>> {
+        Json(
+            self.api
+                .semantic_diversify_proposals(input.0.draft_ids, input.0.range)
+                .into(),
+        )
+    }
+
+    /// Estimates an internal creative-intent vector reference from preference history.
+    #[tool(
+        name = "estimate_intent_vector",
+        description = "Estimate an internal creative-intent vector reference from preference history. Raw coordinates are not exposed."
+    )]
+    async fn estimate_intent_vector(
+        &self,
+        input: Parameters<IntentVectorInput>,
+    ) -> Json<ToolResponse<IntentVectorEstimate>> {
+        Json(self.api.estimate_intent_vector(input.0.intent).into())
     }
 
     /// Creates an effect-only draft and immediately compares preview measurements.

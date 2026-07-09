@@ -345,6 +345,8 @@ pub enum AnalysisKind {
     Spectrum,
     /// Silence and clipping diagnostics only.
     Diagnostics,
+    /// ML-worker-backed embedding. This is not computed by DSP analysis.
+    Embedding,
 }
 
 /// One half-open sample-frame interval.
@@ -402,6 +404,23 @@ pub struct DiagnosticSummary {
     pub clipping: Vec<FrameRange>,
 }
 
+/// ML embedding result carried alongside, not inside, interpretable DSP metrics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EmbeddingSummary {
+    /// Embedding values returned by the non-RT ML worker.
+    pub vector: Vec<f32>,
+    /// Model identifier used for the embedding.
+    pub model_id: String,
+    /// Model version used for the embedding.
+    pub model_version: String,
+    /// Worker execution provider identifier.
+    pub ep_id: String,
+    /// Content-addressed worker cache key.
+    pub cache_key: String,
+    /// Whether the supervisor served the result from cache.
+    pub cache_hit: bool,
+}
+
 /// Complete structured Phase 2 DSP result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AnalysisSummary {
@@ -419,6 +438,9 @@ pub struct AnalysisSummary {
     pub spectrum: Option<SpectrumSummary>,
     /// Diagnostic fields, when requested.
     pub diagnostics: Option<DiagnosticSummary>,
+    /// ML-worker embedding fields, only when explicitly requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingSummary>,
 }
 
 /// Analyzes interleaved PCM. Empty input is accepted as digital silence.
@@ -442,6 +464,7 @@ pub fn analyze_interleaved(
         loudness: wants_loudness.then(|| loudness(&mono, sample_rate)),
         spectrum: wants_spectrum.then(|| spectrum(&mono, sample_rate)),
         diagnostics: wants_diagnostics.then(|| diagnostics(&mono, sample_rate)),
+        embedding: None,
     }
 }
 

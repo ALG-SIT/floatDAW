@@ -13,8 +13,9 @@ use float_media::MediaImportService;
 use float_media::MissingFileResolution;
 use float_tools::{
     CommitView, ComparePreviewResult, DiffSummary, DraftView, HistoryEntryView, ParameterMetadata,
-    PreviewResult, ProjectOverview, ProposalResult, RejectDraftResult, SampleRange, ToolApi,
-    ToolError, TrackDetail, TransportStateView,
+    PreviewResult, ProjectOverview, ProposalResult, RejectDraftResult, SampleRange,
+    SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolError, TrackDetail,
+    TransportStateView,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -467,6 +468,42 @@ impl DesktopFacade {
         Ok(self.tool_api.list_drafts()?)
     }
 
+    /// Returns a small semantic-layer summary for the desktop UI.
+    pub fn semantic_summary(&self) -> Result<DesktopSemanticSummary, DesktopError> {
+        let overview = self.tool_api.get_project_overview()?;
+        let first_track = overview
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio);
+        let similarity = if let Some(track) = first_track {
+            self.tool_api.semantic_similarity_search(
+                float_tools::AnalysisTarget::Track {
+                    track_id: track.track_id,
+                },
+                3,
+            )?
+        } else {
+            SemanticSearchResult {
+                semantic_available: false,
+                matches: Vec::new(),
+            }
+        };
+        let drafts = self.tool_api.list_drafts()?;
+        let draft_ids = drafts.iter().take(3).map(|draft| draft.draft_id).collect();
+        let range = SampleRange {
+            start_sample: 0,
+            end_sample: 1_024,
+        };
+        let diversification = self
+            .tool_api
+            .semantic_diversify_proposals(draft_ids, range)?;
+        Ok(DesktopSemanticSummary {
+            semantic_available: similarity.semantic_available || diversification.semantic_available,
+            similarity,
+            diversification,
+        })
+    }
+
     /// Renders current-state preview audio for trusted local A/B playback.
     pub fn render_preview(&self, range: SampleRange) -> Result<PreviewResult, DesktopError> {
         Ok(self.tool_api.render_preview(range)?)
@@ -604,6 +641,17 @@ impl DesktopFacade {
             },
         }
     }
+}
+
+/// Minimal semantic-layer data for the desktop existence check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopSemanticSummary {
+    /// Whether an ML worker was available.
+    pub semantic_available: bool,
+    /// Similarity search summary.
+    pub similarity: SemanticSearchResult,
+    /// Proposal dispersion summary.
+    pub diversification: SemanticDiversifyResult,
 }
 
 fn user_context(permission: PermissionLevel, confirmed: bool) -> ApplyContext {

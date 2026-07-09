@@ -545,6 +545,10 @@ impl CreativeIntent {
     pub(crate) fn set_preference_log(&mut self, preference_log: Vec<PreferenceEvent>) {
         self.preference_log = preference_log;
     }
+
+    pub(crate) fn set_vector(&mut self, vector: Option<StateBlobRef>) {
+        self.vector = vector;
+    }
 }
 
 /// v3 §3.1 effect instance persisted independently of its runtime processor.

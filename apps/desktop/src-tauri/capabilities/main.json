@@ -17,6 +17,7 @@
     "allow-query-peaks",
     "allow-transport-control",
     "allow-list-drafts",
+    "allow-semantic-summary",
     "allow-render-preview",
     "allow-compare-preview",
     "allow-clean-drafts",

@@ -56,6 +56,11 @@ description = "Allows the main editor to list pending process-wide proposals."
 commands.allow = ["list_drafts"]
 
 [[permission]]
+identifier = "allow-semantic-summary"
+description = "Allows the main editor to read semantic similarity and proposal-spacing summaries."
+commands.allow = ["semantic_summary"]
+
+[[permission]]
 identifier = "allow-render-preview"
 description = "Allows the main editor to request a current-state offline preview."
 commands.allow = ["render_preview"]

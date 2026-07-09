@@ -13,9 +13,10 @@ use uuid::Uuid;
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
     ComparePreviewResult, DraftStore, ExplainResult, FxChainProposal, FxProposalContext,
-    FxProposalResult, HistoryResult, ParameterMetadata, PreviewResult, ProjectOverview,
-    ProjectPersistence, ProposalResult, RejectDraftResult, SampleRange, ToolApi, ToolApiBackend,
-    ToolError, ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
+    FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata, PreviewResult,
+    ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult, SampleRange,
+    SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolApiBackend, ToolError,
+    ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
 
@@ -100,6 +101,17 @@ enum BridgeRequest {
     GetFxProposalContext {
         scope: IntentScope,
         parent_draft_id: Option<Uuid>,
+    },
+    SemanticSimilaritySearch {
+        target: AnalysisTarget,
+        limit: usize,
+    },
+    SemanticDiversifyProposals {
+        draft_ids: Vec<Uuid>,
+        range: SampleRange,
+    },
+    EstimateIntentVector {
+        intent: float_core::CreativeIntentId,
     },
     ProposeFxChain {
         request: FxChainProposal,
@@ -300,6 +312,29 @@ impl ToolApiBackend for BridgeClient {
             scope,
             parent_draft_id,
         })
+    }
+
+    fn semantic_similarity_search(
+        &self,
+        target: AnalysisTarget,
+        limit: usize,
+    ) -> ToolResult<SemanticSearchResult> {
+        self.call(BridgeRequest::SemanticSimilaritySearch { target, limit })
+    }
+
+    fn semantic_diversify_proposals(
+        &self,
+        draft_ids: Vec<Uuid>,
+        range: SampleRange,
+    ) -> ToolResult<SemanticDiversifyResult> {
+        self.call(BridgeRequest::SemanticDiversifyProposals { draft_ids, range })
+    }
+
+    fn estimate_intent_vector(
+        &self,
+        intent: float_core::CreativeIntentId,
+    ) -> ToolResult<IntentVectorEstimate> {
+        self.call(BridgeRequest::EstimateIntentVector { intent })
     }
 
     fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
@@ -636,6 +671,15 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
             scope,
             parent_draft_id,
         } => BridgeReply::from_result(api.get_fx_proposal_context(scope, parent_draft_id)),
+        BridgeRequest::SemanticSimilaritySearch { target, limit } => {
+            BridgeReply::from_result(api.semantic_similarity_search(target, limit))
+        }
+        BridgeRequest::SemanticDiversifyProposals { draft_ids, range } => {
+            BridgeReply::from_result(api.semantic_diversify_proposals(draft_ids, range))
+        }
+        BridgeRequest::EstimateIntentVector { intent } => {
+            BridgeReply::from_result(api.estimate_intent_vector(intent))
+        }
         BridgeRequest::ProposeFxChain { request } => {
             BridgeReply::from_result(api.propose_fx_chain(request))
         }

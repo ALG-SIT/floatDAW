@@ -103,6 +103,7 @@ pub fn run() {
             commands::query_peaks,
             commands::transport_control,
             commands::list_drafts,
+            commands::semantic_summary,
             commands::render_preview,
             commands::compare_preview,
             commands::clean_drafts,
@@ -141,13 +142,27 @@ pub fn run() {
             let audio =
                 AudioHost::start(rt, sample_rate, Arc::clone(&backend), Arc::clone(&service));
             let drafts = DraftStore::default();
-            let tool_api = Arc::new(ToolApi::new_with_draft_store(
+            let mut tool_api = ToolApi::new_with_draft_store(
                 Arc::clone(&service),
                 "desktop-ui",
                 float_core::PermissionLevel::ExecuteSafe,
                 None,
                 drafts.clone(),
-            ));
+            );
+            if let (Ok(worker), Ok(model)) = (
+                std::env::var("FLOAT_ML_WORKER"),
+                std::env::var("FLOAT_EMBEDDING_MODEL"),
+            ) {
+                tool_api = tool_api.with_embedding_worker(
+                    float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(worker)),
+                    float_ml::EmbeddingModelSpec {
+                        model_id: "desktop-embedding".to_owned(),
+                        model_version: "env".to_owned(),
+                        model_path: model.into(),
+                    },
+                );
+            }
+            let tool_api = Arc::new(tool_api);
             let http_auth = HttpAuthRegistry::default();
             let http_api: Arc<dyn float_tools::ToolApiBackend> = tool_api.clone();
             let http = ResidentHttpServer::start(http_api, http_auth.clone())?;

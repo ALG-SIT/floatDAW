@@ -225,6 +225,8 @@ pub enum CommandKind {
     RemoveSend,
     /// Add or update a creative intent.
     SetCreativeIntent,
+    /// Update a creative intent's semantic vector reference.
+    SetCreativeIntentVector,
 }
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
@@ -255,6 +257,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::UpsertSend,
     CommandKind::RemoveSend,
     CommandKind::SetCreativeIntent,
+    CommandKind::SetCreativeIntentVector,
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
@@ -621,6 +624,16 @@ pub struct SetCreativeIntent {
     pub preference_log: Vec<PreferenceEvent>,
 }
 
+/// Phase 4: update the internal semantic vector reference for one creative intent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetCreativeIntentVector {
+    /// Existing creative intent identifier.
+    pub intent: CreativeIntentId,
+    /// Internal vector blob reference, or `None` to clear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<StateBlobRef>,
+}
+
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -677,6 +690,8 @@ pub enum Command {
     RemoveSend(RemoveSend),
     /// Add or update a creative intent.
     SetCreativeIntent(SetCreativeIntent),
+    /// Update a creative intent vector reference.
+    SetCreativeIntentVector(SetCreativeIntentVector),
 }
 
 #[allow(dead_code)]
@@ -708,6 +723,7 @@ enum PublishedCommandSchema {
     UpsertSend(UpsertSend),
     RemoveSend(RemoveSend),
     SetCreativeIntent(SetCreativeIntent),
+    SetCreativeIntentVector(SetCreativeIntentVector),
 }
 
 impl JsonSchema for Command {
@@ -984,6 +1000,11 @@ impl_command!(ClearAutomation, ClearAutomation, ClearAutomation);
 impl_command!(UpsertSend, UpsertSend, UpsertSend);
 impl_command!(RemoveSend, RemoveSend, RemoveSend);
 impl_command!(SetCreativeIntent, SetCreativeIntent, SetCreativeIntent);
+impl_command!(
+    SetCreativeIntentVector,
+    SetCreativeIntentVector,
+    SetCreativeIntentVector
+);
 
 pub(crate) fn ensure_available(command: &Command, proposing: bool) -> Result<(), CommandError> {
     let capability = command_capability(command.kind());
@@ -1267,6 +1288,12 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                     ));
             }
         }
+        Command::SetCreativeIntentVector(command) => {
+            project
+                .creative_intent_mut(command.intent)
+                .ok_or(CommandError::CreativeIntentNotFound(command.intent))?
+                .set_vector(command.vector.clone());
+        }
         Command::AddNotes(_) => unreachable!("availability rejects Phase 4 command"),
     }
     project.validate()?;
@@ -1380,6 +1407,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             require_non_empty("creative intent text", &command.statement.text)?;
             validate_intent_scope_structure(&command.scope)?;
         }
+        Command::SetCreativeIntentVector(_) => {}
     }
     Ok(())
 }
@@ -1553,6 +1581,11 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::SetCreativeIntent(command) => {
             validate_intent_scope(project, &command.scope)?;
         }
+        Command::SetCreativeIntentVector(command) => {
+            project
+                .creative_intent(command.intent)
+                .ok_or(CommandError::CreativeIntentNotFound(command.intent))?;
+        }
         Command::AddNotes(_) => {}
     }
     Ok(())
@@ -1586,6 +1619,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::UpsertSend(_) => CommandKind::UpsertSend,
         Command::RemoveSend(_) => CommandKind::RemoveSend,
         Command::SetCreativeIntent(_) => CommandKind::SetCreativeIntent,
+        Command::SetCreativeIntentVector(_) => CommandKind::SetCreativeIntentVector,
     }
 }
 
@@ -1786,6 +1820,19 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .map(DiffValue::CreativeIntent),
             quantize_error_samples: None,
         },
+        Command::SetCreativeIntentVector(command) => DiffChange {
+            target: DiffTarget::CreativeIntent(command.intent),
+            operation: DiffOperation::Set,
+            before: project
+                .creative_intent(command.intent)
+                .cloned()
+                .map(DiffValue::CreativeIntent),
+            after: after
+                .creative_intent(command.intent)
+                .cloned()
+                .map(DiffValue::CreativeIntent),
+            quantize_error_samples: None,
+        },
         _ => return StructuredDiff::empty(),
     };
 
@@ -1796,7 +1843,8 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         | Command::InsertEffect(_)
         | Command::SetEffectParam(_)
         | Command::SetEffectEnabled(_)
-        | Command::SetCreativeIntent(_) => 1,
+        | Command::SetCreativeIntent(_)
+        | Command::SetCreativeIntentVector(_) => 1,
         Command::DeleteTrack(command) => project
             .track(command.track)
             .map_or(1, |track| 1usize.saturating_add(track.clips().len())),
@@ -2367,6 +2415,7 @@ impl CommandKind {
                 | CommandKind::AddAutomationPoint
                 | CommandKind::SetAutomationCurve
                 | CommandKind::SetCreativeIntent
+                | CommandKind::SetCreativeIntentVector
                 | CommandKind::SetClipTimebase
         )
     }
