@@ -531,9 +531,15 @@ impl DesktopFacade {
         batch_delta: Batch,
         rationale_ref: Option<String>,
     ) -> Result<ProposalResult, DesktopError> {
-        Ok(self
-            .tool_api
-            .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)?)
+        let result = self.tool_api.refine_draft(
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+            false,
+            None,
+        )?;
+        Ok(result.proposal)
     }
 
     /// Returns stable editable parameter metadata.

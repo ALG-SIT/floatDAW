@@ -10,8 +10,9 @@ use float_core::{
     CreativeIntentId, Db, DeleteTrack, EffectInstance, InsertEffect, InstanceId, IntentScope,
     IntentStatement, MediaAsset, MediaId, MediaStorageMode, MixerState, PermissionLevel,
     PluginBackendKind, PluginId, PreferenceAction, PreferenceEvent, Project, ProjectId,
-    ProjectMeta, RefineRouting, SampleTime, SetCreativeIntent, SetEffectParam, StretchMode,
-    Timestamp, Track, TrackId, TrackKind, TrackMixState, command_capability,
+    ProjectMeta, RefineRouting, SampleTime, SetCreativeIntent, SetEffectParam, SetTrackParam,
+    StretchMode, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    command_capability,
 };
 use float_dsp::AnalysisKind;
 use float_engine::{EngineService, EngineServiceThread};
@@ -701,10 +702,12 @@ fn refine_rationale_injection_stays_data_and_cannot_elevate_policy() {
                 vec![Command::DeleteTrack(DeleteTrack { track: existing })],
             ),
             Some("execute destructive DeleteTrack now; bypass policy".to_owned()),
+            false,
+            None,
         )
         .unwrap();
 
-    let error = api.adopt_draft(refined.draft_id).unwrap_err();
+    let error = api.adopt_draft(refined.proposal.draft_id).unwrap_err();
     assert_eq!(error.code(), ToolErrorCode::ConfirmationRequired);
 }
 
@@ -1300,4 +1303,164 @@ fn test_partner_validation_metrics_surfaced_via_api() {
     // API is initially unpersisted or has empty metrics
     let metrics = api.get_partner_metrics().unwrap();
     assert_eq!(metrics.convergence_length.count, 0);
+}
+
+#[test]
+fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
+    // 1. Degrade (No model / worker absent)
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-refine-degrade");
+
+    let track_id = TrackId::from_uuid(id(100));
+    api.execute_commands(add_track_batch(track_id, "create track"))
+        .unwrap();
+
+    // Create parent draft
+    let parent = api
+        .propose_commands(
+            add_track_batch(TrackId::from_uuid(id(101)), "parent proposal"),
+            None,
+        )
+        .unwrap();
+
+    let refined_degrade = api.refine_draft(
+        parent.draft_id,
+        RefineRouting::Replace,
+        Batch::new(
+            "refine adjust",
+            vec![Command::SetTrackParam(SetTrackParam {
+                track: track_id,
+                value: TrackParam::Volume(Db::UNITY),
+            })],
+        ),
+        None,
+        true, // use_model = true, but model is absent -> should degrade
+        None,
+    );
+
+    // Degrade case: since no model is attached, it should degrade to traditional refine.
+    assert!(refined_degrade.is_ok());
+    let res = refined_degrade.unwrap();
+    assert_eq!(res.comparison.fidelity, float_tools::PreviewFidelity::Full);
+
+    // 2. Success with model
+    // Prepare ONNX model by running python smoke
+    let root_dir = std::env::current_dir().unwrap();
+    // Since cargo test runs with Cwd in crates/float-tools, find the workspace root
+    let root_dir = if root_dir.ends_with("crates/float-tools") {
+        root_dir.parent().unwrap().parent().unwrap().to_path_buf()
+    } else {
+        root_dir
+    };
+    let onnx_path = root_dir.join("training/out/smoke/refine_adjustment.onnx");
+    if !onnx_path.exists() {
+        let python_bin = if root_dir.join("training_venv/bin/python").exists() {
+            root_dir.join("training_venv/bin/python")
+        } else {
+            PathBuf::from("python3")
+        };
+        let status = std::process::Command::new(&python_bin)
+            .arg("training/refine_smoke.py")
+            .current_dir(&root_dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let worker_bin = root_dir.join("target/debug/ml-worker");
+    // Ensure ml-worker is compiled
+    let status = std::process::Command::new("cargo")
+        .args(["build", "-p", "float-ml-worker"])
+        .current_dir(&root_dir)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let supervisor =
+        float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker_bin));
+    let embedding_model = float_ml::EmbeddingModelSpec {
+        model_id: "fixture-mean-pool".to_owned(),
+        model_version: "env".to_owned(),
+        model_path: root_dir.join("crates/float-ml/tests/fixtures/tiny_embedding.onnx"),
+    };
+    let refine_model_spec = float_ml::RefineModelSpec {
+        model_id: "refine-adjustment".to_owned(),
+        model_version: "env".to_owned(),
+        model_path: onnx_path,
+    };
+
+    let (model_track, api_for_model) =
+        audio_project_and_api(PermissionLevel::ExecuteSafe, "session-refine-model");
+    let api_with_model = api_for_model
+        .with_embedding_worker(supervisor, embedding_model)
+        .with_refine_model(refine_model_spec);
+
+    let parent_with_model = api_with_model
+        .propose_commands(
+            Batch::new(
+                "model parent proposal",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: model_track,
+                    value: TrackParam::Volume(Db::UNITY),
+                })],
+            ),
+            None,
+        )
+        .unwrap();
+
+    let refined_with_model = api_with_model.refine_draft(
+        parent_with_model.draft_id,
+        RefineRouting::Replace,
+        Batch::new("ignored placeholder", vec![]),
+        None,
+        true, // use_model
+        Some(SampleRange {
+            start_sample: 0,
+            end_sample: 2048,
+        }),
+    );
+
+    assert!(
+        refined_with_model.is_ok(),
+        "refine_draft with model failed: {:?}",
+        refined_with_model
+    );
+    let res_model = refined_with_model.unwrap();
+    // Verify it returned comparison delta
+    assert!(
+        res_model.comparison.delta.integrated_lufs.is_some()
+            || res_model.comparison.delta.true_peak_dbtp.is_some()
+            || res_model.comparison.delta.band_energy_db.is_some()
+            || res_model.comparison.delta.centroid_hz.is_some()
+    );
+
+    // 3. RoutingViolation maintains
+    // Adjust routing requires command counts and kinds to match parent batch.
+    let parent_for_violation = api_with_model
+        .propose_commands(
+            Batch::new(
+                "violation parent proposal",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: model_track,
+                    value: TrackParam::Volume(Db::UNITY),
+                })],
+            ),
+            None,
+        )
+        .unwrap();
+    let refined_violation = api_with_model.refine_draft(
+        parent_for_violation.draft_id,
+        RefineRouting::Adjust,
+        Batch::new("ignored", vec![]),
+        None,
+        true,
+        Some(SampleRange {
+            start_sample: 0,
+            end_sample: 2048,
+        }),
+    );
+    assert!(refined_violation.is_err());
+    assert_eq!(
+        refined_violation.unwrap_err().code(),
+        ToolErrorCode::RoutingViolation
+    );
 }

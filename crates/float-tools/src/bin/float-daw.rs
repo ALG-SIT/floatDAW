@@ -93,6 +93,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 model_path: param_model.into(),
             });
         }
+        if let Ok(refine_model) = std::env::var("FLOAT_REFINE_MODEL") {
+            api = api.with_refine_model(float_ml::RefineModelSpec {
+                model_id: "refine-adjustment".to_owned(),
+                model_version: "env".to_owned(),
+                model_path: refine_model.into(),
+            });
+        }
     }
     let api = Arc::new(api);
     let backend: Arc<dyn ToolApiBackend> = api;

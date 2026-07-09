@@ -336,3 +336,43 @@ fn param_inference_job_round_trips_over_ipc() {
         assert!(val.is_finite());
     }
 }
+
+#[test]
+fn refine_inference_job_round_trips_over_ipc() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let onnx_path = workspace_root.join("training/out/smoke/refine_adjustment.onnx");
+    if !onnx_path.exists() {
+        let python_bin = if workspace_root.join("training_venv/bin/python").exists() {
+            workspace_root.join("training_venv/bin/python")
+        } else {
+            Path::new("python3").to_path_buf()
+        };
+        let _ = std::process::Command::new(python_bin)
+            .arg("training/refine_smoke.py")
+            .current_dir(&workspace_root)
+            .status();
+    }
+    if !onnx_path.exists() {
+        println!(
+            "Skipping refine_inference_job_round_trips_over_ipc because ONNX model is missing"
+        );
+        return;
+    }
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let job = float_ml::RefineInferenceJob {
+        model: float_ml::RefineModelSpec {
+            model_id: "refine-adjustment".to_owned(),
+            model_version: "1".to_owned(),
+            model_path: onnx_path,
+        },
+        features: vec![0.0; 22],
+    };
+    let output = supervisor.refine_inference(job).unwrap();
+    assert_eq!(output.model_id, "refine-adjustment");
+    assert_eq!(output.model_version, "1");
+    assert_eq!(output.parameters.len(), 5);
+    for val in &output.parameters {
+        assert!(val.is_finite());
+    }
+}

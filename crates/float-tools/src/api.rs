@@ -320,6 +320,7 @@ pub struct ToolApi {
     persistence: Option<ProjectPersistence>,
     semantic: Option<Arc<SemanticRuntime>>,
     param_model: Option<float_ml::ParamModelSpec>,
+    refine_model: Option<float_ml::RefineModelSpec>,
     preference_embeddings: Arc<Mutex<HashMap<(float_core::CreativeIntentId, i64), Vec<f32>>>>,
     estimated_vectors: Arc<Mutex<HashMap<String, Vec<f32>>>>,
 }
@@ -357,6 +358,7 @@ impl ToolApi {
             persistence,
             semantic: None,
             param_model: None,
+            refine_model: None,
             preference_embeddings: Arc::new(Mutex::new(HashMap::new())),
             estimated_vectors: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -378,6 +380,12 @@ impl ToolApi {
     /// Attaches the parameter inference model spec.
     pub fn with_param_model(mut self, model: float_ml::ParamModelSpec) -> Self {
         self.param_model = Some(model);
+        self
+    }
+
+    /// Attaches the refine inference model spec.
+    pub fn with_refine_model(mut self, model: float_ml::RefineModelSpec) -> Self {
+        self.refine_model = Some(model);
         self
     }
 
@@ -1319,9 +1327,11 @@ impl ToolApi {
         &self,
         parent_draft_id: Uuid,
         routing: float_core::RefineRouting,
-        batch_delta: Batch,
+        mut batch_delta: Batch,
         _rationale_ref: Option<String>,
-    ) -> ToolResult<ProposalResult> {
+        use_model: bool,
+        preview_range: Option<SampleRange>,
+    ) -> ToolResult<FxProposalResult> {
         let parent_draft = self.drafts.get(parent_draft_id)?;
         if parent_draft.session_id != self.session_id {
             return Err(not_found("draft", json!(parent_draft_id)));
@@ -1339,6 +1349,331 @@ impl ToolApi {
                 json!(parent_draft.base_revision.get()),
             )
             .with_detail("current_revision", json!(current_revision.get())));
+        }
+
+        let range = preview_range.unwrap_or(SampleRange {
+            start_sample: 0,
+            end_sample: 48000 * 2,
+        });
+
+        if use_model
+            && let (Some(semantic), Some(refine_model)) = (&self.semantic, &self.refine_model)
+        {
+            // Render current audio for audio feature extraction
+            if let Ok(render) = self
+                .service
+                .render_current(range.start_sample, range.end_sample)
+            {
+                let analysis = float_dsp::analyze_interleaved(
+                    &render.samples,
+                    2,
+                    render.sample_rate,
+                    AnalysisKind::Full,
+                );
+                let audio_feats = extract_model_features(&analysis);
+
+                // Construct 1-hot routing (3 dimensions)
+                let routing_onehot = match routing {
+                    float_core::RefineRouting::Replace => [1.0f32, 0.0, 0.0],
+                    float_core::RefineRouting::Extend => [0.0, 1.0, 0.0],
+                    float_core::RefineRouting::Adjust => [0.0, 0.0, 1.0],
+                };
+
+                // Construct preference direction (1 dimension)
+                let mut pref_val = 0.0f32;
+                if let Some(intent_ref) = parent_draft.intent_ref {
+                    let snapshot = self.snapshot()?;
+                    if let Some(intent) = snapshot.project().creative_intent(intent_ref)
+                        && let Some(last_event) = intent.preference_log().last()
+                    {
+                        pref_val = match last_event.action {
+                            PreferenceAction::Adopted => 1.0,
+                            PreferenceAction::Rejected => -1.0,
+                            PreferenceAction::Refined(_) => 0.5,
+                            PreferenceAction::Abandoned => -0.5,
+                        };
+                    }
+                }
+
+                // Assemble 22-dimensional features
+                let mut features = audio_feats;
+                features.extend_from_slice(&routing_onehot);
+                features.push(pref_val);
+
+                if let Ok(mut supervisor) = semantic.supervisor.lock() {
+                    let job = float_ml::RefineInferenceJob {
+                        model: refine_model.clone(),
+                        features,
+                    };
+                    if let Ok(output) = supervisor.refine_inference(job)
+                        && output.parameters.len() == 5
+                    {
+                        let clip_gain_val = output.parameters[0] as f64;
+                        let track_volume_val = output.parameters[1] as f64;
+                        let track_pan_val = output.parameters[2] as f64;
+                        let eq_low_gain_val = output.parameters[3] as f64;
+                        let eq_mid_gain_val = output.parameters[4] as f64;
+
+                        let snapshot = self.snapshot()?;
+
+                        // Identify target track
+                        let mut target_track_id = None;
+                        for command in &parent_draft.batch.commands {
+                            match command {
+                                Command::InsertEffect(ins) => {
+                                    target_track_id = Some(ins.track);
+                                    break;
+                                }
+                                Command::SetEffectParam(param) => {
+                                    for track in snapshot.project().tracks() {
+                                        if track.chain().iter().any(|fx| fx.id() == param.instance)
+                                        {
+                                            target_track_id = Some(track.id());
+                                            break;
+                                        }
+                                    }
+                                    if target_track_id.is_some() {
+                                        break;
+                                    }
+                                }
+                                Command::SetTrackParam(stp) => {
+                                    target_track_id = Some(stp.track);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let target_track_id = target_track_id
+                            .or_else(|| {
+                                if let Some(intent_id) = parent_draft.intent_ref {
+                                    if let Some(intent) =
+                                        snapshot.project().creative_intent(intent_id)
+                                    {
+                                        match intent.scope() {
+                                            IntentScope::Track { track } => Some(*track),
+                                            IntentScope::Section { track, .. } => *track,
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| snapshot.project().tracks().first().map(|t| t.id()));
+
+                        if let Some(track_id) = target_track_id {
+                            let mut eq_instance_id = None;
+                            if let Some(track) = snapshot.project().track(track_id) {
+                                for effect in track.chain() {
+                                    if effect.plugin_id().backend
+                                        == float_core::PluginBackendKind::BuiltIn
+                                        && effect.plugin_id().id == "float.eq"
+                                    {
+                                        eq_instance_id = Some(effect.id());
+                                        break;
+                                    }
+                                }
+                            }
+                            if eq_instance_id.is_none() {
+                                for command in &parent_draft.batch.commands {
+                                    if let Command::InsertEffect(ins) = command
+                                        && ins.track == track_id
+                                        && ins.plugin_id == "builtin:float.eq"
+                                    {
+                                        eq_instance_id = Some(ins.instance);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            let mut clip_id = None;
+                            for command in &parent_draft.batch.commands {
+                                if let Command::SetClipGain(scg) = command {
+                                    clip_id = Some(scg.clip);
+                                    break;
+                                }
+                            }
+                            if clip_id.is_none()
+                                && let Some(track) = snapshot.project().track(track_id)
+                                && let Some(clip) = track.clips().first()
+                            {
+                                clip_id = Some(clip.id);
+                            }
+
+                            if routing == float_core::RefineRouting::Adjust {
+                                let mut new_commands = batch_delta.commands.clone();
+                                for command in &mut new_commands {
+                                    match command {
+                                        Command::SetClipGain(scg) => {
+                                            if let Ok(gain_db) =
+                                                Db::new(clip_gain_val.clamp(-120.0, 12.0))
+                                            {
+                                                scg.gain = gain_db;
+                                            }
+                                        }
+                                        Command::SetTrackParam(stp) => {
+                                            if stp.track == track_id {
+                                                match &mut stp.value {
+                                                    TrackParam::Volume(vol) => {
+                                                        if let Ok(vol_db) = Db::new(
+                                                            track_volume_val.clamp(-120.0, 12.0),
+                                                        ) {
+                                                            *vol = vol_db;
+                                                        }
+                                                    }
+                                                    TrackParam::Pan(pan) => {
+                                                        if let Ok(pan_val) = float_core::Pan::new(
+                                                            track_pan_val.clamp(-1.0, 1.0),
+                                                        ) {
+                                                            *pan = pan_val;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        Command::SetEffectParam(sep) => {
+                                            if Some(sep.instance) == eq_instance_id {
+                                                if sep.param_id == "low_gain_db" {
+                                                    sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
+                                                } else if sep.param_id == "mid_gain_db" {
+                                                    sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                batch_delta.commands = new_commands;
+                            } else {
+                                // Extend or Replace
+                                let mut new_commands =
+                                    if routing == float_core::RefineRouting::Extend {
+                                        parent_draft.batch.commands.clone()
+                                    } else {
+                                        batch_delta.commands.clone()
+                                    };
+                                let mut has_clip_gain = false;
+                                let mut has_volume = false;
+                                let mut has_pan = false;
+                                let mut has_eq_low = false;
+                                let mut has_eq_mid = false;
+
+                                for command in &mut new_commands {
+                                    match command {
+                                        Command::SetClipGain(scg) => {
+                                            if let Some(cid) = clip_id
+                                                && scg.clip == cid
+                                                && let Ok(gain_db) =
+                                                    Db::new(clip_gain_val.clamp(-120.0, 12.0))
+                                            {
+                                                scg.gain = gain_db;
+                                                has_clip_gain = true;
+                                            }
+                                        }
+                                        Command::SetTrackParam(stp) => {
+                                            if stp.track == track_id {
+                                                match &mut stp.value {
+                                                    TrackParam::Volume(vol) => {
+                                                        if let Ok(vol_db) = Db::new(
+                                                            track_volume_val.clamp(-120.0, 12.0),
+                                                        ) {
+                                                            *vol = vol_db;
+                                                            has_volume = true;
+                                                        }
+                                                    }
+                                                    TrackParam::Pan(pan) => {
+                                                        if let Ok(pan_val) = float_core::Pan::new(
+                                                            track_pan_val.clamp(-1.0, 1.0),
+                                                        ) {
+                                                            *pan = pan_val;
+                                                            has_pan = true;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        Command::SetEffectParam(sep) => {
+                                            if Some(sep.instance) == eq_instance_id {
+                                                if sep.param_id == "low_gain_db" {
+                                                    sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
+                                                    has_eq_low = true;
+                                                } else if sep.param_id == "mid_gain_db" {
+                                                    sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
+                                                    has_eq_mid = true;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+
+                                if !has_clip_gain
+                                    && let Some(cid) = clip_id
+                                    && let Ok(gain_db) = Db::new(clip_gain_val.clamp(-120.0, 12.0))
+                                {
+                                    new_commands.push(Command::SetClipGain(SetClipGain {
+                                        clip: cid,
+                                        gain: gain_db,
+                                    }));
+                                }
+                                if !has_volume
+                                    && let Ok(vol_db) =
+                                        Db::new(track_volume_val.clamp(-120.0, 12.0))
+                                {
+                                    new_commands.push(Command::SetTrackParam(SetTrackParam {
+                                        track: track_id,
+                                        value: TrackParam::Volume(vol_db),
+                                    }));
+                                }
+                                if !has_pan
+                                    && let Ok(pan_val) =
+                                        float_core::Pan::new(track_pan_val.clamp(-1.0, 1.0))
+                                {
+                                    new_commands.push(Command::SetTrackParam(SetTrackParam {
+                                        track: track_id,
+                                        value: TrackParam::Pan(pan_val),
+                                    }));
+                                }
+
+                                let eq_instance = match eq_instance_id {
+                                    Some(id) => id,
+                                    None => {
+                                        let new_id =
+                                            float_core::InstanceId::from_uuid(Uuid::new_v4());
+                                        new_commands.push(Command::InsertEffect(InsertEffect {
+                                            track: track_id,
+                                            instance: new_id,
+                                            plugin_id: "builtin:float.eq".to_owned(),
+                                            at: 0,
+                                        }));
+                                        new_id
+                                    }
+                                };
+
+                                if !has_eq_low {
+                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
+                                        instance: eq_instance,
+                                        param_id: "low_gain_db".to_owned(),
+                                        value: eq_low_gain_val.clamp(-12.0, 12.0),
+                                    }));
+                                }
+                                if !has_eq_mid {
+                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
+                                        instance: eq_instance,
+                                        param_id: "mid_gain_db".to_owned(),
+                                        value: eq_mid_gain_val.clamp(-12.0, 12.0),
+                                    }));
+                                }
+                                batch_delta.commands = new_commands;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Verify routing constraints using Core policy verification
@@ -1411,7 +1746,7 @@ impl ToolApi {
             draft_id,
             StoredDraft {
                 session_id: self.session_id.clone(),
-                batch: batch_delta,
+                batch: batch_delta.clone(),
                 base_revision: draft.base_revision(),
                 destructive,
                 diff: draft.structured_diff().clone(),
@@ -1427,10 +1762,17 @@ impl ToolApi {
             },
         )?;
 
-        Ok(ProposalResult {
+        let proposal = ProposalResult {
             draft_id,
             base_revision: draft.base_revision().get(),
             diff: draft.structured_diff().clone(),
+        };
+
+        let comparison = self.compare_preview(draft_id, range)?;
+
+        Ok(FxProposalResult {
+            proposal,
+            comparison,
         })
     }
 
@@ -3473,6 +3815,8 @@ mod tests {
             RefineRouting::Adjust,
             test_add_track_batch(502, "Adjusted proposal"),
             Some("keep structure, adjust wording".to_owned()),
+            false,
+            None,
         )
         .unwrap();
 

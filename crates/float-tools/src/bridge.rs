@@ -125,6 +125,8 @@ enum BridgeRequest {
         routing: float_core::RefineRouting,
         batch_delta: Batch,
         rationale_ref: Option<String>,
+        use_model: Option<bool>,
+        preview_range: Option<SampleRange>,
     },
     ExecuteCommands {
         batch: Batch,
@@ -356,12 +358,16 @@ impl ToolApiBackend for BridgeClient {
         routing: float_core::RefineRouting,
         batch_delta: Batch,
         rationale_ref: Option<String>,
-    ) -> ToolResult<ProposalResult> {
+        use_model: bool,
+        preview_range: Option<SampleRange>,
+    ) -> ToolResult<FxProposalResult> {
         self.call(BridgeRequest::RefineDraft {
             parent_draft_id,
             routing,
             batch_delta,
             rationale_ref,
+            use_model: Some(use_model),
+            preview_range,
         })
     }
 
@@ -696,11 +702,15 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
             routing,
             batch_delta,
             rationale_ref,
+            use_model,
+            preview_range,
         } => BridgeReply::from_result(api.refine_draft(
             parent_draft_id,
             routing,
             batch_delta,
             rationale_ref,
+            use_model.unwrap_or(false),
+            preview_range,
         )),
         BridgeRequest::ExecuteCommands { batch } => {
             BridgeReply::from_result(api.execute_commands(batch))

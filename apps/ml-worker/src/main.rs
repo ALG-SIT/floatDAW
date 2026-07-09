@@ -8,9 +8,9 @@ use std::time::Duration;
 use float_ml::{
     AudioInput, AudioStem, DenoiseJob, DenoiseMethod, DenoiseOutput, EmbeddingInput, EmbeddingJob,
     EmbeddingOutput, EpDetectionMode, ExecutionProviderCandidate, ParamInferenceJob,
-    ParamInferenceOutput, ProcessedAudio, SeparationJob, SeparationMethod, SeparationOutput,
-    WorkerCapabilities, WorkerRequest, WorkerResponse, embedding_cache_key, read_frame,
-    static_capabilities, write_frame,
+    ParamInferenceOutput, ProcessedAudio, RefineInferenceJob, RefineInferenceOutput, SeparationJob,
+    SeparationMethod, SeparationOutput, WorkerCapabilities, WorkerRequest, WorkerResponse,
+    embedding_cache_key, read_frame, static_capabilities, write_frame,
 };
 use ort::ep::{self, ExecutionProvider};
 use ort::session::Session;
@@ -140,6 +140,50 @@ impl WorkerState {
         })
     }
 
+    fn refine_inference(
+        &mut self,
+        job: RefineInferenceJob,
+    ) -> Result<RefineInferenceOutput, String> {
+        if job.features.len() != 22 {
+            return Err(format!(
+                "invalid feature dimension: expected 22, got {}",
+                job.features.len()
+            ));
+        }
+
+        let session_key = format!(
+            "{}\0{}\0{}",
+            job.model.model_id,
+            job.model.model_version,
+            job.model.model_path.display()
+        );
+        if !self.sessions.contains_key(&session_key) {
+            let loaded = build_session_with_fallback(&job.model.model_path)?;
+            self.sessions.insert(session_key.clone(), loaded);
+        }
+        let loaded = self.sessions.get_mut(&session_key).ok_or_else(|| {
+            "refine inference session cache did not retain loaded session".to_owned()
+        })?;
+
+        let tensor = Tensor::from_array(([1_usize, 22_usize], job.features.into_boxed_slice()))
+            .map_err(|error| error.to_string())?;
+        let outputs = loaded
+            .session
+            .run(ort::inputs![tensor])
+            .map_err(|error| error.to_string())?;
+        let output = &outputs[0];
+        let (_, data) = output
+            .try_extract_tensor::<f32>()
+            .map_err(|error| error.to_string())?;
+
+        Ok(RefineInferenceOutput {
+            parameters: data.to_vec(),
+            model_id: job.model.model_id,
+            model_version: job.model.model_version,
+            ep_id: loaded.ep_id.clone(),
+        })
+    }
+
     fn denoise(&self, job: DenoiseJob) -> Result<DenoiseOutput, String> {
         let input = load_audio(&job.input)?;
         let samples = match job.method {
@@ -262,6 +306,18 @@ fn run_stdio_worker(worker_version: &str) -> Result<(), Box<dyn std::error::Erro
             WorkerRequest::ParamInference { id, job } => match state.param_inference(job) {
                 Ok(output) => {
                     write_frame(&mut writer, &WorkerResponse::ParamInference { id, output })?
+                }
+                Err(message) => write_frame(
+                    &mut writer,
+                    &WorkerResponse::Error {
+                        id: Some(id),
+                        message,
+                    },
+                )?,
+            },
+            WorkerRequest::RefineInference { id, job } => match state.refine_inference(job) {
+                Ok(output) => {
+                    write_frame(&mut writer, &WorkerResponse::RefineInference { id, output })?
                 }
                 Err(message) => write_frame(
                     &mut writer,

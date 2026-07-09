@@ -88,7 +88,9 @@ pub trait ToolApiBackend: Send + Sync {
         routing: float_core::RefineRouting,
         batch_delta: Batch,
         rationale_ref: Option<String>,
-    ) -> ToolResult<ProposalResult>;
+        use_model: bool,
+        preview_range: Option<SampleRange>,
+    ) -> ToolResult<FxProposalResult>;
     /// Executes a policy-allowed batch.
     fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView>;
     /// Adopts a connection-owned proposal when policy allows.
@@ -203,8 +205,18 @@ impl ToolApiBackend for ToolApi {
         routing: float_core::RefineRouting,
         batch_delta: Batch,
         rationale_ref: Option<String>,
-    ) -> ToolResult<ProposalResult> {
-        ToolApi::refine_draft(self, parent_draft_id, routing, batch_delta, rationale_ref)
+        use_model: bool,
+        preview_range: Option<SampleRange>,
+    ) -> ToolResult<FxProposalResult> {
+        ToolApi::refine_draft(
+            self,
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+            use_model,
+            preview_range,
+        )
     }
 
     fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
@@ -378,6 +390,12 @@ pub struct RefineDraftInput {
     /// Optional natural language rationale reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rationale_ref: Option<String>,
+    /// Whether to refine/populate parameters using the refine model.
+    #[serde(default)]
+    pub use_model: bool,
+    /// Range used for immediate before/after comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_range: Option<SampleRange>,
 }
 
 /// Input for DSP analysis.
@@ -623,7 +641,7 @@ impl FloatMcpServer {
     async fn refine_draft(
         &self,
         input: Parameters<RefineDraftInput>,
-    ) -> Json<ToolResponse<ProposalResult>> {
+    ) -> Json<ToolResponse<FxProposalResult>> {
         Json(
             self.api
                 .refine_draft(
@@ -631,6 +649,8 @@ impl FloatMcpServer {
                     input.0.routing,
                     input.0.batch_delta,
                     input.0.rationale_ref,
+                    input.0.use_model,
+                    input.0.preview_range,
                 )
                 .into(),
         )

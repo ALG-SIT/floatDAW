@@ -110,6 +110,39 @@ pub struct ParamInferenceOutput {
     pub ep_id: String,
 }
 
+/// Model identity and path used by a refine inference job.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RefineModelSpec {
+    /// Stable model family identifier, for example `refine-adjustment`.
+    pub model_id: String,
+    /// Model version.
+    pub model_version: String,
+    /// ONNX model path used by the worker process.
+    pub model_path: PathBuf,
+}
+
+/// Input payload for a refine inference job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RefineInferenceJob {
+    /// ONNX model identity and location.
+    pub model: RefineModelSpec,
+    /// Measured input features (length must be 22).
+    pub features: Vec<f32>,
+}
+
+/// Refine inference output returned to non-RT callers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RefineInferenceOutput {
+    /// Fx parameter deltas predicted by the model (length 5).
+    pub parameters: Vec<f32>,
+    /// Model identifier used for the inference.
+    pub model_id: String,
+    /// Model version used for the inference.
+    pub model_version: String,
+    /// Execution provider that produced this output.
+    pub ep_id: String,
+}
+
 /// Model identity and path used by an embedding inference job.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingModelSpec {
@@ -354,6 +387,13 @@ pub enum WorkerRequest {
         /// Parameter inference job.
         job: ParamInferenceJob,
     },
+    /// Run refine parameter inference.
+    RefineInference {
+        /// Correlation id.
+        id: u64,
+        /// Refine inference job.
+        job: RefineInferenceJob,
+    },
 }
 
 /// Responses sent from worker to host.
@@ -423,6 +463,13 @@ pub enum WorkerResponse {
         id: u64,
         /// Parameter inference output.
         output: ParamInferenceOutput,
+    },
+    /// Refine inference response.
+    RefineInference {
+        /// Correlation id.
+        id: u64,
+        /// Refine inference output.
+        output: RefineInferenceOutput,
     },
 }
 
@@ -635,6 +682,25 @@ impl MlWorkerSupervisor {
             WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
             other => Err(MlError::Protocol(format!(
                 "unexpected param inference response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs refine parameter inference in the worker process.
+    pub fn refine_inference(
+        &mut self,
+        job: RefineInferenceJob,
+    ) -> Result<RefineInferenceOutput, MlError> {
+        self.ensure_running()?;
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::RefineInference { id, job })? {
+            WorkerResponse::RefineInference {
+                id: response_id,
+                output,
+            } if response_id == id => Ok(output),
+            WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
+            other => Err(MlError::Protocol(format!(
+                "unexpected refine inference response: {other:?}"
             ))),
         }
     }
