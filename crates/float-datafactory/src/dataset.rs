@@ -5,7 +5,10 @@ use std::path::Path;
 
 use float_core::{Batch, CreativeIntentId, PreferenceAction, RefineRouting};
 use float_dsp::AnalysisSummary;
-use float_persist::{JournalRecord, read_journal_log};
+use float_persist::{
+    Anonymization, ExportPolicy, Granularity, JournalRecord, SharedAnalysisDelta, SharedMetadata,
+    SharedOutputFeatures, SharedRecord, export, read_journal_log,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -321,4 +324,130 @@ fn pair_delta(before: Option<f64>, after: Option<f64>) -> Option<f64> {
 
 fn count_delta(before: Option<usize>, after: Option<usize>) -> Option<i64> {
     Some(after? as i64 - before? as i64)
+}
+
+/// Exports a slice of training examples to shared feature records, subject to the export policy.
+/// Returns an empty Vec if `policy.opt_in` is false (Local-First gate).
+pub fn export_training_examples(
+    examples: &[TrainingExample],
+    policy: &ExportPolicy,
+) -> Vec<SharedRecord> {
+    if !policy.opt_in {
+        return Vec::new();
+    }
+
+    examples
+        .iter()
+        .map(|example| {
+            let input_features = Some(example.input_features.clone());
+            let output_features = Some(SharedOutputFeatures {
+                analysis_after: example.output_features.analysis_after.clone(),
+                delta: SharedAnalysisDelta {
+                    integrated_lufs: example.output_features.delta.integrated_lufs,
+                    max_short_term_lufs: example.output_features.delta.max_short_term_lufs,
+                    true_peak_dbtp: example.output_features.delta.true_peak_dbtp,
+                    spectral_centroid_hz: example.output_features.delta.spectral_centroid_hz,
+                    crest_factor_db: example.output_features.delta.crest_factor_db,
+                    low_db: example.output_features.delta.low_db,
+                    low_mid_db: example.output_features.delta.low_mid_db,
+                    mid_db: example.output_features.delta.mid_db,
+                    high_mid_db: example.output_features.delta.high_mid_db,
+                    high_db: example.output_features.delta.high_db,
+                    silence_interval_count: example.output_features.delta.silence_interval_count,
+                    clipping_interval_count: example.output_features.delta.clipping_interval_count,
+                },
+            });
+
+            let preference_label = example.preference_label;
+
+            let command_batch = match policy.granularity {
+                Granularity::MeasurementsOnly => None,
+                Granularity::MeasurementsPlusBatch | Granularity::FullTrajectory => {
+                    Some(example.command_batch.clone())
+                }
+            };
+
+            let metadata = match policy.granularity {
+                Granularity::MeasurementsOnly | Granularity::MeasurementsPlusBatch => None,
+                Granularity::FullTrajectory => match &example.provenance {
+                    Provenance::SyntheticA {
+                        seed,
+                        input_signal_info: _,
+                    } => Some(SharedMetadata {
+                        source_type: "synthetic_a".to_owned(),
+                        seed: Some(*seed),
+                        draft_id: None,
+                        parent_draft_id: None,
+                        intent_ref: None,
+                        session_id: None,
+                        timestamp_ms: None,
+                    }),
+                    Provenance::RealTrajectoryB {
+                        draft_id,
+                        parent_draft_id,
+                        routing: _,
+                        intent_ref,
+                        session_id,
+                        timestamp_ms,
+                    } => {
+                        let draft_id = export::anonymize_uuid(*draft_id, policy.anonymize);
+                        let parent_draft_id = parent_draft_id
+                            .and_then(|p| export::anonymize_uuid(p, policy.anonymize));
+                        let intent_ref =
+                            intent_ref.and_then(|i| export::anonymize_intent(i, policy.anonymize));
+                        let session_id = export::anonymize_string(session_id, policy.anonymize);
+                        let timestamp_ms = match policy.anonymize {
+                            Anonymization::None => Some(*timestamp_ms),
+                            Anonymization::Hash | Anonymization::Drop => None,
+                        };
+
+                        Some(SharedMetadata {
+                            source_type: "real_trajectory_b".to_owned(),
+                            seed: None,
+                            draft_id,
+                            parent_draft_id,
+                            intent_ref,
+                            session_id,
+                            timestamp_ms,
+                        })
+                    }
+                },
+            };
+
+            SharedRecord {
+                schema_version: 1,
+                input_features,
+                output_features,
+                preference_label,
+                command_batch,
+                metadata,
+            }
+        })
+        .collect()
+}
+
+/// Writes shared records as deterministic compact JSONL.
+pub fn write_shared_jsonl<W: Write>(
+    writer: &mut W,
+    records: &[SharedRecord],
+) -> Result<(), std::io::Error> {
+    for rec in records {
+        let serialized = serde_json::to_string(rec)?;
+        writeln!(writer, "{serialized}")?;
+    }
+    Ok(())
+}
+
+/// Reads shared records from JSONL.
+pub fn read_shared_jsonl<R: BufRead>(reader: R) -> Result<Vec<SharedRecord>, std::io::Error> {
+    let mut records = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: SharedRecord = serde_json::from_str(&line)?;
+        records.push(rec);
+    }
+    Ok(records)
 }

@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 mod autosave;
+pub mod export;
 mod gc;
 mod history_log;
 mod journal;
@@ -23,6 +24,11 @@ use thiserror::Error;
 pub use autosave::{
     AUTOSAVE_DIR, AutosaveCandidate, DEFAULT_AUTOSAVE_GENERATIONS, latest_valid_autosave,
     list_autosaves, write_autosave,
+};
+pub use export::{
+    Anonymization, ExportPolicy, Granularity, SharedAnalysisDelta, SharedMetadata,
+    SharedOutputFeatures, SharedRecord, anonymize_intent, anonymize_string, anonymize_uuid,
+    export_journal_records,
 };
 pub use gc::{DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, read_gc_ledger, run_gc};
 pub use history_log::{

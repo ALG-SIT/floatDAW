@@ -4,9 +4,10 @@ use float_core::{
     Batch, ClipId, CreativeIntentId, InstanceId, PreferenceAction, RefineRouting, TrackId,
 };
 use float_datafactory::dataset::{
-    Provenance, TRAINING_EXAMPLE_SCHEMA_VERSION, TrainingExample,
-    journal_records_to_training_examples, merge_training_examples, read_training_jsonl,
-    synthesis_pairs_to_training_examples, write_training_jsonl,
+    Provenance, TRAINING_EXAMPLE_SCHEMA_VERSION, TrainingExample, export_training_examples,
+    journal_records_to_training_examples, merge_training_examples, read_shared_jsonl,
+    read_training_jsonl, synthesis_pairs_to_training_examples, write_shared_jsonl,
+    write_training_jsonl,
 };
 use float_datafactory::persistence::{SignalInfo, SynthesisPair};
 use float_datafactory::persistence::{read_jsonl, write_jsonl};
@@ -16,7 +17,10 @@ use float_dsp::{
     AnalysisKind, AnalysisSummary, BandEnergySummary, DiagnosticSummary, FrameRange,
     LoudnessSummary, SpectrumSummary,
 };
-use float_persist::{JournalRecord, REFINE_JOURNAL_SCHEMA_VERSION, append_journal_record};
+use float_persist::{
+    Anonymization, ExportPolicy, Granularity, JournalRecord, REFINE_JOURNAL_SCHEMA_VERSION,
+    append_journal_record, export_journal_records,
+};
 use std::io::{Cursor, Write};
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -291,4 +295,250 @@ fn ranges(count: usize) -> Vec<FrameRange> {
 
 fn uuid_from(value: u128) -> Uuid {
     Uuid::from_u128(value)
+}
+
+#[test]
+fn test_opt_in_local_first_gate() {
+    let rec = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(1),
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("test", vec![]),
+        analysis_before: Some(analysis(48_000, -20.0, 1000.0, 0, 0)),
+        analysis_after: Some(analysis(48_000, -18.0, 1100.0, 0, 0)),
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(CreativeIntentId::from_uuid(uuid_from(10))),
+        session_id: "session-1".to_owned(),
+        timestamp_ms: 12345,
+    };
+    let example = TrainingExample::from_journal_record(rec.clone()).unwrap();
+
+    // 1. Default policy is opt-out
+    let default_policy = ExportPolicy::default();
+    assert!(!default_policy.opt_in);
+
+    // 2. Exporting with opt-out policy must return empty vectors (local-first gate)
+    let journal_exports = export_journal_records(std::slice::from_ref(&rec), &default_policy);
+    assert!(
+        journal_exports.is_empty(),
+        "Export must be empty when opt-in is false"
+    );
+
+    let training_exports =
+        export_training_examples(std::slice::from_ref(&example), &default_policy);
+    assert!(
+        training_exports.is_empty(),
+        "Export must be empty when opt-in is false"
+    );
+
+    // 3. Enabling opt-in should allow exporting
+    let opt_in_policy = ExportPolicy {
+        opt_in: true,
+        ..default_policy
+    };
+    let journal_exports_opt_in = export_journal_records(&[rec], &opt_in_policy);
+    assert_eq!(journal_exports_opt_in.len(), 1);
+
+    let training_exports_opt_in = export_training_examples(&[example], &opt_in_policy);
+    assert_eq!(training_exports_opt_in.len(), 1);
+}
+
+#[test]
+fn test_sharing_granularity_differences() {
+    let rec = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(1),
+        parent_draft_id: Some(uuid_from(2)),
+        routing: Some(RefineRouting::Adjust),
+        batch: Batch::new("test-batch", vec![]),
+        analysis_before: Some(analysis(48_000, -20.0, 1000.0, 0, 0)),
+        analysis_after: Some(analysis(48_000, -18.0, 1100.0, 0, 0)),
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(CreativeIntentId::from_uuid(uuid_from(10))),
+        session_id: "session-1".to_owned(),
+        timestamp_ms: 12345,
+    };
+
+    // MeasurementsOnly (Minimal)
+    let policy_min = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::MeasurementsOnly,
+        anonymize: Anonymization::None,
+    };
+    let exported_min = &export_journal_records(std::slice::from_ref(&rec), &policy_min)[0];
+    assert!(exported_min.input_features.is_some());
+    assert!(exported_min.output_features.is_some());
+    assert_eq!(
+        exported_min.preference_label,
+        Some(PreferenceAction::Adopted)
+    );
+    assert!(
+        exported_min.command_batch.is_none(),
+        "MeasurementsOnly must not contain command parameter batch"
+    );
+    assert!(
+        exported_min.metadata.is_none(),
+        "MeasurementsOnly must not contain metadata"
+    );
+
+    // MeasurementsPlusBatch
+    let policy_plus = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::MeasurementsPlusBatch,
+        anonymize: Anonymization::None,
+    };
+    let exported_plus = &export_journal_records(std::slice::from_ref(&rec), &policy_plus)[0];
+    assert!(exported_plus.input_features.is_some());
+    assert!(exported_plus.output_features.is_some());
+    assert_eq!(
+        exported_plus.preference_label,
+        Some(PreferenceAction::Adopted)
+    );
+    assert_eq!(
+        exported_plus.command_batch,
+        Some(rec.batch.clone()),
+        "MeasurementsPlusBatch must contain command batch"
+    );
+    assert!(
+        exported_plus.metadata.is_none(),
+        "MeasurementsPlusBatch must not contain metadata"
+    );
+
+    // FullTrajectory
+    let policy_full = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::FullTrajectory,
+        anonymize: Anonymization::None,
+    };
+    let exported_full = &export_journal_records(std::slice::from_ref(&rec), &policy_full)[0];
+    assert!(exported_full.input_features.is_some());
+    assert!(exported_full.output_features.is_some());
+    assert_eq!(
+        exported_full.preference_label,
+        Some(PreferenceAction::Adopted)
+    );
+    assert_eq!(exported_full.command_batch, Some(rec.batch.clone()));
+    let meta = exported_full.metadata.as_ref().unwrap();
+    assert_eq!(meta.source_type, "real_trajectory_b");
+    assert_eq!(meta.draft_id, Some(rec.draft_id.to_string()));
+    assert_eq!(
+        meta.parent_draft_id,
+        Some(rec.parent_draft_id.unwrap().to_string())
+    );
+    assert_eq!(
+        meta.intent_ref,
+        Some(rec.intent_ref.unwrap().as_uuid().to_string())
+    );
+    assert_eq!(meta.session_id, Some(rec.session_id.clone()));
+    assert_eq!(meta.timestamp_ms, Some(rec.timestamp_ms));
+}
+
+#[test]
+fn test_versioned_shared_bundle_roundtrip_and_determinism() {
+    let rec1 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(1),
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("test1", vec![]),
+        analysis_before: Some(analysis(48_000, -20.0, 1000.0, 0, 0)),
+        analysis_after: Some(analysis(48_000, -18.0, 1100.0, 0, 0)),
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(CreativeIntentId::from_uuid(uuid_from(10))),
+        session_id: "session-1".to_owned(),
+        timestamp_ms: 12345,
+    };
+    let rec2 = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(2),
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new("test2", vec![]),
+        analysis_before: Some(analysis(48_000, -15.0, 900.0, 0, 0)),
+        analysis_after: Some(analysis(48_000, -12.0, 950.0, 0, 0)),
+        preference: PreferenceAction::Rejected,
+        intent_ref: Some(CreativeIntentId::from_uuid(uuid_from(11))),
+        session_id: "session-2".to_owned(),
+        timestamp_ms: 54321,
+    };
+
+    let policy = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::FullTrajectory,
+        anonymize: Anonymization::Hash,
+    };
+
+    // 1. Determinism: Same input and policy must produce identical bundles
+    let bundle_a = export_journal_records(&[rec1.clone(), rec2.clone()], &policy);
+    let bundle_b = export_journal_records(&[rec1.clone(), rec2.clone()], &policy);
+    assert_eq!(bundle_a, bundle_b);
+
+    // 2. Roundtrip through JSONL
+    let mut buffer = Vec::new();
+    write_shared_jsonl(&mut buffer, &bundle_a).unwrap();
+
+    let read_back = read_shared_jsonl(Cursor::new(buffer)).unwrap();
+    assert_eq!(read_back, bundle_a);
+    assert_eq!(read_back[0].schema_version, 1);
+}
+
+#[test]
+fn test_anonymization_modes() {
+    let rec = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(1),
+        parent_draft_id: Some(uuid_from(2)),
+        routing: None,
+        batch: Batch::new("test", vec![]),
+        analysis_before: Some(analysis(48_000, -20.0, 1000.0, 0, 0)),
+        analysis_after: Some(analysis(48_000, -18.0, 1100.0, 0, 0)),
+        preference: PreferenceAction::Adopted,
+        intent_ref: Some(CreativeIntentId::from_uuid(uuid_from(10))),
+        session_id: "my-private-session-id".to_owned(),
+        timestamp_ms: 12345,
+    };
+
+    // Anonymization::None
+    let policy_none = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::FullTrajectory,
+        anonymize: Anonymization::None,
+    };
+    let exp_none = &export_journal_records(std::slice::from_ref(&rec), &policy_none)[0];
+    let meta_none = exp_none.metadata.as_ref().unwrap();
+    assert_eq!(meta_none.draft_id, Some(rec.draft_id.to_string()));
+    assert_eq!(meta_none.session_id, Some(rec.session_id.clone()));
+    assert_eq!(meta_none.timestamp_ms, Some(rec.timestamp_ms));
+
+    // Anonymization::Hash
+    let policy_hash = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::FullTrajectory,
+        anonymize: Anonymization::Hash,
+    };
+    let exp_hash = &export_journal_records(std::slice::from_ref(&rec), &policy_hash)[0];
+    let meta_hash = exp_hash.metadata.as_ref().unwrap();
+    assert_ne!(meta_hash.draft_id, Some(rec.draft_id.to_string()));
+    assert!(meta_hash.draft_id.is_some());
+    assert_ne!(meta_hash.session_id, Some(rec.session_id.clone()));
+    assert!(meta_hash.session_id.is_some());
+    assert_eq!(
+        meta_hash.timestamp_ms, None,
+        "Timestamp must be dropped in Hash anonymization mode"
+    );
+
+    // Anonymization::Drop
+    let policy_drop = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::FullTrajectory,
+        anonymize: Anonymization::Drop,
+    };
+    let exp_drop = &export_journal_records(std::slice::from_ref(&rec), &policy_drop)[0];
+    let meta_drop = exp_drop.metadata.as_ref().unwrap();
+    assert!(meta_drop.draft_id.is_none());
+    assert!(meta_drop.parent_draft_id.is_none());
+    assert!(meta_drop.intent_ref.is_none());
+    assert!(meta_drop.session_id.is_none());
+    assert!(meta_drop.timestamp_ms.is_none());
 }
