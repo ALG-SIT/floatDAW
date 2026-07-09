@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+float-au = { path = "../float-au", optional = true }
 float-vst3 = { path = "../float-vst3", optional = true }
 libc = "0.2"
 memmap2 = "0.9.9"
@@ -15,10 +16,12 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [features]
-default = ["vst3-child"]
+default = ["vst3-child", "au-child"]
+au-child = ["dep:float-au"]
 vst3-child = ["dep:float-vst3"]
 
 [dev-dependencies]
+float-au = { path = "../float-au" }
 float-vst3 = { path = "../float-vst3" }
 
 [lints.rust]

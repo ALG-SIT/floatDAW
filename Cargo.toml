@@ -12,6 +12,7 @@ members = [
     "crates/float-persist",
     "crates/float-plugin",
     "crates/float-plugin-sandbox",
+    "crates/float-au",
     "crates/float-vst3",
     "crates/float-self-clap",
     "crates/float-tools",

@@ -1,0 +1,805 @@
+//! Audio Unit v2 discovery and block-render hosting for macOS.
+//!
+//! This crate is the only Rust boundary that talks directly to AudioToolbox and
+//! AudioUnit C APIs. Callers should keep third-party AU code in a sandbox child.
+
+#![deny(missing_docs)]
+
+use thiserror::Error;
+
+/// Four-character AudioUnit type/subtype/manufacturer code.
+pub type FourCc = u32;
+
+/// AudioUnit component descriptor returned by system discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuDescriptor {
+    /// Component type, normally `aufx` for effects.
+    pub component_type: FourCc,
+    /// Component subtype.
+    pub component_subtype: FourCc,
+    /// Component manufacturer.
+    pub component_manufacturer: FourCc,
+    /// Human-readable system component name, if available.
+    pub name: String,
+}
+
+impl AuDescriptor {
+    /// Stable backend identifier encoded as `type:subtype:manufacturer`.
+    pub fn stable_id(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            fourcc_to_string(self.component_type),
+            fourcc_to_string(self.component_subtype),
+            fourcc_to_string(self.component_manufacturer)
+        )
+    }
+
+    /// Parses a stable backend identifier produced by [`AuDescriptor::stable_id`].
+    pub fn from_stable_id(id: &str) -> Result<Self, AuError> {
+        let mut parts = id.split(':');
+        let component_type = parse_fourcc(parts.next().unwrap_or(""))?;
+        let component_subtype = parse_fourcc(parts.next().unwrap_or(""))?;
+        let component_manufacturer = parse_fourcc(parts.next().unwrap_or(""))?;
+        if parts.next().is_some() {
+            return Err(AuError::InvalidIdentifier { id: id.to_owned() });
+        }
+        Ok(Self {
+            component_type,
+            component_subtype,
+            component_manufacturer,
+            name: id.to_owned(),
+        })
+    }
+}
+
+/// Minimal AU parameter metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuParameter {
+    /// Numeric AudioUnit parameter id.
+    pub id: u32,
+    /// Human-readable fallback name.
+    pub name: String,
+    /// Minimum display value when not queried from AU metadata.
+    pub min: f64,
+    /// Maximum display value when not queried from AU metadata.
+    pub max: f64,
+    /// Default display value when not queried from AU metadata.
+    pub default: f64,
+}
+
+/// Audio Unit hosting failure.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum AuError {
+    /// AudioUnit support is only available on macOS.
+    #[error("Audio Unit hosting is unavailable on this platform")]
+    Unavailable,
+    /// Stable identifier could not be parsed.
+    #[error("invalid Audio Unit identifier: {id}")]
+    InvalidIdentifier {
+        /// Invalid identifier.
+        id: String,
+    },
+    /// Requested component could not be found.
+    #[error("Audio Unit component was not found: {id}")]
+    NotFound {
+        /// Stable identifier.
+        id: String,
+    },
+    /// A system AudioToolbox/AudioUnit call failed.
+    #[error("Audio Unit call {operation} failed with OSStatus {status}")]
+    OsStatus {
+        /// API operation name.
+        operation: &'static str,
+        /// Returned OSStatus.
+        status: i32,
+    },
+    /// Render input/output buffers were malformed.
+    #[error("invalid Audio Unit buffer shape")]
+    InvalidBuffer,
+}
+
+/// Converts a four-character code to a string.
+pub fn fourcc_to_string(value: FourCc) -> String {
+    value
+        .to_be_bytes()
+        .into_iter()
+        .map(|byte| {
+            if byte.is_ascii_graphic() || byte == b' ' {
+                char::from(byte)
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+fn parse_fourcc(value: &str) -> Result<FourCc, AuError> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 4 {
+        return Err(AuError::InvalidIdentifier {
+            id: value.to_owned(),
+        });
+    }
+    Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Returns installed AUv2 effect components.
+pub fn scan_effects() -> Result<Vec<AuDescriptor>, AuError> {
+    platform::scan_effects()
+}
+
+/// One initialized AU effect processor.
+pub struct AuProcessor {
+    inner: platform::AuProcessorInner,
+}
+
+impl AuProcessor {
+    /// Instantiates and initializes an Audio Unit effect.
+    pub fn instantiate(
+        descriptor: &AuDescriptor,
+        sample_rate: f64,
+        max_frames: u32,
+    ) -> Result<Self, AuError> {
+        Ok(Self {
+            inner: platform::AuProcessorInner::instantiate(descriptor, sample_rate, max_frames)?,
+        })
+    }
+
+    /// Returns minimal parameter metadata by enumerating AU parameter IDs.
+    pub fn parameters(&self) -> &[AuParameter] {
+        self.inner.parameters()
+    }
+
+    /// Processes interleaved stereo samples into `output`.
+    pub fn process_interleaved(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), AuError> {
+        self.inner.process_interleaved(input, output)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(non_snake_case, non_upper_case_globals)]
+mod platform {
+    use std::ffi::{CStr, c_void};
+    use std::ptr::NonNull;
+
+    use super::{AuDescriptor, AuError, AuParameter};
+
+    type OSStatus = i32;
+    type AudioComponent = *mut c_void;
+    type AudioUnit = *mut c_void;
+    type CFStringRef = *const c_void;
+
+    const NO_ERR: OSStatus = 0;
+    const K_AUDIO_UNIT_TYPE_EFFECT: u32 = u32::from_be_bytes(*b"aufx");
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+    const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
+    const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+    const K_AUDIO_UNIT_PROPERTY_CLASS_INFO: u32 = 0;
+    const K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST: u32 = 3;
+    const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+    const K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
+    const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
+    const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0;
+    const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
+    const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
+    const K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioComponentDescription {
+        componentType: u32,
+        componentSubType: u32,
+        componentManufacturer: u32,
+        componentFlags: u32,
+        componentFlagsMask: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioStreamBasicDescription {
+        mSampleRate: f64,
+        mFormatID: u32,
+        mFormatFlags: u32,
+        mBytesPerPacket: u32,
+        mFramesPerPacket: u32,
+        mBytesPerFrame: u32,
+        mChannelsPerFrame: u32,
+        mBitsPerChannel: u32,
+        mReserved: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        mNumberChannels: u32,
+        mDataByteSize: u32,
+        mData: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList2 {
+        mNumberBuffers: u32,
+        mBuffers: [AudioBuffer; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct SMPTETime {
+        mSubframes: i16,
+        mSubframeDivisor: i16,
+        mCounter: u32,
+        mType: u32,
+        mFlags: u32,
+        mHours: i16,
+        mMinutes: i16,
+        mSeconds: i16,
+        mFrames: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AudioTimeStamp {
+        mSampleTime: f64,
+        mHostTime: u64,
+        mRateScalar: f64,
+        mWordClockTime: u64,
+        mSMPTETime: SMPTETime,
+        mFlags: u32,
+        mReserved: u32,
+    }
+
+    type AudioUnitRenderActionFlags = u32;
+    type AURenderCallback = extern "C" fn(
+        *mut c_void,
+        *mut AudioUnitRenderActionFlags,
+        *const AudioTimeStamp,
+        u32,
+        u32,
+        *mut AudioBufferList2,
+    ) -> OSStatus;
+
+    #[repr(C)]
+    struct AURenderCallbackStruct {
+        inputProc: Option<AURenderCallback>,
+        inputProcRefCon: *mut c_void,
+    }
+
+    struct InputContext {
+        input: Vec<f32>,
+    }
+
+    #[allow(clippy::duplicated_attributes)]
+    #[link(name = "AudioToolbox", kind = "framework")]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioComponentFindNext(
+            inComponent: AudioComponent,
+            inDesc: *const AudioComponentDescription,
+        ) -> AudioComponent;
+        fn AudioComponentGetDescription(
+            inComponent: AudioComponent,
+            outDesc: *mut AudioComponentDescription,
+        ) -> OSStatus;
+        fn AudioComponentCopyName(
+            inComponent: AudioComponent,
+            outName: *mut CFStringRef,
+        ) -> OSStatus;
+        fn AudioComponentInstanceNew(
+            inComponent: AudioComponent,
+            outInstance: *mut AudioUnit,
+        ) -> OSStatus;
+        fn AudioComponentInstanceDispose(inInstance: AudioUnit) -> OSStatus;
+        fn AudioUnitInitialize(inUnit: AudioUnit) -> OSStatus;
+        fn AudioUnitUninitialize(inUnit: AudioUnit) -> OSStatus;
+        fn AudioUnitSetProperty(
+            inUnit: AudioUnit,
+            inID: u32,
+            inScope: u32,
+            inElement: u32,
+            inData: *const c_void,
+            inDataSize: u32,
+        ) -> OSStatus;
+        fn AudioUnitGetPropertyInfo(
+            inUnit: AudioUnit,
+            inID: u32,
+            inScope: u32,
+            inElement: u32,
+            outDataSize: *mut u32,
+            outWritable: *mut u8,
+        ) -> OSStatus;
+        fn AudioUnitGetProperty(
+            inUnit: AudioUnit,
+            inID: u32,
+            inScope: u32,
+            inElement: u32,
+            outData: *mut c_void,
+            ioDataSize: *mut u32,
+        ) -> OSStatus;
+        fn AudioUnitRender(
+            inUnit: AudioUnit,
+            ioActionFlags: *mut AudioUnitRenderActionFlags,
+            inTimeStamp: *const AudioTimeStamp,
+            inOutputBusNumber: u32,
+            inNumberFrames: u32,
+            ioData: *mut AudioBufferList2,
+        ) -> OSStatus;
+        fn CFStringGetCStringPtr(theString: CFStringRef, encoding: u32) -> *const i8;
+        fn CFStringGetCString(
+            theString: CFStringRef,
+            buffer: *mut i8,
+            bufferSize: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub fn scan_effects() -> Result<Vec<AuDescriptor>, AuError> {
+        let query = AudioComponentDescription {
+            componentType: K_AUDIO_UNIT_TYPE_EFFECT,
+            componentSubType: 0,
+            componentManufacturer: 0,
+            componentFlags: 0,
+            componentFlagsMask: 0,
+        };
+        let mut component = std::ptr::null_mut();
+        let mut descriptors = Vec::new();
+        loop {
+            // SAFETY: AudioComponentFindNext only reads the query and returns an opaque system handle.
+            component = unsafe { AudioComponentFindNext(component, &query) };
+            if component.is_null() {
+                break;
+            }
+            let mut desc = AudioComponentDescription {
+                componentType: 0,
+                componentSubType: 0,
+                componentManufacturer: 0,
+                componentFlags: 0,
+                componentFlagsMask: 0,
+            };
+            // SAFETY: desc is a valid out pointer for the returned component.
+            let status = unsafe { AudioComponentGetDescription(component, &mut desc) };
+            if status != NO_ERR {
+                continue;
+            }
+            descriptors.push(AuDescriptor {
+                component_type: desc.componentType,
+                component_subtype: desc.componentSubType,
+                component_manufacturer: desc.componentManufacturer,
+                name: copy_component_name(component)
+                    .unwrap_or_else(|| super::fourcc_to_string(desc.componentSubType)),
+            });
+        }
+        Ok(descriptors)
+    }
+
+    pub struct AuProcessorInner {
+        unit: NonNull<c_void>,
+        context: Box<InputContext>,
+        sample_time: f64,
+        parameters: Vec<AuParameter>,
+    }
+
+    impl AuProcessorInner {
+        pub fn instantiate(
+            descriptor: &AuDescriptor,
+            sample_rate: f64,
+            max_frames: u32,
+        ) -> Result<Self, AuError> {
+            let query = AudioComponentDescription {
+                componentType: descriptor.component_type,
+                componentSubType: descriptor.component_subtype,
+                componentManufacturer: descriptor.component_manufacturer,
+                componentFlags: 0,
+                componentFlagsMask: 0,
+            };
+            // SAFETY: query is a valid AudioComponentDescription.
+            let component = unsafe { AudioComponentFindNext(std::ptr::null_mut(), &query) };
+            if component.is_null() {
+                return Err(AuError::NotFound {
+                    id: descriptor.stable_id(),
+                });
+            }
+
+            let mut unit = std::ptr::null_mut();
+            // SAFETY: unit is a valid out pointer. Ownership is transferred to this wrapper on success.
+            check(
+                unsafe { AudioComponentInstanceNew(component, &mut unit) },
+                "AudioComponentInstanceNew",
+            )?;
+            let unit = NonNull::new(unit).ok_or(AuError::OsStatus {
+                operation: "AudioComponentInstanceNew",
+                status: -1,
+            })?;
+
+            let mut inner = Self {
+                unit,
+                context: Box::new(InputContext { input: Vec::new() }),
+                sample_time: 0.0,
+                parameters: Vec::new(),
+            };
+            inner.configure(sample_rate, max_frames)?;
+            inner.parameters = inner.enumerate_parameters();
+            Ok(inner)
+        }
+
+        pub fn parameters(&self) -> &[AuParameter] {
+            &self.parameters
+        }
+
+        fn configure(&mut self, sample_rate: f64, max_frames: u32) -> Result<(), AuError> {
+            let format = AudioStreamBasicDescription {
+                mSampleRate: sample_rate,
+                mFormatID: K_AUDIO_FORMAT_LINEAR_PCM,
+                mFormatFlags: K_AUDIO_FORMAT_FLAG_IS_FLOAT
+                    | K_AUDIO_FORMAT_FLAG_IS_PACKED
+                    | K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
+                mBytesPerPacket: 4,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 4,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 32,
+                mReserved: 0,
+            };
+            let size = u32::try_from(std::mem::size_of::<AudioStreamBasicDescription>())
+                .map_err(|_| AuError::InvalidBuffer)?;
+            for scope in [K_AUDIO_UNIT_SCOPE_INPUT, K_AUDIO_UNIT_SCOPE_OUTPUT] {
+                // SAFETY: unit is owned and format points to a live ASBD value of the given size.
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            self.unit.as_ptr(),
+                            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                            scope,
+                            0,
+                            (&format as *const AudioStreamBasicDescription).cast(),
+                            size,
+                        )
+                    },
+                    "AudioUnitSetProperty(StreamFormat)",
+                )?;
+            }
+            let frames_size =
+                u32::try_from(std::mem::size_of::<u32>()).map_err(|_| AuError::InvalidBuffer)?;
+            // SAFETY: max_frames points to a valid u32.
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    self.unit.as_ptr(),
+                    K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&max_frames as *const u32).cast(),
+                    frames_size,
+                )
+            };
+
+            let callback = AURenderCallbackStruct {
+                inputProc: Some(input_callback),
+                inputProcRefCon: (&mut *self.context as *mut InputContext).cast(),
+            };
+            let callback_size = u32::try_from(std::mem::size_of::<AURenderCallbackStruct>())
+                .map_err(|_| AuError::InvalidBuffer)?;
+            // SAFETY: callback is a valid render callback descriptor and context outlives the AudioUnit.
+            check(
+                unsafe {
+                    AudioUnitSetProperty(
+                        self.unit.as_ptr(),
+                        K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+                        K_AUDIO_UNIT_SCOPE_INPUT,
+                        0,
+                        (&callback as *const AURenderCallbackStruct).cast(),
+                        callback_size,
+                    )
+                },
+                "AudioUnitSetProperty(SetRenderCallback)",
+            )?;
+            // SAFETY: unit is fully configured.
+            check(
+                unsafe { AudioUnitInitialize(self.unit.as_ptr()) },
+                "AudioUnitInitialize",
+            )
+        }
+
+        fn enumerate_parameters(&self) -> Vec<AuParameter> {
+            let mut size = 0_u32;
+            let mut writable = 0_u8;
+            // SAFETY: out pointers are valid; failure means no parameter list for this AU/scope.
+            let status = unsafe {
+                AudioUnitGetPropertyInfo(
+                    self.unit.as_ptr(),
+                    K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    &mut size,
+                    &mut writable,
+                )
+            };
+            let Ok(param_id_size) = u32::try_from(std::mem::size_of::<u32>()) else {
+                return Vec::new();
+            };
+            if status != NO_ERR || size == 0 || !size.is_multiple_of(param_id_size) {
+                return Vec::new();
+            }
+            let count = (size / param_id_size) as usize;
+            let mut ids = vec![0_u32; count];
+            let mut io_size = size;
+            // SAFETY: ids has exactly `size` bytes and io_size points to that size.
+            let status = unsafe {
+                AudioUnitGetProperty(
+                    self.unit.as_ptr(),
+                    K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    ids.as_mut_ptr().cast(),
+                    &mut io_size,
+                )
+            };
+            if status != NO_ERR {
+                return Vec::new();
+            }
+            ids.into_iter()
+                .map(|id| AuParameter {
+                    id,
+                    name: format!("AU Parameter {id}"),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 0.0,
+                })
+                .collect()
+        }
+
+        pub fn process_interleaved(
+            &mut self,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(), AuError> {
+            if input.len() != output.len() || !input.len().is_multiple_of(2) {
+                return Err(AuError::InvalidBuffer);
+            }
+            let frames = input.len() / 2;
+            let frames_u32 = u32::try_from(frames).map_err(|_| AuError::InvalidBuffer)?;
+            self.context.input.clear();
+            self.context.input.extend_from_slice(input);
+            let mut left = vec![0.0_f32; frames];
+            let mut right = vec![0.0_f32; frames];
+            let byte_size = u32::try_from(frames * std::mem::size_of::<f32>())
+                .map_err(|_| AuError::InvalidBuffer)?;
+            let mut buffers = AudioBufferList2 {
+                mNumberBuffers: 2,
+                mBuffers: [
+                    AudioBuffer {
+                        mNumberChannels: 1,
+                        mDataByteSize: byte_size,
+                        mData: left.as_mut_ptr().cast(),
+                    },
+                    AudioBuffer {
+                        mNumberChannels: 1,
+                        mDataByteSize: byte_size,
+                        mData: right.as_mut_ptr().cast(),
+                    },
+                ],
+            };
+            let timestamp = AudioTimeStamp {
+                mSampleTime: self.sample_time,
+                mFlags: K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID,
+                ..AudioTimeStamp::default()
+            };
+            let mut flags = 0_u32;
+            // SAFETY: buffers point to live output slices and timestamp is initialized.
+            check(
+                unsafe {
+                    AudioUnitRender(
+                        self.unit.as_ptr(),
+                        &mut flags,
+                        &timestamp,
+                        0,
+                        frames_u32,
+                        &mut buffers,
+                    )
+                },
+                "AudioUnitRender",
+            )?;
+            for frame in 0..frames {
+                output[frame * 2] = left[frame];
+                output[frame * 2 + 1] = right[frame];
+            }
+            self.sample_time += frames as f64;
+            Ok(())
+        }
+    }
+
+    impl Drop for AuProcessorInner {
+        fn drop(&mut self) {
+            // SAFETY: unit is owned by this wrapper and may be uninitialized/disposed during drop.
+            unsafe {
+                let _ = AudioUnitUninitialize(self.unit.as_ptr());
+                let _ = AudioComponentInstanceDispose(self.unit.as_ptr());
+            }
+        }
+    }
+
+    extern "C" fn input_callback(
+        ref_con: *mut c_void,
+        _action_flags: *mut AudioUnitRenderActionFlags,
+        _time_stamp: *const AudioTimeStamp,
+        _bus_number: u32,
+        number_frames: u32,
+        data: *mut AudioBufferList2,
+    ) -> OSStatus {
+        if ref_con.is_null() || data.is_null() {
+            return -50;
+        }
+        // SAFETY: AudioUnit calls with the InputContext pointer installed during configure.
+        let context = unsafe { &*(ref_con.cast::<InputContext>()) };
+        // SAFETY: AudioUnit supplies a valid AudioBufferList for the configured non-interleaved format.
+        let data = unsafe { &mut *data };
+        if data.mNumberBuffers < 2 {
+            return -50;
+        }
+        let frames = number_frames as usize;
+        if context.input.len() < frames * 2 {
+            return -50;
+        }
+        for channel in 0..2 {
+            let buffer = &mut data.mBuffers[channel];
+            let Some(out) = NonNull::new(buffer.mData.cast::<f32>()) else {
+                return -50;
+            };
+            let Ok(byte_size) = u32::try_from(frames * std::mem::size_of::<f32>()) else {
+                return -50;
+            };
+            buffer.mDataByteSize = byte_size;
+            // SAFETY: AU provided `frames` writable f32 values in this channel buffer.
+            let output = unsafe { std::slice::from_raw_parts_mut(out.as_ptr(), frames) };
+            for (frame, sample) in output.iter_mut().enumerate() {
+                *sample = context.input[frame * 2 + channel];
+            }
+        }
+        NO_ERR
+    }
+
+    fn copy_component_name(component: AudioComponent) -> Option<String> {
+        let mut string_ref = std::ptr::null();
+        // SAFETY: string_ref is a valid out pointer; CF object is released below on success.
+        let status = unsafe { AudioComponentCopyName(component, &mut string_ref) };
+        if status != NO_ERR || string_ref.is_null() {
+            return None;
+        }
+        let result = cf_string_to_string(string_ref);
+        // SAFETY: string_ref follows CoreFoundation create/copy ownership rule.
+        unsafe { CFRelease(string_ref.cast()) };
+        result
+    }
+
+    fn cf_string_to_string(string_ref: CFStringRef) -> Option<String> {
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        // SAFETY: string_ref is a live CFStringRef.
+        let ptr = unsafe { CFStringGetCStringPtr(string_ref, K_CF_STRING_ENCODING_UTF8) };
+        if !ptr.is_null() {
+            // SAFETY: CoreFoundation returned a NUL-terminated UTF-8 pointer.
+            return Some(
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        let mut buffer = [0_i8; 512];
+        // SAFETY: buffer is writable and string_ref is live.
+        let ok = unsafe {
+            CFStringGetCString(
+                string_ref,
+                buffer.as_mut_ptr(),
+                buffer.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        (ok != 0).then(|| {
+            // SAFETY: CFStringGetCString wrote a NUL-terminated string on success.
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    fn check(status: OSStatus, operation: &'static str) -> Result<(), AuError> {
+        if status == NO_ERR {
+            Ok(())
+        } else {
+            Err(AuError::OsStatus { operation, status })
+        }
+    }
+
+    #[allow(dead_code)]
+    const _: u32 = K_AUDIO_UNIT_PROPERTY_CLASS_INFO;
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    use super::{AuDescriptor, AuError, AuParameter};
+
+    pub fn scan_effects() -> Result<Vec<AuDescriptor>, AuError> {
+        Ok(Vec::new())
+    }
+
+    pub struct AuProcessorInner;
+
+    impl AuProcessorInner {
+        pub fn instantiate(
+            descriptor: &AuDescriptor,
+            _sample_rate: f64,
+            _max_frames: u32,
+        ) -> Result<Self, AuError> {
+            Err(AuError::NotFound {
+                id: descriptor.stable_id(),
+            })
+        }
+
+        pub fn parameters(&self) -> &[AuParameter] {
+            &[]
+        }
+
+        pub fn process_interleaved(
+            &mut self,
+            _input: &[f32],
+            _output: &mut [f32],
+        ) -> Result<(), AuError> {
+            Err(AuError::Unavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_id_roundtrips_fourcc_codes() {
+        let descriptor = AuDescriptor {
+            component_type: u32::from_be_bytes(*b"aufx"),
+            component_subtype: u32::from_be_bytes(*b"lpas"),
+            component_manufacturer: u32::from_be_bytes(*b"appl"),
+            name: "Lowpass".to_owned(),
+        };
+        let parsed = AuDescriptor::from_stable_id(&descriptor.stable_id()).unwrap();
+        assert_eq!(parsed.component_type, descriptor.component_type);
+        assert_eq!(parsed.component_subtype, descriptor.component_subtype);
+        assert_eq!(
+            parsed.component_manufacturer,
+            descriptor.component_manufacturer
+        );
+    }
+
+    #[test]
+    fn scan_effects_degrades_to_empty_when_no_components_exist() {
+        let descriptors = scan_effects().unwrap();
+        for descriptor in descriptors {
+            assert_eq!(descriptor.component_type, u32::from_be_bytes(*b"aufx"));
+            assert!(!descriptor.stable_id().is_empty());
+        }
+    }
+
+    #[test]
+    fn instantiate_and_render_first_available_effect_when_present() {
+        let descriptors = scan_effects().unwrap();
+        let Some((mut processor, _descriptor)) = descriptors.iter().find_map(|descriptor| {
+            AuProcessor::instantiate(descriptor, 48_000.0, 128)
+                .ok()
+                .map(|processor| (processor, descriptor))
+        }) else {
+            return;
+        };
+        let input: Vec<f32> = (0..128)
+            .flat_map(|frame| {
+                let sample = ((frame as f32) * 0.03).sin() * 0.1;
+                [sample, sample]
+            })
+            .collect();
+        let mut output = vec![0.0_f32; input.len()];
+        processor.process_interleaved(&input, &mut output).unwrap();
+        assert_eq!(output.len(), input.len());
+        assert!(output.iter().all(|sample| sample.is_finite()));
+    }
+}

@@ -65,6 +65,28 @@ fn cross_process_shared_memory_gain_returns_fixed_latency_output() {
 }
 
 #[test]
+fn au_child_instantiates_and_renders_when_system_effect_exists() {
+    let descriptors = float_au::scan_effects().unwrap();
+    let Some((chain, _descriptor)) = descriptors.into_iter().find_map(|descriptor| {
+        SandboxGainChain::spawn_au(host_binary(), &descriptor.stable_id())
+            .ok()
+            .map(|chain| (chain, descriptor))
+    }) else {
+        eprintln!(
+            "skipping au_child_instantiates_and_renders_when_system_effect_exists: no AU effects found"
+        );
+        return;
+    };
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    let input = [0.0, 0.0, 0.125, -0.125, 0.25, -0.25, 0.125, -0.125];
+    let mut output = [0.0; 8];
+    let _ = chain.process_interleaved_block_rt(&input, &mut output);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(chain.process_interleaved_block_rt(&input, &mut output));
+    assert!(output.iter().all(|sample| sample.is_finite()));
+}
+
+#[test]
 fn sigkill_child_falls_back_without_blocking_host() {
     let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
     assert!(chain.is_cross_process());

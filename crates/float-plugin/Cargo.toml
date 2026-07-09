@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+float-au = { path = "../float-au" }
 float-dsp = { path = "../float-dsp" }
 float-vst3 = { path = "../float-vst3" }
 float-plugin-sandbox = { path = "../float-plugin-sandbox" }

@@ -1127,9 +1127,17 @@ impl PluginBackend for Vst3Backend {
 fn build_static_parameters(
     infos: &[float_plugin_sandbox::SandboxParameterInfo],
 ) -> &'static [ParameterMetadata] {
+    build_static_parameters_with_prefix(infos, "vst3", "VST3 parameter")
+}
+
+fn build_static_parameters_with_prefix(
+    infos: &[float_plugin_sandbox::SandboxParameterInfo],
+    prefix: &'static str,
+    description: &'static str,
+) -> &'static [ParameterMetadata] {
     let mut vec = Vec::new();
     for info in infos {
-        let id = Box::leak(format!("vst3:{}", info.id).into_boxed_str());
+        let id = Box::leak(format!("{prefix}:{}", info.id).into_boxed_str());
         let name = Box::leak(info.name.clone().into_boxed_str());
         let unit = Box::leak(info.unit.clone().into_boxed_str());
         vec.push(ParameterMetadata {
@@ -1139,7 +1147,7 @@ fn build_static_parameters(
             min: info.min_plain,
             max: info.max_plain,
             default: info.default_plain,
-            description: "VST3 parameter",
+            description,
         });
     }
     Box::leak(vec.into_boxed_slice())
@@ -1238,6 +1246,135 @@ impl PluginInstance for Vst3Instance {
         self.chain
             .load_state(state)
             .map_err(|_error| PluginError::InvalidState)
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.chain.latency_samples()
+    }
+}
+
+/// AUv2 AudioComponent backend using isolated child processes.
+#[derive(Default)]
+pub struct AuBackend;
+
+impl PluginBackend for AuBackend {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::Au
+    }
+
+    fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+        float_au::scan_effects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|descriptor| PluginDescriptor {
+                plugin_id: PluginId {
+                    backend: BackendKind::Au,
+                    id: descriptor.stable_id(),
+                },
+                name: descriptor.name,
+                stereo_audio_effect: true,
+            })
+            .collect()
+    }
+
+    fn instantiate(
+        &self,
+        id: &PluginId,
+        _sample_rate: u32,
+    ) -> Result<Box<dyn PluginInstance>, PluginError> {
+        if id.backend != BackendKind::Au {
+            return Err(PluginError::NotFound(id.id.clone()));
+        }
+        let descriptor = float_au::AuDescriptor::from_stable_id(&id.id).map_err(|error| {
+            PluginError::InstantiateFailed {
+                reason: error.to_string(),
+            }
+        })?;
+        let chain = float_plugin_sandbox::SandboxGainChain::new_au(&descriptor.stable_id())
+            .map_err(|error| PluginError::InstantiateFailed {
+                reason: error.to_string(),
+            })?;
+        let params =
+            build_static_parameters_with_prefix(chain.plugin_parameters(), "au", "AU parameter");
+        let mut parameter_values = BTreeMap::new();
+        for param in chain.plugin_parameters() {
+            parameter_values.insert(format!("au:{}", param.id), param.default_plain);
+        }
+        Ok(Box::new(AuInstance {
+            chain,
+            parameters: params,
+            parameter_values: Mutex::new(parameter_values),
+        }))
+    }
+}
+
+/// AU instance running inside a sandbox child process.
+pub struct AuInstance {
+    chain: float_plugin_sandbox::SandboxGainChain,
+    parameters: &'static [ParameterMetadata],
+    parameter_values: Mutex<BTreeMap<String, f64>>,
+}
+
+impl PluginInstance for AuInstance {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        self.parameters
+    }
+
+    fn parameter(&self, id: &str) -> Option<f64> {
+        self.parameter_values.lock().unwrap().get(id).copied()
+    }
+
+    fn set_parameter(&mut self, id: &str, value: f64) -> Result<(), PluginError> {
+        let parameter = self
+            .parameters
+            .iter()
+            .find(|parameter| parameter.id == id)
+            .ok_or_else(|| PluginError::InvalidParameter(id.to_owned()))?;
+        if !value.is_finite() || !(parameter.min..=parameter.max).contains(&value) {
+            return Err(PluginError::InvalidParameter(id.to_owned()));
+        }
+        self.parameter_values
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), value);
+        Ok(())
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        let frames = samples.len() / 2;
+        let mut offset = 0;
+        while offset < frames {
+            let chunk_frames =
+                (frames - offset).min(float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES);
+            let _ = self.chain.begin_block(chunk_frames);
+            for frame in 0..chunk_frames {
+                let sample = (offset + frame) * 2;
+                let _ = self
+                    .chain
+                    .set_input_frame(frame, samples[sample], samples[sample + 1]);
+            }
+            let _ = self.chain.process_block_rt(chunk_frames);
+            for frame in 0..chunk_frames {
+                if let Some((left, right)) = self.chain.output_frame(frame) {
+                    let sample = (offset + frame) * 2;
+                    samples[sample] = left;
+                    samples[sample + 1] = right;
+                }
+            }
+            offset += chunk_frames;
+        }
+    }
+
+    fn save_state(&self) -> Result<Vec<u8>, PluginError> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
+        if state.is_empty() {
+            Ok(())
+        } else {
+            Err(PluginError::InvalidState)
+        }
     }
 
     fn latency_samples(&self) -> u32 {
@@ -1368,5 +1505,27 @@ mod tests {
         instance.process(&mut warmup);
         instance.process(&mut samples);
         assert_eq!(samples, [0.25, -0.25, 0.125, -0.125]);
+    }
+
+    #[test]
+    fn au_backend_scan_degrades_and_invalid_instantiate_is_structured() {
+        let backend = AuBackend;
+        let descriptors = backend.scan(&[]);
+        for descriptor in &descriptors {
+            assert_eq!(descriptor.plugin_id.backend, BackendKind::Au);
+            assert!(descriptor.stereo_audio_effect);
+        }
+
+        let error = match backend.instantiate(
+            &PluginId {
+                backend: BackendKind::Au,
+                id: "not-valid".to_owned(),
+            },
+            48_000,
+        ) {
+            Ok(_) => panic!("invalid AU id unexpectedly instantiated"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, PluginError::InstantiateFailed { .. }));
     }
 }

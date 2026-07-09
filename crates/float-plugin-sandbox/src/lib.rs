@@ -56,6 +56,7 @@ static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(1);
 const GAIN_BITS: usize = 40;
 const DETERMINISTIC_GAIN_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-gain";
 const VST3_AGAIN_TENANT: &str = "vst3:dev.steinberg.again";
+const AU_TENANT: &str = "au:audio-component-effect";
 /// Child heartbeat cadence used by sandbox audio loops.
 pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
 /// Service-side heartbeat deadline used to classify a live but hung child as crashed.
@@ -274,6 +275,12 @@ impl SandboxGainChain {
         Self::spawn_vst3_again(path, bundle)
     }
 
+    /// Creates an AU tenant for the given stable AudioComponent id.
+    pub fn new_au(component_id: &str) -> Result<Self, SandboxError> {
+        let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
+        Self::spawn_au(path, component_id)
+    }
+
     /// Creates an active sandbox gain tenant using an explicit child binary.
     pub fn spawn(executable: impl AsRef<Path>, latency_samples: u32) -> Result<Self, SandboxError> {
         Self::spawn_tenant(executable, DETERMINISTIC_GAIN_TENANT, latency_samples)
@@ -345,6 +352,39 @@ impl SandboxGainChain {
         transport
             .raw_latency_samples()
             .store(ready.latency, Ordering::Release);
+        Ok(Self::from_transport(
+            ready.latency,
+            transport,
+            Some(child),
+            ready.parameters,
+            stdin,
+            Some(reader),
+        ))
+    }
+
+    /// Creates an active AU tenant using an explicit child binary and component id.
+    pub fn spawn_au(
+        executable: impl AsRef<Path>,
+        component_id: &str,
+    ) -> Result<Self, SandboxError> {
+        let transport = SandboxTransport::create(0)?;
+        let mut child = Command::new(executable.as_ref())
+            .arg("--tenant")
+            .arg(AU_TENANT)
+            .arg("--audio-shm")
+            .arg(transport.path())
+            .arg("--au-id")
+            .arg(component_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
             ready.latency,
             transport,
@@ -1278,6 +1318,117 @@ pub fn run_vst3_audio_child(
             transport
                 .output_sample(output_block, sample + 1)
                 .store(right_out[frame].to_bits(), Ordering::Release);
+        }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
+/// Runs an AUv2 AudioComponent audio child loop.
+#[cfg(feature = "au-child")]
+pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let mut processor = float_au::AuProcessor::instantiate(
+        &descriptor,
+        48_000.0,
+        DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+    )
+    .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+
+    let parameters = processor
+        .parameters()
+        .iter()
+        .map(|parameter| SandboxParameterInfo {
+            id: parameter.id,
+            name: parameter.name.clone(),
+            step_count: 0,
+            default_value: parameter.default,
+            default_plain: parameter.default,
+            unit: String::new(),
+            min_plain: parameter.min,
+            max_plain: parameter.max,
+        })
+        .collect();
+    let msg = ReadyMessage {
+        latency: 0,
+        parameters,
+    };
+    println!("ready {}", serde_json::to_string(&msg).unwrap());
+    std::io::stdout().flush()?;
+
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut last_sequence = 0_u64;
+    let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+    let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+    let mut last_heartbeat = Instant::now();
+    while transport.health().load(Ordering::Acquire) == 1 {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if cmd.trim() == "quit" {
+                transport
+                    .health()
+                    .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                break;
+            }
+            println!("error unsupported");
+            let _ = std::io::stdout().flush();
+        }
+
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            std::thread::yield_now();
+            continue;
+        }
+        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
+            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            input[sample] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample)
+                    .load(Ordering::Acquire),
+            );
+            input[sample + 1] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample + 1)
+                    .load(Ordering::Acquire),
+            );
+        }
+        processor
+            .process_interleaved(
+                &input[..frames * CHANNELS],
+                &mut output[..frames * CHANNELS],
+            )
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            transport
+                .output_sample(output_block, sample)
+                .store(output[sample].to_bits(), Ordering::Release);
+            transport
+                .output_sample(output_block, sample + 1)
+                .store(output[sample + 1].to_bits(), Ordering::Release);
         }
         transport
             .output_sequence()

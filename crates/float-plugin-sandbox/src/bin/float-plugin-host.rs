@@ -15,6 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return float_plugin_sandbox::run_vst3_audio_child(&args[3], &args[5])
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
+    #[cfg(feature = "au-child")]
+    if args.len() == 6 && args[2] == "--audio-shm" && args[4] == "--au-id" {
+        return float_plugin_sandbox::run_au_audio_child(&args[3], &args[5])
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+    }
     if args.len() == 4 && args[2] == "--audio-shm" {
         if args[1] == "builtin-test:dev.floatdaw.sandbox-hang" {
             return float_plugin_sandbox::run_hung_audio_child(&args[3])

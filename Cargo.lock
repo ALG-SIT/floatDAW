@@ -1219,6 +1219,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "float-au"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "float-clap-host-adapter"
 version = "0.1.0"
 dependencies = [
@@ -1371,6 +1378,7 @@ name = "float-plugin"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "float-au",
  "float-dsp",
  "float-plugin-sandbox",
  "float-vst3",
@@ -1383,6 +1391,7 @@ dependencies = [
 name = "float-plugin-sandbox"
 version = "0.1.0"
 dependencies = [
+ "float-au",
  "float-vst3",
  "libc",
  "memmap2",
