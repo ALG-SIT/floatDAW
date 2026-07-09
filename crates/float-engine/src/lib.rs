@@ -10,6 +10,7 @@ mod runtime;
 mod service;
 mod timing;
 mod transport;
+mod worker_pool;
 
 pub use backend::*;
 pub use event::*;
@@ -19,3 +20,4 @@ pub use runtime::*;
 pub use service::*;
 pub use timing::*;
 pub use transport::*;
+pub use worker_pool::*;

@@ -681,6 +681,44 @@ impl CompiledGraph {
         self.render_block_impl(timeline_start, output, None);
     }
 
+    pub(crate) fn parallel_track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
+        self.sends.is_empty()
+            && self.tracks.iter().all(|track| {
+                track.hosted_chain.is_none()
+                    && !track.has_sandbox_gain()
+                    && track.kind == TrackKind::Audio
+            })
+    }
+
+    pub(crate) fn render_static_track_to_atomic(
+        &self,
+        track_index: usize,
+        timeline_start: u64,
+        frames: usize,
+        scratch: &[std::sync::atomic::AtomicU32],
+    ) {
+        let Some(track) = self.tracks.get(track_index) else {
+            return;
+        };
+        for frame_offset in 0..frames {
+            let sample = frame_offset * 2;
+            let mut left = 0.0;
+            let mut right = 0.0;
+            if let Some(timeline_sample) = timeline_start
+                .checked_add(frame_offset as u64)
+                .and_then(|sample| i64::try_from(sample).ok())
+            {
+                track.render_sample(timeline_sample, &mut left, &mut right);
+            }
+            scratch[sample].store(left.to_bits(), Ordering::Release);
+            scratch[sample + 1].store(right.to_bits(), Ordering::Release);
+        }
+    }
+
     fn render_block_impl(
         &self,
         timeline_start: u64,

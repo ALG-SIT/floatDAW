@@ -16,7 +16,7 @@ use float_core::{
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
-    PlaybackMedia, RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest,
+    PlaybackMedia, RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest, WorkerPoolConfig,
 };
 use float_media::MediaBuffer;
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend as _, PluginId as RuntimePluginId};
@@ -1617,6 +1617,178 @@ fn null_backend_callback_loop_is_allocation_free() {
     assert_eq!(assert_no_alloc::violation_count(), 0);
     drop(stream);
     service.shutdown().unwrap();
+}
+
+fn worker_pool_project() -> (Project, PlaybackMedia) {
+    let left_media = media_id(8_100);
+    let right_media = media_id(8_101);
+    let left_source = [0.125_f32, 0.25, 0.375, 0.5, -0.125, -0.25, -0.375, -0.5];
+    let right_source = [0.5_f32, 0.375, 0.25, 0.125, -0.5, -0.375, -0.25, -0.125];
+    let left = Track::from_parts(
+        track_id(8_100),
+        TrackKind::Audio,
+        "Worker left",
+        vec![audio_clip(8_100, left_media, 0, 0, 8)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(-0.25).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let right = Track::from_parts(
+        track_id(8_101),
+        TrackKind::Audio,
+        "Worker right",
+        vec![audio_clip(8_101, right_media, 0, 0, 8)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(0.5).unwrap(),
+            volume: Db::new(-6.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    (
+        build_project(vec![left, right], &[left_media, right_media]),
+        media_map(&[
+            (left_media, 1, &left_source),
+            (right_media, 1, &right_source),
+        ]),
+    )
+}
+
+fn render_with_worker_count(workers: usize) -> Vec<f32> {
+    let (project, media) = worker_pool_project();
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(workers, 8, 8, 1_000_000))
+        .unwrap();
+    let mut output = vec![0.0; 16];
+    rt.process(&mut output);
+    drop(rt);
+    service.shutdown().unwrap();
+    output
+}
+
+#[test]
+fn worker_pool_parallel_render_is_bit_exact_with_sequential_for_1_to_n_workers() {
+    let (project, media) = worker_pool_project();
+    let graph = GraphCompiler::new().compile(&project, &media, 0).unwrap();
+    let mut sequential = vec![0.0; 16];
+    graph.render_offline_block(0, &mut sequential);
+
+    for workers in 1..=4 {
+        let parallel = render_with_worker_count(workers);
+        assert_samples_bit_exact(&parallel, &sequential);
+    }
+}
+
+#[test]
+fn worker_pool_deadline_miss_falls_back_to_previous_complete_buffer_and_counts_xrun() {
+    let (project, media) = worker_pool_project();
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
+        .unwrap();
+    let mut first = vec![0.0; 16];
+    rt.process(&mut first);
+    assert_eq!(rt.xrun_count(), 0);
+
+    rt.force_next_worker_pool_miss_for_test();
+    let mut fallback = vec![0.0; 16];
+    rt.process(&mut fallback);
+    assert_samples_bit_exact(&fallback, &first);
+    assert_eq!(rt.xrun_count(), 1);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_pool_callback_path_is_allocation_free() {
+    let (project, media) = worker_pool_project();
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
+        .unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 8), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 16];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for _ in 0..256 {
+            stream.process_block(&mut output).unwrap();
+        }
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn worker_pool_graph_swap_stress_remains_allocation_free_on_rt_thread() {
+    let id = media_id(8_200);
+    let source = [0.5; 128];
+    let project = build_project(
+        vec![audio_track(
+            8_200,
+            vec![audio_clip(8_200, id, 0, 0, 128)],
+            TrackMixState::default(),
+        )],
+        &[id],
+    );
+    let mut service = build_service(project, media_map(&[(id, 1, &source)]));
+    service.transport().play();
+    let rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 128, 8, 1_000_000))
+        .unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let rt_running = Arc::clone(&running);
+    let rt_thread = thread::spawn(move || {
+        let mut output = [0.0; 256];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| {
+            while rt_running.load(Ordering::Acquire) {
+                stream.process_block(&mut output).unwrap();
+            }
+        });
+        (stream, assert_no_alloc::violation_count())
+    });
+
+    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+    for index in 0..128 {
+        let pan = if index % 2 == 0 { -0.25 } else { 0.25 };
+        service
+            .apply_batch(
+                Batch::new(
+                    "Swap worker track pan",
+                    vec![Command::SetTrackParam(SetTrackParam {
+                        track: track_id(8_200),
+                        value: TrackParam::Pan(Pan::new(pan).unwrap()),
+                    })],
+                ),
+                ApplyContext::execute(Actor::User, Timestamp::new(index), policy.clone()),
+            )
+            .unwrap();
+    }
+    running.store(false, Ordering::Release);
+    let (stream, allocation_violations) = rt_thread.join().unwrap();
+    assert_eq!(allocation_violations, 0);
+    drop(stream);
+    for _ in 0..8 {
+        service.collect_retired();
+    }
+    let metrics = service.shutdown().unwrap();
+    assert_eq!(metrics.graph_swaps, 128);
+    assert_eq!(metrics.graphs_retired, 129);
 }
 
 #[test]

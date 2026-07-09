@@ -8,7 +8,10 @@ use thiserror::Error;
 
 use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
-use crate::{CompiledGraph, PluginHealthSnapshot, RtCallback, TransportControl};
+use crate::{
+    CompiledGraph, DeadlineWorkerPool, PluginHealthSnapshot, RtCallback, TransportControl,
+    WorkerPoolConfig,
+};
 use float_core::InstanceId;
 
 /// Runtime graph retirement and callback counters.
@@ -215,6 +218,26 @@ impl PlaybackRuntime {
             transport: Arc::clone(&self.rt_transport),
             events,
             processed_blocks: 0,
+            worker_pool: None,
+        })
+    }
+
+    /// Moves the single RT processor into an audio backend callback with an opt-in worker pool.
+    pub fn take_rt_processor_with_worker_pool(
+        &mut self,
+        config: WorkerPoolConfig,
+    ) -> Option<RtProcessor> {
+        self.event_receiver.take().map(|events| {
+            let current = Arc::clone(&self.graph.current);
+            let worker_pool = DeadlineWorkerPool::new(Arc::clone(&current), config);
+            RtProcessor {
+                current,
+                active_graph: None,
+                transport: Arc::clone(&self.rt_transport),
+                events,
+                processed_blocks: 0,
+                worker_pool,
+            }
         })
     }
 
@@ -282,6 +305,7 @@ pub struct RtProcessor {
     transport: Arc<TransportState>,
     events: RtEventReceiver,
     processed_blocks: u64,
+    worker_pool: Option<DeadlineWorkerPool>,
 }
 
 impl RtProcessor {
@@ -311,10 +335,16 @@ impl RtProcessor {
         } else {
             drop(published);
         }
-        self.active_graph
+        let active = self
+            .active_graph
             .as_ref()
-            .expect("active graph was just installed")
-            .render_block(position, output, &mut self.events);
+            .expect("active graph was just installed");
+        let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
+            self.events.peek().is_none() && pool.try_render(active, position, output)
+        });
+        if !rendered_by_workers {
+            active.render_block(position, output, &mut self.events);
+        }
         let frames = (output.len() / 2) as u64;
         self.transport.advance_to(position.saturating_add(frames));
         self.processed_blocks = self.processed_blocks.saturating_add(1);
@@ -323,6 +353,27 @@ impl RtProcessor {
     /// Returns the number of callbacks processed while transport was playing.
     pub const fn processed_blocks(&self) -> u64 {
         self.processed_blocks
+    }
+
+    /// Returns worker-pool deadline misses observed by this RT processor.
+    pub fn xrun_count(&self) -> u64 {
+        self.worker_pool
+            .as_ref()
+            .map_or(0, DeadlineWorkerPool::xrun_count)
+    }
+
+    #[doc(hidden)]
+    pub fn set_worker_pool_deadline_spin_limit_for_test(&mut self, limit: usize) {
+        if let Some(pool) = &mut self.worker_pool {
+            pool.set_deadline_spin_limit_for_test(limit);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn force_next_worker_pool_miss_for_test(&mut self) {
+        if let Some(pool) = &mut self.worker_pool {
+            pool.force_next_miss_for_test();
+        }
     }
 
     /// Converts this processor into the backend-neutral callback type.

@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::{
     BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia, PlaybackRuntime,
     PluginHealthSnapshot, RtEventSender, RtProcessor, RuntimeMetrics, RuntimeShutdownError,
-    TransportControl,
+    TransportControl, WorkerPoolConfig,
 };
 
 /// One stereo offline render produced by the normal graph compiler and processor.
@@ -273,6 +273,14 @@ impl EngineService {
     /// Detaches the one RT processor that an output backend callback owns.
     pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
         self.runtime.take_rt_processor()
+    }
+
+    /// Detaches the one RT processor with an opt-in deadline-aware worker pool.
+    pub fn take_rt_processor_with_worker_pool(
+        &mut self,
+        config: WorkerPoolConfig,
+    ) -> Option<RtProcessor> {
+        self.runtime.take_rt_processor_with_worker_pool(config)
     }
 
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
