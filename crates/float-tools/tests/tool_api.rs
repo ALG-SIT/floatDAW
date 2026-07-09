@@ -816,6 +816,7 @@ fn fx_chain_proposal_is_drafted_and_compared_with_numeric_delta() {
                 end_sample: 2_048,
             },
             intent_ref: None,
+            use_model: false,
         })
         .unwrap();
 
@@ -1065,4 +1066,87 @@ fn test_intent_vector_estimation_injection_boundary() {
 
     let capabilities = api.get_capabilities().unwrap();
     assert_eq!(capabilities.permission_level, PermissionLevel::ExecuteSafe);
+}
+
+#[test]
+fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
+    let worker = worker_binary_from_target_dir();
+    let onnx_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../training/out/smoke/audio_to_parameters.onnx");
+
+    if !onnx_path.exists() {
+        let _ = std::process::Command::new("python3")
+            .arg("training/smoke.py")
+            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .status();
+    }
+
+    // 1. Degrade test
+    {
+        let (track, api) =
+            audio_project_and_api(PermissionLevel::ProposeOnly, "session-degrade-test");
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        let result = api
+            .propose_fx_chain(FxChainProposal {
+                batch: Batch::new(
+                    "Fallback Proposal",
+                    vec![Command::InsertEffect(InsertEffect {
+                        track,
+                        instance,
+                        plugin_id: "builtin:float.eq".to_owned(),
+                        at: 0,
+                    })],
+                ),
+                preview_range: SampleRange {
+                    start_sample: 0,
+                    end_sample: 1024,
+                },
+                intent_ref: None,
+                use_model: true,
+            })
+            .unwrap();
+
+        assert_eq!(result.proposal.diff.changes().len(), 1);
+    }
+
+    // 2. Model integration and inference test
+    if worker.exists() && onnx_path.exists() {
+        let (_track, api) =
+            audio_project_and_api(PermissionLevel::ProposeOnly, "session-model-inference-test");
+        let dummy_emb_model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../float-ml/tests/fixtures/tiny_embedding.onnx");
+        let api = api.with_embedding_worker(
+            float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(worker)),
+            float_ml::EmbeddingModelSpec {
+                model_id: "dummy".to_owned(),
+                model_version: "test".to_owned(),
+                model_path: dummy_emb_model,
+            },
+        );
+        let api = api.with_param_model(float_ml::ParamModelSpec {
+            model_id: "audio-to-parameters".to_owned(),
+            model_version: "env".to_owned(),
+            model_path: onnx_path,
+        });
+
+        let result = api
+            .propose_fx_chain(FxChainProposal {
+                batch: Batch::new("Model-based Proposal", Vec::new()),
+                preview_range: SampleRange {
+                    start_sample: 0,
+                    end_sample: 1024,
+                },
+                intent_ref: None,
+                use_model: true,
+            })
+            .unwrap();
+
+        assert!(result.proposal.diff.changes().len() > 1);
+        assert!(result.comparison.delta.band_energy_db.is_some());
+
+        // 3. §2.4 boundary check: no internal model output exposed in diff
+        let diff_json = serde_json::to_string(&result.proposal.diff).unwrap();
+        assert!(!diff_json.contains("parameters"));
+        assert!(!diff_json.contains("vector"));
+    }
 }

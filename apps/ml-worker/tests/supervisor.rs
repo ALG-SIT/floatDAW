@@ -303,3 +303,36 @@ fn delayed_worker_response_times_out_and_host_degrades() {
     assert_eq!(supervisor.health(), WorkerHealth::Crashed);
     assert_eq!(supervisor.echo("recovered").unwrap(), "recovered");
 }
+
+#[test]
+fn param_inference_job_round_trips_over_ipc() {
+    let onnx_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../training/out/smoke/audio_to_parameters.onnx");
+    if !onnx_path.exists() {
+        let _ = std::process::Command::new("python3")
+            .arg("training/smoke.py")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .status();
+    }
+    if !onnx_path.exists() {
+        println!("Skipping param_inference_job_round_trips_over_ipc because ONNX model is missing");
+        return;
+    }
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let job = float_ml::ParamInferenceJob {
+        model: float_ml::ParamModelSpec {
+            model_id: "audio-to-parameters".to_owned(),
+            model_version: "1".to_owned(),
+            model_path: onnx_path,
+        },
+        features: vec![0.0; 18],
+    };
+    let output = supervisor.param_inference(job).unwrap();
+    assert_eq!(output.model_id, "audio-to-parameters");
+    assert_eq!(output.model_version, "1");
+    assert_eq!(output.parameters.len(), 5);
+    for val in &output.parameters {
+        assert!(val.is_finite());
+    }
+}

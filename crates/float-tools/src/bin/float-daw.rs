@@ -79,13 +79,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("FLOAT_EMBEDDING_MODEL"),
     ) {
         api = api.with_embedding_worker(
-            float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(worker)),
+            float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
             float_ml::EmbeddingModelSpec {
                 model_id: "tool-api-embedding".to_owned(),
                 model_version: "env".to_owned(),
                 model_path: model.into(),
             },
         );
+        if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
+            api = api.with_param_model(float_ml::ParamModelSpec {
+                model_id: "audio-to-parameters".to_owned(),
+                model_version: "env".to_owned(),
+                model_path: param_model.into(),
+            });
+        }
     }
     let api = Arc::new(api);
     let backend: Arc<dyn ToolApiBackend> = api;

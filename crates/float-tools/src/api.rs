@@ -10,8 +10,8 @@ use float_core::{
     Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
     CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
     IntentScope, PermissionClass, PermissionLevel, PreferenceAction, Project, ProjectRevision,
-    SetEffectEnabled, SetEffectParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp,
-    TrackId, TrackKind, command_capability,
+    SetClipGain, SetEffectEnabled, SetEffectParam, SetTrackParam, StructuredDiff, TempoSegment,
+    TimeSignature, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary, EmbeddingSummary};
 use float_engine::{
@@ -319,6 +319,7 @@ pub struct ToolApi {
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
     semantic: Option<Arc<SemanticRuntime>>,
+    param_model: Option<float_ml::ParamModelSpec>,
     preference_embeddings: Arc<Mutex<HashMap<(float_core::CreativeIntentId, i64), Vec<f32>>>>,
     estimated_vectors: Arc<Mutex<HashMap<String, Vec<f32>>>>,
 }
@@ -355,6 +356,7 @@ impl ToolApi {
             drafts,
             persistence,
             semantic: None,
+            param_model: None,
             preference_embeddings: Arc::new(Mutex::new(HashMap::new())),
             estimated_vectors: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -370,6 +372,12 @@ impl ToolApi {
             supervisor: Mutex::new(supervisor),
             model,
         }));
+        self
+    }
+
+    /// Attaches the parameter inference model spec.
+    pub fn with_param_model(mut self, model: float_ml::ParamModelSpec) -> Self {
+        self.param_model = Some(model);
         self
     }
 
@@ -1053,23 +1061,205 @@ impl ToolApi {
     }
 
     /// Creates a ProposeOnly Fx draft and returns its numeric before/after preview delta.
+    #[allow(clippy::collapsible_if, clippy::clone_on_copy)]
     pub fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
-        for command in &request.batch.commands {
+        let mut batch = request.batch.clone();
+        let snapshot = self.snapshot()?;
+
+        let mut target_track_id = None;
+        for command in &batch.commands {
+            match command {
+                Command::InsertEffect(ins) => {
+                    target_track_id = Some(ins.track);
+                    break;
+                }
+                Command::SetEffectParam(param) => {
+                    // Try to find the track containing this instance
+                    for track in snapshot.project().tracks() {
+                        if track.chain().iter().any(|fx| fx.id() == param.instance) {
+                            target_track_id = Some(track.id());
+                            break;
+                        }
+                    }
+                    if target_track_id.is_some() {
+                        break;
+                    }
+                }
+                Command::SetEffectEnabled(enabled) => {
+                    for track in snapshot.project().tracks() {
+                        if track.chain().iter().any(|fx| fx.id() == enabled.instance) {
+                            target_track_id = Some(track.id());
+                            break;
+                        }
+                    }
+                    if target_track_id.is_some() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let target_track_id = target_track_id
+            .or_else(|| {
+                if let Some(intent_id) = request.intent_ref {
+                    if let Some(intent) = snapshot.project().creative_intent(intent_id) {
+                        match intent.scope() {
+                            IntentScope::Track { track } => Some(track.clone()),
+                            IntentScope::Section { track, .. } => track.clone(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .or_else(|| snapshot.project().tracks().first().map(|t| t.id()));
+
+        if request.use_model {
+            if let (Some(semantic), Some(param_model)) = (&self.semantic, &self.param_model) {
+                if let Some(track_id) = target_track_id {
+                    if let Ok(render) = self.service.render_current(
+                        request.preview_range.start_sample,
+                        request.preview_range.end_sample,
+                    ) {
+                        let analysis = float_dsp::analyze_interleaved(
+                            &render.samples,
+                            2,
+                            render.sample_rate,
+                            AnalysisKind::Full,
+                        );
+                        let features = extract_model_features(&analysis);
+                        if let Ok(mut supervisor) = semantic.supervisor.lock() {
+                            let job = float_ml::ParamInferenceJob {
+                                model: param_model.clone(),
+                                features,
+                            };
+                            if let Ok(output) = supervisor.param_inference(job) {
+                                if output.parameters.len() == 5 {
+                                    let clip_gain_db = output.parameters[0] as f64;
+                                    let track_volume_db = output.parameters[1] as f64;
+                                    let track_pan = output.parameters[2] as f64;
+                                    let eq_low_gain_db = output.parameters[3] as f64;
+                                    let eq_mid_gain_db = output.parameters[4] as f64;
+
+                                    let mut new_commands = Vec::new();
+                                    let mut eq_instance_id = None;
+
+                                    if let Some(track) = snapshot.project().track(track_id) {
+                                        for effect in track.chain() {
+                                            if effect.plugin_id().backend
+                                                == float_core::PluginBackendKind::BuiltIn
+                                                && effect.plugin_id().id == "float.eq"
+                                            {
+                                                eq_instance_id = Some(effect.id());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if eq_instance_id.is_none() {
+                                        for command in &batch.commands {
+                                            if let Command::InsertEffect(ins) = command {
+                                                if ins.track == track_id
+                                                    && ins.plugin_id == "builtin:float.eq"
+                                                {
+                                                    eq_instance_id = Some(ins.instance);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let eq_instance = match eq_instance_id {
+                                        Some(id) => id,
+                                        None => {
+                                            let new_id =
+                                                float_core::InstanceId::from_uuid(Uuid::new_v4());
+                                            new_commands.push(Command::InsertEffect(
+                                                InsertEffect {
+                                                    track: track_id,
+                                                    instance: new_id,
+                                                    plugin_id: "builtin:float.eq".to_owned(),
+                                                    at: 0,
+                                                },
+                                            ));
+                                            new_id
+                                        }
+                                    };
+
+                                    if let Ok(vol_db) = Db::new(track_volume_db.clamp(-120.0, 12.0))
+                                    {
+                                        new_commands.push(Command::SetTrackParam(SetTrackParam {
+                                            track: track_id,
+                                            value: TrackParam::Volume(vol_db),
+                                        }));
+                                    }
+
+                                    if let Ok(pan_val) =
+                                        float_core::Pan::new(track_pan.clamp(-1.0, 1.0))
+                                    {
+                                        new_commands.push(Command::SetTrackParam(SetTrackParam {
+                                            track: track_id,
+                                            value: TrackParam::Pan(pan_val),
+                                        }));
+                                    }
+
+                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
+                                        instance: eq_instance,
+                                        param_id: "low_gain_db".to_owned(),
+                                        value: eq_low_gain_db.clamp(-18.0, 18.0),
+                                    }));
+
+                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
+                                        instance: eq_instance,
+                                        param_id: "mid_gain_db".to_owned(),
+                                        value: eq_mid_gain_db.clamp(-18.0, 18.0),
+                                    }));
+
+                                    if let Some(track) = snapshot.project().track(track_id) {
+                                        if let Some(clip) = track.clips().first() {
+                                            if let Ok(gain_db) =
+                                                Db::new(clip_gain_db.clamp(-120.0, 24.0))
+                                            {
+                                                new_commands.push(Command::SetClipGain(
+                                                    SetClipGain {
+                                                        clip: clip.id,
+                                                        gain: gain_db,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    batch.commands = new_commands;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for command in &batch.commands {
             match command {
                 Command::InsertEffect(InsertEffect { .. })
                 | Command::SetEffectParam(SetEffectParam { .. })
-                | Command::SetEffectEnabled(SetEffectEnabled { .. }) => {}
+                | Command::SetEffectEnabled(SetEffectEnabled { .. })
+                | Command::SetTrackParam(SetTrackParam { .. })
+                | Command::SetClipGain(SetClipGain { .. }) => {}
                 _ => {
                     return Err(ToolError::new(
                         ToolErrorCode::Validation,
-                        "Fx proposals may contain only effect-chain commands.",
+                        "Fx proposals may contain only effect-chain, track mixing, or clip gain commands.",
                     )
                     .with_detail("command_kind", json!(command.kind())));
                 }
             }
         }
         let intent_ref = request.intent_ref;
-        let proposal = self.propose_commands(request.batch, intent_ref)?;
+        let proposal = self.propose_commands(batch, intent_ref)?;
         let comparison = self.compare_preview(proposal.draft_id, request.preview_range)?;
         Ok(FxProposalResult {
             proposal,
@@ -2209,6 +2399,9 @@ pub struct FxChainProposal {
     /// Associated creative intent reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_ref: Option<float_core::CreativeIntentId>,
+    /// Whether to refine/populate parameters using the audio-to-parameter model.
+    #[serde(default)]
+    pub use_model: bool,
 }
 
 /// Fx proposal result with structured diff and measured preview delta.
@@ -3039,6 +3232,90 @@ fn map_command_error(error: CommandError) -> ToolError {
         .with_detail("reason", json!(error.to_string()))
         .with_hint("Inspect identifiers and the command schema, then correct the batch."),
     }
+}
+
+fn extract_model_features(analysis: &float_dsp::AnalysisSummary) -> Vec<f32> {
+    let sample_rate = analysis.sample_rate as f32;
+    let frames = analysis.frames as f32;
+    let generator_frequency = 0.0_f32;
+
+    let (integrated_lufs, max_short_term_lufs, true_peak_dbtp) =
+        if let Some(loudness) = &analysis.loudness {
+            let integrated = loudness.integrated_lufs.unwrap_or(-120.0) as f32;
+            let max_short = loudness.max_short_term_lufs.unwrap_or(integrated as f64) as f32;
+            let peak = loudness.true_peak_dbtp as f32;
+            let integrated = if integrated.is_finite() {
+                integrated
+            } else {
+                -120.0
+            };
+            let max_short = if max_short.is_finite() {
+                max_short
+            } else {
+                integrated
+            };
+            let peak = if peak.is_finite() { peak } else { -120.0 };
+            (integrated, max_short, peak)
+        } else {
+            (-120.0, -120.0, -120.0)
+        };
+
+    let (low, low_mid, mid, high_mid, high, centroid, crest) =
+        if let Some(spectrum) = &analysis.spectrum {
+            let low = spectrum.bands.low_db as f32;
+            let low_mid = spectrum.bands.low_mid_db as f32;
+            let mid = spectrum.bands.mid_db as f32;
+            let high_mid = spectrum.bands.high_mid_db as f32;
+            let high = spectrum.bands.high_db as f32;
+            let centroid = spectrum.centroid_hz as f32;
+            let crest = spectrum.crest_factor_db as f32;
+
+            (
+                if low.is_finite() { low } else { -120.0 },
+                if low_mid.is_finite() { low_mid } else { -120.0 },
+                if mid.is_finite() { mid } else { -120.0 },
+                if high_mid.is_finite() {
+                    high_mid
+                } else {
+                    -120.0
+                },
+                if high.is_finite() { high } else { -120.0 },
+                if centroid.is_finite() { centroid } else { 0.0 },
+                if crest.is_finite() { crest } else { 0.0 },
+            )
+        } else {
+            (-120.0, -120.0, -120.0, -120.0, -120.0, 0.0, 0.0)
+        };
+
+    let (silence_count, clipping_count) = if let Some(diagnostics) = &analysis.diagnostics {
+        (
+            diagnostics.silence.len() as f32,
+            diagnostics.clipping.len() as f32,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    vec![
+        sample_rate,
+        frames,
+        generator_frequency,
+        analysis.sample_rate as f32,
+        analysis.channels as f32,
+        analysis.frames as f32,
+        integrated_lufs,
+        max_short_term_lufs,
+        true_peak_dbtp,
+        low,
+        low_mid,
+        mid,
+        high_mid,
+        high,
+        centroid,
+        crest,
+        silence_count,
+        clipping_count,
+    ]
 }
 
 #[cfg(test)]

@@ -77,6 +77,39 @@ pub enum EpDetectionMode {
     StaticDeclaration,
 }
 
+/// Model identity and path used by a parameter inference job.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ParamModelSpec {
+    /// Stable model family identifier, for example `audio-to-parameters`.
+    pub model_id: String,
+    /// Model version.
+    pub model_version: String,
+    /// ONNX model path used by the worker process.
+    pub model_path: PathBuf,
+}
+
+/// Input payload for a parameter inference job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamInferenceJob {
+    /// ONNX model identity and location.
+    pub model: ParamModelSpec,
+    /// Measured input features (length must be 18 as per ONNX contract).
+    pub features: Vec<f32>,
+}
+
+/// Parameter inference output returned to non-RT callers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamInferenceOutput {
+    /// Fx parameters predicted by the model.
+    pub parameters: Vec<f32>,
+    /// Model identifier used for the inference.
+    pub model_id: String,
+    /// Model version used for the inference.
+    pub model_version: String,
+    /// Execution provider that produced this output.
+    pub ep_id: String,
+}
+
 /// Model identity and path used by an embedding inference job.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingModelSpec {
@@ -314,6 +347,13 @@ pub enum WorkerRequest {
         /// Correlation id.
         id: u64,
     },
+    /// Run parameter inference.
+    ParamInference {
+        /// Correlation id.
+        id: u64,
+        /// Parameter inference job.
+        job: ParamInferenceJob,
+    },
 }
 
 /// Responses sent from worker to host.
@@ -376,6 +416,13 @@ pub enum WorkerResponse {
         id: u64,
         /// Number of worker-side embedding computations.
         count: u64,
+    },
+    /// Parameter inference response.
+    ParamInference {
+        /// Correlation id.
+        id: u64,
+        /// Parameter inference output.
+        output: ParamInferenceOutput,
     },
 }
 
@@ -569,6 +616,25 @@ impl MlWorkerSupervisor {
             WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
             other => Err(MlError::Protocol(format!(
                 "unexpected embedding response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs parameter inference in the worker process.
+    pub fn param_inference(
+        &mut self,
+        job: ParamInferenceJob,
+    ) -> Result<ParamInferenceOutput, MlError> {
+        self.ensure_running()?;
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::ParamInference { id, job })? {
+            WorkerResponse::ParamInference {
+                id: response_id,
+                output,
+            } if response_id == id => Ok(output),
+            WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
+            other => Err(MlError::Protocol(format!(
+                "unexpected param inference response: {other:?}"
             ))),
         }
     }
