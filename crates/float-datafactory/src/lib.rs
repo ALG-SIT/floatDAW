@@ -6,6 +6,7 @@
 //! Provides sampling of command batches, offline rendering via float-engine,
 //! analysis of audio results, and JSONL persistence.
 
+pub mod dataset;
 pub mod persistence;
 pub mod pipeline;
 pub mod sampler;
