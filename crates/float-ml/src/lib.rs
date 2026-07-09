@@ -6,6 +6,7 @@
 
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -62,6 +63,8 @@ pub struct WorkerCapabilities {
     pub planned_provider_order: Vec<String>,
     /// Whether EP probing was performed dynamically.
     pub ep_detection: EpDetectionMode,
+    /// Execution provider selected by the runtime probe for first-choice sessions.
+    pub selected_execution_provider: Option<String>,
 }
 
 /// How worker capabilities were determined.
@@ -74,8 +77,89 @@ pub enum EpDetectionMode {
     StaticDeclaration,
 }
 
+/// Model identity and path used by an embedding inference job.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EmbeddingModelSpec {
+    /// Stable model family identifier, for example `fixture-mean-pool`.
+    pub model_id: String,
+    /// Model version included in content-addressed cache keys.
+    pub model_version: String,
+    /// ONNX model path used by the worker process.
+    pub model_path: PathBuf,
+}
+
+/// Input payload for an embedding inference job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EmbeddingInput {
+    /// Interleaved PCM samples supplied directly over IPC.
+    Pcm {
+        /// Interleaved floating point samples.
+        samples: Vec<f32>,
+        /// Sample rate in Hz.
+        sample_rate_hz: u32,
+        /// Channel count.
+        channels: u16,
+        /// Content hash of the proxy/audio content chosen by the caller.
+        proxy_hash: String,
+    },
+    /// Worker-readable wav/proxy file path.
+    WavPath {
+        /// Path to a wav/proxy file.
+        path: PathBuf,
+        /// Content hash of the proxy/audio content chosen by the caller.
+        proxy_hash: String,
+    },
+}
+
+impl EmbeddingInput {
+    /// Returns the proxy hash that participates in the embedding cache key.
+    pub fn proxy_hash(&self) -> &str {
+        match self {
+            Self::Pcm { proxy_hash, .. } | Self::WavPath { proxy_hash, .. } => proxy_hash,
+        }
+    }
+}
+
+/// Complete embedding inference request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingJob {
+    /// ONNX model identity and location.
+    pub model: EmbeddingModelSpec,
+    /// Audio/proxy input.
+    pub input: EmbeddingInput,
+}
+
+/// Embedding vector returned to non-RT callers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingOutput {
+    /// Embedding values produced by ONNX Runtime.
+    pub vector: Vec<f32>,
+    /// Model identifier used for the inference.
+    pub model_id: String,
+    /// Model version used for the inference.
+    pub model_version: String,
+    /// Execution provider that produced this output.
+    pub ep_id: String,
+    /// Content-addressed cache key for this output.
+    pub cache_key: String,
+    /// Whether this response came from the supervisor cache.
+    pub cache_hit: bool,
+}
+
+/// Cache observability for tests and reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingCacheStats {
+    /// Number of cache entries retained by the supervisor.
+    pub entries: usize,
+    /// Number of embedding requests served from cache.
+    pub hits: u64,
+    /// Number of embedding requests that missed cache and reached the worker.
+    pub misses: u64,
+}
+
 /// Requests sent from host to worker.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerRequest {
     /// Capability handshake.
@@ -112,10 +196,22 @@ pub enum WorkerRequest {
         /// Delay duration in milliseconds.
         millis: u64,
     },
+    /// Run embedding inference. This is non-RT, asynchronous host-side work.
+    Embed {
+        /// Correlation id.
+        id: u64,
+        /// Embedding inference job.
+        job: EmbeddingJob,
+    },
+    /// Test-only embedding invocation counter.
+    DebugEmbeddingInvocationCount {
+        /// Correlation id.
+        id: u64,
+    },
 }
 
 /// Responses sent from worker to host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerResponse {
     /// Capability handshake response.
@@ -146,6 +242,20 @@ pub enum WorkerResponse {
         id: Option<u64>,
         /// Worker-side message.
         message: String,
+    },
+    /// Embedding inference response.
+    Embedding {
+        /// Correlation id.
+        id: u64,
+        /// Embedding vector.
+        output: EmbeddingOutput,
+    },
+    /// Test-only embedding invocation counter response.
+    DebugEmbeddingInvocationCount {
+        /// Correlation id.
+        id: u64,
+        /// Number of worker-side embedding computations.
+        count: u64,
     },
 }
 
@@ -198,6 +308,8 @@ pub struct SupervisorConfig {
     pub shutdown_timeout: Duration,
     /// Restart policy.
     pub restart_policy: RestartPolicy,
+    /// Environment variables passed to the child process.
+    pub environment: Vec<(String, String)>,
 }
 
 impl SupervisorConfig {
@@ -208,6 +320,7 @@ impl SupervisorConfig {
             request_timeout: Duration::from_secs(2),
             shutdown_timeout: Duration::from_millis(500),
             restart_policy: RestartPolicy::default(),
+            environment: Vec::new(),
         }
     }
 }
@@ -220,6 +333,10 @@ pub struct MlWorkerSupervisor {
     start_count: usize,
     last_capabilities: Option<WorkerCapabilities>,
     next_id: u64,
+    embedding_cache: HashMap<String, EmbeddingOutput>,
+    embedding_ep_by_model: HashMap<String, String>,
+    embedding_cache_hits: u64,
+    embedding_cache_misses: u64,
 }
 
 impl MlWorkerSupervisor {
@@ -232,6 +349,10 @@ impl MlWorkerSupervisor {
             start_count: 0,
             last_capabilities: None,
             next_id: 1,
+            embedding_cache: HashMap::new(),
+            embedding_ep_by_model: HashMap::new(),
+            embedding_cache_hits: 0,
+            embedding_cache_misses: 0,
         }
     }
 
@@ -286,6 +407,61 @@ impl MlWorkerSupervisor {
         }
     }
 
+    /// Runs or retrieves a non-RT embedding inference result.
+    ///
+    /// The cache key is content-addressed as BLAKE3 over
+    /// `proxy_hash + model_id + model_version + ep_id`. Embeddings live in the
+    /// intentional non-deterministic ML domain: accelerator math and ORT kernels
+    /// may differ by EP or version, so cache hits avoid recomputation but do not
+    /// make bit identity a product contract.
+    pub fn embed(&mut self, job: EmbeddingJob) -> Result<EmbeddingOutput, MlError> {
+        self.ensure_running()?;
+        let ep_id = self.known_embedding_ep(&job);
+        let cache_key = embedding_cache_key(
+            job.input.proxy_hash(),
+            &job.model.model_id,
+            &job.model.model_version,
+            &ep_id,
+        );
+        if let Some(output) = self.embedding_cache.get(&cache_key) {
+            self.embedding_cache_hits = self.embedding_cache_hits.saturating_add(1);
+            let mut output = output.clone();
+            output.cache_hit = true;
+            return Ok(output);
+        }
+
+        self.embedding_cache_misses = self.embedding_cache_misses.saturating_add(1);
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::Embed {
+            id,
+            job: job.clone(),
+        })? {
+            WorkerResponse::Embedding {
+                id: response_id,
+                output,
+            } if response_id == id => {
+                self.embedding_ep_by_model
+                    .insert(embedding_model_cache_id(&job.model), output.ep_id.clone());
+                self.embedding_cache
+                    .insert(output.cache_key.clone(), output.clone());
+                Ok(output)
+            }
+            WorkerResponse::Error { message, .. } => Err(MlError::Protocol(message)),
+            other => Err(MlError::Protocol(format!(
+                "unexpected embedding response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns embedding cache counters.
+    pub fn embedding_cache_stats(&self) -> EmbeddingCacheStats {
+        EmbeddingCacheStats {
+            entries: self.embedding_cache.len(),
+            hits: self.embedding_cache_hits,
+            misses: self.embedding_cache_misses,
+        }
+    }
+
     /// Injects a crash command for supervisor tests.
     pub fn debug_crash_for_test(&mut self) -> Result<(), MlError> {
         let id = self.next_request_id();
@@ -308,6 +484,20 @@ impl MlWorkerSupervisor {
                 "unexpected debug sleep response: {other:?}"
             ))),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Reads the worker-side embedding invocation counter for tests.
+    pub fn debug_embedding_invocation_count_for_test(&mut self) -> Result<u64, MlError> {
+        let id = self.next_request_id();
+        match self.request(WorkerRequest::DebugEmbeddingInvocationCount { id })? {
+            WorkerResponse::DebugEmbeddingInvocationCount {
+                id: response_id,
+                count,
+            } if response_id == id => Ok(count),
+            other => Err(MlError::Protocol(format!(
+                "unexpected embedding invocation count response: {other:?}"
+            ))),
         }
     }
 
@@ -387,7 +577,7 @@ impl MlWorkerSupervisor {
             std::thread::sleep(self.config.restart_policy.backoff);
         }
         self.start_count += 1;
-        let mut session = ChildSession::spawn(&self.config.executable)?;
+        let mut session = ChildSession::spawn(&self.config.executable, &self.config.environment)?;
         write_frame(
             &mut session.stdin,
             &WorkerRequest::Handshake {
@@ -449,6 +639,18 @@ impl MlWorkerSupervisor {
         self.next_id = self.next_id.saturating_add(1);
         id
     }
+
+    fn known_embedding_ep(&self, job: &EmbeddingJob) -> String {
+        self.embedding_ep_by_model
+            .get(&embedding_model_cache_id(&job.model))
+            .cloned()
+            .or_else(|| {
+                self.last_capabilities
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.selected_execution_provider.clone())
+            })
+            .unwrap_or_else(|| "CPU".to_owned())
+    }
 }
 
 impl Drop for MlWorkerSupervisor {
@@ -465,12 +667,16 @@ struct ChildSession {
 }
 
 impl ChildSession {
-    fn spawn(executable: &Path) -> Result<Self, MlError> {
-        let mut child = Command::new(executable)
+    fn spawn(executable: &Path, environment: &[(String, String)]) -> Result<Self, MlError> {
+        let mut command = Command::new(executable);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+        let mut child = command.spawn()?;
         let stdin = child
             .stdin
             .take()
@@ -502,6 +708,30 @@ impl ChildSession {
             reader,
         })
     }
+}
+
+/// Computes the content-addressed embedding cache key.
+pub fn embedding_cache_key(
+    proxy_hash: &str,
+    model_id: &str,
+    model_version: &str,
+    ep_id: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in [proxy_hash, model_id, model_version, ep_id] {
+        hasher.update(part.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn embedding_model_cache_id(model: &EmbeddingModelSpec) -> String {
+    format!(
+        "{}\0{}\0{}",
+        model.model_id,
+        model.model_version,
+        model.model_path.display()
+    )
 }
 
 /// Writes one length-prefixed JSON frame.
@@ -564,6 +794,7 @@ pub fn static_capabilities(worker_version: impl Into<String>) -> WorkerCapabilit
         }
         _ => providers.push(cpu_provider()),
     }
+    let selected_execution_provider = providers.last().map(|provider| provider.name.clone());
     WorkerCapabilities {
         worker_version: worker_version.into(),
         protocol_version: IPC_PROTOCOL_VERSION,
@@ -574,6 +805,7 @@ pub fn static_capabilities(worker_version: impl Into<String>) -> WorkerCapabilit
             .collect(),
         execution_providers: providers,
         ep_detection: EpDetectionMode::StaticDeclaration,
+        selected_execution_provider,
     }
 }
 
