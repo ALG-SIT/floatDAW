@@ -8,7 +8,9 @@ mod peaks;
 mod streaming;
 mod verify;
 
-pub use peaks::{PEAK_BASE_BIN, PEAKS_CACHE_DIR, PeakPyramid, peaks_cache_path};
+pub use peaks::{
+    PEAK_BASE_BIN, PEAKS_CACHE_DIR, PeakPyramid, load_or_rebuild_peak_pyramid, peaks_cache_path,
+};
 pub use streaming::StreamingProxy;
 pub use verify::{
     MediaIssue, MissingFileResolution, load_playback_buffer, resolve_media_ref,

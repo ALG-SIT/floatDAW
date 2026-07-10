@@ -40,6 +40,7 @@ interface Props {
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
+interface PeakQueryResponse { data: number[]; start_frame: number; end_frame: number; clamped: boolean }
 type DragKind = "move" | "trim-start" | "trim-end";
 interface DragState {
   kind: DragKind;
@@ -126,16 +127,20 @@ export default function Timeline(props: Props) {
         if (cached && cached.startFrame === sourceStart && cached.endFrame === sourceEnd
           && cached.bins >= bins) continue;
         pendingPeaksRef.current.add(clip.clip_id);
-        void invoke<ArrayBuffer>("query_peaks", {
+        void invoke<PeakQueryResponse>("query_peaks_with_coverage", {
           mediaId: clip.content.value.media_id, channel: 0,
           startFrame: sourceStart, endFrame: sourceEnd, bins,
-        }).then((buffer) => {
-          const data = new Float32Array(buffer);
+        }).then((response) => {
+          const data = Float32Array.from(response.data);
           if (data.length !== bins * 2) {
             console.warn("query_peaks returned an unexpected bin count", { requested: bins, returned: data.length / 2, sourceStart, sourceEnd });
             return;
           }
-          const peak: PeakData = { data, bins: data.length / 2, startFrame: sourceStart, endFrame: sourceEnd };
+          if (response.clamped) console.warn("query_peaks range was clamped", {
+            requested: [sourceStart, sourceEnd], covered: [response.start_frame, response.end_frame],
+          });
+          const peak: PeakData = { data, bins: data.length / 2,
+            startFrame: response.start_frame, endFrame: response.end_frame };
           peaksRef.current.set(clip.clip_id, peak);
           rendererRef.current?.updatePeaks(clip.clip_id, peak);
         }).finally(() => pendingPeaksRef.current.delete(clip.clip_id));

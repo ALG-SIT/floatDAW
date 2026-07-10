@@ -144,6 +144,7 @@ pub fn open_project_service_from_plan(
     let _ = float_persist::repair_history_log(project_dir);
 
     let mut playback_media = HashMap::new();
+    let mut peak_pyramids = HashMap::new();
     let sample_rate = project.meta().sample_rate();
     for asset in project.pool() {
         // v3 §10.2 Phase 1: a missing proxy no longer blocks the open; the silent
@@ -153,11 +154,23 @@ pub fn open_project_service_from_plan(
                 path: project_dir.join(asset.proxy_ref()),
                 source,
             })?;
+        let cache = float_media::peaks_cache_path(project_dir, asset.hash(), sample_rate);
+        let peaks =
+            float_media::load_or_rebuild_peak_pyramid(&cache, &buffer).map_err(|source| {
+                ProjectOpenError::Media {
+                    path: cache,
+                    source,
+                }
+            })?;
+        peak_pyramids.insert(asset.id(), peaks);
         playback_media.insert(asset.id(), buffer);
     }
 
     let bus = CommandBus::with_revision(project, revision);
-    let service = EngineService::new_with_project_dir(bus, playback_media, 256, project_dir)?;
+    let mut service = EngineService::new_with_project_dir(bus, playback_media, 256, project_dir)?;
+    for (media_id, peaks) in peak_pyramids {
+        service.install_peak_pyramid(media_id, peaks);
+    }
     let (service, rt) = EngineServiceThread::spawn(service)?;
     Ok((Arc::new(service), rt, decision))
 }

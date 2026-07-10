@@ -16,6 +16,8 @@
     "allow-resolve-missing-media",
     "allow-relink-missing-media",
     "allow-query-peaks",
+    "allow-query-peaks-with-coverage",
+    "allow-query-track-meters",
     "allow-transport-control",
     "allow-list-drafts",
     "allow-semantic-summary",

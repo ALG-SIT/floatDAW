@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use float_clap_host_adapter::{RetainedClapChain, RetainedClapSpec, RetainedParameterEvent};
 use float_core::{
@@ -453,13 +453,14 @@ impl GraphCompiler {
                             project.meta().tempo_map(),
                         )?;
                         clips.push(CompiledClip {
+                            id: clip.id,
                             timeline_start,
                             timeline_len,
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
                             channels: buffer.channels(),
-                            gain: db_to_gain(clip.gain.get()),
+                            gain_bits: AtomicU32::new(db_to_gain(clip.gain.get()).to_bits()),
                             fade_in,
                             fade_out,
                         });
@@ -496,10 +497,13 @@ impl GraphCompiler {
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
                 pan_bits: AtomicU64::new(track.pan().get().to_bits()),
+                current_gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
+                current_pan_bits: AtomicU64::new(track.pan().get().to_bits()),
+                mix_ramp_remaining: AtomicU32::new(0),
                 peak_left_bits: std::sync::atomic::AtomicU32::new(0),
                 peak_right_bits: std::sync::atomic::AtomicU32::new(0),
-                mute: track.mute(),
-                audible_by_solo: !any_solo || track.solo(),
+                mute: AtomicBool::new(track.mute()),
+                audible_by_solo: AtomicBool::new(!any_solo || track.solo()),
             });
         }
         let maximum_latency = tracks
@@ -558,6 +562,69 @@ impl CompiledGraph {
     /// Returns effects bypassed during degraded compilation.
     pub fn warnings(&self) -> &[GraphCompileWarning] {
         &self.warnings
+    }
+
+    /// Applies graph-shape-invariant project parameters through RT-safe atomics.
+    pub(crate) fn update_parameters(&self, project: &Project) -> bool {
+        if self.tracks.len() != project.tracks().len() {
+            return false;
+        }
+        let any_solo = project.tracks().iter().any(float_core::Track::solo);
+        for (compiled, track) in self.tracks.iter().zip(project.tracks()) {
+            if compiled.id != track.id() || compiled.clips.len() != track.clips().len() {
+                return false;
+            }
+            compiled
+                .gain_db_bits
+                .store(track.volume().get().to_bits(), Ordering::Release);
+            compiled
+                .pan_bits
+                .store(track.pan().get().to_bits(), Ordering::Release);
+            let mix_changed = track.volume().get()
+                != f64::from_bits(compiled.current_gain_db_bits.load(Ordering::Acquire))
+                || track.pan().get()
+                    != f64::from_bits(compiled.current_pan_bits.load(Ordering::Acquire));
+            compiled.mix_ramp_remaining.store(
+                if mix_changed {
+                    (compiled.sample_rate / 200).max(1)
+                } else {
+                    0
+                },
+                Ordering::Release,
+            );
+            compiled.mute.store(track.mute(), Ordering::Release);
+            compiled
+                .audible_by_solo
+                .store(!any_solo || track.solo(), Ordering::Release);
+            for (compiled_clip, clip) in compiled.clips.iter().zip(track.clips()) {
+                if compiled_clip.id != clip.id {
+                    return false;
+                }
+                compiled_clip
+                    .gain_bits
+                    .store(db_to_gain(clip.gain.get()).to_bits(), Ordering::Release);
+            }
+            for effect in track.chain() {
+                let Some(processor) = compiled
+                    .processors
+                    .iter()
+                    .find(|processor| processor.instance_id == effect.id())
+                else {
+                    continue;
+                };
+                for (parameter, value) in effect.params() {
+                    if !processor.set_parameter_rt(
+                        compiled.hosted_chain.as_ref(),
+                        parameter,
+                        *value,
+                        0,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Polls non-RT sandbox process state and returns health for UI/API surfacing.
@@ -938,15 +1005,18 @@ struct CompiledTrack {
     compensated_delay: std::sync::atomic::AtomicU32,
     gain_db_bits: AtomicU64,
     pan_bits: AtomicU64,
+    current_gain_db_bits: AtomicU64,
+    current_pan_bits: AtomicU64,
+    mix_ramp_remaining: AtomicU32,
     peak_left_bits: std::sync::atomic::AtomicU32,
     peak_right_bits: std::sync::atomic::AtomicU32,
-    mute: bool,
-    audible_by_solo: bool,
+    mute: AtomicBool,
+    audible_by_solo: AtomicBool,
 }
 
 impl CompiledTrack {
     fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
-        if self.mute || !self.audible_by_solo {
+        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             return;
         }
         let mut track_left = 0.0;
@@ -983,7 +1053,7 @@ impl CompiledTrack {
     }
 
     fn render_hosted_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
-        if self.mute || !self.audible_by_solo {
+        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             return;
         }
         let Some(chain) = &self.hosted_chain else {
@@ -1027,7 +1097,7 @@ impl CompiledTrack {
     }
 
     fn render_sandbox_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
-        if self.mute || !self.audible_by_solo {
+        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             return;
         }
         let Some(chain) = self.sandbox_gain_chain() else {
@@ -1057,14 +1127,31 @@ impl CompiledTrack {
     }
 
     fn apply_mix(&self, left: &mut f32, right: &mut f32) {
-        if self.mute || !self.audible_by_solo {
+        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             *left = 0.0;
             *right = 0.0;
             return;
         }
-        let gain_db = f64::from_bits(self.gain_db_bits.load(Ordering::Acquire));
+        let target_gain = f64::from_bits(self.gain_db_bits.load(Ordering::Acquire));
+        let target_pan = f64::from_bits(self.pan_bits.load(Ordering::Acquire));
+        let remaining = self.mix_ramp_remaining.load(Ordering::Acquire);
+        let (gain_db, pan) = if remaining == 0 {
+            (target_gain, target_pan)
+        } else {
+            let gain = f64::from_bits(self.current_gain_db_bits.load(Ordering::Relaxed));
+            let pan = f64::from_bits(self.current_pan_bits.load(Ordering::Relaxed));
+            let next_gain = gain + (target_gain - gain) / f64::from(remaining);
+            let next_pan = pan + (target_pan - pan) / f64::from(remaining);
+            self.current_gain_db_bits
+                .store(next_gain.to_bits(), Ordering::Relaxed);
+            self.current_pan_bits
+                .store(next_pan.to_bits(), Ordering::Relaxed);
+            self.mix_ramp_remaining
+                .store(remaining - 1, Ordering::Release);
+            (next_gain, next_pan)
+        };
         let gain = db_to_gain(gain_db);
-        let pan = f64::from_bits(self.pan_bits.load(Ordering::Acquire)) as f32;
+        let pan = pan as f32;
         let left_pan = if pan > 0.0 { 1.0 - pan } else { 1.0 };
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };
         *left = apply_gain(*left, gain * left_pan);
@@ -1304,13 +1391,14 @@ struct CompiledSend {
 }
 
 struct CompiledClip {
+    id: float_core::ClipId,
     timeline_start: i64,
     timeline_len: usize,
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
     channels: u16,
-    gain: f32,
+    gain_bits: AtomicU32,
     fade_in: Option<CompiledFade>,
     fade_out: Option<CompiledFade>,
 }
@@ -1368,7 +1456,7 @@ impl CompiledClip {
             self.buffer.sample_at(source_frame, 1)
         };
         let fade = self.fade_gain(relative);
-        let gain = self.gain * fade;
+        let gain = f32::from_bits(self.gain_bits.load(Ordering::Acquire)) * fade;
         *left += apply_gain(source_left, gain);
         *right += apply_gain(source_right, gain);
     }

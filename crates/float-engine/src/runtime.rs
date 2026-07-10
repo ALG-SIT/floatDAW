@@ -99,6 +99,10 @@ impl GraphRuntime {
         self.collect();
     }
 
+    fn update_parameters(&self, project: &float_core::Project) -> bool {
+        self.current.get().update_parameters(project)
+    }
+
     fn collect(&mut self) {
         self.collector
             .as_mut()
@@ -249,6 +253,11 @@ impl PlaybackRuntime {
     /// Publishes a Service-compiled graph and attempts deferred reclamation.
     pub fn publish(&mut self, graph: CompiledGraph) {
         self.graph.publish(graph);
+    }
+
+    /// Updates graph-shape-invariant parameters without replacing the active graph.
+    pub fn update_parameters(&self, project: &float_core::Project) -> bool {
+        self.graph.update_parameters(project)
     }
 
     /// Runs the Service-owned basedrop Collector and completes ready retire plans.

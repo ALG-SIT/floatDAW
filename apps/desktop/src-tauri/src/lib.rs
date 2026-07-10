@@ -102,6 +102,7 @@ pub fn run() {
             commands::resolve_missing_media,
             commands::relink_missing_media,
             commands::query_peaks,
+            commands::query_peaks_with_coverage,
             commands::query_track_meters,
             commands::transport_control,
             commands::list_drafts,

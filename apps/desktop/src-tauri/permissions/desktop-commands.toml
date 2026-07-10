@@ -46,6 +46,16 @@ description = "Allows the main editor to request binary waveform peak data for a
 commands.allow = ["query_peaks"]
 
 [[permission]]
+identifier = "allow-query-peaks-with-coverage"
+description = "Allows the main editor to request waveform peaks with explicit covered source bounds."
+commands.allow = ["query_peaks_with_coverage"]
+
+[[permission]]
+identifier = "allow-query-track-meters"
+description = "Allows the main editor to request RT-safe track meter snapshots."
+commands.allow = ["query_track_meters"]
+
+[[permission]]
 identifier = "allow-transport-control"
 description = "Allows the main editor to control runtime transport."
 commands.allow = ["transport_control"]

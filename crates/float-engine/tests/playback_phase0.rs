@@ -163,6 +163,68 @@ fn build_service(project: Project, media: PlaybackMedia) -> EngineService {
     EngineService::new(CommandBus::new(project), media, 64).unwrap()
 }
 
+#[test]
+fn track_param_commits_keep_playing_callbacks_continuous() {
+    let media = media_id(46_001);
+    let source = vec![0.25_f32; 64 * 102];
+    let track = audio_track(
+        46_001,
+        vec![audio_clip(46_001, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let mut service = build_service(
+        build_project(vec![track], &[media]),
+        media_map(&[(media, 1, &source)]),
+    );
+    let transport = service.transport();
+    let mut rt = service.take_rt_processor().unwrap();
+    transport.play();
+    let mut output = [0.0_f32; 128];
+    rt.process(&mut output);
+    let mut silent_callbacks = 0;
+    let mut silent_frames = 0;
+    for index in 0..100 {
+        let value = if index % 2 == 0 {
+            TrackParam::Volume(Db::new(-3.0).unwrap())
+        } else {
+            TrackParam::Pan(Pan::new(0.25).unwrap())
+        };
+        service
+            .apply_batch(
+                Batch::new(
+                    "continuous track parameter",
+                    vec![Command::SetTrackParam(SetTrackParam {
+                        track: track_id(46_001),
+                        value,
+                    })],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(index + 1),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+                ),
+            )
+            .unwrap();
+        output.fill(0.0);
+        rt.process(&mut output);
+        let callback_silent = output.iter().all(|sample| *sample == 0.0);
+        silent_callbacks += usize::from(callback_silent);
+        silent_frames += output
+            .chunks_exact(2)
+            .filter(|frame| frame[0] == 0.0 && frame[1] == 0.0)
+            .count();
+    }
+    let metrics = service.runtime_metrics();
+    eprintln!(
+        "param_callback_measurement commands=100 callbacks=100 silent_callbacks={silent_callbacks} silent_frames={silent_frames} xruns={} graph_swaps={}",
+        metrics.xrun_count, metrics.graph_swaps
+    );
+    assert_eq!(silent_callbacks, 0);
+    assert_eq!(silent_frames, 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
 fn configure_sdk_again_or_skip(test_name: &str) -> bool {
     let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let host = std::env::var_os("FLOAT_PLUGIN_HOST")

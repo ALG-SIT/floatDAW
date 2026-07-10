@@ -124,6 +124,25 @@ impl PeakPyramid {
         self.base_bin
     }
 
+    /// Returns `(frames_per_bin, bin_count)` for each stored level, finest first.
+    pub fn level_layout(&self) -> Vec<(u64, u64)> {
+        self.levels
+            .iter()
+            .map(|level| (level.bin_frames, level.bins))
+            .collect()
+    }
+
+    /// Returns whether this cache exactly describes the supplied decoded buffer.
+    pub fn matches_buffer(&self, buffer: &MediaBuffer) -> bool {
+        self.frames == buffer.frames() as u64
+            && self.channels == buffer.channels()
+            && self.base_bin > 0
+            && self.levels.first().is_some_and(|level| {
+                level.bin_frames == u64::from(self.base_bin)
+                    && level.bins == self.frames.div_ceil(u64::from(self.base_bin)).max(1)
+            })
+    }
+
     /// True when a `[start, end)` query at `bins` resolution can be served from the
     /// pyramid (frames-per-bin at or above the base bin size).
     pub fn can_serve(&self, start_frame: u64, end_frame: u64, bins: u32) -> bool {
@@ -255,7 +274,21 @@ impl PeakPyramid {
                 data,
             });
         }
-        if levels.is_empty() || cursor != bytes.len() {
+        if channels == 0
+            || frames == 0
+            || base_bin == 0
+            || levels.is_empty()
+            || cursor != bytes.len()
+        {
+            return None;
+        }
+        if levels[0].bin_frames != u64::from(base_bin)
+            || levels[0].bins != frames.div_ceil(u64::from(base_bin)).max(1)
+            || levels.windows(2).any(|pair| {
+                pair[1].bin_frames != pair[0].bin_frames.saturating_mul(2)
+                    || pair[1].bins != pair[0].bins.div_ceil(2)
+            })
+        {
             return None;
         }
         Some(Self {
@@ -265,6 +298,27 @@ impl PeakPyramid {
             levels,
         })
     }
+}
+
+/// Loads a matching disposable cache or rebuilds and atomically replaces it.
+pub fn load_or_rebuild_peak_pyramid(
+    path: &Path,
+    buffer: &MediaBuffer,
+) -> Result<PeakPyramid, MediaError> {
+    if let Some(pyramid) = PeakPyramid::load(path)
+        && pyramid.matches_buffer(buffer)
+    {
+        return Ok(pyramid);
+    }
+    let pyramid = PeakPyramid::build(buffer);
+    let temporary = path.with_extension("fpk.tmp");
+    pyramid.save(&temporary)?;
+    fs::rename(&temporary, path).map_err(|source| MediaError::Io {
+        operation: "replace peaks cache file",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(pyramid)
 }
 
 /// Returns the conventional cache path for one media hash and sample rate.

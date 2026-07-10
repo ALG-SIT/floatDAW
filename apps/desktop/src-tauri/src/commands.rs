@@ -171,6 +171,21 @@ pub async fn query_peaks(
 }
 
 #[tauri::command]
+pub async fn query_peaks_with_coverage(
+    state: State<'_, DesktopRuntime>,
+    media_id: MediaId,
+    channel: u16,
+    start_frame: u64,
+    end_frame: u64,
+    bins: u32,
+) -> Result<crate::facade::PeakQueryView, String> {
+    state
+        .facade
+        .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
+        .map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn query_track_meters(
     state: State<'_, DesktopRuntime>,
 ) -> Result<Vec<crate::facade::TrackMeterView>, String> {

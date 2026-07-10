@@ -6,8 +6,8 @@ use std::sync::Arc;
 use float_core::{MediaId, MediaStorageMode};
 use float_media::{
     ImportOwnership, MediaBuffer, MediaImportService, MediaIssue, MissingFileResolution,
-    PeakPyramid, load_playback_buffer, peaks_cache_path, resolve_missing_original,
-    verify_media_asset, verify_pool,
+    PeakPyramid, load_or_rebuild_peak_pyramid, load_playback_buffer, peaks_cache_path,
+    resolve_missing_original, verify_media_asset, verify_pool,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -24,6 +24,21 @@ fn write_test_wave(path: &std::path::Path, sample_rate: u32, samples: &[f32]) {
         writer.write_sample(*sample).unwrap();
     }
     writer.finalize().unwrap();
+}
+
+#[test]
+fn stale_peak_cache_is_rebuilt_for_the_complete_buffer() {
+    let project_dir = tempdir().unwrap();
+    let path = peaks_cache_path(project_dir.path(), "stale", 48_000);
+    let partial = MediaBuffer::new(vec![0.25_f32; 64], 1, 48_000).unwrap();
+    PeakPyramid::build_with_base(&partial, 16)
+        .save(&path)
+        .unwrap();
+    let complete = MediaBuffer::new(vec![0.25_f32; 256], 1, 48_000).unwrap();
+    let rebuilt = load_or_rebuild_peak_pyramid(&path, &complete).unwrap();
+    assert_eq!(rebuilt.frames(), 256);
+    assert!(rebuilt.matches_buffer(&complete));
+    assert_eq!(PeakPyramid::load(&path).unwrap().frames(), 256);
 }
 
 fn media_id(value: u128) -> MediaId {

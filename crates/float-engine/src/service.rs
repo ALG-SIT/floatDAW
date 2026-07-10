@@ -31,6 +31,19 @@ pub struct OfflineRender {
     pub warnings: Vec<crate::GraphCompileWarning>,
 }
 
+/// Peak bytes plus the source interval actually covered after media-bound clamping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeakQueryResult {
+    /// Interleaved little-endian min/max f32 pairs.
+    pub data: Vec<u8>,
+    /// First covered source frame.
+    pub start_frame: u64,
+    /// Exclusive covered source frame.
+    pub end_frame: u64,
+    /// Whether the requested interval was clamped to available media.
+    pub clamped: bool,
+}
+
 /// Integrated Phase 0 Service error.
 #[derive(Debug, Error)]
 pub enum EngineServiceError {
@@ -298,16 +311,41 @@ impl EngineService {
             context.policy().clone(),
         )
         .with_confirmation(context.confirmed());
+        let parameter_only = batch.commands.iter().all(|command| {
+            !command.kind().is_structural()
+                && matches!(
+                    command,
+                    Command::SetTrackParam(_)
+                        | Command::SetClipGain(_)
+                        | Command::SetEffectParam(_)
+                        | Command::RenameTrack(_)
+                        | Command::SetCreativeIntent(_)
+                        | Command::SetCreativeIntentVector(_)
+                )
+        });
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, proposal_context)?
         else {
             unreachable!("propose context must return a draft");
         };
-        let graph = self
-            .compiler
-            .compile(draft.project(), &self.media, self.next_generation)?;
+        let graph = if parameter_only {
+            None
+        } else {
+            Some(
+                self.compiler
+                    .compile(draft.project(), &self.media, self.next_generation)?,
+            )
+        };
         let result = self.bus.commit_draft(draft, context)?;
-        self.runtime.publish(graph);
-        self.next_generation = self.next_generation.saturating_add(1);
+        if let Some(graph) = graph {
+            self.runtime.publish(graph);
+            self.next_generation = self.next_generation.saturating_add(1);
+        } else if !self.runtime.update_parameters(self.bus.project()) {
+            let graph =
+                self.compiler
+                    .compile(self.bus.project(), &self.media, self.next_generation)?;
+            self.runtime.publish(graph);
+            self.next_generation = self.next_generation.saturating_add(1);
+        }
         self.log_committed_entry(result.revision());
         self.notify_revision();
         Ok(result)
@@ -513,8 +551,27 @@ impl EngineService {
         buffer: float_media::MediaBuffer,
         pyramid: float_media::PeakPyramid,
     ) {
+        let pyramid = if pyramid.matches_buffer(&buffer) {
+            pyramid
+        } else {
+            float_media::PeakPyramid::build(&buffer)
+        };
         self.peaks.insert(media_id, pyramid);
         self.media.insert(media_id, buffer);
+    }
+
+    /// Replaces one in-memory pyramid only when it matches the registered buffer.
+    pub fn install_peak_pyramid(&mut self, media_id: MediaId, pyramid: float_media::PeakPyramid) {
+        if let Some(buffer) = self.media.get(&media_id) {
+            self.peaks.insert(
+                media_id,
+                if pyramid.matches_buffer(buffer) {
+                    pyramid
+                } else {
+                    float_media::PeakPyramid::build(buffer)
+                },
+            );
+        }
     }
 
     /// Returns the in-memory peak pyramid for one media, when present.
@@ -591,32 +648,62 @@ impl EngineService {
         end_frame: u64,
         bins: u32,
     ) -> Option<Vec<u8>> {
+        self.query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
+            .map(|result| result.data)
+    }
+
+    /// Returns peaks together with the exact media interval represented by the bins.
+    pub fn query_peaks_with_coverage(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Option<PeakQueryResult> {
+        let buffer = self.media.get(&media_id)?;
+        let covered_start = start_frame.min(buffer.frames() as u64);
+        let covered_end = end_frame.min(buffer.frames() as u64).max(covered_start);
+        let clamped = covered_start != start_frame || covered_end != end_frame;
         if let Some(pyramid) = self.peaks.get(&media_id)
-            && pyramid.can_serve(start_frame, end_frame, bins)
-            && let Some(pairs) = pyramid.query(channel, start_frame, end_frame, bins)
+            && pyramid.can_serve(covered_start, covered_end, bins)
+            && let Some(pairs) = pyramid.query(channel, covered_start, covered_end, bins)
         {
             let mut result = Vec::with_capacity(pairs.len() * 4);
             for value in pairs {
                 result.extend_from_slice(&value.to_le_bytes());
             }
-            return Some(result);
+            return Some(PeakQueryResult {
+                data: result,
+                start_frame: covered_start,
+                end_frame: covered_end,
+                clamped,
+            });
         }
-        let buffer = self.media.get(&media_id)?;
         let channels = usize::from(buffer.channels());
         let ch = usize::from(channel);
         if ch >= channels {
             return None;
         }
-        let total = buffer.frames();
-        let start = start_frame as usize;
-        let end = (end_frame as usize).min(total);
+        let start = covered_start as usize;
+        let end = covered_end as usize;
         let bins = bins as usize;
         if bins == 0 {
-            return Some(Vec::new());
+            return Some(PeakQueryResult {
+                data: Vec::new(),
+                start_frame: covered_start,
+                end_frame: covered_end,
+                clamped,
+            });
         }
         if start >= end {
             let zeros = vec![0u8; bins * 8];
-            return Some(zeros);
+            return Some(PeakQueryResult {
+                data: zeros,
+                start_frame: covered_start,
+                end_frame: covered_end,
+                clamped,
+            });
         }
         let frame_count = end - start;
         let samples = buffer.samples();
@@ -644,7 +731,12 @@ impl EngineService {
             result.extend_from_slice(&min_val.to_le_bytes());
             result.extend_from_slice(&max_val.to_le_bytes());
         }
-        Some(result)
+        Some(PeakQueryResult {
+            data: result,
+            start_frame: covered_start,
+            end_frame: covered_end,
+            clamped,
+        })
     }
 
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
@@ -769,7 +861,7 @@ enum ServiceRequest {
         start_frame: u64,
         end_frame: u64,
         bins: u32,
-        response: mpsc::SyncSender<Option<Vec<u8>>>,
+        response: mpsc::SyncSender<Option<PeakQueryResult>>,
     },
     QueryTrackMeters {
         response: mpsc::SyncSender<Vec<(float_core::TrackId, f32, f32)>>,
@@ -1095,6 +1187,20 @@ impl EngineServiceThread {
         end_frame: u64,
         bins: u32,
     ) -> Result<Option<Vec<u8>>, EngineServiceThreadError> {
+        Ok(self
+            .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)?
+            .map(|result| result.data))
+    }
+
+    /// Returns peak bytes plus the exact covered source range.
+    pub fn query_peaks_with_coverage(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Result<Option<PeakQueryResult>, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::QueryPeaks {
@@ -1347,7 +1453,7 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 bins,
                 response,
             } => {
-                let _ = response.send(service.query_peaks(
+                let _ = response.send(service.query_peaks_with_coverage(
                     media_id,
                     channel,
                     start_frame,

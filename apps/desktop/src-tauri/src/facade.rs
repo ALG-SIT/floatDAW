@@ -23,6 +23,15 @@ use uuid::Uuid;
 
 const MAX_UI_BATCH_SIZE: usize = 64;
 
+/// JSON waveform response carrying explicit covered source bounds.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PeakQueryView {
+    pub data: Vec<f32>,
+    pub start_frame: u64,
+    pub end_frame: u64,
+    pub clamped: bool,
+}
+
 /// SR mode reported in the backend status.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SrModeView {
@@ -448,6 +457,38 @@ impl DesktopFacade {
                     .with_detail("media_id", serde_json::json!(media_id)),
                 )
             })
+    }
+
+    /// Returns waveform samples and the exact source range represented by them.
+    pub fn query_peaks_with_coverage(
+        &self,
+        media_id: MediaId,
+        channel: u16,
+        start_frame: u64,
+        end_frame: u64,
+        bins: u32,
+    ) -> Result<PeakQueryView, DesktopError> {
+        let result = self
+            .service
+            .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
+            .map_err(DesktopError::Service)?
+            .ok_or_else(|| {
+                DesktopError::Tool(float_tools::ToolError::new(
+                    float_tools::ToolErrorCode::NotFound,
+                    "Media asset not found or channel out of range.",
+                ))
+            })?;
+        let data = result
+            .data
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four-byte chunk")))
+            .collect();
+        Ok(PeakQueryView {
+            data,
+            start_frame: result.start_frame,
+            end_frame: result.end_frame,
+            clamped: result.clamped,
+        })
     }
 
     /// Drains the RT graph's lock-free post-fader peak accumulators.
