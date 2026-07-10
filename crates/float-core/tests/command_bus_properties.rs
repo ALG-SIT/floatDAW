@@ -7,7 +7,7 @@ use float_core::{
     CreativeIntentId, Db, DeleteClip, DeleteNotes, DeleteTrack, DurationValue, Edge, Fade,
     FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId, MediaStorageMode,
     MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel, Project, ProjectId,
-    ProjectMeta, RefineRouting, ResizeNotes, SampleTime, SetClipGain, SetClipTimebase,
+    ProjectMeta, RefineRouting, RenameTrack, ResizeNotes, SampleTime, SetClipGain, SetClipTimebase,
     SetCreativeIntent, SetCreativeIntentVector, SetFade, SetNoteVelocity, SetTempo, SetTrackParam,
     SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
     TrackKind, TrackMixState, TrackParam, TrimClip,
@@ -147,6 +147,45 @@ fn permissive_policy(max_batch_size: usize) -> CommandPolicy {
 
 fn user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[test]
+fn rename_track_has_documented_before_after_diff_and_undo_redo() {
+    let mut bus = CommandBus::new(project(vec![audio_track(2, Vec::new())]));
+    let result = bus
+        .apply_batch(
+            Batch::new(
+                "rename",
+                vec![Command::RenameTrack(RenameTrack {
+                    track: track_id(2),
+                    name: "Lead Vocal".to_owned(),
+                })],
+            ),
+            user_context(100, permissive_policy(8)),
+        )
+        .unwrap();
+    let ApplyBatchResult::Committed(commit) = result else {
+        panic!("expected commit")
+    };
+    let change = &commit.structured_diff().changes()[0];
+    let (Some(float_core::DiffValue::Track(before)), Some(float_core::DiffValue::Track(after))) =
+        (&change.before, &change.after)
+    else {
+        panic!("expected full track before/after")
+    };
+    assert_eq!(before.name(), "Audio 2");
+    assert_eq!(after.name(), "Lead Vocal");
+    assert_eq!(
+        bus.project().track(track_id(2)).unwrap().name(),
+        "Lead Vocal"
+    );
+    bus.undo(&permissive_policy(8), false).unwrap();
+    assert_eq!(bus.project().track(track_id(2)).unwrap().name(), "Audio 2");
+    bus.redo(&permissive_policy(8), false).unwrap();
+    assert_eq!(
+        bus.project().track(track_id(2)).unwrap().name(),
+        "Lead Vocal"
+    );
 }
 
 #[test]

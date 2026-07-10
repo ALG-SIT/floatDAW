@@ -771,6 +771,9 @@ enum ServiceRequest {
         bins: u32,
         response: mpsc::SyncSender<Option<Vec<u8>>>,
     },
+    QueryTrackMeters {
+        response: mpsc::SyncSender<Vec<(float_core::TrackId, f32, f32)>>,
+    },
     SubscribeRevision {
         subscriber: mpsc::Sender<ProjectRevision>,
     },
@@ -1108,6 +1111,19 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Returns and resets accumulated post-fader track peaks.
+    pub fn query_track_meters(
+        &self,
+    ) -> Result<Vec<(float_core::TrackId, f32, f32)>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryTrackMeters { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Subscribes to committed revision changes without polling snapshots.
     pub fn subscribe_revision(
         &self,
@@ -1338,6 +1354,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                     end_frame,
                     bins,
                 ));
+            }
+            ServiceRequest::QueryTrackMeters { response } => {
+                let _ = response.send(service.runtime.take_track_meters());
             }
             ServiceRequest::SubscribeRevision { subscriber } => {
                 service.revision_subscribers.push(subscriber);

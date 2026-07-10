@@ -111,6 +111,12 @@ export interface TrackDetail {
   clips: ClipDetail[];
 }
 
+export interface TrackMeterLevel {
+  track_id: string;
+  peak_l: number;
+  peak_r: number;
+}
+
 export type PluginHealthStatus =
   | "available"
   | "bypassed_unhealthy"
@@ -323,6 +329,10 @@ export type Command =
   | {
       kind: "delete_track";
       payload: { track: string };
+    }
+  | {
+      kind: "rename_track";
+      payload: { track: string; name: string };
     }
   | {
       kind: "set_track_param";

@@ -171,6 +171,13 @@ pub async fn query_peaks(
 }
 
 #[tauri::command]
+pub async fn query_track_meters(
+    state: State<'_, DesktopRuntime>,
+) -> Result<Vec<crate::facade::TrackMeterView>, String> {
+    state.facade.query_track_meters().map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn transport_control(
     state: State<'_, DesktopRuntime>,
     action: TransportAction,

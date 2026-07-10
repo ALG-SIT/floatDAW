@@ -181,6 +181,8 @@ pub enum CommandKind {
     AddTrack,
     /// Delete a track and all of its clips.
     DeleteTrack,
+    /// Change a track's user-visible name.
+    RenameTrack,
     /// Change one typed track parameter.
     SetTrackParam,
     /// Add a clip from explicit placement, extent, and content.
@@ -243,6 +245,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SetMediaStorage,
     CommandKind::AddTrack,
     CommandKind::DeleteTrack,
+    CommandKind::RenameTrack,
     CommandKind::SetTrackParam,
     CommandKind::AddClip,
     CommandKind::MoveClip,
@@ -404,6 +407,15 @@ pub struct SetMediaStorage {
 pub struct DeleteTrack {
     /// Track to delete.
     pub track: TrackId,
+}
+
+/// Change a track's user-visible name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RenameTrack {
+    /// Track to rename.
+    pub track: TrackId,
+    /// New non-empty user-visible name.
+    pub name: String,
 }
 
 /// v2 §3.2: typed replacement of one track parameter.
@@ -697,6 +709,8 @@ pub enum Command {
     AddTrack(AddTrack),
     /// Delete a track.
     DeleteTrack(DeleteTrack),
+    /// Rename a track.
+    RenameTrack(RenameTrack),
     /// Set one track parameter.
     SetTrackParam(SetTrackParam),
     /// Add a clip.
@@ -761,6 +775,7 @@ enum PublishedCommandSchema {
     SetMediaStorage(SetMediaStorage),
     AddTrack(AddTrack),
     DeleteTrack(DeleteTrack),
+    RenameTrack(RenameTrack),
     SetTrackParam(SetTrackParam),
     AddClip(AddClip),
     MoveClip(MoveClip),
@@ -1044,6 +1059,7 @@ impl_command!(AddTrack, AddTrack, AddTrack);
 impl_command!(AddMediaAsset, AddMediaAsset, AddMediaAsset);
 impl_command!(SetMediaStorage, SetMediaStorage, SetMediaStorage);
 impl_command!(DeleteTrack, DeleteTrack, DeleteTrack);
+impl_command!(RenameTrack, RenameTrack, RenameTrack);
 impl_command!(SetTrackParam, SetTrackParam, SetTrackParam);
 impl_command!(AddClip, AddClip, AddClip);
 impl_command!(MoveClip, MoveClip, MoveClip);
@@ -1145,6 +1161,12 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             if project.mixer().master_track() == Some(command.track) {
                 project.mixer_mut().set_master_track(None);
             }
+        }
+        Command::RenameTrack(command) => {
+            project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?
+                .set_name(command.name.clone());
         }
         Command::SetTrackParam(command) => {
             let track = project
@@ -1408,6 +1430,9 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::AddTrack(command) => {
             require_non_empty("track name", &command.name)?;
         }
+        Command::RenameTrack(command) => {
+            require_non_empty("track name", &command.name)?;
+        }
         Command::SetTrackParam(command) => {
             validate_track_param(command.value)?;
         }
@@ -1575,6 +1600,10 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteTrack(command) => {
             require_track(project, command.track)?;
         }
+        Command::RenameTrack(command) => {
+            require_track(project, command.track)?;
+            require_non_empty("track name", &command.name)?;
+        }
         Command::SetTrackParam(command) => {
             require_track(project, command.track)?;
             validate_track_param(command.value)?;
@@ -1728,6 +1757,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SetMediaStorage(_) => CommandKind::SetMediaStorage,
         Command::AddTrack(_) => CommandKind::AddTrack,
         Command::DeleteTrack(_) => CommandKind::DeleteTrack,
+        Command::RenameTrack(_) => CommandKind::RenameTrack,
         Command::SetTrackParam(_) => CommandKind::SetTrackParam,
         Command::AddClip(_) => CommandKind::AddClip,
         Command::MoveClip(_) => CommandKind::MoveClip,
@@ -1812,6 +1842,13 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             operation: DiffOperation::Delete,
             before: project.track(command.track).cloned().map(DiffValue::Track),
             after: None,
+            quantize_error_samples: None,
+        },
+        Command::RenameTrack(command) => DiffChange {
+            target: DiffTarget::Track(command.track),
+            operation: DiffOperation::Set,
+            before: project.track(command.track).cloned().map(DiffValue::Track),
+            after: after.track(command.track).cloned().map(DiffValue::Track),
             quantize_error_samples: None,
         },
         Command::SetTrackParam(command) => DiffChange {
@@ -1980,6 +2017,7 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         Command::AddMediaAsset(_)
         | Command::AddTrack(_)
         | Command::SetTrackParam(_)
+        | Command::RenameTrack(_)
         | Command::InsertEffect(_)
         | Command::SetEffectParam(_)
         | Command::SetEffectEnabled(_)
@@ -2649,6 +2687,7 @@ impl CommandKind {
         !matches!(
             self,
             CommandKind::SetTrackParam
+                | CommandKind::RenameTrack
                 | CommandKind::SetFade
                 | CommandKind::SetClipGain
                 | CommandKind::SetEffectParam

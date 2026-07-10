@@ -9,6 +9,11 @@ import {
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
 import Timeline from "./Timeline";
+import Fader from "./components/Fader";
+import Knob, { formatPan } from "./components/Knob";
+import PeakMeter from "./components/PeakMeter";
+import TrackHeader from "./components/TrackHeader";
+import { trackColor } from "./components/trackColors";
 import type {
   Batch,
   ClipDetail,
@@ -26,6 +31,7 @@ import type {
   PreviewResult,
   PluginHealthStatus,
   PluginHealthView,
+  TrackMeterLevel,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -626,7 +632,6 @@ export default function App() {
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
-  const [effectParamDraft, setEffectParamDraft] = useState<Record<string, number>>({});
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
   const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
@@ -634,6 +639,9 @@ export default function App() {
   const [browserOpen, setBrowserOpen] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
+  const [meters, setMeters] = useState<Record<string, [number, number]>>({});
 
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
@@ -692,7 +700,31 @@ export default function App() {
   }, [refresh, refreshHttpGrants]);
 
   useEffect(() => {
+    let active = true;
+    const poll = async () => {
+      try {
+        const levels = await invoke<TrackMeterLevel[]>("query_track_meters");
+        if (active) setMeters(Object.fromEntries(levels.map(level => [level.track_id, [level.peak_l, level.peak_r]])));
+      } catch { /* meters are optional when no audio backend is available */ }
+    };
+    const timer = window.setInterval(() => void poll(), 33);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const editing = target?.matches("input, textarea, [contenteditable='true']") ?? false;
+      if (!editing && event.code === "Space") {
+        event.preventDefault();
+        void run(() => invoke("transport_control", { action: { action: (ui.transport ?? ui.project?.transport)?.playing ? "stop" : "play" } }));
+        return;
+      }
+      if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        void run(() => invoke(event.shiftKey ? "redo" : "undo"));
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
@@ -708,7 +740,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [run]);
+  }, [run, ui.transport, ui.project?.transport]);
 
   const transport = ui.transport ?? ui.project?.transport;
   const tracks = ui.project?.tracks ?? [];
@@ -774,6 +806,9 @@ export default function App() {
         | { type: "pan"; value: number }),
     );
   };
+
+  const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+  const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
     effect: TrackDetail["effects"][number],
@@ -969,7 +1004,20 @@ export default function App() {
             </label>
           </div>
           <div className="timeline-viewport">
-            <Timeline
+            <div className="arrangement-grid">
+              <div className="track-headers">
+                <div className="track-header-ruler">TRACKS</div>
+                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
+                  onSelect={() => setSelectedTrackId(track.track_id)}
+                  onMixChange={(gain, pan) => setMixDraft(current => ({ ...current, [track.track_id]: { gain, pan } }))}
+                  onCommit={type => commitMix(track, type)}
+                  onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue))}
+                  onRename={name => renameTrack(track, name)}
+                  onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))} />)}
+                <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>+ Audio Track</button>
+                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add MIDI track", commands: [{ kind: "add_track", payload: { id, kind: "midi", name: `MIDI ${tracks.length + 1}` } }] }); }}>+ MIDI Track</button></div>
+              </div>
+              <Timeline
               tracks={tracks}
               sampleRate={ui.project.sample_rate}
               revision={ui.project.revision}
@@ -986,355 +1034,28 @@ export default function App() {
                   void applyBatch(batch);
                 }
               }}
-            />
+              />
+            </div>
           </div>
         </section>
 
-        {selectedClip && (
-          <ClipInspector
-            key={`${selectedClip.clip.clip_id}-${ui.project.revision}`}
-            clip={selectedClip.clip}
-            trackName={selectedClip.track.name}
-            sampleRate={ui.project.sample_rate}
-            busy={ui.busy}
-            onApplyBatch={(batch) => void applyBatch(batch)}
-          />
-        )}
-
-        {selectedClip?.clip.content.type === "midi" && (
-          <PianoRoll
-            key={`piano-${selectedClip.clip.clip_id}-${ui.project.revision}`}
-            clip={selectedClip.clip}
-            busy={ui.busy}
-            onApplyBatch={(batch) => void applyBatch(batch)}
-          />
-        )}
-
-        <section className="detail-deck" aria-label="Device chain">
+        <section className="bottom-dock">
           <nav className="deck-tabs">
-            <button>Detail Deck</button>
-            <button className="active">Device Chain</button>
-            <button>Piano Roll</button>
-            <button>Audio Editor</button>
-            <button>Automation</button>
-            <button>Mixer</button>
-            <span className="spacer" />
-            <span>View: ▦</span>
+            {(["mixer", "device", "piano", "clip"] as const).map(tab => <button key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{tab === "device" ? "Device Chain" : tab === "piano" ? "Piano Roll" : tab[0].toUpperCase() + tab.slice(1)}</button>)}
           </nav>
-          <div className="device-rack">
-            <article className="meter-device compact"><strong>Input</strong><div className="meter-bars"><i /><i /></div><small>0.0 dB</small></article>
-            <article className="rack-device eq-device"><strong><i /> EQ</strong><div className="eq-graph"><span className="eq-line" /><b>●</b><b>●</b><b>●</b></div><div className="knob-row"><span>◔<small>Low</small></span><span>◔<small>Mid</small></span><span>◔<small>High</small></span></div></article>
-            <article className="rack-device"><strong><i /> Compressor</strong><div className="compressor-graph"><span /></div><div className="device-values"><span>Thresh<br/><b>-21.0 dB</b></span><span>Ratio<br/><b>3.5 : 1</b></span><span>Mix<br/><b>100%</b></span></div></article>
-            <article className="rack-device narrow"><strong><i /> Saturation</strong><div className="big-knob">◔</div><span className="value-label">Drive&nbsp; 18%</span><div className="big-knob small">◔</div><span className="value-label">Tone&nbsp; 0.00</span></article>
-            <article className="rack-device draft-device"><span className="device-badge">Draft</span><strong><i /> De-esser</strong><div className="wave-preview">⌁⌁⌁⌁⌁</div><small>Vocal control</small></article>
-            <article className="rack-device"><strong><i /> Reverb</strong><div className="reverb-preview"/><div className="knob-row two"><span>◔<small>Decay<br/>1.8 s</small></span><span>◔<small>Mix</small></span></div></article>
-            <article className="meter-device compact"><strong>Output</strong><div className="meter-bars"><i /><i /></div><small>0.0 dB</small></article>
-          </div>
+          {bottomTab === "mixer" && <div className="mixer-strips">
+            {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
+              <strong onDoubleClick={() => { const name = window.prompt("Track name", track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
+              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label="Pan" format={formatPan} onChange={pan => setMixDraft(current => ({ ...current, [track.track_id]: { gain: pendingMix[track.track_id]?.gain ?? track.gain_db, pan } }))} onCommit={() => commitMix(track, "pan")} />
+              <div className="channel-fader"><Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => setMixDraft(current => ({ ...current, [track.track_id]: { gain, pan: pendingMix[track.track_id]?.pan ?? track.pan } }))} onCommit={() => commitMix(track, "volume")} /><PeakMeter level={meters[track.track_id]} /></div>
+              <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
+            </article>)}
+          </div>}
+          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">トラックを選択してください</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">No effects on {selectedTrack.name}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? "Enabled" : "Bypassed"}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>Retry</button>}<div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div></article>; })}</div>)}
+          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">MIDIクリップを選択してください</div>)}
+          {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">クリップを選択してください</div>)}
         </section>
 
-        <section className="tracks">
-          <div className="section-heading">
-            <div>
-              <h2>Tracks</h2>
-            </div>
-            <button
-              onClick={() => {
-                const id = crypto.randomUUID();
-                void applyBatch({
-                  label: "Add audio track",
-                  commands: [
-                    {
-                      kind: "add_track",
-                      payload: {
-                        id,
-                        kind: "audio",
-                        name: `Audio ${tracks.length + 1}`,
-                      },
-                    },
-                  ],
-                });
-              }}
-            >
-              Add Track
-            </button>
-            <button
-              onClick={() => {
-                const track = crypto.randomUUID();
-                const clip = crypto.randomUUID();
-                void applyBatch({
-                  label: "Add MIDI track",
-                  commands: [
-                    {
-                      kind: "add_track",
-                      payload: {
-                        id: track,
-                        kind: "midi",
-                        name: `MIDI ${tracks.length + 1}`,
-                      },
-                    },
-                    {
-                      kind: "add_clip",
-                      payload: {
-                        track,
-                        clip,
-                        placement: { type: "musical", start: 0 },
-                        extent: { type: "musical", len: PIANO_ROLL_DEFAULT_LEN * 4 },
-                        content: {
-                          type: "midi",
-                          value: {
-                            notes: [],
-                            local_start: 0,
-                            local_len: PIANO_ROLL_DEFAULT_LEN * 4,
-                          },
-                        },
-                      },
-                    },
-                  ],
-                });
-              }}
-            >
-              Add MIDI
-            </button>
-          </div>
-
-          {tracks.length === 0 ? (
-            <div className="empty-state">
-              Import a WAV or add a track to start the project.
-            </div>
-          ) : (
-            tracks.map((track) => (
-              <article className="track-card" key={track.track_id}>
-                <div className="track-title">
-                  <div>
-                    <strong>{track.name}</strong>
-                    <span>
-                      {track.kind} · {track.clips.length} clip
-                      {track.clips.length === 1 ? "" : "s"}
-                    </span>
-                  </div>
-                  <button
-                    className="danger"
-                    onClick={() =>
-                      void run(() =>
-                        invoke("confirm_destructive", {
-                          batch: {
-                            label: `Delete ${track.name}`,
-                            commands: [
-                              {
-                                kind: "delete_track",
-                                payload: { track: track.track_id },
-                              },
-                            ],
-                          },
-                        }),
-                      )
-                    }
-                  >
-                    Delete
-                  </button>
-                </div>
-                <div className="mix-grid">
-                  <label>
-                    <span>Gain {pendingMix[track.track_id]?.gain.toFixed(1)} dB</span>
-                    <input
-                      type="range"
-                      min="-60"
-                      max="12"
-                      step="0.5"
-                      value={pendingMix[track.track_id]?.gain ?? track.gain_db}
-                      onChange={(event) =>
-                        setMixDraft((current) => ({
-                          ...current,
-                          [track.track_id]: {
-                            gain: Number(event.target.value),
-                            pan: pendingMix[track.track_id]?.pan ?? track.pan,
-                          },
-                        }))
-                      }
-                      onPointerUp={() => commitMix(track, "volume")}
-                      onBlur={() => commitMix(track, "volume")}
-                    />
-                  </label>
-                  <label>
-                    <span>Pan {pendingMix[track.track_id]?.pan.toFixed(2)}</span>
-                    <input
-                      type="range"
-                      min="-1"
-                      max="1"
-                      step="0.05"
-                      value={pendingMix[track.track_id]?.pan ?? track.pan}
-                      onChange={(event) =>
-                        setMixDraft((current) => ({
-                          ...current,
-                          [track.track_id]: {
-                            gain: pendingMix[track.track_id]?.gain ?? track.gain_db,
-                            pan: Number(event.target.value),
-                          },
-                        }))
-                      }
-                      onPointerUp={() => commitMix(track, "pan")}
-                      onBlur={() => commitMix(track, "pan")}
-                    />
-                  </label>
-                  <button
-                    className={track.mute ? "active" : ""}
-                    onClick={() =>
-                      void applyBatch(
-                        makeSetTrackCommand(track.track_id, {
-                          type: "mute",
-                          value: !track.mute,
-                        }),
-                      )
-                    }
-                  >
-                    Mute
-                  </button>
-                  <button
-                    className={track.solo ? "active" : ""}
-                    onClick={() =>
-                      void applyBatch(
-                        makeSetTrackCommand(track.track_id, {
-                          type: "solo",
-                          value: !track.solo,
-                        }),
-                      )
-                    }
-                  >
-                    Solo
-                  </button>
-                </div>
-                <div className="automation-lanes">
-                  <div className="lane-heading">
-                    <strong>Effects & Automation</strong>
-                    <span>processing integration pending</span>
-                  </div>
-                  {track.effects.map((effect) => {
-                    const healthEntry =
-                      track.plugin_health.find((entry) => entry.instance_id === effect.id);
-                    const healthStatus = healthEntry?.status ?? "available";
-                    const parameters = metadataForEffect(effect, parameterMetadata);
-                    return (
-                      <div className="automation-lane" key={effect.id}>
-                        <div className="effect-header">
-                          <span>
-                            {effect.plugin_id.backend} · {effect.plugin_id.id}
-                          </span>
-                          <PluginHealthIndicator healthEntry={healthEntry} />
-                          <button
-                            className={effect.enabled ? "active" : "secondary"}
-                            disabled={ui.busy}
-                            onClick={() =>
-                              void applyBatch({
-                                label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`,
-                                commands: [
-                                  {
-                                    kind: "set_effect_enabled",
-                                    payload: {
-                                      instance: effect.id,
-                                      enabled: !effect.enabled,
-                                    },
-                                  },
-                                ],
-                              })
-                            }
-                          >
-                            {effect.enabled ? "Enabled" : "Bypassed"}
-                          </button>
-                          {canRetryPlugin(healthStatus) && (
-                            <button
-                              className="secondary retry-plugin"
-                              disabled={ui.busy}
-                              onClick={() =>
-                                void run(() => invoke("reinstantiate_plugins"))
-                              }
-                            >
-                              Retry
-                            </button>
-                          )}
-                        </div>
-                        {effect.state_ref && (
-                          <code className="preset-ref">
-                            preset {effect.state_ref.hash.slice(0, 16)}
-                          </code>
-                        )}
-                        {parameters.length === 0 ? (
-                          <span className="muted">No editable parameters reported</span>
-                        ) : (
-                          <div className="effect-param-grid">
-                            {parameters.map(({ paramId, metadata: param, value }) => {
-                              const draftKey = `${effect.id}:${paramId}`;
-                              const currentValue = effectParamDraft[draftKey] ?? value;
-                              const step =
-                                param.maximum - param.minimum <= 2 ? 0.001 : 0.01;
-                              return (
-                                <label className="effect-param" key={draftKey}>
-                                  <span>
-                                    {param.name} {currentValue.toFixed(3)}
-                                    {param.unit && ` ${param.unit}`}
-                                  </span>
-                                  <input
-                                    type="range"
-                                    min={param.minimum}
-                                    max={param.maximum}
-                                    step={step}
-                                    value={currentValue}
-                                    disabled={ui.busy || !effect.enabled}
-                                    onChange={(event) =>
-                                      setEffectParamDraft((current) => ({
-                                        ...current,
-                                        [draftKey]: Number(event.target.value),
-                                      }))
-                                    }
-                                    onPointerUp={() =>
-                                      commitEffectParam(effect, paramId, currentValue)
-                                    }
-                                    onBlur={() =>
-                                      commitEffectParam(effect, paramId, currentValue)
-                                    }
-                                  />
-                                  <input
-                                    type="number"
-                                    min={param.minimum}
-                                    max={param.maximum}
-                                    step={step}
-                                    value={currentValue}
-                                    disabled={ui.busy || !effect.enabled}
-                                    onChange={(event) =>
-                                      setEffectParamDraft((current) => ({
-                                        ...current,
-                                        [draftKey]: Number(event.target.value),
-                                      }))
-                                    }
-                                    onKeyDown={(event) => {
-                                      if (event.key === "Enter") {
-                                        commitEffectParam(
-                                          effect,
-                                          paramId,
-                                          Number((event.target as HTMLInputElement).value),
-                                        );
-                                      }
-                                    }}
-                                    onBlur={(event) =>
-                                      commitEffectParam(
-                                        effect,
-                                        paramId,
-                                        Number(event.target.value),
-                                      )
-                                    }
-                                  />
-                                </label>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </article>
-            ))
-          )}
-        </section>
       </section>
 
       <aside className="ai-pane" aria-label="Context dock">

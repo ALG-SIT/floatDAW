@@ -496,6 +496,8 @@ impl GraphCompiler {
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
                 pan_bits: AtomicU64::new(track.pan().get().to_bits()),
+                peak_left_bits: std::sync::atomic::AtomicU32::new(0),
+                peak_right_bits: std::sync::atomic::AtomicU32::new(0),
                 mute: track.mute(),
                 audible_by_solo: !any_solo || track.solo(),
             });
@@ -696,6 +698,20 @@ impl CompiledGraph {
 
     pub(crate) fn parallel_track_count(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// Atomically drains post-fader peak amplitudes accumulated since the last query.
+    pub(crate) fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
+        self.tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.id,
+                    f32::from_bits(track.peak_left_bits.swap(0, Ordering::AcqRel)),
+                    f32::from_bits(track.peak_right_bits.swap(0, Ordering::AcqRel)),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
@@ -922,6 +938,8 @@ struct CompiledTrack {
     compensated_delay: std::sync::atomic::AtomicU32,
     gain_db_bits: AtomicU64,
     pan_bits: AtomicU64,
+    peak_left_bits: std::sync::atomic::AtomicU32,
+    peak_right_bits: std::sync::atomic::AtomicU32,
     mute: bool,
     audible_by_solo: bool,
 }
@@ -1051,6 +1069,20 @@ impl CompiledTrack {
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };
         *left = apply_gain(*left, gain * left_pan);
         *right = apply_gain(*right, gain * right_pan);
+        atomic_max_f32(&self.peak_left_bits, left.abs());
+        atomic_max_f32(&self.peak_right_bits, right.abs());
+    }
+}
+
+fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
+    let value = if value.is_finite() { value } else { 0.0 };
+    let bits = value.to_bits();
+    let mut current = target.load(Ordering::Relaxed);
+    while value > f32::from_bits(current) {
+        match target.compare_exchange_weak(current, bits, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
     }
 }
 

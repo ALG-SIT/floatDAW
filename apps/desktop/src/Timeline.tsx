@@ -10,6 +10,7 @@ import type { Batch, ClipDetail, ClipPlacement, TrackDetail } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import type { PeakData, Viewport } from "./renderer";
 import { clipToPixels, xToSample } from "./renderer";
+import { trackColor } from "./components/trackColors";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
@@ -530,6 +531,8 @@ export default function Timeline({
                   top: RULER_HEIGHT_PX + trackIndex * LANE_HEIGHT_PX + 5,
                   width: Math.max(8, width),
                   height: LANE_HEIGHT_PX - 10,
+                  borderColor: trackColor(trackIndex),
+                  backgroundColor: `${trackColor(trackIndex)}66`,
                 }}
               >
                 <strong>{track.name}</strong>

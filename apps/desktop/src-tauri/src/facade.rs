@@ -69,6 +69,14 @@ pub struct TransportView {
     pub musical: MusicalPositionView,
 }
 
+/// Post-fader stereo peak for one track, in linear amplitude.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackMeterView {
+    pub track_id: TrackId,
+    pub peak_l: f32,
+    pub peak_r: f32,
+}
+
 /// Immutable state returned to the single React webview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopStateView {
@@ -440,6 +448,20 @@ impl DesktopFacade {
                     .with_detail("media_id", serde_json::json!(media_id)),
                 )
             })
+    }
+
+    /// Drains the RT graph's lock-free post-fader peak accumulators.
+    pub fn query_track_meters(&self) -> Result<Vec<TrackMeterView>, DesktopError> {
+        Ok(self
+            .service
+            .query_track_meters()?
+            .into_iter()
+            .map(|(track_id, peak_l, peak_r)| TrackMeterView {
+                track_id,
+                peak_l,
+                peak_r,
+            })
+            .collect())
     }
 
     /// Atomically saves the current project and returns the saved revision.

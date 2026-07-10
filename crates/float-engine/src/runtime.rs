@@ -13,6 +13,7 @@ use crate::{
     WorkerPoolConfig,
 };
 use float_core::InstanceId;
+use float_core::TrackId;
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +127,10 @@ impl GraphRuntime {
     {
         let graph = self.current.get();
         graph.plugin_parameters()
+    }
+
+    fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
+        self.current.get().take_track_meters()
     }
 
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -275,6 +280,11 @@ impl PlaybackRuntime {
     ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
     {
         self.graph.plugin_parameters()
+    }
+
+    /// Drains lock-free post-fader peaks accumulated by the RT graph.
+    pub fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
+        self.graph.take_track_meters()
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.

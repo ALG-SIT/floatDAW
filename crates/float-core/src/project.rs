@@ -927,6 +927,10 @@ impl Track {
         &self.name
     }
 
+    pub(crate) fn set_name(&mut self, value: String) {
+        self.name = value;
+    }
+
     /// Returns clips in timeline order.
     pub fn clips(&self) -> &[Clip] {
         &self.clips
