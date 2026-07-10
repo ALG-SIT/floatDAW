@@ -29,50 +29,62 @@ pub struct ApprovedHttpGrant {
 }
 
 #[tauri::command]
-pub fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         if app.try_state::<DesktopRuntime>().is_some() {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // A synchronous command runs on Tauri's main thread. Yielding here is
+        // essential: the native folder picker also needs that thread to deliver
+        // its completion callback during startup.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Err("desktop runtime did not become ready before timeout".to_owned())
 }
 
 #[tauri::command]
-pub fn approve_http_grant(state: State<'_, DesktopRuntime>, label: String) -> ApprovedHttpGrant {
+pub async fn approve_http_grant(
+    state: State<'_, DesktopRuntime>,
+    label: String,
+) -> Result<ApprovedHttpGrant, String> {
     let (grant, token) = state.http_auth.issue_named_connection_token(label);
-    ApprovedHttpGrant { grant, token }
+    Ok(ApprovedHttpGrant { grant, token })
 }
 
 #[tauri::command]
-pub fn list_http_grants(state: State<'_, DesktopRuntime>) -> Vec<HttpGrant> {
-    state.http_auth.grants()
+pub async fn list_http_grants(state: State<'_, DesktopRuntime>) -> Result<Vec<HttpGrant>, String> {
+    Ok(state.http_auth.grants())
 }
 
 #[tauri::command]
-pub fn revoke_http_grant(state: State<'_, DesktopRuntime>, grant_id: String) -> bool {
-    state.http_auth.revoke_grant(&grant_id)
+pub async fn revoke_http_grant(
+    state: State<'_, DesktopRuntime>,
+    grant_id: String,
+) -> Result<bool, String> {
+    Ok(state.http_auth.revoke_grant(&grant_id))
 }
 
 #[tauri::command]
-pub fn apply_batch(state: State<'_, DesktopRuntime>, batch: Batch) -> Result<CommitView, String> {
+pub async fn apply_batch(
+    state: State<'_, DesktopRuntime>,
+    batch: Batch,
+) -> Result<CommitView, String> {
     state.facade.apply_batch(batch).map_err(error_string)
 }
 
 #[tauri::command]
-pub fn query_state(state: State<'_, DesktopRuntime>) -> Result<DesktopStateView, String> {
+pub async fn query_state(state: State<'_, DesktopRuntime>) -> Result<DesktopStateView, String> {
     state.facade.query_state().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn reinstantiate_plugins(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
+pub async fn reinstantiate_plugins(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.reinstantiate_plugins().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn subscribe_events() -> SubscriptionView {
+pub async fn subscribe_events() -> SubscriptionView {
     SubscriptionView {
         event_name: EVENT_NAME,
         transport_hz: 15,
@@ -80,7 +92,7 @@ pub fn subscribe_events() -> SubscriptionView {
 }
 
 #[tauri::command]
-pub fn import_media(
+pub async fn import_media(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
 ) -> Result<Option<CommitView>, String> {
@@ -101,13 +113,13 @@ pub fn import_media(
 }
 
 #[tauri::command]
-pub fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
+pub async fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
 }
 
 /// v3 §10.2 Phase 1: applies one non-relink missing-file resolver decision.
 #[tauri::command]
-pub fn resolve_missing_media(
+pub async fn resolve_missing_media(
     state: State<'_, DesktopRuntime>,
     media_id: MediaId,
     action: MediaResolutionAction,
@@ -120,7 +132,7 @@ pub fn resolve_missing_media(
 
 /// v3 §10.2 Phase 1: native file dialog → hash-verified relink of one original.
 #[tauri::command]
-pub fn relink_missing_media(
+pub async fn relink_missing_media(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     media_id: MediaId,
@@ -143,7 +155,7 @@ pub fn relink_missing_media(
 
 /// Returns waveform peak data as a binary `ArrayBuffer` (`bins × 8` bytes: min_f32_LE + max_f32_LE).
 #[tauri::command]
-pub fn query_peaks(
+pub async fn query_peaks(
     state: State<'_, DesktopRuntime>,
     media_id: MediaId,
     channel: u16,
@@ -159,7 +171,7 @@ pub fn query_peaks(
 }
 
 #[tauri::command]
-pub fn transport_control(
+pub async fn transport_control(
     state: State<'_, DesktopRuntime>,
     action: TransportAction,
 ) -> Result<TransportStateView, String> {
@@ -167,19 +179,19 @@ pub fn transport_control(
 }
 
 #[tauri::command]
-pub fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftView>, String> {
+pub async fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftView>, String> {
     state.facade.list_drafts().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn semantic_summary(
+pub async fn semantic_summary(
     state: State<'_, DesktopRuntime>,
 ) -> Result<DesktopSemanticSummary, String> {
     state.facade.semantic_summary().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn render_preview(
+pub async fn render_preview(
     state: State<'_, DesktopRuntime>,
     range: SampleRange,
 ) -> Result<PreviewResult, String> {
@@ -187,7 +199,7 @@ pub fn render_preview(
 }
 
 #[tauri::command]
-pub fn compare_preview(
+pub async fn compare_preview(
     state: State<'_, DesktopRuntime>,
     draft_id: Uuid,
     range: SampleRange,
@@ -199,12 +211,12 @@ pub fn compare_preview(
 }
 
 #[tauri::command]
-pub fn clean_drafts(state: State<'_, DesktopRuntime>) -> Result<usize, String> {
+pub async fn clean_drafts(state: State<'_, DesktopRuntime>) -> Result<usize, String> {
     state.facade.clean_drafts().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn refine_draft(
+pub async fn refine_draft(
     state: State<'_, DesktopRuntime>,
     parent_draft_id: Uuid,
     routing: float_core::RefineRouting,
@@ -218,14 +230,14 @@ pub fn refine_draft(
 }
 
 #[tauri::command]
-pub fn get_parameter_metadata(
+pub async fn get_parameter_metadata(
     state: State<'_, DesktopRuntime>,
 ) -> Result<Vec<ParameterMetadata>, String> {
     state.facade.parameter_metadata().map_err(error_string)
 }
 
 #[tauri::command]
-pub fn adopt_draft(
+pub async fn adopt_draft(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     draft_id: Uuid,
@@ -251,7 +263,7 @@ pub fn adopt_draft(
 }
 
 #[tauri::command]
-pub fn reject_draft(
+pub async fn reject_draft(
     state: State<'_, DesktopRuntime>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
@@ -259,7 +271,7 @@ pub fn reject_draft(
 }
 
 #[tauri::command]
-pub fn undo(
+pub async fn undo(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
 ) -> Result<Option<HistoryMoveView>, String> {
@@ -280,7 +292,7 @@ pub fn undo(
 }
 
 #[tauri::command]
-pub fn redo(
+pub async fn redo(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
 ) -> Result<Option<HistoryMoveView>, String> {
@@ -301,7 +313,7 @@ pub fn redo(
 }
 
 #[tauri::command]
-pub fn confirm_destructive(
+pub async fn confirm_destructive(
     app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     batch: Batch,
