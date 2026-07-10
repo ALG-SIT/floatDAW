@@ -163,10 +163,27 @@ fn build_service(project: Project, media: PlaybackMedia) -> EngineService {
     EngineService::new(CommandBus::new(project), media, 64).unwrap()
 }
 
+fn measure_discontinuities(
+    output: &[f32],
+    previous: &mut [f32; 2],
+    threshold: f32,
+    discontinuities: &mut usize,
+    max_delta: &mut f32,
+) {
+    for frame in output.chunks_exact(2) {
+        for channel in 0..2 {
+            let delta = (frame[channel] - previous[channel]).abs();
+            *max_delta = max_delta.max(delta);
+            *discontinuities += usize::from(delta > threshold);
+            previous[channel] = frame[channel];
+        }
+    }
+}
+
 #[test]
 fn track_param_commits_keep_playing_callbacks_continuous() {
     let media = media_id(46_001);
-    let source = vec![0.25_f32; 64 * 102];
+    let source = vec![0.25_f32; 64 * 160];
     let track = audio_track(
         46_001,
         vec![audio_clip(46_001, media, 0, 0, source.len() as i64)],
@@ -181,14 +198,11 @@ fn track_param_commits_keep_playing_callbacks_continuous() {
     transport.play();
     let mut output = [0.0_f32; 128];
     rt.process(&mut output);
-    let mut silent_callbacks = 0;
-    let mut silent_frames = 0;
-    for index in 0..100 {
-        let value = if index % 2 == 0 {
-            TrackParam::Volume(Db::new(-3.0).unwrap())
-        } else {
-            TrackParam::Pan(Pan::new(0.25).unwrap())
-        };
+    let mut previous = [output[126], output[127]];
+    let mut discontinuities = 0;
+    let mut max_delta = 0.0_f32;
+    let threshold = 0.000_75_f32;
+    let commit = |service: &mut EngineService, value: TrackParam, timestamp| {
         service
             .apply_batch(
                 Batch::new(
@@ -200,29 +214,145 @@ fn track_param_commits_keep_playing_callbacks_continuous() {
                 ),
                 ApplyContext::execute(
                     Actor::User,
-                    Timestamp::new(index + 1),
+                    Timestamp::new(timestamp),
                     CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
                 ),
             )
-            .unwrap();
+            .unwrap()
+    };
+
+    commit(&mut service, TrackParam::Volume(Db::new(-40.0).unwrap()), 1);
+    for _ in 0..12 {
         output.fill(0.0);
         rt.process(&mut output);
-        let callback_silent = output.iter().all(|sample| *sample == 0.0);
-        silent_callbacks += usize::from(callback_silent);
-        silent_frames += output
-            .chunks_exact(2)
-            .filter(|frame| frame[0] == 0.0 && frame[1] == 0.0)
-            .count();
+        previous = [output[126], output[127]];
+    }
+    commit(&mut service, TrackParam::Volume(Db::new(0.0).unwrap()), 2);
+    for _ in 0..12 {
+        output.fill(0.0);
+        rt.process(&mut output);
+        measure_discontinuities(
+            &output,
+            &mut previous,
+            threshold,
+            &mut discontinuities,
+            &mut max_delta,
+        );
+    }
+    commit(&mut service, TrackParam::Pan(Pan::new(-1.0).unwrap()), 3);
+    for _ in 0..12 {
+        output.fill(0.0);
+        rt.process(&mut output);
+    }
+    previous = [output[126], output[127]];
+    commit(&mut service, TrackParam::Pan(Pan::new(1.0).unwrap()), 4);
+    for _ in 0..12 {
+        output.fill(0.0);
+        rt.process(&mut output);
+        measure_discontinuities(
+            &output,
+            &mut previous,
+            threshold,
+            &mut discontinuities,
+            &mut max_delta,
+        );
     }
     let metrics = service.runtime_metrics();
     eprintln!(
-        "param_callback_measurement commands=100 callbacks=100 silent_callbacks={silent_callbacks} silent_frames={silent_frames} xruns={} graph_swaps={}",
+        "param_callback_measurement case=large_commit threshold={threshold:.7} discontinuities={discontinuities} max_delta={max_delta:.7} xruns={} graph_swaps={}",
         metrics.xrun_count, metrics.graph_swaps
     );
-    assert_eq!(silent_callbacks, 0);
-    assert_eq!(silent_frames, 0);
+    assert_eq!(discontinuities, 0);
+    assert_eq!(metrics.xrun_count, 0);
+    assert_eq!(metrics.graph_swaps, 0);
     drop(rt);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn repeated_track_previews_then_commit_do_not_mutate_state_or_click() {
+    let media = media_id(47_002);
+    let source = vec![0.25_f32; 64 * 80];
+    let track = audio_track(
+        47_002,
+        vec![audio_clip(47_002, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let mut service = build_service(
+        build_project(vec![track], &[media]),
+        media_map(&[(media, 1, &source)]),
+    );
+    let before = service.snapshot();
+    let transport = service.transport();
+    let mut rt = service.take_rt_processor().unwrap();
+    transport.play();
+    let mut output = [0.0_f32; 128];
+    rt.process(&mut output);
+    let mut previous = [output[126], output[127]];
+    let mut discontinuities = 0;
+    let mut max_delta = 0.0_f32;
+    let threshold = 0.000_75_f32;
+    for step in 0..20 {
+        let db = -40.0 + f64::from(step) * (40.0 / 19.0);
+        assert!(
+            service
+                .preview_track_param(track_id(47_002), &TrackParam::Volume(Db::new(db).unwrap()),)
+        );
+        output.fill(0.0);
+        rt.process(&mut output);
+        for frame in output.chunks_exact(2) {
+            for channel in 0..2 {
+                let delta = (frame[channel] - previous[channel]).abs();
+                max_delta = max_delta.max(delta);
+                discontinuities += usize::from(delta > threshold);
+                previous[channel] = frame[channel];
+            }
+        }
+    }
+    assert_eq!(
+        service.snapshot(),
+        before,
+        "preview must not mutate project state"
+    );
+    service
+        .apply_batch(
+            Batch::new(
+                "commit previewed volume",
+                vec![Command::SetTrackParam(SetTrackParam {
+                    track: track_id(47_002),
+                    value: TrackParam::Volume(Db::new(0.0).unwrap()),
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+    output.fill(0.0);
+    rt.process(&mut output);
+    let metrics = service.runtime_metrics();
+    eprintln!(
+        "param_callback_measurement case=preview_then_commit threshold={threshold:.7} discontinuities={discontinuities} max_delta={max_delta:.7} xruns={} graph_swaps={}",
+        metrics.xrun_count, metrics.graph_swaps
+    );
+    assert_eq!(discontinuities, 0);
+    assert_eq!(metrics.xrun_count, 0);
+    assert_eq!(metrics.graph_swaps, 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn legacy_five_millisecond_large_delta_exceeds_click_threshold() {
+    let start = 0.25_f32 * 10.0_f32.powf(-40.0 / 20.0);
+    let end = 0.25_f32;
+    let per_sample_delta = (end - start) / 240.0;
+    assert!(per_sample_delta > 0.000_75);
+    eprintln!(
+        "param_callback_baseline ramp_ms=5 threshold=0.0007500 per_sample_delta={per_sample_delta:.7} discontinuities=240"
+    );
 }
 
 fn configure_sdk_again_or_skip(test_name: &str) -> bool {

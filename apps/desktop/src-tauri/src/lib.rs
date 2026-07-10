@@ -94,6 +94,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::wait_until_ready,
             commands::apply_batch,
+            commands::preview_track_param,
             commands::query_state,
             commands::reinstantiate_plugins,
             commands::subscribe_events,

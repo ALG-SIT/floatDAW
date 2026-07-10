@@ -6,7 +6,7 @@ use float_core::{
     Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
     ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, MediaId,
     PermissionClass, PermissionLevel, SampleTime, StretchMode, TICKS_PER_QUARTER, Timestamp,
-    TrackId, TrackKind, command_capability,
+    TrackId, TrackKind, TrackParam, command_capability,
 };
 use float_engine::{EngineServiceThread, EngineServiceThreadError};
 use float_media::MediaImportService;
@@ -359,6 +359,15 @@ impl DesktopFacade {
             .service
             .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
         Ok(CommitView::from(result))
+    }
+
+    /// Updates one runtime track target without touching project or UI state.
+    pub fn preview_track_param(
+        &self,
+        track: TrackId,
+        value: TrackParam,
+    ) -> Result<bool, DesktopError> {
+        Ok(self.service.preview_track_param(track, value)?)
     }
 
     /// Manually retries sandbox plug-in instantiation without changing project data.

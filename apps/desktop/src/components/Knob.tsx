@@ -1,8 +1,8 @@
 import { useRef } from "react";
 
-interface Props { value: number; min: number; max: number; defaultValue: number; label: string; size?: "small" | "normal"; centerSnap?: boolean; format?: (value: number) => string; onChange: (value: number) => void; onCommit: () => void; }
+interface Props { value: number; min: number; max: number; defaultValue: number; label: string; size?: "small" | "normal"; centerSnap?: boolean; format?: (value: number) => string; onChange: (value: number) => void; onCommit: () => void; onCancel?: () => void; }
 
-export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap, format = String, onChange, onCommit }: Props) {
+export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap, format = String, onChange, onCommit, onCancel }: Props) {
   const drag = useRef<{ y: number; value: number } | null>(null);
   const clamp = (next: number) => Math.max(min, Math.min(max, next));
   const update = (next: number) => {
@@ -16,7 +16,9 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
       onWheel={(event) => { event.preventDefault(); update(value + (event.deltaY < 0 ? 1 : -1) * (max - min) * (event.shiftKey ? .005 : .02)); queueMicrotask(onCommit); }}
       onPointerDown={(event) => { drag.current = { y: event.clientY, value }; event.currentTarget.setPointerCapture(event.pointerId); }}
       onPointerMove={(event) => { if (!drag.current) return; const scale = event.shiftKey ? .002 : .008; update(drag.current.value + (drag.current.y - event.clientY) * (max - min) * scale); }}
-      onPointerUp={() => { if (drag.current) onCommit(); drag.current = null; }}>
+      onPointerUp={() => { if (drag.current) onCommit(); drag.current = null; }}
+      onPointerCancel={() => { if (drag.current) onCancel?.(); drag.current = null; }}
+      onKeyDown={(event) => { if (event.key === "Escape" && drag.current) { event.preventDefault(); onCancel?.(); drag.current = null; } }}>
       <i style={{ transform: `rotate(${angle}deg)` }} />
     </button><span>{format(value)}</span>
   </div>;

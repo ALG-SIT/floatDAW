@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useReducer,
+  useRef,
   useState,
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
@@ -15,6 +16,7 @@ import Knob, { formatPan } from "./components/Knob";
 import PeakMeter from "./components/PeakMeter";
 import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
+import { RealtimeParamPreview } from "./realtimeParamPreview";
 import type {
   Batch,
   ClipDetail,
@@ -644,6 +646,7 @@ export default function App() {
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [meters, setMeters] = useState<Record<string, [number, number]>>({});
+  const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
 
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
@@ -804,6 +807,22 @@ export default function App() {
   const applyBatch = (batch: Batch) =>
     run(() => invoke("apply_batch", { batch }));
 
+  const sendTrackPreview = (track: string, type: "volume" | "pan", value: number) =>
+    invoke("preview_track_param", { track, value: { type, value } });
+
+  const trackPreview = (track: string, type: "volume" | "pan") => {
+    const key = `${track}:${type}`;
+    let preview = trackPreviews.current.get(key);
+    if (!preview) {
+      preview = new RealtimeParamPreview<number>(
+        value => sendTrackPreview(track, type, value),
+        25,
+      );
+      trackPreviews.current.set(key, preview);
+    }
+    return preview;
+  };
+
   const selectedClip = useMemo(() => {
     for (const track of tracks) {
       const clip = track.clips.find((candidate) => candidate.clip_id === lastSelectedClipId);
@@ -817,10 +836,36 @@ export default function App() {
   const commitMix = (track: TrackDetail, type: "volume" | "pan") => {
     const pending = pendingMix[track.track_id];
     const value = type === "volume" ? pending.gain : pending.pan;
-    void applyBatch(
-      makeSetTrackCommand(track.track_id, { type, value } as
-        | { type: "volume"; value: number }
-        | { type: "pan"; value: number }),
+    void trackPreview(track.track_id, type).commit(() =>
+      applyBatch(
+        makeSetTrackCommand(track.track_id, { type, value } as
+          | { type: "volume"; value: number }
+          | { type: "pan"; value: number }),
+      ),
+    );
+  };
+
+  const previewMix = (track: TrackDetail, type: "volume" | "pan", value: number) => {
+    setMixDraft(current => ({
+      ...current,
+      [track.track_id]: {
+        gain: type === "volume" ? value : (current[track.track_id]?.gain ?? track.gain_db),
+        pan: type === "pan" ? value : (current[track.track_id]?.pan ?? track.pan),
+      },
+    }));
+    trackPreview(track.track_id, type).push(value);
+  };
+
+  const cancelMix = (track: TrackDetail, type: "volume" | "pan") => {
+    setMixDraft(current => {
+      const next = { ...current };
+      delete next[track.track_id];
+      return next;
+    });
+    const committed = type === "volume" ? track.gain_db : track.pan;
+    void trackPreview(track.track_id, type).cancel(
+      committed,
+      value => sendTrackPreview(track.track_id, type, value),
     );
   };
 
@@ -1007,8 +1052,9 @@ export default function App() {
                 <div className="track-header-ruler">TRACKS</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
                   onSelect={() => setSelectedTrackId(track.track_id)}
-                  onMixChange={(gain, pan) => setMixDraft(current => ({ ...current, [track.track_id]: { gain, pan } }))}
+                  onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={type => commitMix(track, type)}
+                  onCancel={type => cancelMix(track, type)}
                   onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue))}
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))} />)}
@@ -1051,8 +1097,8 @@ export default function App() {
           {bottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
               <strong onDoubleClick={() => { const name = window.prompt("Track name", track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
-              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label="Pan" format={formatPan} onChange={pan => setMixDraft(current => ({ ...current, [track.track_id]: { gain: pendingMix[track.track_id]?.gain ?? track.gain_db, pan } }))} onCommit={() => commitMix(track, "pan")} />
-              <div className="channel-fader"><Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => setMixDraft(current => ({ ...current, [track.track_id]: { gain, pan: pendingMix[track.track_id]?.pan ?? track.pan } }))} onCommit={() => commitMix(track, "volume")} /><PeakMeter level={meters[track.track_id]} /></div>
+              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label="Pan" format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
+              <div className="channel-fader"><Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} /><PeakMeter level={meters[track.track_id]} /></div>
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
             </article>)}
           </div>}

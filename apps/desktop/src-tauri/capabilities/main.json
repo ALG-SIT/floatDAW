@@ -8,6 +8,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-apply-batch",
+    "allow-preview-track-param",
     "allow-query-state",
     "allow-reinstantiate-plugins",
     "allow-subscribe-events",

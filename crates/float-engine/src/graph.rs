@@ -20,6 +20,7 @@ use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
 const MIDI_SYNTH_GAIN: f32 = 0.12;
+const MIX_RAMP_MILLISECONDS: u32 = 15;
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -586,7 +587,7 @@ impl CompiledGraph {
                     != f64::from_bits(compiled.current_pan_bits.load(Ordering::Acquire));
             compiled.mix_ramp_remaining.store(
                 if mix_changed {
-                    (compiled.sample_rate / 200).max(1)
+                    mix_ramp_samples(compiled.sample_rate)
                 } else {
                     0
                 },
@@ -623,6 +624,36 @@ impl CompiledGraph {
                     }
                 }
             }
+        }
+        true
+    }
+
+    /// Updates one live track target without touching project state or graph shape.
+    pub(crate) fn preview_track_param(
+        &self,
+        track_id: TrackId,
+        value: &float_core::TrackParam,
+    ) -> bool {
+        let Some(track) = self.tracks.iter().find(|track| track.id == track_id) else {
+            return false;
+        };
+        match value {
+            float_core::TrackParam::Volume(volume) => track
+                .gain_db_bits
+                .store(volume.get().to_bits(), Ordering::Release),
+            float_core::TrackParam::Pan(pan) => {
+                track.pan_bits.store(pan.get().to_bits(), Ordering::Release)
+            }
+            float_core::TrackParam::Mute(mute) => track.mute.store(*mute, Ordering::Release),
+            float_core::TrackParam::Solo(_) => return false,
+        }
+        if matches!(
+            value,
+            float_core::TrackParam::Volume(_) | float_core::TrackParam::Pan(_)
+        ) {
+            track
+                .mix_ramp_remaining
+                .store(mix_ramp_samples(track.sample_rate), Ordering::Release);
         }
         true
     }
@@ -976,6 +1007,10 @@ impl CompiledGraph {
     }
 }
 
+fn mix_ramp_samples(sample_rate: u32) -> u32 {
+    (sample_rate / 1_000 * MIX_RAMP_MILLISECONDS).max(1)
+}
+
 impl Drop for CompiledGraph {
     fn drop(&mut self) {
         for track in &self.tracks {
@@ -1135,22 +1170,24 @@ impl CompiledTrack {
         let target_gain = f64::from_bits(self.gain_db_bits.load(Ordering::Acquire));
         let target_pan = f64::from_bits(self.pan_bits.load(Ordering::Acquire));
         let remaining = self.mix_ramp_remaining.load(Ordering::Acquire);
-        let (gain_db, pan) = if remaining == 0 {
-            (target_gain, target_pan)
+        let (gain, pan) = if remaining == 0 {
+            (db_to_gain(target_gain), target_pan)
         } else {
-            let gain = f64::from_bits(self.current_gain_db_bits.load(Ordering::Relaxed));
+            let gain_db = f64::from_bits(self.current_gain_db_bits.load(Ordering::Relaxed));
             let pan = f64::from_bits(self.current_pan_bits.load(Ordering::Relaxed));
-            let next_gain = gain + (target_gain - gain) / f64::from(remaining);
+            let current_gain = db_to_gain(gain_db);
+            let target_linear_gain = db_to_gain(target_gain);
+            let next_gain = current_gain + (target_linear_gain - current_gain) / remaining as f32;
+            let next_gain_db = 20.0 * f64::from(next_gain.max(f32::MIN_POSITIVE)).log10();
             let next_pan = pan + (target_pan - pan) / f64::from(remaining);
             self.current_gain_db_bits
-                .store(next_gain.to_bits(), Ordering::Relaxed);
+                .store(next_gain_db.to_bits(), Ordering::Relaxed);
             self.current_pan_bits
                 .store(next_pan.to_bits(), Ordering::Relaxed);
             self.mix_ramp_remaining
                 .store(remaining - 1, Ordering::Release);
             (next_gain, next_pan)
         };
-        let gain = db_to_gain(gain_db);
         let pan = pan as f32;
         let left_pan = if pan > 0.0 { 1.0 - pan } else { 1.0 };
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };

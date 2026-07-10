@@ -1,4 +1,4 @@
-use float_core::{Batch, MediaId};
+use float_core::{Batch, MediaId, TrackId, TrackParam};
 use float_tools::{
     CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
@@ -71,6 +71,23 @@ pub async fn apply_batch(
     batch: Batch,
 ) -> Result<CommitView, String> {
     state.facade.apply_batch(batch).map_err(error_string)
+}
+
+/// Updates only the active graph's track target atomics.
+#[tauri::command]
+pub async fn preview_track_param(
+    state: State<'_, DesktopRuntime>,
+    track: TrackId,
+    value: TrackParam,
+) -> Result<(), String> {
+    match state
+        .facade
+        .preview_track_param(track, value)
+        .map_err(error_string)?
+    {
+        true => Ok(()),
+        false => Err("track parameter is not previewable in the active graph".to_owned()),
+    }
 }
 
 #[tauri::command]

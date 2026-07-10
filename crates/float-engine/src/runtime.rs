@@ -260,6 +260,15 @@ impl PlaybackRuntime {
         self.graph.update_parameters(project)
     }
 
+    /// Updates one live track target without publishing a graph.
+    pub fn preview_track_param(
+        &self,
+        track: float_core::TrackId,
+        value: &float_core::TrackParam,
+    ) -> bool {
+        self.graph.current.get().preview_track_param(track, value)
+    }
+
     /// Runs the Service-owned basedrop Collector and completes ready retire plans.
     pub fn collect_retired(&mut self) {
         self.graph.collect();

@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
     CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
-    InstanceId, MediaId, Project, ProjectRevision, Timestamp,
+    InstanceId, MediaId, Project, ProjectRevision, Timestamp, TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -349,6 +349,11 @@ impl EngineService {
         self.log_committed_entry(result.revision());
         self.notify_revision();
         Ok(result)
+    }
+
+    /// Writes a live compiled-graph target without CommandBus or project-state mutation.
+    pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
+        self.runtime.preview_track_param(track, value)
     }
 
     /// Validates and compiles a proposal without committing project state.
@@ -809,6 +814,11 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
+    PreviewTrackParam {
+        track: TrackId,
+        value: TrackParam,
+        response: mpsc::SyncSender<bool>,
+    },
     ApplyAtRevision {
         batch: Batch,
         expected_revision: ProjectRevision,
@@ -1009,6 +1019,25 @@ impl EngineServiceThread {
         Ok(result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Writes a live compiled-graph target without revision, history, draft, or publish work.
+    pub fn preview_track_param(
+        &self,
+        track: TrackId,
+        value: TrackParam,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PreviewTrackParam {
+                track,
+                value,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
     /// Commits only if the Service revision still matches the proposal base revision.
@@ -1373,6 +1402,13 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.apply_batch(batch, context));
+            }
+            ServiceRequest::PreviewTrackParam {
+                track,
+                value,
+                response,
+            } => {
+                let _ = response.send(service.preview_track_param(track, &value));
             }
             ServiceRequest::ApplyAtRevision {
                 batch,

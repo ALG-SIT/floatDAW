@@ -6,6 +6,11 @@ description = "Allows the main editor to submit an untrusted Command batch for C
 commands.allow = ["apply_batch"]
 
 [[permission]]
+identifier = "allow-preview-track-param"
+description = "Allows lightweight runtime-only track parameter preview."
+commands.allow = ["preview_track_param"]
+
+[[permission]]
 identifier = "allow-query-state"
 description = "Allows the main editor to read the immutable desktop state view."
 commands.allow = ["query_state"]

@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 const EXPECTED_COMMANDS: &[&str] = &[
     "apply_batch",
+    "preview_track_param",
     "query_state",
     "reinstantiate_plugins",
     "subscribe_events",
