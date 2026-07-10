@@ -37,6 +37,10 @@ export interface Viewport {
   laneHeightPx: number;
   /** Samples per project second (project sample rate). */
   sampleRate: number;
+  /** Constant project tempo used by the musical ruler. */
+  tempoBpm: number;
+  /** Ratio between physical canvas pixels and CSS pixels. */
+  dpr: number;
 }
 
 export interface PeakData {
@@ -56,7 +60,7 @@ export interface TimelineRenderer {
   draw(
     viewport: Viewport,
     tracks: TrackDetail[],
-    selectedClipId: string | null,
+    selectedClipIds: ReadonlySet<string>,
     playheadSample: number,
     peaks: Map<string, PeakData>,
   ): void;

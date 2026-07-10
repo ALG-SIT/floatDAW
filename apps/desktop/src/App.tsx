@@ -9,6 +9,7 @@ import {
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
 import Timeline from "./Timeline";
+import type { SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
 import PeakMeter from "./components/PeakMeter";
@@ -625,8 +626,9 @@ function MediaIssuesBanner({
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
   const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
-  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
-  const [snapMusical, setSnapMusical] = useState(false);
+  const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
+  const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
+  const [snapMode, setSnapMode] = useState<SnapMode>("off");
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
@@ -789,13 +791,13 @@ export default function App() {
 
   const selectedClip = useMemo(() => {
     for (const track of tracks) {
-      const clip = track.clips.find((candidate) => candidate.clip_id === selectedClipId);
+      const clip = track.clips.find((candidate) => candidate.clip_id === lastSelectedClipId);
       if (clip) {
         return { track, clip };
       }
     }
     return null;
-  }, [tracks, selectedClipId]);
+  }, [tracks, lastSelectedClipId]);
 
   const commitMix = (track: TrackDetail, type: "volume" | "pan") => {
     const pending = pendingMix[track.track_id];
@@ -994,14 +996,7 @@ export default function App() {
                 rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
               </span>
             </div>
-            <label className="snap-toggle">
-              <input
-                type="checkbox"
-                checked={snapMusical}
-                onChange={(e) => setSnapMusical(e.target.checked)}
-              />
-              Snap musical
-            </label>
+            <span>{selectedClipIds.size} selected</span>
           </div>
           <div className="timeline-viewport">
             <div className="arrangement-grid">
@@ -1020,11 +1015,18 @@ export default function App() {
               <Timeline
               tracks={tracks}
               sampleRate={ui.project.sample_rate}
+              tempoBpm={ui.project.tempo_bpm}
               revision={ui.project.revision}
               playheadSample={transport?.position_sample ?? 0}
-              selectedClipId={selectedClipId}
-              snapMusical={snapMusical}
-              onSelectClip={setSelectedClipId}
+              playing={transport?.playing ?? false}
+              selectedClipIds={selectedClipIds}
+              lastSelectedClipId={lastSelectedClipId}
+              snapMode={snapMode}
+              onSnapModeChange={setSnapMode}
+              onSelectionChange={(ids, lastId) => {
+                setSelectedClipIds(ids);
+                setLastSelectedClipId(lastId);
+              }}
               onApplyBatch={(batch) => {
                 // Delete clip goes through confirm_destructive; others through apply_batch
                 const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");

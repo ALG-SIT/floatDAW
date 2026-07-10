@@ -105,7 +105,7 @@ export class WebGL2Renderer implements TimelineRenderer {
   draw(
     vp: Viewport,
     tracks: TrackDetail[],
-    selectedClipId: string | null,
+    selectedClipIds: ReadonlySet<string>,
     playheadSample: number,
     _peaksMap: Map<string, PeakData>,
   ): void {
@@ -113,9 +113,10 @@ export class WebGL2Renderer implements TimelineRenderer {
     this.quadCount = 0;
 
     // Ruler background
-    this.pushQuad(0, 0, vp.widthPx, RULER_HEIGHT_PX, COLOR_RULER_BG, vp);
+    const rulerHeight = RULER_HEIGHT_PX * vp.dpr;
+    this.pushQuad(0, 0, vp.widthPx, rulerHeight, COLOR_RULER_BG, vp);
 
-    const contentY = RULER_HEIGHT_PX;
+    const contentY = rulerHeight;
 
     // Track lane backgrounds
     for (let i = 0; i < tracks.length; i++) {
@@ -131,7 +132,7 @@ export class WebGL2Renderer implements TimelineRenderer {
         const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY });
         if (!px) continue;
         const cy = contentY + px.y;
-        const selected = clip.clip_id === selectedClipId;
+        const selected = selectedClipIds.has(clip.clip_id);
         const muted = track.mute;
         const baseColor = muted
           ? COLOR_CLIP_MUTED
@@ -168,12 +169,6 @@ export class WebGL2Renderer implements TimelineRenderer {
       }
     }
 
-    // Playhead
-    const phX = sampleToX(playheadSample, vp);
-    if (phX >= 0 && phX <= vp.widthPx) {
-      this.pushQuad(phX - 1, 0, 2, vp.heightPx, COLOR_PLAYHEAD, vp);
-    }
-
     // Upload and draw
     gl.useProgram(this.program);
     gl.bindVertexArray(this.vao);
@@ -191,7 +186,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     gl.bindVertexArray(null);
 
     // Overlay: ruler text and clip labels (2D canvas)
-    this.drawOverlay(vp, tracks, selectedClipId, contentY);
+    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample);
   }
 
   private drawPeaks(
@@ -229,28 +224,34 @@ export class WebGL2Renderer implements TimelineRenderer {
   private drawOverlay(
     vp: Viewport,
     tracks: TrackDetail[],
-    _selectedClipId: string | null,
+    _selectedClipIds: ReadonlySet<string>,
     contentY: number,
+    playheadSample: number,
   ): void {
     const ctx = this.overlayCtx;
     ctx.clearRect(0, 0, vp.widthPx, vp.heightPx);
 
     // Ruler tick marks and labels
     ctx.fillStyle = "#aaa";
-    ctx.font = "10px monospace";
+    ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.textBaseline = "top";
-    const dur = vp.endSample - vp.startSample;
-    const step = niceStep(dur, vp.widthPx, vp.sampleRate);
+    const beatSamples = (vp.sampleRate * 60) / vp.tempoBpm;
+    const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
+    const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
+    const step = beatSamples * beatStride;
     const firstTick = Math.ceil(vp.startSample / step) * step;
     for (let s = firstTick; s < vp.endSample; s += step) {
       const x = sampleToX(s, vp);
-      ctx.fillRect(x, RULER_HEIGHT_PX - 6, 1, 5);
-      const label = formatSeconds(s / vp.sampleRate);
-      ctx.fillText(label, x + 2, 4);
+      ctx.fillRect(x, contentY - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
+      const beatIndex = Math.round(s / beatSamples);
+      const label = beatStride === 1 && beatIndex % 4 !== 0
+        ? `${Math.floor(beatIndex / 4) + 1}.${beatIndex % 4 + 1}`
+        : `${Math.floor(beatIndex / 4) + 1}`;
+      ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
     }
 
     // Clip name labels
-    ctx.font = "9px monospace";
+    ctx.font = `${9 * vp.dpr}px monospace`;
     ctx.fillStyle = "rgba(255,255,255,0.75)";
     for (let ti = 0; ti < tracks.length; ti++) {
       const track = tracks[ti];
@@ -264,9 +265,22 @@ export class WebGL2Renderer implements TimelineRenderer {
         ctx.save();
         ctx.rect(px.x + 2, cy + 2, px.w - 4, px.h - 4);
         ctx.clip();
-        ctx.fillText(track.name, px.x + 3, cy + 2);
+        ctx.fillText(track.name, px.x + 3 * vp.dpr, cy + 2 * vp.dpr);
         ctx.restore();
       }
+    }
+
+    // The playhead belongs on the top-most canvas. The HTML clip-label layer sits
+    // above WebGL, so drawing this in WebGL made it disappear over every clip.
+    const playheadX = sampleToX(playheadSample, vp);
+    if (playheadX >= 0 && playheadX <= vp.widthPx) {
+      ctx.fillStyle = "#ff6633";
+      ctx.fillRect(playheadX - vp.dpr, 0, Math.max(2, 2 * vp.dpr), vp.heightPx);
+      ctx.beginPath();
+      ctx.moveTo(playheadX - 5 * vp.dpr, 0);
+      ctx.lineTo(playheadX + 5 * vp.dpr, 0);
+      ctx.lineTo(playheadX, 7 * vp.dpr);
+      ctx.fill();
     }
   }
 
@@ -356,27 +370,4 @@ function compileShader(
     throw new Error("Shader compile failed: " + gl.getShaderInfoLog(shader));
   }
   return shader;
-}
-
-function niceStep(
-  durationSamples: number,
-  widthPx: number,
-  sampleRate: number,
-): number {
-  const minPixelsPerTick = 60;
-  const durationSec = durationSamples / sampleRate;
-  const rawStep = (durationSec * minPixelsPerTick) / widthPx;
-  const steps = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300];
-  for (const s of steps) {
-    if (s >= rawStep) return Math.round(s * sampleRate);
-  }
-  return Math.round(300 * sampleRate);
-}
-
-function formatSeconds(s: number): string {
-  const m = Math.floor(s / 60);
-  const sec = s - m * 60;
-  return m > 0
-    ? `${m}:${sec.toFixed(1).padStart(4, "0")}`
-    : `${sec.toFixed(1)}`;
 }

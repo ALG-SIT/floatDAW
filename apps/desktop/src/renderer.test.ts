@@ -27,6 +27,8 @@ const viewport: Viewport = {
   trackCount: 1,
   laneHeightPx: 80,
   sampleRate: 48_000,
+  tempoBpm: 120,
+  dpr: 1,
 };
 
 describe("clipToPixels", () => {
