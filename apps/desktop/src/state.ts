@@ -27,6 +27,7 @@ export const initialUiState: UiState = {
 export type UiAction =
   | { type: "loaded"; project: DesktopState; drafts: Draft[] }
   | { type: "event"; event: DesktopEvent }
+  | { type: "transport_ack"; playing: boolean; positionSample: number }
   | { type: "busy"; busy: boolean }
   | { type: "error"; error: string | null };
 
@@ -73,6 +74,9 @@ export function reduceUiState(state: UiState, action: UiAction): UiState {
         return { ...state, backend: action.event.backend };
       }
       return state;
+    case "transport_ack":
+      if (!state.transport) return state;
+      return { ...state, transport: { ...state.transport, playing: action.playing, position_sample: action.positionSample } };
     case "busy":
       return { ...state, busy: action.busy };
     case "error":

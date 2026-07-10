@@ -15,6 +15,7 @@ import { trackColor } from "./components/trackColors";
 import { clipToPixels, xToSample, type PeakData, type Viewport } from "./renderer";
 import type { Batch, ClipDetail, TrackDetail } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
+import { peakQueryPlan } from "./waveform";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
@@ -117,13 +118,10 @@ export default function Timeline(props: Props) {
       for (const clip of tracks[ti].clips) {
         if (clip.content.type !== "audio" || pendingPeaksRef.current.has(clip.clip_id)
           || !clipToPixels(clip, ti, vp)) continue;
-        const sourceStart = clip.content.value.source_start;
-        const sourceEnd = sourceStart + clip.content.value.source_len;
-        if (sourceEnd <= sourceStart) continue;
-        // A cache entry represents the entire source range. The previous viewport-only
-        // replacement left the rest of a visible clip without bins after resize/fit.
         const fullWidthCss = clip.extent.len / view.samplesPerPixel;
-        const bins = Math.max(4, Math.min(8_192, Math.ceil(fullWidthCss / 2)));
+        const plan = peakQueryPlan(clip.content.value.source_start, clip.content.value.source_len, fullWidthCss);
+        if (!plan) continue;
+        const { startFrame: sourceStart, endFrame: sourceEnd, bins } = plan;
         const cached = peaksRef.current.get(clip.clip_id);
         if (cached && cached.startFrame === sourceStart && cached.endFrame === sourceEnd
           && cached.bins >= bins) continue;
@@ -133,6 +131,10 @@ export default function Timeline(props: Props) {
           startFrame: sourceStart, endFrame: sourceEnd, bins,
         }).then((buffer) => {
           const data = new Float32Array(buffer);
+          if (data.length !== bins * 2) {
+            console.warn("query_peaks returned an unexpected bin count", { requested: bins, returned: data.length / 2, sourceStart, sourceEnd });
+            return;
+          }
           const peak: PeakData = { data, bins: data.length / 2, startFrame: sourceStart, endFrame: sourceEnd };
           peaksRef.current.set(clip.clip_id, peak);
           rendererRef.current?.updatePeaks(clip.clip_id, peak);

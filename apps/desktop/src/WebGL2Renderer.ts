@@ -6,6 +6,7 @@ import {
   clipToPixels,
   sampleToX,
 } from "./renderer";
+import { visibleWaveformColumns } from "./waveform";
 
 // Each vertex: x, y (NDC), r, g, b, a
 const FLOATS_PER_VERTEX = 6;
@@ -117,6 +118,18 @@ export class WebGL2Renderer implements TimelineRenderer {
     this.pushQuad(0, 0, vp.widthPx, rulerHeight, COLOR_RULER_BG, vp);
 
     const contentY = rulerHeight;
+    let visibleClips = 0;
+    let visibleAudioClips = 0;
+    for (let ti = 0; ti < tracks.length; ti++) {
+      for (const clip of tracks[ti].clips) {
+        if (clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY })) {
+          visibleClips++;
+          if (clip.content.type === "audio") visibleAudioClips++;
+        }
+      }
+    }
+    const waveformColumnLimit = visibleAudioClips === 0 ? 0 : Math.max(1,
+      Math.floor((MAX_QUADS - 1 - tracks.length - visibleClips) / visibleAudioClips));
 
     // Track lane backgrounds
     for (let i = 0; i < tracks.length; i++) {
@@ -149,19 +162,17 @@ export class WebGL2Renderer implements TimelineRenderer {
           if (peak && peak.bins > 0 && px.w > 1) {
             const sourceStart = clip.content.value.source_start;
             const sourceLength = clip.content.value.source_len;
-            const pixelsPerSourceFrame = px.fullW / sourceLength;
-            const peakX =
-              px.fullX + (peak.startFrame - sourceStart) * pixelsPerSourceFrame;
-            const peakW =
-              (peak.endFrame - peak.startFrame) * pixelsPerSourceFrame;
             this.drawPeaks(
               peak,
-              peakX,
+              sourceStart,
+              sourceLength,
+              px.fullX,
               cy + 1,
-              peakW,
+              px.fullW,
               px.h - 2,
               px.x,
               px.x + px.w,
+              waveformColumnLimit,
               vp,
             );
           }
@@ -191,33 +202,26 @@ export class WebGL2Renderer implements TimelineRenderer {
 
   private drawPeaks(
     peak: PeakData,
+    sourceStart: number,
+    sourceLength: number,
     clipX: number,
     clipY: number,
     clipW: number,
     clipH: number,
     visibleStartX: number,
     visibleEndX: number,
+    maxColumns: number,
     vp: Viewport,
   ): void {
     const mid = clipY + clipH / 2;
     const half = clipH / 2;
-    const binW = clipW / peak.bins;
-    const firstBin = Math.max(
-      0,
-      Math.floor((visibleStartX - clipX) / binW),
-    );
-    const lastBin = Math.min(
-      peak.bins,
-      Math.ceil((visibleEndX - clipX) / binW),
-    );
-    for (let b = firstBin; b < lastBin; b++) {
-      const minV = peak.data[b * 2];
-      const maxV = peak.data[b * 2 + 1];
-      const yTop = mid + minV * half; // min is negative so yTop < mid
-      const yBot = mid + maxV * half;
+    const columns = visibleWaveformColumns(peak, sourceStart, sourceLength, clipX, clipW,
+      visibleStartX, visibleEndX, maxColumns);
+    for (const column of columns) {
+      const yTop = mid + column.min * half;
+      const yBot = mid + column.max * half;
       const h = Math.max(1, yBot - yTop);
-      const x = clipX + b * binW;
-      this.pushQuad(x, yTop, Math.max(1, binW - 0.5), h, COLOR_WAVEFORM, vp);
+      this.pushQuad(column.x, yTop, column.width, h, COLOR_WAVEFORM, vp);
     }
   }
 

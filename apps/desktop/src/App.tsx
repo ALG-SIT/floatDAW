@@ -679,6 +679,21 @@ export default function App() {
     [refresh],
   );
 
+  const controlTransport = useCallback(async (action: "play" | "stop") => {
+    const started = performance.now();
+    // Transport is runtime-only: avoid the command busy state and the four-query project reload.
+    // Apply the backend acknowledgement immediately instead of waiting for the 15 Hz event tick.
+    try {
+      const result = await invoke<{ playing: boolean; position_sample: number }>("transport_control", {
+        action: { action },
+      });
+      dispatch({ type: "transport_ack", playing: result.playing, positionSample: result.position_sample });
+      console.debug("transport latency", { action, invokeAckMs: performance.now() - started });
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
+  }, []);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void (async () => {
@@ -719,7 +734,7 @@ export default function App() {
       const editing = target?.matches("input, textarea, [contenteditable='true']") ?? false;
       if (!editing && event.code === "Space") {
         event.preventDefault();
-        void run(() => invoke("transport_control", { action: { action: (ui.transport ?? ui.project?.transport)?.playing ? "stop" : "play" } }));
+        void controlTransport((ui.transport ?? ui.project?.transport)?.playing ? "stop" : "play");
         return;
       }
       if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
@@ -742,7 +757,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [run, ui.transport, ui.project?.transport]);
+  }, [controlTransport, run, ui.transport, ui.project?.transport]);
 
   const transport = ui.transport ?? ui.project?.transport;
   const tracks = ui.project?.tracks ?? [];
@@ -913,26 +928,14 @@ export default function App() {
           <button
             className={transport?.playing ? "active" : ""}
             onClick={() =>
-              void run(
-                () =>
-                  invoke("transport_control", {
-                    action: { action: "play" },
-                  }),
-                false,
-              )
+              void controlTransport("play")
             }
           >
             <span aria-hidden="true">▶</span><span className="sr-only">Play</span>
           </button>
           <button
             onClick={() =>
-              void run(
-                () =>
-                  invoke("transport_control", {
-                    action: { action: "stop" },
-                  }),
-                false,
-              )
+              void controlTransport("stop")
             }
           >
             <span aria-hidden="true">■</span><span className="sr-only">Stop</span>

@@ -126,6 +126,114 @@ fn import_edit_save_and_play_runs_as_one_service_flow() {
 }
 
 #[test]
+fn thirty_second_wav_peak_query_returns_requested_bins_across_full_range() {
+    let project_dir = tempdir().unwrap();
+    let source_dir = tempdir().unwrap();
+    let source_path = source_dir.path().join("thirty-seconds.wav");
+    let frames = 48_000usize * 30;
+    let mut writer = hound::WavWriter::create(
+        &source_path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for frame in 0..frames {
+        // A changing envelope makes missing/zero-filled tail ranges observable.
+        let value = ((frame as f32 * 0.017).sin() * (0.2 + 0.8 * frame as f32 / frames as f32))
+            .clamp(-1.0, 1.0);
+        writer.write_sample(value).unwrap();
+    }
+    writer.finalize().unwrap();
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(101)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    let media_id = MediaId::from_uuid(id(102));
+    service
+        .import_wav(
+            &MediaImportService::new(project_dir.path(), 48_000),
+            &source_path,
+            media_id,
+            context(1),
+        )
+        .unwrap();
+    for bins in [4, 512, 8_192] {
+        let started = std::time::Instant::now();
+        let bytes = service
+            .query_peaks(media_id, 0, 0, frames as u64, bins)
+            .unwrap();
+        eprintln!(
+            "peak_harness frames={frames} requested_bins={bins} returned_bins={} elapsed_us={}",
+            bytes.len() / 8,
+            started.elapsed().as_micros()
+        );
+        assert_eq!(bytes.len(), bins as usize * 8);
+        let pairs: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let active = pairs
+            .chunks_exact(2)
+            .filter(|pair| pair[1] - pair[0] > 1e-4)
+            .count();
+        eprintln!("peak_harness active_bins={active}/{bins}");
+        assert_eq!(
+            active, bins as usize,
+            "every requested range must contain waveform data"
+        );
+    }
+}
+
+#[test]
+fn resident_transport_play_reaches_first_callback_without_rebuild() {
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(103)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    let transport = service.transport();
+    let mut stream = NullBackend::new()
+        .open_output(
+            StreamRequest::stereo(48_000, 256),
+            service.take_rt_processor().unwrap().into_callback(),
+        )
+        .unwrap();
+    let received = std::time::Instant::now();
+    transport.play();
+    let engine_us = received.elapsed().as_micros();
+    let mut output = [0.0; 512];
+    stream.process_block(&mut output).unwrap();
+    let callback_us = received.elapsed().as_micros();
+    eprintln!("transport_harness engine_reflected_us={engine_us} first_callback_us={callback_us}");
+    assert!(transport.position() > 0);
+}
+
+#[test]
 fn dedicated_service_thread_commits_and_publishes_before_rt_continues() {
     let tempo_map = float_core::TempoMap::constant(48_000, 120.0).unwrap();
     let project = Project::new(

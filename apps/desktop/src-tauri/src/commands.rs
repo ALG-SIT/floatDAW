@@ -182,7 +182,15 @@ pub async fn transport_control(
     state: State<'_, DesktopRuntime>,
     action: TransportAction,
 ) -> Result<TransportStateView, String> {
-    state.facade.transport_control(action).map_err(error_string)
+    let started = std::time::Instant::now();
+    let result = state.facade.transport_control(action).map_err(error_string);
+    if std::env::var_os("FLOAT_TRANSPORT_LATENCY_LOG").is_some() {
+        eprintln!(
+            "transport_latency command_to_engine_us={}",
+            started.elapsed().as_micros()
+        );
+    }
+    result
 }
 
 #[tauri::command]

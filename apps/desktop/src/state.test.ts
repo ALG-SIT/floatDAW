@@ -41,4 +41,12 @@ describe("reduceUiState", () => {
     expect(withTransport.transport?.playing).toBe(true);
     expect(withTransport.project).toBeNull();
   });
+
+  it("applies a transport command acknowledgement without reloading project state", () => {
+    const transport = { playing: false, position_sample: 12, musical: { bar: 1, beat: 1, tick: 0 } };
+    const state = { project: null, drafts: [], transport, backend: null, busy: false, error: null };
+    const next = reduceUiState(state, { type: "transport_ack", playing: true, positionSample: 12 });
+    expect(next.transport?.playing).toBe(true);
+    expect(next.busy).toBe(false);
+  });
 });
