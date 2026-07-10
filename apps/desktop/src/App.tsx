@@ -629,6 +629,11 @@ export default function App() {
   const [effectParamDraft, setEffectParamDraft] = useState<Record<string, number>>({});
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
+  const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
+  const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
+  const [browserOpen, setBrowserOpen] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
 
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
@@ -688,6 +693,14 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      if (event.key === "Escape") {
+        setPaletteOpen(false);
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void run(() => invoke("save_project"), false);
@@ -780,14 +793,47 @@ export default function App() {
   }
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}>
+      <aside className="browser-pane" aria-label="Browser">
+        <div className="pane-title">
+          <div><span className="eyebrow">LIBRARY</span><h2>Browser</h2></div>
+          <button className="icon-button" onClick={() => setBrowserOpen(false)} aria-label="Close browser">×</button>
+        </div>
+        <label className="search-field">
+          <span aria-hidden="true">⌕</span>
+          <input placeholder="Search files, plugins, presets" />
+          <kbd>⌘F</kbd>
+        </label>
+        <nav className="browser-tabs" aria-label="Browser categories">
+          <button className="active">Project</button><button>Plugins</button><button>Presets</button>
+        </nav>
+        <div className="browser-tree">
+          <p className="tree-label">PROJECT TRACKS</p>
+          {tracks.map((track, index) => (
+            <button className="tree-item" key={track.track_id} onClick={() => setContextTab("inspector")}>
+              <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
+              <span><strong>{track.name}</strong><small>{track.kind} · {track.clips.length} clips</small></span>
+              <b>{track.effects.length}</b>
+            </button>
+          ))}
+          <p className="tree-label">QUICK ACCESS</p>
+          <button className="tree-item"><span><strong>Recent media</strong><small>Imported audio</small></span></button>
+          <button className="tree-item"><span><strong>Favorites</strong><small>Plugins & presets</small></span></button>
+        </div>
+        <button className="import-drop" disabled={ui.busy} onClick={() => void run(() => invoke("import_media"))}>
+          <span>＋</span><strong>Import audio</strong><small>WAV files</small>
+        </button>
+      </aside>
       <section className="editor-pane">
         <header className="topbar">
           <div>
-            <h1>Float DAW</h1>
+            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className="project-state">● Saved</span></div>
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
+            <div className="profile-switch" aria-label="Layout profile">
+              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} onClick={() => setLayoutProfile(profile)}>{profile}</button>)}
+            </div>
             <span className={`backend backend-${backend?.state}`}>
               {backend?.state ?? "unknown"}
             </span>
@@ -839,7 +885,7 @@ export default function App() {
               )
             }
           >
-            Play
+            <span aria-hidden="true">▶</span><span className="sr-only">Play</span>
           </button>
           <button
             onClick={() =>
@@ -852,7 +898,7 @@ export default function App() {
               )
             }
           >
-            Stop
+            <span aria-hidden="true">■</span><span className="sr-only">Stop</span>
           </button>
           <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
           <span>
@@ -898,10 +944,17 @@ export default function App() {
           </button>
         </nav>
 
+        <section className="intent-strip">
+          <span className="intent-icon">◎</span>
+          <div><span className="eyebrow">PROJECT INTENT</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
+          <button className="scope-chip" onClick={() => setContextTab("partner")}>Scope · {selectedClip ? selectedClip.track.name : "Entire project"}</button>
+          <span className="draft-count">◇ {pendingDrafts.length} draft{pendingDrafts.length === 1 ? "" : "s"}</span>
+        </section>
+
         <section className="timeline-section">
           <div className="section-heading">
             <div>
-              <h2>Timeline</h2>
+              <h2>Arrangement</h2>
               <span>
                 rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
               </span>
@@ -915,7 +968,7 @@ export default function App() {
               Snap musical
             </label>
           </div>
-          {tracks.length > 0 && (
+          <div className="timeline-viewport">
             <Timeline
               tracks={tracks}
               sampleRate={ui.project.sample_rate}
@@ -934,7 +987,7 @@ export default function App() {
                 }
               }}
             />
-          )}
+          </div>
         </section>
 
         {selectedClip && (
@@ -956,6 +1009,28 @@ export default function App() {
             onApplyBatch={(batch) => void applyBatch(batch)}
           />
         )}
+
+        <section className="detail-deck" aria-label="Device chain">
+          <nav className="deck-tabs">
+            <button>Detail Deck</button>
+            <button className="active">Device Chain</button>
+            <button>Piano Roll</button>
+            <button>Audio Editor</button>
+            <button>Automation</button>
+            <button>Mixer</button>
+            <span className="spacer" />
+            <span>View: ▦</span>
+          </nav>
+          <div className="device-rack">
+            <article className="meter-device compact"><strong>Input</strong><div className="meter-bars"><i /><i /></div><small>0.0 dB</small></article>
+            <article className="rack-device eq-device"><strong><i /> EQ</strong><div className="eq-graph"><span className="eq-line" /><b>●</b><b>●</b><b>●</b></div><div className="knob-row"><span>◔<small>Low</small></span><span>◔<small>Mid</small></span><span>◔<small>High</small></span></div></article>
+            <article className="rack-device"><strong><i /> Compressor</strong><div className="compressor-graph"><span /></div><div className="device-values"><span>Thresh<br/><b>-21.0 dB</b></span><span>Ratio<br/><b>3.5 : 1</b></span><span>Mix<br/><b>100%</b></span></div></article>
+            <article className="rack-device narrow"><strong><i /> Saturation</strong><div className="big-knob">◔</div><span className="value-label">Drive&nbsp; 18%</span><div className="big-knob small">◔</div><span className="value-label">Tone&nbsp; 0.00</span></article>
+            <article className="rack-device draft-device"><span className="device-badge">Draft</span><strong><i /> De-esser</strong><div className="wave-preview">⌁⌁⌁⌁⌁</div><small>Vocal control</small></article>
+            <article className="rack-device"><strong><i /> Reverb</strong><div className="reverb-preview"/><div className="knob-row two"><span>◔<small>Decay<br/>1.8 s</small></span><span>◔<small>Mix</small></span></div></article>
+            <article className="meter-device compact"><strong>Output</strong><div className="meter-bars"><i /><i /></div><small>0.0 dB</small></article>
+          </div>
+        </section>
 
         <section className="tracks">
           <div className="section-heading">
@@ -1262,8 +1337,15 @@ export default function App() {
         </section>
       </section>
 
-      <aside className="ai-pane">
-        <section>
+      <aside className="ai-pane" aria-label="Context dock">
+        <div className="context-header">
+          <div><span className="eyebrow">CONTEXT</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
+          <span className="partner-mode">Local · Suggest</span>
+        </div>
+        <nav className="context-tabs">
+          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
+        </nav>
+        {contextTab === "analysis" && <section>
           <div className="semantic-panel">
             <div className="section-heading">
               <div>
@@ -1288,9 +1370,9 @@ export default function App() {
               </span>
             </div>
           </div>
-        </section>
+        </section>}
 
-        <section>
+        {contextTab === "partner" && <section>
           <div className="section-heading">
             <div>
               <h2>AI Proposals</h2>
@@ -1344,7 +1426,7 @@ export default function App() {
                   {draft.analysis_before && draft.analysis_after && (
                     <div className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
                       <strong style={{ display: "block", marginBottom: "4px" }}>実測差分 (Analysis Comparison)</strong>
-                      <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                        <table className="analysis-table">
                         <thead>
                           <tr style={{ borderBottom: "1px solid #ccc" }}>
                             <th style={{ textAlign: "left", padding: "4px" }}>指標</th>
@@ -1386,7 +1468,7 @@ export default function App() {
                       <span style={{ fontWeight: "bold" }}>現在の提案</span>
                     </div>
                   )}
-                  <div className="refine-form" style={{ marginTop: "12px", borderTop: "1px solid #eee", paddingTop: "8px", paddingBottom: "8px" }}>
+                  <div className="refine-form">
                     <strong style={{ display: "block", marginBottom: "4px" }}>この提案を精錬する (Refine)</strong>
                     <div style={{ display: "flex", gap: "8px" }}>
                       <select
@@ -1501,9 +1583,16 @@ export default function App() {
               </button>
             </div>
           )}
-        </section>
+        </section>}
 
-        <section className="http-grants">
+        {contextTab === "inspector" && <section className="inspector-empty">
+          <span className="inspector-glyph">◎</span>
+          <h3>{selectedClip ? "Clip selected" : "Select something to inspect"}</h3>
+          <p>{selectedClip ? `${selectedClip.track.name} · ${selectedClip.clip.clip_id.slice(0, 8)}` : "Choose a track, clip, or device to see its properties and draft differences."}</p>
+          {selectedClip && <button onClick={() => setContextTab("partner")}>Ask Partner about selection</button>}
+        </section>}
+
+        {contextTab === "analysis" && <section className="http-grants">
           <div className="section-heading">
             <div>
               <h2>Local HTTP Access</h2>
@@ -1547,9 +1636,9 @@ export default function App() {
               </div>
             ))}
           </div>
-        </section>
+        </section>}
 
-        <section className="history-section">
+        {contextTab === "history" && <section className="history-section">
           <div className="section-heading">
             <div>
               <h2>History</h2>
@@ -1570,8 +1659,19 @@ export default function App() {
               </article>
             ))}
           </div>
-        </section>
+        </section>}
       </aside>
+      <footer className="status-bar">
+        <span><i className="status-ok" /> Audio ready</span><span>{ui.project.sample_rate / 1000} kHz</span><span>Buffer stable</span>
+        <span className="spacer" /><span>{tracks.length} tracks</span><span>{ui.project.media_issues?.length ? `${ui.project.media_issues.length} warnings` : "No warnings"}</span><button onClick={() => setPaletteOpen(true)}>⌘K Commands</button>
+      </footer>
+      {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
+        <section className="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" onMouseDown={(event) => event.stopPropagation()}>
+          <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder="Search commands or ask Partner…" /><kbd>ESC</kbd></label>
+          <p className="tree-label">AVAILABLE COMMANDS</p>
+          {["Import audio", "Add audio track", "Add MIDI track", "Save project", "Ask Partner about selected audio"].filter((item) => item.toLowerCase().includes(paletteQuery.toLowerCase())).map((item, index) => <button key={item}><span>{index < 4 ? "⌘" : "◇"}</span><strong>{item}</strong><small>{index < 4 ? "Command" : "Partner request"}</small></button>)}
+        </section>
+      </div>}
     </main>
   );
 }

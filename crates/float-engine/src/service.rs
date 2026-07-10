@@ -417,7 +417,12 @@ impl EngineService {
         context: ApplyContext,
     ) -> Result<ImportedMedia, EngineServiceError> {
         let imported = importer.import_wav(source, media_id)?;
+        // Build peaks before publishing the revision. Revision subscribers refresh the
+        // timeline immediately, so publishing first leaves a visible clip with no
+        // waveform while the (potentially expensive) pyramid is still being built.
+        let pyramid = float_media::PeakPyramid::build(imported.buffer());
         self.media.insert(media_id, imported.buffer().clone());
+        self.peaks.insert(media_id, pyramid);
         let result = self.apply_batch(
             Batch::new(
                 "Import WAV",
@@ -429,10 +434,9 @@ impl EngineService {
         );
         if let Err(error) = result {
             self.media.remove(&media_id);
+            self.peaks.remove(&media_id);
             return Err(error);
         }
-        self.peaks
-            .insert(media_id, float_media::PeakPyramid::build(imported.buffer()));
         Ok(imported)
     }
 
@@ -444,15 +448,16 @@ impl EngineService {
         context: ApplyContext,
     ) -> Result<CommitResult, EngineServiceError> {
         let media_id = imported.asset().id();
+        // Keep peak generation on the pre-commit side of the revision boundary so
+        // the first timeline refresh can query the waveform immediately.
+        let pyramid = float_media::PeakPyramid::build(imported.buffer());
         self.media.insert(media_id, imported.buffer().clone());
+        self.peaks.insert(media_id, pyramid);
         match self.apply_batch(batch, context) {
-            Ok(result) => {
-                self.peaks
-                    .insert(media_id, float_media::PeakPyramid::build(imported.buffer()));
-                Ok(result)
-            }
+            Ok(result) => Ok(result),
             Err(error) => {
                 self.media.remove(&media_id);
+                self.peaks.remove(&media_id);
                 Err(error)
             }
         }

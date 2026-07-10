@@ -13,6 +13,7 @@ import { clipToPixels, xToSample } from "./renderer";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
+const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;
 const MIN_SAMPLES_PER_PIXEL = 1;
 const MAX_SAMPLES_PER_PIXEL = 96000 * 60;
@@ -121,9 +122,10 @@ export default function Timeline({
     const gl = glRef.current;
     if (!gl) return null;
     const dpr = window.devicePixelRatio || 1;
-    const widthPx = gl.clientWidth * dpr;
+    const widthCssPx = gl.clientWidth;
+    const widthPx = widthCssPx * dpr;
     const heightPx = gl.clientHeight * dpr;
-    const endSample = view.startSample + view.samplesPerPixel * widthPx;
+    const endSample = view.startSample + view.samplesPerPixel * widthCssPx;
     return {
       startSample: view.startSample,
       endSample,
@@ -194,26 +196,73 @@ export default function Timeline({
         for (const clip of track.clips) {
           if (clip.content.type !== "audio") continue;
           const mediaId = clip.content.value.media_id;
-          if (peaksRef.current.has(mediaId)) continue;
-          if (pendingPeaksRef.current.has(mediaId)) continue;
+          const peakKey = clip.clip_id;
           const px = clipToPixels(clip, ti, vp);
           if (!px) continue;
-          const bins = Math.max(4, Math.round(px.w / dpr / 2));
-          pendingPeaksRef.current.add(mediaId);
+          const clipStart = clip.placement.start;
+          const clipLength = clip.extent.len;
+          if (clipLength <= 0) continue;
+          const sourceStart = clip.content.value.source_start;
+          const sourceLength = clip.content.value.source_len;
+          const visibleStart = Math.max(clipStart, vp.startSample);
+          const visibleEnd = Math.min(clipStart + clipLength, vp.endSample);
+          const framesPerProjectSample = sourceLength / clipLength;
+          const visibleSourceStart = Math.max(
+            sourceStart,
+            Math.floor(
+              sourceStart + (visibleStart - clipStart) * framesPerProjectSample,
+            ),
+          );
+          const visibleSourceEnd = Math.min(
+            sourceStart + sourceLength,
+            Math.ceil(
+              sourceStart + (visibleEnd - clipStart) * framesPerProjectSample,
+            ),
+          );
+          const cached = peaksRef.current.get(peakKey);
+          if (
+            cached &&
+            cached.startFrame <= visibleSourceStart &&
+            cached.endFrame >= visibleSourceEnd
+          ) continue;
+          if (pendingPeaksRef.current.has(peakKey)) continue;
+
+          // Fetch one viewport of overscan on either side. This preserves detail for
+          // long files and avoids issuing a new IPC request on every small scroll.
+          const visibleFrames = Math.max(1, visibleSourceEnd - visibleSourceStart);
+          const queryStart = Math.max(
+            sourceStart,
+            Math.floor(visibleSourceStart - visibleFrames),
+          );
+          const queryEnd = Math.min(
+            sourceStart + sourceLength,
+            Math.ceil(visibleSourceEnd + visibleFrames),
+          );
+          const overscanRatio = (queryEnd - queryStart) / visibleFrames;
+          const bins = Math.max(
+            4,
+            Math.min(8_192, Math.round((px.w / dpr / 2) * overscanRatio)),
+          );
+          pendingPeaksRef.current.add(peakKey);
           void invoke<ArrayBuffer>("query_peaks", {
             mediaId,
             channel: 0,
-            startFrame: 0,
-            endFrame: clip.content.value.source_len,
+            startFrame: queryStart,
+            endFrame: queryEnd,
             bins,
           }).then((buf) => {
-            pendingPeaksRef.current.delete(mediaId);
+            pendingPeaksRef.current.delete(peakKey);
             const data = new Float32Array(buf);
-            const peakData: PeakData = { data, bins: data.length / 2 };
-            peaksRef.current.set(mediaId, peakData);
-            rendererRef.current?.updatePeaks(mediaId, peakData);
+            const peakData: PeakData = {
+              data,
+              bins: data.length / 2,
+              startFrame: queryStart,
+              endFrame: queryEnd,
+            };
+            peaksRef.current.set(peakKey, peakData);
+            rendererRef.current?.updatePeaks(peakKey, peakData);
           }).catch(() => {
-            pendingPeaksRef.current.delete(mediaId);
+            pendingPeaksRef.current.delete(peakKey);
           });
         }
       }
@@ -312,7 +361,7 @@ export default function Timeline({
       if (!drag) return;
       const dx = event.clientX - drag.pointerStartX;
       const dpr = window.devicePixelRatio || 1;
-      const delta = dx * view.samplesPerPixel * dpr;
+      const delta = dx * view.samplesPerPixel;
       if (drag.kind === "move") {
         setDragPreview(delta);
       } else {
@@ -329,8 +378,7 @@ export default function Timeline({
       setDragPreview(null);
       if (!drag) return;
       const dx = event.clientX - drag.pointerStartX;
-      const dpr = window.devicePixelRatio || 1;
-      const delta = Math.round(dx * view.samplesPerPixel * dpr);
+      const delta = Math.round(dx * view.samplesPerPixel);
       if (Math.abs(delta) < 4) return; // treat as click, no move
 
       const clip = drag.clip;
@@ -449,7 +497,10 @@ export default function Timeline({
     quantizeSampleToBeat,
   ]);
 
-  const totalHeight = RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX;
+  const totalHeight = Math.max(
+    MIN_TIMELINE_CONTENT_HEIGHT_PX,
+    RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX,
+  );
 
   return (
     <div
@@ -464,6 +515,30 @@ export default function Timeline({
         ref={glRef}
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
       />
+      <div className="timeline-region-layer" aria-hidden="true">
+        {tracks.flatMap((track, trackIndex) =>
+          track.clips.map((clip) => {
+            const left = (clip.placement.start - view.startSample) / view.samplesPerPixel;
+            const width = clip.extent.len / view.samplesPerPixel;
+            if (left + width < 0) return null;
+            return (
+              <div
+                className={`timeline-region${clip.clip_id === selectedClipId ? " selected" : ""}${track.mute ? " muted" : ""}`}
+                key={clip.clip_id}
+                style={{
+                  left,
+                  top: RULER_HEIGHT_PX + trackIndex * LANE_HEIGHT_PX + 5,
+                  width: Math.max(8, width),
+                  height: LANE_HEIGHT_PX - 10,
+                }}
+              >
+                <strong>{track.name}</strong>
+                <span>{clip.content.type === "audio" ? "AUDIO" : "MIDI"}</span>
+              </div>
+            );
+          }),
+        )}
+      </div>
       <canvas
         ref={overlayRef}
         style={{
@@ -474,6 +549,19 @@ export default function Timeline({
           pointerEvents: "none",
         }}
       />
+      <div className="sr-only" role="listbox" aria-label="Timeline clips">
+        {tracks.flatMap((track) =>
+          track.clips.map((clip) => (
+            <div
+              role="option"
+              aria-selected={clip.clip_id === selectedClipId}
+              key={`accessible-${clip.clip_id}`}
+            >
+              {track.name}, starts at sample {clip.placement.start}, length {clip.extent.len} samples
+            </div>
+          )),
+        )}
+      </div>
     </div>
   );
 }

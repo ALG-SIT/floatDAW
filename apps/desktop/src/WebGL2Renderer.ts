@@ -143,10 +143,26 @@ export class WebGL2Renderer implements TimelineRenderer {
 
         // Waveform peaks
         if (clip.content.type === "audio") {
-          const mediaId = clip.content.value.media_id;
-          const peak = this.peaks.get(mediaId) ?? _peaksMap.get(mediaId);
+          const peak =
+            this.peaks.get(clip.clip_id) ?? _peaksMap.get(clip.clip_id);
           if (peak && peak.bins > 0 && px.w > 1) {
-            this.drawPeaks(peak, px.x, cy + 1, px.w, px.h - 2, vp);
+            const sourceStart = clip.content.value.source_start;
+            const sourceLength = clip.content.value.source_len;
+            const pixelsPerSourceFrame = px.fullW / sourceLength;
+            const peakX =
+              px.fullX + (peak.startFrame - sourceStart) * pixelsPerSourceFrame;
+            const peakW =
+              (peak.endFrame - peak.startFrame) * pixelsPerSourceFrame;
+            this.drawPeaks(
+              peak,
+              peakX,
+              cy + 1,
+              peakW,
+              px.h - 2,
+              px.x,
+              px.x + px.w,
+              vp,
+            );
           }
         }
       }
@@ -184,12 +200,22 @@ export class WebGL2Renderer implements TimelineRenderer {
     clipY: number,
     clipW: number,
     clipH: number,
+    visibleStartX: number,
+    visibleEndX: number,
     vp: Viewport,
   ): void {
     const mid = clipY + clipH / 2;
     const half = clipH / 2;
     const binW = clipW / peak.bins;
-    for (let b = 0; b < peak.bins; b++) {
+    const firstBin = Math.max(
+      0,
+      Math.floor((visibleStartX - clipX) / binW),
+    );
+    const lastBin = Math.min(
+      peak.bins,
+      Math.ceil((visibleEndX - clipX) / binW),
+    );
+    for (let b = firstBin; b < lastBin; b++) {
       const minV = peak.data[b * 2];
       const maxV = peak.data[b * 2 + 1];
       const yTop = mid + minV * half; // min is negative so yTop < mid

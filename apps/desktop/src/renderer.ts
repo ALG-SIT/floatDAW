@@ -9,6 +9,18 @@ export interface ClipRect {
   mediaId: string | null;
 }
 
+/** Pixel geometry for a clip, including its unclipped timeline bounds. */
+export interface ClipPixelRect {
+  x: number;
+  w: number;
+  y: number;
+  h: number;
+  /** Clip start before clamping to the viewport. */
+  fullX: number;
+  /** Clip width before clamping to the viewport. */
+  fullW: number;
+}
+
 /** Viewport in sample space. */
 export interface Viewport {
   /** Leftmost visible sample. */
@@ -31,6 +43,9 @@ export interface PeakData {
   /** Interleaved [min, max] f32 pairs; length == bins * 2. */
   data: Float32Array;
   bins: number;
+  /** Source-frame range represented by this data. */
+  startFrame: number;
+  endFrame: number;
 }
 
 export interface TimelineRenderer {
@@ -73,7 +88,7 @@ export function clipToPixels(
   clip: ClipDetail,
   trackIndex: number,
   vp: Viewport,
-): { x: number; w: number; y: number; h: number } | null {
+): ClipPixelRect | null {
   const startSample = placementToSample(clip.placement, vp.sampleRate);
   const lenSample = extentToSamples(clip.extent, vp.sampleRate);
   if (startSample === null || lenSample === null) return null;
@@ -86,6 +101,8 @@ export function clipToPixels(
     w: Math.min(vp.widthPx, x2) - Math.max(0, x),
     y: trackIndex * vp.laneHeightPx,
     h: vp.laneHeightPx,
+    fullX: x,
+    fullW: x2 - x,
   };
 }
 
