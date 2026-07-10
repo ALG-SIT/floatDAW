@@ -92,6 +92,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            commands::wait_until_ready,
             commands::apply_batch,
             commands::query_state,
             commands::reinstantiate_plugins,
@@ -119,80 +120,16 @@ pub fn run() {
             commands::revoke_http_grant,
         ])
         .setup(|app| {
-            let project_dir = select_project_dir(app.handle())?;
-
-            // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
-            let (session_guard, session_state) =
-                float_persist::SessionGuard::acquire(&project_dir, now_unix_seconds())?;
-            if session_state == float_persist::SessionState::PreviousUnclean {
-                propose_autosave_recovery(app.handle(), &project_dir)?;
-            }
-
-            let (plan, load_notice) = approve_load_plan(app.handle(), &project_dir)?;
-            let app_version = app.package_info().version.to_string();
-            let (service, rt, decision) =
-                open_project_service_from_plan(&project_dir, &app_version, plan)?;
-            let sample_rate = service.snapshot()?.project().meta().sample_rate();
-            let backend = Arc::new(Mutex::new(BackendStatusView {
-                state: "starting".to_owned(),
-                detail: "Opening default audio output".to_owned(),
-                events: Vec::new(),
-                sr_mode: Default::default(),
-            }));
-            let audio =
-                AudioHost::start(rt, sample_rate, Arc::clone(&backend), Arc::clone(&service));
-            let drafts = DraftStore::default();
-            let mut tool_api = ToolApi::new_with_draft_store(
-                Arc::clone(&service),
-                "desktop-ui",
-                float_core::PermissionLevel::ExecuteSafe,
-                None,
-                drafts.clone(),
-            );
-            if let (Ok(worker), Ok(model)) = (
-                std::env::var("FLOAT_ML_WORKER"),
-                std::env::var("FLOAT_EMBEDDING_MODEL"),
-            ) {
-                tool_api = tool_api.with_embedding_worker(
-                    float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
-                    float_ml::EmbeddingModelSpec {
-                        model_id: "desktop-embedding".to_owned(),
-                        model_version: "env".to_owned(),
-                        model_path: model.into(),
-                    },
-                );
-                if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
-                    tool_api = tool_api.with_param_model(float_ml::ParamModelSpec {
-                        model_id: "audio-to-parameters".to_owned(),
-                        model_version: "env".to_owned(),
-                        model_path: param_model.into(),
-                    });
-                }
-            }
-            let tool_api = Arc::new(tool_api);
-            let http_auth = HttpAuthRegistry::default();
-            let http_api: Arc<dyn float_tools::ToolApiBackend> = tool_api.clone();
-            let http = ResidentHttpServer::start(http_api, http_auth.clone())?;
-            let facade = DesktopFacade::new(
-                Arc::clone(&service),
-                tool_api,
-                project_dir.clone(),
-                app_version,
-                load_notice.or_else(|| Some(format!("Project open decision: {decision:?}"))),
-                backend,
-            );
-            let bridge = BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None)?;
-            app.manage(DesktopRuntime {
-                audio: Mutex::new(Some(audio)),
-                bridge: Mutex::new(Some(bridge)),
-                http: Mutex::new(Some(http)),
-                facade: facade.clone(),
-                session: Mutex::new(Some(session_guard)),
-                http_auth,
-                _service: service,
-            });
-            spawn_autosave_timer(facade.clone());
-            spawn_event_pump(app.handle().clone(), facade);
+            let app_handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("float-desktop-startup".to_owned())
+                .spawn(move || {
+                    if let Err(error) = initialize_desktop_runtime(app_handle.clone()) {
+                        eprintln!("Float DAW desktop startup aborted: {error}");
+                        app_handle.exit(0);
+                    }
+                })
+                .expect("failed to spawn desktop startup thread");
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -205,6 +142,112 @@ pub fn run() {
                 runtime.close_session();
             }
         });
+}
+
+fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    debug_assert_eq!(
+        std::thread::current().name(),
+        Some("float-desktop-startup"),
+        "desktop startup must not run on the main thread"
+    );
+
+    let project_dir = select_project_dir(&app)?;
+
+    // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
+    let (session_guard, session_state) =
+        float_persist::SessionGuard::acquire(&project_dir, now_unix_seconds())?;
+    let mut session_guard = Some(session_guard);
+
+    let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
+        if session_state == float_persist::SessionState::PreviousUnclean {
+            propose_autosave_recovery(&app, &project_dir)?;
+        }
+
+        let (plan, load_notice) = approve_load_plan(&app, &project_dir)?;
+        let app_version = app.package_info().version.to_string();
+        let (service, rt, decision) =
+            open_project_service_from_plan(&project_dir, &app_version, plan)?;
+        let sample_rate = service.snapshot()?.project().meta().sample_rate();
+        let backend = Arc::new(Mutex::new(BackendStatusView {
+            state: "starting".to_owned(),
+            detail: "Opening default audio output".to_owned(),
+            events: Vec::new(),
+            sr_mode: Default::default(),
+        }));
+        let audio = AudioHost::start(rt, sample_rate, Arc::clone(&backend), Arc::clone(&service));
+        let drafts = DraftStore::default();
+        let mut tool_api = ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "desktop-ui",
+            float_core::PermissionLevel::ExecuteSafe,
+            None,
+            drafts.clone(),
+        );
+        if let (Ok(worker), Ok(model)) = (
+            std::env::var("FLOAT_ML_WORKER"),
+            std::env::var("FLOAT_EMBEDDING_MODEL"),
+        ) {
+            tool_api = tool_api.with_embedding_worker(
+                float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
+                float_ml::EmbeddingModelSpec {
+                    model_id: "desktop-embedding".to_owned(),
+                    model_version: "env".to_owned(),
+                    model_path: model.into(),
+                },
+            );
+            if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
+                tool_api = tool_api.with_param_model(float_ml::ParamModelSpec {
+                    model_id: "audio-to-parameters".to_owned(),
+                    model_version: "env".to_owned(),
+                    model_path: param_model.into(),
+                });
+            }
+        }
+        let tool_api = Arc::new(tool_api);
+        let http_auth = HttpAuthRegistry::default();
+        let http_api: Arc<dyn float_tools::ToolApiBackend> = tool_api.clone();
+        let http = ResidentHttpServer::start(http_api, http_auth.clone())?;
+        let facade = DesktopFacade::new(
+            Arc::clone(&service),
+            tool_api,
+            project_dir.clone(),
+            app_version,
+            load_notice.or_else(|| Some(format!("Project open decision: {decision:?}"))),
+            backend,
+        );
+        let bridge = BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None)?;
+        Ok((
+            DesktopRuntime {
+                audio: Mutex::new(Some(audio)),
+                bridge: Mutex::new(Some(bridge)),
+                http: Mutex::new(Some(http)),
+                facade: facade.clone(),
+                session: Mutex::new(session_guard.take()),
+                http_auth,
+                _service: service,
+            },
+            facade,
+        ))
+    })();
+
+    let (runtime, facade) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Some(session_guard) = session_guard.take() {
+                let _ = session_guard.close();
+            }
+            return Err(error);
+        }
+    };
+
+    app.manage(runtime);
+    spawn_autosave_timer(facade.clone());
+    spawn_event_pump(app.clone(), facade);
+    if let Some(window) = app.get_webview_window("main") {
+        window.show()?;
+        window.set_focus()?;
+    }
+    Ok(())
 }
 
 fn now_unix_seconds() -> i64 {
@@ -254,14 +297,15 @@ fn propose_autosave_recovery<R: tauri::Runtime>(
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::YesNo)
         .blocking_show();
-    if accepted {
-        float_persist::save_project(
-            project_dir,
-            candidate.loaded.project(),
-            candidate.revision,
-            candidate.loaded.app_version(),
-        )?;
+    if !accepted {
+        return Err("autosave recovery was declined".into());
     }
+    float_persist::save_project(
+        project_dir,
+        candidate.loaded.project(),
+        candidate.revision,
+        candidate.loaded.app_version(),
+    )?;
     Ok(())
 }
 

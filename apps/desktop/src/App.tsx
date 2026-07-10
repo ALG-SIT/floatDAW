@@ -667,6 +667,7 @@ export default function App() {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void (async () => {
+      await invoke("wait_until_ready");
       await refresh();
       await refreshHttpGrants();
       unlisten = await listen<DesktopEvent>("float://event", (message) => {

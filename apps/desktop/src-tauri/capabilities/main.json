@@ -4,6 +4,7 @@
   "description": "Exact single-webview Phase 0 editor capability.",
   "windows": ["main"],
   "permissions": [
+    "allow-wait-until-ready",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-apply-batch",

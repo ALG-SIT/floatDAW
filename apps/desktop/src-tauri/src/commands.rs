@@ -4,7 +4,7 @@ use float_tools::{
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
 };
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
@@ -26,6 +26,18 @@ pub struct SubscriptionView {
 pub struct ApprovedHttpGrant {
     grant: HttpGrant,
     token: String,
+}
+
+#[tauri::command]
+pub fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if app.try_state::<DesktopRuntime>().is_some() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("desktop runtime did not become ready before timeout".to_owned())
 }
 
 #[tauri::command]

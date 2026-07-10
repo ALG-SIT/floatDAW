@@ -124,3 +124,8 @@ commands.allow = ["revoke_http_grant"]
 identifier = "allow-refine-draft"
 description = "Allows the main editor to refine a proposal."
 commands.allow = ["refine_draft"]
+
+[[permission]]
+identifier = "allow-wait-until-ready"
+description = "Allows the main editor to await desktop runtime readiness before issuing initial runtime-dependent commands."
+commands.allow = ["wait_until_ready"]
