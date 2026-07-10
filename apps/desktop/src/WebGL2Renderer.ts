@@ -43,7 +43,7 @@ const COLOR_RULER_BG: RGBA = [0.06, 0.06, 0.08, 1];
 
 const RULER_HEIGHT_PX = 24;
 
-type RGBA = [number, number, number, number];
+export type RGBA = [number, number, number, number];
 
 export class WebGL2Renderer implements TimelineRenderer {
   private gl: WebGL2RenderingContext;
@@ -298,21 +298,11 @@ export class WebGL2Renderer implements TimelineRenderer {
     vp: Viewport,
   ): void {
     if (this.quadCount >= MAX_QUADS) return;
-    const [r, g, b, a] = color;
     const x0 = (xPx / vp.widthPx) * 2 - 1;
     const y0 = 1 - (yPx / vp.heightPx) * 2;
     const x1 = ((xPx + wPx) / vp.widthPx) * 2 - 1;
     const y1 = 1 - ((yPx + hPx) / vp.heightPx) * 2;
-    const base = this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX;
-    const v = this.verts;
-    // tri 1
-    setVert(v, base + 0, x0, y0, r, g, b, a);
-    setVert(v, base + 1, x1, y0, r, g, b, a);
-    setVert(v, base + 2, x0, y1, r, g, b, a);
-    // tri 2
-    setVert(v, base + 3, x1, y0, r, g, b, a);
-    setVert(v, base + 4, x1, y1, r, g, b, a);
-    setVert(v, base + 5, x0, y1, r, g, b, a);
+    packQuadVertices(this.verts, this.quadCount, x0, y0, x1, y1, color);
     this.quadCount++;
   }
 
@@ -341,6 +331,31 @@ function setVert(
   v[o + 3] = g;
   v[o + 4] = b;
   v[o + 5] = a;
+}
+
+/// Writes one quad (2 triangles, 6 vertices) at the vertex-buffer slot for
+/// `quadIndex`. Quad N occupies float indices [N*36, (N+1)*36) — regression
+/// guard for the 0046 stride bug where the base was pre-multiplied by
+/// FLOATS_PER_VERTEX and only the first ~1/6 of quads reached the GPU upload.
+export function packQuadVertices(
+  v: Float32Array,
+  quadIndex: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: RGBA,
+): void {
+  const [r, g, b, a] = color;
+  const base = quadIndex * VERTS_PER_QUAD;
+  // tri 1
+  setVert(v, base + 0, x0, y0, r, g, b, a);
+  setVert(v, base + 1, x1, y0, r, g, b, a);
+  setVert(v, base + 2, x0, y1, r, g, b, a);
+  // tri 2
+  setVert(v, base + 3, x1, y0, r, g, b, a);
+  setVert(v, base + 4, x1, y1, r, g, b, a);
+  setVert(v, base + 5, x0, y1, r, g, b, a);
 }
 
 function createProgram(
