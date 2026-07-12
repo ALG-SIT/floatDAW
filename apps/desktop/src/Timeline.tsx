@@ -26,6 +26,7 @@ import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange } from "
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
+import { useI18n } from "./i18n";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
@@ -72,6 +73,7 @@ interface RubberBand { startX: number; startY: number; x: number; y: number }
 interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null }
 
 export default function Timeline(props: Props) {
+  const { t } = useI18n();
   const {
     tracks,
     markers,
@@ -626,7 +628,7 @@ export default function Timeline(props: Props) {
   const renameMarker = useCallback((markerId: string) => {
     const marker = markers.find((m) => m.id === markerId);
     if (!marker) return;
-    const name = window.prompt("Enter new marker name:", marker.name);
+    const name = window.prompt(t("timeline.promptNewMarkerName"), marker.name);
     if (!name) return;
     onApplyBatch({
       label: "Rename marker",
@@ -654,7 +656,7 @@ export default function Timeline(props: Props) {
   const changeColor = useCallback((clipId: string) => {
     const item = located.get(clipId);
     if (!item) return;
-    const color = window.prompt("Enter color (#RRGGBB) or leave empty to clear:", item.clip.color ?? "#ff0000");
+    const color = window.prompt(t("timeline.promptColor"), item.clip.color ?? "#ff0000");
     if (color === null) return;
     const payloadColor = color.trim() === "" ? null : color.trim();
     onApplyBatch({
@@ -715,13 +717,13 @@ export default function Timeline(props: Props) {
 
   return <div className="timeline-editor">
     <div className="timeline-toolbar">
-      <button onClick={() => zoom(1.2)} aria-label="Zoom out">−</button>
-      <button onClick={() => zoom(1 / 1.2)} aria-label="Zoom in">＋</button>
-      <button onClick={fit}>Fit</button>
-      <label>Snap <select value={snapMode} onChange={(event) => onSnapModeChange(event.target.value as SnapMode)}>
-        <option value="off">Off</option><option value="bar">Bar</option><option value="beat">Beat</option><option value="auto">Auto</option>
+      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}>−</button>
+      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}>＋</button>
+      <button onClick={fit}>{t("timeline.fit")}</button>
+      <label>{t("timeline.snap")} <select value={snapMode} onChange={(event) => onSnapModeChange(event.target.value as SnapMode)}>
+        <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option><option value="beat">{t("timeline.snapBeat")}</option><option value="auto">{t("timeline.snapAuto")}</option>
       </select></label>
-      <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>Follow</button>
+      <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
       onWheel={onWheel} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
@@ -745,7 +747,7 @@ export default function Timeline(props: Props) {
           const vp = buildViewport();
           if (!vp) return;
           const sample = Math.max(0, Math.round(xToSample(clickX * vp.dpr, vp)));
-          const name = window.prompt("Enter marker name:");
+          const name = window.prompt(t("timeline.promptMarkerName"));
           if (!name) return;
           const position = snapMode === "off"
             ? { type: "absolute" as const, start: sample }
@@ -829,15 +831,15 @@ export default function Timeline(props: Props) {
       {menu && <div className="timeline-context-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
         {menu.clipId ? (
           <>
-            <button onClick={() => { copy(); remove(); setMenu(null); }}>Cut</button>
-            <button onClick={() => { copy(); setMenu(null); }}>Copy</button>
-            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button>
-            <button onClick={() => { duplicate(); setMenu(null); }}>Duplicate</button>
-            <button onClick={() => { split(); setMenu(null); }}>Split at Playhead</button>
-            <button onClick={() => { remove(); setMenu(null); }}>Delete</button>
-            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>Mute/Unmute</button>
-            <button onClick={() => { changeColor(menu.clipId!); setMenu(null); }}>Set Color</button>
-            <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>Reverse</button>
+            <button onClick={() => { copy(); remove(); setMenu(null); }}>{t("timeline.menuCut")}</button>
+            <button onClick={() => { copy(); setMenu(null); }}>{t("timeline.menuCopy")}</button>
+            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
+            <button onClick={() => { duplicate(); setMenu(null); }}>{t("timeline.menuDuplicate")}</button>
+            <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
+            <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
+            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
+            <button onClick={() => { changeColor(menu.clipId!); setMenu(null); }}>{t("timeline.menuColor")}</button>
+            <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
             <button disabled={!getCrossfadeTarget()} onClick={() => {
               const target = getCrossfadeTarget();
               if (target) {
@@ -845,21 +847,21 @@ export default function Timeline(props: Props) {
                 onApplyBatch({ label: "Crossfade clips", commands });
               }
               setMenu(null);
-            }}>Crossfade</button>
+            }}>{t("timeline.menuCrossfade")}</button>
           </>
         ) : menu.markerId ? (
           <>
-            <button onClick={() => { renameMarker(menu.markerId!); setMenu(null); }}>Rename Marker</button>
-            <button onClick={() => { deleteMarker(menu.markerId!); setMenu(null); }}>Delete Marker</button>
+            <button onClick={() => { renameMarker(menu.markerId!); setMenu(null); }}>{t("timeline.menuRenameMarker")}</button>
+            <button onClick={() => { deleteMarker(menu.markerId!); setMenu(null); }}>{t("timeline.menuDeleteMarker")}</button>
           </>
         ) : (
-          <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button>
+          <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
         )}
       </div>}
     </div>
-    <input className="timeline-range" aria-label="Horizontal timeline scroll" type="range" min={0} max={Math.max(1, maxScroll)} step={Math.max(1, view.samplesPerPixel)}
+    <input className="timeline-range" aria-label={t("timeline.scrollAriaLabel")} type="range" min={0} max={Math.max(1, maxScroll)} step={Math.max(1, view.samplesPerPixel)}
       value={Math.min(view.startSample, Math.max(1, maxScroll))} onChange={(event) => setView((current) => ({ ...current, startSample: Number(event.target.value) }))} />
-    <div className="sr-only" role="listbox" aria-label="Timeline clips">{tracks.flatMap((track) => track.clips.map((clip) =>
-      <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{track.name}, starts at sample {clip.placement.start}</div>))}</div>
+    <div className="sr-only" role="listbox" aria-label={t("timeline.clipsAriaLabel")}>{tracks.flatMap((track) => track.clips.map((clip) =>
+      <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clip.placement.start })}</div>))}</div>
   </div>;
 }

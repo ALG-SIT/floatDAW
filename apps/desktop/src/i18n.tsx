@@ -3,16 +3,22 @@ import type { ReactNode } from "react";
 import { en } from "./locales/en";
 import type { MessageKey } from "./locales/en";
 import { ja } from "./locales/ja";
+import { ko } from "./locales/ko";
+import { de } from "./locales/de";
 
 /** Supported UI languages. */
-export type Language = "en" | "ja";
+export type Language = "en" | "ja" | "ko" | "de";
 
-const dictionaries: Record<Language, Record<MessageKey, string>> = { en, ja };
+const dictionaries: Record<Language, Record<MessageKey, string>> = { en, ja, ko, de };
 
 /** Resolves a stored or OS locale string to a supported language. */
 export function resolveLanguage(locale: string | null | undefined): Language {
   const source = locale ?? (typeof navigator !== "undefined" ? navigator.language : "en");
-  return source.toLowerCase().startsWith("ja") ? "ja" : "en";
+  const normalized = source.toLowerCase();
+  if (normalized.startsWith("ja")) return "ja";
+  if (normalized.startsWith("ko")) return "ko";
+  if (normalized.startsWith("de")) return "de";
+  return "en";
 }
 
 /** Interpolates {name} placeholders in a dictionary message. */

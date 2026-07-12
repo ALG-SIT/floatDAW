@@ -66,11 +66,13 @@ export default function SettingsModal({
               <label htmlFor="settings-language">{t("settings.language")}</label>
               <select
                 id="settings-language"
-                value={settings.general.language === "ja" ? "ja" : "en"}
+                value={settings.general.language}
                 onChange={(e) => onChangeLanguage(e.target.value as Language)}
               >
                 <option value="en">{t("settings.languageEn")}</option>
                 <option value="ja">{t("settings.languageJa")}</option>
+                <option value="ko">{t("settings.languageKo")}</option>
+                <option value="de">{t("settings.languageDe")}</option>
               </select>
             </div>
           </div>

@@ -107,7 +107,7 @@ describe("PluginHealthIndicator", () => {
     expect(html).toContain("plugin-health available clamped");
     expect(html).toContain("Available");
     expect(html).toContain("running");
-    expect(html).toContain("Warning: 報告 latency 5000 samples / 補償上限 4096 samples");
+    expect(html).toContain("Warning: Reported latency 5000 samples / Compensation limit 4096 samples");
   });
 
   it("renders correct detail for other statuses", () => {

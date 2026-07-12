@@ -60,36 +60,6 @@ function diffLine(change: DiffChange): string {
   return `${change.operation} ${target}`;
 }
 
-function pluginHealthLabel(status: PluginHealthStatus): string {
-  switch (status) {
-    case "available":
-      return "Available";
-    case "bypassed_unhealthy":
-      return "Bypassed";
-    case "crashed":
-      return "Not responding";
-    case "unavailable":
-      return "Unavailable";
-    case "intentionally_closed":
-      return "Closed";
-  }
-}
-
-function pluginHealthDetail(status: PluginHealthStatus): string {
-  switch (status) {
-    case "available":
-      return "running";
-    case "bypassed_unhealthy":
-      return "deadline miss, bypass active";
-    case "crashed":
-      return "crashed or hung, bypass active";
-    case "unavailable":
-      return "instantiate failed or missing";
-    case "intentionally_closed":
-      return "closed by host";
-  }
-}
-
 function canRetryPlugin(status: PluginHealthStatus): boolean {
   return status === "crashed" || status === "unavailable";
 }
@@ -144,14 +114,31 @@ export function PluginHealthIndicator({
 }: {
   healthEntry?: PluginHealthView;
 }) {
+  const { t } = useI18n();
   const status = healthEntry?.status ?? "available";
   const isClamped = healthEntry?.latency_clamped ?? false;
   const rawLatency = healthEntry?.raw_latency ?? 0;
 
+  const label = {
+    available: t("plugin.healthAvailable"),
+    bypassed_unhealthy: t("plugin.healthBypassed"),
+    crashed: t("plugin.healthNotResponding"),
+    unavailable: t("plugin.healthUnavailable"),
+    intentionally_closed: t("plugin.healthClosed"),
+  }[status];
+
+  const detail = {
+    available: t("plugin.healthDetailRunning"),
+    bypassed_unhealthy: t("plugin.healthDetailBypassActive"),
+    crashed: t("plugin.healthDetailCrashed"),
+    unavailable: t("plugin.healthDetailMissing"),
+    intentionally_closed: t("plugin.healthDetailClosed"),
+  }[status];
+
   return (
     <span className={`plugin-health ${status}${isClamped ? " clamped" : ""}`}>
-      {pluginHealthLabel(status)} · {pluginHealthDetail(status)}
-      {isClamped && ` (Warning: 報告 latency ${rawLatency} samples / 補償上限 4096 samples)`}
+      {label} · {detail}
+      {isClamped && t("plugin.latencyWarning", { rawLatency })}
     </span>
   );
 }
@@ -382,6 +369,7 @@ interface PianoRollProps {
 }
 
 function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
+  const { t } = useI18n();
   const content = clip.content.type === "midi" ? clip.content.value : null;
   const [selectedIndex, setSelectedIndex] = useState(0);
   if (!content) {
@@ -409,14 +397,14 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
     <section className="piano-roll">
       <div className="section-heading">
         <div>
-          <h2>Piano Roll</h2>
-          <span>{notes.length} notes</span>
+          <h2>{t("piano.title")}</h2>
+          <span>{t("piano.notesCount", { count: notes.length })}</span>
         </div>
         <button disabled={busy} onClick={addNote}>
-          Add Note
+          {t("piano.addNote")}
         </button>
       </div>
-      <div className="piano-grid" role="grid" aria-label="Piano roll notes">
+      <div className="piano-grid" role="grid" aria-label={t("piano.ariaLabel")}>
         {Array.from({ length: 25 }, (_, row) => 72 - row).map((key) => (
           <div className="piano-key-row" key={key}>
             <span>{key}</span>
@@ -426,7 +414,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
                 .filter(({ note }) => note.key === key)
                 .map(({ note, index }) => (
                   <button
-                    key={`${note.start}-${note.len}-${note.key}-${note.velocity}-${index}`}
+                     key={`${note.start}-${note.len}-${note.key}-${note.velocity}-${index}`}
                     className={`midi-note ${index === selectedIndex ? "selected" : ""}`}
                     style={{
                       left: `${(note.start / length) * 100}%`,
@@ -434,7 +422,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
                     }}
                     disabled={busy}
                     onClick={() => setSelectedIndex(index)}
-                    title={`key ${note.key} velocity ${note.velocity}`}
+                    title={t("piano.noteTitle", { key: note.key, velocity: note.velocity })}
                   />
                 ))}
             </div>
@@ -455,7 +443,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             )
           }
         >
-          Left
+          {t("piano.left")}
         </button>
         <button
           disabled={busy || !selected}
@@ -466,7 +454,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             )
           }
         >
-          Right
+          {t("piano.right")}
         </button>
         <button
           disabled={busy || !selected}
@@ -481,7 +469,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             )
           }
         >
-          Shorter
+          {t("piano.shorter")}
         </button>
         <button
           disabled={busy || !selected}
@@ -492,10 +480,10 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             )
           }
         >
-          Longer
+          {t("piano.longer")}
         </button>
         <label>
-          <span>Velocity</span>
+          <span>{t("piano.velocity")}</span>
           <input
             type="range"
             min="1"
@@ -516,7 +504,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
           disabled={busy || !selected}
           onClick={() => selected && onApplyBatch(makeDeleteNoteCommand(clip.clip_id, selected))}
         >
-          Delete
+          {t("piano.delete")}
         </button>
         <button
           disabled={busy || notes.length === 0}
@@ -525,7 +513,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             onApplyBatch(makeQuantizeNotesCommand(clip.clip_id, targets, 480_000, 1.0));
           }}
         >
-          Quantize
+          {t("piano.quantize")}
         </button>
         <button
           disabled={busy || notes.length === 0}
@@ -534,7 +522,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, 1));
           }}
         >
-          Transpose +1
+          {t("piano.transposeUp")}
         </button>
         <button
           disabled={busy || notes.length === 0}
@@ -543,7 +531,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, -1));
           }}
         >
-          Transpose -1
+          {t("piano.transposeDown")}
         </button>
         <button
           disabled={busy || notes.length === 0}
@@ -552,7 +540,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             onApplyBatch(makeHumanizeNotesCommand(clip.clip_id, targets, 10000, 5, 1));
           }}
         >
-          Humanize
+          {t("piano.humanize")}
         </button>
         <button
           disabled={busy || notes.length === 0}
@@ -561,7 +549,7 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
             onApplyBatch(makeLegatoNotesCommand(clip.clip_id, targets));
           }}
         >
-          Legato
+          {t("piano.legato")}
         </button>
       </div>
     </section>
@@ -575,6 +563,7 @@ function ClipInspector({
   busy,
   onApplyBatch,
 }: ClipInspectorProps) {
+  const { t } = useI18n();
   const [gain, setGain] = useState(clip.gain_db);
   const [fadeInMs, setFadeInMs] = useState(() => fadeMs(clip.fades.fade_in, sampleRate));
   const [fadeOutMs, setFadeOutMs] = useState(() => fadeMs(clip.fades.fade_out, sampleRate));
@@ -622,7 +611,7 @@ function ClipInspector({
     <section className="clip-inspector">
       <div className="section-heading">
         <div>
-          <h2>Clip</h2>
+          <h2>{t("clip.title")}</h2>
           <span>
             {trackName} · {clip.clip_id.slice(0, 8)}
           </span>
@@ -630,7 +619,7 @@ function ClipInspector({
       </div>
       <div className="mix-grid">
         <label>
-          <span>Clip gain {gain.toFixed(1)} dB</span>
+          <span>{t("clip.gainLabel", { gain: gain.toFixed(1) })}</span>
           <input
             type="range"
             min="-60"
@@ -644,7 +633,7 @@ function ClipInspector({
           />
         </label>
         <label>
-          <span>Fade in (ms)</span>
+          <span>{t("clip.fadeIn")}</span>
           <input
             type="number"
             min="0"
@@ -661,7 +650,7 @@ function ClipInspector({
           />
         </label>
         <label>
-          <span>Curve</span>
+          <span>{t("clip.fadeInCurve")}</span>
           <select
             value={fadeInCurve}
             disabled={busy}
@@ -670,12 +659,12 @@ function ClipInspector({
             }}
             onBlur={() => commitFade("start")}
           >
-            <option value="linear">Linear</option>
-            <option value="equal_power">Equal power</option>
+            <option value="linear">{t("clip.curveLinear")}</option>
+            <option value="equal_power">{t("clip.curveEqualPower")}</option>
           </select>
         </label>
         <label>
-          <span>Fade out (ms)</span>
+          <span>{t("clip.fadeOut")}</span>
           <input
             type="number"
             min="0"
@@ -692,7 +681,7 @@ function ClipInspector({
           />
         </label>
         <label>
-          <span>Curve</span>
+          <span>{t("clip.fadeOutCurve")}</span>
           <select
             value={fadeOutCurve}
             disabled={busy}
@@ -701,23 +690,23 @@ function ClipInspector({
             }}
             onBlur={() => commitFade("end")}
           >
-            <option value="linear">Linear</option>
-            <option value="equal_power">Equal power</option>
+            <option value="linear">{t("clip.curveLinear")}</option>
+            <option value="equal_power">{t("clip.curveEqualPower")}</option>
           </select>
         </label>
       </div>
       {clip.content.type === "audio" && (
         <div style={{ marginTop: "1rem" }}>
           <label>
-            <span>Time stretch</span>
+            <span>{t("clip.timeStretch")}</span>
             <select value={stretchMode} disabled={busy} onChange={(event) => setStretchMode(event.target.value as typeof stretchMode)}>
-              <option value="none">None</option>
-              <option value="rate">Factor</option>
-              <option value="fit_musical_length">Warp to musical length</option>
+              <option value="none">{t("clip.stretchNone")}</option>
+              <option value="rate">{t("clip.stretchFactor")}</option>
+              <option value="fit_musical_length">{t("clip.stretchWarp")}</option>
             </select>
           </label>
           <label>
-            <span>Duration factor</span>
+            <span>{t("clip.durationFactor")}</span>
             <input type="number" min="0.25" max="4" step="0.05" value={stretchFactor}
               disabled={busy || stretchMode !== "rate"}
               onChange={(event) => setStretchFactor(Number(event.target.value))} />
@@ -731,7 +720,7 @@ function ClipInspector({
                 : { type: stretchMode },
               factor: stretchFactor,
             } }],
-          })}>Apply stretch</button>
+          })}>{t("clip.applyStretch")}</button>
           <button
             className="normalize-button"
             disabled={busy}
@@ -771,7 +760,7 @@ function ClipInspector({
               }
             }}
           >
-            Normalize
+            {t("clip.normalize")}
           </button>
         </div>
       )}
@@ -792,29 +781,30 @@ function MediaIssuesBanner({
   onRelink,
   onContinueWithProxy,
 }: MediaIssuesProps) {
+  const { t } = useI18n();
   if (issues.length === 0) {
     return null;
   }
   return (
     <div className="notice media-issues">
-      <strong>Missing media files</strong>
+      <strong>{t("media.missingHeader")}</strong>
       {issues.map((issue) => (
         <div className="media-issue-row" key={issue.media_id}>
           <span>
-            {issue.original_missing ? "Original missing" : "Proxy missing"} ·{" "}
+            {issue.original_missing ? t("media.originalMissing") : t("media.proxyMissing")} ·{" "}
             {issue.original_ref ?? issue.proxy_ref} ({issue.storage_mode})
           </span>
           {issue.original_missing && (
             <>
               <button disabled={busy} onClick={() => onRelink(issue.media_id)}>
-                Relink…
+                {t("media.relink")}
               </button>
               <button
                 disabled={busy}
                 className="secondary"
                 onClick={() => onContinueWithProxy(issue.media_id)}
               >
-                Continue with proxy
+                {t("media.continueWithProxy")}
               </button>
             </>
           )}
@@ -1291,45 +1281,45 @@ export default function App() {
 
   return (
     <main className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}>
-      <aside className="browser-pane" aria-label="Browser">
+      <aside className="browser-pane" aria-label={t("browser.title")}>
         <div className="pane-title">
-          <div><span className="eyebrow">LIBRARY</span><h2>Browser</h2></div>
-          <button className="icon-button" onClick={() => setBrowserOpen(false)} aria-label="Close browser">×</button>
+          <div><span className="eyebrow">{t("browser.library")}</span><h2>{t("browser.title")}</h2></div>
+          <button className="icon-button" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
         </div>
         <label className="search-field">
           <span aria-hidden="true">⌕</span>
-          <input placeholder="Search files, plugins, presets" />
+          <input placeholder={t("browser.searchPlaceholder")} />
           <kbd>⌘F</kbd>
         </label>
         <nav className="browser-tabs" aria-label="Browser categories">
-          <button className="active">Project</button><button>Plugins</button><button>Presets</button>
+          <button className="active">{t("browser.tabProject")}</button><button>{t("browser.tabPlugins")}</button><button>{t("browser.tabPresets")}</button>
         </nav>
         <div className="browser-tree">
-          <p className="tree-label">PROJECT TRACKS</p>
+          <p className="tree-label">{t("browser.projectTracks")}</p>
           {tracks.map((track, index) => (
             <button className="tree-item" key={track.track_id} onClick={() => setContextTab("inspector")}>
               <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
-              <span><strong>{track.name}</strong><small>{track.kind} · {track.clips.length} clips</small></span>
+              <span><strong>{track.name}</strong><small>{track.kind} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
               <b>{track.effects.length}</b>
             </button>
           ))}
-          <p className="tree-label">QUICK ACCESS</p>
-          <button className="tree-item"><span><strong>Recent media</strong><small>Imported audio</small></span></button>
-          <button className="tree-item"><span><strong>Favorites</strong><small>Plugins & presets</small></span></button>
+          <p className="tree-label">{t("browser.quickAccess")}</p>
+          <button className="tree-item"><span><strong>{t("browser.recentMedia")}</strong><small>{t("browser.recentMediaDetail")}</small></span></button>
+          <button className="tree-item"><span><strong>{t("browser.favorites")}</strong><small>{t("browser.favoritesDetail")}</small></span></button>
         </div>
         <button className="import-drop" disabled={ui.busy} onClick={() => void run(() => invoke("import_media"))}>
-          <span>＋</span><strong>Import audio</strong><small>WAV files</small>
+          <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
         </button>
       </aside>
       <section className="editor-pane">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className="project-state">● Saved</span></div>
+            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className="project-state">● {t("topbar.saved")}</span></div>
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
-            <div className="profile-switch" aria-label="Layout profile">
-              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} onClick={() => setLayoutProfile(profile)}>{profile}</button>)}
+            <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
+              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} onClick={() => setLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
             </div>
             <span className={`backend backend-${backend?.state}`}>
               {backend?.state ?? "unknown"}
@@ -1455,30 +1445,34 @@ export default function App() {
                 }
               }}
             />
-            BPM
+            {t("transport.tempo")}
           </label>
           <span className="spacer" />
           <button
             disabled={!ui.project.can_undo || ui.busy}
             onClick={() => void run(() => invoke("undo"))}
           >
-            Undo
+            {t("transport.undo")}
           </button>
           <button
             disabled={!ui.project.can_redo || ui.busy}
             onClick={() => void run(() => invoke("redo"))}
           >
-            Redo
+            {t("transport.redo")}
           </button>
         </nav>
 
         <details className="tempo-map-editor">
-          <summary>Tempo map · {ui.project.tempo_changes.length} change{ui.project.tempo_changes.length === 1 ? "" : "s"}</summary>
+          <summary>
+            {ui.project.tempo_changes.length === 1
+              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
+              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
+          </summary>
           <button
             disabled={ui.busy}
             onClick={() => {
-              const beatText = window.prompt("Beat position (quarter notes)", "4");
-              const bpmText = window.prompt("Tempo (BPM)", String(ui.project?.tempo_bpm ?? 120));
+              const beatText = window.prompt(t("tempomap.promptBeat"), "4");
+              const bpmText = window.prompt(t("tempomap.promptTempo"), String(ui.project?.tempo_bpm ?? 120));
               if (beatText === null || bpmText === null) return;
               const beat = Number(beatText);
               const bpm = Number(bpmText);
@@ -1490,14 +1484,14 @@ export default function App() {
                 } }],
               });
             }}
-          >+ Tempo change</button>
+          >{t("tempomap.addChange")}</button>
           {ui.project.tempo_changes.map((change, index) => (
             <span className="tempo-map-entry" key={change.id}>
               <button
                 disabled={ui.busy}
                 title="Edit BPM"
                 onClick={() => {
-                  const value = window.prompt("Tempo (BPM)", String(change.bpm));
+                  const value = window.prompt(t("tempomap.promptTempo"), String(change.bpm));
                   if (value === null) return;
                   const bpm = Number(value);
                   if (Number.isFinite(bpm) && bpm > 0) void applyBatch({
@@ -1505,9 +1499,9 @@ export default function App() {
                     commands: [{ kind: "set_tempo_change_bpm", payload: { id: change.id, bpm } }],
                   });
                 }}
-              >{(change.start_beat / 960_000).toFixed(2)} beat · {change.bpm.toFixed(1)} BPM</button>
+              >{t("tempomap.editBpm", { beat: (change.start_beat / 960_000).toFixed(2), bpm: change.bpm.toFixed(1) })}</button>
               {index > 0 && <button disabled={ui.busy} onClick={() => {
-                const value = window.prompt("New beat position", String(change.start_beat / 960_000));
+                const value = window.prompt(t("tempomap.promptNewBeat"), String(change.start_beat / 960_000));
                 if (value === null) return;
                 const beat = Number(value);
                 if (Number.isFinite(beat) && beat > 0) void applyBatch({
@@ -1516,36 +1510,42 @@ export default function App() {
                     id: change.id, position: Math.round(beat * 960_000),
                   } }],
                 });
-              }}>Move</button>}
+              }}>{t("tempomap.move")}</button>}
               {index > 0 && <button disabled={ui.busy} onClick={() => void applyBatch({
                 label: "Delete tempo change",
                 commands: [{ kind: "delete_tempo_change", payload: { id: change.id } }],
-              })}>Delete</button>}
+              })}>{t("tempomap.delete")}</button>}
             </span>
           ))}
         </details>
 
         <section className="intent-strip">
           <span className="intent-icon">◎</span>
-          <div><span className="eyebrow">PROJECT INTENT</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
-          <button className="scope-chip" onClick={() => setContextTab("partner")}>Scope · {selectedClip ? selectedClip.track.name : "Entire project"}</button>
-          <span className="draft-count">◇ {pendingDrafts.length} draft{pendingDrafts.length === 1 ? "" : "s"}</span>
+          <div><span className="eyebrow">{t("intent.title")}</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
+          <button className="scope-chip" onClick={() => setContextTab("partner")}>
+            {selectedClip ? t("intent.scope", { name: selectedClip.track.name }) : t("intent.scopeAll")}
+          </button>
+          <span className="draft-count">
+            {pendingDrafts.length === 1
+              ? t("intent.draft", { count: pendingDrafts.length })
+              : t("intent.draftPlural", { count: pendingDrafts.length })}
+          </span>
         </section>
 
         <section className="timeline-section">
           <div className="section-heading">
             <div>
-              <h2>Arrangement</h2>
+              <h2>{t("arrangement.title")}</h2>
               <span>
                 rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
               </span>
             </div>
-            <span>{selectedClipIds.size} selected</span>
+            <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
           <div className="timeline-viewport">
             <div className="arrangement-grid">
               <div className="track-headers">
-                <div className="track-header-ruler">TRACKS</div>
+                <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
                   isLast={index === tracks.length - 1}
                   armed={ui.project?.recording.armed_track === track.track_id}
@@ -1561,8 +1561,8 @@ export default function App() {
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))}
                   onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })} />)}
-                <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>+ Audio Track</button>
-                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add MIDI track", commands: [{ kind: "add_track", payload: { id, kind: "midi", name: `MIDI ${tracks.length + 1}` } }] }); }}>+ MIDI Track</button></div>
+                <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
+                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add MIDI track", commands: [{ kind: "add_track", payload: { id, kind: "midi", name: `MIDI ${tracks.length + 1}` } }] }); }}>{t("arrangement.addMidiTrack")}</button></div>
               </div>
               <Timeline
               tracks={tracks}
@@ -1609,23 +1609,23 @@ export default function App() {
           </nav>
           {bottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
-              <strong onDoubleClick={() => { const name = window.prompt("Track name", track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
-              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label="Pan" format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
+              <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
+              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader"><Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} /><PeakMeter level={meters[track.track_id]} /></div>
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
             </article>)}
           </div>}
-          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">トラックを選択してください</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">No effects on {selectedTrack.name}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? "Enabled" : "Bypassed"}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>Retry</button>}<div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div></article>; })}</div>)}
+          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}<div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div></article>; })}</div>)}
           {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("dock.selectMidiClip")}</div>)}
-          {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">クリップを選択してください</div>)}
+          {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>
 
       </section>
 
-      <aside className="ai-pane" aria-label="Context dock">
+      <aside className="ai-pane" aria-label={t("inspector.askPartner")}>
         <div className="context-header">
           <div><span className="eyebrow">CONTEXT</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
-          <span className="partner-mode">Local · Suggest</span>
+          <span className="partner-mode">{t("partner.mode")}</span>
         </div>
         <nav className="context-tabs">
           {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
@@ -1661,12 +1661,12 @@ export default function App() {
           <div className="section-heading">
             <div>
               <h2>AI Proposals</h2>
-              <span>{pendingDrafts.length} pending</span>
+              <span>{t("partner.pending", { count: pendingDrafts.length })}</span>
             </div>
           </div>
           <div className="proposal-list">
             {pendingDrafts.length === 0 ? (
-              <p className="muted">MCP proposals appear here immediately.</p>
+              <p className="muted">{t("partner.empty")}</p>
             ) : (
               visiblePendingDrafts.map((draft) => (
                 <article
@@ -1676,15 +1676,12 @@ export default function App() {
                 >
                   <div className="proposal-meta">
                     <span>AI · {draft.session_id.slice(0, 8)}</span>
-                    {draft.destructive && <b>destructive</b>}
+                    {draft.destructive && <b>{t("partner.destructive")}</b>}
                   </div>
                   <h3>{draft.label}</h3>
                   {draft.semantic_distance && (
                     <div className="semantic-chip">
-                      Semantic spacing{" "}
-                      {draft.semantic_distance.nearest_distance === null
-                        ? "n/a"
-                        : draft.semantic_distance.nearest_distance.toFixed(3)}
+                      {t("partner.semanticSpacing", { distance: draft.semantic_distance.nearest_distance === null ? "n/a" : draft.semantic_distance.nearest_distance.toFixed(3) })}
                     </div>
                   )}
                   <ul>
@@ -1695,10 +1692,10 @@ export default function App() {
                   {previews[draft.draft_id] && (
                     <div className="preview-summary">
                       <strong>
-                        Fidelity: {previews[draft.draft_id].fidelity.status}
+                        {t("partner.fidelityTitle", { status: previews[draft.draft_id].fidelity.status })}
                       </strong>
                       {previews[draft.draft_id].fidelity.status !== "full" && (
-                        <p>このプレビューは完全な再現ではありません</p>
+                        <p>{t("partner.fidelityWarning")}</p>
                       )}
                       <span>
                         Δ LUFS{" "}
@@ -1710,19 +1707,19 @@ export default function App() {
                   )}
                   {draft.analysis_before && draft.analysis_after && (
                     <div className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
-                      <strong style={{ display: "block", marginBottom: "4px" }}>実測差分 (Analysis Comparison)</strong>
+                      <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.analysisTitle")}</strong>
                         <table className="analysis-table">
                         <thead>
                           <tr style={{ borderBottom: "1px solid #ccc" }}>
-                            <th style={{ textAlign: "left", padding: "4px" }}>指標</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>現状 (Before)</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>提案 (After)</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>変化 (Delta)</th>
+                            <th style={{ textAlign: "left", padding: "4px" }}>{t("partner.analysisHeaderMetric")}</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderBefore")}</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderAfter")}</th>
+                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderDelta")}</th>
                           </tr>
                         </thead>
                         <tbody>
                           <tr style={{ borderBottom: "1px solid #eee" }}>
-                            <td style={{ padding: "4px" }}>ラウドネス (LUFS)</td>
+                            <td style={{ padding: "4px" }}>{t("partner.metricLoudness")}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px", color: ((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "green" : "red" }}>
@@ -1730,7 +1727,7 @@ export default function App() {
                             </td>
                           </tr>
                           <tr style={{ borderBottom: "1px solid #eee" }}>
-                            <td style={{ padding: "4px" }}>スペクトル重心 (Hz)</td>
+                            <td style={{ padding: "4px" }}>{t("partner.metricCentroid")}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>
@@ -1743,31 +1740,31 @@ export default function App() {
                   )}
                   {draft.parent && (
                     <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "#f5f5f5", borderRadius: "4px", fontSize: "0.85em" }}>
-                      <strong>系譜: </strong>
-                      <span>元提案 ({draft.parent.slice(0, 8)})</span>
+                      <strong>{t("partner.lineage")}</strong>
+                      <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
                       <span style={{ margin: "0 6px" }}>➔</span>
                       <span style={{ padding: "2px 6px", backgroundColor: "#e0e0e0", borderRadius: "3px", marginRight: "6px" }}>
-                        {draft.routing === "replace" ? "置き換え" : draft.routing === "extend" ? "追加" : draft.routing === "adjust" ? "調整" : draft.routing}
+                        {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
                       </span>
                       <span style={{ margin: "0 6px" }}>➔</span>
-                      <span style={{ fontWeight: "bold" }}>現在の提案</span>
+                      <span style={{ fontWeight: "bold" }}>{t("partner.lineageCurrent")}</span>
                     </div>
                   )}
                   <div className="refine-form">
-                    <strong style={{ display: "block", marginBottom: "4px" }}>この提案を精錬する (Refine)</strong>
+                    <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.refineTitle")}</strong>
                     <div style={{ display: "flex", gap: "8px" }}>
                       <select
                         value={refineRouting[draft.draft_id] ?? "adjust"}
                         onChange={(e) => setRefineRouting(prev => ({ ...prev, [draft.draft_id]: e.target.value as any }))}
                         style={{ padding: "4px", fontSize: "0.9em" }}
                       >
-                        <option value="adjust">調整する</option>
-                        <option value="extend">追加する</option>
-                        <option value="replace">置き換える</option>
+                        <option value="adjust">{t("partner.refineAdjust")}</option>
+                        <option value="extend">{t("partner.refineExtend")}</option>
+                        <option value="replace">{t("partner.refineReplace")}</option>
                       </select>
                       <input
                         type="text"
-                        placeholder="日本語で指示を入力（例: 高域をもう少し控えめに）"
+                        placeholder={t("partner.refinePlaceholder")}
                         value={refineFeedback[draft.draft_id] ?? ""}
                         onChange={(e) => setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: e.target.value }))}
                         style={{ flex: 1, padding: "4px", fontSize: "0.9em" }}
@@ -1791,7 +1788,7 @@ export default function App() {
                         }}
                         style={{ padding: "4px 12px", fontSize: "0.9em" }}
                       >
-                        精錬実行
+                        {t("partner.refineExecute")}
                       </button>
                     </div>
                   </div>
@@ -1813,7 +1810,7 @@ export default function App() {
                         }, false)
                       }
                     >
-                      A/B Render
+                      {t("partner.btnABRender")}
                     </button>
                     {previews[draft.draft_id] && (
                       <>
@@ -1821,13 +1818,13 @@ export default function App() {
                           className="secondary"
                           onClick={() => void playPreview(previews[draft.draft_id].base)}
                         >
-                          A Current
+                          {t("partner.btnACurrent")}
                         </button>
                         <button
                           className="secondary"
                           onClick={() => void playPreview(previews[draft.draft_id].proposed)}
                         >
-                          B Proposed
+                          {t("partner.btnBProposed")}
                         </button>
                       </>
                     )}
@@ -1838,7 +1835,7 @@ export default function App() {
                         )
                       }
                     >
-                      Adopt
+                      {t("partner.btnAdopt")}
                     </button>
                     <button
                       className="secondary"
@@ -1848,7 +1845,7 @@ export default function App() {
                         )
                       }
                     >
-                      Reject
+                      {t("partner.btnReject")}
                     </button>
                   </div>
                 </article>
@@ -1858,13 +1855,13 @@ export default function App() {
           {inactiveDrafts.length > 0 && (
             <div className="inactive-drafts">
               <span>
-                {inactiveDrafts.length} expired/rejected/adopted drafts retained for review
+                {t("partner.retainedDrafts", { count: inactiveDrafts.length })}
               </span>
               <button
                 className="secondary"
                 onClick={() => void run(() => invoke("clean_drafts"))}
               >
-                Clean
+                {t("partner.btnClean")}
               </button>
             </div>
           )}
@@ -1872,16 +1869,16 @@ export default function App() {
 
         {contextTab === "inspector" && <section className="inspector-empty">
           <span className="inspector-glyph">◎</span>
-          <h3>{selectedClip ? "Clip selected" : "Select something to inspect"}</h3>
-          <p>{selectedClip ? `${selectedClip.track.name} · ${selectedClip.clip.clip_id.slice(0, 8)}` : "Choose a track, clip, or device to see its properties and draft differences."}</p>
-          {selectedClip && <button onClick={() => setContextTab("partner")}>Ask Partner about selection</button>}
+          <h3>{selectedClip ? t("inspector.clipSelected") : t("inspector.emptyTitle")}</h3>
+          <p>{selectedClip ? t("inspector.clipMeta", { trackName: selectedClip.track.name, clipId: selectedClip.clip.clip_id.slice(0, 8) }) : t("inspector.emptyDetail")}</p>
+          {selectedClip && <button onClick={() => setContextTab("partner")}>{t("inspector.askPartner")}</button>}
         </section>}
 
         {contextTab === "analysis" && <section className="http-grants">
           <div className="section-heading">
             <div>
               <h2>Local HTTP Access</h2>
-              <span>{httpGrants.length} active grants</span>
+              <span>{t("http.grantsCount", { count: httpGrants.length })}</span>
             </div>
             <button
               onClick={() =>
@@ -1894,12 +1891,12 @@ export default function App() {
                 }, false)
               }
             >
-              Approve client
+              {t("http.btnApprove")}
             </button>
           </div>
           {newHttpToken && (
             <div className="notice">
-              <strong>New bearer token (shown once)</strong>
+              <strong>{t("http.newTokenTitle")}</strong>
               <code>{newHttpToken}</code>
             </div>
           )}
@@ -1916,7 +1913,7 @@ export default function App() {
                     }, false)
                   }
                 >
-                  Revoke
+                  {t("http.btnRevoke")}
                 </button>
               </div>
             ))}
@@ -1926,8 +1923,8 @@ export default function App() {
         {contextTab === "history" && <section className="history-section">
           <div className="section-heading">
             <div>
-              <h2>History</h2>
-              <span>User and AI</span>
+              <h2>{t("history.title")}</h2>
+              <span>{t("history.subtitle")}</span>
             </div>
           </div>
           <div className="history-list">
@@ -1938,7 +1935,7 @@ export default function App() {
                   <span>{actorLabel(entry.actor)}</span>
                 </div>
                 <small>
-                  {entry.diff_summary.change_count} changes ·{" "}
+                  {t("history.changesCount", { count: entry.diff_summary.change_count })} ·{" "}
                   {entry.diff_summary.operations.join(", ")}
                 </small>
               </article>
@@ -1947,14 +1944,14 @@ export default function App() {
         </section>}
       </aside>
       <footer className="status-bar">
-        <span><i className="status-ok" /> Audio ready</span><span>{ui.project.sample_rate / 1000} kHz</span><span>Buffer stable</span>
-        <span className="spacer" /><span>{tracks.length} tracks</span><span>{ui.project.media_issues?.length ? `${ui.project.media_issues.length} warnings` : "No warnings"}</span><button onClick={() => setPaletteOpen(true)}>⌘K Commands</button>
+        <span><i className="status-ok" /> {t("statusbar.audioReady")}</span><span>{ui.project.sample_rate / 1000} kHz</span><span>{t("statusbar.bufferStable")}</span>
+        <span className="spacer" /><span>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
-        <section className="command-palette" role="dialog" aria-modal="true" aria-label="Command palette" onMouseDown={(event) => event.stopPropagation()}>
-          <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder="Search commands or ask Partner…" /><kbd>ESC</kbd></label>
-          <p className="tree-label">AVAILABLE COMMANDS</p>
-          {["Import audio", "Add audio track", "Add MIDI track", "Save project", "Ask Partner about selected audio"].filter((item) => item.toLowerCase().includes(paletteQuery.toLowerCase())).map((item, index) => <button key={item}><span>{index < 4 ? "⌘" : "◇"}</span><strong>{item}</strong><small>{index < 4 ? "Command" : "Partner request"}</small></button>)}
+        <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>
+          <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
+          <p className="tree-label">{t("palette.availableCommands")}</p>
+          {["Import audio", "Add audio track", "Add MIDI track", "Save project", "Ask Partner about selected audio"].filter((item) => item.toLowerCase().includes(paletteQuery.toLowerCase())).map((item, index) => <button key={item}><span>{index < 4 ? "⌘" : "◇"}</span><strong>{item}</strong><small>{index < 4 ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
         </section>
       </div>}
       {showExportDialog && (

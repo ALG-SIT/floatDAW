@@ -38,8 +38,13 @@ pub struct AudioSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         let lang = if let Ok(lang) = std::env::var("LANG") {
-            if lang.to_lowercase().starts_with("ja") {
+            let lang_lower = lang.to_lowercase();
+            if lang_lower.starts_with("ja") {
                 "ja".to_owned()
+            } else if lang_lower.starts_with("ko") {
+                "ko".to_owned()
+            } else if lang_lower.starts_with("de") {
+                "de".to_owned()
             } else {
                 "en".to_owned()
             }
