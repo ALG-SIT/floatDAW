@@ -1,0 +1,115 @@
+//! App-level settings schema and persistence utilities.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+/// Root container for all application-level settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AppSettings {
+    /// General application configuration.
+    pub general: GeneralSettings,
+    /// Audio engine hardware configuration.
+    pub audio: AudioSettings,
+}
+
+/// Settings related to generic user preferences (e.g. language).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GeneralSettings {
+    /// Primary interface language, e.g. "ja" or "en".
+    pub language: String,
+}
+
+/// Settings related to the CPAL audio output/input engine.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AudioSettings {
+    /// CPAL device identifier (stable ID or name).
+    pub output_device: Option<String>,
+    /// Negotiated target sample rate.
+    pub sample_rate: Option<u32>,
+    /// Block size in frames (64 to 2048).
+    pub buffer_size: Option<u32>,
+    /// Default transient recording input source.
+    pub default_input_device: Option<String>,
+    /// Global default volume for the metronome click.
+    pub metronome_volume: f32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let lang = if let Ok(lang) = std::env::var("LANG") {
+            if lang.to_lowercase().starts_with("ja") {
+                "ja".to_owned()
+            } else {
+                "en".to_owned()
+            }
+        } else {
+            "en".to_owned()
+        };
+
+        AppSettings {
+            general: GeneralSettings { language: lang },
+            audio: AudioSettings {
+                output_device: None,
+                sample_rate: None,
+                buffer_size: None,
+                default_input_device: None,
+                metronome_volume: 1.0,
+            },
+        }
+    }
+}
+
+/// Loads app settings from a JSON file, fallbacking to Default if not present.
+pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
+    if !path.exists() {
+        return Ok(AppSettings::default());
+    }
+    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_json::from_str(&content).map_err(|e| e.to_string())
+}
+
+/// Atomically saves app settings to a JSON file.
+pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let content = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(loaded, AppSettings::default());
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.general.language = "ja".to_owned();
+        settings.audio.output_device = Some("dev-1".to_owned());
+        settings.audio.sample_rate = Some(96_000);
+        settings.audio.buffer_size = Some(128);
+        settings.audio.metronome_volume = 0.5;
+        save_settings(&path, &settings).unwrap();
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn corrupt_file_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_settings(&path).is_err());
+    }
+}

@@ -420,6 +420,36 @@ impl TempoMap {
         self.sample_rate
     }
 
+    /// Resamples the tempo map to a new sample rate, recalculating all segment sample anchors.
+    pub fn resample(&self, new_sample_rate: u32) -> Result<Self, TimeModelError> {
+        if new_sample_rate == 0 {
+            return Err(TimeModelError::ZeroSampleRate);
+        }
+        let mut new_segments = Vec::new();
+        let mut current_sample = 0.0;
+
+        for (index, segment) in self.segments.iter().enumerate() {
+            let start_sample = if index == 0 {
+                SampleTime::ZERO
+            } else {
+                let previous = &self.segments[index - 1];
+                let delta_ticks = segment.start_beat.get() - previous.start_beat.get();
+                current_sample +=
+                    delta_ticks as f64 * samples_per_tick(new_sample_rate, previous.bpm);
+                SampleTime::new(round_to_i64(current_sample)).unwrap()
+            };
+
+            new_segments.push(TempoSegment::with_id(
+                segment.id,
+                segment.start_beat,
+                start_sample,
+                segment.bpm,
+            )?);
+        }
+
+        TempoMap::new(new_sample_rate, new_segments)
+    }
+
     /// Returns the anchored segments in ascending beat order.
     pub fn segments(&self) -> &[TempoSegment] {
         &self.segments

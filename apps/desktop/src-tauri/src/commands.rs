@@ -465,3 +465,74 @@ pub async fn stop_recording(
 pub const fn event_name() -> &'static str {
     EVENT_NAME
 }
+
+#[tauri::command]
+pub async fn get_app_settings(
+    app: tauri::AppHandle,
+) -> Result<crate::settings::AppSettings, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = config_dir.join("settings.json");
+    crate::settings::load_settings(&path)
+}
+
+#[tauri::command]
+pub async fn set_app_settings(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntime>,
+    settings: crate::settings::AppSettings,
+    apply_audio: bool,
+) -> Result<(), String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = config_dir.join("settings.json");
+    crate::settings::save_settings(&path, &settings)?;
+
+    if !apply_audio {
+        return Ok(());
+    }
+
+    if let Some(audio_host) = state.audio.lock().map_err(|e| e.to_string())?.as_ref() {
+        let sample_rate = settings.audio.sample_rate.unwrap_or(44100);
+        let buffer_size = settings.audio.buffer_size.unwrap_or(256);
+        let device_id = settings.audio.output_device.clone();
+
+        audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
+    }
+
+    let metronome_enabled = state
+        .facade
+        .query_state()
+        .map(|s| s.transport.metronome_enabled)
+        .unwrap_or(false);
+    state
+        .facade
+        .set_metronome(metronome_enabled, settings.audio.metronome_volume)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Serializable view of an audio output device.
+#[derive(serde::Serialize)]
+pub struct OutputDeviceView {
+    /// Backend-stable device identifier.
+    pub id: String,
+    /// User-visible device name.
+    pub name: String,
+    /// Whether this was the default output when enumerated.
+    pub is_default_output: bool,
+}
+
+#[tauri::command]
+pub async fn output_devices() -> Result<Vec<OutputDeviceView>, String> {
+    use float_engine::AudioBackendAdapter;
+    let mut backend = float_engine::CpalBackend::new();
+    let devices = backend.enumerate_devices().map_err(|e| e.to_string())?;
+    Ok(devices
+        .into_iter()
+        .map(|d| OutputDeviceView {
+            id: d.id,
+            name: d.name,
+            is_default_output: d.is_default_output,
+        })
+        .collect())
+}

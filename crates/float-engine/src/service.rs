@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
     CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
-    InstanceId, MediaId, Project, ProjectRevision, Timestamp, TrackId, TrackParam,
+    InstanceId, MediaId, Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -79,6 +79,9 @@ pub enum EngineServiceError {
     /// Float Core rejected the transaction.
     #[error(transparent)]
     Command(#[from] CommandError),
+    /// Project resampling failed.
+    #[error(transparent)]
+    Project(#[from] ProjectError),
     /// The committed snapshot could not produce a playable graph.
     #[error(transparent)]
     Graph(#[from] GraphCompileError),
@@ -410,6 +413,24 @@ impl EngineService {
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
         Ok(self.bus.revision())
+    }
+
+    /// Resamples the project and updates the compiler/runtime to a new sample rate.
+    pub fn update_sample_rate(
+        &mut self,
+        sample_rate: u32,
+    ) -> Result<ProjectRevision, EngineServiceError> {
+        self.bus.resample(sample_rate)?;
+        let graph = self
+            .compiler
+            .compile(self.bus.project(), &self.media, self.next_generation)?;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        let revision = self.bus.revision();
+        for subscriber in &self.revision_subscribers {
+            let _ = subscriber.send(revision);
+        }
+        Ok(revision)
     }
 
     /// Renders a project snapshot through the same compiler and graph execution code as RT.
@@ -1157,6 +1178,10 @@ enum ServiceRequest {
     ReinstantiatePlugins {
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
+    UpdateSampleRate {
+        sample_rate: u32,
+        response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
+    },
     Collect,
     RecordPreference {
         intent_id: float_core::CreativeIntentId,
@@ -1621,6 +1646,23 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Resamples the project and updates the compiler/runtime to a new sample rate on the Service thread.
+    pub fn update_sample_rate(
+        &self,
+        sample_rate: u32,
+    ) -> Result<ProjectRevision, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::UpdateSampleRate {
+                sample_rate,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
     /// Asks the Service thread to run deferred collection without blocking for a response.
     pub fn collect_retired(&self) -> Result<(), EngineServiceThreadError> {
         self.requests
@@ -1810,6 +1852,12 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             }
             ServiceRequest::ReinstantiatePlugins { response } => {
                 let _ = response.send(service.reinstantiate_plugins());
+            }
+            ServiceRequest::UpdateSampleRate {
+                sample_rate,
+                response,
+            } => {
+                let _ = response.send(service.update_sample_rate(sample_rate));
             }
             ServiceRequest::Collect => service.collect_retired(),
             ServiceRequest::RecordPreference {

@@ -6,6 +6,8 @@
 mod commands;
 mod facade;
 mod runtime;
+/// Application settings management.
+pub mod settings;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -128,6 +130,9 @@ pub fn run() {
             commands::arm_recording,
             commands::start_recording,
             commands::stop_recording,
+            commands::get_app_settings,
+            commands::set_app_settings,
+            commands::output_devices,
         ])
         .setup(|app| {
             let app_handle = app.handle().clone();
@@ -177,14 +182,37 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
         let app_version = app.package_info().version.to_string();
         let (service, rt, decision) =
             open_project_service_from_plan(&project_dir, &app_version, plan)?;
-        let sample_rate = service.snapshot()?.project().meta().sample_rate();
+        let config_dir = app.path().app_config_dir()?;
+        let settings_path = config_dir.join("settings.json");
+        let settings = crate::settings::load_settings(&settings_path)
+            .unwrap_or_else(|_| crate::settings::AppSettings::default());
+
+        let project_sr = service.snapshot()?.project().meta().sample_rate();
+        let sample_rate = settings.audio.sample_rate.unwrap_or(project_sr);
+        let buffer_size = settings.audio.buffer_size.unwrap_or(256);
+        let device_id = settings.audio.output_device.clone();
+
+        // Apply metronome volume default on startup
+        service
+            .transport()
+            .set_metronome_volume(settings.audio.metronome_volume);
+
         let backend = Arc::new(Mutex::new(BackendStatusView {
             state: "starting".to_owned(),
             detail: "Opening default audio output".to_owned(),
             events: Vec::new(),
             sr_mode: Default::default(),
+            actual_sample_rate: None,
+            actual_buffer_size: None,
         }));
-        let audio = AudioHost::start(rt, sample_rate, Arc::clone(&backend), Arc::clone(&service));
+        let audio = AudioHost::start(
+            rt,
+            device_id,
+            sample_rate,
+            buffer_size,
+            Arc::clone(&backend),
+            Arc::clone(&service),
+        );
         let drafts = DraftStore::default();
         let mut tool_api = ToolApi::new_with_draft_store(
             Arc::clone(&service),

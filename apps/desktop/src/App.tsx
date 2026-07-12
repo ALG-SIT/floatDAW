@@ -17,6 +17,8 @@ import PeakMeter from "./components/PeakMeter";
 import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
+import SettingsModal from "./components/SettingsModal";
+import { resolveLanguage, useI18n } from "./i18n";
 import type {
   Batch,
   ClipDetail,
@@ -39,6 +41,8 @@ import type {
   ExportProgress,
   InputDeviceInfo,
   RecordingStatus,
+  AppSettings,
+  OutputDeviceView,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -822,6 +826,13 @@ function MediaIssuesBanner({
 
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
+  const { t, setLanguage } = useI18n();
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
   const transport = ui.transport ?? ui.project?.transport;
   const tracks = ui.project?.tracks ?? [];
   const history = ui.project?.history ?? [];
@@ -1023,12 +1034,59 @@ export default function App() {
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
   }, [run, ui.project?.recording.recording]);
 
+
+  const openSettings = useCallback(async () => {
+    setSettingsError(null);
+    setSettingsNotice(null);
+    try {
+      const [loaded, outputs, inputs] = await Promise.all([
+        invoke<AppSettings>("get_app_settings"),
+        invoke<OutputDeviceView[]>("output_devices").catch(() => [] as OutputDeviceView[]),
+        invoke<InputDeviceInfo[]>("recording_inputs").catch(() => [] as InputDeviceInfo[]),
+      ]);
+      setAppSettings(loaded);
+      setOutputDevices(outputs);
+      setInputDevices(inputs);
+    } catch (error) {
+      setSettingsError(String(error));
+    }
+    setShowSettings(true);
+  }, []);
+
+  const persistSettings = useCallback(
+    async (next: AppSettings, applyAudio: boolean) => {
+      setAppSettings(next);
+      setSettingsBusy(true);
+      setSettingsError(null);
+      setSettingsNotice(null);
+      try {
+        await invoke("set_app_settings", { settings: next, applyAudio });
+        if (applyAudio) {
+          setSettingsNotice(t("settings.applied"));
+          await refresh();
+        }
+      } catch (error) {
+        setSettingsError(t("settings.applyFailed", { message: String(error) }));
+      } finally {
+        setSettingsBusy(false);
+      }
+    },
+    [refresh, t],
+  );
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void (async () => {
       await invoke("wait_until_ready");
       await Promise.all([refresh(), refreshExpensiveMetadata()]);
       setInputDevices(await invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []));
+      try {
+        const loaded = await invoke<AppSettings>("get_app_settings");
+        setAppSettings(loaded);
+        setLanguage(resolveLanguage(loaded.general.language));
+      } catch {
+        /* settings backend unavailable (e.g. tests) */
+      }
       await refreshHttpGrants();
       unlisten = await listen<DesktopEvent>("float://event", (message) => {
         dispatch({ type: "event", event: message.payload });
@@ -1280,13 +1338,21 @@ export default function App() {
               disabled={ui.busy}
               onClick={() => void run(() => invoke("import_media"))}
             >
-              Import WAV
+              {t("app.import")}
             </button>
             <button
               disabled={ui.busy}
               onClick={() => void run(() => invoke("save_project"), false)}
             >
-              Save
+              {t("app.save")}
+            </button>
+            <button
+              disabled={ui.busy}
+              onClick={() => void openSettings()}
+              title={t("app.settings")}
+              aria-label={t("app.settings")}
+            >
+              ⚙
             </button>
           </div>
         </header>
@@ -1312,35 +1378,35 @@ export default function App() {
         />
 
         <nav className="transport">
-          <button className={ui.project.recording.recording ? "recording active" : "recording"} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title="Record"><span aria-hidden="true">●</span><span className="sr-only">Record</span></button>
+          <button className={ui.project.recording.recording ? "recording active" : "recording"} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
           <button
             className={transport?.playing ? "active" : ""}
             onClick={() =>
               void controlTransport("play")
             }
           >
-            <span aria-hidden="true">▶</span><span className="sr-only">Play</span>
+            <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
           </button>
           <button
             onClick={() =>
               void controlTransport("stop")
             }
           >
-            <span aria-hidden="true">■</span><span className="sr-only">Stop</span>
+            <span aria-hidden="true">■</span><span className="sr-only">{t("transport.stop")}</span>
           </button>
           <button
             className={transport?.loop_enabled ? "active" : ""}
             onClick={() => void toggleLoop()}
-            title="Toggle Loop"
+            title={t("transport.loop")}
           >
-            <span aria-hidden="true">🔁</span><span className="sr-only">Loop</span>
+            <span aria-hidden="true">🔁</span><span className="sr-only">{t("transport.loop")}</span>
           </button>
           <button
             className={transport?.metronome_enabled ? "active" : ""}
             onClick={() => void toggleMetronome()}
-            title="Toggle Metronome"
+            title={t("transport.metronome")}
           >
-            <span aria-hidden="true">⏱️</span><span className="sr-only">Metronome</span>
+            <span aria-hidden="true">⏱️</span><span className="sr-only">{t("transport.metronome")}</span>
           </button>
           <input
             type="range"
@@ -1349,17 +1415,17 @@ export default function App() {
             step="0.01"
             value={transport?.metronome_volume ?? 1.0}
             onChange={(e) => void updateMetronomeVolume(parseFloat(e.target.value))}
-            title="Metronome Volume"
+            title={t("transport.metronomeVolume")}
             style={{ width: "60px", marginLeft: "4px" }}
           />
-          <label className="count-in-control">Count-in <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>Off</option><option value={1}>1 bar</option><option value={2}>2 bars</option></select></label>
+          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
           {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
-          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">Input overflow: {ui.project.recording.dropped_samples}</span>}
+          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
           <button
             onClick={() => setShowExportDialog(true)}
-            title="Export Audio"
+            title={t("export.title")}
           >
-            Export WAV
+            {t("transport.exportWav")}
           </button>
           <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
           <span>
@@ -1538,7 +1604,7 @@ export default function App() {
 
         <section className="bottom-dock">
           <nav className="deck-tabs">
-            {(["mixer", "device", "piano", "clip"] as const).map(tab => <button key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{tab === "device" ? "Device Chain" : tab === "piano" ? "Piano Roll" : tab[0].toUpperCase() + tab.slice(1)}</button>)}
+            {(["mixer", "device", "piano", "clip"] as const).map(tab => <button key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
           {bottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
@@ -1549,7 +1615,7 @@ export default function App() {
             </article>)}
           </div>}
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">トラックを選択してください</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">No effects on {selectedTrack.name}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? "Enabled" : "Bypassed"}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>Retry</button>}<div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div></article>; })}</div>)}
-          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">MIDIクリップを選択してください</div>)}
+          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("dock.selectMidiClip")}</div>)}
           {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">クリップを選択してください</div>)}
         </section>
 
@@ -1893,10 +1959,10 @@ export default function App() {
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
           <div className="export-dialog-content" onClick={(e) => e.stopPropagation()}>
-            <h3>Export Audio</h3>
+            <h3>{t("export.title")}</h3>
             
             <div className="export-field">
-              <label>Output Path:</label>
+              <label>{t("export.outputPath")}</label>
               <div className="path-row">
                 <input
                   type="text"
@@ -1912,7 +1978,7 @@ export default function App() {
                     try {
                       const res = await invoke<string | null>("plugin:dialog|save", {
                         options: {
-                          title: "Select Export Path",
+                          title: t("export.selectPath"),
                           filters: [{ name: "WAV Audio", extensions: ["wav"] }]
                         }
                       });
@@ -1924,13 +1990,13 @@ export default function App() {
                     }
                   }}
                 >
-                  Browse...
+                  {t("export.browse")}
                 </button>
               </div>
             </div>
 
             <div className="export-field">
-              <label>Sample Rate:</label>
+              <label>{t("export.sampleRate")}</label>
               <select
                 value={exportConfig.target_hz}
                 onChange={(e) => setExportConfig({ ...exportConfig, target_hz: parseInt(e.target.value) })}
@@ -1944,27 +2010,27 @@ export default function App() {
             </div>
 
             <div className="export-field">
-              <label>Bit Depth:</label>
+              <label>{t("export.bitDepth")}</label>
               <select
                 value={exportConfig.bits_per_sample}
                 onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
                 disabled={isExporting}
               >
-                <option value={16}>16-bit PCM (Dithered)</option>
-                <option value={24}>24-bit PCM</option>
-                <option value={32}>32-bit Float</option>
+                <option value={16}>{t("export.bit16")}</option>
+                <option value={24}>{t("export.bit24")}</option>
+                <option value={32}>{t("export.bit32")}</option>
               </select>
             </div>
 
             <div className="export-field">
-              <label>Export Range:</label>
+              <label>{t("export.range")}</label>
               <select
                 value={exportConfig.range_kind}
                 onChange={(e) => setExportConfig({ ...exportConfig, range_kind: e.target.value as "all" | "loop" })}
                 disabled={isExporting}
               >
-                <option value="all">Entire Timeline</option>
-                <option value="loop">Loop Range</option>
+                <option value="all">{t("export.rangeAll")}</option>
+                <option value="loop">{t("export.rangeLoop")}</option>
               </select>
             </div>
 
@@ -1976,7 +2042,7 @@ export default function App() {
                 onChange={(e) => setExportConfig({ ...exportConfig, is_stem: e.target.checked })}
                 disabled={isExporting}
               />
-              <label htmlFor="export-is-stem">Export Stems (Individual Tracks)</label>
+              <label htmlFor="export-is-stem">{t("export.stems")}</label>
             </div>
 
             {exportProgress && (
@@ -1987,13 +2053,13 @@ export default function App() {
                 <div className="progress-status">
                   {exportProgress.done ? (
                     exportProgress.error ? (
-                      <span className="export-error">Error: {exportProgress.error}</span>
+                      <span className="export-error">{t("export.error", { message: exportProgress.error })}</span>
                     ) : (
-                      <span className="export-success">Export Completed!</span>
+                      <span className="export-success">{t("export.completed")}</span>
                     )
                   ) : (
                     <span>
-                      Exporting... {Math.round(exportProgress.progress * 100)}%
+                      {t("export.exporting")} {Math.round(exportProgress.progress * 100)}%
                       {exportProgress.current_track && ` (${exportProgress.current_track})`}
                     </span>
                   )}
@@ -2007,7 +2073,7 @@ export default function App() {
                   setShowExportDialog(false);
                   setExportProgress(null);
                 }}>
-                  Close
+                  {t("export.close")}
                 </button>
               )}
               <button
@@ -2015,11 +2081,37 @@ export default function App() {
                 disabled={isExporting || !exportConfig.output_path}
                 onClick={startExport}
               >
-                {isExporting ? "Exporting..." : "Start Export"}
+                {isExporting ? t("export.exporting") : t("export.start")}
               </button>
             </div>
           </div>
         </div>
+      )}
+      {showSettings && appSettings && (
+        <SettingsModal
+          settings={appSettings}
+          outputDevices={outputDevices}
+          inputDevices={inputDevices}
+          actualSampleRate={backend?.actual_sample_rate ?? null}
+          actualBufferSize={backend?.actual_buffer_size ?? null}
+          busy={settingsBusy}
+          notice={settingsNotice}
+          error={settingsError}
+          onChangeLanguage={(lang) => {
+            setLanguage(lang);
+            if (appSettings) {
+              void persistSettings(
+                { ...appSettings, general: { ...appSettings.general, language: lang } },
+                false,
+              );
+            }
+          }}
+          onChangeAudio={(audio) => setAppSettings((prev) => (prev ? { ...prev, audio } : prev))}
+          onApplyAudio={() => {
+            if (appSettings) void persistSettings(appSettings, true);
+          }}
+          onClose={() => setShowSettings(false)}
+        />
       )}
     </main>
   );

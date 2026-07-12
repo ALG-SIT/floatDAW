@@ -335,6 +335,13 @@ impl CommandBus {
         &self.project
     }
 
+    /// Resamples the internal project state to a new sample rate.
+    pub fn resample(&mut self, new_sample_rate: u32) -> Result<(), crate::ProjectError> {
+        self.project = self.project.resample(new_sample_rate)?;
+        self.revision = self.revision.next().unwrap();
+        Ok(())
+    }
+
     /// Phase 3.5: directly records a preference event to an intent's log.
     pub fn record_preference(
         &mut self,

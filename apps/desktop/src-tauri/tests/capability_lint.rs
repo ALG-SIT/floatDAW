@@ -39,6 +39,9 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "arm_recording",
     "start_recording",
     "stop_recording",
+    "get_app_settings",
+    "set_app_settings",
+    "output_devices",
 ];
 
 #[test]

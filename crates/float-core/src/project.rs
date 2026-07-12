@@ -9,7 +9,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Clip, ClipContent, ClipId, ClipModelError, ClipPlacement, Db, MediaId, TempoMap, TimeModelError,
+    Clip, ClipContent, ClipExtent, ClipId, ClipModelError, ClipPlacement, Db, DurationValue,
+    MediaId, SampleTime, TempoMap, TimeModelError,
 };
 
 /// Errors raised while constructing or validating v3 §3.1 project state.
@@ -1287,6 +1288,101 @@ impl Project {
                 .find(|clip| clip.id == id)
                 .map(|clip| (track.id, clip))
         })
+    }
+
+    /// Resamples the project snapshot to a new sample rate, scaling all absolute clip positions and durations.
+    pub fn resample(&self, new_sample_rate: u32) -> Result<Self, ProjectError> {
+        let old_sample_rate = self.meta.sample_rate();
+        if old_sample_rate == new_sample_rate {
+            return Ok(self.clone());
+        }
+
+        let new_tempo_map = self.meta.tempo_map().resample(new_sample_rate)?;
+        let new_meta = ProjectMeta::new(
+            self.meta.schema_version(),
+            self.meta.project_id(),
+            new_sample_rate,
+            new_tempo_map,
+            self.meta.time_signature(),
+        )?;
+
+        let mut new_tracks = Vec::new();
+        for track in self.tracks.iter() {
+            let mut new_clips = Vec::new();
+            for clip in track.clips.iter() {
+                let new_placement = match clip.placement {
+                    ClipPlacement::Absolute { start } => {
+                        let old_samples = start.get() as f64;
+                        let new_samples = (old_samples * new_sample_rate as f64
+                            / old_sample_rate as f64)
+                            .round() as i64;
+                        ClipPlacement::Absolute {
+                            start: SampleTime::new(new_samples).unwrap(),
+                        }
+                    }
+                    ClipPlacement::Musical { start } => ClipPlacement::Musical { start },
+                };
+                let new_extent = match clip.extent {
+                    ClipExtent::Samples { len } => {
+                        let old_len = len as f64;
+                        let new_len = (old_len * new_sample_rate as f64 / old_sample_rate as f64)
+                            .round() as i64;
+                        ClipExtent::Samples { len: new_len }
+                    }
+                    ClipExtent::Musical { len } => ClipExtent::Musical { len },
+                };
+
+                let mut new_fades = clip.fades;
+                if let Some(in_fade) = &mut new_fades.fade_in {
+                    in_fade.len = match in_fade.len {
+                        DurationValue::Samples(len) => {
+                            let new_len = (len as f64 * new_sample_rate as f64
+                                / old_sample_rate as f64)
+                                .round() as i64;
+                            DurationValue::Samples(new_len)
+                        }
+                        DurationValue::Musical(beats) => DurationValue::Musical(beats),
+                    };
+                }
+                if let Some(out_fade) = &mut new_fades.fade_out {
+                    out_fade.len = match out_fade.len {
+                        DurationValue::Samples(len) => {
+                            let new_len = (len as f64 * new_sample_rate as f64
+                                / old_sample_rate as f64)
+                                .round() as i64;
+                            DurationValue::Samples(new_len)
+                        }
+                        DurationValue::Musical(beats) => DurationValue::Musical(beats),
+                    };
+                }
+
+                let mut new_clip = Clip::new(
+                    clip.id,
+                    new_placement,
+                    new_extent,
+                    clip.content.clone(),
+                    new_fades,
+                    clip.gain,
+                )?;
+                new_clip.muted = clip.muted;
+                new_clip.color = clip.color.clone();
+                new_clip.reversed = clip.reversed;
+                new_clips.push(new_clip);
+            }
+
+            let mut new_track = track.clone();
+            new_track.clips = Arc::new(new_clips);
+            new_tracks.push(new_track);
+        }
+
+        Self::with_markers_and_creative_intents(
+            new_meta,
+            new_tracks,
+            (*self.mixer).clone(),
+            self.pool.iter().cloned().collect(),
+            self.markers.iter().cloned().collect(),
+            self.creative_intents.iter().cloned().collect(),
+        )
     }
 
     /// Re-validates all Phase 0 project invariants.

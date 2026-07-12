@@ -62,6 +62,10 @@ pub struct BackendStatusView {
     pub events: Vec<String>,
     /// Sample rate negotiation result.
     pub sr_mode: SrModeView,
+    /// Actual sample rate of the running audio stream.
+    pub actual_sample_rate: Option<u32>,
+    /// Actual buffer size of the running audio stream.
+    pub actual_buffer_size: Option<u32>,
 }
 
 /// Core-derived bar, beat, and tick position.

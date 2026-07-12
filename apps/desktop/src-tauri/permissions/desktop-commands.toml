@@ -179,3 +179,18 @@ commands.allow = ["start_recording"]
 identifier = "allow-stop-recording"
 description = "Allows the editor to stop capture and commit its Command batch."
 commands.allow = ["stop_recording"]
+
+[[permission]]
+identifier = "allow-get-app-settings"
+description = "Allows the main editor to read the app-level settings."
+commands.allow = ["get_app_settings"]
+
+[[permission]]
+identifier = "allow-set-app-settings"
+description = "Allows the main editor to save and apply the app-level settings."
+commands.allow = ["set_app_settings"]
+
+[[permission]]
+identifier = "allow-output-devices"
+description = "Allows the main editor to enumerate audio output devices."
+commands.allow = ["output_devices"]

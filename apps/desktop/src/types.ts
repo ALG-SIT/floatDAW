@@ -220,6 +220,25 @@ export interface BackendStatus {
   detail: string;
   events: string[];
   sr_mode: SrModeView;
+  actual_sample_rate?: number | null;
+  actual_buffer_size?: number | null;
+}
+
+export interface AppSettings {
+  general: { language: string };
+  audio: {
+    output_device: string | null;
+    sample_rate: number | null;
+    buffer_size: number | null;
+    default_input_device: string | null;
+    metronome_volume: number;
+  };
+}
+
+export interface OutputDeviceView {
+  id: string;
+  name: string;
+  is_default_output: boolean;
 }
 
 export type MediaStorageMode =

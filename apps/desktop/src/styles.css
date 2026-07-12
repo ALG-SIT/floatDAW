@@ -1067,3 +1067,11 @@ p {
 .btn-confirm:hover:not(:disabled) {
   opacity: 0.9;
 }
+
+/* 0055 settings dialog */
+.settings-dialog { min-width: 420px; }
+.settings-tabs { display: flex; gap: 4px; margin-bottom: 12px; }
+.settings-tabs button.active { background: var(--accent, #4a9eff); color: #fff; }
+.settings-section { display: flex; flex-direction: column; gap: 8px; }
+.settings-actual { font-size: 12px; opacity: 0.75; margin: 2px 0 6px; }
+.settings-notice { font-size: 12px; color: #7dc87d; }

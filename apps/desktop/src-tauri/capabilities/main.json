@@ -44,7 +44,10 @@
     "allow-arm-recording",
     "allow-start-recording",
     "allow-stop-recording",
+    "allow-get-app-settings",
+    "allow-set-app-settings",
     "dialog:allow-save",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "allow-output-devices"
   ]
 }
