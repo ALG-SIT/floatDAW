@@ -1347,6 +1347,7 @@ export default function App() {
               {t("app.save")}
             </button>
             <button
+              className="settings-button"
               disabled={ui.busy}
               onClick={() => void openSettings()}
               title={t("app.settings")}
