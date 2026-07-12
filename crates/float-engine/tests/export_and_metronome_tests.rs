@@ -1,0 +1,305 @@
+//! Acceptance tests for audio export (mixdown/stems) and metronome functionality.
+
+use std::collections::HashMap;
+
+use float_core::{
+    AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
+    MediaAsset, MediaId, MediaStorageMode, Project, ProjectId, ProjectMeta, SampleTime,
+    StretchMode, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+};
+use float_engine::{EngineService, ExportConfig, PlaybackMedia};
+use float_media::MediaBuffer;
+use uuid::Uuid;
+
+const SAMPLE_RATE: u32 = 48_000;
+
+/// Helper to construct a ProjectId.
+pub fn project_id(value: u128) -> ProjectId {
+    ProjectId::from_uuid(Uuid::from_u128(value))
+}
+
+/// Helper to construct a TrackId.
+pub fn track_id(value: u128) -> TrackId {
+    TrackId::from_uuid(Uuid::from_u128(value))
+}
+
+/// Helper to construct a ClipId.
+pub fn clip_id(value: u128) -> ClipId {
+    ClipId::from_uuid(Uuid::from_u128(value))
+}
+
+/// Helper to construct a MediaId.
+pub fn media_id(value: u128) -> MediaId {
+    MediaId::from_uuid(Uuid::from_u128(value))
+}
+
+/// Helper to construct a MediaAsset.
+pub fn media_asset(id: MediaId) -> MediaAsset {
+    MediaAsset::new(
+        id,
+        None,
+        format!("media/proxy/{}.wav", id.as_uuid()),
+        format!("hash-{}", id.as_uuid()),
+        MediaStorageMode::CopiedOriginal,
+    )
+}
+
+/// Creates a test project with 2 tracks and clips.
+pub fn create_test_project() -> Project {
+    let mut tracks = Vec::new();
+
+    // Track 1
+    let t1_id = track_id(1);
+    let c1 = Clip::new(
+        clip_id(1),
+        ClipPlacement::Absolute {
+            start: SampleTime::new(0).unwrap(),
+        },
+        ClipExtent::samples(48000).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media_id(1),
+                SampleTime::new(0).unwrap(),
+                48000,
+                StretchMode::None,
+            )
+            .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let t1 = Track::from_parts(
+        t1_id,
+        TrackKind::Audio,
+        "AudioTrack1",
+        vec![c1],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    tracks.push(t1);
+
+    // Track 2
+    let t2_id = track_id(2);
+    let c2 = Clip::new(
+        clip_id(2),
+        ClipPlacement::Absolute {
+            start: SampleTime::new(24000).unwrap(),
+        },
+        ClipExtent::samples(24000).unwrap(),
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media_id(2),
+                SampleTime::new(0).unwrap(),
+                24000,
+                StretchMode::None,
+            )
+            .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let t2 = Track::from_parts(
+        t2_id,
+        TrackKind::Audio,
+        "AudioTrack2",
+        vec![c2],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    tracks.push(t2);
+
+    let tempo_map = float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap();
+    let meta = ProjectMeta::new(
+        1,
+        project_id(100),
+        SAMPLE_RATE,
+        tempo_map,
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+
+    let pool = vec![media_asset(media_id(1)), media_asset(media_id(2))];
+    Project::new(meta, tracks, float_core::MixerState::default(), pool).unwrap()
+}
+
+/// Creates a mock media database containing synthesized sine waves.
+pub fn create_media() -> PlaybackMedia {
+    let mut media = HashMap::new();
+
+    // Media for Track 1 (48000 samples sine wave)
+    let mut samples1 = vec![0.0f32; 48000 * 2];
+    for i in 0..48000 {
+        let val = (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin() * 0.5;
+        samples1[i * 2] = val;
+        samples1[i * 2 + 1] = val;
+    }
+    media.insert(
+        media_id(1),
+        MediaBuffer::new(samples1, 2, SAMPLE_RATE).unwrap(),
+    );
+
+    // Media for Track 2 (24000 samples sine wave)
+    let mut samples2 = vec![0.0f32; 24000 * 2];
+    for i in 0..24000 {
+        let val = (2.0 * std::f32::consts::PI * 880.0 * (i as f32 / 48000.0)).sin() * 0.25;
+        samples2[i * 2] = val;
+        samples2[i * 2 + 1] = val;
+    }
+    media.insert(
+        media_id(2),
+        MediaBuffer::new(samples2, 2, SAMPLE_RATE).unwrap(),
+    );
+
+    media
+}
+
+#[test]
+fn test_audio_export_mixdown_and_stems() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let output_path = temp_dir.path().join("export_mixdown.wav");
+
+    let project = create_test_project();
+    let media = create_media();
+
+    let bus = float_core::CommandBus::new(project);
+    let mut service = EngineService::new(bus, media, 128).unwrap();
+    service.enable_history_log(temp_dir.path());
+
+    // Mixdown export
+    let config = ExportConfig {
+        output_path: output_path.clone(),
+        target_hz: 48000,
+        bits_per_sample: 16,
+        range_kind: "all".to_string(),
+        is_stem: false,
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            config,
+            Box::new(move |progress| {
+                let _ = tx.send(progress);
+            }),
+        )
+        .unwrap();
+
+    // Wait for completion
+    let mut last_progress = None;
+    while let Ok(progress) = rx.recv() {
+        last_progress = Some(progress.clone());
+        if progress.done {
+            assert!(progress.error.is_none());
+            break;
+        }
+    }
+    assert!(last_progress.unwrap().done);
+
+    // Read and verify WAV metadata
+    assert!(output_path.exists());
+    let mut reader = hound::WavReader::open(&output_path).unwrap();
+    let spec = reader.spec();
+    assert_eq!(spec.channels, 2);
+    assert_eq!(spec.sample_rate, 48000);
+    assert_eq!(spec.bits_per_sample, 16);
+
+    let wav_samples: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+    // 48000 frames = 96000 interleaved samples
+    assert_eq!(wav_samples.len(), 96000);
+
+    // Render directly and compare
+    let direct_render = service.render_current(0, 48000).unwrap();
+    assert_eq!(direct_render.samples.len(), 96000);
+
+    // Verify samples are within 16-bit dither tolerance (approx ±2.0 LSB)
+    for (i, &direct_sample) in direct_render.samples.iter().enumerate() {
+        let wav_val = wav_samples[i] as f32 / 32768.0;
+        let diff = (direct_sample - wav_val).abs();
+        assert!(
+            diff <= 2.0 / 32768.0,
+            "Sample diff at {}: direct={}, wav={}",
+            i,
+            direct_sample,
+            wav_val
+        );
+    }
+
+    // Stem export
+    let stem_output_path = temp_dir.path().join("export_stem.wav");
+    let stem_config = ExportConfig {
+        output_path: stem_output_path.clone(),
+        target_hz: 48000,
+        bits_per_sample: 24,
+        range_kind: "all".to_string(),
+        is_stem: true,
+    };
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            stem_config,
+            Box::new(move |progress| {
+                let _ = tx2.send(progress);
+            }),
+        )
+        .unwrap();
+
+    while let Ok(progress) = rx2.recv() {
+        if progress.done {
+            assert!(progress.error.is_none());
+            break;
+        }
+    }
+
+    // Verify stem files exist and are correct
+    let project_name = temp_dir.path().file_name().unwrap().to_str().unwrap();
+    let track1_file = temp_dir
+        .path()
+        .join(format!("{}_AudioTrack1_0.wav", project_name));
+    let track2_file = temp_dir
+        .path()
+        .join(format!("{}_AudioTrack2_1.wav", project_name));
+
+    assert!(track1_file.exists());
+    assert!(track2_file.exists());
+
+    // Verify 24-bit WAV
+    let mut reader1 = hound::WavReader::open(&track1_file).unwrap();
+    assert_eq!(reader1.spec().bits_per_sample, 24);
+    let wav_samples1: Vec<i32> = reader1.samples::<i32>().map(Result::unwrap).collect();
+    assert_eq!(wav_samples1.len(), 96000);
+}
+
+#[test]
+fn test_metronome_rendering() {
+    let project = create_test_project();
+    let media = create_media();
+
+    let bus = float_core::CommandBus::new(project);
+    let mut service = EngineService::new(bus, media, 128).unwrap();
+
+    // Enable metronome and set volume to 1.0
+    service.transport().set_metronome_enabled(true);
+    service.transport().set_metronome_volume(1.0);
+
+    let mut processor = service.take_rt_processor().unwrap();
+
+    // Start transport playback
+    service.transport().play();
+
+    let mut output = vec![0.0f32; 512 * 2]; // 512 frames
+
+    // Run RT process and verify no allocation occurs
+    assert_no_alloc::assert_no_alloc(|| {
+        processor.process(&mut output);
+    });
+
+    // Check that click is triggered at sample 0 (downbeat)
+    // 1st frame is at t = 1/48000. click_val = sin(2 * pi * 1000 * t) = sin(pi/24) = 0.1305.
+    assert!(output[2] > 0.0);
+    assert!(output[3] > 0.0);
+}

@@ -408,7 +408,8 @@ fn decode_wav(bytes: Vec<u8>) -> Result<DecodedAudio, MediaError> {
     })
 }
 
-fn resample_interleaved(
+/// Resamples an interleaved audio buffer to a new target sample rate using FftFixedIn.
+pub fn resample_interleaved(
     samples: &[f32],
     channels: u16,
     source_rate: u32,
@@ -502,6 +503,78 @@ fn write_f32_wave(
             .write_sample(*sample)
             .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
     }
+    writer
+        .finalize()
+        .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+}
+
+struct DitherGenerator {
+    state: u32,
+}
+
+impl DitherGenerator {
+    fn new(seed: u32) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        self.state = self.state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.state as f32) / (u32::MAX as f32)
+    }
+}
+
+/// Exports interleaved audio samples to a WAV file of the specified bit depth and sample rate.
+/// Includes triangular probability density function (TPDF) dither for 16-bit encoding.
+pub fn export_audio_to_wav(
+    path: &Path,
+    samples: &[f32],
+    channels: u16,
+    source_rate: u32,
+    target_rate: u32,
+    bits_per_sample: u16,
+) -> Result<(), MediaError> {
+    let resampled = if source_rate != target_rate {
+        resample_interleaved(samples, channels, source_rate, target_rate)?
+    } else {
+        samples.to_vec()
+    };
+
+    create_parent(path)?;
+
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: target_rate,
+        bits_per_sample,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)
+        .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
+
+    if bits_per_sample == 16 {
+        let mut dither = DitherGenerator::new(12345);
+        for sample in resampled {
+            let r1 = dither.next_f32() - 0.5;
+            let r2 = dither.next_f32() - 0.5;
+            let dithered = sample + (r1 + r2) / 32768.0;
+            let val = (dithered * 32768.0).clamp(-32768.0, 32767.0) as i16;
+            writer
+                .write_sample(val)
+                .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
+        }
+    } else if bits_per_sample == 24 {
+        for sample in resampled {
+            let val = (sample * 8388608.0).clamp(-8388608.0, 8388607.0) as i32;
+            writer
+                .write_sample(val)
+                .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
+        }
+    } else {
+        return Err(MediaError::ProxyEncode(format!(
+            "Unsupported bits per sample: {}",
+            bits_per_sample
+        )));
+    }
+
     writer
         .finalize()
         .map_err(|error| MediaError::ProxyEncode(error.to_string()))

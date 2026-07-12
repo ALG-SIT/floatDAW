@@ -183,6 +183,8 @@ export interface TransportView {
   loop_enabled: boolean;
   loop_start: number;
   loop_end: number;
+  metronome_enabled: boolean;
+  metronome_volume: number;
 }
 
 export interface SrModeView {
@@ -518,3 +520,18 @@ export type DesktopEvent =
   | { type: "transport"; transport: TransportView }
   | { type: "plugin_health"; plugin_health: PluginHealthView[] }
   | { type: "backend"; backend: BackendStatus };
+
+export interface ExportConfig {
+  output_path: string;
+  target_hz: number;
+  bits_per_sample: number;
+  range_kind: "all" | "loop";
+  is_stem: boolean;
+}
+
+export interface ExportProgress {
+  progress: number;
+  current_track: string | null;
+  error: string | null;
+  done: boolean;
+}

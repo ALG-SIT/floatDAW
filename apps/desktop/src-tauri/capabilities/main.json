@@ -35,6 +35,8 @@
     "allow-approve-http-grant",
     "allow-list-http-grants",
     "allow-revoke-http-grant",
-    "allow-refine-draft"
+    "allow-refine-draft",
+    "allow-set-metronome",
+    "allow-export-audio"
   ]
 }

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 
 use float_core::{
     Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
@@ -8,7 +9,7 @@ use float_core::{
     PermissionClass, PermissionLevel, SampleTime, StretchMode, TICKS_PER_QUARTER, Timestamp,
     TrackId, TrackKind, TrackParam, command_capability,
 };
-use float_engine::{EngineServiceThread, EngineServiceThreadError};
+use float_engine::{EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress};
 use float_media::MediaImportService;
 use float_media::MissingFileResolution;
 use float_tools::{
@@ -68,7 +69,7 @@ pub struct MusicalPositionView {
 }
 
 /// Runtime transport state with both sample and musical positions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TransportView {
     /// Whether playback advancement is active.
     pub playing: bool,
@@ -82,6 +83,10 @@ pub struct TransportView {
     pub loop_start: u64,
     /// Loop end sample.
     pub loop_end: u64,
+    /// Whether the metronome click is enabled.
+    pub metronome_enabled: bool,
+    /// The metronome click volume.
+    pub metronome_volume: f32,
 }
 
 /// Post-fader stereo peak for one track, in linear amplitude.
@@ -776,7 +781,30 @@ impl DesktopFacade {
             loop_enabled: transport.loop_enabled(),
             loop_start: transport.loop_start(),
             loop_end: transport.loop_end(),
+            metronome_enabled: transport.is_metronome_enabled(),
+            metronome_volume: transport.metronome_volume(),
         }
+    }
+
+    /// Toggles the metronome state and updates its volume.
+    pub fn set_metronome(&self, enabled: bool, volume: f32) -> Result<(), DesktopError> {
+        let transport = self.service.transport();
+        transport.set_metronome_enabled(enabled);
+        transport.set_metronome_volume(volume);
+        Ok(())
+    }
+
+    /// Spawns a background thread to export mixed-down or stemmed audio.
+    pub fn export_audio(
+        &self,
+        app: tauri::AppHandle,
+        config: ExportConfig,
+    ) -> Result<(), DesktopError> {
+        let progress_callback = Box::new(move |event: ExportProgress| {
+            let _ = app.emit("float://export-progress", event);
+        });
+        self.service.export_audio(config, progress_callback)?;
+        Ok(())
     }
 }
 

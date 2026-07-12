@@ -1313,6 +1313,7 @@ dependencies = [
  "float-plugin-sandbox",
  "hound",
  "rtrb",
+ "serde",
  "tempfile",
  "thiserror 2.0.18",
  "uuid",

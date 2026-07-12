@@ -35,6 +35,8 @@ import type {
   PluginHealthStatus,
   PluginHealthView,
   TrackMeterLevel,
+  ExportConfig,
+  ExportProgress,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -812,6 +814,16 @@ export default function App() {
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [meters, setMeters] = useState<Record<string, [number, number]>>({});
+  const [showExportDialog, setShowExportDialog] = useState(false);
+  const [exportConfig, setExportConfig] = useState<ExportConfig>({
+    output_path: "",
+    target_hz: 48000,
+    bits_per_sample: 24,
+    range_kind: "all",
+    is_stem: false,
+  });
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
   const effectCompositionRef = useRef<string | null>(null);
 
@@ -911,6 +923,59 @@ export default function App() {
       dispatch({ type: "error", error: errorMessage(error) });
     }
   }, [transport]);
+
+  const toggleMetronome = useCallback(async () => {
+    if (!transport) return;
+    try {
+      const enabled = !transport.metronome_enabled;
+      const volume = transport.metronome_volume;
+      await invoke("set_metronome", { enabled, volume });
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
+  }, [transport]);
+
+  const updateMetronomeVolume = useCallback(async (volume: number) => {
+    if (!transport) return;
+    try {
+      const enabled = transport.metronome_enabled;
+      await invoke("set_metronome", { enabled, volume });
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
+  }, [transport]);
+
+  const startExport = useCallback(async () => {
+    try {
+      setIsExporting(true);
+      setExportProgress({
+        progress: 0,
+        current_track: null,
+        error: null,
+        done: false,
+      });
+
+      const unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
+        setExportProgress(event.payload);
+        if (event.payload.done) {
+          setIsExporting(false);
+          unlisten();
+        }
+      });
+
+      await invoke("export_audio", {
+        config: exportConfig,
+      });
+    } catch (error) {
+      setIsExporting(false);
+      setExportProgress({
+        progress: 1.0,
+        current_track: null,
+        error: errorMessage(error),
+        done: true,
+      });
+    }
+  }, [exportConfig]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -1215,6 +1280,29 @@ export default function App() {
             title="Toggle Loop"
           >
             <span aria-hidden="true">🔁</span><span className="sr-only">Loop</span>
+          </button>
+          <button
+            className={transport?.metronome_enabled ? "active" : ""}
+            onClick={() => void toggleMetronome()}
+            title="Toggle Metronome"
+          >
+            <span aria-hidden="true">⏱️</span><span className="sr-only">Metronome</span>
+          </button>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            value={transport?.metronome_volume ?? 1.0}
+            onChange={(e) => void updateMetronomeVolume(parseFloat(e.target.value))}
+            title="Metronome Volume"
+            style={{ width: "60px", marginLeft: "4px" }}
+          />
+          <button
+            onClick={() => setShowExportDialog(true)}
+            title="Export Audio"
+          >
+            Export WAV
           </button>
           <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
           <span>
@@ -1686,6 +1774,137 @@ export default function App() {
           {["Import audio", "Add audio track", "Add MIDI track", "Save project", "Ask Partner about selected audio"].filter((item) => item.toLowerCase().includes(paletteQuery.toLowerCase())).map((item, index) => <button key={item}><span>{index < 4 ? "⌘" : "◇"}</span><strong>{item}</strong><small>{index < 4 ? "Command" : "Partner request"}</small></button>)}
         </section>
       </div>}
+      {showExportDialog && (
+        <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
+          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()}>
+            <h3>Export Audio</h3>
+            
+            <div className="export-field">
+              <label>Output Path:</label>
+              <div className="path-row">
+                <input
+                  type="text"
+                  value={exportConfig.output_path}
+                  onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
+                  placeholder="/path/to/output.wav"
+                  disabled={isExporting}
+                />
+                <button
+                  type="button"
+                  disabled={isExporting}
+                  onClick={async () => {
+                    try {
+                      const res = await invoke<string | null>("plugin:dialog|save", {
+                        options: {
+                          title: "Select Export Path",
+                          filters: [{ name: "WAV Audio", extensions: ["wav"] }]
+                        }
+                      });
+                      if (res) {
+                        setExportConfig({ ...exportConfig, output_path: res });
+                      }
+                    } catch (e) {
+                      console.error("Failed to open save dialog:", e);
+                    }
+                  }}
+                >
+                  Browse...
+                </button>
+              </div>
+            </div>
+
+            <div className="export-field">
+              <label>Sample Rate:</label>
+              <select
+                value={exportConfig.target_hz}
+                onChange={(e) => setExportConfig({ ...exportConfig, target_hz: parseInt(e.target.value) })}
+                disabled={isExporting}
+              >
+                <option value={44100}>44.1 kHz</option>
+                <option value={48000}>48.0 kHz</option>
+                <option value={88200}>88.2 kHz</option>
+                <option value={96000}>96.0 kHz</option>
+              </select>
+            </div>
+
+            <div className="export-field">
+              <label>Bit Depth:</label>
+              <select
+                value={exportConfig.bits_per_sample}
+                onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
+                disabled={isExporting}
+              >
+                <option value={16}>16-bit PCM (Dithered)</option>
+                <option value={24}>24-bit PCM</option>
+                <option value={32}>32-bit Float</option>
+              </select>
+            </div>
+
+            <div className="export-field">
+              <label>Export Range:</label>
+              <select
+                value={exportConfig.range_kind}
+                onChange={(e) => setExportConfig({ ...exportConfig, range_kind: e.target.value as "all" | "loop" })}
+                disabled={isExporting}
+              >
+                <option value="all">Entire Timeline</option>
+                <option value="loop">Loop Range</option>
+              </select>
+            </div>
+
+            <div className="export-field checkbox-field">
+              <input
+                type="checkbox"
+                id="export-is-stem"
+                checked={exportConfig.is_stem}
+                onChange={(e) => setExportConfig({ ...exportConfig, is_stem: e.target.checked })}
+                disabled={isExporting}
+              />
+              <label htmlFor="export-is-stem">Export Stems (Individual Tracks)</label>
+            </div>
+
+            {exportProgress && (
+              <div className="export-progress-container">
+                <div className="progress-bar-bg">
+                  <div className="progress-bar-fg" style={{ width: `${exportProgress.progress * 100}%` }} />
+                </div>
+                <div className="progress-status">
+                  {exportProgress.done ? (
+                    exportProgress.error ? (
+                      <span className="export-error">Error: {exportProgress.error}</span>
+                    ) : (
+                      <span className="export-success">Export Completed!</span>
+                    )
+                  ) : (
+                    <span>
+                      Exporting... {Math.round(exportProgress.progress * 100)}%
+                      {exportProgress.current_track && ` (${exportProgress.current_track})`}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="export-actions">
+              {!isExporting && (
+                <button className="btn-cancel" onClick={() => {
+                  setShowExportDialog(false);
+                  setExportProgress(null);
+                }}>
+                  Close
+                </button>
+              )}
+              <button
+                className="btn-confirm"
+                disabled={isExporting || !exportConfig.output_path}
+                onClick={startExport}
+              >
+                {isExporting ? "Exporting..." : "Start Export"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

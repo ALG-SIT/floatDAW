@@ -1,7 +1,7 @@
 //! Runtime-only transport ownership; transport is not a project Command.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// v3 §5 Service-side Play/Stop/Seek control.
 #[derive(Clone, Debug)]
@@ -54,6 +54,30 @@ impl TransportControl {
     pub fn loop_end(&self) -> u64 {
         self.shared.loop_end.load(Ordering::Acquire)
     }
+
+    /// Sets whether the metronome click is enabled.
+    pub fn set_metronome_enabled(&self, enabled: bool) {
+        self.shared
+            .metronome_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether the metronome click is enabled.
+    pub fn is_metronome_enabled(&self) -> bool {
+        self.shared.metronome_enabled.load(Ordering::Acquire)
+    }
+
+    /// Sets the metronome click volume (typically 0.0 to 1.0).
+    pub fn set_metronome_volume(&self, volume: f32) {
+        self.shared
+            .metronome_volume
+            .store(volume.to_bits(), Ordering::Release);
+    }
+
+    /// Returns the metronome click volume.
+    pub fn metronome_volume(&self) -> f32 {
+        f32::from_bits(self.shared.metronome_volume.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Debug)]
@@ -63,6 +87,8 @@ pub(crate) struct TransportState {
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
+    pub(crate) metronome_enabled: AtomicBool,
+    pub(crate) metronome_volume: AtomicU32,
 }
 
 impl TransportState {
@@ -73,6 +99,8 @@ impl TransportState {
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
+            metronome_enabled: AtomicBool::new(false),
+            metronome_volume: AtomicU32::new(0.5f32.to_bits()),
         })
     }
 
@@ -94,6 +122,14 @@ impl TransportState {
 
     pub(crate) fn loop_end(&self) -> u64 {
         self.loop_end.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn metronome_enabled(&self) -> bool {
+        self.metronome_enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn metronome_volume(&self) -> f32 {
+        f32::from_bits(self.metronome_volume.load(Ordering::Acquire))
     }
 
     pub(crate) fn advance_to(&self, position: u64) {

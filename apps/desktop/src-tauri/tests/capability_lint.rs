@@ -33,6 +33,8 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "list_http_grants",
     "revoke_http_grant",
     "refine_draft",
+    "set_metronome",
+    "export_audio",
 ];
 
 #[test]

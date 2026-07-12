@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use float_clap_host_adapter::{RetainedClapChain, RetainedClapSpec, RetainedParameterEvent};
 use float_core::{
     AutomationLaneState, BeatTick, ClipExtent, ClipPlacement, DurationValue, Fade, FadeCurve,
-    InstanceId, MediaId, Project, StretchMode, TrackId, TrackKind,
+    InstanceId, MediaId, Project, StretchMode, TempoMap, TimeSignature, TrackId, TrackKind,
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
@@ -88,7 +88,7 @@ pub struct PluginHealthSnapshot {
 }
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct GraphCompiler {
     project_dir: Option<PathBuf>,
 }
@@ -539,14 +539,34 @@ impl GraphCompiler {
                 })
             })
             .collect();
+        let sample_rate = project.meta().sample_rate();
+        let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
+        let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
         Ok(CompiledGraph {
             generation,
             tracks,
             sends,
             warnings,
             drop_audit: Arc::new(AtomicBool::new(false)),
+            tempo_map: project.meta().tempo_map().clone(),
+            time_signature: project.meta().time_signature(),
+            accent_click,
+            normal_click,
         })
     }
+}
+
+fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -> Vec<f32> {
+    let num_samples = (duration_secs * sample_rate as f32) as usize;
+    let mut buffer = Vec::with_capacity(num_samples * 2);
+    for i in 0..num_samples {
+        let t = i as f32 / sample_rate as f32;
+        let envelope = 1.0 - (t / duration_secs);
+        let sample = (2.0 * std::f32::consts::PI * frequency * t).sin() * envelope;
+        buffer.push(sample); // L
+        buffer.push(sample); // R
+    }
+    buffer
 }
 
 /// Prebuilt Phase 0 RT graph. It performs no allocation, locking, lookup, or I/O.
@@ -556,6 +576,10 @@ pub struct CompiledGraph {
     sends: Vec<CompiledSend>,
     warnings: Vec<GraphCompileWarning>,
     drop_audit: Arc<AtomicBool>,
+    pub(crate) tempo_map: TempoMap,
+    pub(crate) time_signature: TimeSignature,
+    pub(crate) accent_click: Arc<Vec<f32>>,
+    pub(crate) normal_click: Arc<Vec<f32>>,
 }
 
 impl CompiledGraph {

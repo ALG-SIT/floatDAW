@@ -20,6 +20,7 @@ float-persist = { path = "../float-persist" }
 float-plugin = { path = "../float-plugin" }
 float-plugin-sandbox = { path = "../float-plugin-sandbox" }
 rtrb.workspace = true
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 uuid.workspace = true
 

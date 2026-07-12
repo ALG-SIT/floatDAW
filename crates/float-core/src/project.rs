@@ -1019,11 +1019,13 @@ impl Track {
         self.pan = value;
     }
 
-    pub(crate) fn set_mute(&mut self, value: bool) {
+    /// Sets the muted state of the track.
+    pub fn set_mute(&mut self, value: bool) {
         self.mute = value;
     }
 
-    pub(crate) fn set_solo(&mut self, value: bool) {
+    /// Sets the soloed state of the track.
+    pub fn set_solo(&mut self, value: bool) {
         self.solo = value;
     }
 
@@ -1381,7 +1383,8 @@ impl Project {
         Ok(())
     }
 
-    pub(crate) fn tracks_mut(&mut self) -> &mut Vec<Track> {
+    /// Returns a mutable reference to the tracks list.
+    pub fn tracks_mut(&mut self) -> &mut Vec<Track> {
         Arc::make_mut(&mut self.tracks)
     }
 

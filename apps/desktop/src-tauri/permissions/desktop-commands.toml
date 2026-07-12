@@ -149,3 +149,13 @@ commands.allow = ["refine_draft"]
 identifier = "allow-wait-until-ready"
 description = "Allows the main editor to await desktop runtime readiness before issuing initial runtime-dependent commands."
 commands.allow = ["wait_until_ready"]
+
+[[permission]]
+identifier = "allow-set-metronome"
+description = "Allows the main editor to toggle metronome and set its volume."
+commands.allow = ["set_metronome"]
+
+[[permission]]
+identifier = "allow-export-audio"
+description = "Allows the main editor to export mixed-down or stemmed audio."
+commands.allow = ["export_audio"]

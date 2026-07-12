@@ -407,6 +407,27 @@ fn error_string(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+#[tauri::command]
+pub async fn set_metronome(
+    state: State<'_, DesktopRuntime>,
+    enabled: bool,
+    volume: f32,
+) -> Result<(), String> {
+    state
+        .facade
+        .set_metronome(enabled, volume)
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn export_audio(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopRuntime>,
+    config: float_engine::ExportConfig,
+) -> Result<(), String> {
+    state.facade.export_audio(app, config).map_err(error_string)
+}
+
 pub const fn event_name() -> &'static str {
     EVENT_NAME
 }

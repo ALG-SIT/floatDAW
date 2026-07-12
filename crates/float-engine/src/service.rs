@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
@@ -29,6 +30,34 @@ pub struct OfflineRender {
     pub samples: Vec<f32>,
     /// Effects bypassed while building the render graph.
     pub warnings: Vec<crate::GraphCompileWarning>,
+}
+
+/// Parameters for mixed-down or stemmed audio export.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct ExportConfig {
+    /// Output file path (usually a directory or template).
+    pub output_path: PathBuf,
+    /// Target sample rate (e.g. 44100 or 48000).
+    pub target_hz: u32,
+    /// Output bit depth (16 or 24).
+    pub bits_per_sample: u16,
+    /// Timeline range kind ("all" or "loop").
+    pub range_kind: String,
+    /// Whether to export each track as an individual stem.
+    pub is_stem: bool,
+}
+
+/// Progress event emitted to UI subscribers during export.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ExportProgress {
+    /// Export progress from 0.0 to 1.0.
+    pub progress: f32,
+    /// Current track name being rendered (for stem export).
+    pub current_track: Option<String>,
+    /// Error message, if any.
+    pub error: Option<String>,
+    /// Whether the export job is finished (success or failure).
+    pub done: bool,
 }
 
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
@@ -419,6 +448,236 @@ impl EngineService {
         end_sample: u64,
     ) -> Result<OfflineRender, EngineServiceError> {
         self.render_project(self.bus.project(), start_sample, end_sample)
+    }
+    /// Runs mixed-down or stemmed audio export as an asynchronous background thread job.
+    pub fn export_audio(
+        &mut self,
+        config: ExportConfig,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceError> {
+        self.runtime.transport().stop();
+
+        let project = self.bus.project().clone();
+        let media = self.media.clone();
+        let compiler = self.compiler.clone();
+        let next_generation = self.next_generation;
+
+        let start_sample;
+        let end_sample;
+
+        if config.range_kind == "loop" {
+            start_sample = self.runtime.transport().loop_start();
+            end_sample = self.runtime.transport().loop_end();
+            if end_sample <= start_sample {
+                return Err(GraphCompileError::InvalidTimelineRange.into());
+            }
+        } else {
+            let mut max_end_sample = 0;
+            for track in project.tracks() {
+                for clip in track.clips() {
+                    let start = clip
+                        .placement
+                        .resolve_to_sample(project.meta().tempo_map())
+                        .get();
+                    let len = match clip.extent {
+                        float_core::ClipExtent::Samples { len } => len,
+                        float_core::ClipExtent::Musical { len } => {
+                            project.meta().tempo_map().beat_to_sample(len).get()
+                        }
+                    };
+                    let end = start.saturating_add(len);
+                    if end > max_end_sample {
+                        max_end_sample = end;
+                    }
+                }
+            }
+            start_sample = 0;
+            end_sample = if max_end_sample > 0 {
+                max_end_sample as u64
+            } else {
+                480_000
+            };
+        }
+
+        let history_log_dir = self.history_log_dir.clone();
+        let revision = self.bus.revision();
+        let entry_id = self
+            .bus
+            .history()
+            .last()
+            .map(|e| e.id().get() + 1)
+            .unwrap_or(0);
+
+        thread::spawn(move || {
+            let result = (|| -> Result<(), EngineServiceError> {
+                if config.is_stem {
+                    let tracks_to_export = project
+                        .tracks()
+                        .iter()
+                        .filter(|t| {
+                            matches!(
+                                t.kind(),
+                                float_core::TrackKind::Audio
+                                    | float_core::TrackKind::Midi
+                                    | float_core::TrackKind::Bus
+                            )
+                        })
+                        .collect::<Vec<_>>();
+
+                    let total_tracks = tracks_to_export.len();
+                    if total_tracks == 0 {
+                        return Ok(());
+                    }
+
+                    for (track_idx, track) in tracks_to_export.iter().enumerate() {
+                        let track_name = track.name();
+                        let track_id = track.id();
+
+                        let mut solo_project = project.clone();
+                        for t in solo_project.tracks_mut() {
+                            t.set_solo(t.id() == track_id);
+                        }
+
+                        let total_frames = end_sample.saturating_sub(start_sample);
+                        let total_blocks = total_frames.div_ceil(128);
+                        let mut samples = vec![0.0; (total_blocks * 128 * 2) as usize];
+
+                        let graph = compiler.compile(&solo_project, &media, next_generation)?;
+                        graph.start_processing();
+                        for block_index in 0..total_blocks {
+                            let block_start = start_sample.saturating_add(block_index * 128);
+                            let slice_start = (block_index * 128 * 2) as usize;
+                            let slice_end = slice_start + 256;
+                            let block = &mut samples[slice_start..slice_end];
+                            graph.render_offline_block(block_start, block);
+
+                            let progress = (track_idx as f32
+                                + (block_index as f32 / total_blocks as f32))
+                                / total_tracks as f32;
+                            progress_callback(ExportProgress {
+                                progress,
+                                current_track: Some(track_name.to_owned()),
+                                error: None,
+                                done: false,
+                            });
+                        }
+                        graph.stop_processing();
+
+                        let sanitized_track = track_name
+                            .chars()
+                            .map(|c| {
+                                if c.is_alphanumeric() || c == '_' || c == '-' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>();
+
+                        let project_name = config
+                            .output_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project");
+
+                        let filename =
+                            format!("{}_{}_{}.wav", project_name, sanitized_track, track_idx);
+                        let track_output_path = config.output_path.with_file_name(filename);
+
+                        float_media::export_audio_to_wav(
+                            &track_output_path,
+                            &samples[..(total_frames * 2) as usize],
+                            2,
+                            project.meta().sample_rate(),
+                            config.target_hz,
+                            config.bits_per_sample,
+                        )?;
+                    }
+                } else {
+                    let total_frames = end_sample.saturating_sub(start_sample);
+                    let total_blocks = total_frames.div_ceil(128);
+                    let mut samples = vec![0.0; (total_blocks * 128 * 2) as usize];
+
+                    let graph = compiler.compile(&project, &media, next_generation)?;
+                    graph.start_processing();
+                    for block_index in 0..total_blocks {
+                        let block_start = start_sample.saturating_add(block_index * 128);
+                        let slice_start = (block_index * 128 * 2) as usize;
+                        let slice_end = slice_start + 256;
+                        let block = &mut samples[slice_start..slice_end];
+                        graph.render_offline_block(block_start, block);
+
+                        let progress = block_index as f32 / total_blocks as f32;
+                        progress_callback(ExportProgress {
+                            progress,
+                            current_track: None,
+                            error: None,
+                            done: false,
+                        });
+                    }
+                    graph.stop_processing();
+
+                    float_media::export_audio_to_wav(
+                        &config.output_path,
+                        &samples[..(total_frames * 2) as usize],
+                        2,
+                        project.meta().sample_rate(),
+                        config.target_hz,
+                        config.bits_per_sample,
+                    )?;
+                }
+
+                if let Some(project_dir) = &history_log_dir {
+                    let record = float_persist::HistoryLogRecord {
+                        entry_id,
+                        revision: revision.get(),
+                        actor: float_persist::HistoryActorLog::User,
+                        label: if config.is_stem {
+                            "Stem Export".to_owned()
+                        } else {
+                            "Audio Export".to_owned()
+                        },
+                        command_kinds: vec!["audio_export".to_owned()],
+                        timestamp: float_core::Timestamp::new(
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as i64,
+                        )
+                        .get(),
+                    };
+                    if let Err(error) = float_persist::append_history_record(project_dir, &record) {
+                        eprintln!(
+                            "float-engine: history.jsonl append failed for export event: {error}"
+                        );
+                    }
+                }
+
+                Ok(())
+            })();
+
+            match result {
+                Ok(_) => {
+                    progress_callback(ExportProgress {
+                        progress: 1.0,
+                        current_track: None,
+                        error: None,
+                        done: true,
+                    });
+                }
+                Err(error) => {
+                    progress_callback(ExportProgress {
+                        progress: 1.0,
+                        current_track: None,
+                        error: Some(error.to_string()),
+                        done: true,
+                    });
+                }
+            }
+        });
+
+        Ok(())
     }
 
     /// Dry-runs a batch and renders its immutable draft without committing it.
@@ -908,6 +1167,11 @@ enum ServiceRequest {
     Shutdown {
         response: mpsc::SyncSender<Result<RuntimeMetrics, EngineServiceError>>,
     },
+    ExportAudio {
+        config: ExportConfig,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
 }
 
 /// Dedicated v3 §2 Audio Service thread façade.
@@ -959,6 +1223,26 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Starts mixed-down or stemmed audio export on the Service thread.
+    pub fn export_audio(
+        &self,
+        config: ExportConfig,
+        progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
+    ) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ExportAudio {
+                config,
+                progress_callback,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        let inner = result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(inner?)
     }
 
     /// Phase 3.5: directly records a preference event to an intent's log on the Service thread.
@@ -1540,6 +1824,13 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::Shutdown { response } => {
                 let _ = response.send(service.shutdown());
                 return;
+            }
+            ServiceRequest::ExportAudio {
+                config,
+                progress_callback,
+                response,
+            } => {
+                let _ = response.send(service.export_audio(config, progress_callback));
             }
         }
     }

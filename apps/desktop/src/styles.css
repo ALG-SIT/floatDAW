@@ -881,3 +881,186 @@ p {
     display: none;
   }
 }
+
+/* Export Dialog Styles */
+.export-dialog-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(8, 12, 20, 0.8);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.export-dialog-content {
+  background: #141c28;
+  border: 1px solid #2c384c;
+  border-radius: 8px;
+  width: 480px;
+  max-width: 90%;
+  padding: 24px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+  color: #f1f5f9;
+}
+
+.export-dialog-content h3 {
+  margin-top: 0;
+  margin-bottom: 20px;
+  font-size: 18px;
+  border-bottom: 1px solid #2c384c;
+  padding-bottom: 10px;
+  color: #ffb800;
+}
+
+.export-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.export-field label {
+  font-size: 12px;
+  color: #93a4bc;
+  font-weight: 600;
+}
+
+.export-field input[type="text"],
+.export-field select {
+  background: #0c121c;
+  border: 1px solid #2c384c;
+  border-radius: 4px;
+  color: #f1f5f9;
+  padding: 8px 12px;
+  font-size: 14px;
+  outline: none;
+}
+
+.export-field input[type="text"]:focus,
+.export-field select:focus {
+  border-color: #29c7ac;
+}
+
+.path-row {
+  display: flex;
+  gap: 8px;
+}
+
+.path-row input {
+  flex: 1;
+}
+
+.path-row button {
+  background: #2c384c;
+  border: none;
+  border-radius: 4px;
+  color: #f1f5f9;
+  padding: 0 16px;
+  cursor: pointer;
+  font-size: 13px;
+  transition: background 0.2s;
+}
+
+.path-row button:hover:not(:disabled) {
+  background: #3e4e68;
+}
+
+.checkbox-field {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.checkbox-field label {
+  cursor: pointer;
+  user-select: none;
+}
+
+.export-progress-container {
+  margin-top: 20px;
+  padding: 12px;
+  background: #0c121c;
+  border: 1px solid #2c384c;
+  border-radius: 6px;
+}
+
+.progress-bar-bg {
+  background: #1e293b;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.progress-bar-fg {
+  background: #29c7ac;
+  height: 100%;
+  transition: width 0.1s linear;
+}
+
+.progress-status {
+  font-size: 12px;
+  color: #93a4bc;
+  display: flex;
+  justify-content: space-between;
+}
+
+.export-error {
+  color: #f87171;
+}
+
+.export-success {
+  color: #34d399;
+  font-weight: 600;
+}
+
+.export-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 24px;
+  border-top: 1px solid #2c384c;
+  padding-top: 16px;
+}
+
+.export-actions button {
+  padding: 8px 20px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 500;
+  transition: opacity 0.2s;
+}
+
+.export-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-cancel {
+  background: transparent;
+  border: 1px solid #2c384c;
+  color: #93a4bc;
+}
+
+.btn-cancel:hover {
+  color: #f1f5f9;
+  border-color: #3e4e68;
+}
+
+.btn-confirm {
+  background: #29c7ac;
+  border: none;
+  color: #0c121c;
+  font-weight: 600;
+}
+
+.btn-confirm:hover:not(:disabled) {
+  opacity: 0.9;
+}

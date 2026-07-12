@@ -12,8 +12,7 @@ use crate::{
     CompiledGraph, DeadlineWorkerPool, PluginHealthSnapshot, RtCallback, TransportControl,
     WorkerPoolConfig,
 };
-use float_core::InstanceId;
-use float_core::TrackId;
+use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -228,6 +227,12 @@ impl PlaybackRuntime {
             events,
             processed_blocks: 0,
             worker_pool: None,
+            active_clicks: [
+                ActiveClick::default(),
+                ActiveClick::default(),
+                ActiveClick::default(),
+                ActiveClick::default(),
+            ],
         })
     }
 
@@ -246,6 +251,12 @@ impl PlaybackRuntime {
                 events,
                 processed_blocks: 0,
                 worker_pool,
+                active_clicks: [
+                    ActiveClick::default(),
+                    ActiveClick::default(),
+                    ActiveClick::default(),
+                    ActiveClick::default(),
+                ],
             }
         })
     }
@@ -326,6 +337,13 @@ impl PlaybackRuntime {
     }
 }
 
+#[derive(Clone, Default)]
+struct ActiveClick {
+    buffer: Option<Arc<Vec<f32>>>,
+    offset: usize,
+    trigger_frame: usize,
+}
+
 /// RT-owned processor. Only this type reads `SharedCell` and consumes block events.
 pub struct RtProcessor {
     current: Arc<SharedCell<CompiledGraph>>,
@@ -334,6 +352,7 @@ pub struct RtProcessor {
     events: RtEventReceiver,
     processed_blocks: u64,
     worker_pool: Option<DeadlineWorkerPool>,
+    active_clicks: [ActiveClick; 4],
 }
 
 impl RtProcessor {
@@ -396,6 +415,84 @@ impl RtProcessor {
                 if !rendered_by_workers {
                     active.render_block(position, chunk_output, &mut self.events);
                 }
+
+                if self.transport.metronome_enabled() {
+                    let tempo_map = &active.tempo_map;
+                    let time_sig = active.time_signature;
+                    let denominator = time_sig.denominator() as usize;
+                    let numerator = time_sig.numerator() as usize;
+
+                    let ticks_per_beat = (960_000 * 4) / denominator;
+
+                    let s_start = position;
+                    let s_end = position + chunk_frames as u64;
+
+                    let b_start = tempo_map.sample_to_beat(
+                        SampleTime::new(s_start as i64).unwrap_or(SampleTime::ZERO),
+                    );
+                    let beat_idx_start = b_start.get() / (ticks_per_beat as i64);
+
+                    let mut check_beat_idx = beat_idx_start;
+                    if check_beat_idx < 0 {
+                        check_beat_idx = 0;
+                    }
+
+                    loop {
+                        let check_beat_ticks = check_beat_idx * ticks_per_beat as i64;
+                        let check_sample = tempo_map
+                            .beat_to_sample(
+                                BeatTick::new(check_beat_ticks).unwrap_or(BeatTick::ZERO),
+                            )
+                            .get() as u64;
+                        if check_sample >= s_end {
+                            break;
+                        }
+                        if check_sample >= s_start {
+                            let trigger_frame = (check_sample - s_start) as usize;
+                            let is_accent = (check_beat_idx % numerator as i64) == 0;
+
+                            let buffer = if is_accent {
+                                Arc::clone(&active.accent_click)
+                            } else {
+                                Arc::clone(&active.normal_click)
+                            };
+
+                            if let Some(slot) =
+                                self.active_clicks.iter_mut().find(|c| c.buffer.is_none())
+                            {
+                                slot.buffer = Some(buffer);
+                                slot.offset = 0;
+                                slot.trigger_frame = trigger_frame;
+                            }
+                        }
+                        check_beat_idx += 1;
+                    }
+
+                    let volume = self.transport.metronome_volume();
+                    for f in 0..chunk_frames {
+                        for slot in &mut self.active_clicks {
+                            if let Some(buf) =
+                                slot.buffer.as_ref().filter(|_| f >= slot.trigger_frame)
+                            {
+                                let click_offset = slot.offset;
+                                if click_offset * 2 < buf.len() {
+                                    let l_val = buf[click_offset * 2];
+                                    let r_val = buf[click_offset * 2 + 1];
+                                    chunk_output[f * 2] += l_val * volume;
+                                    chunk_output[f * 2 + 1] += r_val * volume;
+                                    slot.offset += 1;
+                                } else {
+                                    slot.buffer = None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for slot in &mut self.active_clicks {
+                        slot.buffer = None;
+                    }
+                }
+
                 position = position.saturating_add(chunk_frames as u64);
                 offset += chunk_frames;
             } else {
