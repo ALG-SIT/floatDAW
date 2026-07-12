@@ -2,7 +2,9 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-editor",
   "description": "Exact single-webview Phase 0 editor capability.",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "allow-wait-until-ready",
     "core:event:allow-listen",
@@ -41,6 +43,8 @@
     "allow-recording-inputs",
     "allow-arm-recording",
     "allow-start-recording",
-    "allow-stop-recording"
+    "allow-stop-recording",
+    "dialog:allow-save",
+    "dialog:allow-open"
   ]
 }
