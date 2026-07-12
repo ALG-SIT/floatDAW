@@ -5,11 +5,17 @@ use float_core::{
     Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute, TempoMap,
     TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+const LEGACY_SCHEMA_VERSION: u32 = 1;
+
+fn supported_schema(version: u32) -> bool {
+    matches!(version, LEGACY_SCHEMA_VERSION | SCHEMA_VERSION)
+}
 
 /// Errors raised while encoding or reconstructing the v3 §8.1 project envelope.
 #[derive(Debug, Error)]
@@ -62,7 +68,7 @@ impl ProjectEnvelope {
         revision: ProjectRevision,
         app_version: impl Into<String>,
     ) -> Result<Self, SchemaError> {
-        if project.meta().schema_version() != SCHEMA_VERSION {
+        if !supported_schema(project.meta().schema_version()) {
             return Err(SchemaError::SchemaMismatch {
                 found: project.meta().schema_version(),
                 supported: SCHEMA_VERSION,
@@ -113,7 +119,7 @@ impl ProjectEnvelope {
 
     /// v3 §8.1: reconstructs validated core state and fresh Arc ownership.
     pub fn into_loaded(self) -> Result<LoadedProject, SchemaError> {
-        if self.schema_version != SCHEMA_VERSION {
+        if !supported_schema(self.schema_version) {
             return Err(SchemaError::SchemaMismatch {
                 found: self.schema_version,
                 supported: SCHEMA_VERSION,
@@ -128,7 +134,7 @@ impl ProjectEnvelope {
             self.time_signature.denominator,
         )?;
         let meta = ProjectMeta::new(
-            self.schema_version,
+            SCHEMA_VERSION,
             self.project_id,
             self.sample_rate,
             self.tempo_map,
@@ -264,11 +270,28 @@ pub(crate) fn encode(envelope: &ProjectEnvelope) -> Result<Vec<u8>, SchemaError>
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<LoadedProject, SchemaError> {
     let probe: SchemaProbe = serde_json::from_slice(bytes)?;
-    if probe.schema_version != SCHEMA_VERSION {
+    if !supported_schema(probe.schema_version) {
         return Err(SchemaError::SchemaMismatch {
             found: probe.schema_version,
             supported: SCHEMA_VERSION,
         });
     }
-    serde_json::from_slice::<ProjectEnvelope>(bytes)?.into_loaded()
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if value.get("tempo_map").is_none() {
+        let sample_rate = value
+            .get("sample_rate")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|rate| u32::try_from(rate).ok())
+            .ok_or_else(|| serde_json::Error::custom("legacy project has no valid sample_rate"))?;
+        let bpm = value
+            .get("tempo_bpm")
+            .or_else(|| value.get("tempo"))
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| serde_json::Error::custom("legacy project has no tempo"))?;
+        value["tempo_map"] =
+            serde_json::to_value(TempoMap::constant(sample_rate, bpm).map_err(|error| {
+                serde_json::Error::custom(format!("invalid legacy tempo: {error}"))
+            })?)?;
+    }
+    serde_json::from_value::<ProjectEnvelope>(value)?.into_loaded()
 }

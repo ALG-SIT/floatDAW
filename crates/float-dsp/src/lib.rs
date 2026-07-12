@@ -6,6 +6,212 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// WSOLA analysis settings used by graph construction and offline rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsolaQuality {
+    /// Fixed, smaller grains suitable for low-latency graph preparation.
+    Realtime,
+    /// Longer grains and a wider similarity search for offline-quality output.
+    High,
+}
+
+/// Pitch-preserving time-stretches interleaved audio with WSOLA.
+///
+/// `duration_factor` is the output/input frame ratio. All allocation and analysis happen in
+/// this function; callers can put the returned immutable buffer directly in an RT graph.
+pub fn wsola_stretch_interleaved(
+    input: &[f32],
+    channels: usize,
+    duration_factor: f64,
+    quality: WsolaQuality,
+) -> Vec<f32> {
+    if channels == 0 || input.is_empty() || !duration_factor.is_finite() || duration_factor <= 0.0 {
+        return Vec::new();
+    }
+    let input_frames = input.len() / channels;
+    if input_frames == 0 {
+        return Vec::new();
+    }
+    let output_frames = ((input_frames as f64 * duration_factor).round() as usize).max(1);
+    if input_frames < 32 || (duration_factor - 1.0).abs() < 1.0e-9 {
+        let mut output = vec![0.0; output_frames * channels];
+        let copied = output.len().min(input_frames * channels);
+        output[..copied].copy_from_slice(&input[..copied]);
+        return output;
+    }
+
+    let requested_window = match quality {
+        WsolaQuality::Realtime => 512,
+        WsolaQuality::High => 2_048,
+    };
+    let window = requested_window.min(input_frames).max(32);
+    let synthesis_hop = (window / 2).max(1);
+    let overlap = window - synthesis_hop;
+    let search = match quality {
+        WsolaQuality::Realtime => window / 8,
+        WsolaQuality::High => window / 4,
+    };
+    let analysis_hop = synthesis_hop as f64 / duration_factor;
+    let mut output = vec![0.0_f32; output_frames * channels];
+    let mut weights = vec![0.0_f32; output_frames];
+
+    add_wsola_grain(input, channels, 0, &mut output, &mut weights, 0, window);
+    let mut output_position = synthesis_hop;
+    let mut expected_input = analysis_hop;
+    while output_position < output_frames {
+        let maximum_start = input_frames.saturating_sub(window);
+        let expected = (expected_input.round() as usize).min(maximum_start);
+        let candidate = best_wsola_candidate(
+            input,
+            channels,
+            &output,
+            &weights,
+            output_position,
+            expected,
+            maximum_start,
+            overlap
+                .min(output_position)
+                .min(output_frames.saturating_sub(output_position)),
+            search,
+        );
+        add_wsola_grain(
+            input,
+            channels,
+            candidate,
+            &mut output,
+            &mut weights,
+            output_position,
+            window,
+        );
+        output_position = output_position.saturating_add(synthesis_hop);
+        expected_input += analysis_hop;
+    }
+
+    for (frame, weight) in weights.into_iter().enumerate() {
+        if weight > f32::EPSILON {
+            for channel in 0..channels {
+                output[frame * channels + channel] /= weight;
+            }
+        }
+    }
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn best_wsola_candidate(
+    input: &[f32],
+    channels: usize,
+    output: &[f32],
+    weights: &[f32],
+    output_position: usize,
+    expected: usize,
+    maximum_start: usize,
+    overlap: usize,
+    search: usize,
+) -> usize {
+    if overlap == 0 {
+        return expected;
+    }
+    let first = expected.saturating_sub(search);
+    let last = expected.saturating_add(search).min(maximum_start);
+    let coarse_step = if last.saturating_sub(first) > 128 {
+        4
+    } else {
+        1
+    };
+    let mut best = expected;
+    let mut best_score = f64::NEG_INFINITY;
+    for candidate in (first..=last).step_by(coarse_step) {
+        let score = wsola_similarity(
+            input,
+            channels,
+            output,
+            weights,
+            output_position,
+            candidate,
+            overlap,
+        );
+        if score > best_score {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    let refine_first = best
+        .saturating_sub(coarse_step.saturating_sub(1))
+        .max(first);
+    let refine_last = best.saturating_add(coarse_step.saturating_sub(1)).min(last);
+    for candidate in refine_first..=refine_last {
+        let score = wsola_similarity(
+            input,
+            channels,
+            output,
+            weights,
+            output_position,
+            candidate,
+            overlap,
+        );
+        if score > best_score {
+            best_score = score;
+            best = candidate;
+        }
+    }
+    best
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wsola_similarity(
+    input: &[f32],
+    channels: usize,
+    output: &[f32],
+    weights: &[f32],
+    output_position: usize,
+    candidate: usize,
+    overlap: usize,
+) -> f64 {
+    let mut dot = 0.0_f64;
+    let mut output_energy = 0.0_f64;
+    let mut input_energy = 0.0_f64;
+    for offset in 0..overlap {
+        let output_frame = output_position + offset;
+        let weight = weights[output_frame];
+        if weight <= f32::EPSILON {
+            continue;
+        }
+        for channel in 0..channels {
+            let prior = output[output_frame * channels + channel] / weight;
+            let next = input[(candidate + offset) * channels + channel];
+            dot += f64::from(prior * next);
+            output_energy += f64::from(prior * prior);
+            input_energy += f64::from(next * next);
+        }
+    }
+    dot / (output_energy * input_energy).sqrt().max(1.0e-20)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_wsola_grain(
+    input: &[f32],
+    channels: usize,
+    input_position: usize,
+    output: &mut [f32],
+    weights: &mut [f32],
+    output_position: usize,
+    window: usize,
+) {
+    let available = window
+        .min(weights.len().saturating_sub(output_position))
+        .min(input.len() / channels - input_position);
+    for offset in 0..available {
+        let phase = (offset as f32 + 0.5) / window as f32;
+        let weight = (std::f32::consts::PI * phase).sin().powi(2).max(1.0e-6);
+        weights[output_position + offset] += weight;
+        for channel in 0..channels {
+            output[(output_position + offset) * channels + channel] +=
+                input[(input_position + offset) * channels + channel] * weight;
+        }
+    }
+}
+
 /// Human- and machine-readable metadata for one DSP parameter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParameterMetadata {
@@ -828,5 +1034,52 @@ mod tests {
                 end_frame: 4_803
             }
         );
+    }
+
+    #[test]
+    fn wsola_half_and_double_duration_preserve_sine_pitch() {
+        let sample_rate = 48_000_u32;
+        let input: Vec<f32> = (0..sample_rate)
+            .map(|frame| {
+                (std::f64::consts::TAU * 440.0 * f64::from(frame) / f64::from(sample_rate)).sin()
+                    as f32
+            })
+            .collect();
+        for factor in [0.5, 2.0] {
+            let output = wsola_stretch_interleaved(&input, 1, factor, WsolaQuality::High);
+            assert_eq!(
+                output.len(),
+                (f64::from(sample_rate) * factor).round() as usize
+            );
+            let frequency = dominant_frequency(&output, sample_rate, 400, 480);
+            assert!(
+                (frequency - 440.0).abs() <= 2.0,
+                "factor={factor} frequency={frequency}"
+            );
+        }
+    }
+
+    fn dominant_frequency(samples: &[f32], sample_rate: u32, low: u32, high: u32) -> f64 {
+        let start = samples.len() / 4;
+        let length = (samples.len() / 2).min(24_000);
+        let slice = &samples[start..start + length];
+        let mut best_frequency = 0.0;
+        let mut best_power = f64::NEG_INFINITY;
+        for frequency in low..=high {
+            let omega = std::f64::consts::TAU * f64::from(frequency) / f64::from(sample_rate);
+            let mut real = 0.0;
+            let mut imaginary = 0.0;
+            for (index, sample) in slice.iter().enumerate() {
+                let phase = omega * index as f64;
+                real += f64::from(*sample) * phase.cos();
+                imaginary -= f64::from(*sample) * phase.sin();
+            }
+            let power = real * real + imaginary * imaginary;
+            if power > best_power {
+                best_power = power;
+                best_frequency = f64::from(frequency);
+            }
+        }
+        best_frequency
     }
 }

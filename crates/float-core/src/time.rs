@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 /// v3.2 §1.2: musical ticks per quarter note.
 pub const TICKS_PER_QUARTER: i64 = 960_000;
@@ -30,6 +31,18 @@ pub enum TimeModelError {
     /// A tempo value was non-finite or not positive.
     #[error("tempo must be finite and greater than zero, got {0}")]
     InvalidTempo(f64),
+    /// A tempo-change identifier was already present.
+    #[error("tempo change {0:?} already exists")]
+    DuplicateTempoChange(TempoChangeId),
+    /// A referenced tempo change did not exist.
+    #[error("tempo change {0:?} was not found")]
+    TempoChangeNotFound(TempoChangeId),
+    /// Two tempo changes cannot occupy the same musical position.
+    #[error("a tempo change already exists at beat tick {0}")]
+    DuplicateTempoPosition(i64),
+    /// The mandatory change at musical origin cannot be moved or removed.
+    #[error("the tempo change at beat 0 cannot be moved or deleted")]
+    CannotMoveOrDeleteInitialTempo,
     /// A tempo map contained no segments.
     #[error("tempo map must contain at least one segment")]
     EmptyTempoMap,
@@ -215,9 +228,31 @@ pub enum TempoCurve {
     Constant,
 }
 
+/// Stable opaque identifier for one editable tempo change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct TempoChangeId(Uuid);
+
+impl TempoChangeId {
+    /// Creates an identifier from an already allocated UUID.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+fn legacy_tempo_id(start_beat: BeatTick) -> TempoChangeId {
+    TempoChangeId::from_uuid(Uuid::from_u128(start_beat.get() as u128))
+}
+
 /// v3.1 A.2 / v3.2 §1.4: one anchored section of a tempo map.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct TempoSegment {
+    id: TempoChangeId,
     start_beat: BeatTick,
     start_sample: SampleTime,
     bpm: f64,
@@ -235,11 +270,29 @@ impl TempoSegment {
             return Err(TimeModelError::InvalidTempo(bpm));
         }
         Ok(Self {
+            id: legacy_tempo_id(start_beat),
             start_beat,
             start_sample,
             bpm,
             curve: TempoCurve::Constant,
         })
+    }
+
+    /// Creates a constant-tempo segment with an explicit stable edit identifier.
+    pub fn with_id(
+        id: TempoChangeId,
+        start_beat: BeatTick,
+        start_sample: SampleTime,
+        bpm: f64,
+    ) -> Result<Self, TimeModelError> {
+        let mut segment = Self::new(start_beat, start_sample, bpm)?;
+        segment.id = id;
+        Ok(segment)
+    }
+
+    /// Returns the stable tempo-change identifier.
+    pub const fn id(&self) -> TempoChangeId {
+        self.id
     }
 
     /// Returns the segment's musical anchor.
@@ -265,6 +318,8 @@ impl TempoSegment {
 
 #[derive(Deserialize)]
 struct TempoSegmentRepr {
+    #[serde(default)]
+    id: Option<TempoChangeId>,
     start_beat: BeatTick,
     start_sample: SampleTime,
     bpm: f64,
@@ -280,7 +335,13 @@ impl<'de> Deserialize<'de> for TempoSegment {
         if repr.curve != TempoCurve::Constant {
             return Err(serde::de::Error::custom("unsupported tempo curve"));
         }
-        Self::new(repr.start_beat, repr.start_sample, repr.bpm).map_err(serde::de::Error::custom)
+        Self::with_id(
+            repr.id.unwrap_or_else(|| legacy_tempo_id(repr.start_beat)),
+            repr.start_beat,
+            repr.start_sample,
+            repr.bpm,
+        )
+        .map_err(serde::de::Error::custom)
     }
 }
 
@@ -302,6 +363,15 @@ impl TempoMap {
         };
         if first.start_beat != BeatTick::ZERO || first.start_sample != SampleTime::ZERO {
             return Err(TimeModelError::TempoMapMustStartAtZero);
+        }
+
+        for (index, segment) in segments.iter().enumerate() {
+            if segments[..index]
+                .iter()
+                .any(|candidate| candidate.id == segment.id)
+            {
+                return Err(TimeModelError::DuplicateTempoChange(segment.id));
+            }
         }
 
         for (index, pair) in segments.windows(2).enumerate() {
@@ -353,6 +423,107 @@ impl TempoMap {
     /// Returns the anchored segments in ascending beat order.
     pub fn segments(&self) -> &[TempoSegment] {
         &self.segments
+    }
+
+    /// Adds an identified step tempo change and re-anchors all following samples.
+    pub fn add_change(
+        &self,
+        id: TempoChangeId,
+        position: BeatTick,
+        bpm: f64,
+    ) -> Result<Self, TimeModelError> {
+        if self.segments.iter().any(|segment| segment.id == id) {
+            return Err(TimeModelError::DuplicateTempoChange(id));
+        }
+        if self
+            .segments
+            .iter()
+            .any(|segment| segment.start_beat == position)
+        {
+            return Err(TimeModelError::DuplicateTempoPosition(position.get()));
+        }
+        let mut changes = self.editable_changes();
+        changes.push((id, position, bpm));
+        Self::from_changes(self.sample_rate, changes)
+    }
+
+    /// Moves a non-origin tempo change and re-anchors all following samples.
+    pub fn move_change(
+        &self,
+        id: TempoChangeId,
+        position: BeatTick,
+    ) -> Result<Self, TimeModelError> {
+        let mut changes = self.editable_changes();
+        let Some(index) = changes.iter().position(|change| change.0 == id) else {
+            return Err(TimeModelError::TempoChangeNotFound(id));
+        };
+        if changes[index].1 == BeatTick::ZERO {
+            return Err(TimeModelError::CannotMoveOrDeleteInitialTempo);
+        }
+        if changes
+            .iter()
+            .enumerate()
+            .any(|(candidate, change)| candidate != index && change.1 == position)
+        {
+            return Err(TimeModelError::DuplicateTempoPosition(position.get()));
+        }
+        changes[index].1 = position;
+        Self::from_changes(self.sample_rate, changes)
+    }
+
+    /// Updates one tempo change BPM and re-anchors all following samples.
+    pub fn set_change_bpm(&self, id: TempoChangeId, bpm: f64) -> Result<Self, TimeModelError> {
+        let mut changes = self.editable_changes();
+        let Some(change) = changes.iter_mut().find(|change| change.0 == id) else {
+            return Err(TimeModelError::TempoChangeNotFound(id));
+        };
+        change.2 = bpm;
+        Self::from_changes(self.sample_rate, changes)
+    }
+
+    /// Removes a non-origin tempo change and re-anchors all following samples.
+    pub fn delete_change(&self, id: TempoChangeId) -> Result<Self, TimeModelError> {
+        let mut changes = self.editable_changes();
+        let Some(index) = changes.iter().position(|change| change.0 == id) else {
+            return Err(TimeModelError::TempoChangeNotFound(id));
+        };
+        if changes[index].1 == BeatTick::ZERO {
+            return Err(TimeModelError::CannotMoveOrDeleteInitialTempo);
+        }
+        changes.remove(index);
+        Self::from_changes(self.sample_rate, changes)
+    }
+
+    /// Changes the origin BPM while preserving every later tempo change.
+    pub fn set_initial_bpm(&self, bpm: f64) -> Result<Self, TimeModelError> {
+        let mut changes = self.editable_changes();
+        changes[0].2 = bpm;
+        Self::from_changes(self.sample_rate, changes)
+    }
+
+    fn editable_changes(&self) -> Vec<(TempoChangeId, BeatTick, f64)> {
+        self.segments
+            .iter()
+            .map(|segment| (segment.id, segment.start_beat, segment.bpm))
+            .collect()
+    }
+
+    fn from_changes(
+        sample_rate: u32,
+        mut changes: Vec<(TempoChangeId, BeatTick, f64)>,
+    ) -> Result<Self, TimeModelError> {
+        changes.sort_by_key(|change| change.1);
+        let mut segments: Vec<TempoSegment> = Vec::with_capacity(changes.len());
+        for (id, beat, bpm) in changes {
+            let start_sample = segments.last().map_or(SampleTime::ZERO, |previous| {
+                let ticks = beat.get() - previous.start_beat.get();
+                let samples =
+                    round_to_i64(ticks as f64 * samples_per_tick(sample_rate, previous.bpm));
+                SampleTime(previous.start_sample.get().saturating_add(samples))
+            });
+            segments.push(TempoSegment::with_id(id, beat, start_sample, bpm)?);
+        }
+        Self::new(sample_rate, segments)
     }
 
     /// v3.1 A.2 / v3.2 §1.4: resolves musical time to an absolute sample.

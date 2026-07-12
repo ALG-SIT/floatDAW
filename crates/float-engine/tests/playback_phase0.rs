@@ -2027,6 +2027,100 @@ fn worker_pool_callback_path_is_allocation_free() {
 }
 
 #[test]
+fn tempo_change_musical_clip_start_and_stretched_worker_path_are_sample_exact_and_rt_safe() {
+    let media = media_id(53_000);
+    let tempo_map = float_core::TempoMap::constant(SAMPLE_RATE, 120.0)
+        .unwrap()
+        .add_change(
+            float_core::TempoChangeId::from_uuid(Uuid::from_u128(53_001)),
+            BeatTick::new(4 * float_core::TICKS_PER_QUARTER).unwrap(),
+            60.0,
+        )
+        .unwrap();
+    let source_len = 24_000_i64;
+    let clip = Clip::new(
+        clip_id(53_002),
+        ClipPlacement::Musical {
+            start: BeatTick::new(5 * float_core::TICKS_PER_QUARTER).unwrap(),
+        },
+        ClipExtent::Musical {
+            len: BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap(),
+        },
+        ClipContent::Audio(
+            AudioClipContent::new(
+                media,
+                SampleTime::ZERO,
+                source_len,
+                StretchMode::FitMusicalLength,
+            )
+            .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let project = Project::new(
+        ProjectMeta::new(
+            2,
+            project_id(53_003),
+            SAMPLE_RATE,
+            tempo_map,
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![audio_track(53_004, vec![clip], TrackMixState::default())],
+        MixerState::default(),
+        vec![media_asset(media)],
+    )
+    .unwrap();
+    let source = vec![0.25_f32; source_len as usize];
+    let playback = media_map(&[(media, 1, &source)]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 0)
+        .unwrap();
+    let mut boundary = [0.0_f32; 6];
+    graph.render_offline_block(143_999, &mut boundary);
+    assert_eq!(
+        boundary[0], 0.0,
+        "musical clip must be silent before its analytic start"
+    );
+    assert!(
+        boundary[2] > 0.0,
+        "5 beats cross 120→60 BPM and start at sample 144000"
+    );
+
+    let mut service = build_service(project, playback);
+    service.transport().seek(144_000);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 256, 128, 1_000_000))
+        .unwrap();
+    let mut output = [0.0_f32; 256];
+    let mut elapsed = [0_u128; 128];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for duration in &mut elapsed {
+            let started = Instant::now();
+            rt.process(&mut output);
+            *duration = started.elapsed().as_nanos();
+        }
+    });
+    elapsed.sort_unstable();
+    let p99_ns = elapsed[126];
+    eprintln!(
+        "tempo_stretch_worker callbacks=128 p99_ns={p99_ns} xruns={} allocations={}",
+        rt.xrun_count(),
+        assert_no_alloc::violation_count()
+    );
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    assert_eq!(rt.xrun_count(), 0);
+    // 128 frames at 48 kHz allow 2.67 ms; keep a generous CI-safe gate below 4x deadline.
+    assert!(p99_ns < 10_666_667, "worker callback p99 {p99_ns} ns");
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn worker_pool_graph_swap_stress_remains_allocation_free_on_rt_thread() {
     let id = media_id(8_200);
     let source = [0.5; 128];

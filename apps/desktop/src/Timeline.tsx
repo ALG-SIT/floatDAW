@@ -14,8 +14,15 @@ import {
   type SnapMode,
 } from "./arrangementEditing";
 import { trackColor } from "./components/trackColors";
-import { clipToPixels, xToSample, type PeakData, type Viewport } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail, MarkerDetail } from "./types";
+import {
+  beatTickToSample,
+  clipToPixels,
+  sampleToBeatTick,
+  xToSample,
+  type PeakData,
+  type Viewport,
+} from "./renderer";
+import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
@@ -32,6 +39,7 @@ interface Props {
   markers: MarkerDetail[];
   sampleRate: number;
   tempoBpm: number;
+  tempoChanges?: TempoChange[];
   revision: number;
   playheadSample: number;
   playing: boolean;
@@ -69,6 +77,7 @@ export default function Timeline(props: Props) {
     markers,
     sampleRate,
     tempoBpm,
+    tempoChanges = [],
     revision,
     playheadSample,
     playing,
@@ -117,9 +126,10 @@ export default function Timeline(props: Props) {
       laneHeightPx: LANE_HEIGHT_PX * dpr,
       sampleRate,
       tempoBpm,
+      tempoChanges,
       dpr,
     };
-  }, [sampleRate, tempoBpm, tracks.length, view]);
+  }, [sampleRate, tempoBpm, tempoChanges, tracks.length, view]);
 
   const interval = useMemo(
     () => snapIntervalSamples(snapMode, view.samplesPerPixel, sampleRate, tempoBpm),
@@ -472,8 +482,9 @@ export default function Timeline(props: Props) {
       const targetSample = Math.max(0, markerDrag.originalSample + markerDragDelta);
       const marker = markers.find((m) => m.id === markerDrag.id);
       if (marker) {
+        const vp = buildViewport();
         const position = marker.position.type === "musical"
-          ? { type: "musical" as const, start: Math.round(targetSample * (16000 * tempoBpm) / sampleRate) }
+          ? { type: "musical" as const, start: vp ? sampleToBeatTick(targetSample, vp) : marker.position.start }
           : { type: "absolute" as const, start: targetSample };
         onApplyBatch({
           label: "Move marker",
@@ -541,7 +552,7 @@ export default function Timeline(props: Props) {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
       new_length: { type: clip.extent.type === "musical" ? "musical" : "samples", value: newLength },
     }}] });
-  }, [finishRubberBand, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, tracks]);
+  }, [buildViewport, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
@@ -738,7 +749,7 @@ export default function Timeline(props: Props) {
           if (!name) return;
           const position = snapMode === "off"
             ? { type: "absolute" as const, start: sample }
-            : { type: "musical" as const, start: Math.round(sample * (16000 * tempoBpm) / sampleRate) };
+            : { type: "musical" as const, start: sampleToBeatTick(sample, vp) };
           onApplyBatch({
             label: "Add marker",
             commands: [{
@@ -757,8 +768,9 @@ export default function Timeline(props: Props) {
         }}
       >
         {markers.map((marker) => {
+          const vp = buildViewport();
           let sample = marker.position.type === "musical"
-            ? (marker.position.start * sampleRate) / (16000 * tempoBpm)
+            ? (vp ? beatTickToSample(marker.position.start, vp) : marker.position.start)
             : marker.position.start;
           if (markerDrag && markerDrag.id === marker.id) {
             sample += markerDragDelta;

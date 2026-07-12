@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clipToPixels, type Viewport } from "./renderer";
+import { beatTickToSample, clipToPixels, sampleToBeatTick, type Viewport } from "./renderer";
 import type { ClipDetail } from "./types";
 
 const clip: ClipDetail = {
@@ -12,7 +12,7 @@ const clip: ClipDetail = {
       media_id: "media-1",
       source_start: 0,
       source_len: 1_000,
-      stretch: "none",
+      stretch: { type: "none" },
     },
   },
   fades: { fade_in: null, fade_out: null },
@@ -41,5 +41,26 @@ describe("clipToPixels", () => {
       fullX: -500,
       fullW: 2_000,
     });
+  });
+
+  it("uses piecewise tempo anchors for musical clips and roundtrips boundaries", () => {
+    const mapped: Viewport = {
+      ...viewport,
+      startSample: 0,
+      endSample: 200_000,
+      widthPx: 2_000,
+      tempoChanges: [
+        { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" },
+        { id: "slow", start_beat: 3_840_000, start_sample: 96_000, bpm: 60, curve: "constant" },
+      ],
+    };
+    expect(beatTickToSample(4_800_000, mapped)).toBe(144_000);
+    expect(sampleToBeatTick(144_000, mapped)).toBe(4_800_000);
+    const musical = {
+      ...clip,
+      placement: { type: "musical" as const, start: 4_800_000 },
+      extent: { type: "musical" as const, len: 960_000 },
+    };
+    expect(clipToPixels(musical, 0, mapped)?.fullW).toBe(480);
   });
 });

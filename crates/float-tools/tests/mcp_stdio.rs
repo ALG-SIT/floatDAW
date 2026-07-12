@@ -127,6 +127,8 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     let propose_schema_text = serde_json::to_string(propose_schema).unwrap();
     // Phase 3 effect and automation commands share the published command schema.
     assert!(propose_schema_text.contains("set_tempo"));
+    assert!(propose_schema_text.contains("add_tempo_change"));
+    assert!(propose_schema_text.contains("set_clip_stretch"));
     assert!(propose_schema_text.contains("set_media_storage"));
     assert!(propose_schema_text.contains("insert_effect"));
     assert!(propose_schema_text.contains("add_automation_point"));

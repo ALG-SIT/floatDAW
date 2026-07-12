@@ -41,9 +41,6 @@ pub enum GraphCompileError {
         /// Loaded proxy rate.
         actual: u32,
     },
-    /// Phase 0 playback encountered a later-phase stretch mode.
-    #[error("clip time stretching is not implemented in Phase 0")]
-    UnsupportedStretch,
     /// A timeline value overflowed or could not be represented.
     #[error("invalid compiled timeline range")]
     InvalidTimelineRange,
@@ -417,9 +414,6 @@ impl GraphCompiler {
             for clip in track.clips() {
                 match &clip.content {
                     float_core::ClipContent::Audio(audio) => {
-                        if audio.stretch != StretchMode::None {
-                            return Err(GraphCompileError::UnsupportedStretch);
-                        }
                         let buffer = media
                             .get(&audio.media_id)
                             .ok_or(GraphCompileError::MissingMedia(audio.media_id))?;
@@ -439,10 +433,38 @@ impl GraphCompiler {
                             clip.extent,
                             project.meta().tempo_map(),
                         )?;
-                        let source_start = usize::try_from(audio.source_start.get())
+                        let mut source_start = usize::try_from(audio.source_start.get())
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-                        let source_len = usize::try_from(audio.source_len)
+                        let mut source_len = usize::try_from(audio.source_len)
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+                        let stretched = if audio.stretch == StretchMode::None {
+                            None
+                        } else {
+                            let channels = usize::from(buffer.channels());
+                            let mut source =
+                                Vec::with_capacity(source_len.saturating_mul(channels));
+                            for frame in source_start..source_start.saturating_add(source_len) {
+                                for channel in 0..channels {
+                                    source.push(buffer.sample_at(frame, channel));
+                                }
+                            }
+                            let factor = match audio.stretch {
+                                StretchMode::None => 1.0,
+                                StretchMode::Rate(factor) => factor,
+                                StretchMode::FitMusicalLength => {
+                                    timeline_len as f64 / source_len.max(1) as f64
+                                }
+                            };
+                            let rendered = float_dsp::wsola_stretch_interleaved(
+                                &source,
+                                channels,
+                                factor,
+                                float_dsp::WsolaQuality::High,
+                            );
+                            source_start = 0;
+                            source_len = rendered.len() / channels;
+                            Some(Arc::new(rendered))
+                        };
                         let fade_in = resolve_fade_samples(
                             clip.fades.fade_in,
                             clip.placement,
@@ -460,6 +482,7 @@ impl GraphCompiler {
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
+                            stretched,
                             channels: buffer.channels(),
                             gain_bits: AtomicU32::new(db_to_gain(clip.gain.get()).to_bits()),
                             fade_in,
@@ -1471,6 +1494,7 @@ struct CompiledClip {
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
+    stretched: Option<Arc<Vec<f32>>>,
     channels: u16,
     gain_bits: AtomicU32,
     fade_in: Option<CompiledFade>,
@@ -1548,11 +1572,22 @@ impl CompiledClip {
             return;
         };
         let channels = usize::from(self.channels);
-        let source_left = self.buffer.sample_at(source_frame, 0);
-        let source_right = if channels == 1 {
-            source_left
+        let (source_left, source_right) = if let Some(stretched) = &self.stretched {
+            let source_left = stretched[source_frame * channels];
+            let source_right = if channels == 1 {
+                source_left
+            } else {
+                stretched[source_frame * channels + 1]
+            };
+            (source_left, source_right)
         } else {
-            self.buffer.sample_at(source_frame, 1)
+            let source_left = self.buffer.sample_at(source_frame, 0);
+            let source_right = if channels == 1 {
+                source_left
+            } else {
+                self.buffer.sample_at(source_frame, 1)
+            };
+            (source_left, source_right)
         };
         let fade = self.fade_gain(relative);
         let gain = f32::from_bits(self.gain_bits.load(Ordering::Acquire)) * fade;

@@ -25,7 +25,7 @@ describe("resolveOverlaps", () => {
     const left: ClipDetail = {
       clip_id: "left", placement: { type: "absolute", start: 0 },
       extent: { type: "samples", len: 1000 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null }, gain_db: 0,
     };
     const right = { ...left, clip_id: "right", placement: { type: "absolute" as const, start: 1000 } };
@@ -43,7 +43,7 @@ describe("resolveOverlaps", () => {
       clip_id: "clip-existing",
       placement: { type: "absolute", start: 1000 },
       extent: { type: "samples", len: 1000 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -53,7 +53,7 @@ describe("resolveOverlaps", () => {
       clip_id: "clip-active",
       placement: { type: "absolute", start: 800 },
       extent: { type: "samples", len: 1400 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1400, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1400, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -80,7 +80,7 @@ describe("resolveOverlaps", () => {
       clip_id: "clip-active",
       placement: { type: "absolute", start: 1800 },
       extent: { type: "samples", len: 700 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -98,7 +98,7 @@ describe("resolveOverlaps", () => {
       clip_id: "clip-active",
       placement: { type: "absolute", start: 500 },
       extent: { type: "samples", len: 700 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -116,7 +116,7 @@ describe("resolveOverlaps", () => {
       clip_id: "clip-active",
       placement: { type: "absolute", start: 1400 },
       extent: { type: "samples", len: 200 },
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 200, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 200, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -142,7 +142,7 @@ describe("createCrossfadeCommands", () => {
       clip_id: "left",
       placement: { type: "absolute", start: 1000 },
       extent: { type: "samples", len: 1000 }, // 1000 ~ 2000
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -150,7 +150,7 @@ describe("createCrossfadeCommands", () => {
       clip_id: "right",
       placement: { type: "absolute", start: 1800 },
       extent: { type: "samples", len: 1000 }, // 1800 ~ 2800
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -180,7 +180,7 @@ describe("createCrossfadeCommands", () => {
       clip_id: "left",
       placement: { type: "absolute", start: 1000 },
       extent: { type: "samples", len: 1000 }, // 1000 ~ 2000
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
@@ -188,7 +188,7 @@ describe("createCrossfadeCommands", () => {
       clip_id: "right",
       placement: { type: "absolute", start: 2000 },
       extent: { type: "samples", len: 1000 }, // 2000 ~ 3000
-      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: { type: "none" } } },
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };

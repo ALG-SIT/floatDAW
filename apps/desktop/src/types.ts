@@ -3,7 +3,7 @@ export type Actor =
   | { type: "ai"; session_id: string };
 
 export interface DiffTarget {
-  type: "project" | "media" | "track" | "clip";
+  type: "project" | "media" | "track" | "clip" | "tempo_change" | "marker" | "effect" | "creative_intent";
   id?: string;
 }
 
@@ -61,6 +61,11 @@ export interface ClipFades {
   fade_out: Fade | null;
 }
 
+export type StretchMode =
+  | { type: "none" }
+  | { type: "rate"; value: number }
+  | { type: "fit_musical_length" };
+
 export type ClipContent =
   | {
       type: "audio";
@@ -68,7 +73,7 @@ export type ClipContent =
         media_id: string;
         source_start: number;
         source_len: number;
-        stretch: string;
+        stretch: StretchMode;
       };
     }
   | { type: "midi"; value: MidiClipContent };
@@ -220,12 +225,21 @@ export interface MarkerDetail {
   position: ClipPlacement;
 }
 
+export interface TempoChange {
+  id: string;
+  start_beat: number;
+  start_sample: number;
+  bpm: number;
+  curve: "constant";
+}
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
   revision: number;
   sample_rate: number;
   tempo_bpm: number;
+  tempo_changes: TempoChange[];
   tracks: TrackDetail[];
   markers: MarkerDetail[];
   history: HistoryEntry[];
@@ -402,8 +416,31 @@ export type Command =
     }
   | {
       kind: "set_tempo";
-      // Phase 1 supports constant tempo only (at must be null)
       payload: { bpm: number; at: null };
+    }
+  | {
+      kind: "add_tempo_change";
+      payload: { id: string; position: number; bpm: number };
+    }
+  | {
+      kind: "move_tempo_change";
+      payload: { id: string; position: number };
+    }
+  | {
+      kind: "set_tempo_change_bpm";
+      payload: { id: string; bpm: number };
+    }
+  | {
+      kind: "delete_tempo_change";
+      payload: { id: string };
+    }
+  | {
+      kind: "set_clip_stretch";
+      payload: {
+        clip_id: string;
+        mode: StretchMode;
+        factor: number;
+      };
     }
   | {
       kind: "add_notes";

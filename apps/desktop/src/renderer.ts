@@ -1,4 +1,6 @@
-import type { ClipDetail, TrackDetail } from "./types";
+import type { ClipDetail, TempoChange, TrackDetail } from "./types";
+
+export const TICKS_PER_QUARTER = 960_000;
 
 /** Describes one clip rectangle in timeline coordinates. */
 export interface ClipRect {
@@ -37,8 +39,10 @@ export interface Viewport {
   laneHeightPx: number;
   /** Samples per project second (project sample rate). */
   sampleRate: number;
-  /** Constant project tempo used by the musical ruler. */
+  /** Tempo at musical origin, used when no map is supplied. */
   tempoBpm: number;
+  /** Canonical piecewise-constant tempo map. */
+  tempoChanges?: TempoChange[];
   /** Ratio between physical canvas pixels and CSS pixels. */
   dpr: number;
 }
@@ -96,10 +100,10 @@ export function clipToPixels(
   trackIndex: number,
   vp: Viewport,
 ): ClipPixelRect | null {
-  const startSample = placementToSample(clip.placement, vp.sampleRate);
-  const lenSample = extentToSamples(clip.extent, vp.sampleRate);
-  if (startSample === null || lenSample === null) return null;
-  const endSample = startSample + lenSample;
+  const startSample = placementToSample(clip.placement, vp);
+  if (startSample === null) return null;
+  const endSample = extentEndSample(clip, startSample, vp);
+  if (endSample === null) return null;
   const x = sampleToX(startSample, vp);
   const x2 = sampleToX(endSample, vp);
   if (x2 < 0 || x > vp.widthPx) return null; // off-screen
@@ -115,16 +119,54 @@ export function clipToPixels(
 
 function placementToSample(
   placement: ClipDetail["placement"],
-  _sampleRate: number,
+  vp: Viewport,
 ): number | null {
-  // Both absolute and musical placements are stored as sample-domain integers in Phase 0.
-  // BeatTick/SampleTime are transparent i64 values.
-  return placement.start;
+  return placement.type === "absolute" ? placement.start : beatTickToSample(placement.start, vp);
 }
 
-function extentToSamples(
-  extent: ClipDetail["extent"],
-  _sampleRate: number,
+function extentEndSample(
+  clip: ClipDetail,
+  startSample: number,
+  vp: Viewport,
 ): number | null {
-  return extent.len;
+  if (clip.extent.type === "samples") return startSample + clip.extent.len;
+  const startBeat = clip.placement.type === "musical"
+    ? clip.placement.start
+    : sampleToBeatTick(startSample, vp);
+  return beatTickToSample(startBeat + clip.extent.len, vp);
+}
+
+function normalizedTempoChanges(vp: Viewport): TempoChange[] {
+  return vp.tempoChanges?.length
+    ? vp.tempoChanges
+    : [{ id: "origin", start_beat: 0, start_sample: 0, bpm: vp.tempoBpm, curve: "constant" }];
+}
+
+/** Canonical-anchors piecewise musical-to-sample conversion used for UI geometry. */
+export function beatTickToSample(tick: number, vp: Viewport): number {
+  const changes = normalizedTempoChanges(vp);
+  let segment = changes[0];
+  for (const candidate of changes) {
+    if (candidate.start_beat > tick) break;
+    segment = candidate;
+  }
+  return Math.round(
+    segment.start_sample
+      + ((tick - segment.start_beat) * vp.sampleRate * 60) / (segment.bpm * TICKS_PER_QUARTER),
+  );
+}
+
+/** Canonical-anchors piecewise sample-to-musical conversion used for UI edits and labels. */
+export function sampleToBeatTick(sample: number, vp: Viewport): number {
+  const changes = normalizedTempoChanges(vp);
+  let segment = changes[0];
+  for (const candidate of changes) {
+    if (candidate.start_sample > sample) break;
+    segment = candidate;
+  }
+  return Math.round(
+    segment.start_beat
+      + ((sample - segment.start_sample) * segment.bpm * TICKS_PER_QUARTER)
+        / (vp.sampleRate * 60),
+  );
 }

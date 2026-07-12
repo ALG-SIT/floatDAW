@@ -292,6 +292,9 @@ fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
     let project = generated_project(1, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
     let bytes = serialize_project_json(&project, ProjectRevision::new(9), "0.1.0").unwrap();
     let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(1);
+    json["tempo_bpm"] = Value::from(120.0);
+    json.as_object_mut().unwrap().remove("tempo_map");
     json.as_object_mut().unwrap().remove("markers");
     for track in json["tracks"].as_array_mut().unwrap() {
         for clip in track["clips"].as_array_mut().unwrap() {
@@ -304,6 +307,8 @@ fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
 
     let legacy_bytes = serde_json::to_vec_pretty(&json).unwrap();
     let loaded = deserialize_project_json(&legacy_bytes).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    assert_eq!(loaded.project().meta().tempo_map().segments().len(), 1);
     assert!(loaded.project().markers().is_empty());
     for track in loaded.project().tracks() {
         for clip in track.clips() {
@@ -556,14 +561,14 @@ fn schema_mismatch_enters_recovery_in_phase0() {
 
     let manifest_path = dir.join("manifests/current.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    manifest["schema_version"] = Value::from(2);
+    manifest["schema_version"] = Value::from(SCHEMA_VERSION + 1);
     fs::write(manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 
     assert_eq!(
         load_project(&dir).decision(),
         &LoadDecision::EnterRecovery {
             reason: RecoveryReason::SchemaMismatch {
-                found: 2,
+                found: SCHEMA_VERSION + 1,
                 supported: SCHEMA_VERSION,
             },
         }

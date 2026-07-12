@@ -13,8 +13,8 @@ use crate::{
     ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue, EffectInstance, Fade,
     InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
     MidiClipContent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
-    ProjectError, SendRoute, StateBlobRef, TimeBase, TimeModelError, Track, TrackId, TrackKind,
-    set_clip_timebase, track_accepts_clip,
+    ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId, TempoMap, TimeBase,
+    TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -89,8 +89,8 @@ pub enum CommandError {
         /// Rejected storage mode.
         mode: crate::MediaStorageMode,
     },
-    /// Phase 1 tempo edits support a single constant tempo only.
-    #[error("tempo anchors are not supported before Phase 3 tempo maps")]
+    /// `SetTempo` only targets the origin; positioned edits use tempo-change commands.
+    #[error("SetTempo does not accept an anchor; use AddTempoChange for positioned edits")]
     TempoAnchorUnsupported,
     /// A duration domain did not match the edited extent.
     #[error("duration domain does not match clip extent")]
@@ -223,6 +223,16 @@ pub enum CommandKind {
     DeleteClip,
     /// Change project tempo.
     SetTempo,
+    /// Add one positioned tempo change.
+    AddTempoChange,
+    /// Move one positioned tempo change.
+    MoveTempoChange,
+    /// Change one positioned tempo BPM.
+    SetTempoChangeBpm,
+    /// Delete one positioned tempo change.
+    DeleteTempoChange,
+    /// Change an audio clip's time-stretch behavior.
+    SetClipStretch,
     /// Add MIDI notes.
     AddNotes,
     /// Delete MIDI notes by exact note value.
@@ -301,6 +311,11 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SetClipTimebase,
     CommandKind::DeleteClip,
     CommandKind::SetTempo,
+    CommandKind::AddTempoChange,
+    CommandKind::MoveTempoChange,
+    CommandKind::SetTempoChangeBpm,
+    CommandKind::DeleteTempoChange,
+    CommandKind::SetClipStretch,
     CommandKind::AddNotes,
     CommandKind::DeleteNotes,
     CommandKind::MoveNotes,
@@ -394,6 +409,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
         CommandKind::DeleteTrack
         | CommandKind::DeleteClip
         | CommandKind::DeleteMarker
+        | CommandKind::DeleteTempoChange
         | CommandKind::ReplacePluginChain
         | CommandKind::ClearAutomation
         | CommandKind::RemoveSend => PermissionClass::Destructive,
@@ -578,13 +594,60 @@ pub struct DeleteClip {
     pub clip: ClipId,
 }
 
-/// v2 §3.2: planned tempo edit.
+/// Backward-compatible edit of the tempo change at musical origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetTempo {
-    /// New constant tempo.
+    /// New tempo at musical origin.
     pub bpm: f64,
     /// Optional musical anchor.
     pub at: Option<BeatTick>,
+}
+
+/// Adds one step tempo change at a musical position.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AddTempoChange {
+    /// Caller-allocated stable identifier.
+    pub id: TempoChangeId,
+    /// Musical position of the step change.
+    pub position: BeatTick,
+    /// Tempo from this position until the next change.
+    pub bpm: f64,
+}
+
+/// Moves one existing non-origin tempo change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveTempoChange {
+    /// Tempo change to move.
+    pub id: TempoChangeId,
+    /// New musical position.
+    pub position: BeatTick,
+}
+
+/// Changes one existing tempo value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetTempoChangeBpm {
+    /// Tempo change to edit.
+    pub id: TempoChangeId,
+    /// New tempo.
+    pub bpm: f64,
+}
+
+/// Deletes one existing non-origin tempo change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteTempoChange {
+    /// Tempo change to delete.
+    pub id: TempoChangeId,
+}
+
+/// Changes one audio clip's non-destructive time-stretch behavior.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipStretch {
+    /// Audio clip to edit.
+    pub clip_id: ClipId,
+    /// Stretch algorithm/behavior selection.
+    pub mode: StretchMode,
+    /// Positive duration factor used when `mode` is `Rate`; 1.0 is unchanged.
+    pub factor: f64,
 }
 
 /// v2 §3.2: planned MIDI note insertion.
@@ -924,6 +987,16 @@ pub enum Command {
     DeleteClip(DeleteClip),
     /// Planned tempo edit.
     SetTempo(SetTempo),
+    /// Add a positioned tempo change.
+    AddTempoChange(AddTempoChange),
+    /// Move a positioned tempo change.
+    MoveTempoChange(MoveTempoChange),
+    /// Set one positioned tempo BPM.
+    SetTempoChangeBpm(SetTempoChangeBpm),
+    /// Delete a positioned tempo change.
+    DeleteTempoChange(DeleteTempoChange),
+    /// Set an audio clip stretch mode and factor.
+    SetClipStretch(SetClipStretch),
     /// Planned MIDI note edit.
     AddNotes(AddNotes),
     /// Delete MIDI notes.
@@ -1004,6 +1077,11 @@ enum PublishedCommandSchema {
     SetClipTimebase(SetClipTimebase),
     DeleteClip(DeleteClip),
     SetTempo(SetTempo),
+    AddTempoChange(AddTempoChange),
+    MoveTempoChange(MoveTempoChange),
+    SetTempoChangeBpm(SetTempoChangeBpm),
+    DeleteTempoChange(DeleteTempoChange),
+    SetClipStretch(SetClipStretch),
     AddNotes(AddNotes),
     DeleteNotes(DeleteNotes),
     MoveNotes(MoveNotes),
@@ -1089,6 +1167,8 @@ pub enum DiffTarget {
     CreativeIntent(CreativeIntentId),
     /// One marker.
     Marker(MarkerId),
+    /// One positioned tempo change.
+    TempoChange(TempoChangeId),
 }
 
 /// v3 §3.2: structured edit operation.
@@ -1140,6 +1220,8 @@ pub enum DiffValue {
     Gain(Db),
     /// Constant project tempo in beats per minute.
     Tempo(f64),
+    /// Complete project tempo map.
+    TempoMap(TempoMap),
     /// Clip placement.
     Placement(ClipPlacement),
     /// Complete MIDI note list for one clip.
@@ -1304,6 +1386,11 @@ impl_command!(SetClipGain, SetClipGain, SetClipGain);
 impl_command!(SetClipTimebase, SetClipTimebase, SetClipTimebase);
 impl_command!(DeleteClip, DeleteClip, DeleteClip);
 impl_command!(SetTempo, SetTempo, SetTempo);
+impl_command!(AddTempoChange, AddTempoChange, AddTempoChange);
+impl_command!(MoveTempoChange, MoveTempoChange, MoveTempoChange);
+impl_command!(SetTempoChangeBpm, SetTempoChangeBpm, SetTempoChangeBpm);
+impl_command!(DeleteTempoChange, DeleteTempoChange, DeleteTempoChange);
+impl_command!(SetClipStretch, SetClipStretch, SetClipStretch);
 impl_command!(AddNotes, AddNotes, AddNotes);
 impl_command!(DeleteNotes, DeleteNotes, DeleteNotes);
 impl_command!(MoveNotes, MoveNotes, MoveNotes);
@@ -1404,8 +1491,33 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             if command.at.is_some() {
                 return Err(CommandError::TempoAnchorUnsupported);
             }
-            let sample_rate = project.meta().sample_rate();
-            let tempo_map = crate::TempoMap::constant(sample_rate, command.bpm)?;
+            let tempo_map = project.meta().tempo_map().set_initial_bpm(command.bpm)?;
+            project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::AddTempoChange(command) => {
+            let tempo_map =
+                project
+                    .meta()
+                    .tempo_map()
+                    .add_change(command.id, command.position, command.bpm)?;
+            project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::MoveTempoChange(command) => {
+            let tempo_map = project
+                .meta()
+                .tempo_map()
+                .move_change(command.id, command.position)?;
+            project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::SetTempoChangeBpm(command) => {
+            let tempo_map = project
+                .meta()
+                .tempo_map()
+                .set_change_bpm(command.id, command.bpm)?;
+            project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::DeleteTempoChange(command) => {
+            let tempo_map = project.meta().tempo_map().delete_change(command.id)?;
             project.meta_mut().set_tempo_map(tempo_map)?;
         }
         Command::AddTrack(command) => {
@@ -1491,6 +1603,38 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .clip_mut(command.clip)
                 .ok_or(CommandError::ClipNotFound(command.clip))?;
             clip.gain = command.gain;
+        }
+        Command::SetClipStretch(command) => {
+            let track_id = project
+                .clip(command.clip_id)
+                .map_or(TrackId::from_uuid(Uuid::nil()), |(track, _)| track);
+            let (_, clip) = project
+                .clip_mut(command.clip_id)
+                .ok_or(CommandError::ClipNotFound(command.clip_id))?;
+            let ClipContent::Audio(audio) = &mut clip.content else {
+                return Err(CommandError::IncompatibleTrack {
+                    track: track_id,
+                    kind: TrackKind::Midi,
+                });
+            };
+            audio.stretch = match command.mode {
+                StretchMode::Rate(_) => StretchMode::rate(command.factor)?,
+                mode => mode,
+            };
+            match audio.stretch {
+                StretchMode::None => clip.extent = ClipExtent::samples(audio.source_len)?,
+                StretchMode::Rate(factor) => {
+                    let length = (audio.source_len as f64 * factor).round();
+                    if !length.is_finite() || length < 1.0 || length > i64::MAX as f64 {
+                        return Err(TimeModelError::ArithmeticOverflow {
+                            kind: "stretched clip extent",
+                        }
+                        .into());
+                    }
+                    clip.extent = ClipExtent::samples(length as i64)?;
+                }
+                StretchMode::FitMusicalLength => {}
+            }
         }
         Command::SetClipTimebase(command) => {
             let tempo_map = project.meta().tempo_map().clone();
@@ -1869,6 +2013,19 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 at.validate()?;
             }
         }
+        Command::AddTempoChange(command) => {
+            command.position.validate()?;
+            validate_tempo(command.bpm)?;
+        }
+        Command::MoveTempoChange(command) => command.position.validate()?,
+        Command::SetTempoChangeBpm(command) => validate_tempo(command.bpm)?,
+        Command::DeleteTempoChange(_) => {}
+        Command::SetClipStretch(command) => {
+            command.mode.validate()?;
+            if !command.factor.is_finite() || command.factor <= 0.0 {
+                return Err(ClipModelError::InvalidStretchRate(command.factor).into());
+            }
+        }
         Command::AddNotes(command) => {
             validate_notes(&command.notes)?;
         }
@@ -2019,6 +2176,13 @@ fn validate_media_storage(command: &SetMediaStorage) -> Result<(), CommandError>
     Ok(())
 }
 
+fn validate_tempo(bpm: f64) -> Result<(), CommandError> {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return Err(TimeModelError::InvalidTempo(bpm).into());
+    }
+    Ok(())
+}
+
 fn validate_command(command: &Command, project: &Project) -> Result<(), CommandError> {
     match command {
         Command::AddMediaAsset(command) => {
@@ -2036,6 +2200,27 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             if command.at.is_some() {
                 return Err(CommandError::TempoAnchorUnsupported);
             }
+        }
+        Command::AddTempoChange(command) => {
+            project
+                .meta()
+                .tempo_map()
+                .add_change(command.id, command.position, command.bpm)?;
+        }
+        Command::MoveTempoChange(command) => {
+            project
+                .meta()
+                .tempo_map()
+                .move_change(command.id, command.position)?;
+        }
+        Command::SetTempoChangeBpm(command) => {
+            project
+                .meta()
+                .tempo_map()
+                .set_change_bpm(command.id, command.bpm)?;
+        }
+        Command::DeleteTempoChange(command) => {
+            project.meta().tempo_map().delete_change(command.id)?;
         }
         Command::AddTrack(command) => {
             if project.track(command.id).is_some() {
@@ -2128,6 +2313,17 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::SetClipGain(command) => {
             require_clip(project, command.clip)?;
             Db::new(command.gain.get())?;
+        }
+        Command::SetClipStretch(command) => {
+            let (_, clip) = require_clip(project, command.clip_id)?;
+            if !matches!(clip.content, ClipContent::Audio(_)) {
+                return Err(CommandError::IncompatibleTrack {
+                    track: project
+                        .clip(command.clip_id)
+                        .map_or(TrackId::from_uuid(Uuid::nil()), |(track, _)| track),
+                    kind: TrackKind::Midi,
+                });
+            }
         }
         Command::SetClipTimebase(command) => {
             require_clip(project, command.clip)?;
@@ -2300,6 +2496,11 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SetClipTimebase(_) => CommandKind::SetClipTimebase,
         Command::DeleteClip(_) => CommandKind::DeleteClip,
         Command::SetTempo(_) => CommandKind::SetTempo,
+        Command::AddTempoChange(_) => CommandKind::AddTempoChange,
+        Command::MoveTempoChange(_) => CommandKind::MoveTempoChange,
+        Command::SetTempoChangeBpm(_) => CommandKind::SetTempoChangeBpm,
+        Command::DeleteTempoChange(_) => CommandKind::DeleteTempoChange,
+        Command::SetClipStretch(_) => CommandKind::SetClipStretch,
         Command::AddNotes(_) => CommandKind::AddNotes,
         Command::DeleteNotes(_) => CommandKind::DeleteNotes,
         Command::MoveNotes(_) => CommandKind::MoveNotes,
@@ -2369,18 +2570,33 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .map(DiffValue::MediaAsset),
             quantize_error_samples: None,
         },
-        Command::SetTempo(command) => DiffChange {
-            target: DiffTarget::Project,
-            operation: DiffOperation::Set,
-            before: project
-                .meta()
-                .tempo_map()
-                .segments()
-                .first()
-                .map(|segment| DiffValue::Tempo(segment.bpm())),
-            after: Some(DiffValue::Tempo(command.bpm)),
-            quantize_error_samples: None,
-        },
+        Command::SetTempo(_) => {
+            tempo_map_change(DiffTarget::Project, DiffOperation::Set, project, &after)
+        }
+        Command::AddTempoChange(command) => tempo_map_change(
+            DiffTarget::TempoChange(command.id),
+            DiffOperation::Add,
+            project,
+            &after,
+        ),
+        Command::MoveTempoChange(command) => tempo_map_change(
+            DiffTarget::TempoChange(command.id),
+            DiffOperation::Move,
+            project,
+            &after,
+        ),
+        Command::SetTempoChangeBpm(command) => tempo_map_change(
+            DiffTarget::TempoChange(command.id),
+            DiffOperation::Set,
+            project,
+            &after,
+        ),
+        Command::DeleteTempoChange(command) => tempo_map_change(
+            DiffTarget::TempoChange(command.id),
+            DiffOperation::Delete,
+            project,
+            &after,
+        ),
         Command::AddTrack(command) => DiffChange {
             target: DiffTarget::Track(command.id),
             operation: DiffOperation::Add,
@@ -2470,6 +2686,13 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             after: after
                 .clip(command.clip)
                 .map(|(_, clip)| DiffValue::Gain(clip.gain)),
+            quantize_error_samples: None,
+        },
+        Command::SetClipStretch(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip_id).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
             quantize_error_samples: None,
         },
         Command::SetClipTimebase(command) => {
@@ -3355,6 +3578,21 @@ fn clip_state(project: &Project, clip: ClipId) -> Option<ClipState> {
     })
 }
 
+fn tempo_map_change(
+    target: DiffTarget,
+    operation: DiffOperation,
+    before: &Project,
+    after: &Project,
+) -> DiffChange {
+    DiffChange {
+        target,
+        operation,
+        before: Some(DiffValue::TempoMap(before.meta().tempo_map().clone())),
+        after: Some(DiffValue::TempoMap(after.meta().tempo_map().clone())),
+        quantize_error_samples: None,
+    }
+}
+
 fn fade_at(clip: &Clip, edge: Edge) -> Option<Fade> {
     match edge {
         Edge::Start => clip.fades.fade_in,
@@ -3375,6 +3613,8 @@ impl CommandKind {
                 | CommandKind::SetEffectEnabled
                 | CommandKind::LoadPluginPreset
                 | CommandKind::SetTempo
+                | CommandKind::SetTempoChangeBpm
+                | CommandKind::SetClipStretch
                 | CommandKind::AddAutomationPoint
                 | CommandKind::SetAutomationCurve
                 | CommandKind::SetCreativeIntent

@@ -578,6 +578,11 @@ function ClipInspector({
   const [fadeOutCurve, setFadeOutCurve] = useState<Fade["curve"]>(
     clip.fades.fade_out?.curve ?? "equal_power",
   );
+  const initialStretch = clip.content.type === "audio" ? clip.content.value.stretch : { type: "none" as const };
+  const [stretchMode, setStretchMode] = useState(initialStretch.type);
+  const [stretchFactor, setStretchFactor] = useState(
+    initialStretch.type === "rate" ? initialStretch.value : 1,
+  );
 
   const commitGain = () => {
     if (gain !== clip.gain_db) {
@@ -697,6 +702,30 @@ function ClipInspector({
       </div>
       {clip.content.type === "audio" && (
         <div style={{ marginTop: "1rem" }}>
+          <label>
+            <span>Time stretch</span>
+            <select value={stretchMode} disabled={busy} onChange={(event) => setStretchMode(event.target.value as typeof stretchMode)}>
+              <option value="none">None</option>
+              <option value="rate">Factor</option>
+              <option value="fit_musical_length">Warp to musical length</option>
+            </select>
+          </label>
+          <label>
+            <span>Duration factor</span>
+            <input type="number" min="0.25" max="4" step="0.05" value={stretchFactor}
+              disabled={busy || stretchMode !== "rate"}
+              onChange={(event) => setStretchFactor(Number(event.target.value))} />
+          </label>
+          <button disabled={busy || !Number.isFinite(stretchFactor) || stretchFactor <= 0} onClick={() => onApplyBatch({
+            label: "Set clip stretch",
+            commands: [{ kind: "set_clip_stretch", payload: {
+              clip_id: clip.clip_id,
+              mode: stretchMode === "rate"
+                ? { type: "rate", value: stretchFactor }
+                : { type: stretchMode },
+              factor: stretchFactor,
+            } }],
+          })}>Apply stretch</button>
           <button
             className="normalize-button"
             disabled={busy}
@@ -1348,6 +1377,59 @@ export default function App() {
           </button>
         </nav>
 
+        <details className="tempo-map-editor">
+          <summary>Tempo map · {ui.project.tempo_changes.length} change{ui.project.tempo_changes.length === 1 ? "" : "s"}</summary>
+          <button
+            disabled={ui.busy}
+            onClick={() => {
+              const beatText = window.prompt("Beat position (quarter notes)", "4");
+              const bpmText = window.prompt("Tempo (BPM)", String(ui.project?.tempo_bpm ?? 120));
+              if (beatText === null || bpmText === null) return;
+              const beat = Number(beatText);
+              const bpm = Number(bpmText);
+              if (!Number.isFinite(beat) || beat <= 0 || !Number.isFinite(bpm) || bpm <= 0) return;
+              void applyBatch({
+                label: `Add tempo ${bpm} BPM`,
+                commands: [{ kind: "add_tempo_change", payload: {
+                  id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm,
+                } }],
+              });
+            }}
+          >+ Tempo change</button>
+          {ui.project.tempo_changes.map((change, index) => (
+            <span className="tempo-map-entry" key={change.id}>
+              <button
+                disabled={ui.busy}
+                title="Edit BPM"
+                onClick={() => {
+                  const value = window.prompt("Tempo (BPM)", String(change.bpm));
+                  if (value === null) return;
+                  const bpm = Number(value);
+                  if (Number.isFinite(bpm) && bpm > 0) void applyBatch({
+                    label: `Set tempo ${bpm} BPM`,
+                    commands: [{ kind: "set_tempo_change_bpm", payload: { id: change.id, bpm } }],
+                  });
+                }}
+              >{(change.start_beat / 960_000).toFixed(2)} beat · {change.bpm.toFixed(1)} BPM</button>
+              {index > 0 && <button disabled={ui.busy} onClick={() => {
+                const value = window.prompt("New beat position", String(change.start_beat / 960_000));
+                if (value === null) return;
+                const beat = Number(value);
+                if (Number.isFinite(beat) && beat > 0) void applyBatch({
+                  label: "Move tempo change",
+                  commands: [{ kind: "move_tempo_change", payload: {
+                    id: change.id, position: Math.round(beat * 960_000),
+                  } }],
+                });
+              }}>Move</button>}
+              {index > 0 && <button disabled={ui.busy} onClick={() => void applyBatch({
+                label: "Delete tempo change",
+                commands: [{ kind: "delete_tempo_change", payload: { id: change.id } }],
+              })}>Delete</button>}
+            </span>
+          ))}
+        </details>
+
         <section className="intent-strip">
           <span className="intent-icon">◎</span>
           <div><span className="eyebrow">PROJECT INTENT</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
@@ -1387,6 +1469,7 @@ export default function App() {
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes}
               revision={ui.project.revision}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}

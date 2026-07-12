@@ -8,7 +8,7 @@ function clip(clipId: string, start: number, len: number): ClipDetail {
     clip_id: clipId,
     placement: { type: "absolute", start },
     extent: { type: "samples", len },
-    content: { type: "audio", value: { media_id: "media", source_start: start, source_len: len, stretch: "off" } },
+    content: { type: "audio", value: { media_id: "media", source_start: start, source_len: len, stretch: { type: "none" } } },
     fades: { fade_in: null, fade_out: null },
     gain_db: 0,
   };

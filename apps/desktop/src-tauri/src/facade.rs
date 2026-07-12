@@ -108,8 +108,10 @@ pub struct DesktopStateView {
     pub revision: u64,
     /// Project timeline sample rate.
     pub sample_rate: u32,
-    /// Constant project tempo (Phase 1 tempo model).
+    /// Tempo at musical origin, retained for compact transport controls.
     pub tempo_bpm: f64,
+    /// Ordered editable tempo changes with canonical sample anchors.
+    pub tempo_changes: Vec<float_core::TempoSegment>,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
     /// Project-level markers.
@@ -277,6 +279,7 @@ impl DesktopFacade {
             revision: overview.revision,
             sample_rate: overview.sample_rate,
             tempo_bpm,
+            tempo_changes: overview.tempo_segments,
             tracks,
             markers: snapshot.project().markers().to_vec(),
             history,

@@ -285,7 +285,7 @@ impl ClipFades {
 pub enum StretchMode {
     /// Source plays at its native rate.
     None,
-    /// Source plays at an explicit positive rate multiplier.
+    /// Source duration is multiplied by an explicit positive factor with pitch preserved.
     Rate(f64),
     /// Source is stretched to a musical timeline extent.
     FitMusicalLength,

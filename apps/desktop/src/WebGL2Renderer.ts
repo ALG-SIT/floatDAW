@@ -4,6 +4,9 @@ import {
   type TimelineRenderer,
   type Viewport,
   clipToPixels,
+  beatTickToSample,
+  sampleToBeatTick,
+  TICKS_PER_QUARTER,
   sampleToX,
 } from "./renderer";
 import { visibleWaveformColumns } from "./waveform";
@@ -270,19 +273,33 @@ export class WebGL2Renderer implements TimelineRenderer {
     ctx.fillStyle = "#aaa";
     ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.textBaseline = "top";
-    const beatSamples = (vp.sampleRate * 60) / vp.tempoBpm;
+    const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
+    const visibleEndBeat = sampleToBeatTick(vp.endSample, vp) / TICKS_PER_QUARTER;
+    const representativeBeat = Math.floor(visibleStartBeat);
+    const beatSamples = Math.max(1,
+      beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
+        - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
     const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
     const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
-    const step = beatSamples * beatStride;
-    const firstTick = Math.ceil(vp.startSample / step) * step;
-    for (let s = firstTick; s < vp.endSample; s += step) {
+    const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
+    for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
+      const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
       const x = sampleToX(s, vp);
       ctx.fillRect(x, contentY - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
-      const beatIndex = Math.round(s / beatSamples);
       const label = beatStride === 1 && beatIndex % 4 !== 0
         ? `${Math.floor(beatIndex / 4) + 1}.${beatIndex % 4 + 1}`
         : `${Math.floor(beatIndex / 4) + 1}`;
       ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
+    }
+
+    // Tempo changes are anchored to the same canonical map as the beat grid.
+    for (const change of vp.tempoChanges ?? []) {
+      if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
+      const x = sampleToX(change.start_sample, vp);
+      ctx.fillStyle = "#f4b942";
+      ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), contentY);
+      ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 12 * vp.dpr);
+      ctx.fillStyle = "#aaa";
     }
 
     // Clip name labels

@@ -244,11 +244,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v4_capabilities_publish_embedding_analysis() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v4");
+fn schema_v5_capabilities_publish_embedding_analysis() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v5");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 4);
-    assert_eq!(capabilities.command_schema_version, 4);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 5);
+    assert_eq!(capabilities.command_schema_version, 5);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -411,6 +411,17 @@ fn phase4_midi_commands_are_published() {
             .is_ok()
     );
     assert!(api.get_command_schema(CommandKind::SetTempo).is_ok());
+    assert!(api.get_command_schema(CommandKind::AddTempoChange).is_ok());
+    assert!(api.get_command_schema(CommandKind::MoveTempoChange).is_ok());
+    assert!(
+        api.get_command_schema(CommandKind::SetTempoChangeBpm)
+            .is_ok()
+    );
+    assert!(
+        api.get_command_schema(CommandKind::DeleteTempoChange)
+            .is_ok()
+    );
+    assert!(api.get_command_schema(CommandKind::SetClipStretch).is_ok());
     assert!(
         api.get_command_schema(CommandKind::SetCreativeIntent)
             .is_ok()
