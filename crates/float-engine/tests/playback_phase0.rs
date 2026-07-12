@@ -2059,21 +2059,8 @@ fn worker_pool_graph_swap_stress_remains_allocation_free_on_rt_thread() {
         (stream, assert_no_alloc::violation_count())
     });
 
-    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
-    for index in 0..128 {
-        let pan = if index % 2 == 0 { -0.25 } else { 0.25 };
-        service
-            .apply_batch(
-                Batch::new(
-                    "Swap worker track pan",
-                    vec![Command::SetTrackParam(SetTrackParam {
-                        track: track_id(8_200),
-                        value: TrackParam::Pan(Pan::new(pan).unwrap()),
-                    })],
-                ),
-                ApplyContext::execute(Actor::User, Timestamp::new(index), policy.clone()),
-            )
-            .unwrap();
+    for _ in 0..128 {
+        service.reinstantiate_plugins().unwrap();
     }
     running.store(false, Ordering::Release);
     let (stream, allocation_violations) = rt_thread.join().unwrap();
@@ -2118,21 +2105,8 @@ fn graph_swap_stress_remains_allocation_free_on_rt_thread() {
         (stream, assert_no_alloc::violation_count())
     });
 
-    let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
-    for index in 0..500 {
-        let pan = if index % 2 == 0 { -0.25 } else { 0.25 };
-        service
-            .apply_batch(
-                Batch::new(
-                    "Swap track pan",
-                    vec![Command::SetTrackParam(SetTrackParam {
-                        track: track_id(29),
-                        value: TrackParam::Pan(Pan::new(pan).unwrap()),
-                    })],
-                ),
-                ApplyContext::execute(Actor::User, Timestamp::new(index), policy.clone()),
-            )
-            .unwrap();
+    for _ in 0..500 {
+        service.reinstantiate_plugins().unwrap();
     }
     running.store(false, Ordering::Release);
     let (stream, allocation_violations) = rt_thread.join().unwrap();
@@ -2415,4 +2389,75 @@ fn clip_gain_and_fades_shape_rt_output() {
         assert_eq!(output[frame * 2], output[frame * 2 + 1]);
     }
     service.shutdown().unwrap();
+}
+
+#[test]
+fn test_loop_playback_wrap() {
+    let id = media_id(999);
+    let source: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let clip = audio_clip(1, id, 0, 0, 100);
+    let project = build_project(
+        vec![audio_track(2, vec![clip], TrackMixState::default())],
+        &[id],
+    );
+    let service = build_service(project, media_map(&[(id, 1, &source)]));
+
+    // ループ設定: 20サンプル目から60サンプル目まで
+    service.transport().set_loop(true, 20, 60);
+
+    // 再生位置40から、1ブロック(50フレーム)レンダーする
+    let (output, service) = render(service, 40, 1, 50);
+
+    // 最初の20フレーム (40〜59サンプル目)
+    for frame in 0..20 {
+        let expected = (40 + frame) as f32;
+        assert_eq!(output[frame * 2], expected);
+        assert_eq!(output[frame * 2 + 1], expected);
+    }
+    // 残りの30フレーム (20〜49サンプル目)
+    for frame in 20..50 {
+        let expected = (20 + (frame - 20)) as f32;
+        assert_eq!(output[frame * 2], expected);
+        assert_eq!(output[frame * 2 + 1], expected);
+    }
+
+    // 再生位置が 50 になっていることを検証
+    assert_eq!(service.transport().position(), 50);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn test_reorder_track_rendering_invariance() {
+    let id_a = media_id(1001);
+    let id_b = media_id(1002);
+    let source_a: Vec<f32> = vec![0.5; 100];
+    let source_b: Vec<f32> = vec![0.2; 100];
+
+    let clip_a = audio_clip(1, id_a, 0, 0, 100);
+    let clip_b = audio_clip(2, id_b, 0, 0, 100);
+
+    // プロジェクト1: [Track A, Track B]
+    let track_a1 = audio_track(10, vec![clip_a.clone()], TrackMixState::default());
+    let track_b1 = audio_track(20, vec![clip_b.clone()], TrackMixState::default());
+    let project1 = build_project(vec![track_a1, track_b1], &[id_a, id_b]);
+    let service1 = build_service(
+        project1,
+        media_map(&[(id_a, 1, &source_a), (id_b, 1, &source_b)]),
+    );
+    let (output1, service1) = render(service1, 0, 1, 100);
+    service1.shutdown().unwrap();
+
+    // プロジェクト2: [Track B, Track A]
+    let track_a2 = audio_track(10, vec![clip_a], TrackMixState::default());
+    let track_b2 = audio_track(20, vec![clip_b], TrackMixState::default());
+    let project2 = build_project(vec![track_b2, track_a2], &[id_a, id_b]);
+    let service2 = build_service(
+        project2,
+        media_map(&[(id_a, 1, &source_a), (id_b, 1, &source_b)]),
+    );
+    let (output2, service2) = render(service2, 0, 1, 100);
+    service2.shutdown().unwrap();
+
+    // 音声出力が完全に一致することを確認
+    assert_eq!(output1, output2);
 }

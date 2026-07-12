@@ -118,6 +118,7 @@ pub fn run() {
             commands::undo,
             commands::redo,
             commands::confirm_destructive,
+            commands::apply_internal_arrangement_batch,
             commands::approve_http_grant,
             commands::list_http_grants,
             commands::revoke_http_grant,

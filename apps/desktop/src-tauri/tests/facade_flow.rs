@@ -292,3 +292,27 @@ fn split_clip_round_trips_through_undo_and_redo() {
     let redone = facade.query_state().unwrap();
     assert_eq!(redone.tracks[0].clips.len(), 2);
 }
+
+#[test]
+fn frontend_split_clip_json_deserializes_at_the_tauri_core_boundary() {
+    let clip = ClipId::from_uuid(Uuid::from_u128(500));
+    let right = ClipId::from_uuid(Uuid::from_u128(501));
+    let json = serde_json::json!({
+        "kind": "split_clip",
+        "payload": {
+            "clip": clip,
+            "right_clip": right,
+            "at": { "type": "samples", "value": 2400 }
+        }
+    });
+    let command: Command = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        command,
+        Command::SplitClip(SplitClip {
+            clip,
+            right_clip: right,
+            at: DurationValue::Samples(2_400),
+        })
+    );
+    assert_eq!(serde_json::to_value(command).unwrap(), json);
+}

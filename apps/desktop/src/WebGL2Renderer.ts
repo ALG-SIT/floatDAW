@@ -103,12 +103,19 @@ export class WebGL2Renderer implements TimelineRenderer {
     this.peaks.clear();
   }
 
+  deletePeaks(clipId: string): void {
+    this.peaks.delete(clipId);
+  }
+
   draw(
     vp: Viewport,
     tracks: TrackDetail[],
     selectedClipIds: ReadonlySet<string>,
     playheadSample: number,
     _peaksMap: Map<string, PeakData>,
+    loopEnabled: boolean,
+    loopStart: number,
+    loopEnd: number,
   ): void {
     const { gl } = this;
     this.quadCount = 0;
@@ -197,7 +204,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     gl.bindVertexArray(null);
 
     // Overlay: ruler text and clip labels (2D canvas)
-    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample);
+    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample, loopEnabled, loopStart, loopEnd);
   }
 
   private drawPeaks(
@@ -231,9 +238,33 @@ export class WebGL2Renderer implements TimelineRenderer {
     _selectedClipIds: ReadonlySet<string>,
     contentY: number,
     playheadSample: number,
+    loopEnabled: boolean,
+    loopStart: number,
+    loopEnd: number,
   ): void {
     const ctx = this.overlayCtx;
     ctx.clearRect(0, 0, vp.widthPx, vp.heightPx);
+
+    // Loop region highlight
+    if (loopEnabled && loopStart < loopEnd) {
+      const startX = sampleToX(loopStart, vp);
+      const endX = sampleToX(loopEnd, vp);
+      const w = endX - startX;
+      if (w > 0 && startX < vp.widthPx && endX > 0) {
+        ctx.fillStyle = "rgba(255, 165, 0, 0.12)";
+        ctx.fillRect(startX, 0, w, vp.heightPx);
+        ctx.fillStyle = "rgba(255, 165, 0, 0.25)";
+        ctx.fillRect(startX, 0, w, contentY);
+        ctx.strokeStyle = "rgba(255, 165, 0, 0.8)";
+        ctx.lineWidth = vp.dpr;
+        ctx.beginPath();
+        ctx.moveTo(startX, 0);
+        ctx.lineTo(startX, vp.heightPx);
+        ctx.moveTo(endX, 0);
+        ctx.lineTo(endX, vp.heightPx);
+        ctx.stroke();
+      }
+    }
 
     // Ruler tick marks and labels
     ctx.fillStyle = "#aaa";

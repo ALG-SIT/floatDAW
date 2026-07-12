@@ -142,6 +142,11 @@ enum BridgeRequest {
     TransportSeek {
         sample: u64,
     },
+    TransportSetLoop {
+        enabled: bool,
+        start_sample: u64,
+        end_sample: u64,
+    },
     GetCapabilities,
     GetCommandSchema {
         kind: CommandKind,
@@ -393,6 +398,19 @@ impl ToolApiBackend for BridgeClient {
 
     fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView> {
         self.call(BridgeRequest::TransportSeek { sample })
+    }
+
+    fn transport_set_loop(
+        &self,
+        enabled: bool,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> ToolResult<TransportStateView> {
+        self.call(BridgeRequest::TransportSetLoop {
+            enabled,
+            start_sample,
+            end_sample,
+        })
     }
 
     fn get_capabilities(&self) -> ToolResult<Capabilities> {
@@ -726,6 +744,11 @@ fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
         BridgeRequest::TransportSeek { sample } => {
             BridgeReply::from_result(api.transport_seek(sample))
         }
+        BridgeRequest::TransportSetLoop {
+            enabled,
+            start_sample,
+            end_sample,
+        } => BridgeReply::from_result(api.transport_set_loop(enabled, start_sample, end_sample)),
         BridgeRequest::GetCapabilities => BridgeReply::from_result(api.get_capabilities()),
         BridgeRequest::GetCommandSchema { kind } => {
             BridgeReply::from_result(api.get_command_schema(kind))

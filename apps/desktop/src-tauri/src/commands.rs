@@ -73,6 +73,17 @@ pub async fn apply_batch(
     state.facade.apply_batch(batch).map_err(error_string)
 }
 
+#[tauri::command]
+pub async fn apply_internal_arrangement_batch(
+    state: State<'_, DesktopRuntime>,
+    batch: Batch,
+) -> Result<CommitView, String> {
+    state
+        .facade
+        .apply_internal_arrangement_batch(batch)
+        .map_err(error_string)
+}
+
 /// Updates only the active graph's track target atomics.
 #[tauri::command]
 pub async fn preview_track_param(

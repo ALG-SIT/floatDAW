@@ -9,9 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use float_core::{
-    Actor, AddTrack, ApplyContext, Batch, Command, CommandBus, CommandPolicy, Db, MixerState,
-    PermissionLevel, Project, ProjectId, ProjectMeta, SetTrackParam, TimeSignature, Timestamp,
-    TrackId, TrackKind, TrackParam,
+    Actor, AddTrack, ApplyContext, Batch, Command, CommandBus, CommandPolicy, MixerState,
+    PermissionLevel, Project, ProjectId, ProjectMeta, TimeSignature, Timestamp, TrackId, TrackKind,
 };
 use float_engine::{EngineService, EngineServiceThread};
 use uuid::Uuid;
@@ -76,19 +75,9 @@ fn thousand_graph_swaps_under_active_rt_are_all_reclaimed() {
         .unwrap();
 
     for index in 0..SWAPS {
-        let volume = if index % 2 == 0 { -1.0 } else { -2.0 };
-        service_thread
-            .apply_batch(
-                Batch::new(
-                    "stress volume",
-                    vec![Command::SetTrackParam(SetTrackParam {
-                        track: track_id,
-                        value: TrackParam::Volume(Db::new(volume).unwrap()),
-                    })],
-                ),
-                context(index as i64 + 1),
-            )
-            .unwrap();
+        // Parameter-only commits intentionally update the active graph in place.
+        // Exercise actual SharedCell publication explicitly for this swap stress test.
+        service_thread.reinstantiate_plugins().unwrap();
         if index % 64 == 0 {
             service_thread.collect_retired().unwrap();
         }

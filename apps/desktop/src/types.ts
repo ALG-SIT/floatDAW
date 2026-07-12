@@ -177,6 +177,9 @@ export interface TransportView {
   playing: boolean;
   position_sample: number;
   musical: MusicalPosition;
+  loop_enabled: boolean;
+  loop_start: number;
+  loop_end: number;
 }
 
 export interface SrModeView {
@@ -329,6 +332,10 @@ export type Command =
   | {
       kind: "delete_track";
       payload: { track: string };
+    }
+  | {
+      kind: "reorder_track";
+      payload: { track: string; to_index: number };
     }
   | {
       kind: "rename_track";

@@ -76,6 +76,12 @@ pub struct TransportView {
     pub position_sample: u64,
     /// Rust/Core-derived musical display position.
     pub musical: MusicalPositionView,
+    /// Whether loop playback is enabled.
+    pub loop_enabled: bool,
+    /// Loop start sample.
+    pub loop_start: u64,
+    /// Loop end sample.
+    pub loop_end: u64,
 }
 
 /// Post-fader stereo peak for one track, in linear amplitude.
@@ -159,6 +165,15 @@ pub enum TransportAction {
     Seek {
         /// Absolute project sample.
         sample: u64,
+    },
+    /// Set transport loop region.
+    SetLoop {
+        /// Whether loop playback is enabled.
+        enabled: bool,
+        /// Loop start sample.
+        start_sample: u64,
+        /// Loop end sample.
+        end_sample: u64,
     },
 }
 
@@ -361,6 +376,37 @@ impl DesktopFacade {
         Ok(CommitView::from(result))
     }
 
+    /// Applies the editor's atomic move/paste plus automatic overlap cleanup.
+    /// The narrow command allowlist prevents this confirmed path from becoming a
+    /// general-purpose destructive WebView capability; normal history is the audit log.
+    pub fn apply_internal_arrangement_batch(
+        &self,
+        batch: Batch,
+    ) -> Result<CommitView, DesktopError> {
+        let has_primary = batch
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::MoveClip(_) | Command::AddClip(_)));
+        let allowed = batch.commands.iter().all(|command| {
+            matches!(
+                command,
+                Command::MoveClip(_)
+                    | Command::AddClip(_)
+                    | Command::DeleteClip(_)
+                    | Command::TrimClip(_)
+                    | Command::SplitClip(_)
+            )
+        });
+        if !has_primary || !allowed {
+            return Err(DesktopError::NotDestructive);
+        }
+        let result = self.service.apply_batch(
+            batch,
+            user_context(PermissionLevel::ExecuteDestructiveRequiresConfirm, true),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
     /// Updates one runtime track target without touching project or UI state.
     pub fn preview_track_param(
         &self,
@@ -531,6 +577,13 @@ impl DesktopFacade {
             TransportAction::Play => self.tool_api.transport_play(),
             TransportAction::Stop => self.tool_api.transport_stop(),
             TransportAction::Seek { sample } => self.tool_api.transport_seek(sample),
+            TransportAction::SetLoop {
+                enabled,
+                start_sample,
+                end_sample,
+            } => self
+                .tool_api
+                .transport_set_loop(enabled, start_sample, end_sample),
         }?;
         Ok(result)
     }
@@ -717,6 +770,9 @@ impl DesktopFacade {
                 beat: u64::try_from(beat_index.saturating_add(1)).unwrap_or(u64::MAX),
                 tick: u64::try_from(tick_in_beat).unwrap_or(u64::MAX),
             },
+            loop_enabled: transport.loop_enabled(),
+            loop_start: transport.loop_start(),
+            loop_end: transport.loop_end(),
         }
     }
 }

@@ -121,6 +121,11 @@ description = "Allows the main editor to submit a destructive batch to a Core-ow
 commands.allow = ["confirm_destructive"]
 
 [[permission]]
+identifier = "allow-apply-internal-arrangement-batch"
+description = "Allows atomic move/paste batches with narrowly validated automatic overlap cleanup."
+commands.allow = ["apply_internal_arrangement_batch"]
+
+[[permission]]
 identifier = "allow-approve-http-grant"
 description = "Allows the trusted desktop UI to approve one loopback MCP HTTP client."
 commands.allow = ["approve_http_grant"]

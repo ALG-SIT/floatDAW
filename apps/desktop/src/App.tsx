@@ -627,6 +627,10 @@ function MediaIssuesBanner({
 
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
+  const transport = ui.transport ?? ui.project?.transport;
+  const tracks = ui.project?.tracks ?? [];
+  const history = ui.project?.history ?? [];
+  const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
@@ -647,19 +651,25 @@ export default function App() {
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [meters, setMeters] = useState<Record<string, [number, number]>>({});
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
+  const effectCompositionRef = useRef<string | null>(null);
 
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
   }, []);
 
   const refresh = useCallback(async () => {
-    const [project, drafts, semantic, parameters] = await Promise.all([
+    const [project, drafts] = await Promise.all([
       invoke<DesktopState>("query_state"),
       invoke<Draft[]>("list_drafts"),
+    ]);
+    dispatch({ type: "loaded", project, drafts });
+  }, []);
+
+  const refreshExpensiveMetadata = useCallback(async () => {
+    const [semantic, parameters] = await Promise.all([
       invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
       invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => []),
     ]);
-    dispatch({ type: "loaded", project, drafts });
     setSemanticSummary(semantic);
     setParameterMetadata(parameters);
   }, []);
@@ -687,21 +697,64 @@ export default function App() {
     // Transport is runtime-only: avoid the command busy state and the four-query project reload.
     // Apply the backend acknowledgement immediately instead of waiting for the 15 Hz event tick.
     try {
-      const result = await invoke<{ playing: boolean; position_sample: number }>("transport_control", {
+      const result = await invoke<{
+        playing: boolean;
+        position_sample: number;
+        loop_enabled: boolean;
+        loop_start: number;
+        loop_end: number;
+      }>("transport_control", {
         action: { action },
       });
-      dispatch({ type: "transport_ack", playing: result.playing, positionSample: result.position_sample });
+      dispatch({
+        type: "transport_ack",
+        playing: result.playing,
+        positionSample: result.position_sample,
+        loopEnabled: result.loop_enabled,
+        loopStart: result.loop_start,
+        loopEnd: result.loop_end,
+      });
       console.debug("transport latency", { action, invokeAckMs: performance.now() - started });
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
   }, []);
 
+  const toggleLoop = useCallback(async () => {
+    if (!transport) return;
+    try {
+      const result = await invoke<{
+        playing: boolean;
+        position_sample: number;
+        loop_enabled: boolean;
+        loop_start: number;
+        loop_end: number;
+      }>("transport_control", {
+        action: {
+          action: "set_loop",
+          enabled: !transport.loop_enabled,
+          start_sample: transport.loop_start,
+          end_sample: transport.loop_end,
+        },
+      });
+      dispatch({
+        type: "transport_ack",
+        playing: result.playing,
+        positionSample: result.position_sample,
+        loopEnabled: result.loop_enabled,
+        loopStart: result.loop_start,
+        loopEnd: result.loop_end,
+      });
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
+  }, [transport]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void (async () => {
       await invoke("wait_until_ready");
-      await refresh();
+      await Promise.all([refresh(), refreshExpensiveMetadata()]);
       await refreshHttpGrants();
       unlisten = await listen<DesktopEvent>("float://event", (message) => {
         dispatch({ type: "event", event: message.payload });
@@ -711,13 +764,26 @@ export default function App() {
         ) {
           void refresh();
         }
+        if (message.payload.type === "drafts_changed") void refreshExpensiveMetadata();
       });
       await invoke("subscribe_events");
     })().catch((error) => {
       dispatch({ type: "error", error: errorMessage(error) });
     });
     return () => unlisten?.();
-  }, [refresh, refreshHttpGrants]);
+  }, [refresh, refreshExpensiveMetadata, refreshHttpGrants]);
+
+  useEffect(() => {
+    if (!ui.project) return;
+    const composition = JSON.stringify(ui.project.tracks.map((track) =>
+      track.effects.map((effect) => [effect.id, effect.plugin_id, effect.enabled])));
+    if (effectCompositionRef.current === null) {
+      effectCompositionRef.current = composition;
+    } else if (effectCompositionRef.current !== composition) {
+      effectCompositionRef.current = composition;
+      void refreshExpensiveMetadata();
+    }
+  }, [refreshExpensiveMetadata, ui.project]);
 
   useEffect(() => {
     let active = true;
@@ -762,10 +828,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [controlTransport, run, ui.transport, ui.project?.transport]);
 
-  const transport = ui.transport ?? ui.project?.transport;
-  const tracks = ui.project?.tracks ?? [];
-  const history = ui.project?.history ?? [];
-  const backend = ui.backend ?? ui.project?.backend;
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
     () => selectParallelProposalDrafts(pendingDrafts),
@@ -985,6 +1047,13 @@ export default function App() {
           >
             <span aria-hidden="true">■</span><span className="sr-only">Stop</span>
           </button>
+          <button
+            className={transport?.loop_enabled ? "active" : ""}
+            onClick={() => void toggleLoop()}
+            title="Toggle Loop"
+          >
+            <span aria-hidden="true">🔁</span><span className="sr-only">Loop</span>
+          </button>
           <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
           <span>
             {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.
@@ -1051,13 +1120,15 @@ export default function App() {
               <div className="track-headers">
                 <div className="track-header-ruler">TRACKS</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
+                  isLast={index === tracks.length - 1}
                   onSelect={() => setSelectedTrackId(track.track_id)}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={type => commitMix(track, type)}
                   onCancel={type => cancelMix(track, type)}
                   onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue))}
                   onRename={name => renameTrack(track, name)}
-                  onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))} />)}
+                  onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))}
+                  onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })} />)}
                 <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>+ Audio Track</button>
                 <button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add MIDI track", commands: [{ kind: "add_track", payload: { id, kind: "midi", name: `MIDI ${tracks.length + 1}` } }] }); }}>+ MIDI Track</button></div>
               </div>
@@ -1085,6 +1156,14 @@ export default function App() {
                   void applyBatch(batch);
                 }
               }}
+              onApplyInternalBatch={(batch) => {
+                // Overlap cleanup is part of the user's move/paste transaction, not an
+                // independently requested deletion. The facade still validates and audits it.
+                void run(() => invoke("apply_internal_arrangement_batch", { batch }));
+              }}
+              loopEnabled={transport?.loop_enabled ?? false}
+              loopStart={transport?.loop_start ?? 0}
+              loopEnd={transport?.loop_end ?? 0}
               />
             </div>
           </div>

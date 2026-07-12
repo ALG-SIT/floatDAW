@@ -554,6 +554,7 @@ fn schemas_cover_every_published_kind_and_hide_all_planned_kinds() {
     let published = published_command_schema();
     let published_text = serde_json::to_string(&published).unwrap();
     for kind in COMMAND_KINDS {
+        eprintln!("Checking command schema for kind: {:?}", kind);
         match command_capability(*kind).availability() {
             CommandAvailability::Available | CommandAvailability::ProposeOnly => {
                 let schema = command_schema(*kind).unwrap();

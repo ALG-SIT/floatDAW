@@ -103,6 +103,13 @@ pub trait ToolApiBackend: Send + Sync {
     fn transport_stop(&self) -> ToolResult<TransportStateView>;
     /// Seeks playback.
     fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView>;
+    /// Sets loop region.
+    fn transport_set_loop(
+        &self,
+        enabled: bool,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> ToolResult<TransportStateView>;
     /// Returns negotiated capabilities.
     fn get_capabilities(&self) -> ToolResult<Capabilities>;
     /// Returns one command schema.
@@ -243,6 +250,15 @@ impl ToolApiBackend for ToolApi {
         ToolApi::transport_seek(self, sample)
     }
 
+    fn transport_set_loop(
+        &self,
+        enabled: bool,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> ToolResult<TransportStateView> {
+        ToolApi::transport_set_loop(self, enabled, start_sample, end_sample)
+    }
+
     fn get_capabilities(&self) -> ToolResult<Capabilities> {
         ToolApi::get_capabilities(self)
     }
@@ -327,6 +343,17 @@ pub struct DraftInput {
 pub struct TransportSeekInput {
     /// Absolute project sample.
     pub sample: u64,
+}
+
+/// Input for setting the transport loop.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct TransportSetLoopInput {
+    /// Whether loop playback is enabled.
+    pub enabled: bool,
+    /// Loop start sample.
+    pub start_sample: u64,
+    /// Loop end sample.
+    pub end_sample: u64,
 }
 
 /// Input for one command kind's JSON Schema.
@@ -717,6 +744,22 @@ impl FloatMcpServer {
         input: Parameters<TransportSeekInput>,
     ) -> Json<ToolResponse<TransportStateView>> {
         Json(self.api.transport_seek(input.0.sample).into())
+    }
+
+    /// Sets transport loop region.
+    #[tool(
+        name = "transport_set_loop",
+        description = "Set runtime transport loop region without creating a project command."
+    )]
+    async fn transport_set_loop(
+        &self,
+        input: Parameters<TransportSetLoopInput>,
+    ) -> Json<ToolResponse<TransportStateView>> {
+        Json(
+            self.api
+                .transport_set_loop(input.0.enabled, input.0.start_sample, input.0.end_sample)
+                .into(),
+        )
     }
 
     /// Returns version and command availability negotiation data.

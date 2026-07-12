@@ -347,7 +347,11 @@ impl RtProcessor {
             output.fill(0.0);
             return;
         }
-        let position = self.transport.position();
+        let mut position = self.transport.position();
+        let loop_enabled = self.transport.loop_enabled();
+        let loop_start = self.transport.loop_start();
+        let loop_end = self.transport.loop_end();
+
         let published = self.current.get();
         let changed = self
             .active_graph
@@ -367,14 +371,44 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .expect("active graph was just installed");
-        let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
-            self.events.peek().is_none() && pool.try_render(active, position, output)
-        });
-        if !rendered_by_workers {
-            active.render_block(position, output, &mut self.events);
+
+        let mut offset = 0;
+        let total_frames = output.len() / 2;
+
+        while offset < total_frames {
+            let frames_left = total_frames - offset;
+            let mut chunk_frames = frames_left;
+
+            if loop_enabled && loop_start < loop_end {
+                if position >= loop_end {
+                    position = loop_start;
+                }
+                if position < loop_end && position + chunk_frames as u64 > loop_end {
+                    chunk_frames = (loop_end - position) as usize;
+                }
+            }
+
+            if chunk_frames > 0 {
+                let chunk_output = &mut output[offset * 2..(offset + chunk_frames) * 2];
+                let rendered_by_workers = self.worker_pool.as_mut().is_some_and(|pool| {
+                    self.events.peek().is_none() && pool.try_render(active, position, chunk_output)
+                });
+                if !rendered_by_workers {
+                    active.render_block(position, chunk_output, &mut self.events);
+                }
+                position = position.saturating_add(chunk_frames as u64);
+                offset += chunk_frames;
+            } else {
+                break;
+            }
         }
-        let frames = (output.len() / 2) as u64;
-        self.transport.advance_to(position.saturating_add(frames));
+
+        // ラップ直後に loop_end に到達している可能性を考慮し、再度ラップ
+        if loop_enabled && loop_start < loop_end && position >= loop_end {
+            position = loop_start;
+        }
+
+        self.transport.advance_to(position);
         self.processed_blocks = self.processed_blocks.saturating_add(1);
     }
 

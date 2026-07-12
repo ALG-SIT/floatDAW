@@ -17,3 +17,200 @@ describe("arrangement editing calculations", () => {
     expect(pasteStartSamples([4_000, 10_000, 16_000], 48_000)).toEqual([48_000, 54_000, 60_000]);
   });
 });
+import { resolveOverlaps } from "./arrangementEditing";
+import type { TrackDetail, ClipDetail } from "./types";
+
+describe("resolveOverlaps", () => {
+  it("does not treat exactly adjacent clips as overlapping", () => {
+    const left: ClipDetail = {
+      clip_id: "left", placement: { type: "absolute", start: 0 },
+      extent: { type: "samples", len: 1000 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null }, gain_db: 0,
+    };
+    const right = { ...left, clip_id: "right", placement: { type: "absolute" as const, start: 1000 } };
+    const track: TrackDetail = {
+      track_id: "t", kind: "audio", name: "T", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [left, right],
+    };
+
+    expect(resolveOverlaps([track], [left])).toEqual([]);
+    expect(resolveOverlaps([track], [right])).toEqual([]);
+  });
+
+  it("resolves overlap cases correctly", () => {
+    const existingClip: ClipDetail = {
+      clip_id: "clip-existing",
+      placement: { type: "absolute", start: 1000 },
+      extent: { type: "samples", len: 1000 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+
+    // 1. 完全被覆
+    const activeCover: ClipDetail = {
+      clip_id: "clip-active",
+      placement: { type: "absolute", start: 800 },
+      extent: { type: "samples", len: 1400 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1400, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const track1: TrackDetail = {
+      track_id: "t1",
+      kind: "audio",
+      name: "T1",
+      gain_db: 0,
+      pan: 0,
+      mute: false,
+      solo: false,
+      effects: [],
+      plugin_health: [],
+      automation: [],
+      clips: [existingClip, activeCover],
+    };
+    const cmds1 = resolveOverlaps([track1], [activeCover]);
+    expect(cmds1).toEqual([
+      { kind: "delete_clip", payload: { clip: "clip-existing" } },
+    ]);
+
+    // 2. 左側重なり
+    const activeLeft: ClipDetail = {
+      clip_id: "clip-active",
+      placement: { type: "absolute", start: 1800 },
+      extent: { type: "samples", len: 700 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const track2 = { ...track1, clips: [existingClip, activeLeft] };
+    const cmds2 = resolveOverlaps([track2], [activeLeft]);
+    expect(cmds2).toEqual([
+      {
+        kind: "trim_clip",
+        payload: { clip: "clip-existing", edge: "end", new_length: { type: "samples", value: 800 } },
+      },
+    ]);
+
+    // 3. 右側重なり
+    const activeRight: ClipDetail = {
+      clip_id: "clip-active",
+      placement: { type: "absolute", start: 500 },
+      extent: { type: "samples", len: 700 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 700, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const track3 = { ...track1, clips: [existingClip, activeRight] };
+    const cmds3 = resolveOverlaps([track3], [activeRight]);
+    expect(cmds3).toEqual([
+      {
+        kind: "trim_clip",
+        payload: { clip: "clip-existing", edge: "start", new_length: { type: "samples", value: 800 } },
+      },
+    ]);
+
+    // 4. 中抜き
+    const activeInner: ClipDetail = {
+      clip_id: "clip-active",
+      placement: { type: "absolute", start: 1400 },
+      extent: { type: "samples", len: 200 },
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 200, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const track4 = { ...track1, clips: [existingClip, activeInner] };
+    const cmds4 = resolveOverlaps([track4], [activeInner]);
+    expect(cmds4.length).toBe(2);
+    expect(cmds4[0].kind).toBe("split_clip");
+    expect((cmds4[0].payload as any).clip).toBe("clip-existing");
+    expect((cmds4[0].payload as any).at).toEqual({ type: "samples", value: 400 });
+    const rightId = (cmds4[0].payload as any).right_clip;
+    expect(cmds4[1]).toEqual({
+      kind: "trim_clip",
+      payload: { clip: rightId, edge: "start", new_length: { type: "samples", value: 400 } },
+    });
+  });
+});
+
+import { createCrossfadeCommands } from "./arrangementEditing";
+
+describe("createCrossfadeCommands", () => {
+  it("creates crossfade commands with overlap width", () => {
+    const left: ClipDetail = {
+      clip_id: "left",
+      placement: { type: "absolute", start: 1000 },
+      extent: { type: "samples", len: 1000 }, // 1000 ~ 2000
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const right: ClipDetail = {
+      clip_id: "right",
+      placement: { type: "absolute", start: 1800 },
+      extent: { type: "samples", len: 1000 }, // 1800 ~ 2800
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const cmds = createCrossfadeCommands(left, right, 48000);
+    expect(cmds).toEqual([
+      {
+        kind: "set_fade",
+        payload: {
+          clip: "left",
+          edge: "end",
+          fade: { len: { type: "samples", value: 200 }, curve: "equal_power" },
+        },
+      },
+      {
+        kind: "set_fade",
+        payload: {
+          clip: "right",
+          edge: "start",
+          fade: { len: { type: "samples", value: 200 }, curve: "equal_power" },
+        },
+      },
+    ]);
+  });
+
+  it("creates crossfade commands with default 10ms width when no overlap", () => {
+    const left: ClipDetail = {
+      clip_id: "left",
+      placement: { type: "absolute", start: 1000 },
+      extent: { type: "samples", len: 1000 }, // 1000 ~ 2000
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    const right: ClipDetail = {
+      clip_id: "right",
+      placement: { type: "absolute", start: 2000 },
+      extent: { type: "samples", len: 1000 }, // 2000 ~ 3000
+      content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 1000, stretch: "off" } },
+      fades: { fade_in: null, fade_out: null },
+      gain_db: 0,
+    };
+    // 48000Hz * 10ms = 480 samples
+    const cmds = createCrossfadeCommands(left, right, 48000);
+    expect(cmds).toEqual([
+      {
+        kind: "set_fade",
+        payload: {
+          clip: "left",
+          edge: "end",
+          fade: { len: { type: "samples", value: 480 }, curve: "equal_power" },
+        },
+      },
+      {
+        kind: "set_fade",
+        payload: {
+          clip: "right",
+          edge: "start",
+          fade: { len: { type: "samples", value: 480 }, curve: "equal_power" },
+        },
+      },
+    ]);
+  });
+});

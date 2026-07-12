@@ -7,10 +7,10 @@ use float_core::{
     CreativeIntentId, Db, DeleteClip, DeleteNotes, DeleteTrack, DurationValue, Edge, Fade,
     FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId, MediaStorageMode,
     MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel, Project, ProjectId,
-    ProjectMeta, RefineRouting, RenameTrack, ResizeNotes, SampleTime, SetClipGain, SetClipTimebase,
-    SetCreativeIntent, SetCreativeIntentVector, SetFade, SetNoteVelocity, SetTempo, SetTrackParam,
-    SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
-    TrackKind, TrackMixState, TrackParam, TrimClip,
+    ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetClipGain,
+    SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade, SetNoteVelocity,
+    SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature,
+    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -1207,4 +1207,61 @@ fn available_clip_and_track_commands_apply_end_to_end() {
     )
     .unwrap();
     assert!(bus.project().clip(clip_id(20)).is_none());
+}
+
+#[test]
+fn reorder_track_has_diff_and_undo_redo() {
+    let t1 = audio_track(1, Vec::new());
+    let t2 = audio_track(2, Vec::new());
+    let t3 = audio_track(3, Vec::new());
+    let mut bus = CommandBus::new(project(vec![t1, t2, t3]));
+
+    assert_eq!(bus.project().tracks()[0].id(), track_id(1));
+    assert_eq!(bus.project().tracks()[1].id(), track_id(2));
+    assert_eq!(bus.project().tracks()[2].id(), track_id(3));
+
+    // トラック1をインデックス2（最後）に並べ替え
+    let result = bus
+        .apply_batch(
+            Batch::new(
+                "reorder",
+                vec![Command::ReorderTrack(ReorderTrack {
+                    track: track_id(1),
+                    to_index: 2,
+                })],
+            ),
+            user_context(100, permissive_policy(8)),
+        )
+        .unwrap();
+
+    let ApplyBatchResult::Committed(commit) = result else {
+        panic!("expected commit")
+    };
+
+    // トラック順が [2, 3, 1] になっていることを検証
+    assert_eq!(bus.project().tracks()[0].id(), track_id(2));
+    assert_eq!(bus.project().tracks()[1].id(), track_id(3));
+    assert_eq!(bus.project().tracks()[2].id(), track_id(1));
+
+    // diff の検証
+    let change = &commit.structured_diff().changes()[0];
+    let (Some(float_core::DiffValue::Track(before)), Some(float_core::DiffValue::Track(after))) =
+        (&change.before, &change.after)
+    else {
+        panic!("expected full track before/after")
+    };
+    assert_eq!(before.id(), track_id(1));
+    assert_eq!(after.id(), track_id(1));
+
+    // undo
+    bus.undo(&permissive_policy(8), false).unwrap();
+    assert_eq!(bus.project().tracks()[0].id(), track_id(1));
+    assert_eq!(bus.project().tracks()[1].id(), track_id(2));
+    assert_eq!(bus.project().tracks()[2].id(), track_id(3));
+
+    // redo
+    bus.redo(&permissive_policy(8), false).unwrap();
+    assert_eq!(bus.project().tracks()[0].id(), track_id(2));
+    assert_eq!(bus.project().tracks()[1].id(), track_id(3));
+    assert_eq!(bus.project().tracks()[2].id(), track_id(1));
 }

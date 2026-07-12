@@ -28,6 +28,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "undo",
     "redo",
     "confirm_destructive",
+    "apply_internal_arrangement_batch",
     "approve_http_grant",
     "list_http_grants",
     "revoke_http_grant",

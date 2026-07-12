@@ -2142,6 +2142,18 @@ impl ToolApi {
         Ok(TransportStateView::from_transport(&transport))
     }
 
+    /// Configures the runtime transport loop region.
+    pub fn transport_set_loop(
+        &self,
+        enabled: bool,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> ToolResult<TransportStateView> {
+        let transport = self.service.transport();
+        transport.set_loop(enabled, start_sample, end_sample);
+        Ok(TransportStateView::from_transport(&transport))
+    }
+
     /// Returns Tool/Command/Project versions and the full capability catalog.
     pub fn get_capabilities(&self) -> ToolResult<Capabilities> {
         let availability: Vec<_> = COMMAND_KINDS
@@ -2513,6 +2525,12 @@ pub struct TransportStateView {
     pub playing: bool,
     /// Current absolute project sample.
     pub position_sample: u64,
+    /// Whether loop playback is enabled.
+    pub loop_enabled: bool,
+    /// Loop start sample.
+    pub loop_start: u64,
+    /// Loop end sample.
+    pub loop_end: u64,
 }
 
 impl TransportStateView {
@@ -2520,6 +2538,9 @@ impl TransportStateView {
         Self {
             playing: transport.is_playing(),
             position_sample: transport.position(),
+            loop_enabled: transport.loop_enabled(),
+            loop_start: transport.loop_start(),
+            loop_end: transport.loop_end(),
         }
     }
 }

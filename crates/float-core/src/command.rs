@@ -33,6 +33,14 @@ pub enum CommandError {
         /// Rejected command kind.
         kind: CommandKind,
     },
+    /// A track index was out of bounds.
+    #[error("track index {index} is out of bounds (track count: {count})")]
+    TrackIndexOutOfBounds {
+        /// Requested index.
+        index: usize,
+        /// Track count.
+        count: usize,
+    },
     /// A referenced track did not exist.
     #[error("track {0:?} was not found")]
     TrackNotFound(TrackId),
@@ -179,6 +187,8 @@ pub enum CommandKind {
     SetMediaStorage,
     /// Add an empty track.
     AddTrack,
+    /// Reorder a track to a new index.
+    ReorderTrack,
     /// Delete a track and all of its clips.
     DeleteTrack,
     /// Change a track's user-visible name.
@@ -244,6 +254,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::AddMediaAsset,
     CommandKind::SetMediaStorage,
     CommandKind::AddTrack,
+    CommandKind::ReorderTrack,
     CommandKind::DeleteTrack,
     CommandKind::RenameTrack,
     CommandKind::SetTrackParam,
@@ -416,6 +427,15 @@ pub struct RenameTrack {
     pub track: TrackId,
     /// New non-empty user-visible name.
     pub name: String,
+}
+
+/// Reorder a track to a new index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ReorderTrack {
+    /// Track to reorder.
+    pub track: TrackId,
+    /// Destination 0-based index.
+    pub to_index: usize,
 }
 
 /// v2 §3.2: typed replacement of one track parameter.
@@ -707,6 +727,8 @@ pub enum Command {
     SetMediaStorage(SetMediaStorage),
     /// Add an empty track.
     AddTrack(AddTrack),
+    /// Reorder a track.
+    ReorderTrack(ReorderTrack),
     /// Delete a track.
     DeleteTrack(DeleteTrack),
     /// Rename a track.
@@ -774,6 +796,7 @@ enum PublishedCommandSchema {
     AddMediaAsset(AddMediaAsset),
     SetMediaStorage(SetMediaStorage),
     AddTrack(AddTrack),
+    ReorderTrack(ReorderTrack),
     DeleteTrack(DeleteTrack),
     RenameTrack(RenameTrack),
     SetTrackParam(SetTrackParam),
@@ -1162,6 +1185,21 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 project.mixer_mut().set_master_track(None);
             }
         }
+        Command::ReorderTrack(command) => {
+            let index = project
+                .tracks()
+                .iter()
+                .position(|track| track.id() == command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            if command.to_index >= project.tracks().len() {
+                return Err(CommandError::TrackIndexOutOfBounds {
+                    index: command.to_index,
+                    count: project.tracks().len(),
+                });
+            }
+            let track = project.tracks_mut().remove(index);
+            project.tracks_mut().insert(command.to_index, track);
+        }
         Command::RenameTrack(command) => {
             project
                 .track_mut(command.track)
@@ -1433,6 +1471,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::RenameTrack(command) => {
             require_non_empty("track name", &command.name)?;
         }
+        Command::ReorderTrack(_) => {}
         Command::SetTrackParam(command) => {
             validate_track_param(command.value)?;
         }
@@ -1600,6 +1639,16 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::DeleteTrack(command) => {
             require_track(project, command.track)?;
         }
+        Command::ReorderTrack(command) => {
+            let count = project.tracks().len();
+            require_track(project, command.track)?;
+            if command.to_index >= count {
+                return Err(CommandError::TrackIndexOutOfBounds {
+                    index: command.to_index,
+                    count,
+                });
+            }
+        }
         Command::RenameTrack(command) => {
             require_track(project, command.track)?;
             require_non_empty("track name", &command.name)?;
@@ -1756,6 +1805,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::AddMediaAsset(_) => CommandKind::AddMediaAsset,
         Command::SetMediaStorage(_) => CommandKind::SetMediaStorage,
         Command::AddTrack(_) => CommandKind::AddTrack,
+        Command::ReorderTrack(_) => CommandKind::ReorderTrack,
         Command::DeleteTrack(_) => CommandKind::DeleteTrack,
         Command::RenameTrack(_) => CommandKind::RenameTrack,
         Command::SetTrackParam(_) => CommandKind::SetTrackParam,
@@ -1795,6 +1845,13 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     }
 
     let change = match command {
+        Command::ReorderTrack(command) => DiffChange {
+            target: DiffTarget::Track(command.track),
+            operation: DiffOperation::Set,
+            before: project.track(command.track).cloned().map(DiffValue::Track),
+            after: after.track(command.track).cloned().map(DiffValue::Track),
+            quantize_error_samples: None,
+        },
         Command::AddMediaAsset(command) => DiffChange {
             target: DiffTarget::Media(command.asset.id()),
             operation: DiffOperation::Add,

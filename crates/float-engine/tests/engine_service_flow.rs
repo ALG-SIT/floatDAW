@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use float_core::{
     Actor, AddClip, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent, ClipExtent,
-    ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, MediaId, MixerState,
-    PermissionLevel, Project, ProjectId, ProjectMeta, SampleTime, StretchMode, TimeSignature,
-    Timestamp, TrackId, TrackKind,
+    ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db, DeleteClip, DurationValue, Edge,
+    Fade, FadeCurve, MediaId, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
+    ProjectMeta, SampleTime, SetClipGain, SetFade, SplitClip, StretchMode, TimeSignature,
+    Timestamp, TrackId, TrackKind, TrimClip,
 };
 use float_engine::{
     AudioBackendAdapter, CallbackTimingSummary, EngineService, EngineServiceThread, NullBackend,
-    StreamRequest,
+    StreamRequest, WorkerPoolConfig,
 };
 use float_media::MediaImportService;
 use tempfile::tempdir;
@@ -18,6 +19,180 @@ use uuid::Uuid;
 
 fn id(value: u128) -> Uuid {
     Uuid::from_u128(value)
+}
+
+#[test]
+fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph() {
+    let project_dir = tempdir().unwrap();
+    let source_path = project_dir.path().join("edit-ramp.wav");
+    let source = [0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+    let mut writer = hound::WavWriter::create(
+        &source_path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for sample in source {
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(100)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    let media = MediaId::from_uuid(id(101));
+    let imported = service
+        .import_wav(
+            &MediaImportService::new(project_dir.path(), 48_000),
+            &source_path,
+            media,
+            context(1),
+        )
+        .unwrap();
+    let track = TrackId::from_uuid(id(102));
+    let clip = ClipId::from_uuid(id(103));
+    let right = ClipId::from_uuid(id(104));
+    service
+        .apply_batch(
+            Batch::new(
+                "fixture",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "ramp".into(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track,
+                        clip,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::ZERO,
+                        },
+                        extent: ClipExtent::samples(8).unwrap(),
+                        content: ClipContent::Audio(
+                            AudioClipContent::new(
+                                media,
+                                SampleTime::ZERO,
+                                imported.buffer().frames() as i64,
+                                StretchMode::None,
+                            )
+                            .unwrap(),
+                        ),
+                    }),
+                ],
+            ),
+            context(2),
+        )
+        .unwrap();
+
+    service.transport().play();
+    let rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 16, 8, 1_000_000))
+        .unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(48_000, 16), rt.into_callback())
+        .unwrap();
+    let mut timestamp = 3;
+    let mut verify = |service: &mut EngineService, command: Command| {
+        let edit_context = ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(timestamp),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16),
+        )
+        .with_confirmation(true);
+        service
+            .apply_batch(Batch::new("audio edit", vec![command]), edit_context)
+            .unwrap();
+        timestamp += 1;
+        let offline = service.render_current(0, 16).unwrap();
+        service.transport().seek(0);
+        let mut live = [0.0_f32; 32];
+        stream.process_block(&mut live).unwrap();
+        assert_eq!(live.as_slice(), offline.samples.as_slice());
+        offline.samples
+    };
+
+    let moved = verify(
+        &mut service,
+        Command::MoveClip(MoveClip {
+            clip,
+            to: ClipPlacement::Absolute {
+                start: SampleTime::new(2).unwrap(),
+            },
+            track: None,
+        }),
+    );
+    assert_eq!(&moved[..6], &[0.0, 0.0, 0.0, 0.0, 0.1, 0.1]);
+    let split = verify(
+        &mut service,
+        Command::SplitClip(SplitClip {
+            clip,
+            right_clip: right,
+            at: DurationValue::Samples(4),
+        }),
+    );
+    assert_eq!(
+        &split[4..20],
+        &[
+            0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.4, 0.4, 0.5, 0.5, 0.6, 0.6, 0.7, 0.7, 0.8, 0.8
+        ]
+    );
+    verify(
+        &mut service,
+        Command::TrimClip(TrimClip {
+            clip,
+            edge: Edge::Start,
+            new_length: DurationValue::Samples(2),
+        }),
+    );
+    verify(
+        &mut service,
+        Command::TrimClip(TrimClip {
+            clip: right,
+            edge: Edge::End,
+            new_length: DurationValue::Samples(2),
+        }),
+    );
+    let faded = verify(
+        &mut service,
+        Command::SetFade(SetFade {
+            clip,
+            edge: Edge::Start,
+            fade: Some(Fade::new(DurationValue::Samples(2), FadeCurve::Linear).unwrap()),
+        }),
+    );
+    assert!(faded[8] < faded[10]);
+    let gained = verify(
+        &mut service,
+        Command::SetClipGain(SetClipGain {
+            clip,
+            gain: Db::new(-6.0).unwrap(),
+        }),
+    );
+    assert!(gained[10] < 0.4);
+    let deleted = verify(
+        &mut service,
+        Command::DeleteClip(DeleteClip { clip: right }),
+    );
+    assert!(deleted[12..].iter().all(|sample| *sample == 0.0));
+    drop(stream);
+    service.shutdown().unwrap();
 }
 
 fn context(timestamp: i64) -> ApplyContext {

@@ -8,6 +8,8 @@ import {
   projectEndSample,
   snapIntervalSamples,
   snapSample,
+  resolveOverlaps,
+  createCrossfadeCommands,
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
@@ -16,6 +18,7 @@ import { clipToPixels, xToSample, type PeakData, type Viewport } from "./rendere
 import type { Batch, ClipDetail, TrackDetail } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
+import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
@@ -37,6 +40,10 @@ interface Props {
   onSnapModeChange: (mode: SnapMode) => void;
   onSelectionChange: (ids: Set<string>, lastId: string | null) => void;
   onApplyBatch: (batch: Batch) => void;
+  onApplyInternalBatch: (batch: Batch) => void;
+  loopEnabled: boolean;
+  loopStart: number;
+  loopEnd: number;
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
@@ -57,10 +64,25 @@ interface MenuState { x: number; y: number; clipId: string | null }
 
 export default function Timeline(props: Props) {
   const {
-    tracks, sampleRate, tempoBpm, revision, playheadSample, playing,
-    selectedClipIds, lastSelectedClipId, snapMode, onSnapModeChange,
-    onSelectionChange, onApplyBatch,
+    tracks,
+    sampleRate,
+    tempoBpm,
+    revision,
+    playheadSample,
+    playing,
+    selectedClipIds,
+    lastSelectedClipId,
+    snapMode,
+    onSnapModeChange,
+    onSelectionChange,
+    onApplyBatch,
+    onApplyInternalBatch,
+    loopEnabled,
+    loopStart,
+    loopEnd,
   } = props;
+
+  const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
   const glRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -109,10 +131,11 @@ export default function Timeline(props: Props) {
   }, []);
 
   useEffect(() => {
-    peaksRef.current.clear();
-    pendingPeaksRef.current.clear();
-    rendererRef.current?.clearPeaks();
-  }, [revision]);
+    const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
+    for (const clipId of garbageCollectPeakCache(peaksRef.current, pendingPeaksRef.current, liveClipIds)) {
+      rendererRef.current?.deletePeaks(clipId);
+    }
+  }, [tracks]);
 
   const loadVisiblePeaks = useCallback((vp: Viewport) => {
     for (let ti = 0; ti < tracks.length; ti++) {
@@ -123,9 +146,9 @@ export default function Timeline(props: Props) {
         const plan = peakQueryPlan(clip.content.value.source_start, clip.content.value.source_len, fullWidthCss);
         if (!plan) continue;
         const { startFrame: sourceStart, endFrame: sourceEnd, bins } = plan;
-        const cached = peaksRef.current.get(clip.clip_id);
-        if (cached && cached.startFrame === sourceStart && cached.endFrame === sourceEnd
-          && cached.bins >= bins) continue;
+        if (!needsPeakRequest(peaksRef.current, {
+          clipId: clip.clip_id, startFrame: sourceStart, endFrame: sourceEnd, bins,
+        })) continue;
         pendingPeaksRef.current.add(clip.clip_id);
         void invoke<PeakQueryResponse>("query_peaks_with_coverage", {
           mediaId: clip.content.value.media_id, channel: 0,
@@ -158,15 +181,102 @@ export default function Timeline(props: Props) {
         placement: placementAt(quantize(item.clip.placement.start + drag.deltaSamples), item.clip),
       });
     }
-    return tracks.map((track, targetIndex) => ({
-      ...track,
-      clips: [
-        ...track.clips.filter((clip) => !moved.has(clip.clip_id)),
-        ...drag.clips
-          .filter((item) => item.trackIndex + drag.trackDelta === targetIndex)
-          .map((item) => moved.get(item.clip.clip_id)!),
-      ],
-    }));
+
+    const activeClips = Array.from(moved.values());
+
+    const rawPreviewTracks = tracks.map((track, targetIndex) => {
+      const clips = track.clips.filter((clip) => !moved.has(clip.clip_id));
+      const incoming = drag.clips
+        .filter((item) => item.trackIndex + drag.trackDelta === targetIndex)
+        .map((item) => moved.get(item.clip.clip_id)!);
+      return {
+        ...track,
+        clips: [...clips, ...incoming],
+      };
+    });
+
+    return rawPreviewTracks.map((track) => {
+      const trackActiveClips = activeClips.filter((ac) => track.clips.some((tc) => tc.clip_id === ac.clip_id));
+      if (trackActiveClips.length === 0) return track;
+
+      const activeIds = new Set(trackActiveClips.map((c) => c.clip_id));
+      let existingIntervals = track.clips
+        .filter((c) => !activeIds.has(c.clip_id))
+        .map((c) => ({
+          clip: c,
+          start: c.placement.start,
+          end: c.placement.start + c.extent.len,
+        }));
+
+      for (const active of trackActiveClips) {
+        const activeStart = active.placement.start;
+        const activeEnd = active.placement.start + active.extent.len;
+        const nextIntervals: typeof existingIntervals = [];
+
+        for (const existing of existingIntervals) {
+          if (existing.end <= activeStart || existing.start >= activeEnd) {
+            nextIntervals.push(existing);
+            continue;
+          }
+          if (activeStart <= existing.start && activeEnd >= existing.end) {
+            continue;
+          }
+          if (existing.start < activeStart && existing.end > activeStart && existing.end <= activeEnd) {
+            const newLen = activeStart - existing.start;
+            nextIntervals.push({
+              clip: {
+                ...existing.clip,
+                extent: { ...existing.clip.extent, len: newLen },
+              },
+              start: existing.start,
+              end: activeStart,
+            });
+            continue;
+          }
+          if (existing.start >= activeStart && existing.start < activeEnd && existing.end > activeEnd) {
+            const newLen = existing.end - activeEnd;
+            nextIntervals.push({
+              clip: {
+                ...existing.clip,
+                placement: placementAt(activeEnd, existing.clip),
+                extent: { ...existing.clip.extent, len: newLen },
+              },
+              start: activeEnd,
+              end: existing.end,
+            });
+            continue;
+          }
+          if (existing.start < activeStart && existing.end > activeEnd) {
+            const leftLen = activeStart - existing.start;
+            const rightLen = existing.end - activeEnd;
+            nextIntervals.push({
+              clip: {
+                ...existing.clip,
+                extent: { ...existing.clip.extent, len: leftLen },
+              },
+              start: existing.start,
+              end: activeStart,
+            });
+            nextIntervals.push({
+              clip: {
+                ...existing.clip,
+                clip_id: `${existing.clip.clip_id}-preview-split`,
+                placement: placementAt(activeEnd, existing.clip),
+                extent: { ...existing.clip.extent, len: rightLen },
+              },
+              start: activeEnd,
+              end: existing.end,
+            });
+          }
+        }
+        existingIntervals = nextIntervals;
+      }
+
+      return {
+        ...track,
+        clips: [...existingIntervals.map((item) => item.clip), ...trackActiveClips],
+      };
+    });
   }, [tracks, dragVersion, quantize]);
 
   useEffect(() => {
@@ -182,12 +292,21 @@ export default function Timeline(props: Props) {
         || overlayRef.current!.width !== vp.widthPx || overlayRef.current!.height !== vp.heightPx) {
         renderer.resize(vp.widthPx, vp.heightPx);
       }
-      renderer.draw(vp, previewTracks, selectedClipIds, playheadSample, peaksRef.current);
+      renderer.draw(
+        vp,
+        previewTracks,
+        selectedClipIds,
+        playheadSample,
+        peaksRef.current,
+        loopEnabled,
+        loopStart,
+        loopEnd,
+      );
       loadVisiblePeaks(vp);
     };
     raf = requestAnimationFrame(frame);
     return () => { active = false; cancelAnimationFrame(raf); };
-  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds]);
+  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -257,6 +376,11 @@ export default function Timeline(props: Props) {
     const { x, y } = pointerPosition(event);
     if (y < RULER_HEIGHT_PX) {
       seekingRef.current = true;
+      const vp = buildViewport();
+      if (vp) {
+        const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
+        setLoopDragStart(sample);
+      }
       event.currentTarget.setPointerCapture(event.pointerId);
       seekAt(x);
       return;
@@ -282,7 +406,28 @@ export default function Timeline(props: Props) {
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
-    if (seekingRef.current) { seekAt(x); return; }
+    if (seekingRef.current) {
+      seekAt(x);
+      if (loopDragStart !== null) {
+        const vp = buildViewport();
+        if (vp) {
+          const currentSample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
+          if (Math.abs(currentSample - loopDragStart) > 100) {
+            const start = Math.min(loopDragStart, currentSample);
+            const end = Math.max(loopDragStart, currentSample);
+            void invoke("transport_control", {
+              action: {
+                action: "set_loop",
+                enabled: true,
+                start_sample: start,
+                end_sample: end,
+              },
+            });
+          }
+        }
+      }
+      return;
+    }
     if (rubberBand) { setRubberBand({ ...rubberBand, x, y }); return; }
     const drag = dragRef.current;
     if (!drag) return;
@@ -296,7 +441,7 @@ export default function Timeline(props: Props) {
       if (valid) drag.trackDelta = candidate;
     }
     setDragVersion((n) => n + 1);
-  }, [rubberBand, seekAt, tracks, view.samplesPerPixel]);
+  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, loopDragStart]);
 
   const finishRubberBand = useCallback((band: RubberBand) => {
     const left = Math.min(band.startX, band.x), right = Math.max(band.startX, band.x);
@@ -314,23 +459,51 @@ export default function Timeline(props: Props) {
   }, [buildViewport, onSelectionChange, tracks]);
 
   const onPointerUp = useCallback(() => {
-    if (seekingRef.current) { seekingRef.current = false; return; }
+    if (seekingRef.current) { seekingRef.current = false; setLoopDragStart(null); return; }
     if (rubberBand) { finishRubberBand(rubberBand); setRubberBand(null); return; }
     const drag = dragRef.current;
     dragRef.current = null;
     setDragVersion((n) => n + 1);
     if (!drag || (Math.abs(drag.deltaSamples) < 4 && drag.trackDelta === 0)) return;
     if (drag.kind === "move") {
-      const commands: Batch["commands"] = drag.clips.map((item) => {
+      const activeClips: ClipDetail[] = drag.clips.map((item) => {
         const start = quantize(item.clip.placement.start + drag.deltaSamples);
+        return {
+          ...item.clip,
+          clip_id: drag.duplicate ? crypto.randomUUID() : item.clip.clip_id,
+          placement: placementAt(start, item.clip),
+        };
+      });
+
+      const virtualTracks = tracks.map((track) => {
+        const clips = track.clips.filter((clip) => {
+          if (drag.duplicate) return true;
+          return !drag.clips.some((item) => item.clip.clip_id === clip.clip_id);
+        });
+        const incoming = activeClips.filter((clip, idx) => {
+          const item = drag.clips[idx];
+          return tracks[item.trackIndex + drag.trackDelta].track_id === track.track_id;
+        });
+        return {
+          ...track,
+          clips: [...clips, ...incoming],
+        };
+      });
+
+      const overlapCmds = resolveOverlaps(virtualTracks, activeClips);
+
+      const primaryCmds: Batch["commands"] = drag.clips.map((item, idx) => {
+        const start = quantize(item.clip.placement.start + drag.deltaSamples);
+        const activeClip = activeClips[idx];
         if (drag.duplicate) return { kind: "add_clip" as const, payload: {
-          track: tracks[item.trackIndex + drag.trackDelta].track_id, clip: crypto.randomUUID(),
-          placement: placementAt(start, item.clip), extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
+          track: tracks[item.trackIndex + drag.trackDelta].track_id, clip: activeClip.clip_id,
+          placement: activeClip.placement, extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
         }};
         return { kind: "move_clip" as const, payload: { clip: item.clip.clip_id,
-          to: placementAt(start, item.clip), track: tracks[item.trackIndex + drag.trackDelta].track_id } };
+          to: activeClip.placement, track: tracks[item.trackIndex + drag.trackDelta].track_id } };
       });
-      onApplyBatch({ label: drag.duplicate ? "Duplicate clips" : "Move clips", commands });
+
+      onApplyInternalBatch({ label: drag.duplicate ? "Duplicate clips" : "Move clips", commands: [...primaryCmds, ...overlapCmds] });
       return;
     }
     const clip = drag.primary.clip;
@@ -340,7 +513,7 @@ export default function Timeline(props: Props) {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
       new_length: { type: clip.extent.type === "musical" ? "musical" : "samples", value: newLength },
     }}] });
-  }, [finishRubberBand, onApplyBatch, quantize, rubberBand, tracks]);
+  }, [finishRubberBand, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
@@ -355,13 +528,30 @@ export default function Timeline(props: Props) {
     const clips = clipboardRef.current;
     if (!clips.length) return;
     const starts = pasteStartSamples(clips.map((item) => item.clip.placement.start), at);
-    const commands: Batch["commands"] = clips.map((item, index) => ({ kind: "add_clip", payload: {
-      track: item.track.track_id, clip: crypto.randomUUID(),
+    const activeClips: ClipDetail[] = clips.map((item, index) => ({
+      ...item.clip,
+      clip_id: crypto.randomUUID(),
       placement: placementAt(quantize(starts[index]), item.clip),
+    }));
+
+    const virtualTracks = tracks.map((track) => {
+      const incoming = activeClips.filter((clip, idx) => clips[idx].track.track_id === track.track_id);
+      return {
+        ...track,
+        clips: [...track.clips, ...incoming],
+      };
+    });
+
+    const overlapCmds = resolveOverlaps(virtualTracks, activeClips);
+
+    const primaryCmds: Batch["commands"] = clips.map((item, index) => ({ kind: "add_clip", payload: {
+      track: item.track.track_id, clip: activeClips[index].clip_id,
+      placement: activeClips[index].placement,
       extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
     }}));
-    onApplyBatch({ label: "Paste clips", commands });
-  }, [onApplyBatch, playheadSample, quantize]);
+
+    onApplyInternalBatch({ label: "Paste clips", commands: [...primaryCmds, ...overlapCmds] });
+  }, [onApplyInternalBatch, playheadSample, quantize, tracks]);
   const duplicate = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
@@ -379,6 +569,23 @@ export default function Timeline(props: Props) {
       clip: item.clip.clip_id, right_clip: crypto.randomUUID(), at: { type: "samples", value: at },
     }}] });
   }, [lastSelectedClipId, located, onApplyBatch, playheadSample, quantize]);
+
+  const getCrossfadeTarget = useCallback(() => {
+    if (selectedClipIds.size !== 2) return null;
+    const clips = selectedLocated();
+    if (clips.length !== 2) return null;
+    const [c1, c2] = clips;
+    if (c1.track.track_id !== c2.track.track_id) return null;
+
+    const [left, right] = c1.clip.placement.start < c2.clip.placement.start ? [c1, c2] : [c2, c1];
+    const leftEnd = left.clip.placement.start + left.clip.extent.len;
+    const rightStart = right.clip.placement.start;
+
+    if (leftEnd >= rightStart - 1) {
+      return { left: left.clip, right: right.clip };
+    }
+    return null;
+  }, [selectedClipIds, selectedLocated]);
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
@@ -434,6 +641,14 @@ export default function Timeline(props: Props) {
         <button onClick={() => { copy(); remove(); setMenu(null); }}>Cut</button><button onClick={() => { copy(); setMenu(null); }}>Copy</button>
         <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button><button onClick={() => { duplicate(); setMenu(null); }}>Duplicate</button>
         <button disabled={!menu.clipId} onClick={() => { split(); setMenu(null); }}>Split at Playhead</button><button disabled={!menu.clipId} onClick={() => { remove(); setMenu(null); }}>Delete</button>
+        <button disabled={!getCrossfadeTarget()} onClick={() => {
+          const target = getCrossfadeTarget();
+          if (target) {
+            const commands = createCrossfadeCommands(target.left, target.right, sampleRate);
+            onApplyBatch({ label: "Crossfade clips", commands });
+          }
+          setMenu(null);
+        }}>Crossfade</button>
       </div>}
     </div>
     <input className="timeline-range" aria-label="Horizontal timeline scroll" type="range" min={0} max={Math.max(1, maxScroll)} step={Math.max(1, view.samplesPerPixel)}

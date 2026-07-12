@@ -63,6 +63,9 @@ export interface TimelineRenderer {
     selectedClipIds: ReadonlySet<string>,
     playheadSample: number,
     peaks: Map<string, PeakData>,
+    loopEnabled: boolean,
+    loopStart: number,
+    loopEnd: number,
   ): void;
 
   /** Supply freshly loaded peak data for one media asset. */

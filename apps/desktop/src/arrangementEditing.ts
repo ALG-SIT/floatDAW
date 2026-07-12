@@ -7,7 +7,6 @@ export interface LocatedClip {
   track: TrackDetail;
   trackIndex: number;
 }
-
 export function samplesPerBeat(sampleRate: number, tempoBpm: number): number {
   return Math.max(1, (sampleRate * 60) / tempoBpm);
 }
@@ -64,4 +63,167 @@ export function pasteStartSamples(starts: number[], atSample: number): number[] 
   if (starts.length === 0) return [];
   const earliest = Math.min(...starts);
   return starts.map((start) => Math.max(0, atSample + start - earliest));
+}
+
+import type { Command } from "./types";
+
+export function resolveOverlaps(
+  tracks: TrackDetail[],
+  movedClips: ClipDetail[],
+): Command[] {
+  const commands: Command[] = [];
+  const movedIds = new Set(movedClips.map((c) => c.clip_id));
+
+  for (const track of tracks) {
+    const activeClips = track.clips.filter((c) => movedIds.has(c.clip_id));
+    if (activeClips.length === 0) continue;
+
+    let existingIntervals = track.clips
+      .filter((c) => !movedIds.has(c.clip_id))
+      .map((c) => ({
+        id: c.clip_id,
+        start: c.placement.start,
+        end: c.placement.start + c.extent.len,
+        type: c.placement.type,
+        extentType: c.extent.type,
+      }));
+
+    for (const active of activeClips) {
+      const activeStart = active.placement.start;
+      const activeEnd = active.placement.start + active.extent.len;
+      const nextIntervals: typeof existingIntervals = [];
+
+      for (const existing of existingIntervals) {
+        if (existing.end <= activeStart || existing.start >= activeEnd) {
+          nextIntervals.push(existing);
+          continue;
+        }
+
+        if (activeStart <= existing.start && activeEnd >= existing.end) {
+          commands.push({
+            kind: "delete_clip",
+            payload: { clip: existing.id },
+          });
+          continue;
+        }
+
+        if (existing.start < activeStart && existing.end > activeStart && existing.end <= activeEnd) {
+          const newLen = activeStart - existing.start;
+          commands.push({
+            kind: "trim_clip",
+            payload: {
+              clip: existing.id,
+              edge: "end",
+              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: newLen },
+            },
+          });
+          nextIntervals.push({
+            ...existing,
+            end: activeStart,
+          });
+          continue;
+        }
+
+        if (existing.start >= activeStart && existing.start < activeEnd && existing.end > activeEnd) {
+          const newLen = existing.end - activeEnd;
+          commands.push({
+            kind: "trim_clip",
+            payload: {
+              clip: existing.id,
+              edge: "start",
+              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: newLen },
+            },
+          });
+          nextIntervals.push({
+            ...existing,
+            start: activeEnd,
+          });
+          continue;
+        }
+
+        if (existing.start < activeStart && existing.end > activeEnd) {
+          const leftLen = activeStart - existing.start;
+          const rightLen = existing.end - activeEnd;
+          const rightClipId = crypto.randomUUID();
+
+          commands.push({
+            kind: "split_clip",
+            payload: {
+              clip: existing.id,
+              right_clip: rightClipId,
+              at: { type: existing.extentType === "musical" ? "musical" : "samples", value: leftLen },
+            },
+          });
+
+          commands.push({
+            kind: "trim_clip",
+            payload: {
+              clip: rightClipId,
+              edge: "start",
+              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: rightLen },
+            },
+          });
+
+          nextIntervals.push({
+            ...existing,
+            end: activeStart,
+          });
+          nextIntervals.push({
+            id: rightClipId,
+            start: activeEnd,
+            end: existing.end,
+            type: existing.type,
+            extentType: existing.extentType,
+          });
+        }
+      }
+      existingIntervals = nextIntervals;
+    }
+  }
+
+  return commands;
+}
+
+export function createCrossfadeCommands(
+  leftClip: ClipDetail,
+  rightClip: ClipDetail,
+  sampleRate: number,
+): Command[] {
+  const leftEnd = leftClip.placement.start + leftClip.extent.len;
+  const rightStart = rightClip.placement.start;
+
+  let fadeLen: number;
+  if (leftEnd > rightStart) {
+    fadeLen = leftEnd - rightStart;
+  } else {
+    fadeLen = Math.round(0.01 * sampleRate);
+  }
+
+  const leftFadeLen = Math.min(fadeLen, leftClip.extent.len);
+  const rightFadeLen = Math.min(fadeLen, rightClip.extent.len);
+
+  return [
+    {
+      kind: "set_fade",
+      payload: {
+        clip: leftClip.clip_id,
+        edge: "end",
+        fade: {
+          len: { type: "samples", value: leftFadeLen },
+          curve: "equal_power",
+        },
+      },
+    },
+    {
+      kind: "set_fade",
+      payload: {
+        clip: rightClip.clip_id,
+        edge: "start",
+        fade: {
+          len: { type: "samples", value: rightFadeLen },
+          curve: "equal_power",
+        },
+      },
+    },
+  ];
 }
