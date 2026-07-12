@@ -37,6 +37,10 @@
     "allow-revoke-http-grant",
     "allow-refine-draft",
     "allow-set-metronome",
-    "allow-export-audio"
+    "allow-export-audio",
+    "allow-recording-inputs",
+    "allow-arm-recording",
+    "allow-start-recording",
+    "allow-stop-recording"
   ]
 }

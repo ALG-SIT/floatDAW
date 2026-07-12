@@ -3,8 +3,8 @@
 mod cpal_backend;
 mod null_backend;
 
-pub use cpal_backend::{CpalBackend, CpalOutputStream};
-pub use null_backend::{NullBackend, NullOutputStream};
+pub use cpal_backend::{CpalBackend, CpalInputStream, CpalOutputStream};
+pub use null_backend::{NullBackend, NullInputStream, NullOutputStream};
 
 use std::fmt;
 
@@ -155,11 +155,18 @@ pub enum BackendEvent {
     },
     /// Backend-native callback interval statistics gathered without RT allocation.
     CallbackTiming(CallbackTimingSummary),
+    /// Input samples were dropped because the preallocated capture ring was full.
+    InputOverflow {
+        /// Number of interleaved samples dropped since the previous notification.
+        dropped_samples: u64,
+    },
 }
 
 /// v3 §5.1 stable backend error category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AudioErrorKind {
+    /// No usable input device exists.
+    NoInputDevice,
     /// No usable output device exists.
     NoOutputDevice,
     /// Requested device disappeared or is invalid.
@@ -209,6 +216,58 @@ impl AudioError {
 
 /// RT output callback receiving interleaved normalized f32 samples.
 pub type RtCallback = Box<dyn FnMut(&mut [f32]) + Send + 'static>;
+
+/// RT input callback receiving normalized interleaved f32 samples.
+pub type RtInputCallback = Box<dyn FnMut(&[f32]) + Send + 'static>;
+
+/// Stable input device description.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputDeviceInfo {
+    /// Backend-stable device identifier where available.
+    pub id: String,
+    /// User-visible device name.
+    pub name: String,
+    /// Whether this was the default input when enumerated.
+    pub is_default: bool,
+}
+
+/// Input stream request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputStreamRequest {
+    /// Optional stable device ID; `None` selects the current default.
+    pub device_id: Option<String>,
+    /// Capture sample rate.
+    pub sample_rate: u32,
+    /// Capture channel count.
+    pub channels: u16,
+    /// Requested callback size in frames.
+    pub block_size: u32,
+}
+
+/// Opened input stream without backend-specific types.
+pub trait AudioInputStream {
+    /// Starts input delivery.
+    fn start(&self) -> Result<(), AudioError>;
+    /// Stops input delivery.
+    fn stop(&self) -> Result<(), AudioError>;
+    /// Returns accumulated runtime events.
+    fn poll_events(&mut self) -> Vec<BackendEvent>;
+}
+
+/// Backend-neutral audio input adapter.
+pub trait AudioInputAdapter {
+    /// Backend-specific opened input stream.
+    type InputStream: AudioInputStream;
+
+    /// Enumerates current input devices.
+    fn enumerate_input_devices(&mut self) -> Result<Vec<InputDeviceInfo>, AudioError>;
+    /// Opens an input stream whose callback must remain allocation- and lock-free.
+    fn open_input(
+        &mut self,
+        request: InputStreamRequest,
+        callback: RtInputCallback,
+    ) -> Result<Self::InputStream, AudioError>;
+}
 
 /// v3 §5.1 opened output stream without backend-specific types.
 pub trait AudioOutputStream {

@@ -35,6 +35,10 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "refine_draft",
     "set_metronome",
     "export_audio",
+    "recording_inputs",
+    "arm_recording",
+    "start_recording",
+    "stop_recording",
 ];
 
 #[test]

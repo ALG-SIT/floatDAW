@@ -124,6 +124,10 @@ pub fn run() {
             commands::revoke_http_grant,
             commands::set_metronome,
             commands::export_audio,
+            commands::recording_inputs,
+            commands::arm_recording,
+            commands::start_recording,
+            commands::stop_recording,
         ])
         .setup(|app| {
             let app_handle = app.handle().clone();

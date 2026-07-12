@@ -428,6 +428,40 @@ pub async fn export_audio(
     state.facade.export_audio(app, config).map_err(error_string)
 }
 
+#[tauri::command]
+pub async fn recording_inputs(
+    state: State<'_, DesktopRuntime>,
+) -> Result<Vec<float_engine::InputDeviceInfo>, String> {
+    state.facade.recording_inputs().map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn arm_recording(
+    state: State<'_, DesktopRuntime>,
+    track: Option<float_core::TrackId>,
+    input_source: Option<String>,
+    count_in_bars: u8,
+) -> Result<float_engine::RecordingStatus, String> {
+    state
+        .facade
+        .arm_recording(track, input_source, count_in_bars)
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn start_recording(
+    state: State<'_, DesktopRuntime>,
+) -> Result<float_engine::RecordingStatus, String> {
+    state.facade.start_recording().map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn stop_recording(
+    state: State<'_, DesktopRuntime>,
+) -> Result<float_engine::RecordingStatus, String> {
+    state.facade.stop_recording().map_err(error_string)
+}
+
 pub const fn event_name() -> &'static str {
     EVENT_NAME
 }

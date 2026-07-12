@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::{
-    AudioBackendAdapter, AudioError, AudioErrorKind, AudioOutputStream, AudioSampleFormat,
-    BackendCapabilities, BackendEvent, CapabilitySupport, DeviceInfo, RtCallback, StreamRequest,
+    AudioBackendAdapter, AudioError, AudioErrorKind, AudioInputAdapter, AudioInputStream,
+    AudioOutputStream, AudioSampleFormat, BackendCapabilities, BackendEvent, CapabilitySupport,
+    DeviceInfo, InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback, StreamRequest,
     SupportedBufferSize,
 };
 use crate::CallbackTimingProbe;
@@ -92,6 +93,159 @@ pub struct CpalOutputStream {
     maximum_frames: usize,
     timing: CallbackTimingProbe,
     last_timing_sample_count: usize,
+}
+
+/// Open CPAL input stream with preallocated sample-format conversion.
+pub struct CpalInputStream {
+    stream: cpal::Stream,
+    error_code: Arc<AtomicU8>,
+}
+
+impl AudioInputStream for CpalInputStream {
+    fn start(&self) -> Result<(), AudioError> {
+        self.stream.play().map_err(map_cpal_error)
+    }
+
+    fn stop(&self) -> Result<(), AudioError> {
+        self.stream.pause().map_err(map_cpal_error)
+    }
+
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        let code = self.error_code.swap(NO_STREAM_ERROR, Ordering::AcqRel);
+        (code != NO_STREAM_ERROR)
+            .then(|| BackendEvent::StreamError {
+                kind: decode_error_kind(code),
+                message: "CPAL input stream callback failed".to_owned(),
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+impl AudioInputAdapter for CpalBackend {
+    type InputStream = CpalInputStream;
+
+    fn enumerate_input_devices(&mut self) -> Result<Vec<InputDeviceInfo>, AudioError> {
+        let default_id = self
+            .host
+            .default_input_device()
+            .and_then(|device| device.id().ok())
+            .map(|id| id.to_string());
+        self.host
+            .input_devices()
+            .map_err(map_cpal_error)?
+            .map(|device| {
+                let id = device.id().map_err(map_cpal_error)?.to_string();
+                let name = device
+                    .description()
+                    .map_err(map_cpal_error)?
+                    .name()
+                    .to_owned();
+                Ok(InputDeviceInfo {
+                    is_default: default_id.as_deref() == Some(&id),
+                    id,
+                    name,
+                })
+            })
+            .collect()
+    }
+
+    fn open_input(
+        &mut self,
+        request: InputStreamRequest,
+        callback: RtInputCallback,
+    ) -> Result<Self::InputStream, AudioError> {
+        if request.sample_rate == 0 || request.channels == 0 || request.block_size == 0 {
+            return Err(AudioError::new(
+                AudioErrorKind::UnsupportedConfiguration,
+                "input sample rate, channels, and block size must be non-zero",
+            ));
+        }
+        let device = match request.device_id.as_deref() {
+            Some(id) => {
+                let parsed = cpal::DeviceId::from_str(id).map_err(map_cpal_error)?;
+                self.host.device_by_id(&parsed).ok_or_else(|| {
+                    AudioError::new(
+                        AudioErrorKind::DeviceUnavailable,
+                        format!("input device {id} is unavailable"),
+                    )
+                })?
+            }
+            None => self.host.default_input_device().ok_or_else(|| {
+                AudioError::new(AudioErrorKind::NoInputDevice, "no default input device")
+            })?,
+        };
+        let supported = device
+            .supported_input_configs()
+            .map_err(map_cpal_error)?
+            .filter(|config| {
+                config.channels() == request.channels
+                    && config.min_sample_rate() <= request.sample_rate
+                    && config.max_sample_rate() >= request.sample_rate
+                    && from_cpal_sample_format(config.sample_format()).is_some()
+            })
+            .min_by_key(|config| {
+                if config.sample_format() == cpal::SampleFormat::F32 {
+                    0
+                } else {
+                    1
+                }
+            })
+            .ok_or_else(|| {
+                AudioError::new(
+                    AudioErrorKind::UnsupportedConfiguration,
+                    "no matching input configuration",
+                )
+            })?;
+        let format = supported.sample_format();
+        let mut config = supported.with_sample_rate(request.sample_rate).config();
+        config.buffer_size = cpal::BufferSize::Fixed(request.block_size);
+        let capacity = request.block_size as usize * usize::from(request.channels);
+        let error_code = Arc::new(AtomicU8::new(NO_STREAM_ERROR));
+        let stream = match format {
+            cpal::SampleFormat::I8 => {
+                build_input_stream::<i8>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::I16 => {
+                build_input_stream::<i16>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::I24 => {
+                build_input_stream::<cpal::I24>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::I32 => {
+                build_input_stream::<i32>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::I64 => {
+                build_input_stream::<i64>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::U8 => {
+                build_input_stream::<u8>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::U16 => {
+                build_input_stream::<u16>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::U24 => {
+                build_input_stream::<cpal::U24>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::U32 => {
+                build_input_stream::<u32>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::U64 => {
+                build_input_stream::<u64>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::F32 => {
+                build_input_stream::<f32>(&device, config, callback, capacity, &error_code)
+            }
+            cpal::SampleFormat::F64 => {
+                build_input_stream::<f64>(&device, config, callback, capacity, &error_code)
+            }
+            _ => Err(AudioError::new(
+                AudioErrorKind::UnsupportedConfiguration,
+                "DSD input is unsupported",
+            )),
+        }?;
+        Ok(CpalInputStream { stream, error_code })
+    }
 }
 
 impl AudioOutputStream for CpalOutputStream {
@@ -435,6 +589,37 @@ where
         .map_err(map_cpal_error)
 }
 
+fn build_input_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut callback: RtInputCallback,
+    maximum_samples: usize,
+    error_code: &Arc<AtomicU8>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let mut scratch = vec![0.0; maximum_samples];
+    let errors = Arc::clone(error_code);
+    device
+        .build_input_stream::<T, _, _>(
+            config,
+            move |input, _| {
+                if input.len() > scratch.len() {
+                    return;
+                }
+                for (destination, source) in scratch.iter_mut().zip(input) {
+                    *destination = <f32 as cpal::Sample>::from_sample(*source);
+                }
+                callback(&scratch[..input.len()]);
+            },
+            move |error| errors.store(encode_error_kind(error.kind()), Ordering::Release),
+            None,
+        )
+        .map_err(map_cpal_error)
+}
+
 fn from_cpal_buffer_size(value: cpal::SupportedBufferSize) -> SupportedBufferSize {
     match value {
         cpal::SupportedBufferSize::Range { min, max } => SupportedBufferSize::Range { min, max },
@@ -501,6 +686,7 @@ fn map_error_kind(kind: cpal::ErrorKind) -> AudioErrorKind {
 
 fn encode_error_kind(kind: cpal::ErrorKind) -> u8 {
     match map_error_kind(kind) {
+        AudioErrorKind::NoInputDevice => 1,
         AudioErrorKind::NoOutputDevice => 2,
         AudioErrorKind::DeviceUnavailable => 3,
         AudioErrorKind::PermissionDenied => 4,
@@ -516,6 +702,7 @@ fn encode_error_kind(kind: cpal::ErrorKind) -> u8 {
 
 fn decode_error_kind(code: u8) -> AudioErrorKind {
     match code {
+        1 => AudioErrorKind::NoInputDevice,
         2 => AudioErrorKind::NoOutputDevice,
         3 => AudioErrorKind::DeviceUnavailable,
         4 => AudioErrorKind::PermissionDenied,

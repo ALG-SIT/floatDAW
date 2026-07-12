@@ -37,6 +37,8 @@ import type {
   TrackMeterLevel,
   ExportConfig,
   ExportProgress,
+  InputDeviceInfo,
+  RecordingStatus,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -853,6 +855,7 @@ export default function App() {
   });
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
   const effectCompositionRef = useRef<string | null>(null);
 
@@ -1006,11 +1009,26 @@ export default function App() {
     }
   }, [exportConfig]);
 
+  const armTrack = useCallback(async (track: TrackDetail, source?: string) => {
+    const current = ui.project?.recording;
+    await invoke<RecordingStatus>("arm_recording", {
+      track: current?.armed_track === track.track_id && source === undefined ? null : track.track_id,
+      inputSource: source ?? current?.input_source ?? null,
+      countInBars: current?.count_in_bars ?? 0,
+    });
+    await refresh();
+  }, [refresh, ui.project?.recording]);
+
+  const toggleRecording = useCallback(async () => {
+    await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
+  }, [run, ui.project?.recording.recording]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     void (async () => {
       await invoke("wait_until_ready");
       await Promise.all([refresh(), refreshExpensiveMetadata()]);
+      setInputDevices(await invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []));
       await refreshHttpGrants();
       unlisten = await listen<DesktopEvent>("float://event", (message) => {
         dispatch({ type: "event", event: message.payload });
@@ -1028,6 +1046,12 @@ export default function App() {
     });
     return () => unlisten?.();
   }, [refresh, refreshExpensiveMetadata, refreshHttpGrants]);
+
+  useEffect(() => {
+    if (!ui.project?.recording.recording) return;
+    const timer = window.setInterval(() => void refresh(), 100);
+    return () => window.clearInterval(timer);
+  }, [refresh, ui.project?.recording.recording]);
 
   useEffect(() => {
     if (!ui.project) return;
@@ -1288,6 +1312,7 @@ export default function App() {
         />
 
         <nav className="transport">
+          <button className={ui.project.recording.recording ? "recording active" : "recording"} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title="Record"><span aria-hidden="true">●</span><span className="sr-only">Record</span></button>
           <button
             className={transport?.playing ? "active" : ""}
             onClick={() =>
@@ -1327,6 +1352,9 @@ export default function App() {
             title="Metronome Volume"
             style={{ width: "60px", marginLeft: "4px" }}
           />
+          <label className="count-in-control">Count-in <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>Off</option><option value={1}>1 bar</option><option value={2}>2 bars</option></select></label>
+          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
+          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">Input overflow: {ui.project.recording.dropped_samples}</span>}
           <button
             onClick={() => setShowExportDialog(true)}
             title="Export Audio"
@@ -1453,6 +1481,11 @@ export default function App() {
                 <div className="track-header-ruler">TRACKS</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
                   isLast={index === tracks.length - 1}
+                  armed={ui.project?.recording.armed_track === track.track_id}
+                  inputSource={ui.project?.recording.armed_track === track.track_id ? ui.project.recording.input_source : null}
+                  inputDevices={inputDevices}
+                  onArm={() => void armTrack(track)}
+                  onInputSource={source => void armTrack(track, source)}
                   onSelect={() => setSelectedTrackId(track.track_id)}
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={type => commitMix(track, type)}

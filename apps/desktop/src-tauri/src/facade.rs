@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
@@ -9,7 +11,12 @@ use float_core::{
     PermissionClass, PermissionLevel, SampleTime, StretchMode, TICKS_PER_QUARTER, Timestamp,
     TrackId, TrackKind, TrackParam, command_capability,
 };
-use float_engine::{EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress};
+use float_engine::{
+    AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
+    CpalInputStream, EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress,
+    InputDeviceInfo, InputStreamRequest, MidiCaptureMonitor, MidiInputStream, MidiRecordingWriter,
+    RecordedAudio, RecordingError, RecordingStatus,
+};
 use float_media::MediaImportService;
 use float_media::MissingFileResolution;
 use float_tools::{
@@ -128,6 +135,8 @@ pub struct DesktopStateView {
     pub backend: BackendStatusView,
     /// v3 §10.2 Phase 1: pool assets with missing originals or proxies.
     pub media_issues: Vec<MediaIssueView>,
+    /// Runtime-only recording/arm state.
+    pub recording: RecordingStatus,
 }
 
 /// One missing-media report routed to the resolver UI.
@@ -219,6 +228,34 @@ pub enum DesktopError {
     /// The destructive-only façade received a safe batch.
     #[error("the batch does not contain a destructive command")]
     NotDestructive,
+    /// Input capture or recording finalization failed.
+    #[error(transparent)]
+    Recording(#[from] RecordingError),
+}
+
+enum ActiveRecording {
+    Audio {
+        stream: CpalInputStream,
+        stop: Arc<AtomicBool>,
+        writer: JoinHandle<Result<RecordedAudio, RecordingError>>,
+        monitor: AudioCaptureMonitor,
+        start_sample: u64,
+        track: TrackId,
+    },
+    Midi {
+        _stream: MidiInputStream,
+        writer: MidiRecordingWriter,
+        monitor: MidiCaptureMonitor,
+        start_sample: u64,
+        track: TrackId,
+    },
+}
+
+#[derive(Default)]
+struct RecordingController {
+    status: RecordingStatus,
+    active: Option<ActiveRecording>,
+    take_number: u32,
 }
 
 /// Thin in-process façade shared by Tauri commands and headless integration tests.
@@ -230,6 +267,7 @@ pub struct DesktopFacade {
     app_version: String,
     load_notice: Option<String>,
     backend: Arc<Mutex<BackendStatusView>>,
+    recording: Arc<Mutex<RecordingController>>,
 }
 
 impl DesktopFacade {
@@ -249,6 +287,7 @@ impl DesktopFacade {
             app_version: app_version.into(),
             load_notice,
             backend,
+            recording: Arc::new(Mutex::new(RecordingController::default())),
         }
     }
 
@@ -269,6 +308,31 @@ impl DesktopFacade {
             .map_err(|_| DesktopError::StateLock)?
             .clone();
         let media_issues = self.media_issues_for(snapshot.project());
+        let recording = {
+            let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            let audio_monitor = match &controller.active {
+                Some(ActiveRecording::Audio { monitor, .. }) => Some(monitor.clone()),
+                _ => None,
+            };
+            let midi_monitor = match &controller.active {
+                Some(ActiveRecording::Midi { monitor, .. }) => Some(monitor.clone()),
+                _ => None,
+            };
+            match (audio_monitor, midi_monitor) {
+                (Some(monitor), _) => {
+                    controller.status.input_level = monitor.input_level();
+                    controller.status.preview_frames = monitor.captured_samples();
+                    controller.status.dropped_samples = monitor.dropped_samples();
+                }
+                (_, Some(monitor)) => {
+                    controller.status.received_note = monitor.received_note();
+                    controller.status.preview_frames = monitor.latest_sample();
+                    controller.status.dropped_samples = monitor.dropped_events();
+                }
+                (None, None) => {}
+            }
+            controller.status.clone()
+        };
         let tempo_bpm = overview
             .tempo_segments
             .first()
@@ -288,7 +352,322 @@ impl DesktopFacade {
             transport,
             backend,
             media_issues,
+            recording,
         })
+    }
+
+    /// Lists audio and MIDI input sources for track-header selectors.
+    pub fn recording_inputs(&self) -> Result<Vec<InputDeviceInfo>, DesktopError> {
+        let mut devices = CpalBackend::new()
+            .enumerate_input_devices()
+            .map_err(RecordingError::from)?;
+        devices.extend(
+            float_engine::enumerate_midi_inputs()?
+                .into_iter()
+                .map(|(id, name)| InputDeviceInfo {
+                    id,
+                    name,
+                    is_default: false,
+                }),
+        );
+        Ok(devices)
+    }
+
+    /// Changes transient arm/input/count-in state without creating Command history.
+    pub fn arm_recording(
+        &self,
+        track: Option<TrackId>,
+        input_source: Option<String>,
+        count_in_bars: u8,
+    ) -> Result<RecordingStatus, DesktopError> {
+        if count_in_bars > 2 {
+            return Err(
+                RecordingError::InvalidConfiguration("count-in must be 0, 1, or 2 bars").into(),
+            );
+        }
+        if let Some(id) = track {
+            let snapshot = self.service.snapshot()?;
+            let candidate = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .find(|item| item.id() == id)
+                .ok_or(RecordingError::InvalidConfiguration(
+                    "armed track does not exist",
+                ))?;
+            if !matches!(candidate.kind(), TrackKind::Audio | TrackKind::Midi) {
+                return Err(RecordingError::InvalidConfiguration(
+                    "only audio and MIDI tracks can be armed",
+                )
+                .into());
+            }
+        }
+        let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        if controller.active.is_some() {
+            return Err(RecordingError::InvalidConfiguration(
+                "cannot change arm state while recording",
+            )
+            .into());
+        }
+        controller.status.armed_track = track;
+        controller.status.input_source = input_source;
+        controller.status.count_in_bars = count_in_bars;
+        Ok(controller.status.clone())
+    }
+
+    /// Starts capture at the exact current transport sample.
+    pub fn start_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        let track = controller
+            .status
+            .armed_track
+            .ok_or(RecordingError::InvalidConfiguration(
+                "arm an audio or MIDI track first",
+            ))?;
+        let kind = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .find(|item| item.id() == track)
+            .map(float_core::Track::kind)
+            .ok_or(RecordingError::InvalidConfiguration(
+                "armed track does not exist",
+            ))?;
+        let start_sample = self.service.transport().position();
+        let signature = snapshot.project().meta().time_signature();
+        let count_in = float_engine::count_in_samples(
+            snapshot.project().meta().tempo_map(),
+            signature.numerator(),
+            signature.denominator(),
+            controller.status.count_in_bars,
+        );
+        if count_in != 0 {
+            let transport = self.service.transport();
+            transport.set_metronome_enabled(true);
+            transport.seek(start_sample.saturating_sub(count_in));
+            transport.play();
+        }
+        match kind {
+            TrackKind::Audio => {
+                let sample_rate = snapshot.project().meta().sample_rate();
+                let path = self
+                    .project_dir
+                    .join("media")
+                    .join(format!("recording-{}.tmp.wav", Uuid::new_v4()));
+                std::fs::create_dir_all(path.parent().ok_or(
+                    RecordingError::InvalidConfiguration("recording path has no parent"),
+                )?)
+                .map_err(|_| {
+                    RecordingError::InvalidConfiguration("could not create recording directory")
+                })?;
+                let (sink, mut writer) =
+                    AudioRecordingWriter::create(&path, sample_rate, 1, sample_rate as usize * 10)?;
+                let monitor = sink.monitor();
+                let mut backend = CpalBackend::new();
+                let request = InputStreamRequest {
+                    device_id: controller
+                        .status
+                        .input_source
+                        .clone()
+                        .filter(|id| !id.starts_with("midir:")),
+                    sample_rate,
+                    channels: 1,
+                    block_size: 256,
+                };
+                let stream = backend
+                    .open_input(request, sink.into_gated_callback(count_in))
+                    .map_err(RecordingError::from)?;
+                stream.start().map_err(RecordingError::from)?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker_stop = Arc::clone(&stop);
+                let worker = std::thread::Builder::new()
+                    .name("float-recording-writer".to_owned())
+                    .spawn(move || {
+                        while !worker_stop.load(Ordering::Acquire) {
+                            writer.drain()?;
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                        }
+                        writer.finish()
+                    })
+                    .map_err(|_| {
+                        RecordingError::InvalidConfiguration("could not start disk writer")
+                    })?;
+                controller.active = Some(ActiveRecording::Audio {
+                    stream,
+                    stop,
+                    writer: worker,
+                    monitor,
+                    start_sample,
+                    track,
+                });
+            }
+            TrackKind::Midi => {
+                let (sink, writer) = MidiRecordingWriter::create(65_536)?;
+                let monitor = sink.monitor();
+                let index = controller
+                    .status
+                    .input_source
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("midir:"))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let stream = float_engine::open_midi_input(
+                    index,
+                    snapshot.project().meta().sample_rate(),
+                    sink,
+                )?;
+                controller.active = Some(ActiveRecording::Midi {
+                    _stream: stream,
+                    writer,
+                    monitor,
+                    start_sample,
+                    track,
+                });
+            }
+            _ => {
+                return Err(RecordingError::InvalidConfiguration(
+                    "only audio and MIDI tracks can record",
+                )
+                .into());
+            }
+        }
+        controller.status.recording = true;
+        controller.status.preview_frames = 0;
+        Ok(controller.status.clone())
+    }
+
+    /// Stops capture and commits the resulting clip as one undoable Command batch.
+    pub fn stop_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        let active = {
+            let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            controller
+                .active
+                .take()
+                .ok_or(RecordingError::InvalidConfiguration(
+                    "recording is not active",
+                ))?
+        };
+        let snapshot = self.service.snapshot()?;
+        let take = {
+            let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            controller.take_number = controller.take_number.saturating_add(1);
+            controller.take_number
+        };
+        match active {
+            ActiveRecording::Audio {
+                mut stream,
+                stop,
+                writer,
+                monitor: _,
+                start_sample,
+                track,
+            } => {
+                stream.stop().map_err(RecordingError::from)?;
+                for event in stream.poll_events() {
+                    if let float_engine::BackendEvent::InputOverflow { dropped_samples } = event {
+                        self.recording
+                            .lock()
+                            .map_err(|_| DesktopError::StateLock)?
+                            .status
+                            .dropped_samples += dropped_samples;
+                    }
+                }
+                stop.store(true, Ordering::Release);
+                let recorded = writer
+                    .join()
+                    .map_err(|_| RecordingError::InvalidConfiguration("disk writer panicked"))??;
+                let importer = MediaImportService::new(
+                    &self.project_dir,
+                    snapshot.project().meta().sample_rate(),
+                );
+                let media_id = MediaId::from_uuid(Uuid::new_v4());
+                let clip_id = ClipId::from_uuid(Uuid::new_v4());
+                let imported = importer.import_wav(&recorded.path, media_id)?;
+                let len = i64::try_from(recorded.frames)
+                    .map_err(|_| RecordingError::InvalidConfiguration("recording is too long"))?;
+                let batch = Batch::new(
+                    format!("Record Audio {take}"),
+                    vec![
+                        Command::AddMediaAsset(AddMediaAsset {
+                            asset: imported.asset().clone(),
+                        }),
+                        Command::AddClip(AddClip {
+                            track,
+                            clip: clip_id,
+                            placement: ClipPlacement::Absolute {
+                                start: SampleTime::new(i64::try_from(start_sample).map_err(
+                                    |_| RecordingError::InvalidConfiguration("start is too large"),
+                                )?)
+                                .map_err(|_| {
+                                    RecordingError::InvalidConfiguration("invalid start")
+                                })?,
+                            },
+                            extent: ClipExtent::Samples { len },
+                            content: ClipContent::Audio(AudioClipContent::new(
+                                media_id,
+                                SampleTime::ZERO,
+                                len,
+                                StretchMode::None,
+                            )?),
+                        }),
+                    ],
+                );
+                self.service.apply_imported_media(
+                    imported,
+                    batch,
+                    user_context(PermissionLevel::ExecuteSafe, false),
+                )?;
+                let _ = std::fs::remove_file(recorded.path);
+            }
+            ActiveRecording::Midi {
+                _stream: _,
+                mut writer,
+                monitor: _,
+                start_sample,
+                track,
+            } => {
+                writer.drain();
+                let (events, dropped) = writer.finish();
+                let stop_offset = self
+                    .service
+                    .transport()
+                    .position()
+                    .saturating_sub(start_sample)
+                    .max(
+                        events
+                            .last()
+                            .map_or(1, |event| event.sample_offset.saturating_add(1)),
+                    );
+                let (placement, content) = float_engine::recorded_midi_content(
+                    &events,
+                    start_sample,
+                    stop_offset,
+                    snapshot.project().meta().tempo_map(),
+                )?;
+                let len = content.local_len;
+                let batch = Batch::new(
+                    format!("Record MIDI {take}"),
+                    vec![Command::AddClip(AddClip {
+                        track,
+                        clip: ClipId::from_uuid(Uuid::new_v4()),
+                        placement: ClipPlacement::Musical { start: placement },
+                        extent: ClipExtent::Musical { len },
+                        content: ClipContent::Midi(content),
+                    })],
+                );
+                self.service
+                    .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+                self.recording
+                    .lock()
+                    .map_err(|_| DesktopError::StateLock)?
+                    .status
+                    .dropped_samples += dropped;
+            }
+        }
+        let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        controller.status.recording = false;
+        Ok(controller.status.clone())
     }
 
     fn media_issues_for(&self, project: &float_core::Project) -> Vec<MediaIssueView> {

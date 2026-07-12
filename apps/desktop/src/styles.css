@@ -149,6 +149,9 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .transport > button:first-child,
 .transport > button:nth-child(2) { display: grid; width: 30px; height: 30px; place-items: center; padding: 0; border-radius: 50%; }
 .transport > button:first-child { color: #08100e; background: var(--mint); border-color: var(--mint); }
+.record-arm.active,.transport .recording.active { color:#fff; background:#b32635; border-color:#ef5262; box-shadow:0 0 9px #b32635; }
+.recording-preview,.recording-drop { color:#ff6977; font-weight:700; }
+.track-header-controls select { max-width:90px; font-size:9px; }
 .transport strong { font-size: 11px; }.transport span { font-size: 10px; }
 
 .intent-strip { display: grid; grid-template-columns: auto minmax(0,1fr) auto auto; align-items: center; gap: 10px; min-height: 48px; padding: 7px 16px; border-bottom: 1px solid var(--line); background: #151923; }

@@ -159,3 +159,23 @@ commands.allow = ["set_metronome"]
 identifier = "allow-export-audio"
 description = "Allows the main editor to export mixed-down or stemmed audio."
 commands.allow = ["export_audio"]
+
+[[permission]]
+identifier = "allow-recording-inputs"
+description = "Allows the editor to enumerate audio and MIDI recording inputs."
+commands.allow = ["recording_inputs"]
+
+[[permission]]
+identifier = "allow-arm-recording"
+description = "Allows the editor to change transient track arm, input, and count-in state."
+commands.allow = ["arm_recording"]
+
+[[permission]]
+identifier = "allow-start-recording"
+description = "Allows the editor to start capture on the armed track."
+commands.allow = ["start_recording"]
+
+[[permission]]
+identifier = "allow-stop-recording"
+description = "Allows the editor to stop capture and commit its Command batch."
+commands.allow = ["stop_recording"]

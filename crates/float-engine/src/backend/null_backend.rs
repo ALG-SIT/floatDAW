@@ -1,8 +1,10 @@
 //! Deterministic manual backend for CI and offline rendering.
 
 use super::{
-    AudioBackendAdapter, AudioError, AudioOutputStream, AudioSampleFormat, BackendCapabilities,
-    BackendEvent, CapabilitySupport, DeviceInfo, RtCallback, StreamRequest, SupportedBufferSize,
+    AudioBackendAdapter, AudioError, AudioInputAdapter, AudioInputStream, AudioOutputStream,
+    AudioSampleFormat, BackendCapabilities, BackendEvent, CapabilitySupport, DeviceInfo,
+    InputDeviceInfo, InputStreamRequest, RtCallback, RtInputCallback, StreamRequest,
+    SupportedBufferSize,
 };
 use crate::CallbackTimingProbe;
 
@@ -30,6 +32,68 @@ pub struct NullOutputStream {
     callback: RtCallback,
     timing: CallbackTimingProbe,
     last_timing_sample_count: usize,
+}
+
+/// Deterministic synthetic input handle driven by tests or offline hosts.
+pub struct NullInputStream {
+    request: InputStreamRequest,
+    callback: RtInputCallback,
+}
+
+impl NullInputStream {
+    /// Injects one correctly sized interleaved input block.
+    pub fn inject(&mut self, input: &[f32]) -> Result<(), AudioError> {
+        let expected = self.request.block_size as usize * usize::from(self.request.channels);
+        if input.len() != expected {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                format!(
+                    "NullBackend expected {expected} input samples, got {}",
+                    input.len()
+                ),
+            ));
+        }
+        (self.callback)(input);
+        Ok(())
+    }
+}
+
+impl AudioInputStream for NullInputStream {
+    fn start(&self) -> Result<(), AudioError> {
+        Ok(())
+    }
+    fn stop(&self) -> Result<(), AudioError> {
+        Ok(())
+    }
+    fn poll_events(&mut self) -> Vec<BackendEvent> {
+        Vec::new()
+    }
+}
+
+impl AudioInputAdapter for NullBackend {
+    type InputStream = NullInputStream;
+
+    fn enumerate_input_devices(&mut self) -> Result<Vec<InputDeviceInfo>, AudioError> {
+        Ok(vec![InputDeviceInfo {
+            id: "null-synthetic".to_owned(),
+            name: "Synthetic input".to_owned(),
+            is_default: true,
+        }])
+    }
+
+    fn open_input(
+        &mut self,
+        request: InputStreamRequest,
+        callback: RtInputCallback,
+    ) -> Result<Self::InputStream, AudioError> {
+        if request.channels == 0 || request.block_size == 0 || request.sample_rate == 0 {
+            return Err(AudioError::new(
+                super::AudioErrorKind::UnsupportedConfiguration,
+                "input sample rate, channels, and block size must be non-zero",
+            ));
+        }
+        Ok(NullInputStream { request, callback })
+    }
 }
 
 impl NullOutputStream {

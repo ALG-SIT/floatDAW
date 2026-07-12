@@ -192,6 +192,23 @@ export interface TransportView {
   metronome_volume: number;
 }
 
+export interface InputDeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface RecordingStatus {
+  recording: boolean;
+  armed_track: string | null;
+  input_source: string | null;
+  input_level: number;
+  received_note: number | null;
+  preview_frames: number;
+  dropped_samples: number;
+  count_in_bars: number;
+}
+
 export interface SrModeView {
   is_resampled: boolean;
   device_sr: number;
@@ -248,6 +265,7 @@ export interface DesktopState {
   transport: TransportView;
   backend: BackendStatus;
   media_issues: MediaIssue[];
+  recording: RecordingStatus;
 }
 
 export interface Draft {
