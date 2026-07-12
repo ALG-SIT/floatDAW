@@ -51,6 +51,9 @@ pub enum ProjectError {
     /// Two creative intents had the same identifier.
     #[error("duplicate creative intent id {0:?}")]
     DuplicateCreativeIntentId(CreativeIntentId),
+    /// Two markers had the same identifier.
+    #[error("duplicate marker id {0:?}")]
+    DuplicateMarkerId(MarkerId),
     /// A creative intent referenced a missing track.
     #[error("creative intent references missing track {0:?}")]
     MissingIntentTrack(TrackId),
@@ -88,6 +91,44 @@ pub enum ProjectError {
     /// A nested time invariant failed.
     #[error(transparent)]
     Time(#[from] TimeModelError),
+}
+
+/// stable opaque identifier for a marker.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(transparent)]
+pub struct MarkerId(uuid::Uuid);
+
+impl MarkerId {
+    /// Creates an ID from an already allocated UUID.
+    pub const fn from_uuid(value: uuid::Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> uuid::Uuid {
+        self.0
+    }
+}
+
+/// Project-level marker entity.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Marker {
+    /// Stable marker identifier.
+    pub id: MarkerId,
+    /// User-visible name.
+    pub name: String,
+    /// Timeline position with timebase support.
+    pub position: ClipPlacement,
 }
 
 /// v3 §3.1: stable opaque project identifier.
@@ -1136,6 +1177,7 @@ pub struct Project {
     tracks: Arc<Vec<Track>>,
     mixer: Arc<MixerState>,
     pool: Arc<Vec<MediaAsset>>,
+    markers: Arc<Vec<Marker>>,
     creative_intents: Arc<Vec<CreativeIntent>>,
 }
 
@@ -1147,7 +1189,7 @@ impl Project {
         mixer: MixerState,
         pool: Vec<MediaAsset>,
     ) -> Result<Self, ProjectError> {
-        Self::with_creative_intents(meta, tracks, mixer, pool, Vec::new())
+        Self::with_markers_and_creative_intents(meta, tracks, mixer, pool, Vec::new(), Vec::new())
     }
 
     /// Creates and validates a project snapshot with persisted creative intents.
@@ -1158,11 +1200,31 @@ impl Project {
         pool: Vec<MediaAsset>,
         creative_intents: Vec<CreativeIntent>,
     ) -> Result<Self, ProjectError> {
+        Self::with_markers_and_creative_intents(
+            meta,
+            tracks,
+            mixer,
+            pool,
+            Vec::new(),
+            creative_intents,
+        )
+    }
+
+    /// Creates and validates a project snapshot with persisted markers and creative intents.
+    pub fn with_markers_and_creative_intents(
+        meta: ProjectMeta,
+        tracks: Vec<Track>,
+        mixer: MixerState,
+        pool: Vec<MediaAsset>,
+        markers: Vec<Marker>,
+        creative_intents: Vec<CreativeIntent>,
+    ) -> Result<Self, ProjectError> {
         let project = Self {
             meta: Arc::new(meta),
             tracks: Arc::new(tracks),
             mixer: Arc::new(mixer),
             pool: Arc::new(pool),
+            markers: Arc::new(markers),
             creative_intents: Arc::new(creative_intents),
         };
         project.validate()?;
@@ -1192,6 +1254,11 @@ impl Project {
     /// Returns persisted creative intents.
     pub fn creative_intents(&self) -> &[CreativeIntent] {
         &self.creative_intents
+    }
+
+    /// Returns project-level markers.
+    pub fn markers(&self) -> &[Marker] {
+        &self.markers
     }
 
     /// Finds one track by stable identifier.
@@ -1303,6 +1370,14 @@ impl Project {
                 }
             }
         }
+        for (index, marker) in self.markers.iter().enumerate() {
+            if self.markers[..index]
+                .iter()
+                .any(|other| other.id == marker.id)
+            {
+                return Err(ProjectError::DuplicateMarkerId(marker.id));
+            }
+        }
         Ok(())
     }
 
@@ -1316,6 +1391,10 @@ impl Project {
 
     pub(crate) fn pool_mut(&mut self) -> &mut Vec<MediaAsset> {
         Arc::make_mut(&mut self.pool)
+    }
+
+    pub(crate) fn markers_mut(&mut self) -> &mut Vec<Marker> {
+        Arc::make_mut(&mut self.markers)
     }
 
     pub(crate) fn creative_intents_mut(&mut self) -> &mut Vec<CreativeIntent> {

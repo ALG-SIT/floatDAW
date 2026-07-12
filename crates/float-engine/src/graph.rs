@@ -464,12 +464,16 @@ impl GraphCompiler {
                             gain_bits: AtomicU32::new(db_to_gain(clip.gain.get()).to_bits()),
                             fade_in,
                             fade_out,
+                            muted: std::sync::atomic::AtomicBool::new(clip.muted),
+                            reversed: std::sync::atomic::AtomicBool::new(clip.reversed),
                         });
                     }
                     float_core::ClipContent::Midi(midi) => {
                         compile_midi_notes(
+                            clip.id,
                             clip.placement,
                             midi,
+                            clip.muted,
                             project.meta().tempo_map(),
                             &mut midi_notes,
                         )?;
@@ -604,6 +608,15 @@ impl CompiledGraph {
                 compiled_clip
                     .gain_bits
                     .store(db_to_gain(clip.gain.get()).to_bits(), Ordering::Release);
+                compiled_clip.muted.store(clip.muted, Ordering::Release);
+                compiled_clip
+                    .reversed
+                    .store(clip.reversed, Ordering::Release);
+            }
+            for compiled_note in &compiled.midi_notes {
+                if let Some(clip) = track.clips().iter().find(|c| c.id == compiled_note.clip_id) {
+                    compiled_note.muted.store(clip.muted, Ordering::Release);
+                }
             }
             for effect in track.chain() {
                 let Some(processor) = compiled
@@ -1438,14 +1451,30 @@ struct CompiledClip {
     gain_bits: AtomicU32,
     fade_in: Option<CompiledFade>,
     fade_out: Option<CompiledFade>,
+    muted: std::sync::atomic::AtomicBool,
+    reversed: std::sync::atomic::AtomicBool,
 }
 
-#[derive(Clone, Copy)]
 struct CompiledMidiNote {
+    clip_id: float_core::ClipId,
     start_sample: i64,
     end_sample: i64,
     key: u8,
     velocity: u8,
+    muted: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for CompiledMidiNote {
+    fn clone(&self) -> Self {
+        Self {
+            clip_id: self.clip_id,
+            start_sample: self.start_sample,
+            end_sample: self.end_sample,
+            key: self.key,
+            velocity: self.velocity,
+            muted: std::sync::atomic::AtomicBool::new(self.muted.load(Ordering::Acquire)),
+        }
+    }
 }
 
 impl CompiledMidiNote {
@@ -1456,6 +1485,9 @@ impl CompiledMidiNote {
         left: &mut f32,
         right: &mut f32,
     ) {
+        if self.muted.load(Ordering::Acquire) {
+            return;
+        }
         if timeline_sample < self.start_sample || timeline_sample >= self.end_sample {
             return;
         }
@@ -1475,12 +1507,18 @@ impl CompiledMidiNote {
 
 impl CompiledClip {
     fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
+        if self.muted.load(Ordering::Acquire) {
+            return;
+        }
         let relative = timeline_sample.saturating_sub(self.timeline_start);
-        let Ok(relative) = usize::try_from(relative) else {
+        let Ok(mut relative) = usize::try_from(relative) else {
             return;
         };
         if relative >= self.timeline_len || relative >= self.source_len {
             return;
+        }
+        if self.reversed.load(Ordering::Acquire) {
+            relative = self.timeline_len.saturating_sub(1).saturating_sub(relative);
         }
         let Some(source_frame) = self.source_start.checked_add(relative) else {
             return;
@@ -1561,8 +1599,10 @@ fn resolve_extent_samples(
 }
 
 fn compile_midi_notes(
+    clip_id: float_core::ClipId,
     placement: ClipPlacement,
     midi: &float_core::MidiClipContent,
+    muted: bool,
     tempo_map: &float_core::TempoMap,
     out: &mut Vec<CompiledMidiNote>,
 ) -> Result<(), GraphCompileError> {
@@ -1589,10 +1629,12 @@ fn compile_midi_notes(
         let end_sample = tempo_map.beat_to_sample(end_tick).get();
         if end_sample > start_sample {
             out.push(CompiledMidiNote {
+                clip_id,
                 start_sample,
                 end_sample,
                 key: note.key,
                 velocity: note.velocity,
+                muted: std::sync::atomic::AtomicBool::new(muted),
             });
         }
     }

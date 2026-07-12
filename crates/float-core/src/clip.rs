@@ -422,6 +422,15 @@ pub struct Clip {
     pub fades: ClipFades,
     /// Clip gain in decibels.
     pub gain: Db,
+    /// Whether the clip is muted.
+    #[serde(default)]
+    pub muted: bool,
+    /// Optional color code in #RRGGBB format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Whether the audio playback is reversed.
+    #[serde(default)]
+    pub reversed: bool,
 }
 
 impl Clip {
@@ -441,6 +450,9 @@ impl Clip {
             content,
             fades,
             gain,
+            muted: false,
+            color: None,
+            reversed: false,
         };
         clip.validate()?;
         Ok(clip)

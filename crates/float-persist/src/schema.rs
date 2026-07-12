@@ -1,9 +1,9 @@
 //! v3 §8.1 stable project JSON envelope and validated reconstruction.
 
 use float_core::{
-    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, MediaAsset, MixerState, Pan, Project,
-    ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute, TempoMap, TimeSignature,
-    Track, TrackId, TrackKind, TrackMixState,
+    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, Marker, MediaAsset, MixerState, Pan,
+    Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute, TempoMap,
+    TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -49,6 +49,8 @@ pub struct ProjectEnvelope {
     mixer: MixerEnvelope,
     pool: Vec<MediaAsset>,
     #[serde(default)]
+    markers: Vec<Marker>,
+    #[serde(default)]
     creative_intents: Vec<CreativeIntent>,
     project_revision: u64,
 }
@@ -88,6 +90,7 @@ impl ProjectEnvelope {
                 sends: project.mixer().sends().to_vec(),
             },
             pool: project.pool().to_vec(),
+            markers: project.markers().to_vec(),
             creative_intents: project.creative_intents().to_vec(),
             project_revision: revision.get(),
         })
@@ -136,11 +139,12 @@ impl ProjectEnvelope {
             .into_iter()
             .map(TrackEnvelope::into_track)
             .collect();
-        let project = Project::with_creative_intents(
+        let project = Project::with_markers_and_creative_intents(
             meta,
             tracks,
             MixerState::with_sends(self.mixer.master_track, self.mixer.sends),
             self.pool,
+            self.markers,
             self.creative_intents,
         )?;
 

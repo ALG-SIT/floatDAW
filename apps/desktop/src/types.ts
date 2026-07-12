@@ -93,6 +93,9 @@ export interface ClipDetail {
   content: ClipContent;
   fades: ClipFades;
   gain_db: number;
+  muted?: boolean;
+  color?: string | null;
+  reversed?: boolean;
 }
 
 // --- Track and project ---
@@ -209,6 +212,12 @@ export interface MediaIssue {
   storage_mode: MediaStorageMode;
 }
 
+export interface MarkerDetail {
+  id: string;
+  name: string;
+  position: ClipPlacement;
+}
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
@@ -216,6 +225,7 @@ export interface DesktopState {
   sample_rate: number;
   tempo_bpm: number;
   tracks: TrackDetail[];
+  markers: MarkerDetail[];
   history: HistoryEntry[];
   can_undo: boolean;
   can_redo: boolean;
@@ -437,6 +447,65 @@ export type Command =
   | {
       kind: "add_automation_point";
       payload: { target: string; at: ClipPlacement; value: number };
+    }
+  | {
+      kind: "duplicate_clip";
+      payload: {
+        source_clip_id: string;
+        new_clip_id: string;
+        target_track_id: string;
+        at: ClipPlacement;
+      };
+    }
+  | {
+      kind: "set_clip_muted";
+      payload: { clip_id: string; muted: boolean };
+    }
+  | {
+      kind: "set_clip_color";
+      payload: { clip_id: string; color: string | null };
+    }
+  | {
+      kind: "add_marker";
+      payload: { marker_id: string; name: string; position: ClipPlacement };
+    }
+  | {
+      kind: "move_marker";
+      payload: { marker_id: string; position: ClipPlacement };
+    }
+  | {
+      kind: "rename_marker";
+      payload: { marker_id: string; name: string };
+    }
+  | {
+      kind: "delete_marker";
+      payload: { marker_id: string };
+    }
+  | {
+      kind: "quantize_notes";
+      payload: { clip_id: string; note_ids: MidiNote[]; grid: number; strength: number };
+    }
+  | {
+      kind: "transpose_notes";
+      payload: { clip_id: string; note_ids: MidiNote[]; semitones: number };
+    }
+  | {
+      kind: "humanize_notes";
+      payload: {
+        clip_id: string;
+        note_ids: MidiNote[];
+        timing_range: number;
+        velocity_range: number;
+        seed: number;
+      };
+    }
+  | {
+      kind: "legato_notes";
+      payload: { clip_id: string; note_ids: MidiNote[] };
+    }
+  | {
+      kind: "set_clip_reversed";
+      payload: { clip_id: string; reversed: boolean };
     };
 
 export type DurationValue =

@@ -22,7 +22,7 @@ describe("Timeline split rendering", () => {
       clips: [clip("left", 0, 500), clip("right", 500, 500)],
     };
     const html = renderToString(<Timeline
-      tracks={[track]} sampleRate={48_000} tempoBpm={120} revision={2}
+      tracks={[track]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={2}
       playheadSample={500} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
       snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
       onApplyBatch={() => {}} onApplyInternalBatch={() => {}}

@@ -13,6 +13,10 @@ import {
   makeMoveNoteCommand,
   makeResizeNoteCommand,
   makeSetNoteVelocityCommand,
+  makeQuantizeNotesCommand,
+  makeTransposeNotesCommand,
+  makeHumanizeNotesCommand,
+  makeLegatoNotesCommand,
   metadataForEffect,
   PluginHealthIndicator,
   proposalBranchKey,
@@ -259,6 +263,26 @@ describe("piano roll command helpers", () => {
     expect(makeSetNoteVelocityCommand(clip, note, 80).commands[0]).toEqual({
       kind: "set_note_velocity",
       payload: { clip, from: [note], velocity: 80 },
+    });
+  });
+
+  it("creates MIDI batch operations for the new commands", () => {
+    const notes = [note];
+    expect(makeQuantizeNotesCommand(clip, notes, 480_000, 1.0).commands[0]).toEqual({
+      kind: "quantize_notes",
+      payload: { clip_id: clip, note_ids: notes, grid: 480_000, strength: 1.0 },
+    });
+    expect(makeTransposeNotesCommand(clip, notes, 12).commands[0]).toEqual({
+      kind: "transpose_notes",
+      payload: { clip_id: clip, note_ids: notes, semitones: 12 },
+    });
+    expect(makeHumanizeNotesCommand(clip, notes, 10_000, 5, 42).commands[0]).toEqual({
+      kind: "humanize_notes",
+      payload: { clip_id: clip, note_ids: notes, timing_range: 10_000, velocity_range: 5, seed: 42 },
+    });
+    expect(makeLegatoNotesCommand(clip, notes).commands[0]).toEqual({
+      kind: "legato_notes",
+      payload: { clip_id: clip, note_ids: notes },
     });
   });
 });

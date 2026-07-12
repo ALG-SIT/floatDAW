@@ -11,9 +11,10 @@ use crate::{
     AutomationLane, AutomationLaneId, AutomationLaneState, AutomationPoint, AutomationTarget,
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
     ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue, EffectInstance, Fade,
-    InstanceId, IntentScope, IntentStatement, MediaAsset, MediaId, MidiClipContent, Note, Pan,
-    PluginBackendKind, PluginId, PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef,
-    TimeBase, TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
+    InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
+    MidiClipContent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
+    ProjectError, SendRoute, StateBlobRef, TimeBase, TimeModelError, Track, TrackId, TrackKind,
+    set_clip_timebase, track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -118,6 +119,15 @@ pub enum CommandError {
     /// A project revision could not be incremented.
     #[error("project revision overflow")]
     RevisionOverflow,
+    /// A referenced marker did not exist.
+    #[error("marker {0:?} was not found")]
+    MarkerNotFound(MarkerId),
+    /// A marker identifier was already present.
+    #[error("marker {0:?} already exists")]
+    DuplicateMarker(MarkerId),
+    /// An invalid color code was provided.
+    #[error("invalid color: {0}")]
+    InvalidColor(String),
     /// No committed operation was available to undo.
     #[error("there is no operation to undo")]
     NothingToUndo,
@@ -247,6 +257,30 @@ pub enum CommandKind {
     SetCreativeIntent,
     /// Update a creative intent's semantic vector reference.
     SetCreativeIntentVector,
+    /// Duplicate a clip.
+    DuplicateClip,
+    /// Set a clip muted.
+    SetClipMuted,
+    /// Set a clip color.
+    SetClipColor,
+    /// Add a marker.
+    AddMarker,
+    /// Move a marker.
+    MoveMarker,
+    /// Rename a marker.
+    RenameMarker,
+    /// Delete a marker.
+    DeleteMarker,
+    /// Quantize MIDI notes in a clip.
+    QuantizeNotes,
+    /// Transpose MIDI notes in a clip.
+    TransposeNotes,
+    /// Humanize MIDI notes in a clip.
+    HumanizeNotes,
+    /// Legato MIDI notes in a clip.
+    LegatoNotes,
+    /// Set a clip reversed.
+    SetClipReversed,
 }
 
 /// v3 §3.3: complete command-kind catalog for capability enumeration.
@@ -284,6 +318,18 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::RemoveSend,
     CommandKind::SetCreativeIntent,
     CommandKind::SetCreativeIntentVector,
+    CommandKind::DuplicateClip,
+    CommandKind::SetClipMuted,
+    CommandKind::SetClipColor,
+    CommandKind::AddMarker,
+    CommandKind::MoveMarker,
+    CommandKind::RenameMarker,
+    CommandKind::DeleteMarker,
+    CommandKind::QuantizeNotes,
+    CommandKind::TransposeNotes,
+    CommandKind::HumanizeNotes,
+    CommandKind::LegatoNotes,
+    CommandKind::SetClipReversed,
 ];
 
 /// v3 §3.3: whether a command may be exposed or applied.
@@ -347,6 +393,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
     let permission_class = match kind {
         CommandKind::DeleteTrack
         | CommandKind::DeleteClip
+        | CommandKind::DeleteMarker
         | CommandKind::ReplacePluginChain
         | CommandKind::ClearAutomation
         | CommandKind::RemoveSend => PermissionClass::Destructive,
@@ -717,6 +764,130 @@ pub struct SetCreativeIntentVector {
     pub vector: Option<StateBlobRef>,
 }
 
+/// Duplicate a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DuplicateClip {
+    /// ID of the clip to duplicate.
+    pub source_clip_id: ClipId,
+    /// ID of the new duplicated clip.
+    pub new_clip_id: ClipId,
+    /// Track to place the new clip on.
+    pub target_track_id: TrackId,
+    /// Position to place the new clip.
+    pub at: ClipPlacement,
+}
+
+/// Set clip muted attribute.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipMuted {
+    /// ID of the clip to mute/unmute.
+    pub clip_id: ClipId,
+    /// Whether the clip should be muted.
+    pub muted: bool,
+}
+
+/// Set clip color attribute.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipColor {
+    /// ID of the clip.
+    pub clip_id: ClipId,
+    /// Optional color code.
+    pub color: Option<String>,
+}
+
+/// Add a marker to the project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AddMarker {
+    /// Unique ID of the marker.
+    pub marker_id: MarkerId,
+    /// Display name of the marker.
+    pub name: String,
+    /// Timeline position of the marker.
+    pub position: ClipPlacement,
+}
+
+/// Move an existing marker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveMarker {
+    /// ID of the marker to move.
+    pub marker_id: MarkerId,
+    /// New timeline position of the marker.
+    pub position: ClipPlacement,
+}
+
+/// Rename an existing marker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RenameMarker {
+    /// ID of the marker to rename.
+    pub marker_id: MarkerId,
+    /// New display name of the marker.
+    pub name: String,
+}
+
+/// Delete a marker from the project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteMarker {
+    /// ID of the marker to delete.
+    pub marker_id: MarkerId,
+}
+
+/// Quantize MIDI notes in a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct QuantizeNotes {
+    /// Clip ID containing the notes.
+    pub clip_id: ClipId,
+    /// List of notes to quantize.
+    pub note_ids: Vec<Note>,
+    /// Grid tick resolution.
+    pub grid: BeatTick,
+    /// Strength of quantization between 0.0 and 1.0.
+    pub strength: f32,
+}
+
+/// Transpose MIDI notes in a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TransposeNotes {
+    /// Clip ID containing the notes.
+    pub clip_id: ClipId,
+    /// List of notes to transpose.
+    pub note_ids: Vec<Note>,
+    /// Number of semitones to shift.
+    pub semitones: i32,
+}
+
+/// Humanize MIDI notes in a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HumanizeNotes {
+    /// Clip ID containing the notes.
+    pub clip_id: ClipId,
+    /// List of notes to humanize.
+    pub note_ids: Vec<Note>,
+    /// Timing deviation range.
+    pub timing_range: f32,
+    /// Velocity deviation range.
+    pub velocity_range: f32,
+    /// Random seed.
+    pub seed: u64,
+}
+
+/// Apply legato to MIDI notes in a clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LegatoNotes {
+    /// Clip ID containing the notes.
+    pub clip_id: ClipId,
+    /// List of notes to legato.
+    pub note_ids: Vec<Note>,
+}
+
+/// Set clip reversed attribute.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipReversed {
+    /// ID of the clip to reverse.
+    pub clip_id: ClipId,
+    /// Whether the clip should be reversed.
+    pub reversed: bool,
+}
+
 /// v3 §3.2: the shared human/AI editing language.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -785,8 +956,32 @@ pub enum Command {
     RemoveSend(RemoveSend),
     /// Add or update a creative intent.
     SetCreativeIntent(SetCreativeIntent),
-    /// Update a creative intent vector reference.
+    /// Update a creative intent's semantic vector reference.
     SetCreativeIntentVector(SetCreativeIntentVector),
+    /// Duplicate a clip.
+    DuplicateClip(DuplicateClip),
+    /// Set a clip muted.
+    SetClipMuted(SetClipMuted),
+    /// Set a clip color.
+    SetClipColor(SetClipColor),
+    /// Add a marker.
+    AddMarker(AddMarker),
+    /// Move a marker.
+    MoveMarker(MoveMarker),
+    /// Rename a marker.
+    RenameMarker(RenameMarker),
+    /// Delete a marker.
+    DeleteMarker(DeleteMarker),
+    /// Quantize MIDI notes in a clip.
+    QuantizeNotes(QuantizeNotes),
+    /// Transpose MIDI notes in a clip.
+    TransposeNotes(TransposeNotes),
+    /// Humanize MIDI notes in a clip.
+    HumanizeNotes(HumanizeNotes),
+    /// Legato MIDI notes in a clip.
+    LegatoNotes(LegatoNotes),
+    /// Set a clip reversed.
+    SetClipReversed(SetClipReversed),
 }
 
 #[allow(dead_code)]
@@ -826,6 +1021,18 @@ enum PublishedCommandSchema {
     RemoveSend(RemoveSend),
     SetCreativeIntent(SetCreativeIntent),
     SetCreativeIntentVector(SetCreativeIntentVector),
+    DuplicateClip(DuplicateClip),
+    SetClipMuted(SetClipMuted),
+    SetClipColor(SetClipColor),
+    AddMarker(AddMarker),
+    MoveMarker(MoveMarker),
+    RenameMarker(RenameMarker),
+    DeleteMarker(DeleteMarker),
+    QuantizeNotes(QuantizeNotes),
+    TransposeNotes(TransposeNotes),
+    HumanizeNotes(HumanizeNotes),
+    LegatoNotes(LegatoNotes),
+    SetClipReversed(SetClipReversed),
 }
 
 impl JsonSchema for Command {
@@ -880,6 +1087,8 @@ pub enum DiffTarget {
     Effect(InstanceId),
     /// One creative intent.
     CreativeIntent(CreativeIntentId),
+    /// One marker.
+    Marker(MarkerId),
 }
 
 /// v3 §3.2: structured edit operation.
@@ -941,6 +1150,8 @@ pub enum DiffValue {
     EffectParam(f64),
     /// Full creative-intent state.
     CreativeIntent(CreativeIntent),
+    /// One marker.
+    Marker(Marker),
 }
 
 /// v3 §3.2 / v3.3 §2: one structured target operation and before/after pair.
@@ -1114,6 +1325,18 @@ impl_command!(
     SetCreativeIntentVector,
     SetCreativeIntentVector
 );
+impl_command!(DuplicateClip, DuplicateClip, DuplicateClip);
+impl_command!(SetClipMuted, SetClipMuted, SetClipMuted);
+impl_command!(SetClipColor, SetClipColor, SetClipColor);
+impl_command!(AddMarker, AddMarker, AddMarker);
+impl_command!(MoveMarker, MoveMarker, MoveMarker);
+impl_command!(RenameMarker, RenameMarker, RenameMarker);
+impl_command!(DeleteMarker, DeleteMarker, DeleteMarker);
+impl_command!(QuantizeNotes, QuantizeNotes, QuantizeNotes);
+impl_command!(TransposeNotes, TransposeNotes, TransposeNotes);
+impl_command!(HumanizeNotes, HumanizeNotes, HumanizeNotes);
+impl_command!(LegatoNotes, LegatoNotes, LegatoNotes);
+impl_command!(SetClipReversed, SetClipReversed, SetClipReversed);
 
 pub(crate) fn ensure_available(command: &Command, proposing: bool) -> Result<(), CommandError> {
     let capability = command_capability(command.kind());
@@ -1143,6 +1366,25 @@ pub(crate) fn validate_batch_structure(batch: &Batch) -> Result<(), CommandError
         validate_command_structure(command)?;
     }
     Ok(())
+}
+
+struct SimpleRng {
+    state: u64,
+}
+
+impl SimpleRng {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.state as f64) / (u64::MAX as f64)
+    }
+
+    fn next_bilateral(&mut self) -> f64 {
+        self.next_f64() * 2.0 - 1.0
+    }
 }
 
 pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<(), CommandError> {
@@ -1451,6 +1693,124 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .ok_or(CommandError::CreativeIntentNotFound(command.intent))?
                 .set_vector(command.vector.clone());
         }
+        Command::DuplicateClip(command) => {
+            let (_, source_clip) = project
+                .clip(command.source_clip_id)
+                .ok_or(CommandError::ClipNotFound(command.source_clip_id))?;
+            let mut new_clip = source_clip.clone();
+            new_clip.id = command.new_clip_id;
+            new_clip.placement = command.at;
+            project
+                .track_mut(command.target_track_id)
+                .ok_or(CommandError::TrackNotFound(command.target_track_id))?
+                .clips_mut()
+                .push(new_clip);
+        }
+        Command::SetClipMuted(command) => {
+            let (_, clip) = project
+                .clip_mut(command.clip_id)
+                .ok_or(CommandError::ClipNotFound(command.clip_id))?;
+            clip.muted = command.muted;
+        }
+        Command::SetClipColor(command) => {
+            let (_, clip) = project
+                .clip_mut(command.clip_id)
+                .ok_or(CommandError::ClipNotFound(command.clip_id))?;
+            clip.color = command.color.clone();
+        }
+        Command::AddMarker(command) => {
+            let marker = Marker {
+                id: command.marker_id,
+                name: command.name.clone(),
+                position: command.position,
+            };
+            project.markers_mut().push(marker);
+        }
+        Command::MoveMarker(command) => {
+            let marker = project
+                .markers_mut()
+                .iter_mut()
+                .find(|m| m.id == command.marker_id)
+                .ok_or(CommandError::MarkerNotFound(command.marker_id))?;
+            marker.position = command.position;
+        }
+        Command::RenameMarker(command) => {
+            let marker = project
+                .markers_mut()
+                .iter_mut()
+                .find(|m| m.id == command.marker_id)
+                .ok_or(CommandError::MarkerNotFound(command.marker_id))?;
+            marker.name = command.name.clone();
+        }
+        Command::DeleteMarker(command) => {
+            let index = project
+                .markers()
+                .iter()
+                .position(|m| m.id == command.marker_id)
+                .ok_or(CommandError::MarkerNotFound(command.marker_id))?;
+            project.markers_mut().remove(index);
+        }
+        Command::QuantizeNotes(command) => {
+            let grid = command.grid;
+            let strength = command.strength as f64;
+            replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
+                let start_val = note.start.get() as f64;
+                let grid_val = grid.get() as f64;
+                let target = (start_val / grid_val).round() * grid_val;
+                let diff = target - start_val;
+                let new_start = (start_val + diff * strength).round() as i64;
+                note.start = BeatTick::new(new_start.max(0)).ok()?;
+                Some(note)
+            })?;
+        }
+        Command::TransposeNotes(command) => {
+            let semitones = command.semitones;
+            replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
+                note.key = (note.key as i32 + semitones).clamp(0, 127) as u8;
+                Some(note)
+            })?;
+        }
+        Command::HumanizeNotes(command) => {
+            let mut rng = SimpleRng::new(command.seed);
+            let timing_range = command.timing_range as f64;
+            let velocity_range = command.velocity_range as f64;
+            replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
+                let timing_offset = (rng.next_bilateral() * timing_range).round() as i64;
+                let new_start = (note.start.get() + timing_offset).max(0);
+                note.start = BeatTick::new(new_start).ok()?;
+
+                let velocity_offset = (rng.next_bilateral() * velocity_range).round() as i32;
+                note.velocity = (note.velocity as i32 + velocity_offset).clamp(1, 127) as u8;
+                Some(note)
+            })?;
+        }
+        Command::LegatoNotes(command) => {
+            let midi = midi_content(project, command.clip_id)?.clone();
+            replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
+                let mut next_start = None;
+                for other in &midi.notes {
+                    if other.key == note.key
+                        && other.start > note.start
+                        && (next_start.is_none() || other.start < next_start.unwrap())
+                    {
+                        next_start = Some(other.start);
+                    }
+                }
+                if let Some(next) = next_start {
+                    let new_len = next.get() - note.start.get();
+                    if new_len > 0 {
+                        note.len = BeatTick::new(new_len).ok()?;
+                    }
+                }
+                Some(note)
+            })?;
+        }
+        Command::SetClipReversed(command) => {
+            let (_, clip) = project
+                .clip_mut(command.clip_id)
+                .ok_or(CommandError::ClipNotFound(command.clip_id))?;
+            clip.reversed = command.reversed;
+        }
     }
     project.validate()?;
     Ok(())
@@ -1585,6 +1945,60 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             validate_intent_scope_structure(&command.scope)?;
         }
         Command::SetCreativeIntentVector(_) => {}
+        Command::DuplicateClip(_) => {}
+        Command::SetClipMuted(_) => {}
+        Command::SetClipColor(command) => {
+            if let Some(color) = &command.color
+                && (color.len() != 7
+                    || !color.starts_with('#')
+                    || !color[1..].chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                return Err(CommandError::InvalidColor(color.clone()));
+            }
+        }
+        Command::AddMarker(command) => {
+            require_non_empty("marker name", &command.name)?;
+        }
+        Command::MoveMarker(_) => {}
+        Command::RenameMarker(command) => {
+            require_non_empty("marker name", &command.name)?;
+        }
+        Command::DeleteMarker(_) => {}
+        Command::QuantizeNotes(command) => {
+            validate_notes(&command.note_ids)?;
+            command.grid.validate()?;
+            if !command.strength.is_finite() || command.strength < 0.0 || command.strength > 1.0 {
+                return Err(ClipModelError::NonFiniteValue {
+                    field: "quantize strength",
+                    value: command.strength as f64,
+                }
+                .into());
+            }
+        }
+        Command::TransposeNotes(command) => {
+            validate_notes(&command.note_ids)?;
+        }
+        Command::HumanizeNotes(command) => {
+            validate_notes(&command.note_ids)?;
+            if !command.timing_range.is_finite() || command.timing_range < 0.0 {
+                return Err(ClipModelError::NonFiniteValue {
+                    field: "timing range",
+                    value: command.timing_range as f64,
+                }
+                .into());
+            }
+            if !command.velocity_range.is_finite() || command.velocity_range < 0.0 {
+                return Err(ClipModelError::NonFiniteValue {
+                    field: "velocity range",
+                    value: command.velocity_range as f64,
+                }
+                .into());
+            }
+        }
+        Command::LegatoNotes(command) => {
+            validate_notes(&command.note_ids)?;
+        }
+        Command::SetClipReversed(_) => {}
     }
     Ok(())
 }
@@ -1796,6 +2210,74 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 .creative_intent(command.intent)
                 .ok_or(CommandError::CreativeIntentNotFound(command.intent))?;
         }
+        Command::DuplicateClip(command) => {
+            let (_, source_clip) = require_clip(project, command.source_clip_id)?;
+            if project.clip(command.new_clip_id).is_some() {
+                return Err(CommandError::DuplicateClip(command.new_clip_id));
+            }
+            let track = require_track(project, command.target_track_id)?;
+            if !track_accepts_clip(track.kind(), &source_clip.content) {
+                return Err(CommandError::IncompatibleTrack {
+                    track: command.target_track_id,
+                    kind: track.kind(),
+                });
+            }
+        }
+        Command::SetClipMuted(command) => {
+            require_clip(project, command.clip_id)?;
+        }
+        Command::SetClipColor(command) => {
+            require_clip(project, command.clip_id)?;
+        }
+        Command::AddMarker(command) => {
+            if project.markers().iter().any(|m| m.id == command.marker_id) {
+                return Err(CommandError::DuplicateMarker(command.marker_id));
+            }
+        }
+        Command::MoveMarker(command) => {
+            if !project.markers().iter().any(|m| m.id == command.marker_id) {
+                return Err(CommandError::MarkerNotFound(command.marker_id));
+            }
+        }
+        Command::RenameMarker(command) => {
+            if !project.markers().iter().any(|m| m.id == command.marker_id) {
+                return Err(CommandError::MarkerNotFound(command.marker_id));
+            }
+        }
+        Command::DeleteMarker(command) => {
+            if !project.markers().iter().any(|m| m.id == command.marker_id) {
+                return Err(CommandError::MarkerNotFound(command.marker_id));
+            }
+        }
+        Command::QuantizeNotes(command) => {
+            midi_content(project, command.clip_id)?;
+            ensure_notes_exist(project, command.clip_id, &command.note_ids)?;
+        }
+        Command::TransposeNotes(command) => {
+            midi_content(project, command.clip_id)?;
+            ensure_notes_exist(project, command.clip_id, &command.note_ids)?;
+        }
+        Command::HumanizeNotes(command) => {
+            midi_content(project, command.clip_id)?;
+            ensure_notes_exist(project, command.clip_id, &command.note_ids)?;
+        }
+        Command::LegatoNotes(command) => {
+            midi_content(project, command.clip_id)?;
+            ensure_notes_exist(project, command.clip_id, &command.note_ids)?;
+        }
+        Command::SetClipReversed(command) => {
+            let (_, clip) = require_clip(project, command.clip_id)?;
+            if !matches!(clip.content, ClipContent::Audio(_)) {
+                let track = project
+                    .clip(command.clip_id)
+                    .map(|(t, _)| t)
+                    .unwrap_or(TrackId::from_uuid(uuid::Uuid::nil()));
+                return Err(CommandError::IncompatibleTrack {
+                    track,
+                    kind: TrackKind::Midi,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1835,6 +2317,18 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::RemoveSend(_) => CommandKind::RemoveSend,
         Command::SetCreativeIntent(_) => CommandKind::SetCreativeIntent,
         Command::SetCreativeIntentVector(_) => CommandKind::SetCreativeIntentVector,
+        Command::DuplicateClip(_) => CommandKind::DuplicateClip,
+        Command::SetClipMuted(_) => CommandKind::SetClipMuted,
+        Command::SetClipColor(_) => CommandKind::SetClipColor,
+        Command::AddMarker(_) => CommandKind::AddMarker,
+        Command::MoveMarker(_) => CommandKind::MoveMarker,
+        Command::RenameMarker(_) => CommandKind::RenameMarker,
+        Command::DeleteMarker(_) => CommandKind::DeleteMarker,
+        Command::QuantizeNotes(_) => CommandKind::QuantizeNotes,
+        Command::TransposeNotes(_) => CommandKind::TransposeNotes,
+        Command::HumanizeNotes(_) => CommandKind::HumanizeNotes,
+        Command::LegatoNotes(_) => CommandKind::LegatoNotes,
+        Command::SetClipReversed(_) => CommandKind::SetClipReversed,
     }
 }
 
@@ -2067,6 +2561,136 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .map(DiffValue::CreativeIntent),
             quantize_error_samples: None,
         },
+        Command::DuplicateClip(command) => DiffChange {
+            target: DiffTarget::Clip(command.new_clip_id),
+            operation: DiffOperation::Add,
+            before: None,
+            after: clip_state(&after, command.new_clip_id).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
+        Command::SetClipMuted(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip_id).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
+        Command::SetClipColor(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip_id).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
+        Command::AddMarker(command) => DiffChange {
+            target: DiffTarget::Marker(command.marker_id),
+            operation: DiffOperation::Add,
+            before: None,
+            after: after
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            quantize_error_samples: None,
+        },
+        Command::MoveMarker(command) => DiffChange {
+            target: DiffTarget::Marker(command.marker_id),
+            operation: DiffOperation::Move,
+            before: project
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            after: after
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            quantize_error_samples: None,
+        },
+        Command::RenameMarker(command) => DiffChange {
+            target: DiffTarget::Marker(command.marker_id),
+            operation: DiffOperation::Set,
+            before: project
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            after: after
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            quantize_error_samples: None,
+        },
+        Command::DeleteMarker(command) => DiffChange {
+            target: DiffTarget::Marker(command.marker_id),
+            operation: DiffOperation::Delete,
+            before: project
+                .markers()
+                .iter()
+                .find(|m| m.id == command.marker_id)
+                .cloned()
+                .map(DiffValue::Marker),
+            after: None,
+            quantize_error_samples: None,
+        },
+        Command::QuantizeNotes(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: midi_content(project, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            after: midi_content(&after, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            quantize_error_samples: None,
+        },
+        Command::TransposeNotes(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: midi_content(project, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            after: midi_content(&after, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            quantize_error_samples: None,
+        },
+        Command::HumanizeNotes(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: midi_content(project, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            after: midi_content(&after, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            quantize_error_samples: None,
+        },
+        Command::LegatoNotes(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: midi_content(project, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            after: midi_content(&after, command.clip_id)
+                .ok()
+                .map(|m| DiffValue::Notes(m.notes.clone())),
+            quantize_error_samples: None,
+        },
+        Command::SetClipReversed(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip_id),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip_id).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
         _ => return StructuredDiff::empty(),
     };
 
@@ -2087,7 +2711,7 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         _ => 1,
     };
     let destructive_effects = match command {
-        Command::DeleteTrack(_) | Command::DeleteClip(_) => 1,
+        Command::DeleteTrack(_) | Command::DeleteClip(_) | Command::DeleteMarker(_) => 1,
         Command::TrimClip(command) => usize::from(duration_is_zero(command.new_length)),
         _ => 0,
     };

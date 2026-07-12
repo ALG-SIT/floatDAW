@@ -15,7 +15,7 @@ import {
 } from "./arrangementEditing";
 import { trackColor } from "./components/trackColors";
 import { clipToPixels, xToSample, type PeakData, type Viewport } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail } from "./types";
+import type { Batch, ClipDetail, TrackDetail, MarkerDetail } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
@@ -29,6 +29,7 @@ const MAX_SAMPLES_PER_PIXEL = 48_000 * 60;
 
 interface Props {
   tracks: TrackDetail[];
+  markers: MarkerDetail[];
   sampleRate: number;
   tempoBpm: number;
   revision: number;
@@ -60,11 +61,12 @@ interface DragState {
   duplicate: boolean;
 }
 interface RubberBand { startX: number; startY: number; x: number; y: number }
-interface MenuState { x: number; y: number; clipId: string | null }
+interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null }
 
 export default function Timeline(props: Props) {
   const {
     tracks,
+    markers,
     sampleRate,
     tempoBpm,
     revision,
@@ -97,6 +99,8 @@ export default function Timeline(props: Props) {
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number } | null>(null);
+  const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   const projectEnd = Math.max(sampleRate, projectEndSample(tracks));
 
@@ -406,6 +410,11 @@ export default function Timeline(props: Props) {
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
+    if (markerDrag) {
+      const deltaSamples = Math.round((event.clientX - markerDrag.startX) * view.samplesPerPixel);
+      setMarkerDragDelta(deltaSamples);
+      return;
+    }
     if (seekingRef.current) {
       seekAt(x);
       if (loopDragStart !== null) {
@@ -459,6 +468,25 @@ export default function Timeline(props: Props) {
   }, [buildViewport, onSelectionChange, tracks]);
 
   const onPointerUp = useCallback(() => {
+    if (markerDrag) {
+      const targetSample = Math.max(0, markerDrag.originalSample + markerDragDelta);
+      const marker = markers.find((m) => m.id === markerDrag.id);
+      if (marker) {
+        const position = marker.position.type === "musical"
+          ? { type: "musical" as const, start: Math.round(targetSample * (16000 * tempoBpm) / sampleRate) }
+          : { type: "absolute" as const, start: targetSample };
+        onApplyBatch({
+          label: "Move marker",
+          commands: [{
+            kind: "move_marker",
+            payload: { marker_id: markerDrag.id, position }
+          }]
+        });
+      }
+      setMarkerDrag(null);
+      setMarkerDragDelta(0);
+      return;
+    }
     if (seekingRef.current) { seekingRef.current = false; setLoopDragStart(null); return; }
     if (rubberBand) { finishRubberBand(rubberBand); setRubberBand(null); return; }
     const drag = dragRef.current;
@@ -555,11 +583,25 @@ export default function Timeline(props: Props) {
   const duplicate = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
-    const groupStart = Math.min(...clips.map((item) => item.clip.placement.start));
-    const groupEnd = Math.max(...clips.map((item) => item.clip.placement.start + item.clip.extent.len));
-    clipboardRef.current = clips.map((item) => structuredClone(item));
-    paste(groupEnd + (playheadSample - playheadSample) - groupStart + groupStart);
-  }, [paste, playheadSample, selectedLocated]);
+    const commands: Batch["commands"] = clips.map((item) => {
+      const new_clip_id = crypto.randomUUID();
+      const length = item.clip.extent.len;
+      const start = item.clip.placement.start + length;
+      const at = item.clip.placement.type === "musical"
+        ? { type: "musical" as const, start: start }
+        : { type: "absolute" as const, start: start };
+      return {
+        kind: "duplicate_clip",
+        payload: {
+          source_clip_id: item.clip.clip_id,
+          new_clip_id,
+          target_track_id: item.track.track_id,
+          at,
+        },
+      };
+    });
+    onApplyBatch({ label: "Duplicate clips", commands });
+  }, [onApplyBatch, selectedLocated]);
   const split = useCallback(() => {
     const item = lastSelectedClipId ? located.get(lastSelectedClipId) : undefined;
     if (!item) return;
@@ -569,6 +611,56 @@ export default function Timeline(props: Props) {
       clip: item.clip.clip_id, right_clip: crypto.randomUUID(), at: { type: "samples", value: at },
     }}] });
   }, [lastSelectedClipId, located, onApplyBatch, playheadSample, quantize]);
+
+  const renameMarker = useCallback((markerId: string) => {
+    const marker = markers.find((m) => m.id === markerId);
+    if (!marker) return;
+    const name = window.prompt("Enter new marker name:", marker.name);
+    if (!name) return;
+    onApplyBatch({
+      label: "Rename marker",
+      commands: [{ kind: "rename_marker", payload: { marker_id: markerId, name } }]
+    });
+  }, [markers, onApplyBatch]);
+
+  const deleteMarker = useCallback((markerId: string) => {
+    onApplyBatch({
+      label: "Delete marker",
+      commands: [{ kind: "delete_marker", payload: { marker_id: markerId } }]
+    });
+  }, [onApplyBatch]);
+
+  const toggleMute = useCallback((clipId: string) => {
+    const item = located.get(clipId);
+    if (!item) return;
+    const currentMuted = item.clip.muted ?? false;
+    onApplyBatch({
+      label: `${currentMuted ? "Unmute" : "Mute"} clip`,
+      commands: [{ kind: "set_clip_muted", payload: { clip_id: clipId, muted: !currentMuted } }]
+    });
+  }, [located, onApplyBatch]);
+
+  const changeColor = useCallback((clipId: string) => {
+    const item = located.get(clipId);
+    if (!item) return;
+    const color = window.prompt("Enter color (#RRGGBB) or leave empty to clear:", item.clip.color ?? "#ff0000");
+    if (color === null) return;
+    const payloadColor = color.trim() === "" ? null : color.trim();
+    onApplyBatch({
+      label: "Set clip color",
+      commands: [{ kind: "set_clip_color", payload: { clip_id: clipId, color: payloadColor } }]
+    });
+  }, [located, onApplyBatch]);
+
+  const toggleReverse = useCallback((clipId: string) => {
+    const item = located.get(clipId);
+    if (!item || item.clip.content.type !== "audio") return;
+    const currentReversed = item.clip.reversed ?? false;
+    onApplyBatch({
+      label: `${currentReversed ? "Forward" : "Reverse"} clip`,
+      commands: [{ kind: "set_clip_reversed", payload: { clip_id: clipId, reversed: !currentReversed } }]
+    });
+  }, [located, onApplyBatch]);
 
   const getCrossfadeTarget = useCallback(() => {
     if (selectedClipIds.size !== 2) return null;
@@ -622,33 +714,135 @@ export default function Timeline(props: Props) {
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
       onWheel={onWheel} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
-      onContextMenu={(event) => { event.preventDefault(); const p = pointerPosition(event as unknown as React.PointerEvent); const hit = hitTest(p.x, p.y);
+      onContextMenu={(event) => {
+        event.preventDefault();
+        const p = pointerPosition(event as unknown as React.PointerEvent);
+        if (p.y < RULER_HEIGHT_PX) return;
+        const hit = hitTest(p.x, p.y);
         if (hit && !selectedClipIds.has(hit.clip.clip_id)) onSelectionChange(new Set([hit.clip.clip_id]), hit.clip.clip_id);
-        setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null }); }}>
+        setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null });
+      }}>
       <canvas ref={glRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+
+      {/* Marker Lane */}
+      <div className="timeline-marker-lane"
+        style={{ position: "absolute", left: 0, top: 0, width: "100%", height: RULER_HEIGHT_PX, zIndex: 3, cursor: "pointer" }}
+        onDoubleClick={(event) => {
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          const clickX = event.clientX - rect.left;
+          const vp = buildViewport();
+          if (!vp) return;
+          const sample = Math.max(0, Math.round(xToSample(clickX * vp.dpr, vp)));
+          const name = window.prompt("Enter marker name:");
+          if (!name) return;
+          const position = snapMode === "off"
+            ? { type: "absolute" as const, start: sample }
+            : { type: "musical" as const, start: Math.round(sample * (16000 * tempoBpm) / sampleRate) };
+          onApplyBatch({
+            label: "Add marker",
+            commands: [{
+              kind: "add_marker",
+              payload: {
+                marker_id: crypto.randomUUID(),
+                name,
+                position,
+              },
+            }],
+          });
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+      >
+        {markers.map((marker) => {
+          let sample = marker.position.type === "musical"
+            ? (marker.position.start * sampleRate) / (16000 * tempoBpm)
+            : marker.position.start;
+          if (markerDrag && markerDrag.id === marker.id) {
+            sample += markerDragDelta;
+          }
+          const left = (sample - view.startSample) / view.samplesPerPixel;
+          if (left < 0 || left > (glRef.current?.clientWidth ?? 1000)) return null;
+          return (
+            <div
+              key={marker.id}
+              className="timeline-marker"
+              style={{
+                position: "absolute",
+                left,
+                top: 2,
+                zIndex: 4,
+                width: 10,
+                height: RULER_HEIGHT_PX - 4,
+                backgroundColor: "#ff5500",
+                borderRadius: "50%",
+                transform: "translateX(-50%)",
+                cursor: "move",
+              }}
+              title={marker.name}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (e.button === 0) { // Left click to drag
+                  setMarkerDrag({ id: marker.id, startX: e.clientX, originalSample: sample });
+                } else if (e.button === 2) { // Right click for context menu
+                  e.preventDefault();
+                  const p = pointerPosition(e);
+                  setMenu({ x: p.x, y: p.y, clipId: null, markerId: marker.id });
+                }
+              }}
+            />
+          );
+        })}
+      </div>
+
       <div className="timeline-region-layer" aria-hidden="true">{previewTracks.flatMap((track, trackIndex) => track.clips.map((clip) => {
         const left = (clip.placement.start - view.startSample) / view.samplesPerPixel;
         const width = clip.extent.len / view.samplesPerPixel;
         if (left + width < 0) return null;
-        return <div key={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${track.mute ? " muted" : ""}`}
+        const isClipMuted = clip.muted ?? false;
+        const isClipReversed = clip.reversed ?? false;
+        const baseColor = clip.color || trackColor(trackIndex);
+        return <div key={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
           style={{ left, top: RULER_HEIGHT_PX + trackIndex * LANE_HEIGHT_PX + 5, width: Math.max(8, width), height: LANE_HEIGHT_PX - 10,
-            borderColor: trackColor(trackIndex), backgroundColor: `${trackColor(trackIndex)}66` }}><strong>{track.name}</strong><span>{clip.content.type.toUpperCase()}</span></div>;
+            borderColor: baseColor, backgroundColor: `${baseColor}66` }}>
+            <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
+            <span>{clip.content.type.toUpperCase()}</span>
+          </div>;
       }))}</div>
       <canvas ref={overlayRef} className="timeline-overlay" style={{ position: "absolute", zIndex: 2, inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
       {rubberBand && <div className="timeline-rubber-band" style={{ left: Math.min(rubberBand.startX, rubberBand.x), top: Math.min(rubberBand.startY, rubberBand.y),
         width: Math.abs(rubberBand.x - rubberBand.startX), height: Math.abs(rubberBand.y - rubberBand.startY) }} />}
       {menu && <div className="timeline-context-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
-        <button onClick={() => { copy(); remove(); setMenu(null); }}>Cut</button><button onClick={() => { copy(); setMenu(null); }}>Copy</button>
-        <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button><button onClick={() => { duplicate(); setMenu(null); }}>Duplicate</button>
-        <button disabled={!menu.clipId} onClick={() => { split(); setMenu(null); }}>Split at Playhead</button><button disabled={!menu.clipId} onClick={() => { remove(); setMenu(null); }}>Delete</button>
-        <button disabled={!getCrossfadeTarget()} onClick={() => {
-          const target = getCrossfadeTarget();
-          if (target) {
-            const commands = createCrossfadeCommands(target.left, target.right, sampleRate);
-            onApplyBatch({ label: "Crossfade clips", commands });
-          }
-          setMenu(null);
-        }}>Crossfade</button>
+        {menu.clipId ? (
+          <>
+            <button onClick={() => { copy(); remove(); setMenu(null); }}>Cut</button>
+            <button onClick={() => { copy(); setMenu(null); }}>Copy</button>
+            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button>
+            <button onClick={() => { duplicate(); setMenu(null); }}>Duplicate</button>
+            <button onClick={() => { split(); setMenu(null); }}>Split at Playhead</button>
+            <button onClick={() => { remove(); setMenu(null); }}>Delete</button>
+            <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>Mute/Unmute</button>
+            <button onClick={() => { changeColor(menu.clipId!); setMenu(null); }}>Set Color</button>
+            <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>Reverse</button>
+            <button disabled={!getCrossfadeTarget()} onClick={() => {
+              const target = getCrossfadeTarget();
+              if (target) {
+                const commands = createCrossfadeCommands(target.left, target.right, sampleRate);
+                onApplyBatch({ label: "Crossfade clips", commands });
+              }
+              setMenu(null);
+            }}>Crossfade</button>
+          </>
+        ) : menu.markerId ? (
+          <>
+            <button onClick={() => { renameMarker(menu.markerId!); setMenu(null); }}>Rename Marker</button>
+            <button onClick={() => { deleteMarker(menu.markerId!); setMenu(null); }}>Delete Marker</button>
+          </>
+        ) : (
+          <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>Paste</button>
+        )}
       </div>}
     </div>
     <input className="timeline-range" aria-label="Horizontal timeline scroll" type="range" min={0} max={Math.max(1, maxScroll)} step={Math.max(1, view.samplesPerPixel)}

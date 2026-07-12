@@ -6,8 +6,8 @@ use float_core::{
     Actor, AddClip, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent, ClipExtent,
     ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db, DeleteClip, DurationValue, Edge,
     Fade, FadeCurve, MediaId, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
-    ProjectMeta, SampleTime, SetClipGain, SetFade, SplitClip, StretchMode, TimeSignature,
-    Timestamp, TrackId, TrackKind, TrimClip,
+    ProjectMeta, SampleTime, SetClipGain, SetClipMuted, SetClipReversed, SetFade, SplitClip,
+    StretchMode, TimeSignature, Timestamp, TrackId, TrackKind, TrimClip,
 };
 use float_engine::{
     AudioBackendAdapter, CallbackTimingSummary, EngineService, EngineServiceThread, NullBackend,
@@ -127,6 +127,37 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
         assert_eq!(live.as_slice(), offline.samples.as_slice());
         offline.samples
     };
+
+    let reversed = verify(
+        &mut service,
+        Command::SetClipReversed(SetClipReversed {
+            clip_id: clip,
+            reversed: true,
+        }),
+    );
+    assert_eq!(&reversed[..8], &[0.8, 0.8, 0.7, 0.7, 0.6, 0.6, 0.5, 0.5]);
+    let muted = verify(
+        &mut service,
+        Command::SetClipMuted(SetClipMuted {
+            clip_id: clip,
+            muted: true,
+        }),
+    );
+    assert!(muted.iter().all(|sample| *sample == 0.0));
+    verify(
+        &mut service,
+        Command::SetClipMuted(SetClipMuted {
+            clip_id: clip,
+            muted: false,
+        }),
+    );
+    verify(
+        &mut service,
+        Command::SetClipReversed(SetClipReversed {
+            clip_id: clip,
+            reversed: false,
+        }),
+    );
 
     let moved = verify(
         &mut service,

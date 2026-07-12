@@ -107,6 +107,8 @@ pub struct DesktopStateView {
     pub tempo_bpm: f64,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
+    /// Project-level markers.
+    pub markers: Vec<float_core::Marker>,
     /// Newest-first applied User/AI history.
     pub history: Vec<HistoryEntryView>,
     /// Whether snapshot undo is available.
@@ -271,6 +273,7 @@ impl DesktopFacade {
             sample_rate: overview.sample_rate,
             tempo_bpm,
             tracks,
+            markers: snapshot.project().markers().to_vec(),
             history,
             can_undo: snapshot.can_undo(),
             can_redo: snapshot.can_redo(),

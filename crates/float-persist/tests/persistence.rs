@@ -287,6 +287,33 @@ fn creative_intents_round_trip_through_project_json() {
     assert!(loaded.project().creative_intents()[0].vector().is_none());
 }
 
+#[test]
+fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
+    let project = generated_project(1, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(9), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json.as_object_mut().unwrap().remove("markers");
+    for track in json["tracks"].as_array_mut().unwrap() {
+        for clip in track["clips"].as_array_mut().unwrap() {
+            let clip = clip.as_object_mut().unwrap();
+            clip.remove("muted");
+            clip.remove("color");
+            clip.remove("reversed");
+        }
+    }
+
+    let legacy_bytes = serde_json::to_vec_pretty(&json).unwrap();
+    let loaded = deserialize_project_json(&legacy_bytes).unwrap();
+    assert!(loaded.project().markers().is_empty());
+    for track in loaded.project().tracks() {
+        for clip in track.clips() {
+            assert!(!clip.muted);
+            assert!(clip.color.is_none());
+            assert!(!clip.reversed);
+        }
+    }
+}
+
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {
     temp.path().join("MySong.floatproj")
 }

@@ -270,6 +270,78 @@ export function makeSetNoteVelocityCommand(
   };
 }
 
+export function makeQuantizeNotesCommand(
+  clipId: string,
+  notes: MidiNote[],
+  grid: number,
+  strength: number,
+): Batch {
+  return {
+    label: "Quantize MIDI notes",
+    commands: [
+      {
+        kind: "quantize_notes",
+        payload: { clip_id: clipId, note_ids: notes, grid, strength },
+      },
+    ],
+  };
+}
+
+export function makeTransposeNotesCommand(
+  clipId: string,
+  notes: MidiNote[],
+  semitones: number,
+): Batch {
+  return {
+    label: "Transpose MIDI notes",
+    commands: [
+      {
+        kind: "transpose_notes",
+        payload: { clip_id: clipId, note_ids: notes, semitones },
+      },
+    ],
+  };
+}
+
+export function makeHumanizeNotesCommand(
+  clipId: string,
+  notes: MidiNote[],
+  timingRange: number,
+  velocityRange: number,
+  seed: number,
+): Batch {
+  return {
+    label: "Humanize MIDI notes",
+    commands: [
+      {
+        kind: "humanize_notes",
+        payload: {
+          clip_id: clipId,
+          note_ids: notes,
+          timing_range: timingRange,
+          velocity_range: velocityRange,
+          seed,
+        },
+      },
+    ],
+  };
+}
+
+export function makeLegatoNotesCommand(
+  clipId: string,
+  notes: MidiNote[],
+): Batch {
+  return {
+    label: "Legato MIDI notes",
+    commands: [
+      {
+        kind: "legato_notes",
+        payload: { clip_id: clipId, note_ids: notes },
+      },
+    ],
+  };
+}
+
 function fadeMs(fade: Fade | null, sampleRate: number): number {
   if (!fade || fade.len.type !== "samples") {
     return 0;
@@ -438,6 +510,51 @@ function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
         >
           Delete
         </button>
+        <button
+          disabled={busy || notes.length === 0}
+          onClick={() => {
+            const targets = selected ? [selected] : notes;
+            onApplyBatch(makeQuantizeNotesCommand(clip.clip_id, targets, 480_000, 1.0));
+          }}
+        >
+          Quantize
+        </button>
+        <button
+          disabled={busy || notes.length === 0}
+          onClick={() => {
+            const targets = selected ? [selected] : notes;
+            onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, 1));
+          }}
+        >
+          Transpose +1
+        </button>
+        <button
+          disabled={busy || notes.length === 0}
+          onClick={() => {
+            const targets = selected ? [selected] : notes;
+            onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, -1));
+          }}
+        >
+          Transpose -1
+        </button>
+        <button
+          disabled={busy || notes.length === 0}
+          onClick={() => {
+            const targets = selected ? [selected] : notes;
+            onApplyBatch(makeHumanizeNotesCommand(clip.clip_id, targets, 10000, 5, 1));
+          }}
+        >
+          Humanize
+        </button>
+        <button
+          disabled={busy || notes.length === 0}
+          onClick={() => {
+            const targets = selected ? [selected] : notes;
+            onApplyBatch(makeLegatoNotesCommand(clip.clip_id, targets));
+          }}
+        >
+          Legato
+        </button>
       </div>
     </section>
   );
@@ -576,6 +693,51 @@ function ClipInspector({
           </select>
         </label>
       </div>
+      {clip.content.type === "audio" && (
+        <div style={{ marginTop: "1rem" }}>
+          <button
+            className="normalize-button"
+            disabled={busy}
+            onClick={async () => {
+              const audioVal = clip.content.type === "audio" ? clip.content.value : null;
+              if (!audioVal) return;
+              try {
+                const res = await invoke<{ data: number[] }>("query_peaks_with_coverage", {
+                  mediaId: audioVal.media_id,
+                  channel: 0,
+                  startFrame: 0,
+                  endFrame: clip.extent.len,
+                  bins: 1,
+                });
+                let maxVal = 0.0;
+                if (res && res.data) {
+                  for (let i = 0; i < res.data.length; i += 2) {
+                    const min = Math.abs(res.data[i]);
+                    const max = Math.abs(res.data[i + 1]);
+                    maxVal = Math.max(maxVal, min, max);
+                  }
+                }
+                if (maxVal > 0.0001) {
+                  const targetDb = 20 * Math.log10(1.0 / maxVal);
+                  onApplyBatch({
+                    label: "Normalize clip",
+                    commands: [
+                      {
+                        kind: "set_clip_gain",
+                        payload: { clip: clip.clip_id, gain: targetDb },
+                      },
+                    ],
+                  });
+                }
+              } catch (err) {
+                console.error("failed to query peaks for normalization:", err);
+              }
+            }}
+          >
+            Normalize
+          </button>
+        </div>
+      )}
     </section>
   );
 }
@@ -1134,6 +1296,7 @@ export default function App() {
               </div>
               <Timeline
               tracks={tracks}
+              markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
               revision={ui.project.revision}
