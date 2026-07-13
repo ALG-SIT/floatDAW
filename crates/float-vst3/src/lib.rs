@@ -194,6 +194,22 @@ impl Vst3Processor {
         ffi::add_parameter_change(self.raw, parameter_id, sample_offset, value);
     }
 
+    /// Clears MIDI note events accumulated for the next processing block.
+    pub fn clear_note_events(&mut self) {
+        ffi::clear_note_events(self.raw);
+    }
+
+    /// Accumulates one sample-accurate MIDI note event for the next processing block.
+    pub fn add_note_event(
+        &mut self,
+        sample_offset: i32,
+        key: u8,
+        velocity: u8,
+        note_on: bool,
+    ) -> bool {
+        ffi::add_note_event(self.raw, sample_offset, key, velocity, note_on)
+    }
+
     /// Returns the number of parameters.
     pub fn parameter_count(&self) -> i32 {
         ffi::get_parameter_count(self.raw)
@@ -425,6 +441,14 @@ mod ffi {
             sample_offset: c_int,
             value: c_double,
         );
+        fn float_vst3_clear_note_events(handle: *mut FloatVst3Handle);
+        fn float_vst3_add_note_event(
+            handle: *mut FloatVst3Handle,
+            sample_offset: c_int,
+            key: c_uchar,
+            velocity: c_uchar,
+            note_on: c_int,
+        ) -> c_int;
         fn float_vst3_get_parameter_count(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_get_parameter_info(
             handle: *mut FloatVst3Handle,
@@ -536,6 +560,24 @@ mod ffi {
     ) {
         if !raw.is_null() {
             unsafe { float_vst3_add_parameter_change(raw, parameter_id, sample_offset, value) };
+        }
+    }
+
+    pub fn clear_note_events(raw: *mut FloatVst3Handle) {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        unsafe { float_vst3_clear_note_events(raw) }
+    }
+
+    pub fn add_note_event(
+        raw: *mut FloatVst3Handle,
+        sample_offset: i32,
+        key: u8,
+        velocity: u8,
+        note_on: bool,
+    ) -> bool {
+        // SAFETY: raw is live and the bridge copies this value into fixed storage.
+        unsafe {
+            float_vst3_add_note_event(raw, sample_offset, key, velocity, i32::from(note_on)) != 0
         }
     }
 

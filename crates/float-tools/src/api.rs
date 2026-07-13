@@ -10,8 +10,8 @@ use float_core::{
     Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
     CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
     IntentScope, PermissionClass, PermissionLevel, PreferenceAction, Project, ProjectRevision,
-    SetClipGain, SetEffectEnabled, SetEffectParam, SetTrackParam, StructuredDiff, TempoSegment,
-    TimeSignature, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
+    SetClipGain, SetEffectEnabled, SetEffectParam, SetLoopRegion, SetTrackParam, StructuredDiff,
+    TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary, EmbeddingSummary};
 use float_engine::{
@@ -2167,15 +2167,22 @@ impl ToolApi {
         Ok(TransportStateView::from_transport(&transport))
     }
 
-    /// Configures the runtime transport loop region.
+    /// Commits and activates the persisted project transport loop region.
     pub fn transport_set_loop(
         &self,
         enabled: bool,
         start_sample: u64,
         end_sample: u64,
     ) -> ToolResult<TransportStateView> {
+        self.execute_commands(Batch::new(
+            "Set cycle region",
+            vec![Command::SetLoopRegion(SetLoopRegion {
+                enabled,
+                start_sample,
+                end_sample,
+            })],
+        ))?;
         let transport = self.service.transport();
-        transport.set_loop(enabled, start_sample, end_sample);
         Ok(TransportStateView::from_transport(&transport))
     }
 
@@ -2556,6 +2563,8 @@ pub struct TransportStateView {
     pub loop_start: u64,
     /// Loop end sample.
     pub loop_end: u64,
+    /// Whether discontinuous playback starts chase active MIDI notes.
+    pub note_chase_enabled: bool,
 }
 
 impl TransportStateView {
@@ -2566,6 +2575,7 @@ impl TransportStateView {
             loop_enabled: transport.loop_enabled(),
             loop_start: transport.loop_start(),
             loop_end: transport.loop_end(),
+            note_chase_enabled: transport.note_chase_enabled(),
         }
     }
 }

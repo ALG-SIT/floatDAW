@@ -55,6 +55,18 @@ impl TransportControl {
         self.shared.loop_end.load(Ordering::Acquire)
     }
 
+    /// Sets whether MIDI notes active at a discontinuous start are chased.
+    pub fn set_note_chase_enabled(&self, enabled: bool) {
+        self.shared
+            .note_chase_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether MIDI note chase is enabled.
+    pub fn note_chase_enabled(&self) -> bool {
+        self.shared.note_chase_enabled.load(Ordering::Acquire)
+    }
+
     /// Sets whether the metronome click is enabled.
     pub fn set_metronome_enabled(&self, enabled: bool) {
         self.shared
@@ -87,6 +99,7 @@ pub(crate) struct TransportState {
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
+    note_chase_enabled: AtomicBool,
     pub(crate) metronome_enabled: AtomicBool,
     pub(crate) metronome_volume: AtomicU32,
 }
@@ -99,6 +112,7 @@ impl TransportState {
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
+            note_chase_enabled: AtomicBool::new(true),
             metronome_enabled: AtomicBool::new(false),
             metronome_volume: AtomicU32::new(0.5f32.to_bits()),
         })
@@ -122,6 +136,10 @@ impl TransportState {
 
     pub(crate) fn loop_end(&self) -> u64 {
         self.loop_end.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_chase_enabled(&self) -> bool {
+        self.note_chase_enabled.load(Ordering::Acquire)
     }
 
     pub(crate) fn metronome_enabled(&self) -> bool {

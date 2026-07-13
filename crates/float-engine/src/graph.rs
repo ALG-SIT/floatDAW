@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use float_clap_host_adapter::{RetainedClapChain, RetainedClapSpec, RetainedParameterEvent};
+use float_clap_host_adapter::{
+    RetainedClapChain, RetainedClapSpec, RetainedNoteEvent, RetainedParameterEvent,
+};
 use float_core::{
     AutomationLaneState, BeatTick, ClipExtent, ClipPlacement, DurationValue, Fade, FadeCurve,
     InstanceId, MediaId, Project, StretchMode, TempoMap, TimeSignature, TrackId, TrackKind,
@@ -534,6 +536,18 @@ impl GraphCompiler {
                 .enumerate()
                 .filter_map(|(index, processor)| processor.is_instrument().then_some(index))
                 .collect();
+            let external_midi_processors = processors
+                .iter()
+                .enumerate()
+                .filter_map(|(index, processor)| {
+                    matches!(
+                        &processor.processor,
+                        CompiledProcessorKind::Hosted { .. }
+                            | CompiledProcessorKind::SandboxGain(_)
+                    )
+                    .then_some(index)
+                })
+                .collect();
             tracks.push(CompiledTrack {
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
@@ -543,6 +557,7 @@ impl GraphCompiler {
                 sample_rate: project.meta().sample_rate(),
                 processors,
                 instrument_processors,
+                external_midi_processors,
                 automation,
                 hosted_chain,
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
@@ -639,6 +654,9 @@ impl GraphCompiler {
             drop_audit: Arc::new(AtomicBool::new(false)),
             tempo_map: project.meta().tempo_map().clone(),
             time_signature: project.meta().time_signature(),
+            sample_rate,
+            loop_region: project.loop_region(),
+            note_chase_enabled: AtomicBool::new(true),
             accent_click,
             normal_click,
         })
@@ -708,6 +726,9 @@ pub struct CompiledGraph {
     drop_audit: Arc<AtomicBool>,
     pub(crate) tempo_map: TempoMap,
     pub(crate) time_signature: TimeSignature,
+    pub(crate) sample_rate: u32,
+    pub(crate) loop_region: float_core::LoopRegion,
+    note_chase_enabled: AtomicBool,
     pub(crate) accent_click: Arc<Vec<f32>>,
     pub(crate) normal_click: Arc<Vec<f32>>,
 }
@@ -960,6 +981,14 @@ impl CompiledGraph {
         self.render_block_impl(timeline_start, output, Some(events));
     }
 
+    pub(crate) fn set_note_chase_enabled(&self, enabled: bool) {
+        self.note_chase_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn declick_ramp_samples(&self) -> u32 {
+        mix_ramp_samples(self.sample_rate)
+    }
+
     /// Renders through the same compiled graph code without an RT event source.
     pub fn render_offline_block(&self, timeline_start: u64, output: &mut [f32]) {
         self.render_block_impl(timeline_start, output, None);
@@ -1014,6 +1043,7 @@ impl CompiledGraph {
                 track.render_sample_pre_fader(
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
+                    self.note_chase_enabled.load(Ordering::Acquire),
                     &mut left,
                     &mut right,
                 );
@@ -1077,15 +1107,24 @@ impl CompiledGraph {
             for (track_index, track) in self.tracks.iter().enumerate() {
                 if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
                     if track.hosted_chain.is_some() {
-                        track.render_hosted_input_sample(timeline_sample, frame_offset);
+                        track.render_hosted_input_sample(
+                            timeline_sample,
+                            frame_offset,
+                            self.note_chase_enabled.load(Ordering::Acquire),
+                        );
                     } else if track.has_sandbox_gain() {
-                        track.render_sandbox_input_sample(timeline_sample, frame_offset);
+                        track.render_sandbox_input_sample(
+                            timeline_sample,
+                            frame_offset,
+                            self.note_chase_enabled.load(Ordering::Acquire),
+                        );
                     } else {
                         let mut left = 0.0;
                         let mut right = 0.0;
                         track.render_sample_pre_fader(
                             timeline_sample,
                             tempo,
+                            self.note_chase_enabled.load(Ordering::Acquire),
                             &mut left,
                             &mut right,
                         );
@@ -1366,6 +1405,7 @@ struct CompiledTrack {
     sample_rate: u32,
     processors: Vec<CompiledProcessor>,
     instrument_processors: Vec<usize>,
+    external_midi_processors: Vec<usize>,
     automation: Vec<CompiledAutomation>,
     hosted_chain: Option<RetainedClapChain>,
     chain_latency: std::sync::atomic::AtomicU32,
@@ -1387,6 +1427,7 @@ impl CompiledTrack {
         &self,
         timeline_sample: i64,
         tempo: f64,
+        note_chase_enabled: bool,
         left: &mut f32,
         right: &mut f32,
     ) {
@@ -1402,6 +1443,15 @@ impl CompiledTrack {
             if previous.checked_add(1) != Some(source_sample) {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].reset_instrument();
+                }
+                if note_chase_enabled {
+                    for note in &self.midi_notes {
+                        if note.active_at(source_sample) {
+                            for &processor in &self.instrument_processors {
+                                self.processors[processor].note_on(note.key, note.velocity);
+                            }
+                        }
+                    }
                 }
             }
             for note in &self.midi_notes {
@@ -1515,7 +1565,12 @@ impl CompiledTrack {
         let _ = chain.set_input_frame(frame_offset, left, right);
     }
 
-    fn render_hosted_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
+    fn render_hosted_input_sample(
+        &self,
+        timeline_sample: i64,
+        frame_offset: usize,
+        note_chase_enabled: bool,
+    ) {
         let Some(chain) = &self.hosted_chain else {
             return;
         };
@@ -1523,11 +1578,14 @@ impl CompiledTrack {
         let mut right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
+        self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
-        for note in &self.midi_notes {
-            note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+        if self.external_midi_processors.is_empty() {
+            for note in &self.midi_notes {
+                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+            }
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -1556,7 +1614,12 @@ impl CompiledTrack {
         })
     }
 
-    fn render_sandbox_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
+    fn render_sandbox_input_sample(
+        &self,
+        timeline_sample: i64,
+        frame_offset: usize,
+        note_chase_enabled: bool,
+    ) {
         if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             return;
         }
@@ -1567,11 +1630,14 @@ impl CompiledTrack {
         let mut right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
+        self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
-        for note in &self.midi_notes {
-            note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+        if self.external_midi_processors.is_empty() {
+            for note in &self.midi_notes {
+                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+            }
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -1584,6 +1650,73 @@ impl CompiledTrack {
             }
         }
         let _ = chain.set_input_frame(frame_offset, left, right);
+    }
+
+    fn queue_external_midi_events(
+        &self,
+        source_sample: i64,
+        frame_offset: usize,
+        note_chase_enabled: bool,
+    ) {
+        if self.external_midi_processors.is_empty() {
+            return;
+        }
+        let sample_offset = frame_offset as u32;
+        let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
+        if previous.checked_add(1) != Some(source_sample) {
+            for (index, note) in self.midi_notes.iter().enumerate() {
+                if self.midi_notes[..index]
+                    .iter()
+                    .any(|previous| previous.key == note.key)
+                {
+                    continue;
+                }
+                for &processor in &self.external_midi_processors {
+                    self.processors[processor].note_off_external(
+                        self.hosted_chain.as_ref(),
+                        note.key,
+                        sample_offset,
+                    );
+                }
+            }
+            if note_chase_enabled {
+                for note in &self.midi_notes {
+                    if note.active_at(source_sample) {
+                        for &processor in &self.external_midi_processors {
+                            self.processors[processor].note_on_external(
+                                self.hosted_chain.as_ref(),
+                                note.key,
+                                note.velocity,
+                                sample_offset,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for note in &self.midi_notes {
+            if note.note_off_at(source_sample) {
+                for &processor in &self.external_midi_processors {
+                    self.processors[processor].note_off_external(
+                        self.hosted_chain.as_ref(),
+                        note.key,
+                        sample_offset,
+                    );
+                }
+            }
+        }
+        for note in &self.midi_notes {
+            if note.note_on_at(source_sample) {
+                for &processor in &self.external_midi_processors {
+                    self.processors[processor].note_on_external(
+                        self.hosted_chain.as_ref(),
+                        note.key,
+                        note.velocity,
+                        sample_offset,
+                    );
+                }
+            }
+        }
     }
 
     fn apply_mix(&self, left: &mut f32, right: &mut f32) {
@@ -1664,6 +1797,71 @@ impl CompiledProcessor {
     fn note_off(&self, note: u8) {
         if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
             processor.note_off(note);
+        }
+    }
+
+    fn note_on_external(
+        &self,
+        hosted_chain: Option<&RetainedClapChain>,
+        note: u8,
+        velocity: u8,
+        sample_offset: u32,
+    ) -> bool {
+        match &self.processor {
+            CompiledProcessorKind::Hosted { chain_index, .. } => {
+                hosted_chain.is_some_and(|chain| {
+                    chain.push_note_event(
+                        *chain_index,
+                        RetainedNoteEvent {
+                            sample_offset,
+                            key: note,
+                            velocity,
+                            note_on: true,
+                        },
+                    )
+                })
+            }
+            CompiledProcessorKind::SandboxGain(processor) => {
+                processor.push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                    sample_offset,
+                    key: note,
+                    velocity,
+                    note_on: true,
+                })
+            }
+            CompiledProcessorKind::BuiltIn(_) => false,
+        }
+    }
+
+    fn note_off_external(
+        &self,
+        hosted_chain: Option<&RetainedClapChain>,
+        note: u8,
+        sample_offset: u32,
+    ) -> bool {
+        match &self.processor {
+            CompiledProcessorKind::Hosted { chain_index, .. } => {
+                hosted_chain.is_some_and(|chain| {
+                    chain.push_note_event(
+                        *chain_index,
+                        RetainedNoteEvent {
+                            sample_offset,
+                            key: note,
+                            velocity: 0,
+                            note_on: false,
+                        },
+                    )
+                })
+            }
+            CompiledProcessorKind::SandboxGain(processor) => {
+                processor.push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                    sample_offset,
+                    key: note,
+                    velocity: 0,
+                    note_on: false,
+                })
+            }
+            CompiledProcessorKind::BuiltIn(_) => false,
         }
     }
 
@@ -1946,6 +2144,12 @@ impl Clone for CompiledMidiNote {
 }
 
 impl CompiledMidiNote {
+    fn active_at(&self, timeline_sample: i64) -> bool {
+        !self.muted.load(Ordering::Acquire)
+            && self.start_sample < timeline_sample
+            && timeline_sample < self.end_sample
+    }
+
     fn note_on_at(&self, timeline_sample: i64) -> bool {
         !self.muted.load(Ordering::Acquire) && timeline_sample == self.start_sample
     }

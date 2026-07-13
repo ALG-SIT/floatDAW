@@ -38,13 +38,18 @@ const LATENCY_CLAMPED: usize = 52;
 const RAW_LATENCY_SAMPLES: usize = 56;
 
 /// Maximum parameter changes recorded per block.
-pub const MAX_BLOCK_PARAM_EVENTS: usize = 16;
+pub const MAX_BLOCK_PARAM_EVENTS: usize = 256;
 const PARAM_EVENT_SIZE: usize = 16; // parameter_id (4) + sample_offset (4) + value (8)
 const PARAM_EVENTS_COUNT_BASE: usize = AUDIO_MAP_LEN;
 const PARAM_EVENTS_DATA_BASE: usize =
     PARAM_EVENTS_COUNT_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU32>();
-const MAP_LEN: usize =
+const NOTE_EVENTS_COUNT_BASE: usize =
     PARAM_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * PARAM_EVENT_SIZE;
+const NOTE_EVENT_SIZE: usize = 12;
+const NOTE_EVENTS_DATA_BASE: usize =
+    NOTE_EVENTS_COUNT_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU32>();
+const MAP_LEN: usize =
+    NOTE_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * NOTE_EVENT_SIZE;
 
 const INPUT_SEQUENCE: usize = 0;
 const OUTPUT_SEQUENCE: usize = 8;
@@ -206,6 +211,19 @@ pub struct SandboxParameterEvent {
     pub parameter_id: u32,
     /// Display-domain value.
     pub value: f64,
+}
+
+/// One sample-accurate MIDI note event delivered across the sandbox bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxNoteEvent {
+    /// Block-local sample offset.
+    pub sample_offset: u32,
+    /// MIDI key number.
+    pub key: u8,
+    /// MIDI velocity; ignored for note-off.
+    pub velocity: u8,
+    /// True for note-on and false for note-off.
+    pub note_on: bool,
 }
 
 /// Parameter metadata exposed from a plugin instance.
@@ -792,6 +810,45 @@ impl SandboxGainChain {
         true
     }
 
+    /// Queues one sample-accurate MIDI note event without allocation or locks.
+    pub fn push_note_event(&self, event: SandboxNoteEvent) -> bool {
+        let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
+        let block = next_sequence as usize % SANDBOX_RING_BLOCKS;
+        let mut current_count = self
+            .transport
+            .note_event_count(block)
+            .load(Ordering::Acquire);
+        loop {
+            if current_count >= MAX_BLOCK_PARAM_EVENTS as u32 {
+                return false;
+            }
+            match self
+                .transport
+                .note_event_count(block)
+                .compare_exchange_weak(
+                    current_count,
+                    current_count + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                Ok(_) => break,
+                Err(actual) => current_count = actual,
+            }
+        }
+        let index = current_count as usize;
+        self.transport
+            .note_event_offset(block, index)
+            .store(event.sample_offset, Ordering::Release);
+        self.transport
+            .note_event_key(block, index)
+            .store(u32::from(event.key), Ordering::Release);
+        let flags = u32::from(event.velocity) | (u32::from(event.note_on) << 8);
+        self.transport
+            .note_event_flags(block, index)
+            .store(flags, Ordering::Release);
+        true
+    }
+
     /// Last accepted event offset, exposed for bridge timing tests.
     pub fn last_event_offset(&self) -> Option<u32> {
         let value = self.last_event_offset.load(Ordering::Acquire);
@@ -833,6 +890,9 @@ impl SandboxGainChain {
         let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
         self.transport
             .param_event_count(next_block)
+            .store(0, Ordering::Release);
+        self.transport
+            .note_event_count(next_block)
             .store(0, Ordering::Release);
 
         self.transport
@@ -1259,6 +1319,7 @@ pub fn run_vst3_audio_child(
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
 
         processor.clear_parameter_changes();
+        processor.clear_note_events();
 
         // Check if gain_bits changed (legacy/fallback parameter 0)
         let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire));
@@ -1287,6 +1348,24 @@ pub fn run_vst3_audio_child(
                 .plain_to_normalized(param_id, plain)
                 .clamp(0.0, 1.0);
             processor.add_parameter_change(param_id, offset, normalized);
+        }
+        let note_count = transport
+            .note_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..note_count as usize {
+            let offset = transport
+                .note_event_offset(input_block, index)
+                .load(Ordering::Acquire) as i32;
+            let key = transport
+                .note_event_key(input_block, index)
+                .load(Ordering::Acquire) as u8;
+            let flags = transport
+                .note_event_flags(input_block, index)
+                .load(Ordering::Acquire);
+            let velocity = (flags & 0xff) as u8;
+            let note_on = flags & (1 << 8) != 0;
+            let _ = processor.add_note_event(offset, key, velocity, note_on);
         }
 
         for frame in 0..frames {
@@ -1414,6 +1493,24 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
                     .input_sample(input_block, sample + 1)
                     .load(Ordering::Acquire),
             );
+        }
+        let note_count = transport
+            .note_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..note_count as usize {
+            let offset = transport
+                .note_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let key = transport
+                .note_event_key(input_block, index)
+                .load(Ordering::Acquire) as u8;
+            let flags = transport
+                .note_event_flags(input_block, index)
+                .load(Ordering::Acquire);
+            let velocity = (flags & 0xff) as u8;
+            let status = if flags & (1 << 8) != 0 { 0x90 } else { 0x80 };
+            let _ = processor.send_midi_event(status, key, velocity, offset);
         }
         processor
             .process_interleaved(
@@ -1548,6 +1645,7 @@ impl SandboxTransport {
         self.restart_component_flags().store(0, Ordering::Release);
         for block in 0..SANDBOX_RING_BLOCKS {
             self.param_event_count(block).store(0, Ordering::Release);
+            self.note_event_count(block).store(0, Ordering::Release);
         }
         for sample in 0..RING_SAMPLES {
             self.input_sample(0, sample)
@@ -1653,6 +1751,34 @@ impl SandboxTransport {
             + index * PARAM_EVENT_SIZE
             + 8;
         self.atomic_u64(offset)
+    }
+
+    fn note_event_count(&self, block: usize) -> &AtomicU32 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        self.atomic_u32(NOTE_EVENTS_COUNT_BASE + block * std::mem::size_of::<u32>())
+    }
+
+    fn note_event_offset(&self, block: usize, index: usize) -> &AtomicU32 {
+        self.note_event_field(block, index, 0)
+    }
+
+    fn note_event_key(&self, block: usize, index: usize) -> &AtomicU32 {
+        self.note_event_field(block, index, 4)
+    }
+
+    fn note_event_flags(&self, block: usize, index: usize) -> &AtomicU32 {
+        self.note_event_field(block, index, 8)
+    }
+
+    fn note_event_field(&self, block: usize, index: usize, field: usize) -> &AtomicU32 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        assert!(index < MAX_BLOCK_PARAM_EVENTS);
+        self.atomic_u32(
+            NOTE_EVENTS_DATA_BASE
+                + block * MAX_BLOCK_PARAM_EVENTS * NOTE_EVENT_SIZE
+                + index * NOTE_EVENT_SIZE
+                + field,
+        )
     }
 
     fn input_sample(&self, block: usize, sample: usize) -> &AtomicU32 {

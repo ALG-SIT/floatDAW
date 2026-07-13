@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    PluginHealth, SandboxGainChain, SandboxParameterEvent, SandboxSupervisor,
+    PluginHealth, SandboxGainChain, SandboxNoteEvent, SandboxParameterEvent, SandboxSupervisor,
 };
 
 fn host_binary() -> &'static Path {
@@ -42,6 +42,23 @@ fn sandbox_bridge_bypasses_when_unhealthy() {
     let _ = chain.process_interleaved_block_rt(&input, &mut output);
     assert_eq!(output, input);
     assert_eq!(chain.health(), PluginHealth::Unavailable);
+}
+
+#[test]
+fn sandbox_bridge_accepts_ordered_sample_accurate_note_events() {
+    let chain = SandboxGainChain::local_fallback(0);
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        sample_offset: 17,
+        key: 64,
+        velocity: 111,
+        note_on: true,
+    }));
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        sample_offset: 63,
+        key: 64,
+        velocity: 0,
+        note_on: false,
+    }));
 }
 
 #[test]

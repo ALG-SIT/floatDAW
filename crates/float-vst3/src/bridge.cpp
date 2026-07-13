@@ -4,6 +4,7 @@
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
@@ -362,6 +363,36 @@ struct FloatVst3Handle {
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
+    class InputEvents final : public IEventList {
+    public:
+        tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+            if (FUnknownPrivate::iidEqual(iid, IEventList::iid) ||
+                FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+                *obj = static_cast<IEventList*>(this);
+                return kResultOk;
+            }
+            *obj = nullptr;
+            return kNoInterface;
+        }
+        uint32 PLUGIN_API addRef() override { return 1000; }
+        uint32 PLUGIN_API release() override { return 1000; }
+        int32 PLUGIN_API getEventCount() override { return count; }
+        tresult PLUGIN_API getEvent(int32 index, Event& event) override {
+            if (index < 0 || index >= count) return kInvalidArgument;
+            event = events[index];
+            return kResultOk;
+        }
+        tresult PLUGIN_API addEvent(Event& event) override {
+            if (count >= capacity) return kOutOfMemory;
+            events[count++] = event;
+            return kResultOk;
+        }
+        void clear() { count = 0; }
+    private:
+        static constexpr int32 capacity = 256;
+        Event events[capacity] {};
+        int32 count {0};
+    } input_events;
     ProcessContext context {};
     AudioBusBuffers input_bus {};
     AudioBusBuffers output_bus {};
@@ -627,6 +658,37 @@ int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double 
     return 1;
 }
 
+void float_vst3_clear_note_events(FloatVst3Handle* handle) {
+    if (handle) handle->input_events.clear();
+}
+
+int32_t float_vst3_add_note_event(FloatVst3Handle* handle, int32_t sample_offset,
+                                  uint8_t key, uint8_t velocity, int32_t note_on) {
+    if (!handle || sample_offset < 0) return 0;
+    Event event {};
+    event.busIndex = 0;
+    event.sampleOffset = sample_offset;
+    event.ppqPosition = 0.0;
+    event.flags = Event::kIsLive;
+    if (note_on) {
+        event.type = Event::kNoteOnEvent;
+        event.noteOn.channel = 0;
+        event.noteOn.pitch = key;
+        event.noteOn.tuning = 0.0f;
+        event.noteOn.velocity = static_cast<float>(velocity) / 127.0f;
+        event.noteOn.length = 0;
+        event.noteOn.noteId = key;
+    } else {
+        event.type = Event::kNoteOffEvent;
+        event.noteOff.channel = 0;
+        event.noteOff.pitch = key;
+        event.noteOff.tuning = 0.0f;
+        event.noteOff.velocity = 0.0f;
+        event.noteOff.noteId = key;
+    }
+    return handle->input_events.addEvent(event) == kResultOk ? 1 : 0;
+}
+
 int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
                            float* out_l, float* out_r, int32_t frames) {
     if (!handle || frames < 0) {
@@ -658,9 +720,11 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     data.outputs = &handle->output_bus;
     data.inputParameterChanges = &handle->input_params;
     data.outputParameterChanges = &handle->output_params;
+    data.inputEvents = &handle->input_events;
     data.processContext = &handle->context;
     auto result = handle->processor->process(data);
     handle->input_params.clear();
+    handle->input_events.clear();
 
     if (result == kResultOk && handle->controller) {
         int32_t num_params = handle->output_params.getParameterCount();

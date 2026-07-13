@@ -1,23 +1,24 @@
 //! v3 §8.1 stable project JSON envelope and validated reconstruction.
 
 use float_core::{
-    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, Marker, MediaAsset, MixerState, Pan,
-    Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute, TempoMap,
-    TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    AutomationLane, Clip, CreativeIntent, Db, EffectInstance, LoopRegion, Marker, MediaAsset,
+    MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute,
+    TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
+const ROUTING_SCHEMA_VERSION: u32 = 3;
 
 fn supported_schema(version: u32) -> bool {
     matches!(
         version,
-        LEGACY_SCHEMA_VERSION | PRE_FADER_SCHEMA_VERSION | SCHEMA_VERSION
+        LEGACY_SCHEMA_VERSION | PRE_FADER_SCHEMA_VERSION | ROUTING_SCHEMA_VERSION | SCHEMA_VERSION
     )
 }
 
@@ -62,6 +63,12 @@ pub struct ProjectEnvelope {
     markers: Vec<Marker>,
     #[serde(default)]
     creative_intents: Vec<CreativeIntent>,
+    #[serde(default)]
+    loop_enabled: bool,
+    #[serde(default)]
+    loop_start: u64,
+    #[serde(default)]
+    loop_end: u64,
     project_revision: u64,
 }
 
@@ -102,6 +109,9 @@ impl ProjectEnvelope {
             pool: project.pool().to_vec(),
             markers: project.markers().to_vec(),
             creative_intents: project.creative_intents().to_vec(),
+            loop_enabled: project.loop_region().enabled(),
+            loop_start: project.loop_region().start(),
+            loop_end: project.loop_region().end(),
             project_revision: revision.get(),
         })
     }
@@ -149,13 +159,14 @@ impl ProjectEnvelope {
             .into_iter()
             .map(TrackEnvelope::into_track)
             .collect();
-        let project = Project::with_markers_and_creative_intents(
+        let project = Project::with_project_state(
             meta,
             tracks,
             MixerState::with_sends(self.mixer.master_track, self.mixer.sends),
             self.pool,
             self.markers,
             self.creative_intents,
+            LoopRegion::new(self.loop_enabled, self.loop_start, self.loop_end)?,
         )?;
 
         Ok(LoadedProject {

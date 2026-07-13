@@ -12,8 +12,8 @@ use float_core::{
     DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
     MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
     PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetEffectParam, SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId,
-    TrackKind, TrackMixState, TrackParam,
+    SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode, TimeSignature, Timestamp, Track,
+    TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -1602,7 +1602,7 @@ fn midi_builtin_synth_is_bit_exact() {
 }
 
 #[test]
-fn midi_builtin_synth_does_not_trigger_when_playback_starts_mid_note() {
+fn midi_builtin_synth_chases_when_playback_starts_mid_note() {
     let track = midi_synth_track(
         7_120,
         vec![midi_clip(
@@ -1621,7 +1621,34 @@ fn midi_builtin_synth_does_not_trigger_when_playback_starts_mid_note() {
 
     graph.render_offline_block(24_000, &mut output);
 
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn midi_note_chase_engine_setting_defaults_on_and_can_be_disabled() {
+    let track = midi_synth_track(
+        7_122,
+        vec![midi_clip(
+            7_123,
+            0,
+            1_920_000,
+            vec![midi_note(0, 1_920_000, 60, 100)],
+        )],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let mut service = build_service(project, HashMap::new());
+    let transport = service.transport();
+    assert!(transport.note_chase_enabled());
+    transport.set_note_chase_enabled(false);
+    transport.seek(24_000);
+    transport.play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 512];
+    rt.process(&mut output);
     assert!(output.iter().all(|sample| *sample == 0.0));
+    drop(rt);
+    service.shutdown().unwrap();
 }
 
 #[test]
@@ -2964,29 +2991,145 @@ fn test_loop_playback_wrap() {
         vec![audio_track(2, vec![clip], TrackMixState::default())],
         &[id],
     );
-    let service = build_service(project, media_map(&[(id, 1, &source)]));
-
-    // ループ設定: 20サンプル目から60サンプル目まで
-    service.transport().set_loop(true, 20, 60);
+    let mut service = build_service(project, media_map(&[(id, 1, &source)]));
+    service
+        .apply_batch(
+            Batch::new(
+                "Set project cycle",
+                vec![Command::SetLoopRegion(SetLoopRegion {
+                    enabled: true,
+                    start_sample: 20,
+                    end_sample: 60,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(64),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
 
     // 再生位置40から、1ブロック(50フレーム)レンダーする
     let (output, service) = render(service, 40, 1, 50);
 
-    // 最初の20フレーム (40〜59サンプル目)
+    // The source mapping remains exact on both sides of the wrap. The shared 15 ms
+    // de-click ramp scales samples but does not shift the timeline.
+    let ramp = (SAMPLE_RATE / 1_000 * 15) as f32;
     for frame in 0..20 {
-        let expected = (40 + frame) as f32;
-        assert_eq!(output[frame * 2], expected);
-        assert_eq!(output[frame * 2 + 1], expected);
+        let source_sample = (40 + frame) as f32;
+        let gain = (20 - frame) as f32 / ramp;
+        let expected = source_sample * gain;
+        assert!((output[frame * 2] - expected).abs() < 1e-6);
+        assert_eq!(output[frame * 2], output[frame * 2 + 1]);
     }
-    // 残りの30フレーム (20〜49サンプル目)
     for frame in 20..50 {
-        let expected = (20 + (frame - 20)) as f32;
-        assert_eq!(output[frame * 2], expected);
-        assert_eq!(output[frame * 2 + 1], expected);
+        let source_sample = (20 + (frame - 20)) as f32;
+        let fade_in = (frame - 20) as f32 / ramp;
+        let fade_out = (40 - (frame - 20)) as f32 / ramp;
+        let expected = source_sample * fade_in.min(fade_out);
+        assert!((output[frame * 2] - expected).abs() < 1e-6);
+        assert_eq!(output[frame * 2], output[frame * 2 + 1]);
     }
 
     // 再生位置が 50 になっていることを検証
     assert_eq!(service.transport().position(), 50);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn loop_wrap_and_note_chase_are_allocation_free() {
+    let track = midi_synth_track(
+        64_100,
+        vec![midi_clip(
+            64_101,
+            0,
+            1_920_000,
+            vec![midi_note(0, 1_920_000, 60, 100)],
+        )],
+        TrackMixState::default(),
+    );
+    let base = build_project(vec![track], &[]);
+    let project = Project::with_project_state(
+        base.meta().clone(),
+        base.tracks().to_vec(),
+        base.mixer().clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        float_core::LoopRegion::new(true, 12_000, 24_000).unwrap(),
+    )
+    .unwrap();
+    let mut service = build_service(project, HashMap::new());
+    let transport = service.transport();
+    transport.seek(23_900);
+    transport.play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 512];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    assert_eq!(transport.position(), 12_156);
+    assert!(output.iter().any(|sample| *sample != 0.0));
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn loop_wrap_chases_held_note_and_repeats_note_off() {
+    let mut synth = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(64_111)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.synth".to_owned(),
+        },
+        "synth-slot",
+        0,
+    );
+    synth.set_param("release_ms".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(64_110),
+        TrackKind::Midi,
+        "Loop chase",
+        vec![midi_clip(
+            64_111,
+            0,
+            1_920_000,
+            vec![midi_note(0, 720_000, 60, 127)],
+        )],
+        vec![synth],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let base = build_project(vec![track], &[]);
+    let project = Project::with_project_state(
+        base.meta().clone(),
+        base.tracks().to_vec(),
+        base.mixer().clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        float_core::LoopRegion::new(true, 12_000, 24_000).unwrap(),
+    )
+    .unwrap();
+    let service = build_service(project, HashMap::new());
+    let (output, service) = render(service, 17_000, 19, 1_024);
+    let energy = |from: usize, to: usize| {
+        output[from * 2..to * 2]
+            .iter()
+            .map(|sample| sample.abs())
+            .sum::<f32>()
+    };
+    assert_eq!(energy(5_500, 6_500), 0.0, "release must finish before wrap");
+    assert!(
+        energy(7_800, 8_800) > 0.0,
+        "held note must be chased at loop start"
+    );
+    assert_eq!(
+        energy(17_500, 18_500),
+        0.0,
+        "the repeated note-off must release the chased voice"
+    );
     service.shutdown().unwrap();
 }
 

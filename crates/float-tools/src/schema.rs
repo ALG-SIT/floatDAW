@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::{ToolError, ToolErrorCode};
 
 /// v3 §6 command envelope schema version.
-pub const COMMAND_SCHEMA_VERSION: u32 = 7;
+pub const COMMAND_SCHEMA_VERSION: u32 = 8;
 
 /// Returns the Batch-visible command schema containing no Planned commands.
 pub fn published_command_schema() -> Value {

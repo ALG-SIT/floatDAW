@@ -223,6 +223,8 @@ pub enum CommandKind {
     DeleteClip,
     /// Change project tempo.
     SetTempo,
+    /// Set the persisted project cycle playback range.
+    SetLoopRegion,
     /// Add one positioned tempo change.
     AddTempoChange,
     /// Move one positioned tempo change.
@@ -315,6 +317,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SetClipTimebase,
     CommandKind::DeleteClip,
     CommandKind::SetTempo,
+    CommandKind::SetLoopRegion,
     CommandKind::AddTempoChange,
     CommandKind::MoveTempoChange,
     CommandKind::SetTempoChangeBpm,
@@ -607,6 +610,17 @@ pub struct SetTempo {
     pub bpm: f64,
     /// Optional musical anchor.
     pub at: Option<BeatTick>,
+}
+
+/// Sets the persisted project cycle playback range in absolute samples.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetLoopRegion {
+    /// Whether cycle playback is enabled.
+    pub enabled: bool,
+    /// Inclusive cycle start sample.
+    pub start_sample: u64,
+    /// Exclusive cycle end sample.
+    pub end_sample: u64,
 }
 
 /// Adds one step tempo change at a musical position.
@@ -1014,6 +1028,8 @@ pub enum Command {
     DeleteClip(DeleteClip),
     /// Planned tempo edit.
     SetTempo(SetTempo),
+    /// Set the project cycle playback range.
+    SetLoopRegion(SetLoopRegion),
     /// Add a positioned tempo change.
     AddTempoChange(AddTempoChange),
     /// Move a positioned tempo change.
@@ -1108,6 +1124,7 @@ enum PublishedCommandSchema {
     SetClipTimebase(SetClipTimebase),
     DeleteClip(DeleteClip),
     SetTempo(SetTempo),
+    SetLoopRegion(SetLoopRegion),
     AddTempoChange(AddTempoChange),
     MoveTempoChange(MoveTempoChange),
     SetTempoChangeBpm(SetTempoChangeBpm),
@@ -1255,6 +1272,8 @@ pub enum DiffValue {
     Tempo(f64),
     /// Complete project tempo map.
     TempoMap(TempoMap),
+    /// Project cycle playback range.
+    LoopRegion(crate::LoopRegion),
     /// Clip placement.
     Placement(ClipPlacement),
     /// Complete MIDI note list for one clip.
@@ -1419,6 +1438,7 @@ impl_command!(SetClipGain, SetClipGain, SetClipGain);
 impl_command!(SetClipTimebase, SetClipTimebase, SetClipTimebase);
 impl_command!(DeleteClip, DeleteClip, DeleteClip);
 impl_command!(SetTempo, SetTempo, SetTempo);
+impl_command!(SetLoopRegion, SetLoopRegion, SetLoopRegion);
 impl_command!(AddTempoChange, AddTempoChange, AddTempoChange);
 impl_command!(MoveTempoChange, MoveTempoChange, MoveTempoChange);
 impl_command!(SetTempoChangeBpm, SetTempoChangeBpm, SetTempoChangeBpm);
@@ -1528,6 +1548,13 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             }
             let tempo_map = project.meta().tempo_map().set_initial_bpm(command.bpm)?;
             project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::SetLoopRegion(command) => {
+            project.set_loop_region(crate::LoopRegion::new(
+                command.enabled,
+                command.start_sample,
+                command.end_sample,
+            )?);
         }
         Command::AddTempoChange(command) => {
             let tempo_map =
@@ -2068,6 +2095,9 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 at.validate()?;
             }
         }
+        Command::SetLoopRegion(command) => {
+            crate::LoopRegion::new(command.enabled, command.start_sample, command.end_sample)?;
+        }
         Command::AddTempoChange(command) => {
             command.position.validate()?;
             validate_tempo(command.bpm)?;
@@ -2268,6 +2298,9 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             if command.at.is_some() {
                 return Err(CommandError::TempoAnchorUnsupported);
             }
+        }
+        Command::SetLoopRegion(command) => {
+            crate::LoopRegion::new(command.enabled, command.start_sample, command.end_sample)?;
         }
         Command::AddTempoChange(command) => {
             project
@@ -2641,6 +2674,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SetClipTimebase(_) => CommandKind::SetClipTimebase,
         Command::DeleteClip(_) => CommandKind::DeleteClip,
         Command::SetTempo(_) => CommandKind::SetTempo,
+        Command::SetLoopRegion(_) => CommandKind::SetLoopRegion,
         Command::AddTempoChange(_) => CommandKind::AddTempoChange,
         Command::MoveTempoChange(_) => CommandKind::MoveTempoChange,
         Command::SetTempoChangeBpm(_) => CommandKind::SetTempoChangeBpm,
@@ -2720,6 +2754,13 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         Command::SetTempo(_) => {
             tempo_map_change(DiffTarget::Project, DiffOperation::Set, project, &after)
         }
+        Command::SetLoopRegion(_) => DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Set,
+            before: Some(DiffValue::LoopRegion(project.loop_region())),
+            after: Some(DiffValue::LoopRegion(after.loop_region())),
+            quantize_error_samples: None,
+        },
         Command::AddTempoChange(command) => tempo_map_change(
             DiffTarget::TempoChange(command.id),
             DiffOperation::Add,

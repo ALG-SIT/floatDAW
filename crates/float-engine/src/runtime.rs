@@ -198,6 +198,12 @@ impl PlaybackRuntime {
     /// Creates a runtime around one already compiled initial graph.
     pub fn new(initial: CompiledGraph, event_capacity: usize) -> Self {
         let (transport, rt_transport) = transport_pair();
+        let loop_region = initial.loop_region;
+        transport.set_loop(
+            loop_region.enabled(),
+            loop_region.start(),
+            loop_region.end(),
+        );
         let (event_sender, event_receiver) = event_queue(event_capacity);
         Self {
             graph: GraphRuntime::new(initial),
@@ -233,6 +239,7 @@ impl PlaybackRuntime {
                 ActiveClick::default(),
                 ActiveClick::default(),
             ],
+            loop_ramp_in_remaining: 0,
         })
     }
 
@@ -257,12 +264,19 @@ impl PlaybackRuntime {
                     ActiveClick::default(),
                     ActiveClick::default(),
                 ],
+                loop_ramp_in_remaining: 0,
             }
         })
     }
 
     /// Publishes a Service-compiled graph and attempts deferred reclamation.
     pub fn publish(&mut self, graph: CompiledGraph) {
+        let loop_region = graph.loop_region;
+        self.transport.set_loop(
+            loop_region.enabled(),
+            loop_region.start(),
+            loop_region.end(),
+        );
         self.graph.publish(graph);
     }
 
@@ -353,6 +367,7 @@ pub struct RtProcessor {
     processed_blocks: u64,
     worker_pool: Option<DeadlineWorkerPool>,
     active_clicks: [ActiveClick; 4],
+    loop_ramp_in_remaining: u32,
 }
 
 impl RtProcessor {
@@ -390,6 +405,8 @@ impl RtProcessor {
             .active_graph
             .as_ref()
             .expect("active graph was just installed");
+        active.set_note_chase_enabled(self.transport.note_chase_enabled());
+        let declick_samples = active.declick_ramp_samples();
 
         let mut offset = 0;
         let total_frames = output.len() / 2;
@@ -401,6 +418,7 @@ impl RtProcessor {
             if loop_enabled && loop_start < loop_end {
                 if position >= loop_end {
                     position = loop_start;
+                    self.loop_ramp_in_remaining = declick_samples;
                 }
                 if position < loop_end && position + chunk_frames as u64 > loop_end {
                     chunk_frames = (loop_end - position) as usize;
@@ -493,6 +511,30 @@ impl RtProcessor {
                     }
                 }
 
+                if loop_enabled && loop_start < loop_end {
+                    for frame in 0..chunk_frames {
+                        let sample = position.saturating_add(frame as u64);
+                        let fade_out = loop_end
+                            .saturating_sub(sample)
+                            .min(u64::from(declick_samples));
+                        let out_gain = fade_out as f32 / declick_samples as f32;
+                        let in_gain = if self.loop_ramp_in_remaining == 0 {
+                            1.0
+                        } else {
+                            let elapsed =
+                                declick_samples.saturating_sub(self.loop_ramp_in_remaining) as f32;
+                            self.loop_ramp_in_remaining =
+                                self.loop_ramp_in_remaining.saturating_sub(1);
+                            elapsed / declick_samples as f32
+                        };
+                        let gain = out_gain.min(in_gain).clamp(0.0, 1.0);
+                        chunk_output[frame * 2] *= gain;
+                        chunk_output[frame * 2 + 1] *= gain;
+                    }
+                } else {
+                    self.loop_ramp_in_remaining = 0;
+                }
+
                 position = position.saturating_add(chunk_frames as u64);
                 offset += chunk_frames;
             } else {
@@ -503,6 +545,7 @@ impl RtProcessor {
         // ラップ直後に loop_end に到達している可能性を考慮し、再度ラップ
         if loop_enabled && loop_start < loop_end && position >= loop_end {
             position = loop_start;
+            self.loop_ramp_in_remaining = declick_samples;
         }
 
         self.transport.advance_to(position);

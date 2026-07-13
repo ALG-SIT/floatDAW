@@ -5,10 +5,11 @@ use std::fs;
 use float_core::{
     AudioClipContent, AutomationLane, AutomationLaneId, BeatTick, Clip, ClipContent, ClipExtent,
     ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue,
-    EffectInstance, Fade, FadeCurve, InstanceId, IntentScope, IntentStatement, MediaAsset, MediaId,
-    MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PreferenceAction, PreferenceEvent,
-    Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap,
-    TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    EffectInstance, Fade, FadeCurve, InstanceId, IntentScope, IntentStatement, LoopRegion,
+    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan,
+    PreferenceAction, PreferenceEvent, Project, ProjectId, ProjectMeta, ProjectRevision,
+    SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind,
+    TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
@@ -355,6 +356,40 @@ fn schema_two_send_without_pre_fader_migrates_bit_exactly_to_post_fader() {
         (-7.125_f64).to_bits()
     );
     assert!(!loaded.project().mixer().sends()[0].pre_fader);
+}
+
+#[test]
+fn schema_three_without_cycle_fields_migrates_to_disabled_default() {
+    let project = generated_project(64, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(64), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(3);
+    let object = json.as_object_mut().unwrap();
+    object.remove("loop_enabled");
+    object.remove("loop_start");
+    object.remove("loop_end");
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    assert_eq!(loaded.project().loop_region(), LoopRegion::default());
+}
+
+#[test]
+fn cycle_region_round_trips_in_schema_four() {
+    let base = generated_project(640, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
+    let project = Project::with_project_state(
+        base.meta().clone(),
+        base.tracks().to_vec(),
+        base.mixer().clone(),
+        base.pool().to_vec(),
+        base.markers().to_vec(),
+        base.creative_intents().to_vec(),
+        LoopRegion::new(true, 12_345, 67_890).unwrap(),
+    )
+    .unwrap();
+    let bytes = serialize_project_json(&project, ProjectRevision::new(640), "0.1.0").unwrap();
+    let loaded = deserialize_project_json(&bytes).unwrap();
+    assert_eq!(loaded.project().loop_region(), project.loop_region());
 }
 
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {

@@ -8,7 +8,7 @@ use tauri::Emitter;
 use float_core::{
     Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
     ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, DeleteClip, MediaId,
-    MixerState, PermissionClass, PermissionLevel, Project, SampleTime, StretchMode,
+    MixerState, PermissionClass, PermissionLevel, Project, SampleTime, SetLoopRegion, StretchMode,
     TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
     command_capability,
 };
@@ -95,6 +95,8 @@ pub struct TransportView {
     pub loop_start: u64,
     /// Loop end sample.
     pub loop_end: u64,
+    /// Whether notes active at seek/wrap positions are chased.
+    pub note_chase_enabled: bool,
     /// Whether the metronome click is enabled.
     pub metronome_enabled: bool,
     /// The metronome click volume.
@@ -1110,9 +1112,25 @@ impl DesktopFacade {
                 enabled,
                 start_sample,
                 end_sample,
-            } => self
-                .tool_api
-                .transport_set_loop(enabled, start_sample, end_sample),
+            } => {
+                self.tool_api.execute_commands(Batch::new(
+                    "Set cycle region",
+                    vec![Command::SetLoopRegion(SetLoopRegion {
+                        enabled,
+                        start_sample,
+                        end_sample,
+                    })],
+                ))?;
+                let transport = self.service.transport();
+                Ok(TransportStateView {
+                    playing: transport.is_playing(),
+                    position_sample: transport.position(),
+                    loop_enabled: transport.loop_enabled(),
+                    loop_start: transport.loop_start(),
+                    loop_end: transport.loop_end(),
+                    note_chase_enabled: transport.note_chase_enabled(),
+                })
+            }
         }?;
         Ok(result)
     }
@@ -1302,6 +1320,7 @@ impl DesktopFacade {
             loop_enabled: transport.loop_enabled(),
             loop_start: transport.loop_start(),
             loop_end: transport.loop_end(),
+            note_chase_enabled: transport.note_chase_enabled(),
             metronome_enabled: transport.is_metronome_enabled(),
             metronome_volume: transport.metronome_volume(),
         }

@@ -61,6 +61,9 @@ pub enum ProjectError {
     /// A creative intent section range was empty or inverted.
     #[error("creative intent section must have start_sample < end_sample")]
     InvalidIntentSection,
+    /// An enabled project loop had an empty or inverted sample range.
+    #[error("enabled project loop must have loop_start < loop_end")]
+    InvalidLoopRegion,
     /// More than one master track was present.
     #[error("a project may contain at most one master track")]
     MultipleMasterTracks,
@@ -92,6 +95,43 @@ pub enum ProjectError {
     /// A nested time invariant failed.
     #[error(transparent)]
     Time(#[from] TimeModelError),
+}
+
+/// Project-level cycle playback range in absolute timeline samples.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoopRegion {
+    loop_enabled: bool,
+    loop_start: u64,
+    loop_end: u64,
+}
+
+impl LoopRegion {
+    /// Creates a validated project cycle range.
+    pub fn new(loop_enabled: bool, loop_start: u64, loop_end: u64) -> Result<Self, ProjectError> {
+        if loop_enabled && loop_start >= loop_end {
+            return Err(ProjectError::InvalidLoopRegion);
+        }
+        Ok(Self {
+            loop_enabled,
+            loop_start,
+            loop_end,
+        })
+    }
+
+    /// Returns whether cycle playback is enabled.
+    pub const fn enabled(self) -> bool {
+        self.loop_enabled
+    }
+
+    /// Returns the inclusive cycle start sample.
+    pub const fn start(self) -> u64 {
+        self.loop_start
+    }
+
+    /// Returns the exclusive cycle end sample.
+    pub const fn end(self) -> u64 {
+        self.loop_end
+    }
 }
 
 /// stable opaque identifier for a marker.
@@ -1184,6 +1224,7 @@ pub struct Project {
     pool: Arc<Vec<MediaAsset>>,
     markers: Arc<Vec<Marker>>,
     creative_intents: Arc<Vec<CreativeIntent>>,
+    loop_region: LoopRegion,
 }
 
 impl Project {
@@ -1224,6 +1265,27 @@ impl Project {
         markers: Vec<Marker>,
         creative_intents: Vec<CreativeIntent>,
     ) -> Result<Self, ProjectError> {
+        Self::with_project_state(
+            meta,
+            tracks,
+            mixer,
+            pool,
+            markers,
+            creative_intents,
+            LoopRegion::default(),
+        )
+    }
+
+    /// Creates and validates a project snapshot including project-level cycle state.
+    pub fn with_project_state(
+        meta: ProjectMeta,
+        tracks: Vec<Track>,
+        mixer: MixerState,
+        pool: Vec<MediaAsset>,
+        markers: Vec<Marker>,
+        creative_intents: Vec<CreativeIntent>,
+        loop_region: LoopRegion,
+    ) -> Result<Self, ProjectError> {
         let project = Self {
             meta: Arc::new(meta),
             tracks: Arc::new(tracks),
@@ -1231,6 +1293,7 @@ impl Project {
             pool: Arc::new(pool),
             markers: Arc::new(markers),
             creative_intents: Arc::new(creative_intents),
+            loop_region,
         };
         project.validate()?;
         Ok(project)
@@ -1264,6 +1327,11 @@ impl Project {
     /// Returns project-level markers.
     pub fn markers(&self) -> &[Marker] {
         &self.markers
+    }
+
+    /// Returns the persisted project cycle range.
+    pub const fn loop_region(&self) -> LoopRegion {
+        self.loop_region
     }
 
     /// Finds one track by stable identifier.
@@ -1377,18 +1445,33 @@ impl Project {
             new_tracks.push(new_track);
         }
 
-        Self::with_markers_and_creative_intents(
+        let scale_loop_sample = |sample: u64| {
+            ((sample as f64 * new_sample_rate as f64 / old_sample_rate as f64).round()) as u64
+        };
+        let loop_region = LoopRegion::new(
+            self.loop_region.enabled(),
+            scale_loop_sample(self.loop_region.start()),
+            scale_loop_sample(self.loop_region.end()),
+        )?;
+
+        Self::with_project_state(
             new_meta,
             new_tracks,
             (*self.mixer).clone(),
             self.pool.iter().cloned().collect(),
             self.markers.iter().cloned().collect(),
             self.creative_intents.iter().cloned().collect(),
+            loop_region,
         )
     }
 
     /// Re-validates all Phase 0 project invariants.
     pub fn validate(&self) -> Result<(), ProjectError> {
+        LoopRegion::new(
+            self.loop_region.enabled(),
+            self.loop_region.start(),
+            self.loop_region.end(),
+        )?;
         if self.meta.sample_rate == 0 {
             return Err(ProjectError::ZeroSampleRate);
         }
@@ -1500,6 +1583,10 @@ impl Project {
 
     pub(crate) fn creative_intents_mut(&mut self) -> &mut Vec<CreativeIntent> {
         Arc::make_mut(&mut self.creative_intents)
+    }
+
+    pub(crate) fn set_loop_region(&mut self, loop_region: LoopRegion) {
+        self.loop_region = loop_region;
     }
 
     pub(crate) fn meta_mut(&mut self) -> &mut ProjectMeta {

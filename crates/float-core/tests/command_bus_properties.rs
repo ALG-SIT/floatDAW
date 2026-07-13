@@ -8,14 +8,50 @@ use float_core::{
     FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId, MediaStorageMode,
     MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel, Project, ProjectId,
     ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetClipGain,
-    SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade, SetNoteVelocity,
-    SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature,
-    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip, UpsertSend,
+    SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade, SetLoopRegion,
+    SetNoteVelocity, SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase,
+    TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
+    UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
 
 const PROPERTY_CASES: u32 = 256;
+
+#[test]
+fn set_loop_region_is_validated_diffed_and_undoable() {
+    let mut bus = CommandBus::new(project(Vec::new()));
+    let command = Command::SetLoopRegion(SetLoopRegion {
+        enabled: true,
+        start_sample: 12_000,
+        end_sample: 48_000,
+    });
+    let diff = command.describe(bus.project());
+    assert_eq!(diff.changes().len(), 1);
+    assert_eq!(diff.changes()[0].target, float_core::DiffTarget::Project);
+
+    let before = bus.project().clone();
+    bus.apply_batch(
+        Batch::new("Set cycle", vec![command]),
+        user_context(64, permissive_policy(8)),
+    )
+    .unwrap();
+    let after = bus.project().clone();
+    assert_eq!(after.loop_region().start(), 12_000);
+    assert_eq!(after.loop_region().end(), 48_000);
+    assert!(after.loop_region().enabled());
+    bus.undo(&permissive_policy(8), false).unwrap();
+    assert_eq!(bus.project(), &before);
+    bus.redo(&permissive_policy(8), false).unwrap();
+    assert_eq!(bus.project(), &after);
+
+    let invalid = SetLoopRegion {
+        enabled: true,
+        start_sample: 48_000,
+        end_sample: 48_000,
+    };
+    assert!(invalid.validate(&after).is_err());
+}
 
 fn project_id(value: u128) -> ProjectId {
     ProjectId::from_uuid(Uuid::from_u128(value))

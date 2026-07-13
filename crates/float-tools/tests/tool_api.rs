@@ -244,11 +244,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v7_capabilities_publish_embedding_analysis() {
+fn schema_v8_capabilities_publish_embedding_analysis() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v5");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 7);
-    assert_eq!(capabilities.command_schema_version, 7);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 8);
+    assert_eq!(capabilities.command_schema_version, 8);
     assert!(
         capabilities
             .supported_analysis_kinds

@@ -158,6 +158,18 @@ impl AuProcessor {
     ) -> Result<(), AuError> {
         self.inner.process_interleaved(input, output)
     }
+
+    /// Sends one sample-offset MIDI event through the Audio Unit music-device API.
+    pub fn send_midi_event(
+        &mut self,
+        status: u8,
+        data1: u8,
+        data2: u8,
+        sample_offset: u32,
+    ) -> Result<(), AuError> {
+        self.inner
+            .send_midi_event(status, data1, data2, sample_offset)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -326,6 +338,13 @@ mod platform {
             inOutputBusNumber: u32,
             inNumberFrames: u32,
             ioData: *mut AudioBufferList2,
+        ) -> OSStatus;
+        fn MusicDeviceMIDIEvent(
+            inUnit: AudioUnit,
+            inStatus: u32,
+            inData1: u32,
+            inData2: u32,
+            inOffsetSampleFrame: u32,
         ) -> OSStatus;
         fn CFStringGetCStringPtr(theString: CFStringRef, encoding: u32) -> *const i8;
         fn CFStringGetCString(
@@ -609,6 +628,28 @@ mod platform {
             self.sample_time += frames as f64;
             Ok(())
         }
+
+        pub fn send_midi_event(
+            &mut self,
+            status: u8,
+            data1: u8,
+            data2: u8,
+            sample_offset: u32,
+        ) -> Result<(), AuError> {
+            // SAFETY: unit is initialized and scalar MIDI arguments have no borrowed lifetime.
+            check(
+                unsafe {
+                    MusicDeviceMIDIEvent(
+                        self.unit.as_ptr(),
+                        u32::from(status),
+                        u32::from(data1),
+                        u32::from(data2),
+                        sample_offset,
+                    )
+                },
+                "MusicDeviceMIDIEvent",
+            )
+        }
     }
 
     impl Drop for AuProcessorInner {
@@ -745,6 +786,16 @@ mod platform {
             &mut self,
             _input: &[f32],
             _output: &mut [f32],
+        ) -> Result<(), AuError> {
+            Err(AuError::Unavailable)
+        }
+
+        pub fn send_midi_event(
+            &mut self,
+            _status: u8,
+            _data1: u8,
+            _data2: u8,
+            _sample_offset: u32,
         ) -> Result<(), AuError> {
             Err(AuError::Unavailable)
         }

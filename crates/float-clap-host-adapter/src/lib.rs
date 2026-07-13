@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::params::PluginParams;
 use clack_extensions::state::PluginState;
-use clack_host::events::event_types::ParamValueEvent;
+use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::prelude::*;
 use clack_host::utils::Cookie;
 use thiserror::Error;
@@ -93,6 +93,19 @@ pub struct RetainedParameterEvent {
     pub value: f64,
 }
 
+/// One sample-accurate MIDI note event sent to a retained CLAP process call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedNoteEvent {
+    /// Direct `clap_event_header.time` block offset.
+    pub sample_offset: u32,
+    /// MIDI key number.
+    pub key: u8,
+    /// MIDI velocity; ignored for note-off.
+    pub velocity: u8,
+    /// True for note-on and false for note-off.
+    pub note_on: bool,
+}
+
 struct RetainedRuntime {
     started: Option<StartedPluginAudioProcessor<FloatHost>>,
     stopped: Option<StoppedPluginAudioProcessor<FloatHost>>,
@@ -147,6 +160,7 @@ struct RetainedChainState {
     audio: Vec<f32>,
     dry: Vec<f32>,
     events: Vec<Vec<RetainedParameterEvent>>,
+    note_events: Vec<Vec<RetainedNoteEvent>>,
     frames: usize,
 }
 
@@ -202,6 +216,9 @@ impl RetainedClapChain {
                 events: (0..processors.len())
                     .map(|_| Vec::with_capacity(event_capacity))
                     .collect(),
+                note_events: (0..processors.len())
+                    .map(|_| Vec::with_capacity(event_capacity))
+                    .collect(),
                 frames: 0,
             }),
             processors,
@@ -254,6 +271,9 @@ impl RetainedClapChain {
         for events in &mut state.events {
             events.clear();
         }
+        for events in &mut state.note_events {
+            events.clear();
+        }
         self.access.store(false, Ordering::Release);
         true
     }
@@ -294,7 +314,39 @@ impl RetainedClapChain {
             && event.value.is_finite();
         let pushed = if valid {
             let events = &mut state.events[processor];
-            if events.len() < self.event_capacity
+            if events.len() + state.note_events[processor].len() < self.event_capacity
+                && events
+                    .last()
+                    .is_none_or(|previous| previous.sample_offset <= event.sample_offset)
+            {
+                events.push(event);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.access.store(false, Ordering::Release);
+        pushed
+    }
+
+    /// Appends one ordered MIDI note event for one retained instance.
+    pub fn push_note_event(&self, processor: usize, event: RetainedNoteEvent) -> bool {
+        if self
+            .access
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: guarded as in `begin_block`.
+        let state = unsafe { &mut *self.state.get() };
+        let valid =
+            processor < state.note_events.len() && (event.sample_offset as usize) < state.frames;
+        let pushed = if valid {
+            let events = &mut state.note_events[processor];
+            if events.len() + state.events[processor].len() < self.event_capacity
                 && events
                     .last()
                     .is_none_or(|previous| previous.sample_offset <= event.sample_offset)
@@ -327,8 +379,11 @@ impl RetainedClapChain {
         state.dry[..samples].copy_from_slice(&state.audio[..samples]);
         let mut ok = true;
         for (index, processor) in self.processors.iter().enumerate() {
-            if !processor.process_stereo_in_place(&mut state.audio[..samples], &state.events[index])
-            {
+            if !processor.process_stereo_in_place(
+                &mut state.audio[..samples],
+                &state.events[index],
+                &state.note_events[index],
+            ) {
                 ok = false;
                 break;
             }
@@ -551,18 +606,28 @@ impl RetainedClapProcessor {
         &self,
         audio: &mut [f32],
         events: &[RetainedParameterEvent],
+        note_events: &[RetainedNoteEvent],
     ) -> bool {
         if !audio.len().is_multiple_of(2) {
             return false;
         }
         let frames = audio.len() / 2;
-        if frames > self.max_frames || events.len() > self.event_capacity {
+        if frames > self.max_frames
+            || events.len() > self.event_capacity
+            || events.len().saturating_add(note_events.len()) > self.event_capacity
+        {
             return false;
         }
         if events
             .iter()
             .any(|event| event.sample_offset as usize >= frames || !event.value.is_finite())
             || events
+                .windows(2)
+                .any(|pair| pair[0].sample_offset > pair[1].sample_offset)
+            || note_events
+                .iter()
+                .any(|event| event.sample_offset as usize >= frames)
+            || note_events
                 .windows(2)
                 .any(|pair| pair[0].sample_offset > pair[1].sample_offset)
         {
@@ -591,14 +656,39 @@ impl RetainedClapProcessor {
             runtime.input_channels[1][frame] = samples[1];
         }
         runtime.input_events.clear();
-        for event in events {
-            runtime.input_events.push(&ParamValueEvent::new(
-                event.sample_offset,
-                ClapId::new(event.parameter_id),
-                Pckn::match_all(),
-                event.value,
-                Cookie::empty(),
-            ));
+        let mut parameter_index = 0;
+        let mut note_index = 0;
+        while parameter_index < events.len() || note_index < note_events.len() {
+            let take_parameter = note_index == note_events.len()
+                || (parameter_index < events.len()
+                    && events[parameter_index].sample_offset
+                        <= note_events[note_index].sample_offset);
+            if take_parameter {
+                let event = events[parameter_index];
+                runtime.input_events.push(&ParamValueEvent::new(
+                    event.sample_offset,
+                    ClapId::new(event.parameter_id),
+                    Pckn::match_all(),
+                    event.value,
+                    Cookie::empty(),
+                ));
+                parameter_index += 1;
+            } else {
+                let event = note_events[note_index];
+                let target = Pckn::new(0_u16, 0_u16, u16::from(event.key), u32::from(event.key));
+                if event.note_on {
+                    runtime.input_events.push(&NoteOnEvent::new(
+                        event.sample_offset,
+                        target,
+                        f64::from(event.velocity) / 127.0,
+                    ));
+                } else {
+                    runtime
+                        .input_events
+                        .push(&NoteOffEvent::new(event.sample_offset, target, 0.0));
+                }
+                note_index += 1;
+            }
         }
         runtime.output_events.clear();
         let input_events = InputEvents::from_buffer(&runtime.input_events);
