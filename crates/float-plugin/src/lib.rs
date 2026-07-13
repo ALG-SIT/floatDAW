@@ -9,8 +9,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
-    COMPRESSOR_PARAMETERS, Compressor, EQ_PARAMETERS, ParameterMetadata, PolySynth,
-    SYNTH_PARAMETERS, StereoProcessor, ThreeBandEq,
+    CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor, DELAY_PARAMETERS, EQ_PARAMETERS,
+    GATE_PARAMETERS, LIMITER_PARAMETERS, Limiter, NoiseGate, ParameterMetadata, PolySynth,
+    REVERB_PARAMETERS, Reverb, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Saturator, StereoDelay,
+    StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -182,6 +184,18 @@ pub enum RtPluginProcessor {
     Compressor(RtCompressor),
     /// Float sixteen-voice polyphonic synthesizer.
     Synth(Box<PolySynth>),
+    /// Float stereo feedback delay.
+    StereoDelay(Box<StereoDelay>),
+    /// Float Freeverb-style reverberator.
+    Reverb(Box<Reverb>),
+    /// Float lookahead peak limiter.
+    Limiter(Box<Limiter>),
+    /// Float oversampled soft clipper.
+    Saturator(Box<Saturator>),
+    /// Float modulated delay chorus.
+    Chorus(Box<Chorus>),
+    /// Float hysteretic noise gate.
+    NoiseGate(Box<NoiseGate>),
     /// Fixed sample delay used by latency-reporting processors and PDC tests.
     Delay(RtDelay),
 }
@@ -198,6 +212,12 @@ impl RtPluginProcessor {
             "float.eq" => Self::Eq(RtThreeBandEq::new(sample_rate)),
             "float.comp" => Self::Compressor(RtCompressor::new(sample_rate)),
             "float.synth" => Self::Synth(Box::new(PolySynth::new(sample_rate))),
+            "float.delay" => Self::StereoDelay(Box::new(StereoDelay::new(sample_rate))),
+            "float.reverb" => Self::Reverb(Box::new(Reverb::new(sample_rate))),
+            "float.limiter" => Self::Limiter(Box::new(Limiter::new(sample_rate))),
+            "float.saturator" => Self::Saturator(Box::new(Saturator::new(sample_rate))),
+            "float.chorus" => Self::Chorus(Box::new(Chorus::new(sample_rate))),
+            "float.gate" => Self::NoiseGate(Box::new(NoiseGate::new(sample_rate))),
             "test.latency" => Self::Delay(RtDelay::new(latency_samples)),
             _ => return Err(PluginError::NotFound(id.to_owned())),
         };
@@ -279,6 +299,12 @@ impl RtPluginProcessor {
             Self::Eq(processor) => processor.set_parameter(id, value),
             Self::Compressor(processor) => processor.set_parameter(id, value),
             Self::Synth(processor) => processor.set_parameter(id, value),
+            Self::StereoDelay(processor) => processor.set_parameter(id, value),
+            Self::Reverb(processor) => processor.set_parameter(id, value),
+            Self::Limiter(processor) => processor.set_parameter(id, value),
+            Self::Saturator(processor) => processor.set_parameter(id, value),
+            Self::Chorus(processor) => processor.set_parameter(id, value),
+            Self::NoiseGate(processor) => processor.set_parameter(id, value),
             Self::Delay(_) => false,
         }
     }
@@ -289,6 +315,12 @@ impl RtPluginProcessor {
             Self::Eq(processor) => processor.process_frame(left, right),
             Self::Compressor(processor) => processor.process_frame(left, right),
             Self::Synth(processor) => processor.process_frame(left, right),
+            Self::StereoDelay(processor) => processor.process_frame(left, right),
+            Self::Reverb(processor) => processor.process_frame(left, right),
+            Self::Limiter(processor) => processor.process_frame(left, right),
+            Self::Saturator(processor) => processor.process_frame(left, right),
+            Self::Chorus(processor) => processor.process_frame(left, right),
+            Self::NoiseGate(processor) => processor.process_frame(left, right),
             Self::Delay(processor) => processor.process_frame(left, right),
         }
     }
@@ -316,6 +348,22 @@ impl RtPluginProcessor {
     pub fn reset_instrument(&self) {
         if let Self::Synth(processor) = self {
             processor.reset();
+        }
+    }
+
+    /// Updates project tempo for processors that support tempo synchronization.
+    pub fn set_tempo(&self, bpm: f64) {
+        if let Self::StereoDelay(processor) = self {
+            processor.set_tempo(bpm);
+        }
+    }
+
+    /// Reports the processor's current fixed processing latency.
+    pub fn latency_samples(&self) -> u32 {
+        match self {
+            Self::Limiter(processor) => processor.latency_samples(),
+            Self::Delay(processor) => (processor.samples.len() / 2) as u32,
+            _ => 0,
         }
     }
 }
@@ -512,7 +560,7 @@ fn time_coefficient(sample_rate: f64, milliseconds: f64) -> f64 {
     (-1.0 / (sample_rate * milliseconds * 0.001)).exp()
 }
 
-/// Built-in EQ, compressor, and synthesizer backend.
+/// Built-in Float DSP backend.
 #[derive(Default)]
 pub struct BuiltInBackend;
 
@@ -522,22 +570,38 @@ impl PluginBackend for BuiltInBackend {
     }
 
     fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        ["float.eq", "float.comp", "float.synth"]
-            .into_iter()
-            .map(|id| PluginDescriptor {
-                plugin_id: PluginId {
-                    backend: BackendKind::BuiltIn,
-                    id: id.to_owned(),
-                },
-                name: match id {
-                    "float.eq" => "Float EQ",
-                    "float.comp" => "Float Compressor",
-                    _ => "Float Synth",
-                }
-                .to_owned(),
-                stereo_audio_effect: true,
-            })
-            .collect()
+        [
+            "float.eq",
+            "float.comp",
+            "float.synth",
+            "float.delay",
+            "float.reverb",
+            "float.limiter",
+            "float.saturator",
+            "float.chorus",
+            "float.gate",
+        ]
+        .into_iter()
+        .map(|id| PluginDescriptor {
+            plugin_id: PluginId {
+                backend: BackendKind::BuiltIn,
+                id: id.to_owned(),
+            },
+            name: match id {
+                "float.eq" => "Float EQ",
+                "float.comp" => "Float Compressor",
+                "float.synth" => "Float Synth",
+                "float.delay" => "Float Stereo Delay",
+                "float.reverb" => "Float Reverb",
+                "float.limiter" => "Float Limiter",
+                "float.saturator" => "Float Saturator",
+                "float.chorus" => "Float Chorus",
+                _ => "Float Noise Gate",
+            }
+            .to_owned(),
+            stereo_audio_effect: true,
+        })
+        .collect()
     }
 
     fn instantiate(
@@ -552,6 +616,12 @@ impl PluginBackend for BuiltInBackend {
             "float.eq" => Ok(Box::new(DspInstance::eq(sample_rate))),
             "float.comp" => Ok(Box::new(DspInstance::compressor(sample_rate))),
             "float.synth" => Ok(Box::new(DspInstance::synth(sample_rate))),
+            "float.delay" => Ok(Box::new(DspInstance::delay(sample_rate))),
+            "float.reverb" => Ok(Box::new(DspInstance::reverb(sample_rate))),
+            "float.limiter" => Ok(Box::new(DspInstance::limiter(sample_rate))),
+            "float.saturator" => Ok(Box::new(DspInstance::saturator(sample_rate))),
+            "float.chorus" => Ok(Box::new(DspInstance::chorus(sample_rate))),
+            "float.gate" => Ok(Box::new(DspInstance::gate(sample_rate))),
             _ => Err(PluginError::NotFound(id.id.clone())),
         }
     }
@@ -561,6 +631,12 @@ enum DspCore {
     Eq(ThreeBandEq),
     Compressor(Compressor),
     Synth(Box<PolySynth>),
+    Delay(Box<StereoDelay>),
+    Reverb(Box<Reverb>),
+    Limiter(Box<Limiter>),
+    Saturator(Box<Saturator>),
+    Chorus(Box<Chorus>),
+    Gate(Box<NoiseGate>),
 }
 
 struct DspInstance {
@@ -590,11 +666,54 @@ impl DspInstance {
         }
     }
 
+    fn delay(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.delay",
+            core: DspCore::Delay(Box::new(StereoDelay::new(sample_rate))),
+        }
+    }
+    fn reverb(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.reverb",
+            core: DspCore::Reverb(Box::new(Reverb::new(sample_rate))),
+        }
+    }
+    fn limiter(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.limiter",
+            core: DspCore::Limiter(Box::new(Limiter::new(sample_rate))),
+        }
+    }
+    fn saturator(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.saturator",
+            core: DspCore::Saturator(Box::new(Saturator::new(sample_rate))),
+        }
+    }
+    fn chorus(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.chorus",
+            core: DspCore::Chorus(Box::new(Chorus::new(sample_rate))),
+        }
+    }
+    fn gate(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.gate",
+            core: DspCore::Gate(Box::new(NoiseGate::new(sample_rate))),
+        }
+    }
+
     fn core(&self) -> &dyn StereoProcessor {
         match &self.core {
             DspCore::Eq(value) => value,
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_ref(),
+            DspCore::Delay(value) => value.as_ref(),
+            DspCore::Reverb(value) => value.as_ref(),
+            DspCore::Limiter(value) => value.as_ref(),
+            DspCore::Saturator(value) => value.as_ref(),
+            DspCore::Chorus(value) => value.as_ref(),
+            DspCore::Gate(value) => value.as_ref(),
         }
     }
 
@@ -603,6 +722,12 @@ impl DspInstance {
             DspCore::Eq(value) => value,
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_mut(),
+            DspCore::Delay(value) => value.as_mut(),
+            DspCore::Reverb(value) => value.as_mut(),
+            DspCore::Limiter(value) => value.as_mut(),
+            DspCore::Saturator(value) => value.as_mut(),
+            DspCore::Chorus(value) => value.as_mut(),
+            DspCore::Gate(value) => value.as_mut(),
         }
     }
 }
@@ -619,6 +744,12 @@ impl PluginInstance for DspInstance {
             DspCore::Eq(_) => EQ_PARAMETERS,
             DspCore::Compressor(_) => COMPRESSOR_PARAMETERS,
             DspCore::Synth(_) => SYNTH_PARAMETERS,
+            DspCore::Delay(_) => DELAY_PARAMETERS,
+            DspCore::Reverb(_) => REVERB_PARAMETERS,
+            DspCore::Limiter(_) => LIMITER_PARAMETERS,
+            DspCore::Saturator(_) => SATURATOR_PARAMETERS,
+            DspCore::Chorus(_) => CHORUS_PARAMETERS,
+            DspCore::Gate(_) => GATE_PARAMETERS,
         }
     }
 
@@ -667,7 +798,10 @@ impl PluginInstance for DspInstance {
     }
 
     fn latency_samples(&self) -> u32 {
-        0
+        match &self.core {
+            DspCore::Limiter(value) => value.latency_samples(),
+            _ => 0,
+        }
     }
 }
 
@@ -1428,6 +1562,46 @@ impl PluginInstance for AuInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_builtin_effects_are_discoverable_and_stateful() {
+        let backend = BuiltInBackend;
+        let descriptors = backend.scan(&[]);
+        for (id, parameters) in [
+            ("float.delay", DELAY_PARAMETERS),
+            ("float.reverb", REVERB_PARAMETERS),
+            ("float.limiter", LIMITER_PARAMETERS),
+            ("float.saturator", SATURATOR_PARAMETERS),
+            ("float.chorus", CHORUS_PARAMETERS),
+            ("float.gate", GATE_PARAMETERS),
+        ] {
+            assert!(descriptors.iter().any(|item| item.plugin_id.id == id));
+            let plugin_id = PluginId {
+                backend: BackendKind::BuiltIn,
+                id: id.to_owned(),
+            };
+            let mut instance = backend.instantiate(&plugin_id, 48_000).unwrap();
+            assert_eq!(instance.parameters(), parameters);
+            let first = parameters[0];
+            instance.set_parameter(first.id, first.min).unwrap();
+            let state = instance.save_state().unwrap();
+            instance.set_parameter(first.id, first.max).unwrap();
+            instance.load_state(&state).unwrap();
+            assert_eq!(instance.parameter(first.id), Some(first.min));
+        }
+    }
+
+    #[test]
+    fn limiter_rt_processor_reports_configured_latency() {
+        let processor = RtPluginProcessor::builtin(
+            "float.limiter",
+            48_000,
+            &BTreeMap::from([("lookahead_ms".to_owned(), 7.5)]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(processor.latency_samples(), 360);
+    }
 
     #[test]
     fn builtin_synth_is_discoverable_stateful_and_generates_notes() {

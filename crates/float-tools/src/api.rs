@@ -655,6 +655,12 @@ impl ToolApi {
                     "float.eq" => float_dsp::EQ_PARAMETERS,
                     "float.comp" => float_dsp::COMPRESSOR_PARAMETERS,
                     "float.synth" => float_dsp::SYNTH_PARAMETERS,
+                    "float.delay" => float_dsp::DELAY_PARAMETERS,
+                    "float.reverb" => float_dsp::REVERB_PARAMETERS,
+                    "float.limiter" => float_dsp::LIMITER_PARAMETERS,
+                    "float.saturator" => float_dsp::SATURATOR_PARAMETERS,
+                    "float.chorus" => float_dsp::CHORUS_PARAMETERS,
+                    "float.gate" => float_dsp::GATE_PARAMETERS,
                     _ => continue,
                 };
                 let instance = effect.id().as_uuid();
@@ -3390,6 +3396,36 @@ fn builtin_fx_parameter_metadata() -> Vec<FxPluginMetadata> {
             plugin_id: "builtin:float.comp".to_owned(),
             name: "Float Compressor".to_owned(),
             parameters: fx_parameters(float_dsp::COMPRESSOR_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.delay".to_owned(),
+            name: "Float Stereo Delay".to_owned(),
+            parameters: fx_parameters(float_dsp::DELAY_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.reverb".to_owned(),
+            name: "Float Reverb".to_owned(),
+            parameters: fx_parameters(float_dsp::REVERB_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.limiter".to_owned(),
+            name: "Float Limiter".to_owned(),
+            parameters: fx_parameters(float_dsp::LIMITER_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.saturator".to_owned(),
+            name: "Float Saturator".to_owned(),
+            parameters: fx_parameters(float_dsp::SATURATOR_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.chorus".to_owned(),
+            name: "Float Chorus".to_owned(),
+            parameters: fx_parameters(float_dsp::CHORUS_PARAMETERS),
+        },
+        FxPluginMetadata {
+            plugin_id: "builtin:float.gate".to_owned(),
+            name: "Float Noise Gate".to_owned(),
+            parameters: fx_parameters(float_dsp::GATE_PARAMETERS),
         },
     ]
 }

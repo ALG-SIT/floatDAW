@@ -531,6 +531,10 @@ export type Command =
       payload: { instance: string; preset_ref: string };
     }
   | {
+      kind: "replace_plugin_chain";
+      payload: { track: string; plugin_ids: string[] };
+    }
+  | {
       kind: "add_automation_point";
       payload: { target: string; at: ClipPlacement; value: number };
     }

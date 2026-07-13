@@ -525,6 +525,58 @@ fn pdc_aligns_tracks_through_a_live_latency_processor_exactly() {
 }
 
 #[test]
+fn builtin_limiter_lookahead_flows_through_track_pdc() {
+    let media = media_id(7_005);
+    let impulse = [0.5_f32, 0.0, 0.0, 0.0];
+    let left = Track::from_parts(
+        track_id(7_006),
+        TrackKind::Audio,
+        "Dry",
+        vec![audio_clip(7_006, media, 0, 0, 4)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(-1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let mut limiter = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_008)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.limiter".to_owned(),
+        },
+        "limiter-slot",
+        0,
+    );
+    limiter.set_param("lookahead_ms".to_owned(), 5.0);
+    let right = Track::from_parts(
+        track_id(7_007),
+        TrackKind::Audio,
+        "Limited",
+        vec![audio_clip(7_007, media, 0, 0, 4)],
+        vec![limiter],
+        Vec::new(),
+        TrackMixState {
+            pan: Pan::new(1.0).unwrap(),
+            ..TrackMixState::default()
+        },
+    );
+    let project = build_project(vec![left, right], &[media]);
+    let service = build_service(project, media_map(&[(media, 1, &impulse)]));
+    let (rendered, service) = render(service, 0, 3, 128);
+    let left_peak = rendered
+        .chunks_exact(2)
+        .position(|frame| frame[0].abs() > 0.1);
+    let right_peak = rendered
+        .chunks_exact(2)
+        .position(|frame| frame[1].abs() > 0.1);
+    assert_eq!(left_peak, Some(240));
+    assert_eq!(right_peak, Some(240));
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn builtin_effect_chain_changes_audio_and_offline_matches_rt_exactly() {
     let media = media_id(704);
     let source = [0.9_f32; 128];

@@ -303,13 +303,14 @@ impl GraphCompiler {
                     )),
                 };
                 match processor {
-                    Ok(processor) => processors.push(CompiledProcessor {
-                        instance_id: effect.id(),
-                        latency_samples: std::sync::atomic::AtomicU32::new(
-                            effect.latency_samples(),
-                        ),
-                        processor: CompiledProcessorKind::BuiltIn(processor),
-                    }),
+                    Ok(processor) => {
+                        let latency_samples = processor.latency_samples();
+                        processors.push(CompiledProcessor {
+                            instance_id: effect.id(),
+                            latency_samples: std::sync::atomic::AtomicU32::new(latency_samples),
+                            processor: CompiledProcessorKind::BuiltIn(processor),
+                        });
+                    }
                     Err(float_plugin::PluginError::InvalidState) => {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_state_load_failed",
@@ -705,6 +706,7 @@ impl CompiledGraph {
                 }
             }
         }
+        self.resolve_pdc();
         true
     }
 
@@ -919,7 +921,12 @@ impl CompiledGraph {
                 .checked_add(frame_offset as u64)
                 .and_then(|sample| i64::try_from(sample).ok())
             {
-                track.render_sample(timeline_sample, &mut left, &mut right);
+                track.render_sample(
+                    timeline_sample,
+                    self.tempo_at_sample(timeline_sample),
+                    &mut left,
+                    &mut right,
+                );
             }
             scratch[sample].store(left.to_bits(), Ordering::Release);
             scratch[sample + 1].store(right.to_bits(), Ordering::Release);
@@ -963,6 +970,7 @@ impl CompiledGraph {
             };
             let mut left = 0.0;
             let mut right = 0.0;
+            let tempo = self.tempo_at_sample(timeline_sample);
             for track in &self.tracks {
                 if matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
                     if track.hosted_chain.is_some() {
@@ -970,7 +978,7 @@ impl CompiledGraph {
                     } else if track.has_sandbox_gain() {
                         track.render_sandbox_input_sample(timeline_sample, frame_offset);
                     } else {
-                        track.render_sample(timeline_sample, &mut left, &mut right);
+                        track.render_sample(timeline_sample, tempo, &mut left, &mut right);
                     }
                 }
             }
@@ -982,6 +990,7 @@ impl CompiledGraph {
                 let mut send_right = 0.0;
                 self.tracks[send.source].render_sample(
                     timeline_sample,
+                    tempo,
                     &mut send_left,
                     &mut send_right,
                 );
@@ -1077,6 +1086,7 @@ impl CompiledGraph {
                             event.sample_offset,
                         );
                     }
+                    self.resolve_pdc();
                     return;
                 }
             }
@@ -1084,6 +1094,14 @@ impl CompiledGraph {
                 let _ = self.tracks.iter().find(|candidate| candidate.id == track);
             }
         }
+    }
+
+    fn tempo_at_sample(&self, timeline_sample: i64) -> f64 {
+        let segments = self.tempo_map.segments();
+        let index = segments
+            .partition_point(|segment| segment.start_sample().get() <= timeline_sample)
+            .saturating_sub(1);
+        segments[index].bpm()
     }
 }
 
@@ -1132,7 +1150,7 @@ struct CompiledTrack {
 }
 
 impl CompiledTrack {
-    fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
+    fn render_sample(&self, timeline_sample: i64, tempo: f64, left: &mut f32, right: &mut f32) {
         if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             self.reset_instrument();
             return;
@@ -1186,6 +1204,7 @@ impl CompiledTrack {
             }
         }
         for processor in &self.processors {
+            processor.set_tempo(tempo);
             processor.process_frame(&mut track_left, &mut track_right);
         }
         self.apply_mix(&mut track_left, &mut track_right);
@@ -1363,6 +1382,12 @@ impl CompiledProcessor {
         }
     }
 
+    fn set_tempo(&self, bpm: f64) {
+        if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
+            processor.set_tempo(bpm);
+        }
+    }
+
     fn latency_samples(&self) -> u32 {
         self.latency_samples.load(Ordering::Acquire)
     }
@@ -1412,7 +1437,12 @@ impl CompiledProcessor {
     ) -> bool {
         match &self.processor {
             CompiledProcessorKind::BuiltIn(processor) => {
-                processor.set_parameter_rt(parameter, value)
+                let changed = processor.set_parameter_rt(parameter, value);
+                if changed {
+                    self.latency_samples
+                        .store(processor.latency_samples(), Ordering::Release);
+                }
+                changed
             }
             CompiledProcessorKind::SandboxGain(processor) => {
                 let parameter_id = if parameter == "gain" {

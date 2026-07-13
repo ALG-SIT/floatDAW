@@ -5,7 +5,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// WSOLA analysis settings used by graph construction and offline rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +401,264 @@ pub const COMPRESSOR_PARAMETERS: &[ParameterMetadata] = &[
         max: 24.0,
         default: 0.0,
         description: "Raises or lowers the output after gain reduction.",
+    },
+];
+
+/// Stable built-in stereo delay parameter metadata.
+pub const DELAY_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "time_ms",
+        name: "Time",
+        unit: "ms",
+        min: 1.0,
+        max: 2_000.0,
+        default: 375.0,
+        description: "Sets the free-running delay time.",
+    },
+    ParameterMetadata {
+        id: "sync",
+        name: "Tempo Sync",
+        unit: "boolean",
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        description: "Uses the current project tempo and note division.",
+    },
+    ParameterMetadata {
+        id: "division",
+        name: "Division",
+        unit: "choice",
+        min: 0.0,
+        max: 11.0,
+        default: 6.0,
+        description: "Selects 1/16 through one bar, including triplet and dotted values.",
+    },
+    ParameterMetadata {
+        id: "feedback",
+        name: "Feedback",
+        unit: "normalized",
+        min: 0.0,
+        max: 0.95,
+        default: 0.35,
+        description: "Returns delayed sound to the input.",
+    },
+    ParameterMetadata {
+        id: "ping_pong",
+        name: "Ping Pong",
+        unit: "boolean",
+        min: 0.0,
+        max: 1.0,
+        default: 1.0,
+        description: "Cross-feeds the feedback between stereo channels.",
+    },
+    ParameterMetadata {
+        id: "damping_hz",
+        name: "Damping",
+        unit: "Hz",
+        min: 500.0,
+        max: 20_000.0,
+        default: 8_000.0,
+        description: "Low-pass filters each trip around the feedback loop.",
+    },
+    ParameterMetadata {
+        id: "mix",
+        name: "Mix",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.3,
+        description: "Blends dry and delayed sound.",
+    },
+];
+
+/// Stable built-in reverberator parameter metadata.
+pub const REVERB_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "predelay_ms",
+        name: "Predelay",
+        unit: "ms",
+        min: 0.0,
+        max: 200.0,
+        default: 20.0,
+        description: "Delays the reverberant field after the dry sound.",
+    },
+    ParameterMetadata {
+        id: "room_size",
+        name: "Room Size",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.65,
+        description: "Controls the decay time of the feedback comb filters.",
+    },
+    ParameterMetadata {
+        id: "damping",
+        name: "Damping",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.35,
+        description: "Absorbs high frequencies during the decay.",
+    },
+    ParameterMetadata {
+        id: "width",
+        name: "Width",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 1.0,
+        description: "Controls stereo spread of the reverberant field.",
+    },
+    ParameterMetadata {
+        id: "mix",
+        name: "Mix",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.25,
+        description: "Blends dry and reverberant sound.",
+    },
+];
+
+/// Stable built-in lookahead limiter parameter metadata.
+pub const LIMITER_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "ceiling_db",
+        name: "Ceiling",
+        unit: "dBTP",
+        min: -24.0,
+        max: 0.0,
+        default: -1.0,
+        description: "Sets the maximum output peak.",
+    },
+    ParameterMetadata {
+        id: "release_ms",
+        name: "Release",
+        unit: "ms",
+        min: 10.0,
+        max: 1_000.0,
+        default: 100.0,
+        description: "Controls how quickly limiting gain returns.",
+    },
+    ParameterMetadata {
+        id: "lookahead_ms",
+        name: "Lookahead",
+        unit: "ms",
+        min: 1.0,
+        max: 10.0,
+        default: 5.0,
+        description: "Delays audio so peaks can be reduced before they arrive.",
+    },
+];
+
+/// Stable built-in two-times oversampled saturator parameter metadata.
+pub const SATURATOR_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "drive_db",
+        name: "Drive",
+        unit: "dB",
+        min: 0.0,
+        max: 36.0,
+        default: 0.0,
+        description: "Drives the soft-clipping transfer curve.",
+    },
+    ParameterMetadata {
+        id: "output_trim_db",
+        name: "Output Trim",
+        unit: "dB",
+        min: -36.0,
+        max: 12.0,
+        default: 0.0,
+        description: "Adjusts level after saturation.",
+    },
+    ParameterMetadata {
+        id: "mix",
+        name: "Mix",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 1.0,
+        description: "Blends clean and saturated sound.",
+    },
+];
+
+/// Stable built-in chorus parameter metadata.
+pub const CHORUS_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "rate_hz",
+        name: "Rate",
+        unit: "Hz",
+        min: 0.05,
+        max: 8.0,
+        default: 0.8,
+        description: "Sets the modulation speed.",
+    },
+    ParameterMetadata {
+        id: "depth_ms",
+        name: "Depth",
+        unit: "ms",
+        min: 0.1,
+        max: 20.0,
+        default: 6.0,
+        description: "Sets the modulation depth of the delay voices.",
+    },
+    ParameterMetadata {
+        id: "voices",
+        name: "Voices",
+        unit: "choice",
+        min: 2.0,
+        max: 3.0,
+        default: 3.0,
+        description: "Selects two or three phase-offset delay voices.",
+    },
+    ParameterMetadata {
+        id: "mix",
+        name: "Mix",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.35,
+        description: "Blends dry and chorused sound.",
+    },
+];
+
+/// Stable built-in hysteretic noise gate parameter metadata.
+pub const GATE_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "threshold_db",
+        name: "Threshold",
+        unit: "dB",
+        min: -80.0,
+        max: 0.0,
+        default: -45.0,
+        description: "Sets the level that opens the gate.",
+    },
+    ParameterMetadata {
+        id: "attack_ms",
+        name: "Attack",
+        unit: "ms",
+        min: 0.1,
+        max: 100.0,
+        default: 2.0,
+        description: "Controls how quickly the gate opens.",
+    },
+    ParameterMetadata {
+        id: "hold_ms",
+        name: "Hold",
+        unit: "ms",
+        min: 0.0,
+        max: 1_000.0,
+        default: 50.0,
+        description: "Keeps the gate open after the signal falls.",
+    },
+    ParameterMetadata {
+        id: "release_ms",
+        name: "Release",
+        unit: "ms",
+        min: 5.0,
+        max: 2_000.0,
+        default: 150.0,
+        description: "Controls how quickly the gate closes.",
     },
 ];
 
@@ -1060,6 +1318,997 @@ impl StereoProcessor for Compressor {
     }
 }
 
+#[derive(Default)]
+struct AtomicFloat {
+    bits: AtomicU64,
+}
+
+impl AtomicFloat {
+    fn new(value: f64) -> Self {
+        Self {
+            bits: AtomicU64::new(value.to_bits()),
+        }
+    }
+
+    fn load(&self) -> f64 {
+        f64::from_bits(self.bits.load(Ordering::Acquire))
+    }
+
+    fn store(&self, value: f64) {
+        self.bits.store(value.to_bits(), Ordering::Release);
+    }
+}
+
+fn smooth_atomic(current: &AtomicFloat, target: f64, amount: f64) -> f64 {
+    let next = current.load() + (target - current.load()) * amount;
+    current.store(next);
+    next
+}
+
+fn valid_parameter(value: f64, min: f64, max: f64) -> bool {
+    value.is_finite() && (min..=max).contains(&value)
+}
+
+fn atomic_sample_buffer(samples: usize) -> Box<[AtomicU32]> {
+    (0..samples)
+        .map(|_| AtomicU32::new(0.0_f32.to_bits()))
+        .collect()
+}
+
+fn read_interpolated(buffer: &[AtomicU32], position: f64) -> f32 {
+    let length = buffer.len();
+    let base = position.floor() as usize % length;
+    let next = (base + 1) % length;
+    let fraction = (position - position.floor()) as f32;
+    let first = f32::from_bits(buffer[base].load(Ordering::Relaxed));
+    let second = f32::from_bits(buffer[next].load(Ordering::Relaxed));
+    first + (second - first) * fraction
+}
+
+/// RT-safe stereo feedback delay with tempo synchronization and ping-pong routing.
+pub struct StereoDelay {
+    sample_rate: f64,
+    time_ms: AtomicFloat,
+    sync: AtomicBool,
+    division: AtomicU8,
+    feedback: AtomicFloat,
+    ping_pong: AtomicBool,
+    damping_hz: AtomicFloat,
+    mix: AtomicFloat,
+    tempo: AtomicFloat,
+    buffer: [Box<[AtomicU32]>; 2],
+    position: AtomicUsize,
+    damp_state: [AtomicU32; 2],
+    current_delay_samples: AtomicFloat,
+    current_feedback: AtomicFloat,
+    current_mix: AtomicFloat,
+    started: AtomicBool,
+}
+
+impl StereoDelay {
+    /// Creates a delay and preallocates its maximum two-second history.
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1);
+        let length = (rate as usize).saturating_mul(2).saturating_add(4);
+        Self {
+            sample_rate: f64::from(rate),
+            time_ms: AtomicFloat::new(375.0),
+            sync: AtomicBool::new(false),
+            division: AtomicU8::new(6),
+            feedback: AtomicFloat::new(0.35),
+            ping_pong: AtomicBool::new(true),
+            damping_hz: AtomicFloat::new(8_000.0),
+            mix: AtomicFloat::new(0.3),
+            tempo: AtomicFloat::new(120.0),
+            buffer: [atomic_sample_buffer(length), atomic_sample_buffer(length)],
+            position: AtomicUsize::new(0),
+            damp_state: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            current_delay_samples: AtomicFloat::new(f64::from(rate) * 0.375),
+            current_feedback: AtomicFloat::new(0.35),
+            current_mix: AtomicFloat::new(0.3),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    /// Updates the current project tempo without allocation or locking.
+    pub fn set_tempo(&self, bpm: f64) {
+        if valid_parameter(bpm, 1.0, 999.0) {
+            self.tempo.store(bpm);
+            if !self.started.load(Ordering::Acquire) {
+                self.current_delay_samples.store(self.delay_samples());
+            }
+        }
+    }
+
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "time_ms" if valid_parameter(value, 1.0, 2_000.0) => self.time_ms.store(value),
+            "sync" if matches!(value, 0.0 | 1.0) => {
+                self.sync.store(value == 1.0, Ordering::Release)
+            }
+            "division" if valid_parameter(value, 0.0, 11.0) && value.fract() == 0.0 => {
+                self.division.store(value as u8, Ordering::Release)
+            }
+            "feedback" if valid_parameter(value, 0.0, 0.95) => self.feedback.store(value),
+            "ping_pong" if matches!(value, 0.0 | 1.0) => {
+                self.ping_pong.store(value == 1.0, Ordering::Release)
+            }
+            "damping_hz" if valid_parameter(value, 500.0, 20_000.0) => self.damping_hz.store(value),
+            "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
+            _ => return false,
+        }
+        if !self.started.load(Ordering::Acquire) {
+            match id {
+                "time_ms" | "sync" | "division" => {
+                    self.current_delay_samples.store(self.delay_samples());
+                }
+                "feedback" => self.current_feedback.store(value),
+                "mix" => self.current_mix.store(value),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "time_ms" => Some(self.time_ms.load()),
+            "sync" => Some(f64::from(self.sync.load(Ordering::Acquire))),
+            "division" => Some(f64::from(self.division.load(Ordering::Acquire))),
+            "feedback" => Some(self.feedback.load()),
+            "ping_pong" => Some(f64::from(self.ping_pong.load(Ordering::Acquire))),
+            "damping_hz" => Some(self.damping_hz.load()),
+            "mix" => Some(self.mix.load()),
+            _ => None,
+        }
+    }
+
+    fn delay_samples(&self) -> f64 {
+        if self.sync.load(Ordering::Acquire) {
+            const QUARTERS: [f64; 12] = [
+                1.0 / 6.0,
+                0.25,
+                0.375,
+                1.0 / 3.0,
+                0.5,
+                0.75,
+                2.0 / 3.0,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+            ];
+            let division =
+                usize::from(self.division.load(Ordering::Acquire)).min(QUARTERS.len() - 1);
+            (self.sample_rate * 60.0 / self.tempo.load() * QUARTERS[division])
+                .clamp(1.0, self.sample_rate * 2.0)
+        } else {
+            self.time_ms.load() * self.sample_rate * 0.001
+        }
+    }
+
+    /// Processes one stereo frame without allocation or locking.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let length = self.buffer[0].len();
+        let position = self.position.load(Ordering::Relaxed);
+        self.started.store(true, Ordering::Release);
+        let delay_samples = smooth_atomic(&self.current_delay_samples, self.delay_samples(), 0.002);
+        let read = (position as f64 - delay_samples).rem_euclid(length as f64);
+        let delayed = [
+            read_interpolated(&self.buffer[0], read),
+            read_interpolated(&self.buffer[1], read),
+        ];
+        let coefficient =
+            (-2.0 * std::f64::consts::PI * self.damping_hz.load() / self.sample_rate).exp() as f32;
+        let mut damped = [0.0; 2];
+        for channel in 0..2 {
+            let previous = f32::from_bits(self.damp_state[channel].load(Ordering::Relaxed));
+            damped[channel] =
+                flush_denormal_f32((1.0 - coefficient) * delayed[channel] + coefficient * previous);
+            self.damp_state[channel].store(damped[channel].to_bits(), Ordering::Relaxed);
+        }
+        let feedback = smooth_atomic(&self.current_feedback, self.feedback.load(), 0.002) as f32;
+        let input = [*left, *right];
+        let ping_pong = self.ping_pong.load(Ordering::Acquire);
+        for channel in 0..2 {
+            let source = if ping_pong {
+                damped[1 - channel]
+            } else {
+                damped[channel]
+            };
+            self.buffer[channel][position].store(
+                flush_denormal_f32(input[channel] + source * feedback).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+        let mix = smooth_atomic(&self.current_mix, self.mix.load(), 0.002) as f32;
+        *left = flush_denormal_f32(input[0] * (1.0 - mix) + delayed[0] * mix);
+        *right = flush_denormal_f32(input[1] * (1.0 - mix) + delayed[1] * mix);
+        self.position
+            .store((position + 1) % length, Ordering::Relaxed);
+    }
+
+    /// Clears delay and filter history without changing parameters.
+    pub fn reset(&self) {
+        for channel in &self.buffer {
+            for sample in channel.iter() {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        for state in &self.damp_state {
+            state.store(0, Ordering::Relaxed);
+        }
+        self.position.store(0, Ordering::Relaxed);
+        self.current_delay_samples.store(self.delay_samples());
+        self.current_feedback.store(self.feedback.load());
+        self.current_mix.store(self.mix.load());
+        self.started.store(false, Ordering::Release);
+    }
+}
+
+impl StereoProcessor for StereoDelay {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        DELAY_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        StereoDelay::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        StereoDelay::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        StereoDelay::reset(self);
+    }
+}
+
+struct ReverbLine {
+    buffer: Box<[AtomicU32]>,
+    position: AtomicUsize,
+    filter: AtomicU32,
+}
+
+impl ReverbLine {
+    fn new(length: usize) -> Self {
+        Self {
+            buffer: atomic_sample_buffer(length.max(1)),
+            position: AtomicUsize::new(0),
+            filter: AtomicU32::new(0),
+        }
+    }
+    fn comb(&self, input: f32, feedback: f32, damping: f32) -> f32 {
+        let position = self.position.load(Ordering::Relaxed);
+        let output = f32::from_bits(self.buffer[position].load(Ordering::Relaxed));
+        let prior = f32::from_bits(self.filter.load(Ordering::Relaxed));
+        let filtered = flush_denormal_f32(output * (1.0 - damping) + prior * damping);
+        self.filter.store(filtered.to_bits(), Ordering::Relaxed);
+        self.buffer[position].store(
+            flush_denormal_f32(input + filtered * feedback).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.position
+            .store((position + 1) % self.buffer.len(), Ordering::Relaxed);
+        output
+    }
+    fn allpass(&self, input: f32) -> f32 {
+        let position = self.position.load(Ordering::Relaxed);
+        let buffered = f32::from_bits(self.buffer[position].load(Ordering::Relaxed));
+        let output = buffered - input;
+        self.buffer[position].store(
+            flush_denormal_f32(input + buffered * 0.5).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.position
+            .store((position + 1) % self.buffer.len(), Ordering::Relaxed);
+        output
+    }
+    fn reset(&self) {
+        for sample in self.buffer.iter() {
+            sample.store(0, Ordering::Relaxed);
+        }
+        self.position.store(0, Ordering::Relaxed);
+        self.filter.store(0, Ordering::Relaxed);
+    }
+}
+
+/// RT-safe Freeverb-style stereo reverberator.
+pub struct Reverb {
+    predelay_ms: AtomicFloat,
+    room_size: AtomicFloat,
+    damping: AtomicFloat,
+    width: AtomicFloat,
+    mix: AtomicFloat,
+    sample_rate: f64,
+    predelay: [Box<[AtomicU32]>; 2],
+    predelay_position: AtomicUsize,
+    combs: [[ReverbLine; 8]; 2],
+    allpasses: [[ReverbLine; 4]; 2],
+    current_mix: AtomicFloat,
+    started: AtomicBool,
+}
+
+impl Reverb {
+    /// Creates and prepares a Freeverb network for the requested rate.
+    pub fn new(sample_rate: u32) -> Self {
+        const COMB: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+        const ALLPASS: [usize; 4] = [556, 441, 341, 225];
+        let rate = sample_rate.max(1);
+        let scale = f64::from(rate) / 44_100.0;
+        let predelay_len = (f64::from(rate) * 0.2).ceil() as usize + 2;
+        Self {
+            predelay_ms: AtomicFloat::new(20.0),
+            room_size: AtomicFloat::new(0.65),
+            damping: AtomicFloat::new(0.35),
+            width: AtomicFloat::new(1.0),
+            mix: AtomicFloat::new(0.25),
+            sample_rate: f64::from(rate),
+            predelay: [
+                atomic_sample_buffer(predelay_len),
+                atomic_sample_buffer(predelay_len),
+            ],
+            predelay_position: AtomicUsize::new(0),
+            combs: std::array::from_fn(|channel| {
+                std::array::from_fn(|index| {
+                    ReverbLine::new(((COMB[index] + channel * 23) as f64 * scale).round() as usize)
+                })
+            }),
+            allpasses: std::array::from_fn(|channel| {
+                std::array::from_fn(|index| {
+                    ReverbLine::new(
+                        ((ALLPASS[index] + channel * 23) as f64 * scale).round() as usize
+                    )
+                })
+            }),
+            current_mix: AtomicFloat::new(0.25),
+            started: AtomicBool::new(false),
+        }
+    }
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "predelay_ms" if valid_parameter(value, 0.0, 200.0) => self.predelay_ms.store(value),
+            "room_size" if valid_parameter(value, 0.0, 1.0) => self.room_size.store(value),
+            "damping" if valid_parameter(value, 0.0, 1.0) => self.damping.store(value),
+            "width" if valid_parameter(value, 0.0, 1.0) => self.width.store(value),
+            "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
+            _ => return false,
+        }
+        if id == "mix" && !self.started.load(Ordering::Acquire) {
+            self.current_mix.store(value);
+        }
+        true
+    }
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "predelay_ms" => Some(self.predelay_ms.load()),
+            "room_size" => Some(self.room_size.load()),
+            "damping" => Some(self.damping.load()),
+            "width" => Some(self.width.load()),
+            "mix" => Some(self.mix.load()),
+            _ => None,
+        }
+    }
+    /// Processes one stereo frame without allocation or locking.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let input = [*left, *right];
+        self.started.store(true, Ordering::Release);
+        let position = self.predelay_position.load(Ordering::Relaxed);
+        let delay = (self.predelay_ms.load() * self.sample_rate * 0.001).round() as usize;
+        let read = (position + self.predelay[0].len() - delay.min(self.predelay[0].len() - 1))
+            % self.predelay[0].len();
+        let mut wet = [0.0; 2];
+        let feedback = (0.72 + self.room_size.load() * 0.25) as f32;
+        let damping = (self.damping.load() * 0.75) as f32;
+        for channel in 0..2 {
+            self.predelay[channel][position].store(input[channel].to_bits(), Ordering::Relaxed);
+            let predelayed =
+                f32::from_bits(self.predelay[channel][read].load(Ordering::Relaxed)) * 0.015;
+            for comb in &self.combs[channel] {
+                wet[channel] += comb.comb(predelayed, feedback, damping);
+            }
+            for allpass in &self.allpasses[channel] {
+                wet[channel] = allpass.allpass(wet[channel]);
+            }
+        }
+        self.predelay_position
+            .store((position + 1) % self.predelay[0].len(), Ordering::Relaxed);
+        let width = self.width.load() as f32;
+        let spread = [
+            wet[0] * (0.5 + 0.5 * width) + wet[1] * (0.5 - 0.5 * width),
+            wet[1] * (0.5 + 0.5 * width) + wet[0] * (0.5 - 0.5 * width),
+        ];
+        let mix = smooth_atomic(&self.current_mix, self.mix.load(), 0.002) as f32;
+        *left = flush_denormal_f32(input[0] * (1.0 - mix) + spread[0] * mix);
+        *right = flush_denormal_f32(input[1] * (1.0 - mix) + spread[1] * mix);
+    }
+    /// Clears all reverberation history without changing parameters.
+    pub fn reset(&self) {
+        for channel in &self.predelay {
+            for sample in channel.iter() {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        for channel in &self.combs {
+            for line in channel {
+                line.reset();
+            }
+        }
+        for channel in &self.allpasses {
+            for line in channel {
+                line.reset();
+            }
+        }
+        self.predelay_position.store(0, Ordering::Relaxed);
+        self.current_mix.store(self.mix.load());
+        self.started.store(false, Ordering::Release);
+    }
+}
+
+impl StereoProcessor for Reverb {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        REVERB_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        Reverb::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        Reverb::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        Reverb::reset(self);
+    }
+}
+
+/// RT-safe stereo lookahead limiter.
+pub struct Limiter {
+    sample_rate: u32,
+    ceiling_db: AtomicFloat,
+    release_ms: AtomicFloat,
+    lookahead_ms: AtomicFloat,
+    audio: [Box<[AtomicU32]>; 2],
+    gain: Box<[AtomicU32]>,
+    position: AtomicUsize,
+    smoothed_gain: AtomicU32,
+    previous: [AtomicU32; 2],
+}
+
+impl Limiter {
+    /// Creates a limiter with storage for ten milliseconds of lookahead.
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1);
+        let length = ((f64::from(rate) * 0.01).ceil() as usize).saturating_add(2);
+        Self {
+            sample_rate: rate,
+            ceiling_db: AtomicFloat::new(-1.0),
+            release_ms: AtomicFloat::new(100.0),
+            lookahead_ms: AtomicFloat::new(5.0),
+            audio: [atomic_sample_buffer(length), atomic_sample_buffer(length)],
+            gain: atomic_sample_buffer(length),
+            position: AtomicUsize::new(0),
+            smoothed_gain: AtomicU32::new(1.0_f32.to_bits()),
+            previous: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "ceiling_db" if valid_parameter(value, -24.0, 0.0) => self.ceiling_db.store(value),
+            "release_ms" if valid_parameter(value, 10.0, 1_000.0) => self.release_ms.store(value),
+            "lookahead_ms" if valid_parameter(value, 1.0, 10.0) => self.lookahead_ms.store(value),
+            _ => return false,
+        }
+        true
+    }
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "ceiling_db" => Some(self.ceiling_db.load()),
+            "release_ms" => Some(self.release_ms.load()),
+            "lookahead_ms" => Some(self.lookahead_ms.load()),
+            _ => None,
+        }
+    }
+    /// Returns the configured lookahead latency in samples.
+    pub fn latency_samples(&self) -> u32 {
+        (self.lookahead_ms.load() * f64::from(self.sample_rate) * 0.001).round() as u32
+    }
+    /// Processes one stereo frame without allocation or locking.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let length = self.audio[0].len();
+        let position = self.position.load(Ordering::Relaxed);
+        let delay = self.latency_samples() as usize;
+        let read = (position + length - delay.min(length - 1)) % length;
+        let input = [*left, *right];
+        let ceiling = db_to_linear(self.ceiling_db.load());
+        let midpoint = [
+            (input[0] + f32::from_bits(self.previous[0].load(Ordering::Relaxed))) * 0.5,
+            (input[1] + f32::from_bits(self.previous[1].load(Ordering::Relaxed))) * 0.5,
+        ];
+        let peak = input[0]
+            .abs()
+            .max(input[1].abs())
+            .max(midpoint[0].abs())
+            .max(midpoint[1].abs());
+        let required = if peak > ceiling { ceiling / peak } else { 1.0 };
+        let prior_gain = f32::from_bits(self.smoothed_gain.load(Ordering::Relaxed));
+        let release = time_coefficient(f64::from(self.sample_rate), self.release_ms.load()) as f32;
+        let smoothed = if required < prior_gain {
+            required
+        } else {
+            required + release * (prior_gain - required)
+        };
+        self.smoothed_gain
+            .store(smoothed.to_bits(), Ordering::Relaxed);
+        self.gain[position].store(required.min(smoothed).to_bits(), Ordering::Relaxed);
+        for (channel, sample) in input.into_iter().enumerate() {
+            self.audio[channel][position].store(sample.to_bits(), Ordering::Relaxed);
+            self.previous[channel].store(sample.to_bits(), Ordering::Relaxed);
+        }
+        let delayed_gain = f32::from_bits(self.gain[read].load(Ordering::Relaxed));
+        *left = flush_denormal_f32(
+            (f32::from_bits(self.audio[0][read].load(Ordering::Relaxed)) * delayed_gain)
+                .clamp(-ceiling, ceiling),
+        );
+        *right = flush_denormal_f32(
+            (f32::from_bits(self.audio[1][read].load(Ordering::Relaxed)) * delayed_gain)
+                .clamp(-ceiling, ceiling),
+        );
+        self.position
+            .store((position + 1) % length, Ordering::Relaxed);
+    }
+    /// Clears lookahead and detector history without changing parameters.
+    pub fn reset(&self) {
+        for channel in &self.audio {
+            for sample in channel.iter() {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        for gain in self.gain.iter() {
+            gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        self.position.store(0, Ordering::Relaxed);
+        self.smoothed_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
+        for previous in &self.previous {
+            previous.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+impl StereoProcessor for Limiter {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        LIMITER_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        Limiter::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        Limiter::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        Limiter::reset(self);
+    }
+}
+
+/// RT-safe two-times oversampled tanh soft clipper.
+pub struct Saturator {
+    drive_db: AtomicFloat,
+    output_trim_db: AtomicFloat,
+    mix: AtomicFloat,
+    previous_input: [AtomicU32; 2],
+    previous_wet: [AtomicU32; 2],
+    current_drive_db: AtomicFloat,
+    current_trim_db: AtomicFloat,
+    current_mix: AtomicFloat,
+    started: AtomicBool,
+}
+
+impl Saturator {
+    /// Creates a transparent saturator.
+    pub fn new(_sample_rate: u32) -> Self {
+        Self {
+            drive_db: AtomicFloat::new(0.0),
+            output_trim_db: AtomicFloat::new(0.0),
+            mix: AtomicFloat::new(1.0),
+            previous_input: std::array::from_fn(|_| AtomicU32::new(0)),
+            previous_wet: std::array::from_fn(|_| AtomicU32::new(0)),
+            current_drive_db: AtomicFloat::new(0.0),
+            current_trim_db: AtomicFloat::new(0.0),
+            current_mix: AtomicFloat::new(1.0),
+            started: AtomicBool::new(false),
+        }
+    }
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "drive_db" if valid_parameter(value, 0.0, 36.0) => self.drive_db.store(value),
+            "output_trim_db" if valid_parameter(value, -36.0, 12.0) => {
+                self.output_trim_db.store(value)
+            }
+            "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
+            _ => return false,
+        }
+        if !self.started.load(Ordering::Acquire) {
+            match id {
+                "drive_db" => self.current_drive_db.store(value),
+                "output_trim_db" => self.current_trim_db.store(value),
+                "mix" => self.current_mix.store(value),
+                _ => {}
+            }
+        }
+        true
+    }
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "drive_db" => Some(self.drive_db.load()),
+            "output_trim_db" => Some(self.output_trim_db.load()),
+            "mix" => Some(self.mix.load()),
+            _ => None,
+        }
+    }
+    /// Processes one stereo frame using linear upsampling and half-band averaging.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        self.started.store(true, Ordering::Release);
+        let drive_db = smooth_atomic(&self.current_drive_db, self.drive_db.load(), 0.002);
+        let amount = (drive_db / 36.0) as f32;
+        let drive = db_to_linear(drive_db);
+        let trim = db_to_linear(smooth_atomic(
+            &self.current_trim_db,
+            self.output_trim_db.load(),
+            0.002,
+        ));
+        let mix = smooth_atomic(&self.current_mix, self.mix.load(), 0.002) as f32;
+        for (channel, sample) in [left, right].into_iter().enumerate() {
+            let dry = *sample;
+            let prior = f32::from_bits(self.previous_input[channel].load(Ordering::Relaxed));
+            let midpoint = (prior + dry) * 0.5;
+            let shape = |value: f32| {
+                let saturated = (value * drive).tanh() / drive.max(1.0).tanh();
+                value * (1.0 - amount) + saturated * amount
+            };
+            let oversampled = 0.5 * (shape(midpoint) + shape(dry));
+            let prior_wet = f32::from_bits(self.previous_wet[channel].load(Ordering::Relaxed));
+            let wet = if drive_db <= f64::EPSILON {
+                dry * trim
+            } else {
+                0.5 * (oversampled + prior_wet) * trim
+            };
+            self.previous_input[channel].store(dry.to_bits(), Ordering::Relaxed);
+            self.previous_wet[channel].store(oversampled.to_bits(), Ordering::Relaxed);
+            *sample = flush_denormal_f32(dry * (1.0 - mix) + wet * mix);
+        }
+    }
+    /// Clears oversampling filter history without changing parameters.
+    pub fn reset(&self) {
+        for state in self.previous_input.iter().chain(self.previous_wet.iter()) {
+            state.store(0, Ordering::Relaxed);
+        }
+        self.current_drive_db.store(self.drive_db.load());
+        self.current_trim_db.store(self.output_trim_db.load());
+        self.current_mix.store(self.mix.load());
+        self.started.store(false, Ordering::Release);
+    }
+}
+
+impl StereoProcessor for Saturator {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        SATURATOR_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        Saturator::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        Saturator::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        Saturator::reset(self);
+    }
+}
+
+/// RT-safe multi-voice modulated stereo chorus.
+pub struct Chorus {
+    sample_rate: f64,
+    rate_hz: AtomicFloat,
+    depth_ms: AtomicFloat,
+    voices: AtomicU8,
+    mix: AtomicFloat,
+    buffer: [Box<[AtomicU32]>; 2],
+    position: AtomicUsize,
+    phase: AtomicU64,
+    current_rate_hz: AtomicFloat,
+    current_depth_ms: AtomicFloat,
+    current_mix: AtomicFloat,
+    started: AtomicBool,
+}
+
+impl Chorus {
+    /// Creates a chorus and preallocates its modulation delay.
+    pub fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1);
+        let length = (f64::from(rate) * 0.05).ceil() as usize + 4;
+        Self {
+            sample_rate: f64::from(rate),
+            rate_hz: AtomicFloat::new(0.8),
+            depth_ms: AtomicFloat::new(6.0),
+            voices: AtomicU8::new(3),
+            mix: AtomicFloat::new(0.35),
+            buffer: [atomic_sample_buffer(length), atomic_sample_buffer(length)],
+            position: AtomicUsize::new(0),
+            phase: AtomicU64::new(0),
+            current_rate_hz: AtomicFloat::new(0.8),
+            current_depth_ms: AtomicFloat::new(6.0),
+            current_mix: AtomicFloat::new(0.35),
+            started: AtomicBool::new(false),
+        }
+    }
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "rate_hz" if valid_parameter(value, 0.05, 8.0) => self.rate_hz.store(value),
+            "depth_ms" if valid_parameter(value, 0.1, 20.0) => self.depth_ms.store(value),
+            "voices" if matches!(value, 2.0 | 3.0) => {
+                self.voices.store(value as u8, Ordering::Release)
+            }
+            "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
+            _ => return false,
+        }
+        if !self.started.load(Ordering::Acquire) {
+            match id {
+                "rate_hz" => self.current_rate_hz.store(value),
+                "depth_ms" => self.current_depth_ms.store(value),
+                "mix" => self.current_mix.store(value),
+                _ => {}
+            }
+        }
+        true
+    }
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "rate_hz" => Some(self.rate_hz.load()),
+            "depth_ms" => Some(self.depth_ms.load()),
+            "voices" => Some(f64::from(self.voices.load(Ordering::Acquire))),
+            "mix" => Some(self.mix.load()),
+            _ => None,
+        }
+    }
+    /// Processes one stereo frame without allocation or locking.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let length = self.buffer[0].len();
+        self.started.store(true, Ordering::Release);
+        let position = self.position.load(Ordering::Relaxed);
+        let input = [*left, *right];
+        for (channel, sample) in input.iter().copied().enumerate() {
+            self.buffer[channel][position].store(sample.to_bits(), Ordering::Relaxed);
+        }
+        let phase = f64::from_bits(self.phase.load(Ordering::Relaxed));
+        let voice_count = usize::from(self.voices.load(Ordering::Acquire));
+        let depth = smooth_atomic(&self.current_depth_ms, self.depth_ms.load(), 0.002)
+            * self.sample_rate
+            * 0.001;
+        let base = self.sample_rate * 0.012;
+        let mut wet = [0.0; 2];
+        for voice in 0..voice_count {
+            for (channel, wet_channel) in wet.iter_mut().enumerate() {
+                let offset = (voice as f64 / voice_count as f64 + channel as f64 * 0.25).fract();
+                let modulation = (std::f64::consts::TAU * (phase + offset)).sin();
+                let delay =
+                    (base + depth * (0.5 + 0.5 * modulation)).clamp(1.0, length as f64 - 2.0);
+                let read = (position as f64 - delay).rem_euclid(length as f64);
+                *wet_channel += read_interpolated(&self.buffer[channel], read) / voice_count as f32;
+            }
+        }
+        let mix = smooth_atomic(&self.current_mix, self.mix.load(), 0.002) as f32;
+        *left = flush_denormal_f32(input[0] * (1.0 - mix) + wet[0] * mix);
+        *right = flush_denormal_f32(input[1] * (1.0 - mix) + wet[1] * mix);
+        self.phase.store(
+            (phase
+                + smooth_atomic(&self.current_rate_hz, self.rate_hz.load(), 0.002)
+                    / self.sample_rate)
+                .fract()
+                .to_bits(),
+            Ordering::Relaxed,
+        );
+        self.position
+            .store((position + 1) % length, Ordering::Relaxed);
+    }
+    /// Clears delay and LFO history without changing parameters.
+    pub fn reset(&self) {
+        for channel in &self.buffer {
+            for sample in channel.iter() {
+                sample.store(0, Ordering::Relaxed);
+            }
+        }
+        self.position.store(0, Ordering::Relaxed);
+        self.phase.store(0, Ordering::Relaxed);
+        self.current_rate_hz.store(self.rate_hz.load());
+        self.current_depth_ms.store(self.depth_ms.load());
+        self.current_mix.store(self.mix.load());
+        self.started.store(false, Ordering::Release);
+    }
+}
+
+impl StereoProcessor for Chorus {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        CHORUS_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        Chorus::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        Chorus::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        Chorus::reset(self);
+    }
+}
+
+/// RT-safe hysteretic stereo noise gate.
+pub struct NoiseGate {
+    sample_rate: f64,
+    threshold_db: AtomicFloat,
+    attack_ms: AtomicFloat,
+    hold_ms: AtomicFloat,
+    release_ms: AtomicFloat,
+    envelope: AtomicU32,
+    gain: AtomicU32,
+    open: AtomicBool,
+    hold_remaining: AtomicU32,
+}
+
+impl NoiseGate {
+    /// Creates a closed gate with the documented defaults.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: f64::from(sample_rate.max(1)),
+            threshold_db: AtomicFloat::new(-45.0),
+            attack_ms: AtomicFloat::new(2.0),
+            hold_ms: AtomicFloat::new(50.0),
+            release_ms: AtomicFloat::new(150.0),
+            envelope: AtomicU32::new(0),
+            gain: AtomicU32::new(0),
+            open: AtomicBool::new(false),
+            hold_remaining: AtomicU32::new(0),
+        }
+    }
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        match id {
+            "threshold_db" if valid_parameter(value, -80.0, 0.0) => self.threshold_db.store(value),
+            "attack_ms" if valid_parameter(value, 0.1, 100.0) => self.attack_ms.store(value),
+            "hold_ms" if valid_parameter(value, 0.0, 1_000.0) => self.hold_ms.store(value),
+            "release_ms" if valid_parameter(value, 5.0, 2_000.0) => self.release_ms.store(value),
+            _ => return false,
+        }
+        true
+    }
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        match id {
+            "threshold_db" => Some(self.threshold_db.load()),
+            "attack_ms" => Some(self.attack_ms.load()),
+            "hold_ms" => Some(self.hold_ms.load()),
+            "release_ms" => Some(self.release_ms.load()),
+            _ => None,
+        }
+    }
+    /// Processes one stereo frame without allocation or locking.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let detector = left.abs().max(right.abs());
+        let previous_envelope = f32::from_bits(self.envelope.load(Ordering::Relaxed));
+        let detector_coefficient = time_coefficient(
+            self.sample_rate,
+            if detector > previous_envelope {
+                0.2
+            } else {
+                10.0
+            },
+        ) as f32;
+        let envelope = flush_denormal_f32(
+            detector_coefficient * previous_envelope + (1.0 - detector_coefficient) * detector,
+        );
+        self.envelope.store(envelope.to_bits(), Ordering::Relaxed);
+        let open_level = db_to_linear(self.threshold_db.load());
+        let close_level = open_level * db_to_linear(-3.0);
+        let mut open = self.open.load(Ordering::Relaxed);
+        if envelope >= open_level {
+            open = true;
+            self.hold_remaining.store(
+                (self.hold_ms.load() * self.sample_rate * 0.001).round() as u32,
+                Ordering::Relaxed,
+            );
+        } else if open && envelope < close_level {
+            let remaining = self.hold_remaining.load(Ordering::Relaxed);
+            if remaining > 0 {
+                self.hold_remaining.store(remaining - 1, Ordering::Relaxed);
+            } else {
+                open = false;
+            }
+        }
+        self.open.store(open, Ordering::Relaxed);
+        let target = if open { 1.0 } else { 0.0 };
+        let prior_gain = f32::from_bits(self.gain.load(Ordering::Relaxed));
+        let coefficient = time_coefficient(
+            self.sample_rate,
+            if target > prior_gain {
+                self.attack_ms.load()
+            } else {
+                self.release_ms.load()
+            },
+        ) as f32;
+        let gain = flush_denormal_f32(target + coefficient * (prior_gain - target));
+        self.gain.store(gain.to_bits(), Ordering::Relaxed);
+        *left = flush_denormal_f32(*left * gain);
+        *right = flush_denormal_f32(*right * gain);
+    }
+    /// Clears detector and gain history without changing parameters.
+    pub fn reset(&self) {
+        self.envelope.store(0, Ordering::Relaxed);
+        self.gain.store(0, Ordering::Relaxed);
+        self.open.store(false, Ordering::Relaxed);
+        self.hold_remaining.store(0, Ordering::Relaxed);
+    }
+}
+
+impl StereoProcessor for NoiseGate {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        GATE_PARAMETERS
+    }
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        NoiseGate::set_parameter(self, id, value)
+    }
+    fn parameter(&self, id: &str) -> Option<f64> {
+        NoiseGate::parameter(self, id)
+    }
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+    fn reset(&mut self) {
+        NoiseGate::reset(self);
+    }
+}
+
+fn flush_denormal_f32(value: f32) -> f32 {
+    if value.abs() < 1.0e-20 { 0.0 } else { value }
+}
+
 #[derive(Clone, Copy, Default)]
 struct OnePole {
     coefficient: f32,
@@ -1543,6 +2792,218 @@ fn linear_to_db(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[global_allocator]
+    static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+    #[test]
+    fn delay_impulse_time_and_feedback_are_sample_accurate() {
+        let delay = StereoDelay::new(48_000);
+        assert!(delay.set_parameter("time_ms", 10.0));
+        assert!(delay.set_parameter("mix", 1.0));
+        assert!(delay.set_parameter("feedback", 0.5));
+        assert!(delay.set_parameter("ping_pong", 0.0));
+        assert!(delay.set_parameter("damping_hz", 20_000.0));
+        let mut response = Vec::with_capacity(1_100);
+        for frame in 0..1_100 {
+            let mut left = if frame == 0 { 1.0 } else { 0.0 };
+            let mut right = 0.0;
+            delay.process_frame(&mut left, &mut right);
+            response.push(left);
+        }
+        assert!(response[..480].iter().all(|sample| *sample == 0.0));
+        assert!((response[480] - 1.0).abs() <= 1.0e-6);
+        assert!((0.40..0.51).contains(&response[960]), "{}", response[960]);
+    }
+
+    #[test]
+    fn tempo_synced_delay_tracks_tempo_changes() {
+        let delay = StereoDelay::new(48_000);
+        assert!(delay.set_parameter("sync", 1.0));
+        assert!(delay.set_parameter("division", 7.0));
+        assert!(delay.set_parameter("mix", 1.0));
+        assert!(delay.set_parameter("feedback", 0.0));
+        delay.set_tempo(120.0);
+        let mut first_at = None;
+        for frame in 0..25_000 {
+            let (mut left, mut right) = (if frame == 0 { 1.0 } else { 0.0 }, 0.0);
+            delay.process_frame(&mut left, &mut right);
+            if left != 0.0 && first_at.is_none() {
+                first_at = Some(frame);
+            }
+        }
+        assert_eq!(first_at, Some(24_000));
+        delay.reset();
+        delay.set_tempo(240.0);
+        first_at = None;
+        for frame in 0..13_000 {
+            let (mut left, mut right) = (if frame == 0 { 1.0 } else { 0.0 }, 0.0);
+            delay.process_frame(&mut left, &mut right);
+            if left != 0.0 && first_at.is_none() {
+                first_at = Some(frame);
+            }
+        }
+        assert_eq!(first_at, Some(12_000));
+    }
+
+    #[test]
+    fn wet_dry_parameter_changes_are_smoothed() {
+        let delay = StereoDelay::new(48_000);
+        assert!(delay.set_parameter("mix", 0.0));
+        let (mut left, mut right) = (1.0, 1.0);
+        delay.process_frame(&mut left, &mut right);
+        assert_eq!(left, 1.0);
+        assert!(delay.set_parameter("mix", 1.0));
+        left = 1.0;
+        right = 1.0;
+        delay.process_frame(&mut left, &mut right);
+        assert!(left > 0.99, "first smoothed sample={left}");
+    }
+
+    #[test]
+    fn reverb_decay_and_dry_mix_are_well_behaved() {
+        let mut dry = Reverb::new(48_000);
+        assert!(dry.set_parameter("mix", 0.0));
+        let mut samples = [0.25, -0.5, 0.0, 0.0];
+        dry.process_stereo(&mut samples);
+        assert_eq!(samples, [0.25, -0.5, 0.0, 0.0]);
+
+        let reverb = Reverb::new(48_000);
+        assert!(reverb.set_parameter("mix", 1.0));
+        assert!(reverb.set_parameter("predelay_ms", 0.0));
+        let mut early = 0.0_f64;
+        let mut late = 0.0_f64;
+        for frame in 0..240_000 {
+            let mut left = if frame == 0 { 1.0 } else { 0.0 };
+            let mut right = left;
+            reverb.process_frame(&mut left, &mut right);
+            let energy = f64::from(left * left + right * right);
+            if (24_000..72_000).contains(&frame) {
+                early += energy;
+            }
+            if (192_000..240_000).contains(&frame) {
+                late += energy;
+            }
+        }
+        assert!(early > 0.0 && late < early, "early={early} late={late}");
+    }
+
+    #[test]
+    fn limiter_respects_ceiling_and_reports_lookahead() {
+        let limiter = Limiter::new(48_000);
+        assert!(limiter.set_parameter("ceiling_db", -6.0));
+        assert!(limiter.set_parameter("lookahead_ms", 2.0));
+        assert_eq!(limiter.latency_samples(), 96);
+        let ceiling = db_to_linear(-6.0);
+        let mut peak = 0.0_f32;
+        for frame in 0..2_000 {
+            let burst = if frame < 500 {
+                (std::f32::consts::TAU * 997.0 * frame as f32 / 48_000.0).sin() * 2.0
+            } else {
+                0.0
+            };
+            let (mut left, mut right) = (burst, -burst);
+            limiter.process_frame(&mut left, &mut right);
+            peak = peak.max(left.abs()).max(right.abs());
+        }
+        assert!(peak <= ceiling + 1.0e-6, "peak={peak} ceiling={ceiling}");
+    }
+
+    #[test]
+    fn saturator_is_transparent_at_zero_and_adds_harmonics_with_drive() {
+        let transparent = Saturator::new(48_000);
+        for frame in 0..1_000 {
+            let input = (std::f32::consts::TAU * 1_000.0 * frame as f32 / 48_000.0).sin() * 0.3;
+            let (mut left, mut right) = (input, input);
+            transparent.process_frame(&mut left, &mut right);
+            assert!((left - input).abs() <= 1.0e-7);
+        }
+        let harmonic_energy = |drive_db| {
+            let saturator = Saturator::new(48_000);
+            assert!(saturator.set_parameter("drive_db", drive_db));
+            let mut harmonics = [0.0_f64; 4];
+            for frame in 0..4_800 {
+                let input = (std::f32::consts::TAU * 1_000.0 * frame as f32 / 48_000.0).sin() * 0.5;
+                let (mut left, mut right) = (input, input);
+                saturator.process_frame(&mut left, &mut right);
+                for harmonic in 1..=4 {
+                    let phase =
+                        std::f64::consts::TAU * 1_000.0 * harmonic as f64 * frame as f64 / 48_000.0;
+                    harmonics[harmonic - 1] += f64::from(left) * phase.sin();
+                }
+            }
+            harmonics[1..]
+                .iter()
+                .map(|value| value * value)
+                .sum::<f64>()
+                / (harmonics[0] * harmonics[0]).max(1.0e-20)
+        };
+        assert!(harmonic_energy(24.0) > harmonic_energy(3.0));
+    }
+
+    #[test]
+    fn gate_threshold_and_time_constants_control_gain() {
+        let gate = NoiseGate::new(48_000);
+        assert!(gate.set_parameter("threshold_db", -30.0));
+        assert!(gate.set_parameter("attack_ms", 1.0));
+        assert!(gate.set_parameter("hold_ms", 0.0));
+        assert!(gate.set_parameter("release_ms", 20.0));
+        let mut left = 0.001;
+        let mut right;
+        for _ in 0..2_000 {
+            left = 0.001;
+            right = 0.001;
+            gate.process_frame(&mut left, &mut right);
+        }
+        assert!(left.abs() < 1.0e-4);
+        let mut attack_start = 0.0;
+        for frame in 0..500 {
+            left = 0.5;
+            right = 0.5;
+            gate.process_frame(&mut left, &mut right);
+            if frame == 0 {
+                attack_start = left;
+            }
+        }
+        assert!(left > 0.45 && attack_start < left);
+        left = 0.0;
+        right = 0.0;
+        gate.process_frame(&mut left, &mut right);
+        let gain_after_one_release_sample = f32::from_bits(gate.gain.load(Ordering::Relaxed));
+        assert!((0.9..1.0).contains(&gain_after_one_release_sample));
+    }
+
+    #[test]
+    fn all_builtin_effect_process_paths_allocate_nothing_and_stay_finite() {
+        let delay = StereoDelay::new(48_000);
+        let reverb = Reverb::new(48_000);
+        let limiter = Limiter::new(48_000);
+        let saturator = Saturator::new(48_000);
+        let chorus = Chorus::new(48_000);
+        let gate = NoiseGate::new(48_000);
+        let mut outputs = [[0.25_f32, -0.25_f32]; 6];
+        assert_no_alloc::reset_violation_count();
+        assert_no_alloc::assert_no_alloc(|| {
+            for _ in 0..4_096 {
+                let [left, right] = &mut outputs[0];
+                delay.process_frame(left, right);
+                let [left, right] = &mut outputs[1];
+                reverb.process_frame(left, right);
+                let [left, right] = &mut outputs[2];
+                limiter.process_frame(left, right);
+                let [left, right] = &mut outputs[3];
+                saturator.process_frame(left, right);
+                let [left, right] = &mut outputs[4];
+                chorus.process_frame(left, right);
+                let [left, right] = &mut outputs[5];
+                gate.process_frame(left, right);
+            }
+        });
+        assert_eq!(assert_no_alloc::violation_count(), 0);
+        assert!(outputs.into_iter().flatten().all(
+            |sample| sample.is_finite() && (sample == 0.0 || sample.abs() >= f32::MIN_POSITIVE)
+        ));
+    }
 
     #[test]
     fn synth_allocates_sixteen_voices_then_steals_the_oldest() {

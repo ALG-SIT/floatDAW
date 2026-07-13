@@ -8,6 +8,9 @@ import {
   MAX_PREVIEW_CACHE_BYTES,
   MAX_PREVIEW_CACHE_ENTRIES,
   makeSetEffectParamCommand,
+  BUILTIN_EFFECT_CATALOG,
+  makeInsertBuiltinEffectCommand,
+  makeReplaceEffectChainCommand,
   makeAddMidiTrackWithSynthCommand,
   makeSynthPresetCommand,
   SYNTH_PRESETS,
@@ -31,6 +34,7 @@ import type {
   EffectInstance,
   ParameterMetadata,
   PluginHealthView,
+  TrackDetail,
 } from "./types";
 
 function draftFixture(
@@ -270,6 +274,31 @@ describe("Float Synth command helpers", () => {
     );
     expect(parameterIds).toContain("waveform");
     expect(parameterIds).toContain("gain_db");
+  });
+});
+
+describe("built-in effect chain helpers", () => {
+  const effects: EffectInstance[] = [
+    { id: "eq-id", plugin_id: { backend: "built_in", id: "float.eq" }, stable_slot_id: "eq", params: {}, state_ref: null, latency_samples: 0, enabled: true },
+    { id: "delay-id", plugin_id: { backend: "built_in", id: "float.delay" }, stable_slot_id: "delay", params: {}, state_ref: null, latency_samples: 0, enabled: true },
+  ];
+  const track = { track_id: "track-fx", effects } as TrackDetail;
+
+  it("lists EQ, compressor, and all six new effects", () => {
+    expect(BUILTIN_EFFECT_CATALOG.map(effect => effect.id)).toEqual([
+      "float.eq", "float.comp", "float.delay", "float.reverb", "float.limiter", "float.saturator", "float.chorus", "float.gate",
+    ]);
+  });
+
+  it("inserts and reorders effects through undoable Core commands", () => {
+    expect(makeInsertBuiltinEffectCommand(track.track_id, "float.reverb", "reverb-id", 2).commands[0]).toEqual({
+      kind: "insert_effect",
+      payload: { track: "track-fx", instance: "reverb-id", plugin_id: "builtin:float.reverb", at: 2 },
+    });
+    expect(makeReplaceEffectChainCommand(track, [...effects].reverse(), "Move delay").commands[0]).toEqual({
+      kind: "replace_plugin_chain",
+      payload: { track: "track-fx", plugin_ids: ["builtin:float.delay", "builtin:float.eq"] },
+    });
   });
 });
 

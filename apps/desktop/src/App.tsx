@@ -221,6 +221,45 @@ export function makeSetEffectParamCommand(
   };
 }
 
+export const BUILTIN_EFFECT_CATALOG = [
+  { id: "float.eq", key: "eq" },
+  { id: "float.comp", key: "comp" },
+  { id: "float.delay", key: "delay" },
+  { id: "float.reverb", key: "reverb" },
+  { id: "float.limiter", key: "limiter" },
+  { id: "float.saturator", key: "saturator" },
+  { id: "float.chorus", key: "chorus" },
+  { id: "float.gate", key: "gate" },
+] as const;
+
+export function makeInsertBuiltinEffectCommand(
+  trackId: string,
+  pluginId: string,
+  instanceId: string,
+  at: number,
+): Batch {
+  return {
+    label: `Add ${pluginId}`,
+    commands: [{ kind: "insert_effect", payload: { track: trackId, instance: instanceId, plugin_id: `builtin:${pluginId}`, at } }],
+  };
+}
+
+function commandPluginId(effect: TrackDetail["effects"][number]): string {
+  const prefix = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
+  return `${prefix}:${effect.plugin_id.id}`;
+}
+
+export function makeReplaceEffectChainCommand(
+  track: TrackDetail,
+  effects: TrackDetail["effects"],
+  label: string,
+): Batch {
+  return {
+    label,
+    commands: [{ kind: "replace_plugin_chain", payload: { track: track.track_id, plugin_ids: effects.map(commandPluginId) } }],
+  };
+}
+
 export function makeAddMidiTrackWithSynthCommand(
   trackId: string,
   name: string,
@@ -956,6 +995,7 @@ export default function App() {
   const [paletteQuery, setPaletteQuery] = useState("");
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
+  const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
   const [meters, setMeters] = useState<Record<string, [number, number]>>({});
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
@@ -1727,7 +1767,7 @@ export default function App() {
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
             </article>)}
           </div>}
-          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id === "float.synth" ? t("synth.title") : effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}{effect.plugin_id.id === "float.synth" ? <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div>}</article>; })}</div>)}
+          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain"><div className="effect-add"><button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>{effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}</div>{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); const move = (offset: number) => { const reordered = [...selectedTrack.effects]; const [item] = reordered.splice(index, 1); reordered.splice(index + offset, 0, item); void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, `Move ${effect.plugin_id.id}`)); }; return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id === "float.synth" ? t("synth.title") : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id) ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`) : effect.plugin_id.id)}</strong><div className="device-actions"><button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button><button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button><button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button></div><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}{effect.plugin_id.id === "float.synth" ? <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div>}</article>; })}</div>)}
           {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("dock.selectMidiClip")}</div>)}
           {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>
