@@ -11,9 +11,9 @@ use float_core::{
     ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db,
     DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
     MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
-    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SetEffectParam,
-    SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
-    TrackParam,
+    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
+    SetEffectParam, SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId,
+    TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -179,6 +179,10 @@ fn audio_track(id: u128, clips: Vec<Clip>, mix: TrackMixState) -> Track {
 }
 
 fn build_project(tracks: Vec<Track>, media: &[MediaId]) -> Project {
+    build_project_with_mixer(tracks, MixerState::default(), media)
+}
+
+fn build_project_with_mixer(tracks: Vec<Track>, mixer: MixerState, media: &[MediaId]) -> Project {
     let tempo_map = float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap();
     let meta = ProjectMeta::new(
         1,
@@ -191,10 +195,234 @@ fn build_project(tracks: Vec<Track>, media: &[MediaId]) -> Project {
     Project::new(
         meta,
         tracks,
-        MixerState::default(),
+        mixer,
         media.iter().copied().map(media_asset).collect(),
     )
     .unwrap()
+}
+
+fn builtin_effect(id: u128, plugin_id: &str, parameters: &[(&str, f64)]) -> EffectInstance {
+    let mut effect = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(id)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: plugin_id.to_owned(),
+        },
+        format!("slot-{id}"),
+        0,
+    );
+    for (parameter, value) in parameters {
+        effect.set_param((*parameter).to_owned(), *value);
+    }
+    effect
+}
+
+#[test]
+fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_return() {
+    let media = media_id(61_001);
+    let mut impulse = vec![0.0_f32; 96];
+    impulse[0] = 1.0;
+    let source_id = track_id(61_001);
+    let bus_id = track_id(61_002);
+    let source = Track::from_parts(
+        source_id,
+        TrackKind::Audio,
+        "delayed source",
+        vec![audio_clip(61_001, media, 0, 0, impulse.len() as i64)],
+        vec![builtin_effect(
+            61_003,
+            "float.delay",
+            &[("time_ms", 1.0), ("feedback", 0.0), ("mix", 1.0)],
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let bus = Track::new(bus_id, TrackKind::Bus, "return");
+    let without_send = build_project(vec![source.clone(), bus.clone()], &[media]);
+    let with_send = build_project_with_mixer(
+        vec![source, bus],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_id,
+                gain: Db::UNITY,
+                enabled: true,
+            }],
+        ),
+        &[media],
+    );
+    let playback = media_map(&[(media, 1, &impulse)]);
+    let baseline = GraphCompiler::new()
+        .compile(&without_send, &playback, 1)
+        .unwrap();
+    let routed = GraphCompiler::new()
+        .compile(&with_send, &playback, 2)
+        .unwrap();
+    let mut baseline_output = [0.0_f32; 192];
+    let mut routed_output = [0.0_f32; 192];
+    baseline.render_offline_block(0, &mut baseline_output);
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| routed.render_offline_block(0, &mut routed_output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    for frame in 0..96 {
+        assert_eq!(routed_output[frame * 2], baseline_output[frame * 2] * 2.0);
+        assert_eq!(
+            routed_output[frame * 2 + 1],
+            baseline_output[frame * 2 + 1] * 2.0
+        );
+    }
+    assert_eq!(baseline_output[48 * 2], 1.0);
+
+    let source = audio_track(
+        61_010,
+        vec![audio_clip(61_010, media, 0, 0, 1)],
+        TrackMixState::default(),
+    );
+    let source_id = source.id();
+    let bus_id = track_id(61_011);
+    let bus = Track::from_parts(
+        bus_id,
+        TrackKind::Bus,
+        "makeup return",
+        Vec::new(),
+        vec![builtin_effect(
+            61_012,
+            "float.comp",
+            &[("ratio", 1.0), ("makeup_gain_db", 6.020_599_913_279_624)],
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project_with_mixer(
+        vec![source, bus],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_id,
+                gain: Db::UNITY,
+                enabled: true,
+            }],
+        ),
+        &[media],
+    );
+    let graph = GraphCompiler::new()
+        .compile(&project, &media_map(&[(media, 1, &[0.25])]), 3)
+        .unwrap();
+    let mut output = [0.0_f32; 2];
+    graph.render_offline_block(0, &mut output);
+    assert!((output[0] - 0.75).abs() < 1.0e-6, "{}", output[0]);
+    assert!((output[1] - 0.75).abs() < 1.0e-6, "{}", output[1]);
+}
+
+#[test]
+fn master_chain_mix_mute_and_meter_control_the_final_output() {
+    let media = media_id(61_020);
+    let master_id = track_id(61_021);
+    let source = audio_track(
+        61_020,
+        vec![audio_clip(61_020, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let master_mix = TrackMixState {
+        volume: Db::new(-6.020_599_913_279_624).unwrap(),
+        ..TrackMixState::default()
+    };
+    let master = Track::from_parts(
+        master_id,
+        TrackKind::Master,
+        "master",
+        Vec::new(),
+        vec![builtin_effect(
+            61_022,
+            "float.comp",
+            &[("ratio", 1.0), ("makeup_gain_db", 6.020_599_913_279_624)],
+        )],
+        Vec::new(),
+        master_mix,
+    );
+    let project = build_project_with_mixer(
+        vec![source, master],
+        MixerState::new(Some(master_id)),
+        &[media],
+    );
+    let playback = media_map(&[(media, 1, &[0.25; 4])]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 1)
+        .unwrap();
+    let mut output = [0.0_f32; 8];
+    graph.render_offline_block(0, &mut output);
+    for sample in output {
+        assert!((sample - 0.25).abs() < 1.0e-6, "{sample}");
+    }
+    let meters = graph.take_track_meters();
+    let master_meter = meters.iter().find(|meter| meter.0 == master_id).unwrap();
+    assert!((master_meter.1 - 0.25).abs() < 1.0e-6);
+    assert!((master_meter.2 - 0.25).abs() < 1.0e-6);
+
+    let volume_only_master = Track::from_parts(
+        master_id,
+        TrackKind::Master,
+        "volume-only master",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        master_mix,
+    );
+    let volume_only_project = build_project_with_mixer(
+        vec![
+            audio_track(
+                61_020,
+                vec![audio_clip(61_020, media, 0, 0, 4)],
+                TrackMixState::default(),
+            ),
+            volume_only_master,
+        ],
+        MixerState::new(Some(master_id)),
+        &[media],
+    );
+    let volume_only_graph = GraphCompiler::new()
+        .compile(&volume_only_project, &playback, 2)
+        .unwrap();
+    volume_only_graph.render_offline_block(0, &mut output);
+    for sample in output {
+        assert!((sample - 0.125).abs() < 1.0e-6, "{sample}");
+    }
+
+    let legacy_project = build_project(
+        vec![audio_track(
+            61_020,
+            vec![audio_clip(61_020, media, 0, 0, 4)],
+            TrackMixState::default(),
+        )],
+        &[media],
+    );
+    let legacy_graph = GraphCompiler::new()
+        .compile(&legacy_project, &playback, 3)
+        .unwrap();
+    legacy_graph.render_offline_block(0, &mut output);
+    assert_eq!(output, [0.25; 8]);
+
+    let mut muted_master = Track::new(master_id, TrackKind::Master, "muted master");
+    muted_master.set_mute(true);
+    let muted_project = build_project_with_mixer(
+        vec![
+            audio_track(
+                61_020,
+                vec![audio_clip(61_020, media, 0, 0, 4)],
+                TrackMixState::default(),
+            ),
+            muted_master,
+        ],
+        MixerState::new(Some(master_id)),
+        &[media],
+    );
+    let muted_graph = GraphCompiler::new()
+        .compile(&muted_project, &playback, 4)
+        .unwrap();
+    muted_graph.render_offline_block(0, &mut output);
+    assert_eq!(output, [0.0; 8]);
 }
 
 fn media_map(entries: &[(MediaId, u16, &[f32])]) -> PlaybackMedia {

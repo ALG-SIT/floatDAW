@@ -491,7 +491,7 @@ impl RtCompressor {
         } else {
             time_coefficient(self.sample_rate, release_ms)
         };
-        let envelope = coefficient * previous + (1.0 - coefficient) * detector;
+        let envelope = flush_denormal_f64(coefficient * previous + (1.0 - coefficient) * detector);
         self.envelope.store(envelope.to_bits(), Ordering::Relaxed);
         let threshold_db = f64::from_bits(self.threshold_db.load(Ordering::Acquire));
         let ratio = f64::from_bits(self.ratio.load(Ordering::Acquire));
@@ -547,9 +547,17 @@ fn one_pole_coefficient(sample_rate: f64, frequency: f64) -> f32 {
 
 fn process_atomic_one_pole(state: &AtomicU32, coefficient: f32, input: f32) -> f32 {
     let previous = f32::from_bits(state.load(Ordering::Relaxed));
-    let output = (1.0 - coefficient) * input + coefficient * previous;
+    let output = flush_denormal_f32((1.0 - coefficient) * input + coefficient * previous);
     state.store(output.to_bits(), Ordering::Relaxed);
     output
+}
+
+fn flush_denormal_f32(value: f32) -> f32 {
+    if value.abs() < 1.0e-20 { 0.0 } else { value }
+}
+
+fn flush_denormal_f64(value: f64) -> f64 {
+    if value.abs() < 1.0e-20 { 0.0 } else { value }
 }
 
 fn db_to_linear(db: f64) -> f32 {

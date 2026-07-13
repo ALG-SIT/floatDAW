@@ -1300,7 +1300,8 @@ impl StereoProcessor for Compressor {
             } else {
                 release
             };
-            self.envelope = coefficient * self.envelope + (1.0 - coefficient) * detector;
+            self.envelope =
+                flush_denormal(coefficient * self.envelope + (1.0 - coefficient) * detector);
             let level_db = 20.0 * self.envelope.max(1.0e-12).log10();
             let reduction_db = if level_db > self.threshold_db {
                 (self.threshold_db + (level_db - self.threshold_db) / self.ratio) - level_db
@@ -2321,7 +2322,8 @@ impl OnePole {
     }
 
     fn process(&mut self, input: f32) -> f32 {
-        self.state = (1.0 - self.coefficient) * input + self.coefficient * self.state;
+        self.state =
+            flush_denormal_f32((1.0 - self.coefficient) * input + self.coefficient * self.state);
         self.state
     }
 }
