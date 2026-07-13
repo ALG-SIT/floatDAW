@@ -5,6 +5,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// WSOLA analysis settings used by graph construction and offline rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +403,484 @@ pub const COMPRESSOR_PARAMETERS: &[ParameterMetadata] = &[
         description: "Raises or lowers the output after gain reduction.",
     },
 ];
+
+/// Number of simultaneous voices provided by the built-in synthesizer.
+pub const SYNTH_VOICE_COUNT: usize = 16;
+
+/// Stable built-in polyphonic synthesizer parameter metadata.
+pub const SYNTH_PARAMETERS: &[ParameterMetadata] = &[
+    ParameterMetadata {
+        id: "waveform",
+        name: "Waveform",
+        unit: "choice",
+        min: 0.0,
+        max: 3.0,
+        default: 2.0,
+        description: "Selects sine, triangle, saw, or square oscillator shape.",
+    },
+    ParameterMetadata {
+        id: "attack_ms",
+        name: "Attack",
+        unit: "ms",
+        min: 0.1,
+        max: 5_000.0,
+        default: 10.0,
+        description: "Controls how quickly a note reaches full level.",
+    },
+    ParameterMetadata {
+        id: "decay_ms",
+        name: "Decay",
+        unit: "ms",
+        min: 1.0,
+        max: 5_000.0,
+        default: 180.0,
+        description: "Controls how quickly a held note reaches its sustain level.",
+    },
+    ParameterMetadata {
+        id: "sustain",
+        name: "Sustain",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.7,
+        description: "Sets the level maintained while a note is held.",
+    },
+    ParameterMetadata {
+        id: "release_ms",
+        name: "Release",
+        unit: "ms",
+        min: 1.0,
+        max: 10_000.0,
+        default: 350.0,
+        description: "Controls how quickly a released note becomes silent.",
+    },
+    ParameterMetadata {
+        id: "filter_cutoff_hz",
+        name: "Filter Cutoff",
+        unit: "Hz",
+        min: 20.0,
+        max: 20_000.0,
+        default: 8_000.0,
+        description: "Sets the low-pass filter cutoff frequency.",
+    },
+    ParameterMetadata {
+        id: "filter_resonance",
+        name: "Filter Resonance",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.1,
+        description: "Emphasizes frequencies around the filter cutoff.",
+    },
+    ParameterMetadata {
+        id: "filter_env_amount",
+        name: "Filter Envelope",
+        unit: "normalized",
+        min: -1.0,
+        max: 1.0,
+        default: 0.25,
+        description: "Moves the filter cutoff with the amplitude envelope.",
+    },
+    ParameterMetadata {
+        id: "velocity_sensitivity",
+        name: "Velocity Sensitivity",
+        unit: "normalized",
+        min: 0.0,
+        max: 1.0,
+        default: 0.8,
+        description: "Controls how strongly MIDI velocity changes note volume.",
+    },
+    ParameterMetadata {
+        id: "gain_db",
+        name: "Master Gain",
+        unit: "dB",
+        min: -60.0,
+        max: 12.0,
+        default: -12.0,
+        description: "Sets the synthesizer output level.",
+    },
+];
+
+const SYNTH_VOICE_FREE: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum EnvelopeStage {
+    Off,
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+impl EnvelopeStage {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Attack,
+            2 => Self::Decay,
+            3 => Self::Sustain,
+            4 => Self::Release,
+            _ => Self::Off,
+        }
+    }
+}
+
+struct SynthVoice {
+    note: AtomicU8,
+    stage: AtomicU8,
+    phase: AtomicU64,
+    level: AtomicU64,
+    velocity: AtomicU64,
+    age: AtomicU64,
+    filter_low: AtomicU64,
+    filter_band: AtomicU64,
+}
+
+impl SynthVoice {
+    fn new() -> Self {
+        Self {
+            note: AtomicU8::new(SYNTH_VOICE_FREE),
+            stage: AtomicU8::new(EnvelopeStage::Off as u8),
+            phase: AtomicU64::new(0.0_f64.to_bits()),
+            level: AtomicU64::new(0.0_f64.to_bits()),
+            velocity: AtomicU64::new(0.0_f64.to_bits()),
+            age: AtomicU64::new(0),
+            filter_low: AtomicU64::new(0.0_f64.to_bits()),
+            filter_band: AtomicU64::new(0.0_f64.to_bits()),
+        }
+    }
+
+    fn reset(&self) {
+        self.note.store(SYNTH_VOICE_FREE, Ordering::Relaxed);
+        self.stage
+            .store(EnvelopeStage::Off as u8, Ordering::Relaxed);
+        self.phase.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.level.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.velocity.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.filter_low.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.filter_band.store(0.0_f64.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Allocation-free, sixteen-voice polyphonic subtractive synthesizer.
+///
+/// Parameters and voice history are atomic so one immutable compiled graph can
+/// receive control changes while its single audio callback advances DSP state.
+pub struct PolySynth {
+    sample_rate: f64,
+    waveform: AtomicU8,
+    attack_ms: AtomicU64,
+    decay_ms: AtomicU64,
+    sustain: AtomicU64,
+    release_ms: AtomicU64,
+    filter_cutoff_hz: AtomicU64,
+    filter_resonance: AtomicU64,
+    filter_env_amount: AtomicU64,
+    velocity_sensitivity: AtomicU64,
+    gain_db: AtomicU64,
+    next_age: AtomicU64,
+    voices: [SynthVoice; SYNTH_VOICE_COUNT],
+}
+
+impl PolySynth {
+    /// Creates a silent synthesizer with the documented parameter defaults.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: f64::from(sample_rate.max(1)),
+            waveform: AtomicU8::new(2),
+            attack_ms: AtomicU64::new(10.0_f64.to_bits()),
+            decay_ms: AtomicU64::new(180.0_f64.to_bits()),
+            sustain: AtomicU64::new(0.7_f64.to_bits()),
+            release_ms: AtomicU64::new(350.0_f64.to_bits()),
+            filter_cutoff_hz: AtomicU64::new(8_000.0_f64.to_bits()),
+            filter_resonance: AtomicU64::new(0.1_f64.to_bits()),
+            filter_env_amount: AtomicU64::new(0.25_f64.to_bits()),
+            velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
+            gain_db: AtomicU64::new((-12.0_f64).to_bits()),
+            next_age: AtomicU64::new(1),
+            voices: std::array::from_fn(|_| SynthVoice::new()),
+        }
+    }
+
+    /// Applies one display-domain parameter without allocation or locking.
+    pub fn set_parameter(&self, id: &str, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        if id == "waveform" && (0.0..=3.0).contains(&value) && value.fract() == 0.0 {
+            self.waveform.store(value as u8, Ordering::Release);
+            return true;
+        }
+        let target = match id {
+            "attack_ms" if (0.1..=5_000.0).contains(&value) => &self.attack_ms,
+            "decay_ms" if (1.0..=5_000.0).contains(&value) => &self.decay_ms,
+            "sustain" if (0.0..=1.0).contains(&value) => &self.sustain,
+            "release_ms" if (1.0..=10_000.0).contains(&value) => &self.release_ms,
+            "filter_cutoff_hz" if (20.0..=20_000.0).contains(&value) => &self.filter_cutoff_hz,
+            "filter_resonance" if (0.0..=1.0).contains(&value) => &self.filter_resonance,
+            "filter_env_amount" if (-1.0..=1.0).contains(&value) => &self.filter_env_amount,
+            "velocity_sensitivity" if (0.0..=1.0).contains(&value) => &self.velocity_sensitivity,
+            "gain_db" if (-60.0..=12.0).contains(&value) => &self.gain_db,
+            _ => return false,
+        };
+        target.store(value.to_bits(), Ordering::Release);
+        true
+    }
+
+    /// Reads one display-domain parameter.
+    pub fn parameter(&self, id: &str) -> Option<f64> {
+        let value = match id {
+            "waveform" => return Some(f64::from(self.waveform.load(Ordering::Acquire))),
+            "attack_ms" => &self.attack_ms,
+            "decay_ms" => &self.decay_ms,
+            "sustain" => &self.sustain,
+            "release_ms" => &self.release_ms,
+            "filter_cutoff_hz" => &self.filter_cutoff_hz,
+            "filter_resonance" => &self.filter_resonance,
+            "filter_env_amount" => &self.filter_env_amount,
+            "velocity_sensitivity" => &self.velocity_sensitivity,
+            "gain_db" => &self.gain_db,
+            _ => return None,
+        };
+        Some(f64::from_bits(value.load(Ordering::Acquire)))
+    }
+
+    /// Starts a MIDI note, stealing the oldest active voice when all voices are busy.
+    pub fn note_on(&self, note: u8, velocity: u8) {
+        if velocity == 0 {
+            self.note_off(note);
+            return;
+        }
+        let voice = self
+            .voices
+            .iter()
+            .find(|voice| voice.note.load(Ordering::Acquire) == SYNTH_VOICE_FREE)
+            .unwrap_or_else(|| {
+                self.voices
+                    .iter()
+                    .min_by_key(|voice| voice.age.load(Ordering::Acquire))
+                    .expect("synth always has voices")
+            });
+        voice.note.store(note, Ordering::Release);
+        voice
+            .stage
+            .store(EnvelopeStage::Attack as u8, Ordering::Release);
+        voice.phase.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        voice.level.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        voice
+            .velocity
+            .store((f64::from(velocity) / 127.0).to_bits(), Ordering::Relaxed);
+        voice.age.store(
+            self.next_age.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        voice.filter_low.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        voice
+            .filter_band
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Releases the oldest held voice matching a MIDI note number.
+    pub fn note_off(&self, note: u8) {
+        if let Some(voice) = self
+            .voices
+            .iter()
+            .filter(|voice| {
+                voice.note.load(Ordering::Acquire) == note
+                    && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                        != EnvelopeStage::Release
+            })
+            .min_by_key(|voice| voice.age.load(Ordering::Acquire))
+        {
+            voice
+                .stage
+                .store(EnvelopeStage::Release as u8, Ordering::Release);
+        }
+    }
+
+    /// Clears every voice and filter history without changing parameters.
+    pub fn reset(&self) {
+        for voice in &self.voices {
+            voice.reset();
+        }
+        self.next_age.store(1, Ordering::Relaxed);
+    }
+
+    /// Returns the number of voices that have not yet completed their release.
+    pub fn active_voice_count(&self) -> usize {
+        self.voices
+            .iter()
+            .filter(|voice| voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE)
+            .count()
+    }
+
+    /// Returns whether any allocated voice currently owns the given MIDI note.
+    pub fn has_voice_for_note(&self, note: u8) -> bool {
+        self.voices
+            .iter()
+            .any(|voice| voice.note.load(Ordering::Acquire) == note)
+    }
+
+    /// Generates and adds one mono synthesizer sample to a stereo frame.
+    pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
+        let attack = envelope_coefficient(self.sample_rate, self.load(&self.attack_ms));
+        let decay = envelope_coefficient(self.sample_rate, self.load(&self.decay_ms));
+        let sustain = self.load(&self.sustain);
+        let release = envelope_coefficient(self.sample_rate, self.load(&self.release_ms));
+        let cutoff = self.load(&self.filter_cutoff_hz);
+        let resonance = self.load(&self.filter_resonance);
+        let env_amount = self.load(&self.filter_env_amount);
+        let velocity_sensitivity = self.load(&self.velocity_sensitivity);
+        let gain = 10.0_f64.powf(self.load(&self.gain_db) / 20.0);
+        let waveform = self.waveform.load(Ordering::Acquire);
+        let mut output = 0.0_f64;
+        for voice in &self.voices {
+            let note = voice.note.load(Ordering::Acquire);
+            if note == SYNTH_VOICE_FREE {
+                continue;
+            }
+            let stage = EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire));
+            let previous_level = f64::from_bits(voice.level.load(Ordering::Relaxed));
+            let (level, next_stage) = match stage {
+                EnvelopeStage::Attack => {
+                    let level = 1.0 - attack * (1.0 - previous_level);
+                    if level >= 0.999 {
+                        (1.0, EnvelopeStage::Decay)
+                    } else {
+                        (level, stage)
+                    }
+                }
+                EnvelopeStage::Decay => {
+                    let level = sustain + decay * (previous_level - sustain);
+                    if (level - sustain).abs() <= 1.0e-5 {
+                        (sustain, EnvelopeStage::Sustain)
+                    } else {
+                        (level, stage)
+                    }
+                }
+                EnvelopeStage::Sustain => (sustain, stage),
+                EnvelopeStage::Release => {
+                    let level = release * previous_level;
+                    if level <= 1.0e-5 {
+                        (0.0, EnvelopeStage::Off)
+                    } else {
+                        (level, stage)
+                    }
+                }
+                EnvelopeStage::Off => (0.0, stage),
+            };
+            if next_stage == EnvelopeStage::Off {
+                voice.reset();
+                continue;
+            }
+            voice.level.store(level.to_bits(), Ordering::Relaxed);
+            if next_stage != stage {
+                voice.stage.store(next_stage as u8, Ordering::Relaxed);
+            }
+            let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0);
+            let phase_delta = (frequency / self.sample_rate).min(0.49);
+            let phase = f64::from_bits(voice.phase.load(Ordering::Relaxed));
+            let oscillator = oscillator_sample(waveform, phase, phase_delta);
+            voice
+                .phase
+                .store((phase + phase_delta).fract().to_bits(), Ordering::Relaxed);
+            let velocity = f64::from_bits(voice.velocity.load(Ordering::Relaxed));
+            let velocity_gain = 1.0 - velocity_sensitivity + velocity_sensitivity * velocity;
+            let voice_cutoff = (cutoff * 2.0_f64.powf(env_amount * level * 5.0))
+                .clamp(20.0, (self.sample_rate * 0.45).min(20_000.0));
+            let filtered =
+                process_svf(voice, oscillator, self.sample_rate, voice_cutoff, resonance);
+            output += filtered * level * velocity_gain;
+        }
+        let sample = flush_denormal(output * gain) as f32;
+        *left += sample;
+        *right += sample;
+    }
+
+    fn load(&self, value: &AtomicU64) -> f64 {
+        f64::from_bits(value.load(Ordering::Acquire))
+    }
+}
+
+impl StereoProcessor for PolySynth {
+    fn parameters(&self) -> &'static [ParameterMetadata] {
+        SYNTH_PARAMETERS
+    }
+
+    fn set_parameter(&mut self, id: &str, value: f64) -> bool {
+        PolySynth::set_parameter(self, id, value)
+    }
+
+    fn parameter(&self, id: &str) -> Option<f64> {
+        PolySynth::parameter(self, id)
+    }
+
+    fn process_stereo(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (left, right) = frame.split_at_mut(1);
+            self.process_frame(&mut left[0], &mut right[0]);
+        }
+    }
+
+    fn reset(&mut self) {
+        PolySynth::reset(self);
+    }
+}
+
+fn envelope_coefficient(sample_rate: f64, milliseconds: f64) -> f64 {
+    (-1.0 / (sample_rate * milliseconds * 0.001)).exp()
+}
+
+fn poly_blep(phase: f64, delta: f64) -> f64 {
+    if phase < delta {
+        let value = phase / delta;
+        value + value - value * value - 1.0
+    } else if phase > 1.0 - delta {
+        let value = (phase - 1.0) / delta;
+        value * value + value + value + 1.0
+    } else {
+        0.0
+    }
+}
+
+fn oscillator_sample(waveform: u8, phase: f64, delta: f64) -> f64 {
+    match waveform {
+        0 => (std::f64::consts::TAU * phase).sin(),
+        1 => 1.0 - 4.0 * (phase - 0.5).abs(),
+        3 => {
+            let mut value = if phase < 0.5 { 1.0 } else { -1.0 };
+            value += poly_blep(phase, delta);
+            value -= poly_blep((phase + 0.5).fract(), delta);
+            value
+        }
+        _ => 2.0 * phase - 1.0 - poly_blep(phase, delta),
+    }
+}
+
+fn process_svf(
+    voice: &SynthVoice,
+    input: f64,
+    sample_rate: f64,
+    cutoff: f64,
+    resonance: f64,
+) -> f64 {
+    let f = (2.0 * (std::f64::consts::PI * cutoff / sample_rate).sin()).min(0.99);
+    let damping = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
+    let mut low = f64::from_bits(voice.filter_low.load(Ordering::Relaxed));
+    let mut band = f64::from_bits(voice.filter_band.load(Ordering::Relaxed));
+    low += f * band;
+    let high = input - low - damping * band;
+    band += f * high;
+    low = flush_denormal(low);
+    band = flush_denormal(band);
+    voice.filter_low.store(low.to_bits(), Ordering::Relaxed);
+    voice.filter_band.store(band.to_bits(), Ordering::Relaxed);
+    low
+}
+
+fn flush_denormal(value: f64) -> f64 {
+    if value.abs() < 1.0e-20 { 0.0 } else { value }
+}
 
 /// Three-band stereo equalizer shared by BuiltIn and CLAP wrappers.
 pub struct ThreeBandEq {
@@ -1064,6 +1543,58 @@ fn linear_to_db(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synth_allocates_sixteen_voices_then_steals_the_oldest() {
+        let synth = PolySynth::new(48_000);
+        for note in 0..SYNTH_VOICE_COUNT as u8 {
+            synth.note_on(note, 100);
+        }
+        assert_eq!(synth.active_voice_count(), SYNTH_VOICE_COUNT);
+        synth.note_on(64, 100);
+        assert_eq!(synth.active_voice_count(), SYNTH_VOICE_COUNT);
+        assert!(!synth.has_voice_for_note(0));
+        assert!(synth.has_voice_for_note(64));
+    }
+
+    #[test]
+    fn synth_attack_retrigger_and_release_follow_adsr_state() {
+        let synth = PolySynth::new(48_000);
+        assert!(synth.set_parameter("attack_ms", 100.0));
+        assert!(synth.set_parameter("release_ms", 1.0));
+        synth.note_on(60, 100);
+        let mut left = 0.0;
+        let mut right = 0.0;
+        for _ in 0..32 {
+            synth.process_frame(&mut left, &mut right);
+        }
+        synth.note_on(60, 80);
+        assert_eq!(synth.active_voice_count(), 2);
+        synth.note_off(60);
+        for _ in 0..1_000 {
+            left = 0.0;
+            right = 0.0;
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 1);
+        assert!(synth.has_voice_for_note(60));
+    }
+
+    #[test]
+    fn synth_rendering_is_deterministic() {
+        let first = PolySynth::new(48_000);
+        let second = PolySynth::new(48_000);
+        first.note_on(69, 112);
+        second.note_on(69, 112);
+        for _ in 0..2_048 {
+            let (mut first_left, mut first_right) = (0.0, 0.0);
+            let (mut second_left, mut second_right) = (0.0, 0.0);
+            first.process_frame(&mut first_left, &mut first_right);
+            second.process_frame(&mut second_left, &mut second_right);
+            assert_eq!(first_left.to_bits(), second_left.to_bits());
+            assert_eq!(first_right.to_bits(), second_right.to_bits());
+        }
+    }
 
     #[test]
     fn bs1770_reference_one_khz_sine_matches_expected_lufs() {

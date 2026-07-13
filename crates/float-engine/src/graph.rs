@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use float_clap_host_adapter::{RetainedClapChain, RetainedClapSpec, RetainedParameterEvent};
 use float_core::{
@@ -525,6 +525,11 @@ impl GraphCompiler {
                 },
                 RetainedClapChain::latency_samples,
             );
+            let instrument_processors = processors
+                .iter()
+                .enumerate()
+                .filter_map(|(index, processor)| processor.is_instrument().then_some(index))
+                .collect();
             tracks.push(CompiledTrack {
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
@@ -533,6 +538,7 @@ impl GraphCompiler {
                 midi_notes,
                 sample_rate: project.meta().sample_rate(),
                 processors,
+                instrument_processors,
                 automation,
                 hosted_chain,
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
@@ -545,6 +551,7 @@ impl GraphCompiler {
                 peak_right_bits: std::sync::atomic::AtomicU32::new(0),
                 mute: AtomicBool::new(track.mute()),
                 audible_by_solo: AtomicBool::new(!any_solo || track.solo()),
+                last_midi_sample: AtomicI64::new(i64::MIN),
             });
         }
         let maximum_latency = tracks
@@ -1107,6 +1114,7 @@ struct CompiledTrack {
     midi_notes: Vec<CompiledMidiNote>,
     sample_rate: u32,
     processors: Vec<CompiledProcessor>,
+    instrument_processors: Vec<usize>,
     automation: Vec<CompiledAutomation>,
     hosted_chain: Option<RetainedClapChain>,
     chain_latency: std::sync::atomic::AtomicU32,
@@ -1120,11 +1128,13 @@ struct CompiledTrack {
     peak_right_bits: std::sync::atomic::AtomicU32,
     mute: AtomicBool,
     audible_by_solo: AtomicBool,
+    last_midi_sample: AtomicI64,
 }
 
 impl CompiledTrack {
     fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
         if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
+            self.reset_instrument();
             return;
         }
         let mut track_left = 0.0;
@@ -1134,13 +1144,36 @@ impl CompiledTrack {
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut track_left, &mut track_right);
         }
-        for note in &self.midi_notes {
-            note.render_sample(
-                source_sample,
-                self.sample_rate,
-                &mut track_left,
-                &mut track_right,
-            );
+        if !self.instrument_processors.is_empty() {
+            let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
+            if previous.checked_add(1) != Some(source_sample) {
+                for &processor in &self.instrument_processors {
+                    self.processors[processor].reset_instrument();
+                }
+            }
+            for note in &self.midi_notes {
+                if note.note_off_at(source_sample) {
+                    for &processor in &self.instrument_processors {
+                        self.processors[processor].note_off(note.key);
+                    }
+                }
+            }
+            for note in &self.midi_notes {
+                if note.note_on_at(source_sample) {
+                    for &processor in &self.instrument_processors {
+                        self.processors[processor].note_on(note.key, note.velocity);
+                    }
+                }
+            }
+        } else {
+            for note in &self.midi_notes {
+                note.render_sample(
+                    source_sample,
+                    self.sample_rate,
+                    &mut track_left,
+                    &mut track_right,
+                );
+            }
         }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
@@ -1158,6 +1191,15 @@ impl CompiledTrack {
         self.apply_mix(&mut track_left, &mut track_right);
         *left += track_left;
         *right += track_right;
+    }
+
+    fn reset_instrument(&self) {
+        if !self.instrument_processors.is_empty() {
+            for &processor in &self.instrument_processors {
+                self.processors[processor].reset_instrument();
+            }
+            self.last_midi_sample.store(i64::MIN, Ordering::Release);
+        }
     }
 
     fn render_hosted_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
@@ -1299,6 +1341,28 @@ enum CompiledProcessorKind {
 }
 
 impl CompiledProcessor {
+    fn is_instrument(&self) -> bool {
+        matches!(&self.processor, CompiledProcessorKind::BuiltIn(processor) if processor.is_instrument())
+    }
+
+    fn note_on(&self, note: u8, velocity: u8) {
+        if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
+            processor.note_on(note, velocity);
+        }
+    }
+
+    fn note_off(&self, note: u8) {
+        if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
+            processor.note_off(note);
+        }
+    }
+
+    fn reset_instrument(&self) {
+        if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
+            processor.reset_instrument();
+        }
+    }
+
     fn latency_samples(&self) -> u32 {
         self.latency_samples.load(Ordering::Acquire)
     }
@@ -1540,6 +1604,14 @@ impl Clone for CompiledMidiNote {
 }
 
 impl CompiledMidiNote {
+    fn note_on_at(&self, timeline_sample: i64) -> bool {
+        !self.muted.load(Ordering::Acquire) && timeline_sample == self.start_sample
+    }
+
+    fn note_off_at(&self, timeline_sample: i64) -> bool {
+        timeline_sample == self.end_sample
+    }
+
     fn render_sample(
         &self,
         timeline_sample: i64,

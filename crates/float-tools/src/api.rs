@@ -649,6 +649,25 @@ impl ToolApi {
     pub fn get_parameter_metadata(&self) -> ToolResult<Vec<ParameterMetadata>> {
         let snapshot = self.service.snapshot().map_err(map_service_thread_error)?;
         let mut list = parameter_metadata();
+        for track in snapshot.project().tracks() {
+            for effect in track.chain() {
+                let parameters = match effect.plugin_id().id.as_str() {
+                    "float.eq" => float_dsp::EQ_PARAMETERS,
+                    "float.comp" => float_dsp::COMPRESSOR_PARAMETERS,
+                    "float.synth" => float_dsp::SYNTH_PARAMETERS,
+                    _ => continue,
+                };
+                let instance = effect.id().as_uuid();
+                list.extend(parameters.iter().map(|parameter| ParameterMetadata {
+                    id: format!("{instance}:{}", parameter.id),
+                    name: parameter.name.to_owned(),
+                    unit: parameter.unit.to_owned(),
+                    minimum: parameter.min,
+                    maximum: parameter.max,
+                    description: parameter.description.to_owned(),
+                }));
+            }
+        }
         for (instance_id, params) in snapshot.plugin_parameters() {
             let instance_str = instance_id.as_uuid().to_string();
             for param in params {

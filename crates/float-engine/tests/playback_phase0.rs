@@ -148,12 +148,22 @@ fn midi_clip(id: u128, timeline_start: i64, len: i64, notes: Vec<Note>) -> Clip 
     .unwrap()
 }
 
-fn midi_track(id: u128, clips: Vec<Clip>, mix: TrackMixState) -> Track {
-    Track::with_clips(
+fn midi_synth_track(id: u128, clips: Vec<Clip>, mix: TrackMixState) -> Track {
+    Track::from_parts(
         track_id(id),
         TrackKind::Midi,
         format!("MIDI {id}"),
         clips,
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(id + 1)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.synth".to_owned(),
+            },
+            "synth-slot",
+            0,
+        )],
+        Vec::new(),
         mix,
     )
 }
@@ -1132,7 +1142,7 @@ fn builtin_effect_callback_path_is_allocation_free() {
 
 #[test]
 fn midi_note_synth_callback_path_is_allocation_free() {
-    let track = midi_track(
+    let track = midi_synth_track(
         7_100,
         vec![midi_clip(
             7_101,
@@ -1167,7 +1177,7 @@ fn midi_note_synth_callback_path_is_allocation_free() {
 
 #[test]
 fn midi_builtin_synth_is_bit_exact() {
-    let track = midi_track(
+    let track = midi_synth_track(
         7_110,
         vec![midi_clip(
             7_111,
@@ -1192,6 +1202,29 @@ fn midi_builtin_synth_is_bit_exact() {
 
     assert_samples_bit_exact(&first, &second);
     assert!(first.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn midi_builtin_synth_does_not_trigger_when_playback_starts_mid_note() {
+    let track = midi_synth_track(
+        7_120,
+        vec![midi_clip(
+            7_121,
+            0,
+            1_920_000,
+            vec![midi_note(0, 1_920_000, 60, 100)],
+        )],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 0)
+        .unwrap();
+    let mut output = [0.0_f32; 512];
+
+    graph.render_offline_block(24_000, &mut output);
+
+    assert!(output.iter().all(|sample| *sample == 0.0));
 }
 
 #[test]

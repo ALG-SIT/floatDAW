@@ -8,6 +8,9 @@ import {
   MAX_PREVIEW_CACHE_BYTES,
   MAX_PREVIEW_CACHE_ENTRIES,
   makeSetEffectParamCommand,
+  makeAddMidiTrackWithSynthCommand,
+  makeSynthPresetCommand,
+  SYNTH_PRESETS,
   makeAddNoteCommand,
   makeDeleteNoteCommand,
   makeMoveNoteCommand,
@@ -236,6 +239,37 @@ describe("VST3 parameter editor helpers", () => {
         },
       ],
     });
+  });
+});
+
+describe("Float Synth command helpers", () => {
+  const synth: EffectInstance = {
+    id: "00000000-0000-0000-0000-000000000058",
+    plugin_id: { backend: "built_in", id: "float.synth" },
+    stable_slot_id: "synth-slot",
+    params: {},
+    state_ref: null,
+    latency_samples: 0,
+    enabled: true,
+  };
+
+  it("adds a MIDI track and its default synth in one undoable batch", () => {
+    const batch = makeAddMidiTrackWithSynthCommand("track-58", "MIDI 1", synth.id);
+    expect(batch.commands).toEqual([
+      { kind: "add_track", payload: { id: "track-58", kind: "midi", name: "MIDI 1" } },
+      { kind: "insert_effect", payload: { track: "track-58", instance: synth.id, plugin_id: "builtin:float.synth", at: 0 } },
+    ]);
+  });
+
+  it("applies every factory preset parameter in one batch", () => {
+    const batch = makeSynthPresetCommand(synth, SYNTH_PRESETS[0]);
+    expect(batch.commands).toHaveLength(10);
+    expect(batch.commands.every(command => command.kind === "set_effect_param")).toBe(true);
+    const parameterIds = batch.commands.flatMap(command =>
+      command.kind === "set_effect_param" ? [command.payload.param_id] : [],
+    );
+    expect(parameterIds).toContain("waveform");
+    expect(parameterIds).toContain("gain_db");
   });
 });
 

@@ -221,6 +221,99 @@ export function makeSetEffectParamCommand(
   };
 }
 
+export function makeAddMidiTrackWithSynthCommand(
+  trackId: string,
+  name: string,
+  synthInstanceId: string,
+): Batch {
+  return {
+    label: "Add MIDI instrument track",
+    commands: [
+      { kind: "add_track", payload: { id: trackId, kind: "midi", name } },
+      {
+        kind: "insert_effect",
+        payload: {
+          track: trackId,
+          instance: synthInstanceId,
+          plugin_id: "builtin:float.synth",
+          at: 0,
+        },
+      },
+    ],
+  };
+}
+
+const SYNTH_DEFAULTS: Record<string, number> = {
+  waveform: 2,
+  attack_ms: 10,
+  decay_ms: 180,
+  sustain: 0.7,
+  release_ms: 350,
+  filter_cutoff_hz: 8000,
+  filter_resonance: 0.1,
+  filter_env_amount: 0.25,
+  velocity_sensitivity: 0.8,
+  gain_db: -12,
+};
+
+export const SYNTH_PRESETS = [
+  { id: "lead", values: { waveform: 2, attack_ms: 5, decay_ms: 120, sustain: 0.62, release_ms: 140, filter_cutoff_hz: 6500, filter_resonance: 0.32, filter_env_amount: 0.48, velocity_sensitivity: 0.75, gain_db: -13 } },
+  { id: "bass", values: { waveform: 3, attack_ms: 3, decay_ms: 180, sustain: 0.68, release_ms: 120, filter_cutoff_hz: 620, filter_resonance: 0.28, filter_env_amount: 0.62, velocity_sensitivity: 0.65, gain_db: -10 } },
+  { id: "pad", values: { waveform: 1, attack_ms: 850, decay_ms: 1200, sustain: 0.82, release_ms: 2400, filter_cutoff_hz: 3400, filter_resonance: 0.14, filter_env_amount: 0.3, velocity_sensitivity: 0.55, gain_db: -15 } },
+  { id: "pluck", values: { waveform: 2, attack_ms: 1, decay_ms: 145, sustain: 0.08, release_ms: 110, filter_cutoff_hz: 2400, filter_resonance: 0.36, filter_env_amount: 0.9, velocity_sensitivity: 0.9, gain_db: -11 } },
+  { id: "keys", values: { waveform: 0, attack_ms: 8, decay_ms: 420, sustain: 0.48, release_ms: 680, filter_cutoff_hz: 7200, filter_resonance: 0.08, filter_env_amount: 0.18, velocity_sensitivity: 0.95, gain_db: -9 } },
+] as const;
+
+export function makeSynthPresetCommand(
+  effect: TrackDetail["effects"][number],
+  preset: (typeof SYNTH_PRESETS)[number],
+): Batch {
+  return {
+    label: `Load Float Synth ${preset.id} preset`,
+    commands: Object.entries(preset.values).map(([paramId, value]) => ({
+      kind: "set_effect_param" as const,
+      payload: { instance: effect.id, param_id: paramId, value },
+    })),
+  };
+}
+
+function SynthDevice({
+  effect,
+  onApplyBatch,
+}: {
+  effect: TrackDetail["effects"][number];
+  onApplyBatch: (batch: Batch) => void;
+}) {
+  const { t } = useI18n();
+  const value = (id: string) => effect.params[id] ?? SYNTH_DEFAULTS[id];
+  const controls = [
+    { id: "attack_ms", label: t("synth.attack"), min: 0.1, max: 5000, logarithmic: true },
+    { id: "decay_ms", label: t("synth.decay"), min: 1, max: 5000, logarithmic: true },
+    { id: "sustain", label: t("synth.sustain"), min: 0, max: 1 },
+    { id: "release_ms", label: t("synth.release"), min: 1, max: 10000, logarithmic: true },
+    { id: "filter_cutoff_hz", label: t("synth.cutoff"), min: 20, max: 20000, logarithmic: true },
+    { id: "filter_resonance", label: t("synth.resonance"), min: 0, max: 1 },
+    { id: "filter_env_amount", label: t("synth.filterEnv"), min: -1, max: 1 },
+    { id: "velocity_sensitivity", label: t("synth.velocity"), min: 0, max: 1 },
+    { id: "gain_db", label: t("synth.gain"), min: -60, max: 12 },
+  ];
+  const waveforms = ["sine", "triangle", "saw", "square"] as const;
+  return <div className="synth-editor">
+    <div className="synth-section">
+      <span>{t("synth.waveform")}</span>
+      <div className="synth-waveforms">{waveforms.map((waveform, index) => <button key={waveform} className={value("waveform") === index ? "active" : ""} onClick={() => onApplyBatch(makeSetEffectParamCommand(effect, "waveform", index))}>{t(`synth.waveform.${waveform}`)}</button>)}</div>
+    </div>
+    <div className="synth-presets"><span>{t("synth.presets")}</span>{SYNTH_PRESETS.map(preset => <button key={preset.id} onClick={() => onApplyBatch(makeSynthPresetCommand(effect, preset))}>{t(`synth.preset.${preset.id}`)}</button>)}</div>
+    <div className="synth-controls">{controls.map(control => {
+      const current = value(control.id);
+      const sliderValue = control.logarithmic ? Math.log(current) : current;
+      const sliderMin = control.logarithmic ? Math.log(control.min) : control.min;
+      const sliderMax = control.logarithmic ? Math.log(control.max) : control.max;
+      return <label key={`${control.id}:${current}`}><span>{control.label}<output>{current < 10 ? current.toFixed(2) : Math.round(current)}</output></span><input type="range" min={sliderMin} max={sliderMax} step={control.logarithmic ? 0.001 : 0.01} defaultValue={sliderValue} onPointerUp={event => { const raw = Number(event.currentTarget.value); onApplyBatch(makeSetEffectParamCommand(effect, control.id, control.logarithmic ? Math.exp(raw) : raw)); }} /></label>;
+    })}</div>
+  </div>;
+}
+
 const PIANO_ROLL_TICK_STEP = 240_000;
 const PIANO_ROLL_DEFAULT_LEN = 480_000;
 
@@ -1580,7 +1673,7 @@ export default function App() {
                   onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))}
                   onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })} />)}
                 <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
-                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add MIDI track", commands: [{ kind: "add_track", payload: { id, kind: "midi", name: `MIDI ${tracks.length + 1}` } }] }); }}>{t("arrangement.addMidiTrack")}</button></div>
+                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID())); }}>{t("arrangement.addMidiTrack")}</button></div>
               </div>
               <Timeline
               tracks={tracks}
@@ -1634,7 +1727,7 @@ export default function App() {
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
             </article>)}
           </div>}
-          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}<div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div></article>; })}</div>)}
+          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain">{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map(effect => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id === "float.synth" ? t("synth.title") : effect.plugin_id.id}</strong><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}{effect.plugin_id.id === "float.synth" ? <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div>}</article>; })}</div>)}
           {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("dock.selectMidiClip")}</div>)}
           {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>

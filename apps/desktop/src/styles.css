@@ -734,6 +734,66 @@ p {
   gap: 10px;
 }
 
+.synth-editor {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid rgba(130, 240, 211, 0.22);
+  border-radius: 8px;
+  background: rgba(9, 20, 29, 0.72);
+}
+
+.synth-section,
+.synth-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.synth-section > span,
+.synth-presets > span {
+  min-width: 110px;
+  color: #9eb1c5;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.synth-waveforms {
+  display: flex;
+  gap: 4px;
+}
+
+.synth-waveforms button.active,
+.synth-presets button:hover {
+  border-color: #6fe0c1;
+  color: #b8ffec;
+}
+
+.synth-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px 14px;
+}
+
+.synth-controls label,
+.synth-controls label > span {
+  display: grid;
+  gap: 4px;
+}
+
+.synth-controls label > span {
+  grid-template-columns: 1fr auto;
+  color: #bdc9d6;
+  font-size: 11px;
+}
+
+.synth-controls output {
+  color: #78ddc1;
+  font-variant-numeric: tabular-nums;
+}
+
 .plugin-health {
   min-width: 0;
   color: #8fe7c8;

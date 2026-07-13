@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use float_dsp::{
-    COMPRESSOR_PARAMETERS, Compressor, EQ_PARAMETERS, ParameterMetadata, StereoProcessor,
-    ThreeBandEq,
+    COMPRESSOR_PARAMETERS, Compressor, EQ_PARAMETERS, ParameterMetadata, PolySynth,
+    SYNTH_PARAMETERS, StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -180,6 +180,8 @@ pub enum RtPluginProcessor {
     Eq(RtThreeBandEq),
     /// Float feed-forward compressor.
     Compressor(RtCompressor),
+    /// Float sixteen-voice polyphonic synthesizer.
+    Synth(Box<PolySynth>),
     /// Fixed sample delay used by latency-reporting processors and PDC tests.
     Delay(RtDelay),
 }
@@ -195,6 +197,7 @@ impl RtPluginProcessor {
         let processor = match id {
             "float.eq" => Self::Eq(RtThreeBandEq::new(sample_rate)),
             "float.comp" => Self::Compressor(RtCompressor::new(sample_rate)),
+            "float.synth" => Self::Synth(Box::new(PolySynth::new(sample_rate))),
             "test.latency" => Self::Delay(RtDelay::new(latency_samples)),
             _ => return Err(PluginError::NotFound(id.to_owned())),
         };
@@ -275,6 +278,7 @@ impl RtPluginProcessor {
         match self {
             Self::Eq(processor) => processor.set_parameter(id, value),
             Self::Compressor(processor) => processor.set_parameter(id, value),
+            Self::Synth(processor) => processor.set_parameter(id, value),
             Self::Delay(_) => false,
         }
     }
@@ -284,7 +288,34 @@ impl RtPluginProcessor {
         match self {
             Self::Eq(processor) => processor.process_frame(left, right),
             Self::Compressor(processor) => processor.process_frame(left, right),
+            Self::Synth(processor) => processor.process_frame(left, right),
             Self::Delay(processor) => processor.process_frame(left, right),
+        }
+    }
+
+    /// Returns whether this processor accepts MIDI note events and generates audio.
+    pub fn is_instrument(&self) -> bool {
+        matches!(self, Self::Synth(_))
+    }
+
+    /// Starts one MIDI note when this processor is an instrument.
+    pub fn note_on(&self, note: u8, velocity: u8) {
+        if let Self::Synth(processor) = self {
+            processor.note_on(note, velocity);
+        }
+    }
+
+    /// Releases one MIDI note when this processor is an instrument.
+    pub fn note_off(&self, note: u8) {
+        if let Self::Synth(processor) = self {
+            processor.note_off(note);
+        }
+    }
+
+    /// Clears instrument voice history without changing parameters.
+    pub fn reset_instrument(&self) {
+        if let Self::Synth(processor) = self {
+            processor.reset();
         }
     }
 }
@@ -481,7 +512,7 @@ fn time_coefficient(sample_rate: f64, milliseconds: f64) -> f64 {
     (-1.0 / (sample_rate * milliseconds * 0.001)).exp()
 }
 
-/// Built-in EQ and compressor backend.
+/// Built-in EQ, compressor, and synthesizer backend.
 #[derive(Default)]
 pub struct BuiltInBackend;
 
@@ -491,17 +522,17 @@ impl PluginBackend for BuiltInBackend {
     }
 
     fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        ["float.eq", "float.comp"]
+        ["float.eq", "float.comp", "float.synth"]
             .into_iter()
             .map(|id| PluginDescriptor {
                 plugin_id: PluginId {
                     backend: BackendKind::BuiltIn,
                     id: id.to_owned(),
                 },
-                name: if id == "float.eq" {
-                    "Float EQ"
-                } else {
-                    "Float Compressor"
+                name: match id {
+                    "float.eq" => "Float EQ",
+                    "float.comp" => "Float Compressor",
+                    _ => "Float Synth",
                 }
                 .to_owned(),
                 stereo_audio_effect: true,
@@ -520,6 +551,7 @@ impl PluginBackend for BuiltInBackend {
         match id.id.as_str() {
             "float.eq" => Ok(Box::new(DspInstance::eq(sample_rate))),
             "float.comp" => Ok(Box::new(DspInstance::compressor(sample_rate))),
+            "float.synth" => Ok(Box::new(DspInstance::synth(sample_rate))),
             _ => Err(PluginError::NotFound(id.id.clone())),
         }
     }
@@ -528,6 +560,7 @@ impl PluginBackend for BuiltInBackend {
 enum DspCore {
     Eq(ThreeBandEq),
     Compressor(Compressor),
+    Synth(Box<PolySynth>),
 }
 
 struct DspInstance {
@@ -550,10 +583,18 @@ impl DspInstance {
         }
     }
 
+    fn synth(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.synth",
+            core: DspCore::Synth(Box::new(PolySynth::new(sample_rate))),
+        }
+    }
+
     fn core(&self) -> &dyn StereoProcessor {
         match &self.core {
             DspCore::Eq(value) => value,
             DspCore::Compressor(value) => value,
+            DspCore::Synth(value) => value.as_ref(),
         }
     }
 
@@ -561,6 +602,7 @@ impl DspInstance {
         match &mut self.core {
             DspCore::Eq(value) => value,
             DspCore::Compressor(value) => value,
+            DspCore::Synth(value) => value.as_mut(),
         }
     }
 }
@@ -576,6 +618,7 @@ impl PluginInstance for DspInstance {
         match self.core {
             DspCore::Eq(_) => EQ_PARAMETERS,
             DspCore::Compressor(_) => COMPRESSOR_PARAMETERS,
+            DspCore::Synth(_) => SYNTH_PARAMETERS,
         }
     }
 
@@ -1385,6 +1428,39 @@ impl PluginInstance for AuInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_synth_is_discoverable_stateful_and_generates_notes() {
+        let backend = BuiltInBackend;
+        assert!(
+            backend
+                .scan(&[])
+                .iter()
+                .any(|plugin| plugin.plugin_id.id == "float.synth")
+        );
+        let id = PluginId {
+            backend: BackendKind::BuiltIn,
+            id: "float.synth".to_owned(),
+        };
+        let mut instance = backend.instantiate(&id, 48_000).unwrap();
+        assert_eq!(instance.parameters(), SYNTH_PARAMETERS);
+        instance.set_parameter("waveform", 3.0).unwrap();
+        let state = instance.save_state().unwrap();
+        instance.set_parameter("waveform", 0.0).unwrap();
+        instance.load_state(&state).unwrap();
+        assert_eq!(instance.parameter("waveform"), Some(3.0));
+
+        let processor =
+            RtPluginProcessor::builtin("float.synth", 48_000, &BTreeMap::new(), 0).unwrap();
+        processor.note_on(69, 127);
+        let mut audible = false;
+        for _ in 0..512 {
+            let (mut left, mut right) = (0.0, 0.0);
+            processor.process_frame(&mut left, &mut right);
+            audible |= left != 0.0 || right != 0.0;
+        }
+        assert!(audible);
+    }
 
     #[test]
     fn state_roundtrip_and_builtin_clap_audio_match() {
