@@ -1,6 +1,19 @@
 import type { ClipDetail, ClipPlacement, TrackDetail } from "./types";
 
-export type SnapMode = "off" | "bar" | "beat" | "auto";
+export type SnapMode =
+  | "off"
+  | "bar"
+  | "beat"
+  | "1/2"
+  | "1/4"
+  | "1/8"
+  | "1/16"
+  | "1/32"
+  | "1/2t"
+  | "1/4t"
+  | "1/8t"
+  | "1/16t"
+  | "auto";
 
 export interface LocatedClip {
   clip: ClipDetail;
@@ -20,7 +33,15 @@ export function snapIntervalSamples(
   if (mode === "off") return null;
   const beat = samplesPerBeat(sampleRate, tempoBpm);
   if (mode === "bar") return beat * 4;
-  if (mode === "beat") return beat;
+  if (mode === "beat" || mode === "1/4") return beat;
+  if (mode === "1/2") return beat * 2;
+  if (mode === "1/8") return beat / 2;
+  if (mode === "1/16") return beat / 4;
+  if (mode === "1/32") return beat / 8;
+  if (mode === "1/2t") return (beat * 4) / 3;
+  if (mode === "1/4t") return (beat * 2) / 3;
+  if (mode === "1/8t") return beat / 3;
+  if (mode === "1/16t") return beat / 6;
   const beatPixels = beat / samplesPerPixel;
   if (beatPixels >= 96) return beat / 4;
   if (beatPixels >= 24) return beat;

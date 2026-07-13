@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import {
   compatibleTrack,
   locateClips,
@@ -69,11 +69,20 @@ interface DragState {
   deltaSamples: number;
   trackDelta: number;
   duplicate: boolean;
+  altPressed?: boolean;
 }
 interface RubberBand { startX: number; startY: number; x: number; y: number }
 interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null }
 
-export default function Timeline(props: Props) {
+export interface TimelineRef {
+  remove: () => void;
+  duplicate: () => void;
+  split: () => void;
+  zoom: (factor: number) => void;
+  fit: () => void;
+}
+
+const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const { t } = useI18n();
   const {
     tracks,
@@ -112,7 +121,7 @@ export default function Timeline(props: Props) {
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(true);
-  const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number } | null>(null);
+  const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   const projectEnd = Math.max(sampleRate, projectEndSample(tracks));
@@ -135,11 +144,50 @@ export default function Timeline(props: Props) {
     };
   }, [sampleRate, tempoBpm, tempoChanges, tracks.length, view]);
 
-  const interval = useMemo(
-    () => snapIntervalSamples(snapMode, view.samplesPerPixel, sampleRate, tempoBpm),
-    [snapMode, view.samplesPerPixel, sampleRate, tempoBpm],
-  );
-  const quantize = useCallback((sample: number) => snapSample(sample, interval), [interval]);
+  const quantize = useCallback((sample: number, forceOff = false) => {
+    if (snapMode === "off" || forceOff) {
+      return Math.max(0, Math.round(sample));
+    }
+    const vp = buildViewport();
+    if (!vp) return Math.max(0, Math.round(sample));
+
+    let tickInterval = 960_000; // default 1/4 (beat)
+    if (snapMode === "bar") {
+      tickInterval = 960_000 * 4;
+    } else if (snapMode === "1/2") {
+      tickInterval = 960_000 * 2;
+    } else if (snapMode === "1/4" || snapMode === "beat") {
+      tickInterval = 960_000;
+    } else if (snapMode === "1/8") {
+      tickInterval = 480_000;
+    } else if (snapMode === "1/16") {
+      tickInterval = 240_000;
+    } else if (snapMode === "1/32") {
+      tickInterval = 120_000;
+    } else if (snapMode === "1/2t") {
+      tickInterval = 1280000;
+    } else if (snapMode === "1/4t") {
+      tickInterval = 640000;
+    } else if (snapMode === "1/8t") {
+      tickInterval = 320000;
+    } else if (snapMode === "1/16t") {
+      tickInterval = 160000;
+    } else if (snapMode === "auto") {
+      const beatSamples = (sampleRate * 60) / tempoBpm;
+      const beatPixels = beatSamples / view.samplesPerPixel;
+      if (beatPixels >= 96) {
+        tickInterval = 240_000; // 1/16
+      } else if (beatPixels >= 24) {
+        tickInterval = 960_000; // 1/4
+      } else {
+        tickInterval = 960_000 * 4; // bar
+      }
+    }
+
+    const currentTick = sampleToBeatTick(sample, vp);
+    const snappedTick = Math.max(0, Math.round(currentTick / tickInterval) * tickInterval);
+    return beatTickToSample(snappedTick, vp);
+  }, [snapMode, sampleRate, tempoBpm, view.samplesPerPixel, buildViewport]);
 
   useLayoutEffect(() => {
     if (!glRef.current || !overlayRef.current) return;
@@ -196,7 +244,7 @@ export default function Timeline(props: Props) {
     for (const item of drag.clips) {
       moved.set(item.clip.clip_id, {
         ...item.clip,
-        placement: placementAt(quantize(item.clip.placement.start + drag.deltaSamples), item.clip),
+        placement: placementAt(quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed), item.clip),
       });
     }
 
@@ -354,7 +402,8 @@ export default function Timeline(props: Props) {
     event.preventDefault();
     if (event.ctrlKey || event.metaKey) {
       const rect = containerRef.current!.getBoundingClientRect();
-      zoom(event.deltaY > 0 ? 1.15 : 1 / 1.15, event.clientX - rect.left);
+      const factor = Math.exp(event.deltaY * 0.005);
+      zoom(factor, event.clientX - rect.left);
     } else {
       const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.shiftKey ? event.deltaY : 0;
       if (delta) setView((current) => ({ ...current, startSample: Math.max(0, current.startSample + delta * current.samplesPerPixel) }));
@@ -427,6 +476,7 @@ export default function Timeline(props: Props) {
     if (markerDrag) {
       const deltaSamples = Math.round((event.clientX - markerDrag.startX) * view.samplesPerPixel);
       setMarkerDragDelta(deltaSamples);
+      setMarkerDrag(prev => prev ? { ...prev, altPressed: event.altKey } : null);
       return;
     }
     if (seekingRef.current) {
@@ -455,6 +505,7 @@ export default function Timeline(props: Props) {
     const drag = dragRef.current;
     if (!drag) return;
     drag.deltaSamples = Math.round((event.clientX - drag.pointerStartX) * view.samplesPerPixel);
+    drag.altPressed = event.altKey;
     if (drag.kind === "move") {
       const rawDelta = Math.round((event.clientY - drag.pointerStartY) / LANE_HEIGHT_PX);
       const min = -Math.min(...drag.clips.map((item) => item.trackIndex));
@@ -464,7 +515,7 @@ export default function Timeline(props: Props) {
       if (valid) drag.trackDelta = candidate;
     }
     setDragVersion((n) => n + 1);
-  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, loopDragStart]);
+  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, loopDragStart, markerDrag]);
 
   const finishRubberBand = useCallback((band: RubberBand) => {
     const left = Math.min(band.startX, band.x), right = Math.max(band.startX, band.x);
@@ -481,9 +532,10 @@ export default function Timeline(props: Props) {
     onSelectionChange(ids, [...ids].at(-1) ?? null);
   }, [buildViewport, onSelectionChange, tracks]);
 
-  const onPointerUp = useCallback(() => {
+  const onPointerUp = useCallback((event: React.PointerEvent) => {
     if (markerDrag) {
-      const targetSample = Math.max(0, markerDrag.originalSample + markerDragDelta);
+      const snappedSample = quantize(markerDrag.originalSample + markerDragDelta, markerDrag.altPressed);
+      const targetSample = Math.max(0, snappedSample);
       const marker = markers.find((m) => m.id === markerDrag.id);
       if (marker) {
         const vp = buildViewport();
@@ -510,7 +562,7 @@ export default function Timeline(props: Props) {
     if (!drag || (Math.abs(drag.deltaSamples) < 4 && drag.trackDelta === 0)) return;
     if (drag.kind === "move") {
       const activeClips: ClipDetail[] = drag.clips.map((item) => {
-        const start = quantize(item.clip.placement.start + drag.deltaSamples);
+        const start = quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed);
         return {
           ...item.clip,
           clip_id: drag.duplicate ? crypto.randomUUID() : item.clip.clip_id,
@@ -536,7 +588,7 @@ export default function Timeline(props: Props) {
       const overlapCmds = resolveOverlaps(virtualTracks, activeClips);
 
       const primaryCmds: Batch["commands"] = drag.clips.map((item, idx) => {
-        const start = quantize(item.clip.placement.start + drag.deltaSamples);
+        const start = quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed);
         const activeClip = activeClips[idx];
         if (drag.duplicate) return { kind: "add_clip" as const, payload: {
           track: tracks[item.trackIndex + drag.trackDelta].track_id, clip: activeClip.clip_id,
@@ -551,7 +603,14 @@ export default function Timeline(props: Props) {
     }
     const clip = drag.primary.clip;
     const delta = drag.deltaSamples;
-    const newLength = Math.max(1, drag.kind === "trim-start" ? clip.extent.len - delta : clip.extent.len + delta);
+    let newLength = clip.extent.len;
+    if (drag.kind === "trim-start") {
+      const snappedStart = quantize(clip.placement.start + delta, drag.altPressed);
+      newLength = Math.max(1, clip.placement.start + clip.extent.len - snappedStart);
+    } else {
+      const snappedEnd = quantize(clip.placement.start + clip.extent.len + delta, drag.altPressed);
+      newLength = Math.max(1, snappedEnd - clip.placement.start);
+    }
     onApplyBatch({ label: "Trim clip", commands: [{ kind: "trim_clip", payload: {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
       new_length: { type: clip.extent.type === "musical" ? "musical" : "samples", value: newLength },
@@ -694,24 +753,13 @@ export default function Timeline(props: Props) {
     return null;
   }, [selectedClipIds, selectedLocated]);
 
-  useEffect(() => {
-    const keydown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
-      const command = event.metaKey || event.ctrlKey;
-      if (command && (event.key === "=" || event.key === "+")) { event.preventDefault(); zoom(1 / 1.2); }
-      else if (command && event.key === "-") { event.preventDefault(); zoom(1.2); }
-      else if (event.shiftKey && event.key.toLowerCase() === "f") { event.preventDefault(); fit(); }
-      else if (command && event.key.toLowerCase() === "c") { event.preventDefault(); copy(); }
-      else if (command && event.key.toLowerCase() === "x") { event.preventDefault(); copy(); remove(); }
-      else if (command && event.key.toLowerCase() === "v") { event.preventDefault(); paste(); }
-      else if (command && event.key.toLowerCase() === "d") { event.preventDefault(); duplicate(); }
-      else if (!command && event.key.toLowerCase() === "s") { event.preventDefault(); split(); }
-      else if (event.key === "Delete" || event.key === "Backspace") { event.preventDefault(); remove(); }
-    };
-    window.addEventListener("keydown", keydown);
-    return () => window.removeEventListener("keydown", keydown);
-  }, [copy, duplicate, fit, paste, remove, split, zoom]);
+  useImperativeHandle(ref, () => ({
+    remove,
+    duplicate,
+    split,
+    zoom,
+    fit,
+  }));
 
   const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX);
   const visibleSamples = view.samplesPerPixel * (glRef.current?.clientWidth ?? 1);
@@ -722,9 +770,6 @@ export default function Timeline(props: Props) {
       <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}>−</button>
       <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}>＋</button>
       <button onClick={fit}>{t("timeline.fit")}</button>
-      <label>{t("timeline.snap")} <select value={snapMode} onChange={(event) => onSnapModeChange(event.target.value as SnapMode)}>
-        <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option><option value="beat">{t("timeline.snapBeat")}</option><option value="auto">{t("timeline.snapAuto")}</option>
-      </select></label>
       <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
@@ -749,11 +794,12 @@ export default function Timeline(props: Props) {
           const vp = buildViewport();
           if (!vp) return;
           const sample = Math.max(0, Math.round(xToSample(clickX * vp.dpr, vp)));
+          const snapped = quantize(sample);
           const name = window.prompt(t("timeline.promptMarkerName"));
           if (!name) return;
           const position = snapMode === "off"
-            ? { type: "absolute" as const, start: sample }
-            : { type: "musical" as const, start: sampleToBeatTick(sample, vp) };
+            ? { type: "absolute" as const, start: snapped }
+            : { type: "musical" as const, start: sampleToBeatTick(snapped, vp) };
           onApplyBatch({
             label: "Add marker",
             commands: [{
@@ -777,7 +823,7 @@ export default function Timeline(props: Props) {
             ? (vp ? beatTickToSample(marker.position.start, vp) : marker.position.start)
             : marker.position.start;
           if (markerDrag && markerDrag.id === marker.id) {
-            sample += markerDragDelta;
+            sample = quantize(sample + markerDragDelta, markerDrag.altPressed);
           }
           const left = (sample - view.startSample) / view.samplesPerPixel;
           if (left < 0 || left > (glRef.current?.clientWidth ?? 1000)) return null;
@@ -871,4 +917,6 @@ export default function Timeline(props: Props) {
     <div className="sr-only" role="listbox" aria-label={t("timeline.clipsAriaLabel")}>{tracks.flatMap((track) => track.clips.map((clip) =>
       <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clip.placement.start })}</div>))}</div>
   </div>;
-}
+});
+
+export default Timeline;

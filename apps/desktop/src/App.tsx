@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
-import Timeline from "./Timeline";
+import Timeline, { TimelineRef } from "./Timeline";
 import type { SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
@@ -966,9 +966,11 @@ function MediaIssuesBanner({
 
 export default function App() {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
+  const timelineRef = useRef<TimelineRef | null>(null);
   const { t, setLanguage } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -1008,6 +1010,21 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
+  const [trackColors, setTrackColors] = useState<Record<string, string>>(() => {
+    try {
+      const saved = localStorage.getItem("float_track_colors");
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
+  const handleTrackColorChange = (trackId: string, color: string) => {
+    setTrackColors((prev) => {
+      const next = { ...prev, [trackId]: color };
+      localStorage.setItem("float_track_colors", JSON.stringify(next));
+      return next;
+    });
+  };
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
   const effectCompositionRef = useRef<string | null>(null);
 
@@ -1048,6 +1065,11 @@ export default function App() {
       }
     },
     [refresh],
+  );
+
+  const applyBatch = useCallback(
+    (batch: Batch) => run(() => invoke("apply_batch", { batch })),
+    [run],
   );
 
   const controlTransport = useCallback(async (action: "play" | "stop") => {
@@ -1279,33 +1301,118 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const editing = target?.matches("input, textarea, [contenteditable='true']") ?? false;
-      if (!editing && event.code === "Space") {
+      const editing = target?.matches("input, textarea, select, [contenteditable='true']") ?? false;
+      if (editing || event.isComposing) {
+        if (event.key === "Escape") {
+          setPaletteOpen(false);
+          setShowShortcutsHelp(false);
+        }
+        return;
+      }
+
+      const isCmdOrCtrl = event.metaKey || event.ctrlKey;
+
+      if (event.code === "Space") {
         event.preventDefault();
         void controlTransport((ui.transport ?? ui.project?.transport)?.playing ? "stop" : "play");
         return;
       }
-      if (!editing && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+
+      if (event.key.toLowerCase() === "r" && !isCmdOrCtrl && !event.shiftKey) {
+        event.preventDefault();
+        void toggleRecording();
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "z") {
         event.preventDefault();
         void run(() => invoke(event.shiftKey ? "redo" : "undo"));
         return;
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void run(() => invoke("save_project"), false);
+        return;
+      }
+
+      if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        timelineRef.current?.remove();
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "d") {
+        event.preventDefault();
+        timelineRef.current?.duplicate();
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "e") {
+        event.preventDefault();
+        timelineRef.current?.split();
+        return;
+      }
+
+      if (event.key.toLowerCase() === "m" && !isCmdOrCtrl && !event.shiftKey) {
+        event.preventDefault();
+        const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+        if (selectedTrack) {
+          void applyBatch(makeSetTrackCommand(selectedTrack.track_id, { type: "mute", value: !selectedTrack.mute }));
+        }
+        return;
+      }
+
+      if (event.key.toLowerCase() === "l" && !isCmdOrCtrl && !event.shiftKey) {
+        event.preventDefault();
+        void toggleLoop();
+        return;
+      }
+
+      if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        timelineRef.current?.zoom(1 / 1.2);
+        return;
+      }
+
+      if (event.key === "-") {
+        event.preventDefault();
+        timelineRef.current?.zoom(1.2);
+        return;
+      }
+
+      if (event.key === "0" && !isCmdOrCtrl && !event.shiftKey) {
+        event.preventDefault();
+        void invoke("transport_control", { action: { action: "seek", sample: 0 } }).then(refresh);
+        return;
+      }
+
+      if (event.shiftKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        timelineRef.current?.fit();
+        return;
+      }
+
+      if (event.key === "?") {
+        event.preventDefault();
+        setShowShortcutsHelp(prev => !prev);
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((open) => !open);
         return;
       }
+
       if (event.key === "Escape") {
         setPaletteOpen(false);
-      }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        void run(() => invoke("save_project"), false);
+        setShowShortcutsHelp(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, ui.transport, ui.project?.transport]);
+  }, [controlTransport, run, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -1344,9 +1451,6 @@ export default function App() {
     }
     return values;
   }, [mixDraft, tracks]);
-
-  const applyBatch = (batch: Batch) =>
-    run(() => invoke("apply_batch", { batch }));
 
   const sendTrackPreview = (track: string, type: "volume" | "pan", value: number) =>
     invoke("preview_track_param", { track, value: { type, value } });
@@ -1469,6 +1573,35 @@ export default function App() {
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
+            <div className="snap-control-topbar" style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+              <button
+                className={`snap-toggle-btn ${snapMode !== "off" ? "active" : ""}`}
+                style={{ padding: "4px 8px", fontSize: "14px" }}
+                onClick={() => setSnapMode(prev => prev === "off" ? "1/4" : "off")}
+                title={t("timeline.snap")}
+              >
+                🧲 {snapMode !== "off" ? "ON" : "OFF"}
+              </button>
+              {snapMode !== "off" && (
+                <select
+                  value={snapMode}
+                  onChange={(e) => setSnapMode(e.target.value as any)}
+                  style={{ padding: "4px", fontSize: "12px" }}
+                >
+                  <option value="bar">{t("timeline.snapBar")}</option>
+                  <option value="1/2">1/2</option>
+                  <option value="1/4">1/4</option>
+                  <option value="1/8">1/8</option>
+                  <option value="1/16">1/16</option>
+                  <option value="1/32">1/32</option>
+                  <option value="1/2t">1/2 Triplet</option>
+                  <option value="1/4t">1/4 Triplet</option>
+                  <option value="1/8t">1/8 Triplet</option>
+                  <option value="1/16t">1/16 Triplet</option>
+                  <option value="auto">{t("timeline.snapAuto")}</option>
+                </select>
+              )}
+            </div>
             <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
               {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} onClick={() => setLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
             </div>
@@ -1710,12 +1843,19 @@ export default function App() {
                   onCancel={type => cancelMix(track, type)}
                   onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue))}
                   onRename={name => renameTrack(track, name)}
-                  onDelete={() => void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }))}
-                  onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })} />)}
+                  onDelete={() => {
+                    if (window.confirm(t("confirm.deleteTrack", { name: track.name }))) {
+                      void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] } }));
+                    }
+                  }}
+                  onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })}
+                  customColor={trackColors[track.track_id]}
+                  onColorChange={color => handleTrackColorChange(track.track_id, color)} />)}
                 <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
                 <button onClick={() => { const id = crypto.randomUUID(); void applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID())); }}>{t("arrangement.addMidiTrack")}</button></div>
               </div>
               <Timeline
+              ref={timelineRef}
               tracks={tracks}
               markers={ui.project.markers || []}
               sampleRate={ui.project.sample_rate}
@@ -1736,7 +1876,9 @@ export default function App() {
                 // Delete clip goes through confirm_destructive; others through apply_batch
                 const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");
                 if (hasDelete) {
-                  void run(() => invoke("confirm_destructive", { batch }));
+                  if (window.confirm(t("confirm.deleteClip"))) {
+                    void run(() => invoke("confirm_destructive", { batch }));
+                  }
                 } else {
                   void applyBatch(batch);
                 }
@@ -2110,7 +2252,7 @@ export default function App() {
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
           <div className="export-dialog-content" onClick={(e) => e.stopPropagation()}>
             <h3>{t("export.title")}</h3>
-            
+
             <div className="export-field">
               <label>{t("export.outputPath")}</label>
               <div className="path-row">
@@ -2262,6 +2404,64 @@ export default function App() {
           }}
           onClose={() => setShowSettings(false)}
         />
+      )}
+      {showShortcutsHelp && (
+        <div className="settings-modal-backdrop" onClick={() => setShowShortcutsHelp(false)}>
+          <div className="settings-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "500px" }}>
+            <div className="modal-header">
+              <h2>{t("shortcuts.title")}</h2>
+              <button className="close-button" onClick={() => setShowShortcutsHelp(false)}>×</button>
+            </div>
+            <div className="modal-body" style={{ overflowY: "auto", maxHeight: "400px" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "12px", padding: "8px" }}>
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Space</kbd>
+                <span>{t("shortcuts.space")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>R</kbd>
+                <span>{t("shortcuts.r")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘Z / Ctrl+Z</kbd>
+                <span>{t("shortcuts.undo")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘⇧Z / Ctrl+⇧Z</kbd>
+                <span>{t("shortcuts.redo")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘S / Ctrl+S</kbd>
+                <span>{t("shortcuts.save")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Delete / Backspace</kbd>
+                <span>{t("shortcuts.delete")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘D / Ctrl+D</kbd>
+                <span>{t("shortcuts.duplicate")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘E / Ctrl+E</kbd>
+                <span>{t("shortcuts.split")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>M</kbd>
+                <span>{t("shortcuts.mute")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>L</kbd>
+                <span>{t("shortcuts.loop")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>+ / -</kbd>
+                <span>{t("shortcuts.zoom")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>0</kbd>
+                <span>{t("shortcuts.home")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⇧F</kbd>
+                <span>{t("shortcuts.fit")}</span>
+
+                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>?</kbd>
+                <span>{t("shortcuts.help")}</span>
+              </div>
+            </div>
+            <div className="modal-actions" style={{ justifyContent: "flex-end" }}>
+              <button onClick={() => setShowShortcutsHelp(false)}>{t("shortcuts.close")}</button>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );

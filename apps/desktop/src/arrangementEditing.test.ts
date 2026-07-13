@@ -16,6 +16,19 @@ describe("arrangement editing calculations", () => {
   it("aligns a copied group to the paste point without losing spacing", () => {
     expect(pasteStartSamples([4_000, 10_000, 16_000], 48_000)).toEqual([48_000, 54_000, 60_000]);
   });
+
+  it("calculates snap intervals for all sub-divisions and triplets", () => {
+    const beat = samplesPerBeat(48_000, 60);
+    expect(snapIntervalSamples("1/2", 100, 48_000, 60)).toBe(beat * 2);
+    expect(snapIntervalSamples("1/4", 100, 48_000, 60)).toBe(beat);
+    expect(snapIntervalSamples("1/8", 100, 48_000, 60)).toBe(beat / 2);
+    expect(snapIntervalSamples("1/16", 100, 48_000, 60)).toBe(beat / 4);
+    expect(snapIntervalSamples("1/32", 100, 48_000, 60)).toBe(beat / 8);
+    expect(snapIntervalSamples("1/2t", 100, 48_000, 60)).toBe((beat * 4) / 3);
+    expect(snapIntervalSamples("1/4t", 100, 48_000, 60)).toBe((beat * 2) / 3);
+    expect(snapIntervalSamples("1/8t", 100, 48_000, 60)).toBe(beat / 3);
+    expect(snapIntervalSamples("1/16t", 100, 48_000, 60)).toBe(beat / 6);
+  });
 });
 import { resolveOverlaps } from "./arrangementEditing";
 import type { TrackDetail, ClipDetail } from "./types";

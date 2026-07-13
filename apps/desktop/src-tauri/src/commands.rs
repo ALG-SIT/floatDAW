@@ -372,17 +372,9 @@ pub async fn redo(
 
 #[tauri::command]
 pub async fn confirm_destructive(
-    app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     batch: Batch,
 ) -> Result<Option<CommitView>, String> {
-    if !native_confirmation(
-        &app,
-        "Apply destructive edit?",
-        "This operation deletes tracks or clips and may remove their contents.",
-    ) {
-        return Ok(None);
-    }
     state
         .facade
         .apply_confirmed_destructive(batch, true)
