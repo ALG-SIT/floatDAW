@@ -1113,8 +1113,7 @@ impl MediaAsset {
     }
 }
 
-/// v3 §3.1: minimum Phase 0 mixer routing state.
-/// One pre-fader stereo send to a bus track.
+/// v3 §3.1 mixer send routing state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendRoute {
     /// Source track.
@@ -1125,6 +1124,9 @@ pub struct SendRoute {
     pub gain: Db,
     /// Send mute state.
     pub enabled: bool,
+    /// Whether the signal is tapped before source fader and mute.
+    #[serde(default)]
+    pub pre_fader: bool,
 }
 
 /// v3 §3.1 mixer routing state.

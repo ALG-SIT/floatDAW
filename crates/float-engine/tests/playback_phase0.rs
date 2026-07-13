@@ -248,6 +248,7 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 destination: bus_id,
                 gain: Db::UNITY,
                 enabled: true,
+                pre_fader: false,
             }],
         ),
         &[media],
@@ -303,6 +304,7 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 destination: bus_id,
                 gain: Db::UNITY,
                 enabled: true,
+                pre_fader: false,
             }],
         ),
         &[media],
@@ -314,6 +316,121 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
     graph.render_offline_block(0, &mut output);
     assert!((output[0] - 0.75).abs() < 1.0e-6, "{}", output[0]);
     assert!((output[1] - 0.75).abs() < 1.0e-6, "{}", output[1]);
+}
+
+#[test]
+fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
+    let media = media_id(65_001);
+    let source_id = track_id(65_001);
+    let bus_a_id = track_id(65_002);
+    let bus_b_id = track_id(65_003);
+    let half = Db::new(-6.020_599_913_279_624).unwrap();
+    let source = audio_track(
+        65_001,
+        vec![audio_clip(65_001, media, 0, 0, 1)],
+        TrackMixState {
+            volume: half,
+            ..TrackMixState::default()
+        },
+    );
+    let bus_a = Track::from_parts(
+        bus_a_id,
+        TrackKind::Bus,
+        "bus A",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        TrackMixState {
+            volume: half,
+            ..TrackMixState::default()
+        },
+    );
+    let bus_b = Track::new(bus_b_id, TrackKind::Bus, "bus B");
+    let multistage = build_project_with_mixer(
+        vec![bus_b.clone(), source.clone(), bus_a.clone()],
+        MixerState::with_sends(
+            None,
+            vec![
+                SendRoute {
+                    source: source_id,
+                    destination: bus_a_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                },
+                SendRoute {
+                    source: bus_a_id,
+                    destination: bus_b_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader: false,
+                },
+            ],
+        ),
+        &[media],
+    );
+    let playback = media_map(&[(media, 1, &[1.0])]);
+    let graph = GraphCompiler::new()
+        .compile(&multistage, &playback, 65)
+        .unwrap();
+    let mut output = [0.0_f32; 2];
+    assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut output));
+    assert_eq!(output, [1.0, 1.0]);
+
+    let render_tap = |pre_fader| {
+        let project = build_project_with_mixer(
+            vec![source.clone(), bus_a.clone()],
+            MixerState::with_sends(
+                None,
+                vec![SendRoute {
+                    source: source_id,
+                    destination: bus_a_id,
+                    gain: Db::UNITY,
+                    enabled: true,
+                    pre_fader,
+                }],
+            ),
+            &[media],
+        );
+        let graph = GraphCompiler::new()
+            .compile(&project, &playback, 66)
+            .unwrap();
+        let mut output = [0.0_f32; 2];
+        graph.render_offline_block(0, &mut output);
+        output
+    };
+    assert_eq!(render_tap(false), [0.75, 0.75]);
+    assert_eq!(render_tap(true), [1.0, 1.0]);
+
+    let muted_source = audio_track(
+        65_001,
+        vec![audio_clip(65_001, media, 0, 0, 1)],
+        TrackMixState {
+            volume: half,
+            mute: true,
+            ..TrackMixState::default()
+        },
+    );
+    let muted_pre = build_project_with_mixer(
+        vec![muted_source, bus_a],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_a_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: true,
+            }],
+        ),
+        &[media],
+    );
+    let graph = GraphCompiler::new()
+        .compile(&muted_pre, &playback, 67)
+        .unwrap();
+    let mut output = [0.0_f32; 2];
+    graph.render_offline_block(0, &mut output);
+    assert_eq!(output, [0.5, 0.5]);
 }
 
 #[test]

@@ -808,7 +808,7 @@ pub struct ClearAutomation {
 /// Adds or replaces one source-to-bus send.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UpsertSend {
-    /// Source audio track.
+    /// Source audio, MIDI, or bus track.
     pub source: TrackId,
     /// Destination bus track.
     pub destination: TrackId,
@@ -816,6 +816,9 @@ pub struct UpsertSend {
     pub gain: Db,
     /// Whether the route is active.
     pub enabled: bool,
+    /// Whether the signal is tapped before source fader and mute.
+    #[serde(default)]
+    pub pre_fader: bool,
 }
 
 /// Removes one source-to-bus send.
@@ -1845,12 +1848,14 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             }) {
                 route.gain = command.gain;
                 route.enabled = command.enabled;
+                route.pre_fader = command.pre_fader;
             } else {
                 sends.push(SendRoute {
                     source: command.source,
                     destination: command.destination,
                     gain: command.gain,
                     enabled: command.enabled,
+                    pre_fader: command.pre_fader,
                 });
             }
         }
@@ -2480,11 +2485,20 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::UpsertSend(command) => {
             let source = require_track(project, command.source)?;
             let destination = require_track(project, command.destination)?;
-            if source.kind() != TrackKind::Audio || destination.kind() != TrackKind::Bus {
+            if !matches!(
+                source.kind(),
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+            ) || destination.kind() != TrackKind::Bus
+            {
                 return Err(CommandError::IncompatibleTrack {
                     track: command.destination,
                     kind: destination.kind(),
                 });
+            }
+            if send_update_creates_cycle(project, command) {
+                return Err(CommandError::RoutingViolation(
+                    "send routing must be acyclic".to_owned(),
+                ));
             }
         }
         Command::RemoveSend(command) => {
@@ -2572,6 +2586,41 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
     }
     Ok(())
+}
+
+fn send_update_creates_cycle(project: &Project, update: &UpsertSend) -> bool {
+    fn reaches(
+        project: &Project,
+        update: &UpsertSend,
+        current: TrackId,
+        target: TrackId,
+        visited: &mut Vec<TrackId>,
+    ) -> bool {
+        if current == target {
+            return true;
+        }
+        if visited.contains(&current) {
+            return false;
+        }
+        visited.push(current);
+        project
+            .mixer()
+            .sends()
+            .iter()
+            .filter(|route| {
+                route.source == current
+                    && !(route.source == update.source && route.destination == update.destination)
+            })
+            .any(|route| reaches(project, update, route.destination, target, visited))
+    }
+
+    reaches(
+        project,
+        update,
+        update.destination,
+        update.source,
+        &mut Vec::new(),
+    )
 }
 
 fn command_kind(command: &Command) -> CommandKind {

@@ -60,6 +60,9 @@ pub enum GraphCompileError {
         /// Persistence or state-decoding failure.
         message: String,
     },
+    /// Persisted bus sends contained a cycle that command validation should reject.
+    #[error("bus send routing contains a cycle")]
+    RoutingCycle,
 }
 
 /// One effect that was bypassed while compiling a playable degraded graph.
@@ -579,8 +582,10 @@ impl GraphCompiler {
                 let destination = tracks
                     .iter()
                     .position(|track| track.id == send.destination)?;
-                if !matches!(tracks[source].kind, TrackKind::Audio | TrackKind::Midi)
-                    || tracks[destination].kind != TrackKind::Bus
+                if !matches!(
+                    tracks[source].kind,
+                    TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+                ) || tracks[destination].kind != TrackKind::Bus
                 {
                     return None;
                 }
@@ -589,9 +594,11 @@ impl GraphCompiler {
                     destination,
                     gain: db_to_gain(send.gain.get()),
                     enabled: send.enabled,
+                    pre_fader: send.pre_fader,
                 })
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let bus_order = topological_bus_order(&tracks, &sends)?;
         let sample_rate = project.meta().sample_rate();
         let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
         let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
@@ -612,12 +619,22 @@ impl GraphCompiler {
                     .collect()
             })
             .collect();
+        let track_pre_fader_scratch = tracks
+            .iter()
+            .map(|_| {
+                (0..MAX_HOSTED_BLOCK_FRAMES)
+                    .map(|_| AtomicStereoSample::default())
+                    .collect()
+            })
+            .collect();
         Ok(CompiledGraph {
             generation,
             tracks,
             sends,
+            bus_order,
             master,
             track_output_scratch,
+            track_pre_fader_scratch,
             warnings,
             drop_audit: Arc::new(AtomicBool::new(false)),
             tempo_map: project.meta().tempo_map().clone(),
@@ -626,6 +643,43 @@ impl GraphCompiler {
             normal_click,
         })
     }
+}
+
+fn topological_bus_order(
+    tracks: &[CompiledTrack],
+    sends: &[CompiledSend],
+) -> Result<Vec<usize>, GraphCompileError> {
+    let buses = tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| (track.kind == TrackKind::Bus).then_some(index))
+        .collect::<Vec<_>>();
+    let mut indegree = vec![0_usize; tracks.len()];
+    for send in sends.iter().filter(|send| send.enabled) {
+        if tracks[send.source].kind == TrackKind::Bus {
+            indegree[send.destination] += 1;
+        }
+    }
+    let mut order = Vec::with_capacity(buses.len());
+    let mut emitted = vec![false; tracks.len()];
+    while order.len() < buses.len() {
+        let Some(bus) = buses
+            .iter()
+            .copied()
+            .find(|&bus| !emitted[bus] && indegree[bus] == 0)
+        else {
+            return Err(GraphCompileError::RoutingCycle);
+        };
+        emitted[bus] = true;
+        order.push(bus);
+        for send in sends
+            .iter()
+            .filter(|send| send.enabled && send.source == bus)
+        {
+            indegree[send.destination] -= 1;
+        }
+    }
+    Ok(order)
 }
 
 fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -> Vec<f32> {
@@ -646,8 +700,10 @@ pub struct CompiledGraph {
     generation: u64,
     tracks: Vec<CompiledTrack>,
     sends: Vec<CompiledSend>,
+    bus_order: Vec<usize>,
     master: Option<usize>,
     track_output_scratch: Vec<Vec<AtomicStereoSample>>,
+    track_pre_fader_scratch: Vec<Vec<AtomicStereoSample>>,
     warnings: Vec<GraphCompileWarning>,
     drop_audit: Arc<AtomicBool>,
     pub(crate) tempo_map: TempoMap,
@@ -955,12 +1011,13 @@ impl CompiledGraph {
                 .checked_add(frame_offset as u64)
                 .and_then(|sample| i64::try_from(sample).ok())
             {
-                track.render_sample(
+                track.render_sample_pre_fader(
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
                     &mut left,
                     &mut right,
                 );
+                track.apply_mix(&mut left, &mut right);
             }
             scratch[sample].store(left.to_bits(), Ordering::Release);
             scratch[sample + 1].store(right.to_bits(), Ordering::Release);
@@ -980,6 +1037,11 @@ impl CompiledGraph {
             "render block exceeds the compiled scratch capacity"
         );
         for track_scratch in &self.track_output_scratch {
+            for sample in &track_scratch[..frames] {
+                sample.store(0.0, 0.0);
+            }
+        }
+        for track_scratch in &self.track_pre_fader_scratch {
             for sample in &track_scratch[..frames] {
                 sample.store(0.0, 0.0);
             }
@@ -1021,7 +1083,14 @@ impl CompiledGraph {
                     } else {
                         let mut left = 0.0;
                         let mut right = 0.0;
-                        track.render_sample(timeline_sample, tempo, &mut left, &mut right);
+                        track.render_sample_pre_fader(
+                            timeline_sample,
+                            tempo,
+                            &mut left,
+                            &mut right,
+                        );
+                        self.track_pre_fader_scratch[track_index][frame_offset].store(left, right);
+                        track.apply_mix(&mut left, &mut right);
                         self.track_output_scratch[track_index][frame_offset].store(left, right);
                     }
                 }
@@ -1039,6 +1108,7 @@ impl CompiledGraph {
                 let Some((mut left, mut right)) = chain.output_frame(frame) else {
                     continue;
                 };
+                self.track_pre_fader_scratch[track_index][frame].store(left, right);
                 track.apply_mix(&mut left, &mut right);
                 self.track_output_scratch[track_index][frame].store(left, right);
             }
@@ -1055,24 +1125,27 @@ impl CompiledGraph {
                 let Some((mut left, mut right)) = chain.output_frame(frame) else {
                     continue;
                 };
+                self.track_pre_fader_scratch[track_index][frame].store(left, right);
                 track.apply_mix(&mut left, &mut right);
                 self.track_output_scratch[track_index][frame].store(left, right);
             }
         }
 
-        // Mixer sends are one-stage Audio/MIDI -> Bus routes. Every send reads the
-        // source's already-rendered post-fader sample, so stateful processors advance once.
-        for (track_index, track) in self.tracks.iter().enumerate() {
-            if track.kind != TrackKind::Bus {
-                continue;
-            }
+        // Every source is rendered once. Buses complete in dependency order so a bus
+        // output can feed later buses without re-running any stateful processor.
+        for &track_index in &self.bus_order {
+            let track = &self.tracks[track_index];
             for frame in 0..frames {
                 let mut left = 0.0;
                 let mut right = 0.0;
                 for send in &self.sends {
                     if send.enabled && send.destination == track_index {
-                        let (source_left, source_right) =
-                            self.track_output_scratch[send.source][frame].load();
+                        let source = if send.pre_fader {
+                            &self.track_pre_fader_scratch[send.source]
+                        } else {
+                            &self.track_output_scratch[send.source]
+                        };
+                        let (source_left, source_right) = source[frame].load();
                         left += source_left * send.gain;
                         right += source_right * send.gain;
                     }
@@ -1083,17 +1156,19 @@ impl CompiledGraph {
                 } else if track.has_sandbox_gain() {
                     track.set_sandbox_input_sample(timeline_sample, frame, left, right);
                 } else {
-                    track.process_input_sample(
+                    track.process_input_sample_pre_fader(
                         timeline_sample,
                         self.tempo_at_sample(timeline_sample),
                         &mut left,
                         &mut right,
                     );
+                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
+                    track.apply_mix(&mut left, &mut right);
                     self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
+            self.finish_external_track_to_scratch(track_index, frames);
         }
-        self.finish_external_tracks(TrackKind::Bus, frames);
 
         for frame in 0..frames {
             let mut left = 0.0;
@@ -1117,12 +1192,13 @@ impl CompiledGraph {
                 } else if master.has_sandbox_gain() {
                     master.set_sandbox_input_sample(timeline_sample, frame, left, right);
                 } else {
-                    master.process_input_sample(
+                    master.process_input_sample_pre_fader(
                         timeline_sample,
                         self.tempo_at_sample(timeline_sample),
                         &mut left,
                         &mut right,
                     );
+                    master.apply_mix(&mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }
@@ -1139,26 +1215,24 @@ impl CompiledGraph {
         }
     }
 
-    fn finish_external_tracks(&self, kind: TrackKind, frames: usize) {
-        for (track_index, track) in self.tracks.iter().enumerate() {
-            if track.kind != kind {
-                continue;
-            }
-            if let Some(chain) = &track.hosted_chain {
-                let _ = chain.process();
-                for frame in 0..frames {
-                    if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                        track.apply_mix(&mut left, &mut right);
-                        self.track_output_scratch[track_index][frame].store(left, right);
-                    }
+    fn finish_external_track_to_scratch(&self, track_index: usize, frames: usize) {
+        let track = &self.tracks[track_index];
+        if let Some(chain) = &track.hosted_chain {
+            let _ = chain.process();
+            for frame in 0..frames {
+                if let Some((mut left, mut right)) = chain.output_frame(frame) {
+                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
+                    track.apply_mix(&mut left, &mut right);
+                    self.track_output_scratch[track_index][frame].store(left, right);
                 }
-            } else if let Some(chain) = track.sandbox_gain_chain() {
-                let _ = chain.process_block_rt(frames);
-                for frame in 0..frames {
-                    if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                        track.apply_mix(&mut left, &mut right);
-                        self.track_output_scratch[track_index][frame].store(left, right);
-                    }
+            }
+        } else if let Some(chain) = track.sandbox_gain_chain() {
+            let _ = chain.process_block_rt(frames);
+            for frame in 0..frames {
+                if let Some((mut left, mut right)) = chain.output_frame(frame) {
+                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
+                    track.apply_mix(&mut left, &mut right);
+                    self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
         }
@@ -1309,11 +1383,13 @@ struct CompiledTrack {
 }
 
 impl CompiledTrack {
-    fn render_sample(&self, timeline_sample: i64, tempo: f64, left: &mut f32, right: &mut f32) {
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            self.reset_instrument();
-            return;
-        }
+    fn render_sample_pre_fader(
+        &self,
+        timeline_sample: i64,
+        tempo: f64,
+        left: &mut f32,
+        right: &mut f32,
+    ) {
         let mut track_left = 0.0;
         let mut track_right = 0.0;
         let source_sample = timeline_sample
@@ -1366,32 +1442,17 @@ impl CompiledTrack {
             processor.set_tempo(tempo);
             processor.process_frame(&mut track_left, &mut track_right);
         }
-        self.apply_mix(&mut track_left, &mut track_right);
         *left += track_left;
         *right += track_right;
     }
 
-    fn reset_instrument(&self) {
-        if !self.instrument_processors.is_empty() {
-            for &processor in &self.instrument_processors {
-                self.processors[processor].reset_instrument();
-            }
-            self.last_midi_sample.store(i64::MIN, Ordering::Release);
-        }
-    }
-
-    fn process_input_sample(
+    fn process_input_sample_pre_fader(
         &self,
         timeline_sample: i64,
         tempo: f64,
         left: &mut f32,
         right: &mut f32,
     ) {
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            *left = 0.0;
-            *right = 0.0;
-            return;
-        }
         for lane in &self.automation {
             if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
                 self.processors[lane.processor].set_parameter_rt(
@@ -1406,32 +1467,26 @@ impl CompiledTrack {
             processor.set_tempo(tempo);
             processor.process_frame(left, right);
         }
-        self.apply_mix(left, right);
     }
 
     fn set_hosted_input_sample(
         &self,
         timeline_sample: i64,
         frame_offset: usize,
-        mut left: f32,
-        mut right: f32,
+        left: f32,
+        right: f32,
     ) {
         let Some(chain) = &self.hosted_chain else {
             return;
         };
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            left = 0.0;
-            right = 0.0;
-        } else {
-            for lane in &self.automation {
-                if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                    self.processors[lane.processor].set_parameter_rt(
-                        Some(chain),
-                        &lane.parameter,
-                        value,
-                        frame_offset as u32,
-                    );
-                }
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    Some(chain),
+                    &lane.parameter,
+                    value,
+                    frame_offset as u32,
+                );
             }
         }
         let _ = chain.set_input_frame(frame_offset, left, right);
@@ -1441,34 +1496,26 @@ impl CompiledTrack {
         &self,
         timeline_sample: i64,
         frame_offset: usize,
-        mut left: f32,
-        mut right: f32,
+        left: f32,
+        right: f32,
     ) {
         let Some(chain) = self.sandbox_gain_chain() else {
             return;
         };
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            left = 0.0;
-            right = 0.0;
-        } else {
-            for lane in &self.automation {
-                if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                    self.processors[lane.processor].set_parameter_rt(
-                        self.hosted_chain.as_ref(),
-                        &lane.parameter,
-                        value,
-                        frame_offset as u32,
-                    );
-                }
+        for lane in &self.automation {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    self.hosted_chain.as_ref(),
+                    &lane.parameter,
+                    value,
+                    frame_offset as u32,
+                );
             }
         }
         let _ = chain.set_input_frame(frame_offset, left, right);
     }
 
     fn render_hosted_input_sample(&self, timeline_sample: i64, frame_offset: usize) {
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            return;
-        }
         let Some(chain) = &self.hosted_chain else {
             return;
         };
@@ -1836,6 +1883,7 @@ struct CompiledSend {
     destination: usize,
     gain: f32,
     enabled: bool,
+    pre_fader: bool,
 }
 
 #[derive(Default)]

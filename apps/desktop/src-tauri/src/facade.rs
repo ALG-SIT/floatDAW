@@ -126,6 +126,8 @@ pub struct DesktopStateView {
     pub tempo_changes: Vec<float_core::TempoSegment>,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
+    /// Mixer send routes, including pre/post-fader tap selection.
+    pub sends: Vec<float_core::SendRoute>,
     /// Project-level markers.
     pub markers: Vec<float_core::Marker>,
     /// Newest-first applied User/AI history.
@@ -359,6 +361,7 @@ impl DesktopFacade {
             tempo_bpm,
             tempo_changes: overview.tempo_segments,
             tracks,
+            sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
             history,
             can_undo: snapshot.can_undo(),

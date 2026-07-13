@@ -10,7 +10,7 @@ use float_core::{
     ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetClipGain,
     SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade, SetNoteVelocity,
     SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature,
-    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
+    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip, UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -67,6 +67,54 @@ fn project_with_bpm(tracks: Vec<Track>, bpm: f64) -> Project {
     )
     .unwrap();
     Project::new(meta, tracks, MixerState::default(), vec![media_asset()]).unwrap()
+}
+
+#[test]
+fn bus_send_cycle_is_rejected_during_command_validation() {
+    let bus_a = Track::new(track_id(65_001), TrackKind::Bus, "A");
+    let bus_b = Track::new(track_id(65_002), TrackKind::Bus, "B");
+    let tempo_map = float_core::TempoMap::constant(48_000, 120.0).unwrap();
+    let meta = ProjectMeta::new(
+        1,
+        project_id(65_001),
+        48_000,
+        tempo_map,
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let project = Project::new(
+        meta,
+        vec![bus_a, bus_b],
+        MixerState::with_sends(
+            None,
+            vec![float_core::SendRoute {
+                source: track_id(65_001),
+                destination: track_id(65_002),
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+            }],
+        ),
+        vec![media_asset()],
+    )
+    .unwrap();
+    let reverse = UpsertSend {
+        source: track_id(65_002),
+        destination: track_id(65_001),
+        gain: Db::UNITY,
+        enabled: true,
+        pre_fader: false,
+    };
+
+    assert!(matches!(
+        reverse.validate(&project),
+        Err(CommandError::RoutingViolation(_))
+    ));
+
+    let mut legacy_json = serde_json::to_value(&reverse).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("pre_fader");
+    let legacy: UpsertSend = serde_json::from_value(legacy_json).unwrap();
+    assert!(!legacy.pre_fader);
 }
 
 fn audio_clip(id: u128, sample: i64, length: i64) -> Clip {

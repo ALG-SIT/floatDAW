@@ -488,7 +488,7 @@ pub fn load_project(project_dir: impl AsRef<Path>) -> LoadOutcome {
         Ok(manifest) => manifest,
         Err(reason) => return load_backup(project_dir, reason),
     };
-    if !matches!(manifest.schema_version, 1 | SCHEMA_VERSION) {
+    if !matches!(manifest.schema_version, 1 | 2 | SCHEMA_VERSION) {
         return schema_recovery(manifest.schema_version);
     }
 
@@ -535,7 +535,7 @@ pub fn load_project(project_dir: impl AsRef<Path>) -> LoadOutcome {
         }
     };
     if loaded.revision() != manifest.project_revision()
-        || loaded.project().meta().schema_version() != manifest.schema_version
+        || loaded.project().meta().schema_version() != SCHEMA_VERSION
     {
         return load_backup(project_dir, CurrentFailureReason::ManifestMetadataMismatch);
     }

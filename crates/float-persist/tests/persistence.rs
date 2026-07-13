@@ -7,7 +7,7 @@ use float_core::{
     ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue,
     EffectInstance, Fade, FadeCurve, InstanceId, IntentScope, IntentStatement, MediaAsset, MediaId,
     MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PreferenceAction, PreferenceEvent,
-    Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, StretchMode, TempoMap,
+    Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap,
     TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use float_persist::{
@@ -317,6 +317,44 @@ fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
             assert!(!clip.reversed);
         }
     }
+}
+
+#[test]
+fn schema_two_send_without_pre_fader_migrates_bit_exactly_to_post_fader() {
+    let base = generated_project(65, 123.456, 1.125, -4.75, 0.25, 17, 960, 0, 3_840);
+    let mut tracks = base.tracks().to_vec();
+    tracks.push(Track::new(track_id(65), TrackKind::Bus, "Legacy bus"));
+    let expected = Project::new(
+        base.meta().clone(),
+        tracks,
+        MixerState::with_sends(
+            base.mixer().master_track(),
+            vec![SendRoute {
+                source: track_id(1),
+                destination: track_id(65),
+                gain: Db::new(-7.125).unwrap(),
+                enabled: true,
+                pre_fader: false,
+            }],
+        ),
+        base.pool().to_vec(),
+    )
+    .unwrap();
+    let bytes = serialize_project_json(&expected, ProjectRevision::new(65), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(2);
+    json["mixer"]["sends"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("pre_fader");
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project(), &expected);
+    assert_eq!(
+        loaded.project().mixer().sends()[0].gain.get().to_bits(),
+        (-7.125_f64).to_bits()
+    );
+    assert!(!loaded.project().mixer().sends()[0].pre_fader);
 }
 
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {
