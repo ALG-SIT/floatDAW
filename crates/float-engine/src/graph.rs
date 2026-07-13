@@ -437,7 +437,9 @@ impl GraphCompiler {
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
                         let mut source_len = usize::try_from(audio.source_len)
                             .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-                        let stretched = if audio.stretch == StretchMode::None {
+                        let precompiled = if audio.stretch == StretchMode::None
+                            && audio.pitch_semitones.abs() < 1.0e-9
+                        {
                             None
                         } else {
                             let channels = usize::from(buffer.channels());
@@ -448,6 +450,12 @@ impl GraphCompiler {
                                     source.push(buffer.sample_at(frame, channel));
                                 }
                             }
+                            let pitched = float_dsp::pitch_shift_interleaved(
+                                &source,
+                                channels,
+                                audio.pitch_semitones,
+                                float_dsp::WsolaQuality::High,
+                            );
                             let factor = match audio.stretch {
                                 StretchMode::None => 1.0,
                                 StretchMode::Rate(factor) => factor,
@@ -455,12 +463,16 @@ impl GraphCompiler {
                                     timeline_len as f64 / source_len.max(1) as f64
                                 }
                             };
-                            let rendered = float_dsp::wsola_stretch_interleaved(
-                                &source,
-                                channels,
-                                factor,
-                                float_dsp::WsolaQuality::High,
-                            );
+                            let rendered = if (factor - 1.0).abs() < 1.0e-9 {
+                                pitched
+                            } else {
+                                float_dsp::wsola_stretch_interleaved(
+                                    &pitched,
+                                    channels,
+                                    factor,
+                                    float_dsp::WsolaQuality::High,
+                                )
+                            };
                             source_start = 0;
                             source_len = rendered.len() / channels;
                             Some(Arc::new(rendered))
@@ -482,13 +494,14 @@ impl GraphCompiler {
                             source_start,
                             source_len,
                             buffer: buffer.clone(),
-                            stretched,
+                            precompiled,
                             channels: buffer.channels(),
                             gain_bits: AtomicU32::new(db_to_gain(clip.gain.get()).to_bits()),
                             fade_in,
                             fade_out,
                             muted: std::sync::atomic::AtomicBool::new(clip.muted),
                             reversed: std::sync::atomic::AtomicBool::new(clip.reversed),
+                            looped: audio.looped,
                         });
                     }
                     float_core::ClipContent::Midi(midi) => {
@@ -1494,13 +1507,14 @@ struct CompiledClip {
     source_start: usize,
     source_len: usize,
     buffer: MediaBuffer,
-    stretched: Option<Arc<Vec<f32>>>,
+    precompiled: Option<Arc<Vec<f32>>>,
     channels: u16,
     gain_bits: AtomicU32,
     fade_in: Option<CompiledFade>,
     fade_out: Option<CompiledFade>,
     muted: std::sync::atomic::AtomicBool,
     reversed: std::sync::atomic::AtomicBool,
+    looped: bool,
 }
 
 struct CompiledMidiNote {
@@ -1559,25 +1573,36 @@ impl CompiledClip {
             return;
         }
         let relative = timeline_sample.saturating_sub(self.timeline_start);
-        let Ok(mut relative) = usize::try_from(relative) else {
+        let Ok(relative) = usize::try_from(relative) else {
             return;
         };
-        if relative >= self.timeline_len || relative >= self.source_len {
+        if relative >= self.timeline_len || self.source_len == 0 {
             return;
         }
+        let mut source_relative = if self.looped {
+            relative % self.source_len
+        } else {
+            if relative >= self.source_len {
+                return;
+            }
+            relative
+        };
         if self.reversed.load(Ordering::Acquire) {
-            relative = self.timeline_len.saturating_sub(1).saturating_sub(relative);
+            source_relative = self
+                .source_len
+                .saturating_sub(1)
+                .saturating_sub(source_relative);
         }
-        let Some(source_frame) = self.source_start.checked_add(relative) else {
+        let Some(source_frame) = self.source_start.checked_add(source_relative) else {
             return;
         };
         let channels = usize::from(self.channels);
-        let (source_left, source_right) = if let Some(stretched) = &self.stretched {
-            let source_left = stretched[source_frame * channels];
+        let (source_left, source_right) = if let Some(precompiled) = &self.precompiled {
+            let source_left = precompiled[source_frame * channels];
             let source_right = if channels == 1 {
                 source_left
             } else {
-                stretched[source_frame * channels + 1]
+                precompiled[source_frame * channels + 1]
             };
             (source_left, source_right)
         } else {

@@ -6,6 +6,11 @@ description = "Allows the main editor to submit an untrusted Command batch for C
 commands.allow = ["apply_batch"]
 
 [[permission]]
+identifier = "allow-consolidate-clips"
+description = "Allows selected audio clips to be rendered and replaced atomically."
+commands.allow = ["consolidate_clips"]
+
+[[permission]]
 identifier = "allow-preview-track-param"
 description = "Allows lightweight runtime-only track parameter preview."
 commands.allow = ["preview_track_param"]

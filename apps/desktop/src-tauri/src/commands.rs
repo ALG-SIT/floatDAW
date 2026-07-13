@@ -1,4 +1,4 @@
-use float_core::{Batch, MediaId, TrackId, TrackParam};
+use float_core::{Batch, ClipId, MediaId, TrackId, TrackParam};
 use float_tools::{
     CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
@@ -426,6 +426,17 @@ pub async fn export_audio(
     config: float_engine::ExportConfig,
 ) -> Result<(), String> {
     state.facade.export_audio(app, config).map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn consolidate_clips(
+    state: State<'_, DesktopRuntime>,
+    clip_ids: Vec<ClipId>,
+) -> Result<CommitView, String> {
+    state
+        .facade
+        .consolidate_clips(clip_ids)
+        .map_err(error_string)
 }
 
 #[tauri::command]

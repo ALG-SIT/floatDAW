@@ -1164,6 +1164,12 @@ enum ServiceRequest {
         end_sample: u64,
         response: mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>,
     },
+    RenderProject {
+        project: Project,
+        start_sample: u64,
+        end_sample: u64,
+        response: mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>,
+    },
     RenderDraft {
         batch: Batch,
         context: ApplyContext,
@@ -1598,6 +1604,27 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Renders a caller-built project snapshot through the resident media registry.
+    pub fn render_project(
+        &self,
+        project: Project,
+        start_sample: u64,
+        end_sample: u64,
+    ) -> Result<OfflineRender, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RenderProject {
+                project,
+                start_sample,
+                end_sample,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
     /// Dry-runs and renders a draft without changing the committed project or RT graph.
     pub fn render_draft(
         &self,
@@ -1835,6 +1862,14 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.render_current(start_sample, end_sample));
+            }
+            ServiceRequest::RenderProject {
+                project,
+                start_sample,
+                end_sample,
+                response,
+            } => {
+                let _ = response.send(service.render_project(&project, start_sample, end_sample));
             }
             ServiceRequest::RenderDraft {
                 batch,

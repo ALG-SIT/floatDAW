@@ -717,6 +717,8 @@ fn set_tempo_moves_musical_clips_and_round_trips_through_undo() {
             source_start: SampleTime::new(0).unwrap(),
             source_len: 48_000,
             stretch: StretchMode::None,
+            pitch_semitones: 0.0,
+            looped: false,
         }),
     });
     bus.apply_batch(

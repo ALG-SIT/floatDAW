@@ -89,6 +89,7 @@ export const ko: Record<MessageKey, string> = {
   "timeline.menuColor": "색상 설정",
   "timeline.menuReverse": "반전",
   "timeline.menuCrossfade": "크로스페이드",
+  "timeline.menuConsolidate": "통합",
   "timeline.menuRenameMarker": "마커 이름 변경",
   "timeline.menuDeleteMarker": "마커 삭제",
   "timeline.promptMarkerName": "마커 이름을 입력하세요:",
@@ -195,6 +196,9 @@ export const ko: Record<MessageKey, string> = {
   "clip.stretchWarp": "음악 길이에 맞추기",
   "clip.durationFactor": "길이 비율",
   "clip.applyStretch": "스트레치 적용",
+  "clip.pitchSemitones": "피치 (반음)",
+  "clip.applyPitch": "피치 적용",
+  "clip.loopSource": "소스 루프",
   "clip.normalize": "노멀라이즈",
   "clip.selectClipPrompt": "클립을 선택하십시오",
 

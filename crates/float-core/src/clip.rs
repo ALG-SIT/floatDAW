@@ -32,6 +32,9 @@ pub enum ClipModelError {
     /// A playback-rate value was not positive.
     #[error("stretch rate must be greater than zero, got {0}")]
     InvalidStretchRate(f64),
+    /// A pitch offset exceeded the supported two-octave range.
+    #[error("clip pitch must be between -24 and 24 semitones, got {0}")]
+    InvalidPitch(f64),
     /// A sample nudge was requested for a musical placement.
     #[error("sample nudge requires an absolute clip placement")]
     SampleNudgeRequiresAbsolutePlacement,
@@ -327,6 +330,12 @@ pub struct AudioClipContent {
     pub source_len: i64,
     /// Explicit source-to-timeline stretch behavior.
     pub stretch: StretchMode,
+    /// Pitch offset in semitones; fractional values represent cents.
+    #[serde(default)]
+    pub pitch_semitones: f64,
+    /// Whether source material repeats when the timeline extent exceeds one source pass.
+    #[serde(default)]
+    pub looped: bool,
 }
 
 impl AudioClipContent {
@@ -342,6 +351,8 @@ impl AudioClipContent {
             source_start,
             source_len,
             stretch,
+            pitch_semitones: 0.0,
+            looped: false,
         };
         content.validate()?;
         Ok(content)
@@ -351,6 +362,15 @@ impl AudioClipContent {
     pub fn validate(&self) -> Result<(), ClipModelError> {
         self.source_start.validate()?;
         validate_duration("audio source length", self.source_len)?;
+        if !self.pitch_semitones.is_finite() {
+            return Err(ClipModelError::NonFiniteValue {
+                field: "clip pitch",
+                value: self.pitch_semitones,
+            });
+        }
+        if !(-24.0..=24.0).contains(&self.pitch_semitones) {
+            return Err(ClipModelError::InvalidPitch(self.pitch_semitones));
+        }
         self.stretch.validate()
     }
 }

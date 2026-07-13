@@ -89,6 +89,7 @@ export const ja: Record<MessageKey, string> = {
   "timeline.menuColor": "色の設定",
   "timeline.menuReverse": "反転",
   "timeline.menuCrossfade": "クロスフェード",
+  "timeline.menuConsolidate": "コンソリデート",
   "timeline.menuRenameMarker": "マーカー名の変更",
   "timeline.menuDeleteMarker": "マーカーの削除",
   "timeline.promptMarkerName": "マーカー名を入力してください:",
@@ -195,6 +196,9 @@ export const ja: Record<MessageKey, string> = {
   "clip.stretchWarp": "音楽の長さにワープ",
   "clip.durationFactor": "長さ倍率",
   "clip.applyStretch": "ストレッチを適用",
+  "clip.pitchSemitones": "ピッチ（半音）",
+  "clip.applyPitch": "ピッチを適用",
+  "clip.loopSource": "ソースをループ",
   "clip.normalize": "ノーマライズ",
   "clip.selectClipPrompt": "クリップを選択してください",
 

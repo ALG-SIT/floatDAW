@@ -7,9 +7,10 @@ use tauri::Emitter;
 
 use float_core::{
     Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
-    ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, MediaId,
-    PermissionClass, PermissionLevel, SampleTime, StretchMode, TICKS_PER_QUARTER, Timestamp,
-    TrackId, TrackKind, TrackParam, command_capability,
+    ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, DeleteClip, MediaId,
+    MixerState, PermissionClass, PermissionLevel, Project, SampleTime, StretchMode,
+    TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    command_capability,
 };
 use float_engine::{
     AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
@@ -223,6 +224,12 @@ pub enum DesktopError {
     /// Clip model construction failure.
     #[error(transparent)]
     Clip(#[from] float_core::ClipModelError),
+    /// Project snapshot construction failure.
+    #[error(transparent)]
+    Project(#[from] float_core::ProjectError),
+    /// Timeline conversion failure.
+    #[error(transparent)]
+    Time(#[from] float_core::TimeModelError),
     /// Shared desktop status lock was poisoned.
     #[error("desktop state lock failed")]
     StateLock,
@@ -235,6 +242,9 @@ pub enum DesktopError {
     /// Input capture or recording finalization failed.
     #[error(transparent)]
     Recording(#[from] RecordingError),
+    /// Consolidation requires one or more audio clips on exactly one track.
+    #[error("consolidate requires audio clips from one track")]
+    InvalidConsolidation,
 }
 
 enum ActiveRecording {
@@ -881,6 +891,128 @@ impl DesktopFacade {
             imported,
             batch,
             user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Renders selected audio clips without track processing and replaces them in one history step.
+    pub fn consolidate_clips(&self, clip_ids: Vec<ClipId>) -> Result<CommitView, DesktopError> {
+        if clip_ids.is_empty() {
+            return Err(DesktopError::InvalidConsolidation);
+        }
+        let snapshot = self.service.snapshot()?;
+        let project = snapshot.project();
+        let selected: std::collections::HashSet<_> = clip_ids.iter().copied().collect();
+        let mut source_track = None;
+        let mut clips = Vec::new();
+        for track in project.tracks() {
+            for clip in track.clips() {
+                if selected.contains(&clip.id) {
+                    if source_track.is_some_and(|id| id != track.id())
+                        || !matches!(clip.content, ClipContent::Audio(_))
+                    {
+                        return Err(DesktopError::InvalidConsolidation);
+                    }
+                    source_track = Some(track.id());
+                    clips.push(clip.clone());
+                }
+            }
+        }
+        if clips.len() != selected.len() {
+            return Err(DesktopError::InvalidConsolidation);
+        }
+        let source_track = project
+            .track(source_track.ok_or(DesktopError::InvalidConsolidation)?)
+            .ok_or(DesktopError::InvalidConsolidation)?;
+        let tempo = project.meta().tempo_map();
+        let mut start = i64::MAX;
+        let mut end = i64::MIN;
+        for clip in &clips {
+            let clip_start = clip.placement.resolve_to_sample(tempo).get();
+            let clip_len = match clip.extent {
+                ClipExtent::Samples { len } => len,
+                ClipExtent::Musical { len } => {
+                    let start_beat = match clip.placement {
+                        ClipPlacement::Musical { start } => start,
+                        ClipPlacement::Absolute { start } => tempo.sample_to_beat(start),
+                    };
+                    let end_beat = float_core::BeatTick::new(
+                        start_beat
+                            .get()
+                            .checked_add(len.get())
+                            .ok_or(DesktopError::InvalidConsolidation)?,
+                    )?;
+                    tempo
+                        .beat_to_sample(end_beat)
+                        .get()
+                        .saturating_sub(clip_start)
+                }
+            };
+            start = start.min(clip_start);
+            end = end.max(clip_start.saturating_add(clip_len));
+        }
+        if start < 0 || end <= start {
+            return Err(DesktopError::InvalidConsolidation);
+        }
+
+        let clean_track = Track::from_parts(
+            source_track.id(),
+            TrackKind::Audio,
+            source_track.name(),
+            clips,
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let clean_project = Project::new(
+            project.meta().clone(),
+            vec![clean_track],
+            MixerState::new(None),
+            project.pool().to_vec(),
+        )?;
+        let render = self
+            .service
+            .render_project(clean_project, start as u64, end as u64)?;
+        let media_id = MediaId::from_uuid(Uuid::new_v4());
+        let new_clip_id = ClipId::from_uuid(Uuid::new_v4());
+        let staging = self
+            .project_dir
+            .join("consolidated")
+            .join(format!("{}.wav", media_id.as_uuid()));
+        float_media::write_f32_wave(&staging, &render.samples, 2, render.sample_rate)?;
+        let importer = MediaImportService::new(&self.project_dir, render.sample_rate);
+        let imported = importer.import_wav(&staging, media_id)?;
+        let _ = std::fs::remove_file(&staging);
+        let frames =
+            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        let mut commands = vec![
+            Command::AddMediaAsset(AddMediaAsset {
+                asset: imported.asset().clone(),
+            }),
+            Command::AddClip(AddClip {
+                track: source_track.id(),
+                clip: new_clip_id,
+                placement: ClipPlacement::Absolute {
+                    start: SampleTime::new(start)?,
+                },
+                extent: ClipExtent::samples(frames)?,
+                content: ClipContent::Audio(AudioClipContent::new(
+                    media_id,
+                    SampleTime::ZERO,
+                    frames,
+                    StretchMode::None,
+                )?),
+            }),
+        ];
+        commands.extend(
+            clip_ids
+                .into_iter()
+                .map(|clip| Command::DeleteClip(DeleteClip { clip })),
+        );
+        let result = self.service.apply_imported_media(
+            imported,
+            Batch::new("Consolidate clips", commands),
+            user_context(PermissionLevel::ExecuteDestructiveRequiresConfirm, true),
         )?;
         Ok(CommitView::from(result))
     }

@@ -74,6 +74,8 @@ export type ClipContent =
         source_start: number;
         source_len: number;
         stretch: StretchMode;
+        pitch_semitones?: number;
+        looped?: boolean;
       };
     }
   | { type: "midi"; value: MidiClipContent };
@@ -478,6 +480,14 @@ export type Command =
         mode: StretchMode;
         factor: number;
       };
+    }
+  | {
+      kind: "set_clip_pitch";
+      payload: { clip: string; semitones: number };
+    }
+  | {
+      kind: "set_clip_loop";
+      payload: { clip: string; looped: boolean };
     }
   | {
       kind: "add_notes";

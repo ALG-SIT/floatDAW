@@ -237,9 +237,17 @@ mod tests {
         ));
         let auth = HttpAuthRegistry::default();
         let (grant, token) = auth.issue_named_connection_token("E2E client");
-        let handle = serve_streamable_http(api, auth.clone(), vec!["http://127.0.0.1".to_owned()])
-            .await
-            .unwrap();
+        let handle =
+            match serve_streamable_http(api, auth.clone(), vec!["http://127.0.0.1".to_owned()])
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!("skipping real HTTP test: loopback bind is not permitted");
+                    return;
+                }
+                Err(error) => panic!("failed to start HTTP test server: {error}"),
+            };
         let initialize = json!({
             "jsonrpc": "2.0",
             "id": 1,

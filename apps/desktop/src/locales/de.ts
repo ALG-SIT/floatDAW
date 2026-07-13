@@ -89,6 +89,7 @@ export const de: Record<MessageKey, string> = {
   "timeline.menuColor": "Farbe festlegen",
   "timeline.menuReverse": "Umkehren",
   "timeline.menuCrossfade": "Crossfade",
+  "timeline.menuConsolidate": "Konsolidieren",
   "timeline.menuRenameMarker": "Marker umbenennen",
   "timeline.menuDeleteMarker": "Marker löschen",
   "timeline.promptMarkerName": "Markername eingeben:",
@@ -195,6 +196,9 @@ export const de: Record<MessageKey, string> = {
   "clip.stretchWarp": "Auf musikalische Länge warpen",
   "clip.durationFactor": "Dauer-Faktor",
   "clip.applyStretch": "Stretch anwenden",
+  "clip.pitchSemitones": "Tonhöhe (Halbtöne)",
+  "clip.applyPitch": "Tonhöhe anwenden",
+  "clip.loopSource": "Quelle wiederholen",
   "clip.normalize": "Normalisieren",
   "clip.selectClipPrompt": "Clip auswählen",
 

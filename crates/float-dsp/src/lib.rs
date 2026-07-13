@@ -97,6 +97,75 @@ pub fn wsola_stretch_interleaved(
     output
 }
 
+/// Pitch-shifts interleaved audio while preserving its frame count.
+///
+/// The source is first resampled with a 32-tap Hann-windowed sinc interpolator, then WSOLA
+/// restores the original duration. Positive semitones raise pitch. All work and allocation
+/// happen before the returned buffer is installed in an RT graph.
+pub fn pitch_shift_interleaved(
+    input: &[f32],
+    channels: usize,
+    semitones: f64,
+    quality: WsolaQuality,
+) -> Vec<f32> {
+    if channels == 0 || input.is_empty() || !semitones.is_finite() {
+        return Vec::new();
+    }
+    if semitones.abs() < 1.0e-9 {
+        return input.to_vec();
+    }
+    let ratio = 2.0_f64.powf(semitones / 12.0);
+    let input_frames = input.len() / channels;
+    let pitched_frames = ((input_frames as f64 / ratio).round() as usize).max(1);
+    let resampled = sinc_resample_interleaved(input, channels, pitched_frames);
+    let restored = wsola_stretch_interleaved(&resampled, channels, ratio, quality);
+    resize_interleaved(restored, channels, input_frames)
+}
+
+fn sinc_resample_interleaved(input: &[f32], channels: usize, output_frames: usize) -> Vec<f32> {
+    const HALF_TAPS: i64 = 16;
+    let input_frames = input.len() / channels;
+    let scale = input_frames as f64 / output_frames as f64;
+    let cutoff = (1.0 / scale).min(1.0);
+    let mut output = vec![0.0; output_frames.saturating_mul(channels)];
+    for output_frame in 0..output_frames {
+        let position = (output_frame as f64 + 0.5) * scale - 0.5;
+        let center = position.floor() as i64;
+        let mut weight_sum = 0.0_f64;
+        for tap in (center - HALF_TAPS + 1)..=(center + HALF_TAPS) {
+            if !(0..input_frames as i64).contains(&tap) {
+                continue;
+            }
+            let distance = position - tap as f64;
+            let normalized = distance / HALF_TAPS as f64;
+            let window = if normalized.abs() < 1.0 {
+                0.5 + 0.5 * (std::f64::consts::PI * normalized).cos()
+            } else {
+                0.0
+            };
+            let x = std::f64::consts::PI * distance * cutoff;
+            let sinc = if x.abs() < 1.0e-12 { 1.0 } else { x.sin() / x };
+            let weight = cutoff * sinc * window;
+            weight_sum += weight;
+            for channel in 0..channels {
+                output[output_frame * channels + channel] +=
+                    (f64::from(input[tap as usize * channels + channel]) * weight) as f32;
+            }
+        }
+        if weight_sum.abs() > 1.0e-12 {
+            for channel in 0..channels {
+                output[output_frame * channels + channel] /= weight_sum as f32;
+            }
+        }
+    }
+    output
+}
+
+fn resize_interleaved(mut samples: Vec<f32>, channels: usize, frames: usize) -> Vec<f32> {
+    samples.resize(frames.saturating_mul(channels), 0.0);
+    samples
+}
+
 #[allow(clippy::too_many_arguments)]
 fn best_wsola_candidate(
     input: &[f32],
@@ -1057,6 +1126,21 @@ mod tests {
                 "factor={factor} frequency={frequency}"
             );
         }
+    }
+
+    #[test]
+    fn pitch_shift_one_octave_preserves_duration_and_frequency() {
+        let sample_rate = 48_000_u32;
+        let input: Vec<f32> = (0..sample_rate)
+            .map(|frame| {
+                (std::f64::consts::TAU * 440.0 * f64::from(frame) / f64::from(sample_rate)).sin()
+                    as f32
+            })
+            .collect();
+        let output = pitch_shift_interleaved(&input, 1, 12.0, WsolaQuality::High);
+        assert_eq!(output.len(), input.len());
+        let frequency = dominant_frequency(&output, sample_rate, 840, 920);
+        assert!((frequency - 880.0).abs() <= 3.0, "frequency={frequency}");
     }
 
     fn dominant_frequency(samples: &[f32], sample_rate: u32, low: u32, high: u32) -> f64 {

@@ -484,12 +484,14 @@ fn append_planar(output: &mut [Vec<f32>], work: &[Vec<f32>], frames: usize) {
     }
 }
 
-fn write_f32_wave(
+/// Writes interleaved 32-bit float PCM without resampling or dithering.
+pub fn write_f32_wave(
     path: &Path,
     samples: &[f32],
     channels: u16,
     sample_rate: u32,
 ) -> Result<(), MediaError> {
+    create_parent(path)?;
     let spec = hound::WavSpec {
         channels,
         sample_rate,

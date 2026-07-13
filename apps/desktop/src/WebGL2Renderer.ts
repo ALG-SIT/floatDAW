@@ -41,6 +41,7 @@ const COLOR_CLIP: RGBA = [0.18, 0.38, 0.62, 1];
 const COLOR_CLIP_SELECTED: RGBA = [0.3, 0.6, 0.9, 1];
 const COLOR_CLIP_MUTED: RGBA = [0.25, 0.25, 0.35, 1];
 const COLOR_WAVEFORM: RGBA = [0.6, 0.8, 1.0, 0.7];
+const COLOR_LOOP_BOUNDARY: RGBA = [0.85, 0.9, 1.0, 0.28];
 const COLOR_PLAYHEAD: RGBA = [1.0, 0.4, 0.2, 1.0];
 const COLOR_RULER_BG: RGBA = [0.06, 0.06, 0.08, 1];
 
@@ -172,19 +173,23 @@ export class WebGL2Renderer implements TimelineRenderer {
           if (peak && peak.bins > 0 && px.w > 1) {
             const sourceStart = clip.content.value.source_start;
             const sourceLength = clip.content.value.source_len;
-            this.drawPeaks(
-              peak,
-              sourceStart,
-              sourceLength,
-              px.fullX,
-              cy + 1,
-              px.fullW,
-              px.h - 2,
-              px.x,
-              px.x + px.w,
-              waveformColumnLimit,
-              vp,
-            );
+            const stretch = clip.content.value.stretch;
+            const sourcePass = stretch.type === "rate" ? sourceLength * stretch.value : sourceLength;
+            const looped = clip.content.value.looped === true && sourcePass > 0;
+            const periodW = looped ? px.fullW * sourcePass / clip.extent.len : px.fullW;
+            const repeats = looped ? Math.max(1, Math.ceil(px.fullW / periodW)) : 1;
+            const columnsPerRepeat = Math.max(1, Math.floor(waveformColumnLimit / repeats));
+            for (let repeat = 0; repeat < repeats; repeat++) {
+              const repeatX = px.fullX + repeat * periodW;
+              const repeatW = Math.min(periodW, px.fullX + px.fullW - repeatX);
+              if (repeatW <= 0) break;
+              this.drawPeaks(peak, sourceStart, sourceLength, repeatX, cy + 1, periodW,
+                px.h - 2, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp);
+              if (repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
+                this.pushQuad(repeatX, cy + 1, Math.max(1, vp.dpr), px.h - 2,
+                  COLOR_LOOP_BOUNDARY, vp);
+              }
+            }
           }
         }
       }

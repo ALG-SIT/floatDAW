@@ -578,6 +578,8 @@ function ClipInspector({
   const [stretchFactor, setStretchFactor] = useState(
     initialStretch.type === "rate" ? initialStretch.value : 1,
   );
+  const audioContent = clip.content.type === "audio" ? clip.content.value : null;
+  const [pitchSemitones, setPitchSemitones] = useState(audioContent?.pitch_semitones ?? 0);
 
   const commitGain = () => {
     if (gain !== clip.gain_db) {
@@ -721,6 +723,22 @@ function ClipInspector({
               factor: stretchFactor,
             } }],
           })}>{t("clip.applyStretch")}</button>
+          <label>
+            <span>{t("clip.pitchSemitones")}</span>
+            <input type="number" min="-24" max="24" step="0.01" value={pitchSemitones}
+              disabled={busy} onChange={(event) => setPitchSemitones(Number(event.target.value))} />
+          </label>
+          <button disabled={busy || !Number.isFinite(pitchSemitones) || pitchSemitones < -24 || pitchSemitones > 24}
+            onClick={() => onApplyBatch({ label: "Set clip pitch", commands: [{ kind: "set_clip_pitch",
+              payload: { clip: clip.clip_id, semitones: pitchSemitones } }] })}>
+            {t("clip.applyPitch")}
+          </button>
+          <label>
+            <input type="checkbox" checked={audioContent?.looped ?? false} disabled={busy}
+              onChange={(event) => onApplyBatch({ label: "Set clip loop", commands: [{ kind: "set_clip_loop",
+                payload: { clip: clip.clip_id, looped: event.target.checked } }] })} />
+            <span>{t("clip.loopSource")}</span>
+          </label>
           <button
             className="normalize-button"
             disabled={busy}
@@ -1595,6 +1613,7 @@ export default function App() {
                 // independently requested deletion. The facade still validates and audits it.
                 void run(() => invoke("apply_internal_arrangement_batch", { batch }));
               }}
+              onConsolidate={(clipIds) => void run(() => invoke("consolidate_clips", { clipIds }))}
               loopEnabled={transport?.loop_enabled ?? false}
               loopStart={transport?.loop_start ?? 0}
               loopEnd={transport?.loop_end ?? 0}

@@ -87,6 +87,7 @@ export const en = {
   "timeline.menuColor": "Set Color",
   "timeline.menuReverse": "Reverse",
   "timeline.menuCrossfade": "Crossfade",
+  "timeline.menuConsolidate": "Consolidate",
   "timeline.menuRenameMarker": "Rename Marker",
   "timeline.menuDeleteMarker": "Delete Marker",
   "timeline.promptMarkerName": "Enter marker name:",
@@ -193,6 +194,9 @@ export const en = {
   "clip.stretchWarp": "Warp to musical length",
   "clip.durationFactor": "Duration factor",
   "clip.applyStretch": "Apply stretch",
+  "clip.pitchSemitones": "Pitch (semitones)",
+  "clip.applyPitch": "Apply pitch",
+  "clip.loopSource": "Loop source",
   "clip.normalize": "Normalize",
   "clip.selectClipPrompt": "Select a clip",
 

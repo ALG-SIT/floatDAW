@@ -51,6 +51,7 @@ interface Props {
   onSelectionChange: (ids: Set<string>, lastId: string | null) => void;
   onApplyBatch: (batch: Batch) => void;
   onApplyInternalBatch: (batch: Batch) => void;
+  onConsolidate: (clipIds: string[]) => void;
   loopEnabled: boolean;
   loopStart: number;
   loopEnd: number;
@@ -90,6 +91,7 @@ export default function Timeline(props: Props) {
     onSelectionChange,
     onApplyBatch,
     onApplyInternalBatch,
+    onConsolidate,
     loopEnabled,
     loopStart,
     loopEnd,
@@ -840,6 +842,11 @@ export default function Timeline(props: Props) {
             <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
             <button onClick={() => { changeColor(menu.clipId!); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
+            <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
+              || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
+              onClick={() => { onConsolidate(selectedLocated().map((item) => item.clip.clip_id)); setMenu(null); }}>
+              {t("timeline.menuConsolidate")}
+            </button>
             <button disabled={!getCrossfadeTarget()} onClick={() => {
               const target = getCrossfadeTarget();
               if (target) {

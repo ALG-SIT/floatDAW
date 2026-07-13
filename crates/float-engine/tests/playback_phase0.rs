@@ -79,6 +79,46 @@ fn audio_clip(id: u128, media: MediaId, timeline_start: i64, source_start: i64, 
     .unwrap()
 }
 
+#[test]
+fn looped_precompiled_clip_repeats_and_rt_callback_does_not_allocate() {
+    let media = media_id(57_000);
+    let mut clip = audio_clip(57_000, media, 0, 0, 4);
+    clip.extent = ClipExtent::samples(10).unwrap();
+    let ClipContent::Audio(audio) = &mut clip.content else {
+        unreachable!();
+    };
+    audio.looped = true;
+    audio.pitch_semitones = 0.01;
+    let track = Track::from_parts(
+        track_id(57_000),
+        TrackKind::Audio,
+        "looped pitched clip",
+        vec![clip],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let playback = media_map(&[(media, 1, &[0.1, 0.2, 0.3, 0.4])]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 1)
+        .unwrap();
+    let mut rendered = [0.0_f32; 20];
+    graph.render_offline_block(0, &mut rendered);
+    assert!((rendered[0] - rendered[8]).abs() < 1.0e-6);
+    assert!((rendered[2] - rendered[10]).abs() < 1.0e-6);
+
+    let mut service = build_service(project, playback);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
 fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
     Note {
         start: BeatTick::new(start).unwrap(),

@@ -25,7 +25,7 @@ describe("Timeline split rendering", () => {
       tracks={[track]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={2}
       playheadSample={500} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
       snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
-      onApplyBatch={() => {}} onApplyInternalBatch={() => {}}
+      onApplyBatch={() => {}} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
       loopEnabled={false} loopStart={0} loopEnd={0}
     />);
 

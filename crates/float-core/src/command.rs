@@ -233,6 +233,10 @@ pub enum CommandKind {
     DeleteTempoChange,
     /// Change an audio clip's time-stretch behavior.
     SetClipStretch,
+    /// Change an audio clip's pitch offset.
+    SetClipPitch,
+    /// Enable or disable source looping for a clip.
+    SetClipLoop,
     /// Add MIDI notes.
     AddNotes,
     /// Delete MIDI notes by exact note value.
@@ -316,6 +320,8 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SetTempoChangeBpm,
     CommandKind::DeleteTempoChange,
     CommandKind::SetClipStretch,
+    CommandKind::SetClipPitch,
+    CommandKind::SetClipLoop,
     CommandKind::AddNotes,
     CommandKind::DeleteNotes,
     CommandKind::MoveNotes,
@@ -648,6 +654,24 @@ pub struct SetClipStretch {
     pub mode: StretchMode,
     /// Positive duration factor used when `mode` is `Rate`; 1.0 is unchanged.
     pub factor: f64,
+}
+
+/// Changes one audio clip's pitch without changing its duration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipPitch {
+    /// Audio clip to edit.
+    pub clip: ClipId,
+    /// Pitch offset in semitones, including fractional cents, in the range -24..=24.
+    pub semitones: f64,
+}
+
+/// Enables or disables repetition of one clip's source content.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetClipLoop {
+    /// Clip to edit.
+    pub clip: ClipId,
+    /// Whether the source repeats across the timeline extent.
+    pub looped: bool,
 }
 
 /// v2 §3.2: planned MIDI note insertion.
@@ -997,6 +1021,10 @@ pub enum Command {
     DeleteTempoChange(DeleteTempoChange),
     /// Set an audio clip stretch mode and factor.
     SetClipStretch(SetClipStretch),
+    /// Set an audio clip pitch offset.
+    SetClipPitch(SetClipPitch),
+    /// Set clip source looping.
+    SetClipLoop(SetClipLoop),
     /// Planned MIDI note edit.
     AddNotes(AddNotes),
     /// Delete MIDI notes.
@@ -1082,6 +1110,8 @@ enum PublishedCommandSchema {
     SetTempoChangeBpm(SetTempoChangeBpm),
     DeleteTempoChange(DeleteTempoChange),
     SetClipStretch(SetClipStretch),
+    SetClipPitch(SetClipPitch),
+    SetClipLoop(SetClipLoop),
     AddNotes(AddNotes),
     DeleteNotes(DeleteNotes),
     MoveNotes(MoveNotes),
@@ -1391,6 +1421,8 @@ impl_command!(MoveTempoChange, MoveTempoChange, MoveTempoChange);
 impl_command!(SetTempoChangeBpm, SetTempoChangeBpm, SetTempoChangeBpm);
 impl_command!(DeleteTempoChange, DeleteTempoChange, DeleteTempoChange);
 impl_command!(SetClipStretch, SetClipStretch, SetClipStretch);
+impl_command!(SetClipPitch, SetClipPitch, SetClipPitch);
+impl_command!(SetClipLoop, SetClipLoop, SetClipLoop);
 impl_command!(AddNotes, AddNotes, AddNotes);
 impl_command!(DeleteNotes, DeleteNotes, DeleteNotes);
 impl_command!(MoveNotes, MoveNotes, MoveNotes);
@@ -1635,6 +1667,24 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 }
                 StretchMode::FitMusicalLength => {}
             }
+        }
+        Command::SetClipPitch(command) => {
+            let (_, clip) = project
+                .clip_mut(command.clip)
+                .ok_or(CommandError::ClipNotFound(command.clip))?;
+            let ClipContent::Audio(audio) = &mut clip.content else {
+                unreachable!("validated audio clip");
+            };
+            audio.pitch_semitones = command.semitones;
+        }
+        Command::SetClipLoop(command) => {
+            let (_, clip) = project
+                .clip_mut(command.clip)
+                .ok_or(CommandError::ClipNotFound(command.clip))?;
+            let ClipContent::Audio(audio) = &mut clip.content else {
+                unreachable!("validated audio clip");
+            };
+            audio.looped = command.looped;
         }
         Command::SetClipTimebase(command) => {
             let tempo_map = project.meta().tempo_map().clone();
@@ -2026,6 +2076,19 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 return Err(ClipModelError::InvalidStretchRate(command.factor).into());
             }
         }
+        Command::SetClipPitch(command) => {
+            if !command.semitones.is_finite() {
+                return Err(ClipModelError::NonFiniteValue {
+                    field: "clip pitch",
+                    value: command.semitones,
+                }
+                .into());
+            }
+            if !(-24.0..=24.0).contains(&command.semitones) {
+                return Err(ClipModelError::InvalidPitch(command.semitones).into());
+            }
+        }
+        Command::SetClipLoop(_) => {}
         Command::AddNotes(command) => {
             validate_notes(&command.notes)?;
         }
@@ -2299,7 +2362,18 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::TrimClip(command) => {
             let (_, clip) = require_clip(project, command.clip)?;
-            validate_trim(clip.extent, command.new_length)?;
+            let looped_audio = matches!(
+                &clip.content,
+                ClipContent::Audio(audio) if audio.looped && command.edge == Edge::End
+            );
+            if looped_audio {
+                let (_, requested) = matching_lengths(clip.extent, command.new_length)?;
+                if requested == 0 {
+                    return Err(CommandError::TrimOutOfBounds);
+                }
+            } else {
+                validate_trim(clip.extent, command.new_length)?;
+            }
         }
         Command::SetFade(command) => {
             let (_, clip) = require_clip(project, command.clip)?;
@@ -2320,6 +2394,28 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 return Err(CommandError::IncompatibleTrack {
                     track: project
                         .clip(command.clip_id)
+                        .map_or(TrackId::from_uuid(Uuid::nil()), |(track, _)| track),
+                    kind: TrackKind::Midi,
+                });
+            }
+        }
+        Command::SetClipPitch(command) => {
+            let (_, clip) = require_clip(project, command.clip)?;
+            if !matches!(clip.content, ClipContent::Audio(_)) {
+                return Err(CommandError::IncompatibleTrack {
+                    track: project
+                        .clip(command.clip)
+                        .map_or(TrackId::from_uuid(Uuid::nil()), |(track, _)| track),
+                    kind: TrackKind::Midi,
+                });
+            }
+        }
+        Command::SetClipLoop(command) => {
+            let (_, clip) = require_clip(project, command.clip)?;
+            if !matches!(clip.content, ClipContent::Audio(_)) {
+                return Err(CommandError::IncompatibleTrack {
+                    track: project
+                        .clip(command.clip)
                         .map_or(TrackId::from_uuid(Uuid::nil()), |(track, _)| track),
                     kind: TrackKind::Midi,
                 });
@@ -2501,6 +2597,8 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SetTempoChangeBpm(_) => CommandKind::SetTempoChangeBpm,
         Command::DeleteTempoChange(_) => CommandKind::DeleteTempoChange,
         Command::SetClipStretch(_) => CommandKind::SetClipStretch,
+        Command::SetClipPitch(_) => CommandKind::SetClipPitch,
+        Command::SetClipLoop(_) => CommandKind::SetClipLoop,
         Command::AddNotes(_) => CommandKind::AddNotes,
         Command::DeleteNotes(_) => CommandKind::DeleteNotes,
         Command::MoveNotes(_) => CommandKind::MoveNotes,
@@ -2693,6 +2791,20 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             operation: DiffOperation::Set,
             before: clip_state(project, command.clip_id).map(DiffValue::Clip),
             after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
+        Command::SetClipPitch(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip).map(DiffValue::Clip),
+            quantize_error_samples: None,
+        },
+        Command::SetClipLoop(command) => DiffChange {
+            target: DiffTarget::Clip(command.clip),
+            operation: DiffOperation::Set,
+            before: clip_state(project, command.clip).map(DiffValue::Clip),
+            after: clip_state(&after, command.clip).map(DiffValue::Clip),
             quantize_error_samples: None,
         },
         Command::SetClipTimebase(command) => {
@@ -3377,6 +3489,15 @@ fn apply_split_clip(command: &SplitClip, project: &mut Project) -> Result<(), Co
 fn apply_trim_clip(command: &TrimClip, project: &mut Project) -> Result<(), CommandError> {
     let (_, original) = require_clip(project, command.clip)?;
     let old_extent = original.extent;
+    let looped_end = command.edge == Edge::End
+        && matches!(&original.content, ClipContent::Audio(audio) if audio.looped);
+    if looped_end {
+        let (_, clip) = project
+            .clip_mut(command.clip)
+            .ok_or(CommandError::ClipNotFound(command.clip))?;
+        clip.extent = extent_from_duration(command.new_length);
+        return Ok(());
+    }
     let removed = duration_difference(old_extent, command.new_length)?;
     let old_length = extent_raw_length(old_extent);
     let new_length = duration_raw_length(command.new_length);

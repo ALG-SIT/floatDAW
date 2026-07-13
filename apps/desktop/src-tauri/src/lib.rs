@@ -126,6 +126,7 @@ pub fn run() {
             commands::revoke_http_grant,
             commands::set_metronome,
             commands::export_audio,
+            commands::consolidate_clips,
             commands::recording_inputs,
             commands::arm_recording,
             commands::start_recording,
