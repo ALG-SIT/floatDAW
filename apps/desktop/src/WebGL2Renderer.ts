@@ -120,6 +120,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     loopEnabled: boolean,
     loopStart: number,
     loopEnd: number,
+    trackLayouts?: { top: number; height: number; lanes: { top: number; height: number }[] }[],
   ): void {
     const { gl } = this;
     this.quadCount = 0;
@@ -143,10 +144,26 @@ export class WebGL2Renderer implements TimelineRenderer {
       Math.floor((MAX_QUADS - 1 - tracks.length - visibleClips) / visibleAudioClips));
 
     // Track lane backgrounds
-    for (let i = 0; i < tracks.length; i++) {
-      const y = contentY + i * vp.laneHeightPx;
-      const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
-      this.pushQuad(0, y, vp.widthPx, vp.laneHeightPx, col, vp);
+    if (trackLayouts) {
+      for (let i = 0; i < trackLayouts.length; i++) {
+        const layout = trackLayouts[i];
+        const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
+        // Track body background
+        this.pushQuad(0, layout.top * vp.dpr, vp.widthPx, vp.laneHeightPx, col, vp);
+        // Automation lanes background
+        for (const lane of layout.lanes) {
+          const laneCol: RGBA = [0.05, 0.05, 0.07, 1];
+          this.pushQuad(0, lane.top * vp.dpr, vp.widthPx, lane.height * vp.dpr, laneCol, vp);
+          // Separator line
+          this.pushQuad(0, (lane.top + lane.height - 1) * vp.dpr, vp.widthPx, 1 * vp.dpr, [0.15, 0.15, 0.18, 1], vp);
+        }
+      }
+    } else {
+      for (let i = 0; i < tracks.length; i++) {
+        const y = contentY + i * vp.laneHeightPx;
+        const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
+        this.pushQuad(0, y, vp.widthPx, vp.laneHeightPx, col, vp);
+      }
     }
 
     // Clips
@@ -155,6 +172,10 @@ export class WebGL2Renderer implements TimelineRenderer {
       for (const clip of track.clips) {
         const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - contentY });
         if (!px) continue;
+        if (trackLayouts) {
+          px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
+          px.h = vp.laneHeightPx; // clip height is fixed
+        }
         const cy = contentY + px.y;
         const selected = selectedClipIds.has(clip.clip_id);
         const muted = track.mute;
@@ -212,7 +233,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     gl.bindVertexArray(null);
 
     // Overlay: ruler text and clip labels (2D canvas)
-    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample, loopEnabled, loopStart, loopEnd);
+    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample, loopEnabled, loopStart, loopEnd, trackLayouts);
   }
 
   private drawPeaks(
@@ -249,6 +270,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     loopEnabled: boolean,
     loopStart: number,
     loopEnd: number,
+    trackLayouts?: { top: number; height: number; lanes: { top: number; height: number }[] }[],
   ): void {
     const ctx = this.overlayCtx;
     ctx.clearRect(0, 0, vp.widthPx, vp.heightPx);
@@ -318,6 +340,10 @@ export class WebGL2Renderer implements TimelineRenderer {
           heightPx: vp.heightPx - contentY,
         });
         if (!px || px.w < 20) continue;
+        if (trackLayouts) {
+          px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
+          px.h = vp.laneHeightPx; // clip height is fixed
+        }
         const cy = contentY + px.y;
         ctx.save();
         ctx.rect(px.x + 2, cy + 2, px.w - 4, px.h - 4);

@@ -346,6 +346,12 @@ export const en = {
   "shortcuts.home": "Move Playhead to Start",
   "shortcuts.fit": "Zoom to Fit",
   "shortcuts.help": "Show Shortcut Help",
+  "automation.toggle": "Toggle Automation Lane",
+  "automation.addPoint": "Add Point",
+  "automation.clear": "Clear Automation",
+  "automation.paramSelect": "Select Parameter...",
+  "automation.noParams": "No parameters available",
+  "automation.clearConfirm": "Are you sure you want to clear all automation points on this lane?",
 } as const;
 
 export type MessageKey = keyof typeof en;

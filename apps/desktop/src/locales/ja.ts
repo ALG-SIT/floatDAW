@@ -348,4 +348,10 @@ export const ja: Record<MessageKey, string> = {
   "shortcuts.home": "プレイヘッドを先頭へ移動",
   "shortcuts.fit": "全体表示",
   "shortcuts.help": "ショートカットヘルプを表示",
+  "automation.toggle": "オートメーションレーン切り替え",
+  "automation.addPoint": "ポイント追加",
+  "automation.clear": "オートメーションクリア",
+  "automation.paramSelect": "パラメータ選択...",
+  "automation.noParams": "利用可能なパラメータがありません",
+  "automation.clearConfirm": "このレーンのすべてのオートメーションポイントをクリアしてもよろしいですか？",
 };

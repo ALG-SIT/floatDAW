@@ -13,7 +13,8 @@ it("renders transient arm state and filters the audio input selector", () => {
   const html = renderToString(<TrackHeader track={track} index={0} selected={false} gain={0} pan={0} isLast
     armed inputSource="mic-1" inputDevices={[{ id: "mic-1", name: "Studio Mic" }, { id: "midir:0", name: "Keyboard" }]}
     onArm={() => {}} onInputSource={() => {}} onSelect={() => {}} onMixChange={() => {}} onCommit={() => {}}
-    onCancel={() => {}} onToggle={() => {}} onRename={() => {}} onDelete={() => {}} onReorder={() => {}} />);
+    onCancel={() => {}} onToggle={() => {}} onRename={() => {}} onDelete={() => {}} onReorder={() => {}}
+    expanded={false} onToggleExpand={() => {}} parameterMetadata={[]} onAddAutomationLane={() => {}} onClearAutomation={() => {}} />);
   expect(html).toContain("Arm Voice");
   expect(html).toContain("record-arm active");
   expect(html).toContain("Studio Mic");

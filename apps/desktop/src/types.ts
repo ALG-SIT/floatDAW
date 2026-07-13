@@ -539,6 +539,14 @@ export type Command =
       payload: { target: string; at: ClipPlacement; value: number };
     }
   | {
+      kind: "set_automation_curve";
+      payload: { target: string; point_count: number };
+    }
+  | {
+      kind: "clear_automation";
+      payload: { target: string; range: DurationValue | null };
+    }
+  | {
       kind: "duplicate_clip";
       payload: {
         source_clip_id: string;

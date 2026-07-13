@@ -348,4 +348,10 @@ export const ko: Record<MessageKey, string> = {
   "shortcuts.home": "플레이헤드를 시작 지점으로 이동",
   "shortcuts.fit": "화면에 맞춤",
   "shortcuts.help": "단축키 도움말 표시",
+  "automation.toggle": "자동화 레인 토글",
+  "automation.addPoint": "포인트 추가",
+  "automation.clear": "자동화 지우기",
+  "automation.paramSelect": "매개변수 선택...",
+  "automation.noParams": "사용 가능한 매개변수 없음",
+  "automation.clearConfirm": "이 레인의 모든 자동화 포인트를 지우시겠습니까?",
 };

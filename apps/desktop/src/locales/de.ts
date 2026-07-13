@@ -348,4 +348,10 @@ export const de: Record<MessageKey, string> = {
   "shortcuts.home": "Abspielkopf zum Start bewegen",
   "shortcuts.fit": "Anpassen vergrößern",
   "shortcuts.help": "Tastenkombinationen-Hilfe anzeigen",
+  "automation.toggle": "Automation-Spur umschalten",
+  "automation.addPoint": "Punkt hinzufügen",
+  "automation.clear": "Automation löschen",
+  "automation.paramSelect": "Parameter auswählen...",
+  "automation.noParams": "Keine Parameter verfügbar",
+  "automation.clearConfirm": "Sind Sie sicher, dass Sie alle Automationspunkte auf dieser Spur löschen möchten?",
 };

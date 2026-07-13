@@ -27,9 +27,38 @@ describe("Timeline split rendering", () => {
       snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
       onApplyBatch={() => {}} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
       loopEnabled={false} loopStart={0} loopEnd={0}
+      expandedTrackIds={new Set()} parameterMetadata={[]}
     />);
 
     expect((html.match(/class="timeline-region"/g) ?? [])).toHaveLength(2);
     expect((html.match(/role="option"/g) ?? [])).toHaveLength(2);
+  });
+});
+
+import { automationValueToY, automationYToValue } from "./Timeline";
+
+describe("Automation UI helper tests", () => {
+  it("correctly converts values to Y coordinates", () => {
+    // value 0.5 in [0, 1] range with height 60 should be y = 30
+    expect(automationValueToY(0.5, 0, 1, 60)).toBeCloseTo(30);
+    // value 1.0 in [0, 1] range with height 60 should be y = 0
+    expect(automationValueToY(1.0, 0, 1, 60)).toBeCloseTo(0);
+    // value 0.0 in [0, 1] range with height 60 should be y = 60
+    expect(automationValueToY(0.0, 0, 1, 60)).toBeCloseTo(60);
+
+    // Custom range [-10, 10]
+    expect(automationValueToY(0.0, -10, 10, 100)).toBeCloseTo(50);
+  });
+
+  it("correctly converts Y coordinates back to values", () => {
+    // y = 30 with [0, 1] range and height 60 should be value 0.5
+    expect(automationYToValue(30, 0, 1, 60)).toBeCloseTo(0.5);
+    // y = 0 with [0, 1] range and height 60 should be value 1.0
+    expect(automationYToValue(0, 0, 1, 60)).toBeCloseTo(1.0);
+    // y = 60 with [0, 1] range and height 60 should be value 0.0
+    expect(automationYToValue(60, 0, 1, 60)).toBeCloseTo(0.0);
+
+    // Custom range [-10, 10]
+    expect(automationYToValue(50, -10, 10, 100)).toBeCloseTo(0.0);
   });
 });

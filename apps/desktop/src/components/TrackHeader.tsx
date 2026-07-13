@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { TrackDetail } from "../types";
+import type { TrackDetail, ParameterMetadata } from "../types";
 import Knob, { formatPan } from "./Knob";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
@@ -28,6 +28,11 @@ interface Props {
   onReorder: (toIndex: number) => void;
   customColor?: string;
   onColorChange?: (color: string) => void;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  parameterMetadata: ParameterMetadata[];
+  onAddAutomationLane: (instanceId: string, paramId: string, defaultValue: number) => void;
+  onClearAutomation: (instanceId: string, paramId: string) => void;
 }
 
 export default function TrackHeader({
@@ -53,6 +58,11 @@ export default function TrackHeader({
   onReorder,
   customColor,
   onColorChange,
+  expanded,
+  onToggleExpand,
+  parameterMetadata,
+  onAddAutomationLane,
+  onClearAutomation,
 }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
@@ -61,11 +71,14 @@ export default function TrackHeader({
 
   const activeColor = customColor || trackColor(index);
 
+  const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
+  const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
+
   return (
     <article
       className={`track-header${selected ? " selected" : ""}`}
       onClick={onSelect}
-      style={{ borderLeftColor: activeColor }}
+      style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
       draggable
       onDragStart={(e) => {
         e.dataTransfer.setData("text/plain", String(index));
@@ -230,6 +243,17 @@ export default function TrackHeader({
         >
           S
         </button>
+        <button
+          className={expanded ? "active" : ""}
+          title={t("automation.toggle")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleExpand();
+          }}
+          style={{ width: "20px", fontWeight: "bold" }}
+        >
+          A
+        </button>
         {(track.kind === "audio" || track.kind === "midi") && (
           <button
             aria-label={t("track.armAriaLabel", { name: track.name })}
@@ -290,6 +314,72 @@ export default function TrackHeader({
         </div>
       </div>
       <PeakMeter level={meter} orientation="horizontal" />
+      {expanded && (
+        <div className="track-automation-headers" style={{ borderTop: "1px solid #222", padding: "4px 8px 4px 12px", background: "#1a212a" }}>
+          {(track.automation ?? []).map((lane) => {
+            const paramId = lane.target.param_id;
+            const instanceId = lane.target.instance_id;
+            const fullId = `${instanceId}:${paramId}`;
+            const meta = parameterMetadata.find((m) => m.id === fullId);
+            const label = meta ? `${meta.name}` : paramId;
+            const rangeStr = meta ? `[${meta.minimum}..${meta.maximum}]` : "[0..1]";
+            
+            return (
+              <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid #2a333f" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong style={{ fontSize: "10px", color: "#ccc" }}>{label}</strong>
+                  <span style={{ fontSize: "8px", color: "#777" }}>{rangeStr}</span>
+                </div>
+                <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (window.confirm(t("automation.clearConfirm"))) {
+                        onClearAutomation(instanceId, paramId);
+                      }
+                    }}
+                    style={{ fontSize: "8px", padding: "2px 4px", background: "#333", border: "none", borderRadius: "2px", color: "#fff", cursor: "pointer" }}
+                  >
+                    {t("automation.clear")}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          <div style={{ marginTop: "4px" }}>
+            <select
+              aria-label={t("automation.paramSelect")}
+              value=""
+              onChange={(e) => {
+                const val = e.target.value;
+                if (!val) return;
+                const [instId, pId] = val.split(":");
+                const effect = track.effects.find((eff) => eff.id === instId);
+                const currentVal = effect ? (effect.params[pId] ?? 0.5) : 0.5;
+                onAddAutomationLane(instId, pId, currentVal);
+              }}
+              style={{ fontSize: "9px", width: "100%", background: "#222", color: "#ccc", border: "1px solid #444", padding: "2px" }}
+            >
+              <option value="">{t("automation.paramSelect")}</option>
+              {track.effects.flatMap((effect) => {
+                return Object.keys(effect.params).filter(pId => {
+                  const alreadyExists = (track.automation ?? []).some(lane => lane.target.instance_id === effect.id && lane.target.param_id === pId);
+                  return !alreadyExists;
+                }).map((pId) => {
+                  const fullId = `${effect.id}:${pId}`;
+                  const meta = parameterMetadata.find((m) => m.id === fullId);
+                  const label = meta ? `${effect.plugin_id.id} - ${meta.name}` : `${effect.plugin_id.id} - ${pId}`;
+                  return (
+                    <option key={fullId} value={fullId}>
+                      {label}
+                    </option>
+                  );
+                });
+              })}
+            </select>
+          </div>
+        </div>
+      )}
     </article>
   );
 }

@@ -22,7 +22,7 @@ import {
   type PeakData,
   type Viewport,
 } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange } from "./types";
+import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
@@ -55,6 +55,8 @@ interface Props {
   loopEnabled: boolean;
   loopStart: number;
   loopEnd: number;
+  expandedTrackIds: Set<string>;
+  parameterMetadata: ParameterMetadata[];
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
@@ -104,7 +106,38 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     loopEnabled,
     loopStart,
     loopEnd,
+    expandedTrackIds,
+    parameterMetadata,
   } = props;
+
+  const trackLayouts = useMemo(() => {
+    let currentTop = RULER_HEIGHT_PX;
+    return tracks.map((track) => {
+      const isExpanded = expandedTrackIds.has(track.track_id);
+      const top = currentTop;
+      const automationCount = isExpanded ? (track.automation?.length ?? 0) : 0;
+      const automationHeight = automationCount * 60; // 60px per lane
+      const height = LANE_HEIGHT_PX + automationHeight;
+
+      const lanes = (track.automation ?? []).map((lane, idx) => {
+        return {
+          lane,
+          top: top + LANE_HEIGHT_PX + idx * 60,
+          height: 60,
+        };
+      });
+
+      currentTop += height;
+
+      return {
+        trackId: track.track_id,
+        top,
+        height,
+        isExpanded,
+        lanes,
+      };
+    });
+  }, [tracks, expandedTrackIds]);
 
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
   const glRef = useRef<HTMLCanvasElement>(null);
@@ -367,12 +400,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         loopEnabled,
         loopStart,
         loopEnd,
+        trackLayouts,
       );
       loadVisiblePeaks(vp);
     };
     raf = requestAnimationFrame(frame);
     return () => { active = false; cancelAnimationFrame(raf); };
-  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd]);
+  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -429,14 +463,17 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     for (let ti = tracks.length - 1; ti >= 0; ti--) {
       for (const clip of tracks[ti].clips) {
         const px = clipToPixels(clip, ti, { ...vp, heightPx: vp.heightPx - RULER_HEIGHT_PX * vp.dpr });
-        if (!px || x < px.x || x > px.x + px.w || y < px.y || y > px.y + px.h) continue;
+        if (!px) continue;
+        px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
+        px.h = LANE_HEIGHT_PX * vp.dpr;
+        if (x < px.x || x > px.x + px.w || y < px.y || y > px.y + px.h) continue;
         const edge = RESIZE_EDGE_PX * vp.dpr;
         const kind: DragKind = x - px.x < edge ? "trim-start" : px.x + px.w - x < edge ? "trim-end" : "move";
         return { ...located.get(clip.clip_id)!, kind };
       }
     }
     return null;
-  }, [buildViewport, located, tracks]);
+  }, [buildViewport, located, tracks, trackLayouts]);
 
   const onPointerDown = useCallback((event: React.PointerEvent) => {
     setMenu(null);
@@ -761,7 +798,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     fit,
   }));
 
-  const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, RULER_HEIGHT_PX + tracks.length * LANE_HEIGHT_PX);
+  const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, trackLayouts.length > 0 ? trackLayouts[trackLayouts.length - 1].top + trackLayouts[trackLayouts.length - 1].height : RULER_HEIGHT_PX);
   const visibleSamples = view.samplesPerPixel * (glRef.current?.clientWidth ?? 1);
   const maxScroll = Math.max(0, projectEnd - visibleSamples);
 
@@ -866,13 +903,35 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const isClipMuted = clip.muted ?? false;
         const isClipReversed = clip.reversed ?? false;
         const baseColor = clip.color || trackColor(trackIndex);
+        const layout = trackLayouts[trackIndex];
         return <div key={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
-          style={{ left, top: RULER_HEIGHT_PX + trackIndex * LANE_HEIGHT_PX + 5, width: Math.max(8, width), height: LANE_HEIGHT_PX - 10,
+          style={{ left, top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width), height: LANE_HEIGHT_PX - 10,
             borderColor: baseColor, backgroundColor: `${baseColor}66` }}>
             <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
             <span>{clip.content.type.toUpperCase()}</span>
           </div>;
       }))}</div>
+
+      <div className="timeline-automation-layer" style={{ position: "absolute", top: 0, left: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 3 }}>
+        {trackLayouts.flatMap((layout) =>
+          layout.lanes.map((laneLayout) => (
+            <AutomationLaneView
+              key={laneLayout.lane.id}
+              lane={laneLayout.lane}
+              trackId={layout.trackId}
+              top={laneLayout.top}
+              height={laneLayout.height}
+              view={view}
+              quantize={quantize}
+              sampleRate={sampleRate}
+              onApplyBatch={onApplyBatch}
+              parameterMetadata={parameterMetadata}
+              buildViewport={buildViewport}
+            />
+          ))
+        )}
+      </div>
+
       <canvas ref={overlayRef} className="timeline-overlay" style={{ position: "absolute", zIndex: 2, inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
       {rubberBand && <div className="timeline-rubber-band" style={{ left: Math.min(rubberBand.startX, rubberBand.x), top: Math.min(rubberBand.startY, rubberBand.y),
         width: Math.abs(rubberBand.x - rubberBand.startX), height: Math.abs(rubberBand.y - rubberBand.startY) }} />}
@@ -918,5 +977,275 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clip.placement.start })}</div>))}</div>
   </div>;
 });
+
+interface AutomationLaneViewProps {
+  lane: AutomationLane;
+  trackId: string;
+  top: number;
+  height: number;
+  view: ViewState;
+  quantize: (sample: number, forceOff?: boolean) => number;
+  sampleRate: number;
+  onApplyBatch: (batch: Batch) => void;
+  parameterMetadata: ParameterMetadata[];
+  buildViewport: () => Viewport | null;
+}
+
+const AutomationLaneView = ({
+  lane,
+  trackId,
+  top,
+  height,
+  view,
+  quantize,
+  sampleRate,
+  onApplyBatch,
+  parameterMetadata,
+  buildViewport,
+}: AutomationLaneViewProps) => {
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [draggedPoints, setDraggedPoints] = useState<{ at: ClipPlacement; value: number }[] | null>(null);
+
+  const paramId = lane.target.param_id;
+  const instanceId = lane.target.instance_id;
+  const fullId = `${instanceId}:${paramId}`;
+  const meta = parameterMetadata.find((m) => m.id === fullId);
+  const minimum = meta ? meta.minimum : 0;
+  const maximum = meta ? meta.maximum : 1;
+
+  const sampleToXCss = (sample: number) => {
+    return (sample - view.startSample) / view.samplesPerPixel;
+  };
+  const xCssToSample = (x: number) => {
+    return view.startSample + x * view.samplesPerPixel;
+  };
+
+  const pointToSample = (at: ClipPlacement) => {
+    if (at.type === "absolute") return at.start;
+    const vp = buildViewport();
+    return vp ? beatTickToSample(at.start, vp) : at.start;
+  };
+
+  const valueToY = (val: number) => {
+    return automationValueToY(val, minimum, maximum, height);
+  };
+  const yToValue = (y: number) => {
+    return automationYToValue(y, minimum, maximum, height);
+  };
+
+  const handleBgClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (e.button !== 0) return;
+    if (e.target !== e.currentTarget) return; // Prevent circle clicks triggering background clicks
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickX = e.clientX - rect.left;
+    const clickY = e.clientY - rect.top;
+
+    const sample = xCssToSample(clickX);
+    const snappedSample = quantize(sample, e.altKey);
+
+    let val = yToValue(clickY);
+    val = Math.max(minimum, Math.min(maximum, val));
+
+    const vp = buildViewport();
+    const at: ClipPlacement = lane.timebase === "musical"
+      ? { type: "musical", start: vp ? sampleToBeatTick(snappedSample, vp) : snappedSample }
+      : { type: "absolute", start: snappedSample };
+
+    onApplyBatch({
+      label: "Add automation point",
+      commands: [
+        {
+          kind: "add_automation_point",
+          payload: {
+            target: `${instanceId}:${paramId}`,
+            at,
+            value: val,
+          },
+        },
+      ],
+    });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (dragIdx === null || !draggedPoints) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const sample = xCssToSample(x);
+    const snappedSample = Math.max(0, quantize(sample, e.altKey));
+    let val = yToValue(y);
+    val = Math.max(minimum, Math.min(maximum, val));
+
+    const vp = buildViewport();
+    const nextPoints = [...draggedPoints];
+    const originalPoint = lane.points[dragIdx];
+    const at: ClipPlacement = originalPoint.at.type === "musical"
+      ? { type: "musical", start: vp ? sampleToBeatTick(snappedSample, vp) : snappedSample }
+      : { type: "absolute", start: snappedSample };
+
+    nextPoints[dragIdx] = { at, value: val };
+    setDraggedPoints(nextPoints);
+  };
+
+  const handlePointerUp = () => {
+    if (dragIdx === null || !draggedPoints) return;
+
+    const commands: Batch["commands"] = [
+      {
+        kind: "clear_automation",
+        payload: {
+          target: `${instanceId}:${paramId}`,
+          range: null,
+        },
+      },
+    ];
+
+    const sorted = [...draggedPoints].sort((a, b) => {
+      const sa = a.at.type === "absolute" ? a.at.start : (buildViewport() ? beatTickToSample(a.at.start, buildViewport()!) : a.at.start);
+      const sb = b.at.type === "absolute" ? b.at.start : (buildViewport() ? beatTickToSample(b.at.start, buildViewport()!) : b.at.start);
+      return sa - sb;
+    });
+
+    for (const pt of sorted) {
+      commands.push({
+        kind: "add_automation_point",
+        payload: {
+          target: `${instanceId}:${paramId}`,
+          at: pt.at,
+          value: pt.value,
+        },
+      });
+    }
+
+    onApplyBatch({
+      label: "Move automation point",
+      commands,
+    });
+
+    setDragIdx(null);
+    setDraggedPoints(null);
+  };
+
+  const handlePointContextMenu = (e: React.MouseEvent, idx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const nextPoints = lane.points.filter((_, i) => i !== idx);
+
+    const commands: Batch["commands"] = [
+      {
+        kind: "clear_automation",
+        payload: {
+          target: `${instanceId}:${paramId}`,
+          range: null,
+        },
+      },
+    ];
+
+    for (const pt of nextPoints) {
+      commands.push({
+        kind: "add_automation_point",
+        payload: {
+          target: `${instanceId}:${paramId}`,
+          at: pt.at,
+          value: pt.value,
+        },
+      });
+    }
+
+    onApplyBatch({
+      label: "Delete automation point",
+      commands,
+    });
+  };
+
+  const pointsToDraw = draggedPoints ?? lane.points;
+  const pointsWithCoords = pointsToDraw.map((pt, idx) => {
+    const sample = pointToSample(pt.at);
+    const cx = sampleToXCss(sample);
+    const cy = valueToY(pt.value);
+    return { cx, cy, val: pt.value, idx };
+  });
+
+  const sortedCoords = [...pointsWithCoords].sort((a, b) => a.cx - b.cx);
+
+  let pathD = "";
+  if (sortedCoords.length > 0) {
+    pathD = `M 0 ${sortedCoords[0].cy}`;
+    for (const pt of sortedCoords) {
+      pathD += ` L ${pt.cx} ${pt.cy}`;
+    }
+    pathD += ` L 10000 ${sortedCoords[sortedCoords.length - 1].cy}`;
+  }
+
+  return (
+    <div
+      style={{
+        position: "absolute",
+        top,
+        left: 0,
+        width: "100%",
+        height,
+        pointerEvents: "auto",
+        background: "transparent",
+      }}
+    >
+      <svg
+        width="100%"
+        height="100%"
+        style={{ display: "block", overflow: "visible", cursor: "crosshair" }}
+        onClick={handleBgClick}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={handlePointerUp}
+      >
+        {pathD && (
+          <path
+            d={pathD}
+            fill="none"
+            stroke="#ff9900"
+            strokeWidth="2"
+            style={{ pointerEvents: "none" }}
+          />
+        )}
+        {pointsWithCoords.map((pt) => (
+          <circle
+            key={pt.idx}
+            cx={pt.cx}
+            cy={pt.cy}
+            r="5"
+            fill="#fff"
+            stroke="#ff9900"
+            strokeWidth="2"
+            style={{ cursor: "move" }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragIdx(pt.idx);
+              setDraggedPoints(lane.points);
+            }}
+            onContextMenu={(e) => handlePointContextMenu(e, pt.idx)}
+          >
+            <title>{`Value: ${pt.val.toFixed(3)}`}</title>
+          </circle>
+        ))}
+      </svg>
+    </div>
+  );
+};
+
+export function automationValueToY(val: number, minimum: number, maximum: number, height: number): number {
+  const range = maximum - minimum;
+  if (range === 0) return height / 2;
+  const pct = (val - minimum) / range;
+  return height - pct * height;
+}
+
+export function automationYToValue(y: number, minimum: number, maximum: number, height: number): number {
+  const range = maximum - minimum;
+  const pct = (height - y) / height;
+  return minimum + pct * range;
+}
 
 export default Timeline;

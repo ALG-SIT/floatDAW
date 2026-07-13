@@ -988,6 +988,7 @@ export default function App() {
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
+  const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
   const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
@@ -1850,7 +1851,47 @@ export default function App() {
                   }}
                   onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })}
                   customColor={trackColors[track.track_id]}
-                  onColorChange={color => handleTrackColorChange(track.track_id, color)} />)}
+                  onColorChange={color => handleTrackColorChange(track.track_id, color)}
+                  expanded={expandedTrackIds.has(track.track_id)}
+                  onToggleExpand={() => {
+                    setExpandedTrackIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(track.track_id)) next.delete(track.track_id);
+                      else next.add(track.track_id);
+                      return next;
+                    });
+                  }}
+                  parameterMetadata={parameterMetadata}
+                  onAddAutomationLane={(instanceId, paramId, defaultValue) => {
+                    void applyBatch({
+                      label: "Add automation lane",
+                      commands: [
+                        {
+                          kind: "add_automation_point",
+                          payload: {
+                            target: `${instanceId}:${paramId}`,
+                            at: { type: "musical", start: 0 },
+                            value: defaultValue,
+                          },
+                        },
+                      ],
+                    });
+                  }}
+                  onClearAutomation={(instanceId, paramId) => {
+                    void applyBatch({
+                      label: "Clear automation",
+                      commands: [
+                        {
+                          kind: "clear_automation",
+                          payload: {
+                            target: `${instanceId}:${paramId}`,
+                            range: null,
+                          },
+                        },
+                      ],
+                    });
+                  }}
+                />)}
                 <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
                 <button onClick={() => { const id = crypto.randomUUID(); void applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID())); }}>{t("arrangement.addMidiTrack")}</button></div>
               </div>
@@ -1862,6 +1903,8 @@ export default function App() {
               tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes}
               revision={ui.project.revision}
+              expandedTrackIds={expandedTrackIds}
+              parameterMetadata={parameterMetadata}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               selectedClipIds={selectedClipIds}
