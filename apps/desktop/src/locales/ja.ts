@@ -222,6 +222,11 @@ export const ja: Record<MessageKey, string> = {
   "piano.transposeDown": "半音下げる",
   "piano.humanize": "ヒューマナイズ",
   "piano.legato": "レガート",
+  "piano.followOn": "追従",
+  "piano.followOff": "固定",
+  "piano.zoomH": "水平ズーム:",
+  "piano.zoomV": "垂直ズーム:",
+  "piano.selectedCount": "({count} 選択中)",
 
   // Clip Inspector
   "clip.title": "クリップ",

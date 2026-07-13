@@ -220,6 +220,11 @@ export const en = {
   "piano.transposeDown": "Transpose -1",
   "piano.humanize": "Humanize",
   "piano.legato": "Legato",
+  "piano.followOn": "Following",
+  "piano.followOff": "Static",
+  "piano.zoomH": "Zoom H:",
+  "piano.zoomV": "Zoom V:",
+  "piano.selectedCount": "({count} selected)",
 
   // Clip Inspector
   "clip.title": "Clip",

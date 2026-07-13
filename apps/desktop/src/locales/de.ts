@@ -222,6 +222,11 @@ export const de: Record<MessageKey, string> = {
   "piano.transposeDown": "Transponieren -1",
   "piano.humanize": "Humanisieren",
   "piano.legato": "Legato",
+  "piano.followOn": "Folgen",
+  "piano.followOff": "Statisch",
+  "piano.zoomH": "Zoom H:",
+  "piano.zoomV": "Zoom V:",
+  "piano.selectedCount": "({count} ausgewählt)",
 
   // Clip Inspector
   "clip.title": "Clip",

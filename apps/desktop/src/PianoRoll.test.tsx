@@ -1,0 +1,117 @@
+import { describe, it, expect } from "vitest";
+import {
+  tickToX,
+  xToTick,
+  keyToY,
+  yToKey,
+  getSnapTicks,
+  snapTick,
+  isNoteSelected,
+  getNotesInRubberband,
+  isBlackKey,
+  TICKS_PER_QUARTER,
+} from "./PianoRoll";
+import type { MidiNote } from "./types";
+
+describe("PianoRoll Coordinates and Helpers", () => {
+  describe("Coordinate conversion", () => {
+    it("converts ticks to X coordinates and vice-versa", () => {
+      const zoomX = 100; // 100 pixels per beat (960,000 ticks)
+      const tick = 960_000;
+      expect(tickToX(tick, zoomX)).toBe(100);
+      expect(xToTick(100, zoomX)).toBe(tick);
+
+      const halfTick = 480_000;
+      expect(tickToX(halfTick, zoomX)).toBe(50);
+      expect(xToTick(50, zoomX)).toBe(halfTick);
+    });
+
+    it("converts keys to Y coordinates and vice-versa", () => {
+      const zoomY = 20; // 20 pixels per key height
+      // key 127 is top (Y = 0)
+      expect(keyToY(127, zoomY)).toBe(0);
+      expect(yToKey(0, zoomY)).toBe(127);
+
+      // key 126 is Y = 20
+      expect(keyToY(126, zoomY)).toBe(20);
+      expect(yToKey(20, zoomY)).toBe(126);
+
+      // middle C is key 60
+      const expectedY = (127 - 60) * 20;
+      expect(keyToY(60, zoomY)).toBe(expectedY);
+      expect(yToKey(expectedY, zoomY)).toBe(60);
+    });
+  });
+
+  describe("Snapping logic", () => {
+    it("returns correct snap ticks for various modes", () => {
+      expect(getSnapTicks("bar")).toBe(TICKS_PER_QUARTER * 4);
+      expect(getSnapTicks("beat")).toBe(TICKS_PER_QUARTER);
+      expect(getSnapTicks("1/16")).toBe(TICKS_PER_QUARTER / 4);
+      expect(getSnapTicks("off")).toBe(1);
+    });
+
+    it("snaps ticks correctly according to snap mode", () => {
+      const snapMode = "1/4"; // 960,000 ticks
+      // Near middle
+      expect(snapTick(400_000, snapMode, true)).toBe(0);
+      expect(snapTick(500_000, snapMode, true)).toBe(960_000);
+      expect(snapTick(1_400_000, snapMode, true)).toBe(960_000);
+
+      // If useSnap is false (e.g. Alt key pressed)
+      expect(snapTick(500_000, snapMode, false)).toBe(500_000);
+    });
+  });
+
+  describe("Note selection and rubberband detection", () => {
+    const testNotes: MidiNote[] = [
+      { start: 0, len: 480_000, key: 60, velocity: 96 },
+      { start: 480_000, len: 480_000, key: 62, velocity: 96 },
+      { start: 960_000, len: 960_000, key: 64, velocity: 96 },
+    ];
+
+    it("determines if a note is selected correctly", () => {
+      const noteToFind = testNotes[1];
+      expect(isNoteSelected(noteToFind, [testNotes[0], testNotes[1]])).toBe(true);
+      expect(isNoteSelected(noteToFind, [testNotes[0]])).toBe(false);
+    });
+
+    it("detects which notes lie inside rubberband rectangle", () => {
+      // Rubberband from tick 100,000 to 500,000, keys 58 to 61
+      // Note 0: start 0, len 480,000 (end 480k), key 60. Overlaps horizontally and vertically.
+      // Note 1: start 480k, len 480k, key 62. Does not overlap vertically (key 62 vs max 61).
+      const selected = getNotesInRubberband(
+        testNotes,
+        100_000,
+        500_000,
+        58,
+        61
+      );
+      expect(selected).toHaveLength(1);
+      expect(selected[0].key).toBe(60);
+
+      // Rubberband spanning all notes horizontally, keys 50 to 70
+      const selectedAll = getNotesInRubberband(
+        testNotes,
+        0,
+        2_000_000,
+        50,
+        70
+      );
+      expect(selectedAll).toHaveLength(3);
+    });
+  });
+
+  describe("Black/White keys", () => {
+    it("correctly identifies black keys", () => {
+      // C (60) is white, C# (61) is black, D (62) is white
+      expect(isBlackKey(60)).toBe(false);
+      expect(isBlackKey(61)).toBe(true);
+      expect(isBlackKey(62)).toBe(false);
+      expect(isBlackKey(63)).toBe(true); // D#
+      expect(isBlackKey(64)).toBe(false); // E
+      expect(isBlackKey(65)).toBe(false); // F
+      expect(isBlackKey(66)).toBe(true); // F#
+    });
+  });
+});

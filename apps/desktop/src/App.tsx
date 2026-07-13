@@ -10,6 +10,7 @@ import {
 } from "react";
 import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
+import { PianoRoll } from "./PianoRoll";
 import type { SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
@@ -494,199 +495,7 @@ interface ClipInspectorProps {
   onApplyBatch: (batch: Batch) => void;
 }
 
-interface PianoRollProps {
-  clip: ClipDetail;
-  busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
-}
 
-function PianoRoll({ clip, busy, onApplyBatch }: PianoRollProps) {
-  const { t } = useI18n();
-  const content = clip.content.type === "midi" ? clip.content.value : null;
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  if (!content) {
-    return null;
-  }
-  const notes = content.notes;
-  const selected = notes[selectedIndex] ?? notes[0] ?? null;
-  const length = Math.max(
-    content.local_len,
-    ...notes.map((note) => note.start + note.len),
-    PIANO_ROLL_DEFAULT_LEN * 4,
-  );
-  const addNote = () => {
-    onApplyBatch(
-      makeAddNoteCommand(clip.clip_id, {
-        start: content.local_start,
-        len: PIANO_ROLL_DEFAULT_LEN,
-        key: 60,
-        velocity: 96,
-      }),
-    );
-  };
-
-  return (
-    <section className="piano-roll">
-      <div className="section-heading">
-        <div>
-          <h2>{t("piano.title")}</h2>
-          <span>{t("piano.notesCount", { count: notes.length })}</span>
-        </div>
-        <button disabled={busy} onClick={addNote}>
-          {t("piano.addNote")}
-        </button>
-      </div>
-      <div className="piano-grid" role="grid" aria-label={t("piano.ariaLabel")}>
-        {Array.from({ length: 25 }, (_, row) => 72 - row).map((key) => (
-          <div className="piano-key-row" key={key}>
-            <span>{key}</span>
-            <div>
-              {notes
-                .map((note, index) => ({ note, index }))
-                .filter(({ note }) => note.key === key)
-                .map(({ note, index }) => (
-                  <button
-                     key={`${note.start}-${note.len}-${note.key}-${note.velocity}-${index}`}
-                    className={`midi-note ${index === selectedIndex ? "selected" : ""}`}
-                    style={{
-                      left: `${(note.start / length) * 100}%`,
-                      width: `${Math.max((note.len / length) * 100, 1.5)}%`,
-                    }}
-                    disabled={busy}
-                    onClick={() => setSelectedIndex(index)}
-                    title={t("piano.noteTitle", { key: note.key, velocity: note.velocity })}
-                  />
-                ))}
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="piano-controls">
-        <button
-          disabled={busy || !selected}
-          onClick={() =>
-            selected &&
-            onApplyBatch(
-              makeMoveNoteCommand(
-                clip.clip_id,
-                selected,
-                Math.max(0, selected.start - PIANO_ROLL_TICK_STEP),
-              ),
-            )
-          }
-        >
-          {t("piano.left")}
-        </button>
-        <button
-          disabled={busy || !selected}
-          onClick={() =>
-            selected &&
-            onApplyBatch(
-              makeMoveNoteCommand(clip.clip_id, selected, selected.start + PIANO_ROLL_TICK_STEP),
-            )
-          }
-        >
-          {t("piano.right")}
-        </button>
-        <button
-          disabled={busy || !selected}
-          onClick={() =>
-            selected &&
-            onApplyBatch(
-              makeResizeNoteCommand(
-                clip.clip_id,
-                selected,
-                Math.max(PIANO_ROLL_TICK_STEP, selected.len - PIANO_ROLL_TICK_STEP),
-              ),
-            )
-          }
-        >
-          {t("piano.shorter")}
-        </button>
-        <button
-          disabled={busy || !selected}
-          onClick={() =>
-            selected &&
-            onApplyBatch(
-              makeResizeNoteCommand(clip.clip_id, selected, selected.len + PIANO_ROLL_TICK_STEP),
-            )
-          }
-        >
-          {t("piano.longer")}
-        </button>
-        <label>
-          <span>{t("piano.velocity")}</span>
-          <input
-            type="range"
-            min="1"
-            max="127"
-            step="1"
-            disabled={busy || !selected}
-            value={selected?.velocity ?? 1}
-            onChange={(event) =>
-              selected &&
-              onApplyBatch(
-                makeSetNoteVelocityCommand(clip.clip_id, selected, Number(event.target.value)),
-              )
-            }
-          />
-        </label>
-        <button
-          className="danger"
-          disabled={busy || !selected}
-          onClick={() => selected && onApplyBatch(makeDeleteNoteCommand(clip.clip_id, selected))}
-        >
-          {t("piano.delete")}
-        </button>
-        <button
-          disabled={busy || notes.length === 0}
-          onClick={() => {
-            const targets = selected ? [selected] : notes;
-            onApplyBatch(makeQuantizeNotesCommand(clip.clip_id, targets, 480_000, 1.0));
-          }}
-        >
-          {t("piano.quantize")}
-        </button>
-        <button
-          disabled={busy || notes.length === 0}
-          onClick={() => {
-            const targets = selected ? [selected] : notes;
-            onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, 1));
-          }}
-        >
-          {t("piano.transposeUp")}
-        </button>
-        <button
-          disabled={busy || notes.length === 0}
-          onClick={() => {
-            const targets = selected ? [selected] : notes;
-            onApplyBatch(makeTransposeNotesCommand(clip.clip_id, targets, -1));
-          }}
-        >
-          {t("piano.transposeDown")}
-        </button>
-        <button
-          disabled={busy || notes.length === 0}
-          onClick={() => {
-            const targets = selected ? [selected] : notes;
-            onApplyBatch(makeHumanizeNotesCommand(clip.clip_id, targets, 10000, 5, 1));
-          }}
-        >
-          {t("piano.humanize")}
-        </button>
-        <button
-          disabled={busy || notes.length === 0}
-          onClick={() => {
-            const targets = selected ? [selected] : notes;
-            onApplyBatch(makeLegatoNotesCommand(clip.clip_id, targets));
-          }}
-        >
-          {t("piano.legato")}
-        </button>
-      </div>
-    </section>
-  );
-}
 
 function ClipInspector({
   clip,
@@ -1953,7 +1762,22 @@ export default function App() {
             </article>)}
           </div>}
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : <div className="real-device-chain"><div className="effect-add"><button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>{effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}</div>{selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); const move = (offset: number) => { const reordered = [...selectedTrack.effects]; const [item] = reordered.splice(index, 1); reordered.splice(index + offset, 0, item); void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, `Move ${effect.plugin_id.id}`)); }; return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id === "float.synth" ? t("synth.title") : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id) ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`) : effect.plugin_id.id)}</strong><div className="device-actions"><button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button><button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button><button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button></div><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}{effect.plugin_id.id === "float.synth" ? <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div>}</article>; })}</div>)}
-          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? <PianoRoll clip={selectedClip.clip} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("dock.selectMidiClip")}</div>)}
+          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
+            <PianoRoll
+              clip={selectedClip.clip}
+              busy={ui.busy}
+              onApplyBatch={batch => void applyBatch(batch)}
+              playheadSample={transport?.position_sample ?? 0}
+              playing={transport?.playing ?? false}
+              sampleRate={ui.project.sample_rate}
+              tempoBpm={ui.project.tempo_bpm}
+              tempoChanges={ui.project.tempo_changes || []}
+              snapMode={snapMode}
+              onSnapModeChange={setSnapMode}
+            />
+          ) : (
+            <div className="dock-empty">{t("dock.selectMidiClip")}</div>
+          ))}
           {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>
 

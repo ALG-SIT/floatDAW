@@ -222,6 +222,11 @@ export const ko: Record<MessageKey, string> = {
   "piano.transposeDown": "반음 내리기",
   "piano.humanize": "휴머나이즈",
   "piano.legato": "레가토",
+  "piano.followOn": "따라가기",
+  "piano.followOff": "정지",
+  "piano.zoomH": "수평 줌:",
+  "piano.zoomV": "수직 줌:",
+  "piano.selectedCount": "({count}개 선택됨)",
 
   // Clip Inspector
   "clip.title": "클립",

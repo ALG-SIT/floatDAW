@@ -1,0 +1,1083 @@
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
+import type { Batch, ClipDetail, MidiNote, TempoChange, Command } from "./types";
+import { type SnapMode } from "./arrangementEditing";
+import { sampleToBeatTick } from "./renderer";
+import { useI18n } from "./i18n";
+
+// Constants
+export const TICKS_PER_QUARTER = 960_000;
+export const DEFAULT_NOTE_LEN = 480_000; // 8分音符
+export const MIN_NOTE_LEN = 60_000; // 64分音符
+
+// Pure helper functions for coordinate conversions and snapping (exported for testing)
+export function tickToX(tick: number, zoomX: number): number {
+  return (tick / TICKS_PER_QUARTER) * zoomX;
+}
+
+export function xToTick(x: number, zoomX: number): number {
+  return (x / zoomX) * TICKS_PER_QUARTER;
+}
+
+export function keyToY(key: number, zoomY: number): number {
+  return (127 - key) * zoomY;
+}
+
+export function yToKey(y: number, zoomY: number): number {
+  return 127 - Math.floor(y / zoomY);
+}
+
+export function getSnapTicks(snapMode: SnapMode): number {
+  switch (snapMode) {
+    case "bar":
+      return TICKS_PER_QUARTER * 4;
+    case "1/2":
+      return TICKS_PER_QUARTER * 2;
+    case "beat":
+    case "1/4":
+      return TICKS_PER_QUARTER;
+    case "1/8":
+      return TICKS_PER_QUARTER / 2;
+    case "1/16":
+      return TICKS_PER_QUARTER / 4;
+    case "1/32":
+      return TICKS_PER_QUARTER / 8;
+    case "1/2t":
+      return (TICKS_PER_QUARTER * 4) / 3;
+    case "1/4t":
+      return (TICKS_PER_QUARTER * 2) / 3;
+    case "1/8t":
+      return TICKS_PER_QUARTER / 3;
+    case "1/16t":
+      return TICKS_PER_QUARTER / 6;
+    case "off":
+    default:
+      return 1; // 1 tick resolution
+  }
+}
+
+export function snapTick(tick: number, snapMode: SnapMode, useSnap: boolean): number {
+  if (!useSnap || snapMode === "off") {
+    return Math.max(0, Math.round(tick));
+  }
+  const interval = getSnapTicks(snapMode);
+  return Math.max(0, Math.round(tick / interval) * interval);
+}
+
+export function isNoteSelected(note: MidiNote, selectedNotes: MidiNote[]): boolean {
+  return selectedNotes.some(
+    (sn) =>
+      sn.start === note.start &&
+      sn.len === note.len &&
+      sn.key === note.key &&
+      sn.velocity === note.velocity
+  );
+}
+
+export function getNotesInRubberband(
+  notes: MidiNote[],
+  startTick: number,
+  endTick: number,
+  minKey: number,
+  maxKey: number
+): MidiNote[] {
+  const tMin = Math.min(startTick, endTick);
+  const tMax = Math.max(startTick, endTick);
+  const kMin = Math.min(minKey, maxKey);
+  const kMax = Math.max(minKey, maxKey);
+
+  return notes.filter((note) => {
+    const noteStart = note.start;
+    const noteEnd = note.start + note.len;
+    const noteKey = note.key;
+
+    // Horizontally overlaps
+    const hOverlap = noteStart < tMax && noteEnd > tMin;
+    // Vertically overlaps
+    const vOverlap = noteKey >= kMin && noteKey <= kMax;
+
+    return hOverlap && vOverlap;
+  });
+}
+
+// Keyboard key color helper
+export function isBlackKey(key: number): boolean {
+  const noteInOctave = key % 12;
+  return [1, 3, 6, 8, 10].includes(noteInOctave);
+}
+
+export function getKeyName(key: number): string {
+  const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const name = noteNames[key % 12];
+  const octave = Math.floor(key / 12) - 1;
+  return `${name}${octave}`;
+}
+
+export interface PianoRollProps {
+  clip: ClipDetail;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+  playheadSample: number;
+  playing: boolean;
+  sampleRate: number;
+  tempoBpm: number;
+  tempoChanges: TempoChange[];
+  snapMode: SnapMode;
+  onSnapModeChange: (mode: SnapMode) => void;
+}
+
+export function PianoRoll({
+  clip,
+  busy,
+  onApplyBatch,
+  playheadSample,
+  playing,
+  sampleRate,
+  tempoBpm,
+  tempoChanges,
+  snapMode,
+  onSnapModeChange,
+}: PianoRollProps) {
+  const { t } = useI18n();
+
+  // Extract MIDI content
+  const midiContent = clip.content.type === "midi" ? clip.content.value : null;
+  const notes = midiContent?.notes ?? [];
+  const clipStart = clip.placement.start;
+  const clipLen = clip.extent.type === "musical" ? clip.extent.len : 0;
+
+  // UI state
+  const [zoomX, setZoomX] = useState(150); // pixels per beat (960,000 ticks)
+  const [zoomY, setZoomY] = useState(24); // pixels per key
+  const [selectedNotes, setSelectedNotes] = useState<MidiNote[]>([]);
+  const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
+  const [followPlayhead, setFollowPlayhead] = useState(true);
+
+  // Mouse editing states
+  const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity">("idle");
+  const [dragStartTick, setDragStartTick] = useState(0);
+  const [dragStartKey, setDragStartKey] = useState(0);
+  const [dragCurrentTick, setDragCurrentTick] = useState(0);
+  const [dragCurrentKey, setDragCurrentKey] = useState(0);
+  const [draggedNotes, setDraggedNotes] = useState<MidiNote[] | null>(null);
+
+  // Velocity lane drag state
+  const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
+
+  // Rubberband selection coordinates
+  const [rubberbandStart, setRubberbandStart] = useState<{ x: number; y: number } | null>(null);
+  const [rubberbandCurrent, setRubberbandCurrent] = useState<{ x: number; y: number } | null>(null);
+
+  // Ref for scroll container
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const velocityContainerRef = useRef<HTMLDivElement>(null);
+
+  // Total ticks to render (clip length or max note end, at least 4 bars)
+  const totalTicks = useMemo(() => {
+    const maxNoteEnd = notes.reduce((max, n) => Math.max(max, n.start + n.len), 0);
+    return Math.max(clipLen, maxNoteEnd, TICKS_PER_QUARTER * 16);
+  }, [clipLen, notes]);
+
+  // Sync horizontal scrolling of velocity lane with the grid
+  const handleScroll = useCallback(() => {
+    if (scrollContainerRef.current && velocityContainerRef.current) {
+      velocityContainerRef.current.scrollLeft = scrollContainerRef.current.scrollLeft;
+    }
+  }, []);
+
+  // Compute playhead position in ticks
+  const playheadTick = useMemo(() => {
+    const viewportDummy = {
+      startSample: 0,
+      endSample: 0,
+      widthPx: 0,
+      heightPx: 0,
+      laneHeightPx: 0,
+      trackCount: 0,
+      dpr: 1,
+      sampleRate,
+      tempoBpm,
+      tempoChanges,
+    };
+    // playheadSample is project-absolute. We need clip-relative ticks.
+    const projectTick = sampleToBeatTick(playheadSample, viewportDummy);
+    // clipStart is also in musical ticks if placement is musical
+    const clipStartTicks = clip.placement.type === "musical" ? clip.placement.start : 0;
+    return Math.max(0, projectTick - clipStartTicks);
+  }, [playheadSample, sampleRate, tempoBpm, tempoChanges, clip.placement]);
+
+  // Follow playhead logic
+  useEffect(() => {
+    if (playing && followPlayhead && scrollContainerRef.current) {
+      const container = scrollContainerRef.current;
+      const playheadX = tickToX(playheadTick, zoomX);
+      const keyboardWidth = 60; // Approximate width of C-key column
+      const scrollLeft = container.scrollLeft;
+      const clientWidth = container.clientWidth - keyboardWidth;
+
+      if (playheadX < scrollLeft || playheadX > scrollLeft + clientWidth - 50) {
+        container.scrollLeft = Math.max(0, playheadX - clientWidth / 2);
+      }
+    }
+  }, [playheadTick, playing, followPlayhead, zoomX]);
+
+  // Initial scroll to middle C (key 60)
+  useEffect(() => {
+    if (scrollContainerRef.current) {
+      const container = scrollContainerRef.current;
+      const targetY = keyToY(60, zoomY) - container.clientHeight / 2;
+      container.scrollTop = targetY;
+    }
+  }, [zoomY]);
+
+  // Keyboard Shortcuts handler
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLDivElement>) => {
+      if (busy || !midiContent) return;
+
+      const step = getSnapTicks(snapMode);
+
+      if (e.key === "Delete" || e.key === "Backspace") {
+        if (selectedNotes.length > 0) {
+          onApplyBatch({
+            label: "Delete MIDI notes",
+            commands: [
+              {
+                kind: "delete_notes",
+                payload: { clip: clip.clip_id, notes: selectedNotes },
+              },
+            ],
+          });
+          setSelectedNotes([]);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "d") {
+        e.preventDefault();
+        if (selectedNotes.length > 0) {
+          // Duplicate: shift notes by their total span or snap interval
+          const starts = selectedNotes.map((n) => n.start);
+          const ends = selectedNotes.map((n) => n.start + n.len);
+          const minStart = Math.min(...starts);
+          const maxEnd = Math.max(...ends);
+          const span = maxEnd - minStart;
+          const shift = span > 0 ? span : step;
+
+          const duplicated: MidiNote[] = selectedNotes.map((n) => ({
+            ...n,
+            start: n.start + shift,
+          }));
+
+          onApplyBatch({
+            label: "Duplicate MIDI notes",
+            commands: [
+              {
+                kind: "add_notes",
+                payload: { clip: clip.clip_id, notes: duplicated },
+              },
+            ],
+          });
+          setSelectedNotes(duplicated);
+        }
+      } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        if (selectedNotes.length > 0) {
+          const diff = e.key === "ArrowUp" ? (e.shiftKey ? 12 : 1) : e.shiftKey ? -12 : -1;
+          // Transpose command
+          onApplyBatch({
+            label: "Transpose MIDI notes",
+            commands: [
+              {
+                kind: "transpose_notes",
+                payload: { clip_id: clip.clip_id, note_ids: selectedNotes, semitones: diff },
+              },
+            ],
+          });
+          // Update local selection state
+          setSelectedNotes((prev) =>
+            prev.map((n) => ({ ...n, key: Math.max(0, Math.min(127, n.key + diff)) }))
+          );
+        }
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        if (selectedNotes.length > 0) {
+          const diff = e.key === "ArrowRight" ? step : -step;
+          const commands: Command[] = selectedNotes.map((note) => ({
+            kind: "move_notes",
+            payload: {
+              clip: clip.clip_id,
+              from: [note],
+              start: Math.max(0, note.start + diff),
+            },
+          }));
+
+          onApplyBatch({
+            label: "Move MIDI notes",
+            commands,
+          });
+
+          setSelectedNotes((prev) =>
+            prev.map((n) => ({ ...n, start: Math.max(0, n.start + diff) }))
+          );
+        }
+      }
+    },
+    [selectedNotes, clip.clip_id, busy, midiContent, snapMode, onApplyBatch]
+  );
+
+  // Mouse handlers for Note Grid
+  const getMouseCoords = (e: MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const y = e.clientY - rect.top + e.currentTarget.scrollTop;
+    return { x, y };
+  };
+
+  const handleGridMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) return;
+
+    // Focus container to capture key events
+    e.currentTarget.focus();
+
+    const { x, y } = getMouseCoords(e);
+    const tick = xToTick(x, zoomX);
+    const key = yToKey(y, zoomY);
+
+    // Check if clicked on a note
+    let clickedNote: MidiNote | null = null;
+    let isResizeZone = false;
+
+    for (const note of notes) {
+      const noteX = tickToX(note.start, zoomX);
+      const noteW = tickToX(note.len, zoomX);
+      const noteY = keyToY(note.key, zoomY);
+      const noteH = zoomY;
+
+      if (x >= noteX && x <= noteX + noteW && y >= noteY && y <= noteY + noteH) {
+        clickedNote = note;
+        // Right edge (last 15% of note width or 10px) is resize handle
+        const resizeThreshold = Math.min(noteW * 0.25, 12);
+        if (x >= noteX + noteW - resizeThreshold) {
+          isResizeZone = true;
+        }
+        break;
+      }
+    }
+
+    const useSnap = !e.altKey;
+    const snTick = snapTick(tick, snapMode, useSnap);
+
+    if (clickedNote) {
+      if (isResizeZone) {
+        setEditMode("resize");
+        setDragStartTick(snTick);
+        setSelectedNotes((prev) => {
+          if (isNoteSelected(clickedNote!, prev)) return prev;
+          return [clickedNote!];
+        });
+      } else {
+        setEditMode("move");
+        setDragStartTick(snTick);
+        setDragStartKey(key);
+        setDragCurrentTick(snTick);
+        setDragCurrentKey(key);
+
+        setSelectedNotes((prev) => {
+          if (e.shiftKey) {
+            if (isNoteSelected(clickedNote!, prev)) {
+              return prev.filter((n) => n !== clickedNote);
+            }
+            return [...prev, clickedNote!];
+          } else {
+            if (isNoteSelected(clickedNote!, prev)) return prev;
+            return [clickedNote!];
+          }
+        });
+      }
+    } else {
+      // Empty grid space clicked
+      if (e.detail === 2) {
+        // Double click to draw
+        const newNote: MidiNote = {
+          start: snTick,
+          len: lastNoteLen,
+          key,
+          velocity: 96,
+        };
+        onApplyBatch({
+          label: "Add MIDI note",
+          commands: [
+            {
+              kind: "add_notes",
+              payload: { clip: clip.clip_id, notes: [newNote] },
+            },
+          ],
+        });
+        setSelectedNotes([newNote]);
+      } else {
+        // Start rubberband selection
+        setEditMode("rubberband");
+        const clientRect = e.currentTarget.getBoundingClientRect();
+        const startX = e.clientX - clientRect.left;
+        const startY = e.clientY - clientRect.top;
+        setRubberbandStart({ x: startX, y: startY });
+        setRubberbandCurrent({ x: startX, y: startY });
+        if (!e.shiftKey) {
+          setSelectedNotes([]);
+        }
+      }
+    }
+  };
+
+  const handleGridMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent || editMode === "idle") return;
+
+    const { x, y } = getMouseCoords(e);
+    const tick = xToTick(x, zoomX);
+    const key = yToKey(y, zoomY);
+    const useSnap = !e.altKey;
+    const snTick = snapTick(tick, snapMode, useSnap);
+
+    if (editMode === "move" && selectedNotes.length > 0) {
+      const deltaTicks = snTick - dragStartTick;
+      const deltaKey = key - dragStartKey;
+
+      if (deltaTicks !== 0 || deltaKey !== 0) {
+        const preview = selectedNotes.map((n) => ({
+          ...n,
+          start: Math.max(0, n.start + deltaTicks),
+          key: Math.max(0, Math.min(127, n.key + deltaKey)),
+        }));
+        setDraggedNotes(preview);
+        setDragCurrentTick(snTick);
+        setDragCurrentKey(key);
+      }
+    } else if (editMode === "resize" && selectedNotes.length > 0) {
+      // We resize the selected notes relative to the drag start
+      const deltaTicks = snTick - dragStartTick;
+      const preview = selectedNotes.map((n) => ({
+        ...n,
+        len: Math.max(MIN_NOTE_LEN, n.len + deltaTicks),
+      }));
+      setDraggedNotes(preview);
+    } else if (editMode === "rubberband" && rubberbandStart) {
+      const clientRect = e.currentTarget.getBoundingClientRect();
+      const currentX = e.clientX - clientRect.left;
+      const currentY = e.clientY - clientRect.top;
+      setRubberbandCurrent({ x: currentX, y: currentY });
+
+      // Identify selected notes in rubberband
+      const scrollL = e.currentTarget.scrollLeft;
+      const scrollT = e.currentTarget.scrollTop;
+      const rX1 = Math.min(rubberbandStart.x, currentX) + scrollL;
+      const rX2 = Math.max(rubberbandStart.x, currentX) + scrollL;
+      const rY1 = Math.min(rubberbandStart.y, currentY) + scrollT;
+      const rY2 = Math.max(rubberbandStart.y, currentY) + scrollT;
+
+      const t1 = xToTick(rX1, zoomX);
+      const t2 = xToTick(rX2, zoomX);
+      const k1 = yToKey(rY2, zoomY); // bottom Y is min key
+      const k2 = yToKey(rY1, zoomY); // top Y is max key
+
+      const matched = getNotesInRubberband(notes, t1, t2, k1, k2);
+      setSelectedNotes((prev) => {
+        if (e.shiftKey) {
+          // Union
+          const next = [...prev];
+          matched.forEach((m) => {
+            if (!isNoteSelected(m, next)) next.push(m);
+          });
+          return next;
+        }
+        return matched;
+      });
+    }
+  };
+
+  const handleGridMouseUp = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) {
+      setEditMode("idle");
+      setDraggedNotes(null);
+      setRubberbandStart(null);
+      setRubberbandCurrent(null);
+      return;
+    }
+
+    if (editMode === "move" && draggedNotes) {
+      // Apply move batch
+      const commands: Command[] = selectedNotes.map((orig, idx) => ({
+        kind: "move_notes",
+        payload: {
+          clip: clip.clip_id,
+          from: [orig],
+          start: draggedNotes[idx].start,
+        },
+      }));
+      // Note: We also need to handle transposition since move_notes in Rust core
+      // only replaces note.start, not note.key!
+      // Let's verify this. Yes, MoveNotes: note.start = command.start;
+      // We must issue transpose_notes if key changed!
+      const keyDiffs = draggedNotes.map((dn, idx) => dn.key - selectedNotes[idx].key);
+      const uniqueKeyDiff = Array.from(new Set(keyDiffs));
+      if (uniqueKeyDiff.length === 1 && uniqueKeyDiff[0] !== 0) {
+        commands.push({
+          kind: "transpose_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+            semitones: uniqueKeyDiff[0],
+          },
+        });
+      } else {
+        // If notes have different transpositions, issue individual transpose command for each note
+        draggedNotes.forEach((dn, idx) => {
+          const diff = dn.key - selectedNotes[idx].key;
+          if (diff !== 0) {
+            commands.push({
+              kind: "transpose_notes",
+              payload: {
+                clip_id: clip.clip_id,
+                note_ids: [selectedNotes[idx]],
+                semitones: diff,
+              },
+            });
+          }
+        });
+      }
+
+      onApplyBatch({
+        label: "Move MIDI notes",
+        commands,
+      });
+      setSelectedNotes(draggedNotes);
+    } else if (editMode === "resize" && draggedNotes) {
+      // Apply resize batch
+      const commands: Command[] = selectedNotes.map((orig, idx) => ({
+        kind: "resize_notes",
+        payload: {
+          clip: clip.clip_id,
+          from: [orig],
+          len: draggedNotes[idx].len,
+        },
+      }));
+
+      onApplyBatch({
+        label: "Resize MIDI notes",
+        commands,
+      });
+
+      // Update last note len for future draws
+      if (draggedNotes.length > 0) {
+        setLastNoteLen(draggedNotes[0].len);
+      }
+      setSelectedNotes(draggedNotes);
+    }
+
+    setEditMode("idle");
+    setDraggedNotes(null);
+    setRubberbandStart(null);
+    setRubberbandCurrent(null);
+  };
+
+  // Velocity Lane Mouse Event Handlers
+  const handleVelocityMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) return;
+    setEditMode("velocity");
+    handleVelocityDrag(e);
+  };
+
+  const handleVelocityMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    if (editMode !== "velocity" || busy || !midiContent) return;
+    handleVelocityDrag(e);
+  };
+
+  const handleVelocityMouseUp = () => {
+    if (editMode === "velocity" && selectedNotes.length > 0 && velocityDragVal !== null) {
+      onApplyBatch({
+        label: "Set MIDI velocity",
+        commands: [
+          {
+            kind: "set_note_velocity",
+            payload: {
+              clip: clip.clip_id,
+              from: selectedNotes,
+              velocity: velocityDragVal,
+            },
+          },
+        ],
+      });
+      setSelectedNotes((prev) => prev.map((n) => ({ ...n, velocity: velocityDragVal })));
+    }
+    setEditMode("idle");
+    setVelocityDragVal(null);
+  };
+
+  const handleVelocityDrag = (e: MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickY = e.clientY - rect.top;
+    // Map clickY (0 to rect.height) to velocity (127 to 1)
+    const ratio = 1 - Math.max(0, Math.min(1, clickY / rect.height));
+    const newVelocity = Math.max(1, Math.round(ratio * 127));
+    setVelocityDragVal(newVelocity);
+
+    // If there is a selection, we also want to visually preview the change if possible
+    // (for simplicity, we just store the current drag velocity and render it)
+  };
+
+  // Grid vertical helper lines (Bars and beats)
+  const gridLines = useMemo(() => {
+    const lines = [];
+    const beatWidth = zoomX;
+    const ticksPerMeasure = TICKS_PER_QUARTER * 4;
+    const totalBeats = Math.ceil(totalTicks / TICKS_PER_QUARTER);
+
+    for (let beat = 0; beat < totalBeats; beat++) {
+      const isBar = beat % 4 === 0;
+      const x = beat * beatWidth;
+      const label = isBar ? `${Math.floor(beat / 4) + 1}` : "";
+
+      lines.push({
+        x,
+        isBar,
+        label,
+      });
+    }
+    return lines;
+  }, [totalTicks, zoomX]);
+
+  // Keys array (127 down to 0)
+  const keys = useMemo(() => {
+    const arr = [];
+    for (let k = 127; k >= 0; k--) {
+      arr.push(k);
+    }
+    return arr;
+  }, []);
+
+  // Toolbar operations for selected notes
+  const handleQuantize = () => {
+    if (selectedNotes.length === 0) return;
+    const gridVal = getSnapTicks(snapMode);
+    onApplyBatch({
+      label: "Quantize MIDI notes",
+      commands: [
+        {
+          kind: "quantize_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+            grid: gridVal === 1 ? TICKS_PER_QUARTER / 4 : gridVal, // Default to 16th if off
+            strength: 1.0,
+          },
+        },
+      ],
+    });
+  };
+
+  const handleTranspose = (semitones: number) => {
+    if (selectedNotes.length === 0) return;
+    onApplyBatch({
+      label: "Transpose MIDI notes",
+      commands: [
+        {
+          kind: "transpose_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+            semitones,
+          },
+        },
+      ],
+    });
+    setSelectedNotes((prev) =>
+      prev.map((n) => ({ ...n, key: Math.max(0, Math.min(127, n.key + semitones)) }))
+    );
+  };
+
+  const handleHumanize = () => {
+    if (selectedNotes.length === 0) return;
+    onApplyBatch({
+      label: "Humanize MIDI notes",
+      commands: [
+        {
+          kind: "humanize_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+            timing_range: 20000,
+            velocity_range: 10,
+            seed: Math.floor(Math.random() * 100000),
+          },
+        },
+      ],
+    });
+  };
+
+  const handleLegato = () => {
+    if (selectedNotes.length === 0) return;
+    onApplyBatch({
+      label: "Legato MIDI notes",
+      commands: [
+        {
+          kind: "legato_notes",
+          payload: {
+            clip_id: clip.clip_id,
+            note_ids: selectedNotes,
+          },
+        },
+      ],
+    });
+  };
+
+  const activeNotes = draggedNotes ?? notes;
+
+  return (
+    <section className="piano-roll-container">
+      {/* 1. Header Toolbar */}
+      <div className="piano-roll-toolbar">
+        <div className="toolbar-left">
+          <h2>{t("piano.title")}</h2>
+          <span className="notes-counter">
+            {t("piano.notesCount", { count: notes.length })}
+            {selectedNotes.length > 0 && ` ${t("piano.selectedCount", { count: selectedNotes.length })}`}
+          </span>
+        </div>
+
+        <div className="toolbar-middle">
+          {/* Snap Controls */}
+          <div className="control-group">
+            <button
+              className={`tool-btn ${snapMode !== "off" ? "active" : ""}`}
+              onClick={() => onSnapModeChange(snapMode === "off" ? "1/16" : "off")}
+              title="Toggle Snapping"
+            >
+              🧲 {snapMode !== "off" ? "ON" : "OFF"}
+            </button>
+            {snapMode !== "off" && (
+              <select
+                value={snapMode}
+                onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
+                className="snap-select"
+              >
+                <option value="bar">Bar</option>
+                <option value="1/2">1/2</option>
+                <option value="beat">1/4 (Beat)</option>
+                <option value="1/8">1/8</option>
+                <option value="1/16">1/16</option>
+                <option value="1/32">1/32</option>
+                <option value="1/2t">1/2t</option>
+                <option value="1/4t">1/4t</option>
+                <option value="1/8t">1/8t</option>
+                <option value="1/16t">1/16t</option>
+              </select>
+            )}
+          </div>
+
+          {/* Follow Playhead */}
+          <button
+            className={`tool-btn ${followPlayhead ? "active" : ""}`}
+            onClick={() => setFollowPlayhead((prev) => !prev)}
+            title="Follow Playhead"
+          >
+            🎬 {followPlayhead ? t("piano.followOn") : t("piano.followOff")}
+          </button>
+
+          {/* Zoom controls */}
+          <div className="control-group">
+            <span className="zoom-label">{t("piano.zoomH")}</span>
+            <button className="tool-btn" onClick={() => setZoomX((z) => Math.max(50, z - 25))}>-</button>
+            <button className="tool-btn" onClick={() => setZoomX((z) => Math.min(1000, z + 25))}>+</button>
+          </div>
+
+          <div className="control-group">
+            <span className="zoom-label">{t("piano.zoomV")}</span>
+            <button className="tool-btn" onClick={() => setZoomY((z) => Math.max(12, z - 4))}>-</button>
+            <button className="tool-btn" onClick={() => setZoomY((z) => Math.min(60, z + 4))}>+</button>
+          </div>
+        </div>
+
+        {/* Selected note tools */}
+        <div className="toolbar-right">
+          <button
+            className="tool-btn action-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={handleQuantize}
+            title={t("piano.quantize")}
+          >
+            Q
+          </button>
+          <button
+            className="tool-btn action-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={() => handleTranspose(1)}
+            title={t("piano.transposeUp")}
+          >
+            ▲ +1
+          </button>
+          <button
+            className="tool-btn action-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={() => handleTranspose(-1)}
+            title={t("piano.transposeDown")}
+          >
+            ▼ -1
+          </button>
+          <button
+            className="tool-btn action-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={handleHumanize}
+            title={t("piano.humanize")}
+          >
+            🎲
+          </button>
+          <button
+            className="tool-btn action-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={handleLegato}
+            title={t("piano.legato")}
+          >
+            L
+          </button>
+          <button
+            className="tool-btn action-btn danger-btn"
+            disabled={busy || selectedNotes.length === 0}
+            onClick={() => {
+              onApplyBatch({
+                label: "Delete MIDI notes",
+                commands: [{ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } }],
+              });
+              setSelectedNotes([]);
+            }}
+            title={t("piano.delete")}
+          >
+            🗑️
+          </button>
+        </div>
+      </div>
+
+      {/* 2. Main Scroll Workspace */}
+      <div
+        className="piano-roll-workspace"
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        onKeyDown={handleKeyDown}
+        tabIndex={0}
+        style={{ outline: "none" }}
+      >
+        <div
+          className="piano-roll-grid-wrapper"
+          style={{
+            height: `${128 * zoomY}px`,
+            width: `${tickToX(totalTicks, zoomX) + 100}px`,
+            position: "relative",
+          }}
+        >
+          {/* Key labels & keyboard on the left */}
+          <div
+            className="piano-keyboard"
+            style={{
+              width: "60px",
+              height: "100%",
+              position: "sticky",
+              left: 0,
+              zIndex: 2,
+            }}
+          >
+            {keys.map((key) => {
+              const isBlack = isBlackKey(key);
+              const name = getKeyName(key);
+              const showLabel = key % 12 === 0; // Show C labels
+              return (
+                <div
+                  key={key}
+                  className={`keyboard-key ${isBlack ? "black" : "white"}`}
+                  style={{
+                    height: `${zoomY}px`,
+                    top: `${keyToY(key, zoomY)}px`,
+                    position: "absolute",
+                    width: "100%",
+                  }}
+                >
+                  {showLabel && <span className="key-label">{name}</span>}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Grid Background with lanes */}
+          <div
+            className="grid-lanes"
+            style={{
+              position: "absolute",
+              top: 0,
+              left: "60px",
+              right: 0,
+              height: "100%",
+              pointerEvents: "none",
+            }}
+          >
+            {keys.map((key) => (
+              <div
+                key={key}
+                className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}`}
+                style={{
+                  height: `${zoomY}px`,
+                  top: `${keyToY(key, zoomY)}px`,
+                  position: "absolute",
+                  width: "100%",
+                }}
+              />
+            ))}
+          </div>
+
+          {/* Vertical Grid Measure Lines */}
+          <div
+            className="grid-vertical-lines"
+            style={{
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              left: "60px",
+              right: 0,
+              pointerEvents: "none",
+            }}
+          >
+            {gridLines.map((line, idx) => (
+              <div
+                key={idx}
+                className={`grid-v-line ${line.isBar ? "bar-line" : "beat-line"}`}
+                style={{
+                  left: `${line.x}px`,
+                  position: "absolute",
+                  height: "100%",
+                }}
+              >
+                {line.isBar && <span className="bar-label">{line.label}</span>}
+              </div>
+            ))}
+          </div>
+
+          {/* Playhead */}
+          <div
+            className="playhead-line"
+            style={{
+              left: `${60 + tickToX(playheadTick, zoomX)}px`,
+              position: "absolute",
+              top: 0,
+              bottom: 0,
+              width: "1.5px",
+              pointerEvents: "none",
+              zIndex: 3,
+            }}
+          />
+
+          {/* Notes Interactive Area */}
+          <div
+            className="grid-notes-area"
+            onMouseDown={handleGridMouseDown}
+            onMouseMove={handleGridMouseMove}
+            onMouseUp={handleGridMouseUp}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: "60px",
+              right: 0,
+              height: "100%",
+              cursor: editMode === "resize" ? "ew-resize" : "default",
+            }}
+          >
+            {/* Render midi notes */}
+            {activeNotes.map((note, index) => {
+              const noteX = tickToX(note.start, zoomX);
+              const noteW = Math.max(4, tickToX(note.len, zoomX));
+              const noteY = keyToY(note.key, zoomY);
+              const isSelected = isNoteSelected(note, selectedNotes);
+              return (
+                <div
+                  key={`${note.start}-${note.key}-${index}`}
+                  className={`grid-note ${isSelected ? "selected" : ""}`}
+                  style={{
+                    left: `${noteX}px`,
+                    width: `${noteW}px`,
+                    top: `${noteY}px`,
+                    height: `${zoomY - 1}px`,
+                    position: "absolute",
+                  }}
+                  title={t("piano.noteTitle", { key: note.key, velocity: note.velocity })}
+                >
+                  <span className="note-text-label">{getKeyName(note.key)}</span>
+                  <div className="resize-handle" />
+                </div>
+              );
+            })}
+
+            {/* Rubberband Box Visual */}
+            {editMode === "rubberband" && rubberbandStart && rubberbandCurrent && (
+              <div
+                className="rubberband-box"
+                style={{
+                  position: "absolute",
+                  left: `${Math.min(rubberbandStart.x, rubberbandCurrent.x)}px`,
+                  top: `${Math.min(rubberbandStart.y, rubberbandCurrent.y)}px`,
+                  width: `${Math.abs(rubberbandStart.x - rubberbandCurrent.x)}px`,
+                  height: `${Math.abs(rubberbandStart.y - rubberbandCurrent.y)}px`,
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Lower Velocity Lane */}
+      <div className="piano-velocity-lane">
+        <div className="velocity-keyboard-spacer" style={{ width: "60px" }} />
+        <div
+          className="velocity-timeline-wrapper"
+          ref={velocityContainerRef}
+          onMouseDown={handleVelocityMouseDown}
+          onMouseMove={handleVelocityMouseMove}
+          onMouseUp={handleVelocityMouseUp}
+          onMouseLeave={handleVelocityMouseUp}
+          style={{
+            overflow: "hidden",
+            flexGrow: 1,
+            height: "100%",
+            position: "relative",
+          }}
+        >
+          <div
+            className="velocity-bar-area"
+            style={{
+              width: `${tickToX(totalTicks, zoomX) + 100}px`,
+              height: "100%",
+              position: "relative",
+            }}
+          >
+            {/* Render velocity bars */}
+            {notes.map((note, index) => {
+              const noteX = tickToX(note.start, zoomX);
+              const isSelected = isNoteSelected(note, selectedNotes);
+              // Preview if dragging velocity on selected note
+              const vel = isSelected && editMode === "velocity" && velocityDragVal !== null
+                ? velocityDragVal
+                : note.velocity;
+              const heightPercent = (vel / 127) * 100;
+
+              return (
+                <div
+                  key={`${note.start}-${note.key}-${index}`}
+                  className={`velocity-bar ${isSelected ? "selected" : ""}`}
+                  style={{
+                    left: `${noteX}px`,
+                    height: `${heightPercent}%`,
+                    position: "absolute",
+                    bottom: 0,
+                  }}
+                />
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
