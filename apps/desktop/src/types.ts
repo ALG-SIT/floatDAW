@@ -127,6 +127,15 @@ export interface TrackMeterLevel {
   peak_r: number;
 }
 
+export interface SendRoute {
+  source: string;
+  destination: string;
+  gain: number;
+  enabled: boolean;
+  pre_fader: boolean;
+}
+
+
 export type PluginHealthStatus =
   | "available"
   | "bypassed_unhealthy"
@@ -279,6 +288,7 @@ export interface DesktopState {
   tempo_bpm: number;
   tempo_changes: TempoChange[];
   tracks: TrackDetail[];
+  sends: SendRoute[];
   markers: MarkerDetail[];
   history: HistoryEntry[];
   can_undo: boolean;
@@ -604,6 +614,24 @@ export type Command =
   | {
       kind: "set_clip_reversed";
       payload: { clip_id: string; reversed: boolean };
+    }
+  | {
+      kind: "set_loop_region";
+      payload: { enabled: boolean; start_sample: number; end_sample: number };
+    }
+  | {
+      kind: "upsert_send";
+      payload: {
+        source: string;
+        destination: string;
+        gain: number;
+        enabled: boolean;
+        pre_fader: boolean;
+      };
+    }
+  | {
+      kind: "remove_send";
+      payload: { source: string; destination: string };
     };
 
 export type DurationValue =

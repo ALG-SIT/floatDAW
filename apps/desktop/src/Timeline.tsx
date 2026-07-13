@@ -140,6 +140,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [tracks, expandedTrackIds]);
 
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
+  const [draggedLoopEnd, setDraggedLoopEnd] = useState<number | null>(null);
   const glRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -381,32 +382,40 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   useEffect(() => {
     let active = true;
     let raf = 0;
+    const isDraggingLoop = loopDragStart !== null && draggedLoopEnd !== null && Math.abs(loopDragStart - draggedLoopEnd) > 0;
+    const currentLoopEnabled = isDraggingLoop ? true : loopEnabled;
+    const currentLoopStart = isDraggingLoop ? Math.min(loopDragStart, draggedLoopEnd) : loopStart;
+    const currentLoopEnd = isDraggingLoop ? Math.max(loopDragStart, draggedLoopEnd) : loopEnd;
+
     const frame = () => {
       if (!active) return;
       raf = requestAnimationFrame(frame);
-      const renderer = rendererRef.current;
       const vp = buildViewport();
-      if (!renderer || !vp) return;
+      if (!vp) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
       if (glRef.current!.width !== vp.widthPx || glRef.current!.height !== vp.heightPx
         || overlayRef.current!.width !== vp.widthPx || overlayRef.current!.height !== vp.heightPx) {
-        renderer.resize(vp.widthPx, vp.heightPx);
+        rendererRef.current?.resize(vp.widthPx, vp.heightPx);
       }
-      renderer.draw(
+      rendererRef.current?.draw(
         vp,
         previewTracks,
         selectedClipIds,
         playheadSample,
         peaksRef.current,
-        loopEnabled,
-        loopStart,
-        loopEnd,
+        currentLoopEnabled,
+        currentLoopStart,
+        currentLoopEnd,
         trackLayouts,
       );
       loadVisiblePeaks(vp);
+      raf = requestAnimationFrame(frame);
     };
     raf = requestAnimationFrame(frame);
     return () => { active = false; cancelAnimationFrame(raf); };
-  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts]);
+  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -483,7 +492,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const vp = buildViewport();
       if (vp) {
         const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-        setLoopDragStart(sample);
+        const snapped = quantize(sample);
+        setLoopDragStart(snapped);
+        setDraggedLoopEnd(snapped);
       }
       event.currentTarget.setPointerCapture(event.pointerId);
       seekAt(x);
@@ -522,18 +533,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const vp = buildViewport();
         if (vp) {
           const currentSample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
-          if (Math.abs(currentSample - loopDragStart) > 100) {
-            const start = Math.min(loopDragStart, currentSample);
-            const end = Math.max(loopDragStart, currentSample);
-            void invoke("transport_control", {
-              action: {
-                action: "set_loop",
-                enabled: true,
-                start_sample: start,
-                end_sample: end,
-              },
-            });
-          }
+          const snapped = quantize(currentSample, event.altKey);
+          setDraggedLoopEnd(snapped);
         }
       }
       return;
@@ -591,7 +592,29 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       setMarkerDragDelta(0);
       return;
     }
-    if (seekingRef.current) { seekingRef.current = false; setLoopDragStart(null); return; }
+    if (seekingRef.current) {
+      seekingRef.current = false;
+      if (loopDragStart !== null && draggedLoopEnd !== null) {
+        const start = Math.min(loopDragStart, draggedLoopEnd);
+        const end = Math.max(loopDragStart, draggedLoopEnd);
+        if (end > start) {
+          onApplyBatch({
+            label: "Set loop region",
+            commands: [{
+              kind: "set_loop_region",
+              payload: {
+                enabled: true,
+                start_sample: start,
+                end_sample: end,
+              }
+            }]
+          });
+        }
+      }
+      setLoopDragStart(null);
+      setDraggedLoopEnd(null);
+      return;
+    }
     if (rubberBand) { finishRubberBand(rubberBand); setRubberBand(null); return; }
     const drag = dragRef.current;
     dragRef.current = null;
