@@ -20,6 +20,7 @@ use float_plugin_sandbox::{PluginHealth, SandboxGainChain, SandboxParameterEvent
 use thiserror::Error;
 
 use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
+use crate::{GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot};
 
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
@@ -713,6 +714,7 @@ impl GraphCompiler {
             sends,
             bus_order,
             master,
+            master_meter: crate::metering::MasterMeter::new(sample_rate),
             track_output_scratch,
             track_pre_fader_scratch,
             warnings,
@@ -785,6 +787,7 @@ pub struct CompiledGraph {
     sends: Vec<CompiledSend>,
     bus_order: Vec<usize>,
     master: Option<usize>,
+    master_meter: crate::metering::MasterMeter,
     track_output_scratch: Vec<Vec<AtomicStereoSample>>,
     track_pre_fader_scratch: Vec<Vec<AtomicStereoSample>>,
     warnings: Vec<GraphCompileWarning>,
@@ -1053,6 +1056,7 @@ impl CompiledGraph {
         events: &mut crate::event::RtEventReceiver,
     ) {
         self.render_block_impl(timeline_start, output, Some(events));
+        self.master_meter.capture(output);
     }
 
     pub(crate) fn set_note_chase_enabled(&self, enabled: bool) {
@@ -1066,6 +1070,7 @@ impl CompiledGraph {
     /// Renders through the same compiled graph code without an RT event source.
     pub fn render_offline_block(&self, timeline_start: u64, output: &mut [f32]) {
         self.render_block_impl(timeline_start, output, None);
+        self.master_meter.capture(output);
     }
 
     pub(crate) fn parallel_track_count(&self) -> usize {
@@ -1084,6 +1089,42 @@ impl CompiledGraph {
                 )
             })
             .collect()
+    }
+
+    /// Returns current master LUFS and true-peak values from Service-side analysis.
+    pub fn master_meter(&self) -> MasterMeterSnapshot {
+        self.master_meter.snapshot()
+    }
+
+    /// Returns a Hann-windowed fixed-bin spectrum of the most recent master samples.
+    pub fn master_spectrum(&self) -> MasterSpectrumSnapshot {
+        self.master_meter.spectrum()
+    }
+
+    /// Drains peak gain reduction accumulated by built-in dynamics instances.
+    pub fn take_gain_reduction_meters(&self) -> Vec<GainReductionSnapshot> {
+        let mut meters = Vec::new();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                let Some(gain) = processor.take_gain_reduction() else {
+                    continue;
+                };
+                let gain_reduction_db = if gain <= 0.0 {
+                    120.0
+                } else {
+                    (-20.0 * gain.log10()).clamp(0.0, 120.0)
+                };
+                meters.push(GainReductionSnapshot {
+                    instance_id: processor.instance_id,
+                    gain_reduction_db,
+                });
+            }
+        }
+        meters
+    }
+
+    pub(crate) fn capture_master_output(&self, output: &[f32]) {
+        self.master_meter.capture(output);
     }
 
     pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
@@ -2289,6 +2330,13 @@ impl CompiledProcessor {
             CompiledProcessorKind::BuiltIn(processor) => processor.process_frame(left, right),
             CompiledProcessorKind::SandboxGain(_) => {}
             CompiledProcessorKind::Hosted { .. } => {}
+        }
+    }
+
+    fn take_gain_reduction(&self) -> Option<f32> {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => processor.take_gain_reduction(),
+            CompiledProcessorKind::SandboxGain(_) | CompiledProcessorKind::Hosted { .. } => None,
         }
     }
 }

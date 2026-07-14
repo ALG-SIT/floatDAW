@@ -328,6 +328,21 @@ impl EngineService {
         self.runtime.take_rt_processor_with_worker_pool(config)
     }
 
+    /// Returns Service-side master loudness and true-peak analysis.
+    pub fn master_meter(&self) -> crate::MasterMeterSnapshot {
+        self.runtime.master_meter()
+    }
+
+    /// Returns the latest Service-side master spectrum.
+    pub fn master_spectrum(&self) -> crate::MasterSpectrumSnapshot {
+        self.runtime.master_spectrum()
+    }
+
+    /// Drains accumulated built-in dynamics gain reduction.
+    pub fn take_gain_reduction_meters(&self) -> Vec<crate::GainReductionSnapshot> {
+        self.runtime.take_gain_reduction_meters()
+    }
+
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
     pub fn apply_batch(
         &mut self,
@@ -1084,6 +1099,15 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    QueryMasterMeter {
+        response: mpsc::SyncSender<crate::MasterMeterSnapshot>,
+    },
+    QueryMasterSpectrum {
+        response: mpsc::SyncSender<crate::MasterSpectrumSnapshot>,
+    },
+    QueryGainReductionMeters {
+        response: mpsc::SyncSender<Vec<crate::GainReductionSnapshot>>,
+    },
     Propose {
         batch: Batch,
         context: ApplyContext,
@@ -1574,6 +1598,45 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Returns LUFS and true peak computed from the current master output.
+    pub fn query_master_meter(
+        &self,
+    ) -> Result<crate::MasterMeterSnapshot, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryMasterMeter { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Returns the fixed-bin FFT spectrum of the latest master samples.
+    pub fn query_master_spectrum(
+        &self,
+    ) -> Result<crate::MasterSpectrumSnapshot, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryMasterSpectrum { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Drains peak gain reduction for built-in compressor, limiter, and gate instances.
+    pub fn query_gain_reduction_meters(
+        &self,
+    ) -> Result<Vec<crate::GainReductionSnapshot>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryGainReductionMeters { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Subscribes to committed revision changes without polling snapshots.
     pub fn subscribe_revision(
         &self,
@@ -1852,6 +1915,15 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             }
             ServiceRequest::QueryTrackMeters { response } => {
                 let _ = response.send(service.runtime.take_track_meters());
+            }
+            ServiceRequest::QueryMasterMeter { response } => {
+                let _ = response.send(service.master_meter());
+            }
+            ServiceRequest::QueryMasterSpectrum { response } => {
+                let _ = response.send(service.master_spectrum());
+            }
+            ServiceRequest::QueryGainReductionMeters { response } => {
+                let _ = response.send(service.take_gain_reduction_meters());
             }
             ServiceRequest::SubscribeRevision { subscriber } => {
                 service.revision_subscribers.push(subscriber);

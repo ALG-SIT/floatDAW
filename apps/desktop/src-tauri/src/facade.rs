@@ -111,6 +111,31 @@ pub struct TrackMeterView {
     pub peak_r: f32,
 }
 
+/// Master loudness and true-peak values calculated outside the RT callback.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterMeterView {
+    pub lufs_m: f32,
+    pub lufs_s: f32,
+    pub lufs_i: f32,
+    pub true_peak_db: f32,
+}
+
+/// Peak gain reduction for one built-in dynamics effect instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GainReductionView {
+    pub instance_id: float_core::InstanceId,
+    pub gain_reduction_db: f32,
+}
+
+/// Fixed-bin FFT magnitude view of the latest master output.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MasterSpectrumView {
+    pub sample_rate: u32,
+    pub fft_size: usize,
+    pub bin_hz: f32,
+    pub magnitudes_db: Vec<f32>,
+}
+
 /// Immutable state returned to the single React webview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopStateView {
@@ -1194,6 +1219,41 @@ impl DesktopFacade {
                 peak_r,
             })
             .collect())
+    }
+
+    /// Returns master LUFS and true peak without running analysis on the RT thread.
+    pub fn query_master_meter(&self) -> Result<MasterMeterView, DesktopError> {
+        let meter = self.service.query_master_meter()?;
+        Ok(MasterMeterView {
+            lufs_m: meter.lufs_m,
+            lufs_s: meter.lufs_s,
+            lufs_i: meter.lufs_i,
+            true_peak_db: meter.true_peak_db,
+        })
+    }
+
+    /// Drains built-in compressor, limiter, and gate gain-reduction peaks.
+    pub fn query_gain_reduction_meters(&self) -> Result<Vec<GainReductionView>, DesktopError> {
+        Ok(self
+            .service
+            .query_gain_reduction_meters()?
+            .into_iter()
+            .map(|meter| GainReductionView {
+                instance_id: meter.instance_id,
+                gain_reduction_db: meter.gain_reduction_db,
+            })
+            .collect())
+    }
+
+    /// Returns the latest fixed-bin master spectrum calculated on the Service thread.
+    pub fn query_master_spectrum(&self) -> Result<MasterSpectrumView, DesktopError> {
+        let spectrum = self.service.query_master_spectrum()?;
+        Ok(MasterSpectrumView {
+            sample_rate: spectrum.sample_rate,
+            fft_size: spectrum.fft_size,
+            bin_hz: spectrum.bin_hz,
+            magnitudes_db: spectrum.magnitudes_db,
+        })
     }
 
     /// Atomically saves the current project and returns the saved revision.

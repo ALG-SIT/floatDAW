@@ -66,6 +66,21 @@ description = "Allows the main editor to request RT-safe track meter snapshots."
 commands.allow = ["query_track_meters"]
 
 [[permission]]
+identifier = "allow-query-master-meter"
+description = "Allows the main editor to request Service-side master loudness and true peak."
+commands.allow = ["query_master_meter"]
+
+[[permission]]
+identifier = "allow-query-gain-reduction-meters"
+description = "Allows the main editor to request built-in dynamics gain reduction."
+commands.allow = ["query_gain_reduction_meters"]
+
+[[permission]]
+identifier = "allow-query-master-spectrum"
+description = "Allows the main editor to request the Service-side master FFT spectrum."
+commands.allow = ["query_master_spectrum"]
+
+[[permission]]
 identifier = "allow-transport-control"
 description = "Allows the main editor to control runtime transport."
 commands.allow = ["transport_control"]

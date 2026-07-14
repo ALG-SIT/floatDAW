@@ -387,6 +387,18 @@ impl RtPluginProcessor {
             _ => 0,
         }
     }
+
+    /// Drains the strongest applied linear gain reduction for dynamics processors.
+    ///
+    /// `1.0` means no reduction. Non-dynamics processors return `None`.
+    pub fn take_gain_reduction(&self) -> Option<f32> {
+        match self {
+            Self::Compressor(processor) => Some(processor.take_gain_reduction()),
+            Self::Limiter(processor) => Some(processor.take_gain_reduction()),
+            Self::NoiseGate(processor) => Some(processor.take_gain_reduction()),
+            _ => None,
+        }
+    }
 }
 
 /// RT-safe three-band equalizer.
@@ -471,6 +483,7 @@ pub struct RtCompressor {
     release_ms: AtomicU64,
     makeup_gain_db: AtomicU64,
     envelope: AtomicU64,
+    minimum_reduction_gain: AtomicU32,
 }
 
 impl RtCompressor {
@@ -483,6 +496,7 @@ impl RtCompressor {
             release_ms: AtomicU64::new(100.0_f64.to_bits()),
             makeup_gain_db: AtomicU64::new(0.0_f64.to_bits()),
             envelope: AtomicU64::new(0.0_f64.to_bits()),
+            minimum_reduction_gain: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
 
@@ -522,10 +536,19 @@ impl RtCompressor {
         } else {
             0.0
         };
+        let reduction_gain = db_to_linear(reduction_db);
+        atomic_min_f32(&self.minimum_reduction_gain, reduction_gain);
         let makeup_gain_db = f64::from_bits(self.makeup_gain_db.load(Ordering::Acquire));
-        let gain = db_to_linear(reduction_db) * db_to_linear(makeup_gain_db);
+        let gain = reduction_gain * db_to_linear(makeup_gain_db);
         *left *= gain;
         *right *= gain;
+    }
+
+    fn take_gain_reduction(&self) -> f32 {
+        f32::from_bits(
+            self.minimum_reduction_gain
+                .swap(1.0_f32.to_bits(), Ordering::AcqRel),
+        )
     }
 }
 
@@ -571,6 +594,22 @@ fn process_atomic_one_pole(state: &AtomicU32, coefficient: f32, input: f32) -> f
     let output = flush_denormal_f32((1.0 - coefficient) * input + coefficient * previous);
     state.store(output.to_bits(), Ordering::Relaxed);
     output
+}
+
+fn atomic_min_f32(target: &AtomicU32, value: f32) {
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let bits = value.to_bits();
+    let mut current = target.load(Ordering::Relaxed);
+    while value < f32::from_bits(current) {
+        match target.compare_exchange_weak(current, bits, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 fn flush_denormal_f32(value: f32) -> f32 {

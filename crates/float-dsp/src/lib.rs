@@ -1419,6 +1419,22 @@ fn atomic_sample_buffer(samples: usize) -> Box<[AtomicU32]> {
         .collect()
 }
 
+fn atomic_min_f32(target: &AtomicU32, value: f32) {
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let bits = value.to_bits();
+    let mut current = target.load(Ordering::Relaxed);
+    while value < f32::from_bits(current) {
+        match target.compare_exchange_weak(current, bits, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 fn read_interpolated(buffer: &[AtomicU32], position: f64) -> f32 {
     let length = buffer.len();
     let base = position.floor() as usize % length;
@@ -1849,6 +1865,7 @@ pub struct Limiter {
     position: AtomicUsize,
     smoothed_gain: AtomicU32,
     previous: [AtomicU32; 2],
+    minimum_reduction_gain: AtomicU32,
 }
 
 impl Limiter {
@@ -1866,6 +1883,7 @@ impl Limiter {
             position: AtomicUsize::new(0),
             smoothed_gain: AtomicU32::new(1.0_f32.to_bits()),
             previous: std::array::from_fn(|_| AtomicU32::new(0)),
+            minimum_reduction_gain: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
     /// Applies one display-domain parameter without allocation or locking.
@@ -1924,6 +1942,7 @@ impl Limiter {
             self.previous[channel].store(sample.to_bits(), Ordering::Relaxed);
         }
         let delayed_gain = f32::from_bits(self.gain[read].load(Ordering::Relaxed));
+        atomic_min_f32(&self.minimum_reduction_gain, delayed_gain);
         *left = flush_denormal_f32(
             (f32::from_bits(self.audio[0][read].load(Ordering::Relaxed)) * delayed_gain)
                 .clamp(-ceiling, ceiling),
@@ -1934,6 +1953,13 @@ impl Limiter {
         );
         self.position
             .store((position + 1) % length, Ordering::Relaxed);
+    }
+    /// Drains the strongest applied linear gain reduction since the previous call.
+    pub fn take_gain_reduction(&self) -> f32 {
+        f32::from_bits(
+            self.minimum_reduction_gain
+                .swap(1.0_f32.to_bits(), Ordering::AcqRel),
+        )
     }
     /// Clears lookahead and detector history without changing parameters.
     pub fn reset(&self) {
@@ -1951,6 +1977,8 @@ impl Limiter {
         for previous in &self.previous {
             previous.store(0, Ordering::Relaxed);
         }
+        self.minimum_reduction_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -2252,6 +2280,7 @@ pub struct NoiseGate {
     gain: AtomicU32,
     open: AtomicBool,
     hold_remaining: AtomicU32,
+    minimum_reduction_gain: AtomicU32,
 }
 
 impl NoiseGate {
@@ -2267,6 +2296,7 @@ impl NoiseGate {
             gain: AtomicU32::new(0),
             open: AtomicBool::new(false),
             hold_remaining: AtomicU32::new(0),
+            minimum_reduction_gain: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
     /// Applies one display-domain parameter without allocation or locking.
@@ -2336,8 +2366,16 @@ impl NoiseGate {
         ) as f32;
         let gain = flush_denormal_f32(target + coefficient * (prior_gain - target));
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
+        atomic_min_f32(&self.minimum_reduction_gain, gain);
         *left = flush_denormal_f32(*left * gain);
         *right = flush_denormal_f32(*right * gain);
+    }
+    /// Drains the strongest applied linear gain reduction since the previous call.
+    pub fn take_gain_reduction(&self) -> f32 {
+        f32::from_bits(
+            self.minimum_reduction_gain
+                .swap(1.0_f32.to_bits(), Ordering::AcqRel),
+        )
     }
     /// Clears detector and gain history without changing parameters.
     pub fn reset(&self) {
@@ -2345,6 +2383,8 @@ impl NoiseGate {
         self.gain.store(0, Ordering::Relaxed);
         self.open.store(false, Ordering::Relaxed);
         self.hold_remaining.store(0, Ordering::Relaxed);
+        self.minimum_reduction_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
     }
 }
 

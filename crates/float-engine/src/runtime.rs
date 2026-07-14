@@ -9,8 +9,8 @@ use thiserror::Error;
 use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
 use crate::{
-    CompiledGraph, DeadlineWorkerPool, PluginHealthSnapshot, RtCallback, TransportControl,
-    WorkerPoolConfig,
+    CompiledGraph, DeadlineWorkerPool, GainReductionSnapshot, MasterMeterSnapshot,
+    MasterSpectrumSnapshot, PluginHealthSnapshot, RtCallback, TransportControl, WorkerPoolConfig,
 };
 use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
 
@@ -134,6 +134,18 @@ impl GraphRuntime {
 
     fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
         self.current.get().take_track_meters()
+    }
+
+    fn master_meter(&self) -> MasterMeterSnapshot {
+        self.current.get().master_meter()
+    }
+
+    fn master_spectrum(&self) -> MasterSpectrumSnapshot {
+        self.current.get().master_spectrum()
+    }
+
+    fn take_gain_reduction_meters(&self) -> Vec<GainReductionSnapshot> {
+        self.current.get().take_gain_reduction_meters()
     }
 
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -330,6 +342,21 @@ impl PlaybackRuntime {
         self.graph.take_track_meters()
     }
 
+    /// Returns Service-side LUFS and true-peak analysis for the master output.
+    pub fn master_meter(&self) -> MasterMeterSnapshot {
+        self.graph.master_meter()
+    }
+
+    /// Returns the latest Service-side master FFT spectrum.
+    pub fn master_spectrum(&self) -> MasterSpectrumSnapshot {
+        self.graph.master_spectrum()
+    }
+
+    /// Drains peak gain reduction for built-in dynamics instances.
+    pub fn take_gain_reduction_meters(&self) -> Vec<GainReductionSnapshot> {
+        self.graph.take_gain_reduction_meters()
+    }
+
     /// Kills one sandbox child process for crash-containment regression tests.
     #[doc(hidden)]
     pub fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -432,6 +459,8 @@ impl RtProcessor {
                 });
                 if !rendered_by_workers {
                     active.render_block(position, chunk_output, &mut self.events);
+                } else {
+                    active.capture_master_output(chunk_output);
                 }
 
                 if self.transport.metronome_enabled() {

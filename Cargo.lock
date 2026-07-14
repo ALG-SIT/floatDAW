@@ -1344,6 +1344,7 @@ dependencies = [
  "float-plugin-sandbox",
  "hound",
  "midir",
+ "realfft",
  "rtrb",
  "serde",
  "tempfile",

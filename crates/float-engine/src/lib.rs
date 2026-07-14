@@ -6,6 +6,7 @@
 mod backend;
 mod event;
 mod graph;
+mod metering;
 mod recording;
 mod runtime;
 mod service;
@@ -17,6 +18,7 @@ pub use backend::*;
 pub use event::*;
 pub use float_plugin_sandbox::PluginHealth;
 pub use graph::*;
+pub use metering::*;
 pub use recording::*;
 pub use runtime::*;
 pub use service::*;

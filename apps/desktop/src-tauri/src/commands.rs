@@ -262,6 +262,30 @@ pub async fn query_track_meters(
 }
 
 #[tauri::command]
+pub async fn query_master_meter(
+    state: State<'_, DesktopRuntime>,
+) -> Result<crate::facade::MasterMeterView, String> {
+    state.facade.query_master_meter().map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn query_gain_reduction_meters(
+    state: State<'_, DesktopRuntime>,
+) -> Result<Vec<crate::facade::GainReductionView>, String> {
+    state
+        .facade
+        .query_gain_reduction_meters()
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn query_master_spectrum(
+    state: State<'_, DesktopRuntime>,
+) -> Result<crate::facade::MasterSpectrumView, String> {
+    state.facade.query_master_spectrum().map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn transport_control(
     state: State<'_, DesktopRuntime>,
     action: TransportAction,

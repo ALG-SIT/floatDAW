@@ -21,6 +21,7 @@ float-plugin = { path = "../float-plugin" }
 float-plugin-sandbox = { path = "../float-plugin-sandbox" }
 hound.workspace = true
 midir.workspace = true
+realfft.workspace = true
 rtrb.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
