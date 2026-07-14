@@ -363,4 +363,11 @@ export const de: Record<MessageKey, string> = {
   "automation.paramSelect": "Parameter auswählen...",
   "automation.noParams": "Keine Parameter verfügbar",
   "automation.clearConfirm": "Sind Sie sicher, dass Sie alle Automationspunkte auf dieser Spur löschen möchten?",
+  "browser.previewTitle": "Vorschau-Wiedergabe",
+  "browser.previewAdd": "Datei hinzufügen",
+  "browser.previewClear": "Alle löschen",
+  "browser.previewPlay": "Wiedergeben",
+  "browser.previewStop": "Stoppen",
+  "browser.previewNoSelection": "Keine Datei ausgewählt",
+  "browser.previewNoFiles": "Keine Dateien in der Vorschauliste. Fügen Sie Dateien hinzu, um sie anzuhören.",
 };

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import {
   compatibleTrack,
@@ -57,6 +58,7 @@ interface Props {
   loopEnd: number;
   expandedTrackIds: Set<string>;
   parameterMetadata: ParameterMetadata[];
+  onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
@@ -159,6 +161,27 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   const projectEnd = Math.max(sampleRate, projectEndSample(tracks));
+
+  const pendingDropLocation = useRef<{ trackId: string | null; sample: number } | null>(null);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
+      const dropLoc = pendingDropLocation.current;
+      if (!dropLoc) return;
+      pendingDropLocation.current = null;
+      const { trackId, sample } = dropLoc;
+      const paths = event.payload.paths;
+      if (paths && paths.length > 0 && props.onDroppedFiles) {
+        props.onDroppedFiles(paths, trackId, sample);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [props.onDroppedFiles]);
 
   const buildViewport = useCallback((): Viewport | null => {
     const canvas = glRef.current;
@@ -834,6 +857,25 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
       onWheel={onWheel} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      onDragOver={(e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        const rect = containerRef.current!.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const targetLayout = trackLayouts.find((l) => y >= l.top && y < l.top + l.height);
+        const trackId = targetLayout ? targetLayout.trackId : null;
+        const vp = buildViewport();
+        let sample = 0;
+        if (vp) {
+          const calculated = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
+          sample = quantize(calculated);
+        }
+        pendingDropLocation.current = { trackId, sample };
+      }}
       onContextMenu={(event) => {
         event.preventDefault();
         const p = pointerPosition(event as unknown as React.PointerEvent);

@@ -199,3 +199,18 @@ commands.allow = ["set_app_settings"]
 identifier = "allow-output-devices"
 description = "Allows the main editor to enumerate audio output devices."
 commands.allow = ["output_devices"]
+
+[[permission]]
+identifier = "allow-import-media-to-track"
+description = "Allows importing media directly onto an existing track."
+commands.allow = ["import_media_to_track"]
+
+[[permission]]
+identifier = "allow-import-media-new-track"
+description = "Allows importing media onto a new track at a specified position."
+commands.allow = ["import_media_new_track"]
+
+[[permission]]
+identifier = "allow-pick-audio-file"
+description = "Allows selecting an audio file from a native file dialog for preview."
+commands.allow = ["pick_audio_file"]

@@ -363,4 +363,11 @@ export const ja: Record<MessageKey, string> = {
   "automation.paramSelect": "パラメータ選択...",
   "automation.noParams": "利用可能なパラメータがありません",
   "automation.clearConfirm": "このレーンのすべてのオートメーションポイントをクリアしてもよろしいですか？",
+  "browser.previewTitle": "試聴再生",
+  "browser.previewAdd": "ファイル追加",
+  "browser.previewClear": "すべてクリア",
+  "browser.previewPlay": "再生",
+  "browser.previewStop": "停止",
+  "browser.previewNoSelection": "ファイルが選択されていません",
+  "browser.previewNoFiles": "試聴リストにファイルがありません。ファイルを追加してください。",
 };

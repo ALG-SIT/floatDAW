@@ -101,6 +101,9 @@ pub fn run() {
             commands::reinstantiate_plugins,
             commands::subscribe_events,
             commands::import_media,
+            commands::pick_audio_file,
+            commands::import_media_to_track,
+            commands::import_media_new_track,
             commands::save_project,
             commands::resolve_missing_media,
             commands::relink_missing_media,
@@ -167,7 +170,9 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
         "desktop startup must not run on the main thread"
     );
 
-    let project_dir = select_project_dir(&app)?;
+    let selected = select_project_dir(&app)?;
+    let project_dir = selected.path;
+    let force_new = selected.force_new;
 
     // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
     let (session_guard, session_state) =
@@ -175,11 +180,15 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
     let mut session_guard = Some(session_guard);
 
     let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
-        if session_state == float_persist::SessionState::PreviousUnclean {
+        if !force_new && session_state == float_persist::SessionState::PreviousUnclean {
             propose_autosave_recovery(&app, &project_dir)?;
         }
 
-        let (plan, load_notice) = approve_load_plan(&app, &project_dir)?;
+        let (plan, load_notice) = if force_new {
+            (ProjectOpenPlan::CreateNew, None)
+        } else {
+            approve_load_plan(&app, &project_dir)?
+        };
         let app_version = app.package_info().version.to_string();
         let (service, rt, decision) =
             open_project_service_from_plan(&project_dir, &app_version, plan)?;
@@ -372,25 +381,45 @@ fn spawn_autosave_timer(facade: DesktopFacade) {
         .expect("failed to spawn autosave timer");
 }
 
+struct SelectedProject {
+    path: PathBuf,
+    force_new: bool,
+}
+
 fn select_project_dir<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--project" {
-            return args
-                .next()
-                .map(PathBuf::from)
-                .ok_or_else(|| "--project requires a path".into());
+) -> Result<SelectedProject, Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let force_new = args.iter().any(|arg| arg == "--new-project");
+
+    let mut project_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--project" && i + 1 < args.len() {
+            project_path = Some(PathBuf::from(&args[i + 1]));
+            break;
         }
+        i += 1;
     }
-    app.dialog()
+
+    if let Some(path) = project_path {
+        return Ok(SelectedProject { path, force_new });
+    }
+
+    if force_new {
+        let path = std::env::temp_dir().join(format!("float-daw-{}", uuid::Uuid::new_v4()));
+        return Ok(SelectedProject { path, force_new });
+    }
+
+    let path = app.dialog()
         .file()
         .set_title("Open or create a Float DAW project directory")
         .blocking_pick_folder()
         .ok_or_else(|| -> Box<dyn std::error::Error> { "project selection was cancelled".into() })?
         .into_path()
-        .map_err(Into::into)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+    Ok(SelectedProject { path, force_new })
 }
 
 fn approve_load_plan<R: tauri::Runtime>(

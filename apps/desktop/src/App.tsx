@@ -839,6 +839,65 @@ export default function App() {
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
   const effectCompositionRef = useRef<string | null>(null);
 
+  const [selectedPreviewFile, setSelectedPreviewFile] = useState<string | null>(null);
+  const [recentFiles, setRecentFiles] = useState<string[]>(() => {
+    try {
+      const stored = localStorage.getItem("float-daw-recent-previews");
+      return stored ? JSON.parse(stored) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const addRecentFile = useCallback((path: string) => {
+    setRecentFiles((prev) => {
+      const filtered = prev.filter((p) => p !== path);
+      const next = [path, ...filtered].slice(0, 20);
+      localStorage.setItem("float-daw-recent-previews", JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const clearRecentFiles = useCallback(() => {
+    setRecentFiles([]);
+    localStorage.removeItem("float-daw-recent-previews");
+  }, []);
+
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingPreview, setPlayingPreview] = useState<string | null>(null);
+
+  const playFilePreview = async (path: string) => {
+    try {
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
+      const { convertFileSrc } = await import("@tauri-apps/api/core");
+      const srcUrl = convertFileSrc(path);
+      const audio = new Audio(srcUrl);
+      audioRef.current = audio;
+      setPlayingPreview(path);
+      audio.onended = () => {
+        setPlayingPreview(null);
+      };
+      audio.onerror = () => {
+        setPlayingPreview(null);
+        console.error("Audio playback error");
+      };
+      await audio.play();
+    } catch (e) {
+      console.error("Failed to play preview:", e);
+      setPlayingPreview(null);
+    }
+  };
+
+  const stopPreview = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    setPlayingPreview(null);
+  };
+
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
   }, []);
@@ -877,6 +936,19 @@ export default function App() {
     },
     [refresh],
   );
+
+  const handleDroppedFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
+    await run(async () => {
+      for (const path of paths) {
+        if (trackId) {
+          await invoke("import_media_to_track", { path, trackId, startSample: sample });
+        } else {
+          await invoke("import_media_new_track", { path, startSample: sample });
+        }
+        addRecentFile(path);
+      }
+    });
+  }, [run, addRecentFile]);
 
   const applyBatch = useCallback(
     (batch: Batch) => run(() => invoke("apply_batch", { batch })),
@@ -1394,6 +1466,139 @@ export default function App() {
           <p className="tree-label">{t("browser.quickAccess")}</p>
           <button className="tree-item"><span><strong>{t("browser.recentMedia")}</strong><small>{t("browser.recentMediaDetail")}</small></span></button>
           <button className="tree-item"><span><strong>{t("browser.favorites")}</strong><small>{t("browser.favoritesDetail")}</small></span></button>
+          
+          <p className="tree-label">{t("browser.previewTitle")}</p>
+          <div className="preview-list" style={{ padding: "0 8px 8px 8px" }}>
+            <div style={{ display: "flex", gap: "4px", marginBottom: "8px" }}>
+              <button 
+                className="button-sm" 
+                onClick={async () => {
+                  try {
+                    const selected = await invoke<string | null>("pick_audio_file");
+                    if (selected) {
+                      addRecentFile(selected);
+                      setSelectedPreviewFile(selected);
+                    }
+                  } catch (e) {
+                    console.error("Failed to pick file:", e);
+                  }
+                }}
+                style={{ flex: 1, padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "4px", color: "#fff" }}
+              >
+                ＋ {t("browser.previewAdd")}
+              </button>
+              {recentFiles.length > 0 && (
+                <button 
+                  className="button-sm" 
+                  onClick={clearRecentFiles}
+                  style={{ padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "transparent", border: "none", color: "#888" }}
+                >
+                  {t("browser.previewClear")}
+                </button>
+              )}
+            </div>
+            
+            {recentFiles.length === 0 ? (
+              <p style={{ fontSize: "11px", color: "#888", margin: "8px 0" }}>{t("browser.previewNoFiles")}</p>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxHeight: "150px", overflowY: "auto" }}>
+                {recentFiles.map((file) => {
+                  const parts = file.split(/[/\\]/);
+                  const name = parts[parts.length - 1];
+                  const isSelected = selectedPreviewFile === file;
+                  const isPlaying = playingPreview === file;
+                  return (
+                    <div 
+                      key={file} 
+                      onClick={() => setSelectedPreviewFile(file)}
+                      style={{ 
+                        display: "flex", 
+                        alignItems: "center", 
+                        justifyContent: "space-between", 
+                        padding: "6px 8px", 
+                        borderRadius: "4px",
+                        background: isSelected ? "rgba(255, 255, 255, 0.08)" : "transparent",
+                        cursor: "pointer",
+                        fontSize: "12px"
+                      }}
+                    >
+                      <span title={file} style={{ 
+                        whiteSpace: "nowrap", 
+                        overflow: "hidden", 
+                        textOverflow: "ellipsis", 
+                        marginRight: "8px",
+                        fontWeight: isSelected ? "bold" : "normal",
+                        flex: 1
+                      }}>
+                        {name}
+                      </span>
+                      <div style={{ display: "flex", gap: "4px", flexShrink: 0, alignItems: "center" }}>
+                        {isPlaying ? (
+                          <button 
+                            onClick={(e) => { e.stopPropagation(); stopPreview(); }} 
+                            style={{ background: "#ff4444", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
+                          >
+                            ■
+                          </button>
+                        ) : (
+                          <button 
+                            onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }} 
+                            style={{ background: "rgba(255,255,255,0.15)", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
+                          >
+                            ▶
+                          </button>
+                        )}
+                        <button 
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isSelected) setSelectedPreviewFile(null);
+                            if (isPlaying) stopPreview();
+                            setRecentFiles(prev => {
+                              const next = prev.filter(p => p !== file);
+                              localStorage.setItem("float-daw-recent-previews", JSON.stringify(next));
+                              return next;
+                            });
+                          }} 
+                          style={{ background: "transparent", border: "none", color: "#888", padding: "2px 4px", cursor: "pointer", fontSize: "10px" }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            
+            {selectedPreviewFile && (
+              <div style={{ 
+                marginTop: "12px", 
+                padding: "8px", 
+                borderRadius: "4px", 
+                background: "rgba(255,255,255,0.05)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "6px"
+              }}>
+                <button 
+                  disabled={ui.busy}
+                  onClick={() => {
+                    void run(async () => {
+                      const playhead = transport?.position_sample ?? 0;
+                      if (selectedTrackId) {
+                        await invoke("import_media_to_track", { path: selectedPreviewFile, trackId: selectedTrackId, startSample: playhead });
+                      } else {
+                        await invoke("import_media_new_track", { path: selectedPreviewFile, startSample: playhead });
+                      }
+                    });
+                  }}
+                  style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "#ff9900", border: "none", color: "#000", fontWeight: "bold", borderRadius: "3px" }}
+                >
+                  Import to Track
+                </button>
+              </div>
+            )}
+          </div>
         </div>
         <button className="import-drop" disabled={ui.busy} onClick={() => void run(() => invoke("import_media"))}>
           <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
@@ -1737,6 +1942,7 @@ export default function App() {
               revision={ui.project.revision}
               expandedTrackIds={expandedTrackIds}
               parameterMetadata={parameterMetadata}
+              onDroppedFiles={handleDroppedFiles}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               selectedClipIds={selectedClipIds}

@@ -141,6 +141,49 @@ pub async fn import_media(
 }
 
 #[tauri::command]
+pub async fn pick_audio_file(
+    app: tauri::AppHandle,
+) -> Result<Option<String>, String> {
+    let selected = app
+        .dialog()
+        .file()
+        .add_filter("WAV audio", &["wav", "wave"])
+        .blocking_pick_file();
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let path = selected.into_path().map_err(error_string)?;
+    Ok(path.to_str().map(|s| s.to_owned()))
+}
+
+#[tauri::command]
+pub async fn import_media_to_track(
+    state: State<'_, DesktopRuntime>,
+    path: String,
+    track_id: TrackId,
+    start_sample: i64,
+) -> Result<CommitView, String> {
+    let path = std::path::PathBuf::from(path);
+    state
+        .facade
+        .import_media_to_track(&path, track_id, start_sample)
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn import_media_new_track(
+    state: State<'_, DesktopRuntime>,
+    path: String,
+    start_sample: i64,
+) -> Result<CommitView, String> {
+    let path = std::path::PathBuf::from(path);
+    state
+        .facade
+        .import_media_new_track(&path, start_sample)
+        .map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
 }

@@ -361,6 +361,13 @@ export const en = {
   "automation.paramSelect": "Select Parameter...",
   "automation.noParams": "No parameters available",
   "automation.clearConfirm": "Are you sure you want to clear all automation points on this lane?",
+  "browser.previewTitle": "Preview Playback",
+  "browser.previewAdd": "Add File",
+  "browser.previewClear": "Clear All",
+  "browser.previewPlay": "Play",
+  "browser.previewStop": "Stop",
+  "browser.previewNoSelection": "No file selected",
+  "browser.previewNoFiles": "No files in preview list. Add files to preview them.",
 } as const;
 
 export type MessageKey = keyof typeof en;

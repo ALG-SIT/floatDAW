@@ -900,6 +900,111 @@ impl DesktopFacade {
         Ok(CommitView::from(result))
     }
 
+    /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
+    pub fn import_media_to_track(
+        &self,
+        source: &Path,
+        track_id: TrackId,
+        start_sample: i64,
+    ) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let media_id = MediaId::from_uuid(Uuid::new_v4());
+        let clip_id = ClipId::from_uuid(Uuid::new_v4());
+        let importer =
+            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
+        let imported = importer.import_wav(source, media_id)?;
+        let frames =
+            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        let track_name = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Imported audio")
+            .to_owned();
+        let batch = Batch::new(
+            format!("Import {track_name}"),
+            vec![
+                Command::AddMediaAsset(AddMediaAsset {
+                    asset: imported.asset().clone(),
+                }),
+                Command::AddClip(AddClip {
+                    track: track_id,
+                    clip: clip_id,
+                    placement: ClipPlacement::Absolute {
+                        start: SampleTime::new(start_sample)?,
+                    },
+                    extent: ClipExtent::Samples { len: frames },
+                    content: ClipContent::Audio(AudioClipContent::new(
+                        media_id,
+                        SampleTime::ZERO,
+                        frames,
+                        StretchMode::None,
+                    )?),
+                }),
+            ],
+        );
+        let result = self.service.apply_imported_media(
+            imported,
+            batch,
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
+    pub fn import_media_new_track(
+        &self,
+        source: &Path,
+        start_sample: i64,
+    ) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let media_id = MediaId::from_uuid(Uuid::new_v4());
+        let track_id = TrackId::from_uuid(Uuid::new_v4());
+        let clip_id = ClipId::from_uuid(Uuid::new_v4());
+        let importer =
+            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
+        let imported = importer.import_wav(source, media_id)?;
+        let frames =
+            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        let track_name = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Imported audio")
+            .to_owned();
+        let batch = Batch::new(
+            format!("Import {track_name}"),
+            vec![
+                Command::AddMediaAsset(AddMediaAsset {
+                    asset: imported.asset().clone(),
+                }),
+                Command::AddTrack(AddTrack {
+                    id: track_id,
+                    kind: TrackKind::Audio,
+                    name: track_name.clone(),
+                }),
+                Command::AddClip(AddClip {
+                    track: track_id,
+                    clip: clip_id,
+                    placement: ClipPlacement::Absolute {
+                        start: SampleTime::new(start_sample)?,
+                    },
+                    extent: ClipExtent::Samples { len: frames },
+                    content: ClipContent::Audio(AudioClipContent::new(
+                        media_id,
+                        SampleTime::ZERO,
+                        frames,
+                        StretchMode::None,
+                    )?),
+                }),
+            ],
+        );
+        let result = self.service.apply_imported_media(
+            imported,
+            batch,
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
+
     /// Renders selected audio clips without track processing and replaces them in one history step.
     pub fn consolidate_clips(&self, clip_ids: Vec<ClipId>) -> Result<CommitView, DesktopError> {
         if clip_ids.is_empty() {

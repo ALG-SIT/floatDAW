@@ -49,6 +49,9 @@
     "allow-set-app-settings",
     "dialog:allow-save",
     "dialog:allow-open",
-    "allow-output-devices"
+    "allow-output-devices",
+    "allow-import-media-to-track",
+    "allow-import-media-new-track",
+    "allow-pick-audio-file"
   ]
 }

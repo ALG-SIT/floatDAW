@@ -363,4 +363,11 @@ export const ko: Record<MessageKey, string> = {
   "automation.paramSelect": "매개변수 선택...",
   "automation.noParams": "사용 가능한 매개변수 없음",
   "automation.clearConfirm": "이 레인의 모든 자동화 포인트를 지우시겠습니까?",
+  "browser.previewTitle": "미리듣기 재생",
+  "browser.previewAdd": "파일 추가",
+  "browser.previewClear": "모두 지우기",
+  "browser.previewPlay": "재생",
+  "browser.previewStop": "정지",
+  "browser.previewNoSelection": "선택된 파일 없음",
+  "browser.previewNoFiles": "미리듣기 목록에 파일이 없습니다. 파일을 추가하십시오.",
 };
