@@ -85,3 +85,30 @@ D&Dインポート) を補う。
 - 語彙拡張2件が旧プロジェクトの後方互換ロードを保証。
 - Fable が `docs/reports/0067_0072_phase6_5_batch_summary.md` を統合作成し、
   maluyuu 実機確認チェックリストを付す。
+
+## 実行メモ (2026-07-14, Fable 追記)
+
+### 進捗
+- **0067 完了・コミット `06e9916`**: gain/pan automation + curve。fmt/clippy -D warnings/
+  全 cargo test 独立再検証で緑。persist schema 4→5、MCP 8→9。
+- **0069 完了・コミット `a0ec071`**: 等パワー auto-crossfade (SetCrossfade)。独立再検証緑。
+  MCP 9→10。
+- 残: 0068 (MIDI CC/PB)・0070 (拍子)・0071 (メーター)・0072 (D&D import)。
+
+### 重要: Antigravity (`agy --print`) が本タスクで機能せず
+- 0072 を `agy --print` (および `--add-dir <repo>` 付き) で2回投入したが、いずれも
+  リポジトリ/タスクファイルを読まず「何をしますか?」と探索だけで停止し**無成果**。
+  既定ワークスペースが `~/.gemini/antigravity-cli/scratch` になり、指示書を read で
+  開いて実装する多段自律を完遂しなかった (memory の不安定性評価と一致、今回は完全無成果)。
+- **方針変更**: UI/量産タスク (0071 UI, 0072) も当面 **Codex に委任**するか **Fable が
+  直接実装**する。Antigravity 前提のバッチ配分は保留。Codex 枠の消費が増える点に留意。
+- 再挑戦する場合は agy の正しい起動法 (project 指定/対話継続) の確立が先。今回は
+  進捗優先で Codex/Fable に寄せる。
+
+### 次アクション (0067/0069 マージ後の状態で有効)
+1. 0068 core+engine (Codex, MidiClipContent に events 追加, 新コマンド群, schema/MCP)。
+   → 続けて 0068 UI (PianoRoll の CC/PB レーン)。
+2. 0070 拍子マップ (Codex core + UI)。
+3. 0071 メーター (engine tap + UI)。
+4. 0072 D&D import (Codex または Fable、agy 不可のため)。
+各完了時に Fable が fmt/clippy/test + tsc/vitest を独立再検証しコミット。
