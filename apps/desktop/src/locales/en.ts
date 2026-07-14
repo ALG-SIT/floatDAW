@@ -229,6 +229,11 @@ export const en = {
   "piano.zoomH": "Zoom H:",
   "piano.zoomV": "Zoom V:",
   "piano.selectedCount": "({count} selected)",
+  "piano.laneType": "Lane Type",
+  "piano.pitchBend": "Pitch Bend",
+  "piano.controlChange": "Control Change",
+  "piano.channelPressure": "Channel Pressure",
+  "piano.ccNumber": "CC Number",
 
   // Clip Inspector
   "clip.title": "Clip",

@@ -231,6 +231,11 @@ export const de: Record<MessageKey, string> = {
   "piano.zoomH": "Zoom H:",
   "piano.zoomV": "Zoom V:",
   "piano.selectedCount": "({count} ausgewählt)",
+  "piano.laneType": "Spurtyp",
+  "piano.pitchBend": "Pitch-Bend",
+  "piano.controlChange": "Control-Change",
+  "piano.channelPressure": "Kanal-Pressure",
+  "piano.ccNumber": "CC-Nummer",
 
   // Clip Inspector
   "clip.title": "Clip",

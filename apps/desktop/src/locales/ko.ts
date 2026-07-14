@@ -231,6 +231,11 @@ export const ko: Record<MessageKey, string> = {
   "piano.zoomH": "수평 줌:",
   "piano.zoomV": "수직 줌:",
   "piano.selectedCount": "({count}개 선택됨)",
+  "piano.laneType": "레인 유형",
+  "piano.pitchBend": "피치 벤드",
+  "piano.controlChange": "컨트롤 체인지",
+  "piano.channelPressure": "채널 프레셔",
+  "piano.ccNumber": "CC 번호",
 
   // Clip Inspector
   "clip.title": "클립",

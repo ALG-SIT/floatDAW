@@ -6,6 +6,8 @@ import {
   yToKey,
   getSnapTicks,
   snapTick,
+  midiValueToY,
+  yToMidiValue,
   isNoteSelected,
   getNotesInRubberband,
   isBlackKey,
@@ -112,6 +114,28 @@ describe("PianoRoll Coordinates and Helpers", () => {
       expect(isBlackKey(64)).toBe(false); // E
       expect(isBlackKey(65)).toBe(false); // F
       expect(isBlackKey(66)).toBe(true); // F#
+    });
+  });
+
+  describe("MIDI Value to Y and Y to MIDI Value conversions", () => {
+    it("converts pitch bend values correctly", () => {
+      const height = 120;
+      expect(midiValueToY(0, "pitch_bend", height)).toBe(height);
+      expect(midiValueToY(16383, "pitch_bend", height)).toBe(0);
+      expect(midiValueToY(8192, "pitch_bend", height)).toBeCloseTo(height / 2, 0);
+
+      expect(yToMidiValue(height, "pitch_bend", height)).toBe(0);
+      expect(yToMidiValue(0, "pitch_bend", height)).toBe(16383);
+      expect(yToMidiValue(height / 2, "pitch_bend", height)).toBe(8192);
+    });
+
+    it("converts CC/Pressure values correctly", () => {
+      const height = 100;
+      expect(midiValueToY(0, "control_change", height)).toBe(height);
+      expect(midiValueToY(127, "control_change", height)).toBe(0);
+
+      expect(yToMidiValue(height, "control_change", height)).toBe(0);
+      expect(yToMidiValue(0, "control_change", height)).toBe(127);
     });
   });
 });

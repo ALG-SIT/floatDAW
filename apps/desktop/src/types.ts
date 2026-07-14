@@ -87,8 +87,19 @@ export interface MidiNote {
   velocity: number;
 }
 
+export interface MidiEvent {
+  at: number;
+  kind: MidiEventKind;
+}
+
+export type MidiEventKind =
+  | { kind: "pitch_bend"; value: number }
+  | { kind: "control_change"; controller: number; value: number }
+  | { kind: "channel_pressure"; value: number };
+
 export interface MidiClipContent {
   notes: MidiNote[];
+  events?: MidiEvent[];
   local_start: number;
   local_len: number;
 }
@@ -632,6 +643,22 @@ export type Command =
   | {
       kind: "remove_send";
       payload: { source: string; destination: string };
+    }
+  | {
+      kind: "add_midi_events";
+      payload: { clip: string; events: MidiEvent[] };
+    }
+  | {
+      kind: "delete_midi_events";
+      payload: { clip: string; indices: number[] };
+    }
+  | {
+      kind: "move_midi_events";
+      payload: { clip: string; indices: number[]; delta_ticks: number };
+    }
+  | {
+      kind: "set_midi_event_value";
+      payload: { clip: string; index: number; value: number };
     };
 
 export type DurationValue =

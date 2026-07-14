@@ -231,6 +231,11 @@ export const ja: Record<MessageKey, string> = {
   "piano.zoomH": "水平ズーム:",
   "piano.zoomV": "垂直ズーム:",
   "piano.selectedCount": "({count} 選択中)",
+  "piano.laneType": "レーン種別",
+  "piano.pitchBend": "ピッチベンド",
+  "piano.controlChange": "コントロールチェンジ",
+  "piano.channelPressure": "チャンネルプレッシャー",
+  "piano.ccNumber": "CC番号",
 
   // Clip Inspector
   "clip.title": "クリップ",

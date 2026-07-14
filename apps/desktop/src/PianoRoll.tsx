@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
-import type { Batch, ClipDetail, MidiNote, TempoChange, Command } from "./types";
+import type { Batch, ClipDetail, MidiNote, TempoChange, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
 import { sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
@@ -62,6 +62,17 @@ export function snapTick(tick: number, snapMode: SnapMode, useSnap: boolean): nu
   }
   const interval = getSnapTicks(snapMode);
   return Math.max(0, Math.round(tick / interval) * interval);
+}
+
+export function midiValueToY(value: number, laneType: "pitch_bend" | "control_change" | "channel_pressure", height: number): number {
+  const maxVal = laneType === "pitch_bend" ? 16383 : 127;
+  return height - (value / maxVal) * height;
+}
+
+export function yToMidiValue(y: number, laneType: "pitch_bend" | "control_change" | "channel_pressure", height: number): number {
+  const maxVal = laneType === "pitch_bend" ? 16383 : 127;
+  const val = Math.round((1 - y / height) * maxVal);
+  return Math.max(0, Math.min(maxVal, val));
 }
 
 export function isNoteSelected(note: MidiNote, selectedNotes: MidiNote[]): boolean {
@@ -154,7 +165,7 @@ export function PianoRoll({
   const [followPlayhead, setFollowPlayhead] = useState(true);
 
   // Mouse editing states
-  const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity">("idle");
+  const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity" | "cc_move">("idle");
   const [dragStartTick, setDragStartTick] = useState(0);
   const [dragStartKey, setDragStartKey] = useState(0);
   const [dragCurrentTick, setDragCurrentTick] = useState(0);
@@ -164,6 +175,13 @@ export function PianoRoll({
   // Velocity lane drag state
   const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
 
+  // CC/PB Lane states
+  const [laneType, setLaneType] = useState<"pitch_bend" | "control_change" | "channel_pressure">("pitch_bend");
+  const [ccNumber, setCcNumber] = useState<number>(1);
+  const [selectedEventIndices, setSelectedEventIndices] = useState<number[]>([]);
+  const [draggedEvents, setDraggedEvents] = useState<{ [index: number]: { at: number; value: number } } | null>(null);
+  const [ccDragStartIndex, setCcDragStartIndex] = useState<number | null>(null);
+
   // Rubberband selection coordinates
   const [rubberbandStart, setRubberbandStart] = useState<{ x: number; y: number } | null>(null);
   const [rubberbandCurrent, setRubberbandCurrent] = useState<{ x: number; y: number } | null>(null);
@@ -171,6 +189,7 @@ export function PianoRoll({
   // Ref for scroll container
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const velocityContainerRef = useRef<HTMLDivElement>(null);
+  const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
 
   // Total ticks to render (clip length or max note end, at least 4 bars)
   const totalTicks = useMemo(() => {
@@ -180,10 +199,85 @@ export function PianoRoll({
 
   // Sync horizontal scrolling of velocity lane with the grid
   const handleScroll = useCallback(() => {
-    if (scrollContainerRef.current && velocityContainerRef.current) {
-      velocityContainerRef.current.scrollLeft = scrollContainerRef.current.scrollLeft;
+    if (scrollContainerRef.current) {
+      const scrollLeft = scrollContainerRef.current.scrollLeft;
+      if (velocityContainerRef.current) {
+        velocityContainerRef.current.scrollLeft = scrollLeft;
+      }
+      if (ccTimelineContainerRef.current) {
+        ccTimelineContainerRef.current.scrollLeft = scrollLeft;
+      }
     }
   }, []);
+
+  const handleCcScroll = useCallback(() => {
+    if (ccTimelineContainerRef.current) {
+      const scrollLeft = ccTimelineContainerRef.current.scrollLeft;
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollLeft = scrollLeft;
+      }
+      if (velocityContainerRef.current) {
+        velocityContainerRef.current.scrollLeft = scrollLeft;
+      }
+    }
+  }, []);
+
+  const activeEvents = useMemo(() => {
+    const allEvents = midiContent?.events ?? [];
+    return allEvents
+      .map((ev, index) => ({ ev, index }))
+      .filter(({ ev }) => {
+        if (laneType === "pitch_bend") {
+          return ev.kind.kind === "pitch_bend";
+        } else if (laneType === "control_change") {
+          return ev.kind.kind === "control_change" && ev.kind.controller === ccNumber;
+        } else if (laneType === "channel_pressure") {
+          return ev.kind.kind === "channel_pressure";
+        }
+        return false;
+      });
+  }, [midiContent?.events, laneType, ccNumber]);
+
+  const getEventValue = useCallback((kind: any): number => {
+    if (kind.kind === "pitch_bend") return kind.value;
+    return kind.value;
+  }, []);
+
+  const ccLaneHeight = 120;
+
+  const eventToY = useCallback((value: number): number => {
+    return midiValueToY(value, laneType, ccLaneHeight);
+  }, [laneType]);
+
+  const yToEventValue = useCallback((y: number): number => {
+    return yToMidiValue(y, laneType, ccLaneHeight);
+  }, [laneType]);
+
+  const findEventAt = useCallback((x: number, y: number): number | null => {
+    const clickTick = xToTick(x, zoomX);
+    const clickVal = yToEventValue(y);
+
+    const thresholdPx = 8;
+
+    let closestIndex: number | null = null;
+    let minDistance = Infinity;
+
+    activeEvents.forEach(({ ev, index }) => {
+      const val = getEventValue(ev.kind);
+      const distTick = Math.abs(ev.at - clickTick);
+      const distPx = Math.sqrt(
+        Math.pow(tickToX(distTick, zoomX), 2) +
+        Math.pow(eventToY(val) - y, 2)
+      );
+
+      if (distPx < thresholdPx * 2 && distPx < minDistance) {
+        minDistance = distPx;
+        closestIndex = index;
+      }
+    });
+
+    return closestIndex;
+  }, [activeEvents, zoomX, yToEventValue, eventToY, getEventValue]);
 
   // Compute playhead position in ticks
   const playheadTick = useMemo(() => {
@@ -249,6 +343,17 @@ export function PianoRoll({
             ],
           });
           setSelectedNotes([]);
+        } else if (selectedEventIndices.length > 0) {
+          onApplyBatch({
+            label: "Delete MIDI Events",
+            commands: [
+              {
+                kind: "delete_midi_events",
+                payload: { clip: clip.clip_id, indices: selectedEventIndices },
+              },
+            ],
+          });
+          setSelectedEventIndices([]);
         }
       } else if ((e.metaKey || e.ctrlKey) && e.key === "d") {
         e.preventDefault();
@@ -320,7 +425,7 @@ export function PianoRoll({
         }
       }
     },
-    [selectedNotes, clip.clip_id, busy, midiContent, snapMode, onApplyBatch]
+    [selectedNotes, selectedEventIndices, clip.clip_id, busy, midiContent, snapMode, onApplyBatch]
   );
 
   // Mouse handlers for Note Grid
@@ -620,6 +725,151 @@ export function PianoRoll({
 
     // If there is a selection, we also want to visually preview the change if possible
     // (for simplicity, we just store the current drag velocity and render it)
+  };
+
+  // CC/PB Lane Mouse Event Handlers
+  const handleCcMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const y = e.clientY - rect.top;
+
+    const clickedIndex = findEventAt(x, y);
+
+    if (clickedIndex !== null) {
+      setEditMode("cc_move");
+      setCcDragStartIndex(clickedIndex);
+      setSelectedEventIndices([clickedIndex]);
+      setDragStartTick(xToTick(x, zoomX));
+      const ev = midiContent?.events?.[clickedIndex];
+      if (ev) {
+        setDragStartKey(getEventValue(ev.kind));
+      }
+      setSelectedNotes([]);
+    } else {
+      setSelectedEventIndices([]);
+    }
+  };
+
+  const handleCcMouseMove = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) return;
+    if (editMode !== "cc_move" || ccDragStartIndex === null) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const y = e.clientY - rect.top;
+
+    const useSnap = !e.altKey;
+    const currentTick = snapTick(xToTick(x, zoomX), snapMode, useSnap);
+    const currentValue = yToEventValue(y);
+
+    const origEvent = midiContent?.events?.[ccDragStartIndex];
+    if (origEvent) {
+      setDraggedEvents({
+        [ccDragStartIndex]: {
+          at: Math.max(0, currentTick),
+          value: currentValue,
+        },
+      });
+    }
+  };
+
+  const handleCcMouseUp = (e: MouseEvent<HTMLDivElement>) => {
+    if (editMode === "cc_move" && ccDragStartIndex !== null && draggedEvents?.[ccDragStartIndex]) {
+      const { at: newTick, value: newValue } = draggedEvents[ccDragStartIndex];
+      const origEvent = midiContent?.events?.[ccDragStartIndex];
+
+      if (origEvent) {
+        const deltaTicks = newTick - origEvent.at;
+        const valueChanged = newValue !== getEventValue(origEvent.kind);
+        const tickChanged = deltaTicks !== 0;
+
+        const commands: Command[] = [];
+        if (tickChanged) {
+          commands.push({
+            kind: "move_midi_events",
+            payload: {
+              clip: clip.clip_id,
+              indices: [ccDragStartIndex],
+              delta_ticks: deltaTicks,
+            },
+          });
+        }
+        if (valueChanged) {
+          commands.push({
+            kind: "set_midi_event_value",
+            payload: {
+              clip: clip.clip_id,
+              index: ccDragStartIndex,
+              value: newValue,
+            },
+          });
+        }
+
+        if (commands.length > 0) {
+          onApplyBatch({
+            label: "Edit MIDI Event",
+            commands,
+          });
+        }
+      }
+    }
+    setEditMode("idle");
+    setCcDragStartIndex(null);
+    setDraggedEvents(null);
+  };
+
+  const handleCcDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const y = e.clientY - rect.top;
+
+    const clickedIndex = findEventAt(x, y);
+
+    if (clickedIndex !== null) {
+      onApplyBatch({
+        label: "Delete MIDI Event",
+        commands: [
+          {
+            kind: "delete_midi_events",
+            payload: {
+              clip: clip.clip_id,
+              indices: [clickedIndex],
+            },
+          },
+        ],
+      });
+      setSelectedEventIndices([]);
+    } else {
+      const useSnap = !e.altKey;
+      const at = snapTick(xToTick(x, zoomX), snapMode, useSnap);
+      const value = yToEventValue(y);
+
+      let kind: MidiEventKind;
+      if (laneType === "pitch_bend") {
+        kind = { kind: "pitch_bend", value };
+      } else if (laneType === "control_change") {
+        kind = { kind: "control_change", controller: ccNumber, value };
+      } else {
+        kind = { kind: "channel_pressure", value };
+      }
+
+      const newEvent: MidiEvent = { at, kind };
+
+      onApplyBatch({
+        label: "Add MIDI Event",
+        commands: [
+          {
+            kind: "add_midi_events",
+            payload: {
+              clip: clip.clip_id,
+              events: [newEvent],
+            },
+          },
+        ],
+      });
+    }
   };
 
   // Grid vertical helper lines (Bars and beats)
@@ -1075,6 +1325,192 @@ export function PianoRoll({
                 />
               );
             })}
+          </div>
+        </div>
+      </div>
+
+      {/* 4. CC/PitchBend Lane */}
+      <div className="piano-cc-pb-lane" style={{ display: "flex", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "#1e1e1e" }}>
+        {/* Left selector sidebar */}
+        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "#252525", zIndex: 2 }}>
+          <select
+            value={laneType}
+            onChange={(e) => {
+              setLaneType(e.target.value as any);
+              setSelectedEventIndices([]);
+            }}
+            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "#111", color: "#fff", border: "1px solid #444" }}
+            title={t("piano.laneType")}
+          >
+            <option value="pitch_bend">{t("piano.pitchBend")}</option>
+            <option value="control_change">{t("piano.controlChange")}</option>
+            <option value="channel_pressure">{t("piano.channelPressure")}</option>
+          </select>
+
+          {laneType === "control_change" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <span style={{ fontSize: "9px", color: "#aaa" }}>{t("piano.ccNumber")}</span>
+              <input
+                type="number"
+                min={0}
+                max={127}
+                value={ccNumber}
+                onChange={(e) => {
+                  setCcNumber(Math.max(0, Math.min(127, Number(e.target.value))));
+                  setSelectedEventIndices([]);
+                }}
+                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "#111", color: "#fff", border: "1px solid #444" }}
+              />
+            </div>
+          )}
+        </div>
+
+        {/* Right timeline grid area */}
+        <div
+          className="cc-timeline-wrapper"
+          ref={ccTimelineContainerRef}
+          onScroll={handleCcScroll}
+          onMouseDown={handleCcMouseDown}
+          onMouseMove={handleCcMouseMove}
+          onMouseUp={handleCcMouseUp}
+          onMouseLeave={handleCcMouseUp}
+          onDoubleClick={handleCcDoubleClick}
+          style={{
+            overflowX: "auto",
+            overflowY: "hidden",
+            flexGrow: 1,
+            height: "100%",
+            position: "relative",
+          }}
+        >
+          <div
+            className="cc-event-area"
+            style={{
+              width: `${tickToX(totalTicks, zoomX) + 100}px`,
+              height: "100%",
+              position: "relative",
+            }}
+          >
+            {/* Grid vertical lines in CC lane */}
+            <div style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, pointerEvents: "none" }}>
+              {gridLines.map((line, idx) => (
+                <div
+                  key={idx}
+                  className={`grid-v-line ${line.isBar ? "bar-line" : "beat-line"}`}
+                  style={{
+                    left: `${line.x}px`,
+                    position: "absolute",
+                    height: "100%",
+                    borderLeft: line.isBar ? "1px solid rgba(255,255,255,0.15)" : "1px solid rgba(255,255,255,0.05)",
+                  }}
+                />
+              ))}
+            </div>
+
+            {/* PitchBend Center Line Reference */}
+            {laneType === "pitch_bend" && (
+              <div
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  top: `${eventToY(8192)}px`,
+                  height: "1px",
+                  borderTop: "1px dashed rgba(255,255,255,0.25)",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
+
+            {/* SVG Overlay to render connections */}
+            <svg
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                height: `${ccLaneHeight}px`,
+                pointerEvents: "none",
+              }}
+            >
+              {/* Draw connections as staircase/hold lines */}
+              {(() => {
+                const sorted = [...activeEvents].sort((a, b) => a.ev.at - b.ev.at);
+                if (sorted.length === 0) return null;
+
+                const startX = tickToX(sorted[0].ev.at, zoomX);
+                const startVal = draggedEvents?.[sorted[0].index]
+                  ? draggedEvents[sorted[0].index].value
+                  : getEventValue(sorted[0].ev.kind);
+                const startY = eventToY(startVal);
+
+                let pathData = `M 0 ${startY} L ${startX} ${startY}`;
+
+                for (let i = 0; i < sorted.length; i++) {
+                  const curr = sorted[i];
+                  const currX = tickToX(curr.ev.at, zoomX);
+                  const currVal = draggedEvents?.[curr.index]
+                    ? draggedEvents[curr.index].value
+                    : getEventValue(curr.ev.kind);
+                  const currY = eventToY(currVal);
+
+                  const prevVal = i > 0 ? (draggedEvents?.[sorted[i-1].index] ? draggedEvents[sorted[i-1].index].value : getEventValue(sorted[i-1].ev.kind)) : startVal;
+                  const prevY = eventToY(prevVal);
+                  pathData += ` L ${currX} ${prevY} L ${currX} ${currY}`;
+
+                  if (i === sorted.length - 1) {
+                    const endX = tickToX(totalTicks, zoomX);
+                    pathData += ` L ${endX} ${currY}`;
+                  }
+                }
+
+                return (
+                  <path
+                    d={pathData}
+                    fill="none"
+                    stroke="rgba(0, 180, 255, 0.5)"
+                    strokeWidth="1.5"
+                  />
+                );
+              })()}
+            </svg>
+
+            {/* Render events as draggable circles */}
+            {activeEvents.map(({ ev, index }) => {
+              const dragInfo = draggedEvents?.[index];
+              const at = dragInfo ? dragInfo.at : ev.at;
+              const val = dragInfo ? dragInfo.value : getEventValue(ev.kind);
+
+              const cx = tickToX(at, zoomX);
+              const cy = eventToY(val);
+              const isSelected = selectedEventIndices.includes(index);
+
+              return (
+                <div
+                  key={index}
+                  className={`cc-event-node ${isSelected ? "selected" : ""}`}
+                  style={{
+                    position: "absolute",
+                    left: `${cx - 5}px`,
+                    top: `${cy - 5}px`,
+                    width: "10px",
+                    height: "10px",
+                    borderRadius: "50%",
+                    backgroundColor: isSelected ? "#ffaa00" : "#00b4ff",
+                    border: "1.5px solid #fff",
+                    boxShadow: "0 0 4px rgba(0,0,0,0.5)",
+                    cursor: "pointer",
+                    zIndex: 10,
+                  }}
+                  title={`${laneType} at ${at}: ${val}`}
+                />
+              );
+            })}
+
+            {/* Hover values or labels */}
+            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "#888", pointerEvents: "none" }}>
+              {laneType === "pitch_bend" ? "PitchBend (0..16383)" : `CC ${ccNumber} (0..127)`}
+            </div>
           </div>
         </div>
       </div>
