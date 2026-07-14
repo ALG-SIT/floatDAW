@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use float_core::{
-    AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
-    MediaAsset, MediaId, MediaStorageMode, Project, ProjectId, ProjectMeta, SampleTime,
-    StretchMode, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
+    Db, MediaAsset, MediaId, MediaStorageMode, MeterChangeId, MeterMap, Project, ProjectId,
+    ProjectMeta, SampleTime, StretchMode, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use float_engine::{EngineService, ExportConfig, PlaybackMedia};
 use float_media::MediaBuffer;
@@ -302,4 +302,62 @@ fn test_metronome_rendering() {
     // 1st frame is at t = 1/48000. click_val = sin(2 * pi * 1000 * t) = sin(pi/24) = 0.1305.
     assert!(output[2] > 0.0);
     assert!(output[3] > 0.0);
+}
+
+fn render_meter_click_at(sample: u64) -> f32 {
+    let boundary = BeatTick::new(4 * float_core::TICKS_PER_QUARTER).unwrap();
+    let meter_map = MeterMap::constant(TimeSignature::new(4, 4).unwrap())
+        .unwrap()
+        .add_change(
+            MeterChangeId::from_uuid(Uuid::from_u128(70)),
+            boundary,
+            TimeSignature::new(3, 8).unwrap(),
+        )
+        .unwrap();
+    let meta = ProjectMeta::with_meter_map(
+        7,
+        project_id(700),
+        SAMPLE_RATE,
+        float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+        meter_map,
+    )
+    .unwrap();
+    let project = Project::new(
+        meta,
+        Vec::new(),
+        float_core::MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(
+        float_core::CommandBus::new(project),
+        PlaybackMedia::new(),
+        128,
+    )
+    .unwrap();
+    service.transport().set_metronome_enabled(true);
+    service.transport().set_metronome_volume(1.0);
+    service.transport().seek(sample);
+    service.transport().play();
+    let mut processor = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 8];
+    assert_no_alloc::assert_no_alloc(|| processor.process(&mut output));
+    drop(processor);
+    service.shutdown().unwrap();
+    output[2]
+}
+
+#[test]
+fn metronome_beat_and_bar_grid_switches_at_meter_change_without_rt_allocations() {
+    // At 120 BPM / 48 kHz, the 4/4 change anchor is sample 96_000. The new 3/8
+    // beat is 12_000 samples and its bar is 36_000 samples.
+    let change_accent = render_meter_click_at(96_000);
+    let new_eighth_note_beat = render_meter_click_at(108_000);
+    let between_new_beats = render_meter_click_at(114_000);
+    let next_three_eight_bar = render_meter_click_at(132_000);
+
+    assert!(change_accent > 0.0);
+    assert!(new_eighth_note_beat > 0.0);
+    assert_eq!(between_new_beats, 0.0);
+    assert!(next_three_eight_bar > new_eighth_note_beat);
 }

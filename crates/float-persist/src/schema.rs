@@ -2,20 +2,21 @@
 
 use float_core::{
     AutomationLane, Clip, CreativeIntent, Db, EffectInstance, LoopRegion, Marker, MediaAsset,
-    MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision, SendRoute,
-    TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    MeterMap, MixerState, Pan, Project, ProjectError, ProjectId, ProjectMeta, ProjectRevision,
+    SendRoute, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
 const ROUTING_SCHEMA_VERSION: u32 = 3;
 const CYCLE_SCHEMA_VERSION: u32 = 4;
 const AUTOMATION_SCHEMA_VERSION: u32 = 5;
+const MIDI_EXPRESSION_SCHEMA_VERSION: u32 = 6;
 
 fn supported_schema(version: u32) -> bool {
     matches!(
@@ -25,6 +26,7 @@ fn supported_schema(version: u32) -> bool {
             | ROUTING_SCHEMA_VERSION
             | CYCLE_SCHEMA_VERSION
             | AUTOMATION_SCHEMA_VERSION
+            | MIDI_EXPRESSION_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }
@@ -62,7 +64,7 @@ pub struct ProjectEnvelope {
     project_id: ProjectId,
     sample_rate: u32,
     tempo_map: TempoMap,
-    time_signature: TimeSignatureEnvelope,
+    meter_map: MeterMap,
     tracks: Vec<TrackEnvelope>,
     mixer: MixerEnvelope,
     pool: Vec<MediaAsset>,
@@ -97,17 +99,13 @@ impl ProjectEnvelope {
             return Err(SchemaError::EmptyAppVersion);
         }
 
-        let signature = project.meta().time_signature();
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             app_version,
             project_id: project.meta().project_id(),
             sample_rate: project.meta().sample_rate(),
             tempo_map: project.meta().tempo_map().clone(),
-            time_signature: TimeSignatureEnvelope {
-                numerator: signature.numerator(),
-                denominator: signature.denominator(),
-            },
+            meter_map: project.meta().meter_map().clone(),
             tracks: project.tracks().iter().map(TrackEnvelope::from).collect(),
             mixer: MixerEnvelope {
                 master_track: project.mixer().master_track(),
@@ -150,16 +148,12 @@ impl ProjectEnvelope {
             return Err(SchemaError::EmptyAppVersion);
         }
 
-        let time_signature = TimeSignature::new(
-            self.time_signature.numerator,
-            self.time_signature.denominator,
-        )?;
-        let meta = ProjectMeta::new(
+        let meta = ProjectMeta::with_meter_map(
             SCHEMA_VERSION,
             self.project_id,
             self.sample_rate,
             self.tempo_map,
-            time_signature,
+            self.meter_map,
         )?;
         let tracks = self
             .tracks
@@ -314,6 +308,18 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<LoadedProject, SchemaError> {
             serde_json::to_value(TempoMap::constant(sample_rate, bpm).map_err(|error| {
                 serde_json::Error::custom(format!("invalid legacy tempo: {error}"))
             })?)?;
+    }
+    if value.get("meter_map").is_none() {
+        let signature_value = value
+            .get("time_signature")
+            .cloned()
+            .ok_or_else(|| serde_json::Error::custom("legacy project has no time_signature"))?;
+        let signature: TimeSignatureEnvelope = serde_json::from_value(signature_value)?;
+        let signature = TimeSignature::new(signature.numerator, signature.denominator)
+            .map_err(serde_json::Error::custom)?;
+        value["meter_map"] = serde_json::to_value(
+            MeterMap::constant(signature).map_err(serde_json::Error::custom)?,
+        )?;
     }
     serde_json::from_value::<ProjectEnvelope>(value)?.into_loaded()
 }

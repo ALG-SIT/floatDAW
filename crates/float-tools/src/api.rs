@@ -9,9 +9,10 @@ use float_core::{
     Actor, Batch, COMMAND_KINDS, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
     Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
     CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
-    IntentScope, PermissionClass, PermissionLevel, PreferenceAction, Project, ProjectRevision,
-    SetClipGain, SetEffectEnabled, SetEffectParam, SetLoopRegion, SetTrackParam, StructuredDiff,
-    TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind, TrackParam, command_capability,
+    IntentScope, MeterSegment, PermissionClass, PermissionLevel, PreferenceAction, Project,
+    ProjectRevision, SetClipGain, SetEffectEnabled, SetEffectParam, SetLoopRegion, SetTrackParam,
+    StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind, TrackParam,
+    command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary, EmbeddingSummary};
 use float_engine::{
@@ -424,6 +425,7 @@ impl ToolApi {
             revision: snapshot.revision().get(),
             sample_rate: project.meta().sample_rate(),
             tempo_segments: project.meta().tempo_map().segments().to_vec(),
+            meter_segments: project.meta().meter_map().segments().to_vec(),
             time_signature: TimeSignatureView::from(signature),
             tracks,
             plugin_health,
@@ -2280,6 +2282,8 @@ pub struct ProjectOverview {
     pub sample_rate: u32,
     /// Ordered anchored tempo sections.
     pub tempo_segments: Vec<TempoSegment>,
+    /// Ordered anchored meter sections.
+    pub meter_segments: Vec<MeterSegment>,
     /// Project meter.
     pub time_signature: TimeSignatureView,
     /// Track summaries with untrusted names isolated as data.

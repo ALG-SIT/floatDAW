@@ -12,9 +12,10 @@ use crate::{
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
     ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db, DurationValue, EffectInstance,
     Fade, InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
-    MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
-    ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId, TempoMap, TimeBase,
-    TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
+    MeterChangeId, MeterMap, MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind, PluginId,
+    PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId,
+    TempoMap, TimeBase, TimeModelError, TimeSignature, Track, TrackId, TrackKind,
+    set_clip_timebase, track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -281,6 +282,16 @@ pub enum CommandKind {
     SetTempoChangeBpm,
     /// Delete one positioned tempo change.
     DeleteTempoChange,
+    /// Change the project meter at musical origin.
+    SetTimeSignature,
+    /// Add one positioned meter change.
+    AddMeterChange,
+    /// Move one positioned meter change.
+    MoveMeterChange,
+    /// Change one positioned meter value.
+    SetMeterChangeValue,
+    /// Delete one positioned meter change.
+    DeleteMeterChange,
     /// Change an audio clip's time-stretch behavior.
     SetClipStretch,
     /// Change an audio clip's pitch offset.
@@ -379,6 +390,11 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::MoveTempoChange,
     CommandKind::SetTempoChangeBpm,
     CommandKind::DeleteTempoChange,
+    CommandKind::SetTimeSignature,
+    CommandKind::AddMeterChange,
+    CommandKind::MoveMeterChange,
+    CommandKind::SetMeterChangeValue,
+    CommandKind::DeleteMeterChange,
     CommandKind::SetClipStretch,
     CommandKind::SetClipPitch,
     CommandKind::SetClipLoop,
@@ -480,6 +496,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
         | CommandKind::DeleteClip
         | CommandKind::DeleteMarker
         | CommandKind::DeleteTempoChange
+        | CommandKind::DeleteMeterChange
         | CommandKind::ReplacePluginChain
         | CommandKind::ClearAutomation
         | CommandKind::RemoveSend => PermissionClass::Destructive,
@@ -741,6 +758,55 @@ pub struct SetTempoChangeBpm {
 pub struct DeleteTempoChange {
     /// Tempo change to delete.
     pub id: TempoChangeId,
+}
+
+/// Backward-compatible edit of the meter change at musical origin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetTimeSignature {
+    /// Beats in one measure.
+    pub numerator: u8,
+    /// Beat-note denominator.
+    pub denominator: u8,
+}
+
+/// Adds one step meter change at a musical position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AddMeterChange {
+    /// Caller-allocated stable identifier.
+    pub id: MeterChangeId,
+    /// Musical position of the step change.
+    pub position: BeatTick,
+    /// Beats in one measure.
+    pub numerator: u8,
+    /// Beat-note denominator.
+    pub denominator: u8,
+}
+
+/// Moves one existing non-origin meter change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveMeterChange {
+    /// Meter change to move.
+    pub id: MeterChangeId,
+    /// New musical position.
+    pub position: BeatTick,
+}
+
+/// Changes one existing positioned meter value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetMeterChangeValue {
+    /// Meter change to edit.
+    pub id: MeterChangeId,
+    /// Beats in one measure.
+    pub numerator: u8,
+    /// Beat-note denominator.
+    pub denominator: u8,
+}
+
+/// Deletes one existing non-origin meter change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteMeterChange {
+    /// Meter change to delete.
+    pub id: MeterChangeId,
 }
 
 /// Changes one audio clip's non-destructive time-stretch behavior.
@@ -1172,6 +1238,16 @@ pub enum Command {
     SetTempoChangeBpm(SetTempoChangeBpm),
     /// Delete a positioned tempo change.
     DeleteTempoChange(DeleteTempoChange),
+    /// Set the meter at musical origin.
+    SetTimeSignature(SetTimeSignature),
+    /// Add a positioned meter change.
+    AddMeterChange(AddMeterChange),
+    /// Move a positioned meter change.
+    MoveMeterChange(MoveMeterChange),
+    /// Set one positioned meter value.
+    SetMeterChangeValue(SetMeterChangeValue),
+    /// Delete a positioned meter change.
+    DeleteMeterChange(DeleteMeterChange),
     /// Set an audio clip stretch mode and factor.
     SetClipStretch(SetClipStretch),
     /// Set an audio clip pitch offset.
@@ -1272,6 +1348,11 @@ enum PublishedCommandSchema {
     MoveTempoChange(MoveTempoChange),
     SetTempoChangeBpm(SetTempoChangeBpm),
     DeleteTempoChange(DeleteTempoChange),
+    SetTimeSignature(SetTimeSignature),
+    AddMeterChange(AddMeterChange),
+    MoveMeterChange(MoveMeterChange),
+    SetMeterChangeValue(SetMeterChangeValue),
+    DeleteMeterChange(DeleteMeterChange),
     SetClipStretch(SetClipStretch),
     SetClipPitch(SetClipPitch),
     SetClipLoop(SetClipLoop),
@@ -1366,6 +1447,8 @@ pub enum DiffTarget {
     Marker(MarkerId),
     /// One positioned tempo change.
     TempoChange(TempoChangeId),
+    /// One positioned meter change.
+    MeterChange(MeterChangeId),
 }
 
 /// v3 §3.2: structured edit operation.
@@ -1419,6 +1502,8 @@ pub enum DiffValue {
     Tempo(f64),
     /// Complete project tempo map.
     TempoMap(TempoMap),
+    /// Complete project meter map.
+    MeterMap(MeterMap),
     /// Project cycle playback range.
     LoopRegion(crate::LoopRegion),
     /// Clip placement.
@@ -1593,6 +1678,15 @@ impl_command!(AddTempoChange, AddTempoChange, AddTempoChange);
 impl_command!(MoveTempoChange, MoveTempoChange, MoveTempoChange);
 impl_command!(SetTempoChangeBpm, SetTempoChangeBpm, SetTempoChangeBpm);
 impl_command!(DeleteTempoChange, DeleteTempoChange, DeleteTempoChange);
+impl_command!(SetTimeSignature, SetTimeSignature, SetTimeSignature);
+impl_command!(AddMeterChange, AddMeterChange, AddMeterChange);
+impl_command!(MoveMeterChange, MoveMeterChange, MoveMeterChange);
+impl_command!(
+    SetMeterChangeValue,
+    SetMeterChangeValue,
+    SetMeterChangeValue
+);
+impl_command!(DeleteMeterChange, DeleteMeterChange, DeleteMeterChange);
 impl_command!(SetClipStretch, SetClipStretch, SetClipStretch);
 impl_command!(SetClipPitch, SetClipPitch, SetClipPitch);
 impl_command!(SetClipLoop, SetClipLoop, SetClipLoop);
@@ -1735,6 +1829,39 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         Command::DeleteTempoChange(command) => {
             let tempo_map = project.meta().tempo_map().delete_change(command.id)?;
             project.meta_mut().set_tempo_map(tempo_map)?;
+        }
+        Command::SetTimeSignature(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            let meter_map = project.meta().meter_map().set_initial(signature)?;
+            project.meta_mut().set_meter_map(meter_map)?;
+        }
+        Command::AddMeterChange(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            let meter_map =
+                project
+                    .meta()
+                    .meter_map()
+                    .add_change(command.id, command.position, signature)?;
+            project.meta_mut().set_meter_map(meter_map)?;
+        }
+        Command::MoveMeterChange(command) => {
+            let meter_map = project
+                .meta()
+                .meter_map()
+                .move_change(command.id, command.position)?;
+            project.meta_mut().set_meter_map(meter_map)?;
+        }
+        Command::SetMeterChangeValue(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            let meter_map = project
+                .meta()
+                .meter_map()
+                .set_change_value(command.id, signature)?;
+            project.meta_mut().set_meter_map(meter_map)?;
+        }
+        Command::DeleteMeterChange(command) => {
+            let meter_map = project.meta().meter_map().delete_change(command.id)?;
+            project.meta_mut().set_meter_map(meter_map)?;
         }
         Command::AddTrack(command) => {
             project
@@ -2298,6 +2425,18 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::MoveTempoChange(command) => command.position.validate()?,
         Command::SetTempoChangeBpm(command) => validate_tempo(command.bpm)?,
         Command::DeleteTempoChange(_) => {}
+        Command::SetTimeSignature(command) => {
+            TimeSignature::new(command.numerator, command.denominator)?;
+        }
+        Command::AddMeterChange(command) => {
+            command.position.validate()?;
+            TimeSignature::new(command.numerator, command.denominator)?;
+        }
+        Command::MoveMeterChange(command) => command.position.validate()?,
+        Command::SetMeterChangeValue(command) => {
+            TimeSignature::new(command.numerator, command.denominator)?;
+        }
+        Command::DeleteMeterChange(_) => {}
         Command::SetClipStretch(command) => {
             command.mode.validate()?;
             if !command.factor.is_finite() || command.factor <= 0.0 {
@@ -2534,6 +2673,33 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::DeleteTempoChange(command) => {
             project.meta().tempo_map().delete_change(command.id)?;
+        }
+        Command::SetTimeSignature(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            project.meta().meter_map().set_initial(signature)?;
+        }
+        Command::AddMeterChange(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            project
+                .meta()
+                .meter_map()
+                .add_change(command.id, command.position, signature)?;
+        }
+        Command::MoveMeterChange(command) => {
+            project
+                .meta()
+                .meter_map()
+                .move_change(command.id, command.position)?;
+        }
+        Command::SetMeterChangeValue(command) => {
+            let signature = TimeSignature::new(command.numerator, command.denominator)?;
+            project
+                .meta()
+                .meter_map()
+                .set_change_value(command.id, signature)?;
+        }
+        Command::DeleteMeterChange(command) => {
+            project.meta().meter_map().delete_change(command.id)?;
         }
         Command::AddTrack(command) => {
             if project.track(command.id).is_some() {
@@ -2920,6 +3086,11 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::MoveTempoChange(_) => CommandKind::MoveTempoChange,
         Command::SetTempoChangeBpm(_) => CommandKind::SetTempoChangeBpm,
         Command::DeleteTempoChange(_) => CommandKind::DeleteTempoChange,
+        Command::SetTimeSignature(_) => CommandKind::SetTimeSignature,
+        Command::AddMeterChange(_) => CommandKind::AddMeterChange,
+        Command::MoveMeterChange(_) => CommandKind::MoveMeterChange,
+        Command::SetMeterChangeValue(_) => CommandKind::SetMeterChangeValue,
+        Command::DeleteMeterChange(_) => CommandKind::DeleteMeterChange,
         Command::SetClipStretch(_) => CommandKind::SetClipStretch,
         Command::SetClipPitch(_) => CommandKind::SetClipPitch,
         Command::SetClipLoop(_) => CommandKind::SetClipLoop,
@@ -3046,6 +3217,33 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         ),
         Command::DeleteTempoChange(command) => tempo_map_change(
             DiffTarget::TempoChange(command.id),
+            DiffOperation::Delete,
+            project,
+            &after,
+        ),
+        Command::SetTimeSignature(_) => {
+            meter_map_change(DiffTarget::Project, DiffOperation::Set, project, &after)
+        }
+        Command::AddMeterChange(command) => meter_map_change(
+            DiffTarget::MeterChange(command.id),
+            DiffOperation::Add,
+            project,
+            &after,
+        ),
+        Command::MoveMeterChange(command) => meter_map_change(
+            DiffTarget::MeterChange(command.id),
+            DiffOperation::Move,
+            project,
+            &after,
+        ),
+        Command::SetMeterChangeValue(command) => meter_map_change(
+            DiffTarget::MeterChange(command.id),
+            DiffOperation::Set,
+            project,
+            &after,
+        ),
+        Command::DeleteMeterChange(command) => meter_map_change(
+            DiffTarget::MeterChange(command.id),
             DiffOperation::Delete,
             project,
             &after,
@@ -4363,6 +4561,21 @@ fn tempo_map_change(
     }
 }
 
+fn meter_map_change(
+    target: DiffTarget,
+    operation: DiffOperation,
+    before: &Project,
+    after: &Project,
+) -> DiffChange {
+    DiffChange {
+        target,
+        operation,
+        before: Some(DiffValue::MeterMap(before.meta().meter_map().clone())),
+        after: Some(DiffValue::MeterMap(after.meta().meter_map().clone())),
+        quantize_error_samples: None,
+    }
+}
+
 fn fade_at(clip: &Clip, edge: Edge) -> Option<Fade> {
     match edge {
         Edge::Start => clip.fades.fade_in,
@@ -4385,6 +4598,8 @@ impl CommandKind {
                 | CommandKind::LoadPluginPreset
                 | CommandKind::SetTempo
                 | CommandKind::SetTempoChangeBpm
+                | CommandKind::SetTimeSignature
+                | CommandKind::SetMeterChangeValue
                 | CommandKind::SetClipStretch
                 | CommandKind::AddAutomationPoint
                 | CommandKind::SetAutomationCurve

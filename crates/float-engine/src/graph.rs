@@ -11,8 +11,8 @@ use float_clap_host_adapter::{
 };
 use float_core::{
     AutomationLaneState, AutomationTarget, BeatTick, ClipExtent, ClipPlacement, CurveShape,
-    DurationValue, Fade, FadeCurve, InstanceId, MediaId, MidiEventKind, Project, StretchMode,
-    TempoMap, TimeSignature, TrackId, TrackKind,
+    DurationValue, Fade, FadeCurve, InstanceId, MediaId, MeterMap, MidiEventKind, Project,
+    StretchMode, TempoMap, TrackId, TrackKind,
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
@@ -718,7 +718,7 @@ impl GraphCompiler {
             warnings,
             drop_audit: Arc::new(AtomicBool::new(false)),
             tempo_map: project.meta().tempo_map().clone(),
-            time_signature: project.meta().time_signature(),
+            meter_map: project.meta().meter_map().clone(),
             sample_rate,
             loop_region: project.loop_region(),
             note_chase_enabled: AtomicBool::new(true),
@@ -790,7 +790,7 @@ pub struct CompiledGraph {
     warnings: Vec<GraphCompileWarning>,
     drop_audit: Arc<AtomicBool>,
     pub(crate) tempo_map: TempoMap,
-    pub(crate) time_signature: TimeSignature,
+    pub(crate) meter_map: MeterMap,
     pub(crate) sample_rate: u32,
     pub(crate) loop_region: float_core::LoopRegion,
     note_chase_enabled: AtomicBool,

@@ -29,6 +29,30 @@ pub enum ProjectError {
         /// Sample rate used by the tempo map.
         tempo_sample_rate: u32,
     },
+    /// A meter-change identifier was already present.
+    #[error("meter change {0:?} already exists")]
+    DuplicateMeterChange(MeterChangeId),
+    /// A referenced meter change did not exist.
+    #[error("meter change {0:?} was not found")]
+    MeterChangeNotFound(MeterChangeId),
+    /// Two meter changes cannot occupy the same musical position.
+    #[error("a meter change already exists at beat tick {0}")]
+    DuplicateMeterPosition(i64),
+    /// The mandatory meter change at musical origin cannot be moved or removed.
+    #[error("the meter change at beat 0 cannot be moved or deleted")]
+    CannotMoveOrDeleteInitialMeter,
+    /// A meter map contained no segments.
+    #[error("meter map must contain at least one segment")]
+    EmptyMeterMap,
+    /// The first meter segment was not anchored at musical origin.
+    #[error("meter map must start at beat 0")]
+    MeterMapMustStartAtZero,
+    /// Meter segment anchors were not strictly increasing.
+    #[error("meter segment {index} does not have a strictly increasing beat anchor")]
+    MeterSegmentsNotOrdered {
+        /// Index of the invalid segment.
+        index: usize,
+    },
     /// A time signature was invalid.
     #[error("invalid time signature {numerator}/{denominator}")]
     InvalidTimeSignature {
@@ -264,6 +288,323 @@ pub struct TimeSignature {
     denominator: u8,
 }
 
+/// Stable opaque identifier for one editable meter change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct MeterChangeId(Uuid);
+
+impl MeterChangeId {
+    /// Creates an identifier from an already allocated UUID.
+    pub const fn from_uuid(value: Uuid) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying UUID.
+    pub const fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+fn initial_meter_id() -> MeterChangeId {
+    MeterChangeId::from_uuid(Uuid::nil())
+}
+
+/// One anchored section of a project meter map.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MeterSegment {
+    id: MeterChangeId,
+    start_beat: crate::BeatTick,
+    time_signature: TimeSignature,
+}
+
+impl MeterSegment {
+    /// Creates a meter segment with a deterministic legacy identifier.
+    pub fn new(
+        start_beat: crate::BeatTick,
+        time_signature: TimeSignature,
+    ) -> Result<Self, ProjectError> {
+        Self::with_id(
+            if start_beat == crate::BeatTick::ZERO {
+                initial_meter_id()
+            } else {
+                MeterChangeId::from_uuid(Uuid::from_u128(start_beat.get() as u128))
+            },
+            start_beat,
+            time_signature,
+        )
+    }
+
+    /// Creates a meter segment with an explicit stable edit identifier.
+    pub fn with_id(
+        id: MeterChangeId,
+        start_beat: crate::BeatTick,
+        time_signature: TimeSignature,
+    ) -> Result<Self, ProjectError> {
+        start_beat.validate()?;
+        let time_signature =
+            TimeSignature::new(time_signature.numerator(), time_signature.denominator())?;
+        Ok(Self {
+            id,
+            start_beat,
+            time_signature,
+        })
+    }
+
+    /// Returns the stable meter-change identifier.
+    pub const fn id(&self) -> MeterChangeId {
+        self.id
+    }
+
+    /// Returns the segment's musical anchor.
+    pub const fn start_beat(&self) -> crate::BeatTick {
+        self.start_beat
+    }
+
+    /// Returns the meter active from this segment onward.
+    pub const fn time_signature(&self) -> TimeSignature {
+        self.time_signature
+    }
+}
+
+#[derive(Deserialize)]
+struct MeterSegmentRepr {
+    id: MeterChangeId,
+    start_beat: crate::BeatTick,
+    time_signature: TimeSignature,
+}
+
+impl<'de> Deserialize<'de> for MeterSegment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = MeterSegmentRepr::deserialize(deserializer)?;
+        Self::with_id(repr.id, repr.start_beat, repr.time_signature)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One bar-or-beat grid line resolved from a meter map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeterGridLine {
+    position: crate::BeatTick,
+    bar: bool,
+}
+
+impl MeterGridLine {
+    /// Returns the musical position of the grid line.
+    pub const fn position(self) -> crate::BeatTick {
+        self.position
+    }
+
+    /// Returns whether this line starts a bar and should receive a metronome accent.
+    pub const fn is_bar(self) -> bool {
+        self.bar
+    }
+}
+
+/// Ordered step changes for the project meter.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MeterMap {
+    segments: Vec<MeterSegment>,
+}
+
+impl MeterMap {
+    /// Creates and validates an anchored meter map.
+    pub fn new(segments: Vec<MeterSegment>) -> Result<Self, ProjectError> {
+        let Some(first) = segments.first() else {
+            return Err(ProjectError::EmptyMeterMap);
+        };
+        if first.start_beat != crate::BeatTick::ZERO {
+            return Err(ProjectError::MeterMapMustStartAtZero);
+        }
+        for (index, segment) in segments.iter().enumerate() {
+            MeterSegment::with_id(segment.id, segment.start_beat, segment.time_signature)?;
+            if segments[..index]
+                .iter()
+                .any(|candidate| candidate.id == segment.id)
+            {
+                return Err(ProjectError::DuplicateMeterChange(segment.id));
+            }
+        }
+        for (index, pair) in segments.windows(2).enumerate() {
+            if pair[1].start_beat <= pair[0].start_beat {
+                return Err(ProjectError::MeterSegmentsNotOrdered { index: index + 1 });
+            }
+        }
+        Ok(Self { segments })
+    }
+
+    /// Creates a one-segment constant meter map.
+    pub fn constant(time_signature: TimeSignature) -> Result<Self, ProjectError> {
+        Self::new(vec![MeterSegment::with_id(
+            initial_meter_id(),
+            crate::BeatTick::ZERO,
+            time_signature,
+        )?])
+    }
+
+    /// Returns the anchored segments in ascending musical order.
+    pub fn segments(&self) -> &[MeterSegment] {
+        &self.segments
+    }
+
+    /// Returns the meter active at a musical position.
+    pub fn time_signature_at(&self, position: crate::BeatTick) -> TimeSignature {
+        self.segment_containing(position).time_signature
+    }
+
+    /// Adds one identified step meter change.
+    pub fn add_change(
+        &self,
+        id: MeterChangeId,
+        position: crate::BeatTick,
+        time_signature: TimeSignature,
+    ) -> Result<Self, ProjectError> {
+        if self.segments.iter().any(|segment| segment.id == id) {
+            return Err(ProjectError::DuplicateMeterChange(id));
+        }
+        if self
+            .segments
+            .iter()
+            .any(|segment| segment.start_beat == position)
+        {
+            return Err(ProjectError::DuplicateMeterPosition(position.get()));
+        }
+        let mut changes = self.editable_changes();
+        changes.push((id, position, time_signature));
+        Self::from_changes(changes)
+    }
+
+    /// Moves one existing non-origin meter change.
+    pub fn move_change(
+        &self,
+        id: MeterChangeId,
+        position: crate::BeatTick,
+    ) -> Result<Self, ProjectError> {
+        let mut changes = self.editable_changes();
+        let Some(index) = changes.iter().position(|change| change.0 == id) else {
+            return Err(ProjectError::MeterChangeNotFound(id));
+        };
+        if changes[index].1 == crate::BeatTick::ZERO {
+            return Err(ProjectError::CannotMoveOrDeleteInitialMeter);
+        }
+        if changes
+            .iter()
+            .enumerate()
+            .any(|(candidate, change)| candidate != index && change.1 == position)
+        {
+            return Err(ProjectError::DuplicateMeterPosition(position.get()));
+        }
+        changes[index].1 = position;
+        Self::from_changes(changes)
+    }
+
+    /// Updates one meter-change value.
+    pub fn set_change_value(
+        &self,
+        id: MeterChangeId,
+        time_signature: TimeSignature,
+    ) -> Result<Self, ProjectError> {
+        let mut changes = self.editable_changes();
+        let Some(change) = changes.iter_mut().find(|change| change.0 == id) else {
+            return Err(ProjectError::MeterChangeNotFound(id));
+        };
+        change.2 = time_signature;
+        Self::from_changes(changes)
+    }
+
+    /// Removes one existing non-origin meter change.
+    pub fn delete_change(&self, id: MeterChangeId) -> Result<Self, ProjectError> {
+        let mut changes = self.editable_changes();
+        let Some(index) = changes.iter().position(|change| change.0 == id) else {
+            return Err(ProjectError::MeterChangeNotFound(id));
+        };
+        if changes[index].1 == crate::BeatTick::ZERO {
+            return Err(ProjectError::CannotMoveOrDeleteInitialMeter);
+        }
+        changes.remove(index);
+        Self::from_changes(changes)
+    }
+
+    /// Changes the origin meter while preserving every later meter change.
+    pub fn set_initial(&self, time_signature: TimeSignature) -> Result<Self, ProjectError> {
+        let mut changes = self.editable_changes();
+        changes[0].2 = time_signature;
+        Self::from_changes(changes)
+    }
+
+    /// Resolves the first bar-or-beat line at or after a musical position.
+    ///
+    /// Each positioned meter change starts a new bar, so both beat spacing and bar accents switch
+    /// exactly at the change anchor.
+    pub fn grid_line_at_or_after(&self, position: crate::BeatTick) -> MeterGridLine {
+        let segment = self.segment_containing(position);
+        let signature = segment.time_signature;
+        let ticks_per_beat = crate::TICKS_PER_QUARTER * 4 / i64::from(signature.denominator());
+        let offset = position.get() - segment.start_beat.get();
+        let local_beat = offset.saturating_add(ticks_per_beat - 1) / ticks_per_beat;
+        let line_tick = segment
+            .start_beat
+            .get()
+            .saturating_add(local_beat.saturating_mul(ticks_per_beat));
+        let next_segment = self.segments.iter().find(|candidate| {
+            candidate.start_beat > segment.start_beat && candidate.start_beat.get() <= line_tick
+        });
+        if let Some(next) = next_segment {
+            return MeterGridLine {
+                position: next.start_beat,
+                bar: true,
+            };
+        }
+        MeterGridLine {
+            position: crate::BeatTick::new(line_tick).unwrap_or(segment.start_beat),
+            bar: local_beat % i64::from(signature.numerator()) == 0,
+        }
+    }
+
+    fn segment_containing(&self, position: crate::BeatTick) -> &MeterSegment {
+        let index = self
+            .segments
+            .partition_point(|segment| segment.start_beat <= position)
+            .saturating_sub(1);
+        &self.segments[index]
+    }
+
+    fn editable_changes(&self) -> Vec<(MeterChangeId, crate::BeatTick, TimeSignature)> {
+        self.segments
+            .iter()
+            .map(|segment| (segment.id, segment.start_beat, segment.time_signature))
+            .collect()
+    }
+
+    fn from_changes(
+        mut changes: Vec<(MeterChangeId, crate::BeatTick, TimeSignature)>,
+    ) -> Result<Self, ProjectError> {
+        changes.sort_by_key(|change| change.1);
+        let segments = changes
+            .into_iter()
+            .map(|(id, beat, signature)| MeterSegment::with_id(id, beat, signature))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(segments)
+    }
+}
+
+#[derive(Deserialize)]
+struct MeterMapRepr {
+    segments: Vec<MeterSegment>,
+}
+
+impl<'de> Deserialize<'de> for MeterMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let repr = MeterMapRepr::deserialize(deserializer)?;
+        Self::new(repr.segments).map_err(serde::de::Error::custom)
+    }
+}
+
 impl TimeSignature {
     /// Creates a time signature whose denominator is a non-zero power of two.
     pub fn new(numerator: u8, denominator: u8) -> Result<Self, ProjectError> {
@@ -297,7 +638,7 @@ pub struct ProjectMeta {
     project_id: ProjectId,
     sample_rate: u32,
     tempo_map: TempoMap,
-    time_signature: TimeSignature,
+    meter_map: MeterMap,
 }
 
 impl ProjectMeta {
@@ -323,7 +664,34 @@ impl ProjectMeta {
             project_id,
             sample_rate,
             tempo_map,
-            time_signature,
+            meter_map: MeterMap::constant(time_signature)?,
+        })
+    }
+
+    /// Creates validated project metadata with a positioned meter map.
+    pub fn with_meter_map(
+        schema_version: u32,
+        project_id: ProjectId,
+        sample_rate: u32,
+        tempo_map: TempoMap,
+        meter_map: MeterMap,
+    ) -> Result<Self, ProjectError> {
+        if sample_rate == 0 {
+            return Err(ProjectError::ZeroSampleRate);
+        }
+        if sample_rate != tempo_map.sample_rate() {
+            return Err(ProjectError::TempoMapSampleRateMismatch {
+                project_sample_rate: sample_rate,
+                tempo_sample_rate: tempo_map.sample_rate(),
+            });
+        }
+        MeterMap::new(meter_map.segments.clone())?;
+        Ok(Self {
+            schema_version,
+            project_id,
+            sample_rate,
+            tempo_map,
+            meter_map,
         })
     }
 
@@ -348,8 +716,13 @@ impl ProjectMeta {
     }
 
     /// Returns the project meter.
-    pub const fn time_signature(&self) -> TimeSignature {
-        self.time_signature
+    pub fn time_signature(&self) -> TimeSignature {
+        self.meter_map.segments[0].time_signature
+    }
+
+    /// Returns the canonical project meter map.
+    pub const fn meter_map(&self) -> &MeterMap {
+        &self.meter_map
     }
 
     pub(crate) fn set_tempo_map(&mut self, tempo_map: TempoMap) -> Result<(), ProjectError> {
@@ -360,6 +733,12 @@ impl ProjectMeta {
             });
         }
         self.tempo_map = tempo_map;
+        Ok(())
+    }
+
+    pub(crate) fn set_meter_map(&mut self, meter_map: MeterMap) -> Result<(), ProjectError> {
+        MeterMap::new(meter_map.segments.clone())?;
+        self.meter_map = meter_map;
         Ok(())
     }
 }
@@ -1478,12 +1857,12 @@ impl Project {
         }
 
         let new_tempo_map = self.meta.tempo_map().resample(new_sample_rate)?;
-        let new_meta = ProjectMeta::new(
+        let new_meta = ProjectMeta::with_meter_map(
             self.meta.schema_version(),
             self.meta.project_id(),
             new_sample_rate,
             new_tempo_map,
-            self.meta.time_signature(),
+            self.meta.meter_map().clone(),
         )?;
 
         let mut new_tracks = Vec::new();

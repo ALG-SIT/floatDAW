@@ -6,10 +6,10 @@ use float_core::{
     AudioClipContent, AutomationLane, AutomationLaneId, AutomationTarget, BeatTick, Clip,
     ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId,
     CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve, InstanceId, IntentScope,
-    IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent,
-    MidiEventKind, MixerState, Note, Pan, PreferenceAction, PreferenceEvent, Project, ProjectId,
-    ProjectMeta, ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature,
-    Track, TrackId, TrackKind, TrackMixState,
+    IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MeterChangeId,
+    MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PreferenceAction,
+    PreferenceEvent, Project, ProjectId, ProjectMeta, ProjectRevision, SampleTime, SendRoute,
+    StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
@@ -319,6 +319,69 @@ fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
             assert!(!clip.reversed);
         }
     }
+}
+
+#[test]
+fn schema_six_single_time_signature_migrates_to_origin_only_meter_map() {
+    let project = generated_project(70, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(70), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(6);
+    json.as_object_mut().unwrap().remove("meter_map");
+    json["time_signature"] = serde_json::json!({
+        "numerator": 7,
+        "denominator": 8
+    });
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    assert_eq!(loaded.project().meta().meter_map().segments().len(), 1);
+    assert_eq!(
+        loaded.project().meta().time_signature(),
+        TimeSignature::new(7, 8).unwrap()
+    );
+}
+
+#[test]
+fn schema_seven_positioned_meter_map_round_trips() {
+    let project = generated_project(71, 120.0, 1.0, -1.0, 0.0, 0, 960, 0, 3_840);
+    let meter_map = project
+        .meta()
+        .meter_map()
+        .add_change(
+            MeterChangeId::from_uuid(Uuid::from_u128(71)),
+            BeatTick::new(4 * float_core::TICKS_PER_QUARTER).unwrap(),
+            TimeSignature::new(3, 4).unwrap(),
+        )
+        .unwrap();
+    let meta = ProjectMeta::with_meter_map(
+        SCHEMA_VERSION,
+        project.meta().project_id(),
+        project.meta().sample_rate(),
+        project.meta().tempo_map().clone(),
+        meter_map,
+    )
+    .unwrap();
+    let project = Project::with_project_state(
+        meta,
+        project.tracks().to_vec(),
+        project.mixer().clone(),
+        project.pool().to_vec(),
+        project.markers().to_vec(),
+        project.creative_intents().to_vec(),
+        project.loop_region(),
+    )
+    .unwrap();
+
+    let bytes = serialize_project_json(&project, ProjectRevision::new(71), "0.1.0").unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(json.get("meter_map").is_some());
+    assert!(json.get("time_signature").is_none());
+    let loaded = deserialize_project_json(&bytes).unwrap();
+    assert_eq!(
+        loaded.project().meta().meter_map(),
+        project.meta().meter_map()
+    );
 }
 
 #[test]

@@ -436,11 +436,7 @@ impl RtProcessor {
 
                 if self.transport.metronome_enabled() {
                     let tempo_map = &active.tempo_map;
-                    let time_sig = active.time_signature;
-                    let denominator = time_sig.denominator() as usize;
-                    let numerator = time_sig.numerator() as usize;
-
-                    let ticks_per_beat = (960_000 * 4) / denominator;
+                    let meter_map = &active.meter_map;
 
                     let s_start = position;
                     let s_end = position + chunk_frames as u64;
@@ -448,28 +444,18 @@ impl RtProcessor {
                     let b_start = tempo_map.sample_to_beat(
                         SampleTime::new(s_start as i64).unwrap_or(SampleTime::ZERO),
                     );
-                    let beat_idx_start = b_start.get() / (ticks_per_beat as i64);
-
-                    let mut check_beat_idx = beat_idx_start;
-                    if check_beat_idx < 0 {
-                        check_beat_idx = 0;
-                    }
+                    let mut grid_line = meter_map.grid_line_at_or_after(b_start);
 
                     loop {
-                        let check_beat_ticks = check_beat_idx * ticks_per_beat as i64;
-                        let check_sample = tempo_map
-                            .beat_to_sample(
-                                BeatTick::new(check_beat_ticks).unwrap_or(BeatTick::ZERO),
-                            )
-                            .get() as u64;
+                        let check_sample =
+                            tempo_map.beat_to_sample(grid_line.position()).get() as u64;
                         if check_sample >= s_end {
                             break;
                         }
                         if check_sample >= s_start {
                             let trigger_frame = (check_sample - s_start) as usize;
-                            let is_accent = (check_beat_idx % numerator as i64) == 0;
 
-                            let buffer = if is_accent {
+                            let buffer = if grid_line.is_bar() {
                                 Arc::clone(&active.accent_click)
                             } else {
                                 Arc::clone(&active.normal_click)
@@ -483,7 +469,13 @@ impl RtProcessor {
                                 slot.trigger_frame = trigger_frame;
                             }
                         }
-                        check_beat_idx += 1;
+                        let Some(next_tick) = grid_line.position().get().checked_add(1) else {
+                            break;
+                        };
+                        let Ok(next_position) = BeatTick::new(next_tick) else {
+                            break;
+                        };
+                        grid_line = meter_map.grid_line_at_or_after(next_position);
                     }
 
                     let volume = self.transport.metronome_volume();

@@ -244,11 +244,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v11_capabilities_publish_embedding_analysis() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v11");
+fn schema_v12_capabilities_publish_embedding_analysis() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v12");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 11);
-    assert_eq!(capabilities.command_schema_version, 11);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 12);
+    assert_eq!(capabilities.command_schema_version, 12);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -258,7 +258,7 @@ fn schema_v11_capabilities_publish_embedding_analysis() {
 }
 
 #[test]
-fn schema_v11_publishes_crossfade_as_one_command_envelope() {
+fn schema_v12_publishes_crossfade_as_one_command_envelope() {
     let schema = command_schema(CommandKind::SetCrossfade).unwrap();
     assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
     let encoded = serde_json::to_string(&schema).unwrap();
@@ -266,6 +266,25 @@ fn schema_v11_publishes_crossfade_as_one_command_envelope() {
     assert!(encoded.contains("left_clip"));
     assert!(encoded.contains("right_clip"));
     assert!(encoded.contains("equal_power"));
+}
+
+#[test]
+fn schema_v12_publishes_meter_map_commands() {
+    for (kind, encoded_kind) in [
+        (CommandKind::SetTimeSignature, "set_time_signature"),
+        (CommandKind::AddMeterChange, "add_meter_change"),
+        (CommandKind::MoveMeterChange, "move_meter_change"),
+        (CommandKind::SetMeterChangeValue, "set_meter_change_value"),
+        (CommandKind::DeleteMeterChange, "delete_meter_change"),
+    ] {
+        let schema = command_schema(kind).unwrap();
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
+        assert!(
+            serde_json::to_string(&schema)
+                .unwrap()
+                .contains(encoded_kind)
+        );
+    }
 }
 
 #[test]
