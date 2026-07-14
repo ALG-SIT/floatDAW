@@ -12,7 +12,7 @@ use crate::{
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
     ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db, DurationValue, EffectInstance,
     Fade, InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
-    MidiClipContent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
+    MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
     ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId, TempoMap, TimeBase,
     TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
 };
@@ -163,6 +163,17 @@ pub enum CommandError {
     /// An invalid color code was provided.
     #[error("invalid color: {0}")]
     InvalidColor(String),
+    /// A MIDI event index did not identify an event in the target clip.
+    #[error("MIDI event index {index} is out of bounds (event count: {count})")]
+    MidiEventIndexOutOfBounds {
+        /// Rejected event index.
+        index: usize,
+        /// Current event count.
+        count: usize,
+    },
+    /// The same MIDI event index was supplied more than once.
+    #[error("MIDI event index {0} was supplied more than once")]
+    DuplicateMidiEventIndex(usize),
     /// No committed operation was available to undo.
     #[error("there is no operation to undo")]
     NothingToUndo,
@@ -286,6 +297,14 @@ pub enum CommandKind {
     ResizeNotes,
     /// Change MIDI note velocity by exact note value.
     SetNoteVelocity,
+    /// Add MIDI controller or expression events.
+    AddMidiEvents,
+    /// Delete MIDI controller or expression events by index.
+    DeleteMidiEvents,
+    /// Move MIDI controller or expression events by index.
+    MoveMidiEvents,
+    /// Change one MIDI controller or expression event value.
+    SetMidiEventValue,
     /// Insert an effect.
     InsertEffect,
     /// Change an effect parameter.
@@ -368,6 +387,10 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::MoveNotes,
     CommandKind::ResizeNotes,
     CommandKind::SetNoteVelocity,
+    CommandKind::AddMidiEvents,
+    CommandKind::DeleteMidiEvents,
+    CommandKind::MoveMidiEvents,
+    CommandKind::SetMidiEventValue,
     CommandKind::InsertEffect,
     CommandKind::SetEffectParam,
     CommandKind::SetEffectEnabled,
@@ -800,6 +823,46 @@ pub struct SetNoteVelocity {
     pub velocity: u8,
 }
 
+/// Adds controller and expression events to one MIDI clip.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AddMidiEvents {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Events to add.
+    pub events: Vec<MidiEvent>,
+}
+
+/// Deletes controller and expression events by their current indices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteMidiEvents {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Unique event indices to delete.
+    pub indices: Vec<usize>,
+}
+
+/// Moves controller and expression events by a signed musical-tick delta.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MoveMidiEvents {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Unique event indices to move.
+    pub indices: Vec<usize>,
+    /// Signed relative movement in musical ticks.
+    pub delta_ticks: i64,
+}
+
+/// Changes the editable numeric value of one controller or expression event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetMidiEventValue {
+    /// MIDI clip to edit.
+    pub clip: ClipId,
+    /// Event index to update.
+    pub index: usize,
+    /// New typed value; pitch bend accepts 0..=16383 and other kinds 0..=127.
+    pub value: u16,
+}
+
 /// v2 §3.2: planned effect insertion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InsertEffect {
@@ -1125,6 +1188,14 @@ pub enum Command {
     ResizeNotes(ResizeNotes),
     /// Set MIDI note velocity.
     SetNoteVelocity(SetNoteVelocity),
+    /// Add MIDI controller or expression events.
+    AddMidiEvents(AddMidiEvents),
+    /// Delete MIDI controller or expression events.
+    DeleteMidiEvents(DeleteMidiEvents),
+    /// Move MIDI controller or expression events.
+    MoveMidiEvents(MoveMidiEvents),
+    /// Set one MIDI controller or expression event value.
+    SetMidiEventValue(SetMidiEventValue),
     /// Planned effect insertion.
     InsertEffect(InsertEffect),
     /// Planned effect parameter edit.
@@ -1209,6 +1280,10 @@ enum PublishedCommandSchema {
     MoveNotes(MoveNotes),
     ResizeNotes(ResizeNotes),
     SetNoteVelocity(SetNoteVelocity),
+    AddMidiEvents(AddMidiEvents),
+    DeleteMidiEvents(DeleteMidiEvents),
+    MoveMidiEvents(MoveMidiEvents),
+    SetMidiEventValue(SetMidiEventValue),
     InsertEffect(InsertEffect),
     SetEffectParam(SetEffectParam),
     SetEffectEnabled(SetEffectEnabled),
@@ -1350,6 +1425,8 @@ pub enum DiffValue {
     Placement(ClipPlacement),
     /// Complete MIDI note list for one clip.
     Notes(Vec<Note>),
+    /// Complete MIDI controller and expression event list for one clip.
+    MidiEvents(Vec<MidiEvent>),
     /// Full effect instance state.
     Effect(EffectInstance),
     /// One effect parameter value.
@@ -1524,6 +1601,10 @@ impl_command!(DeleteNotes, DeleteNotes, DeleteNotes);
 impl_command!(MoveNotes, MoveNotes, MoveNotes);
 impl_command!(ResizeNotes, ResizeNotes, ResizeNotes);
 impl_command!(SetNoteVelocity, SetNoteVelocity, SetNoteVelocity);
+impl_command!(AddMidiEvents, AddMidiEvents, AddMidiEvents);
+impl_command!(DeleteMidiEvents, DeleteMidiEvents, DeleteMidiEvents);
+impl_command!(MoveMidiEvents, MoveMidiEvents, MoveMidiEvents);
+impl_command!(SetMidiEventValue, SetMidiEventValue, SetMidiEventValue);
 impl_command!(InsertEffect, InsertEffect, InsertEffect);
 impl_command!(SetEffectParam, SetEffectParam, SetEffectParam);
 impl_command!(SetEffectEnabled, SetEffectEnabled, SetEffectEnabled);
@@ -1839,6 +1920,32 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 note.velocity = command.velocity;
                 Some(note)
             })?;
+        }
+        Command::AddMidiEvents(command) => {
+            midi_content_mut(project, command.clip)?
+                .events
+                .extend(command.events.iter().copied());
+            sort_midi_events(midi_content_mut(project, command.clip)?);
+        }
+        Command::DeleteMidiEvents(command) => {
+            let midi = midi_content_mut(project, command.clip)?;
+            let mut indices = command.indices.clone();
+            indices.sort_unstable_by(|left, right| right.cmp(left));
+            for index in indices {
+                midi.events.remove(index);
+            }
+        }
+        Command::MoveMidiEvents(command) => {
+            let midi = midi_content_mut(project, command.clip)?;
+            for &index in &command.indices {
+                midi.events[index].at = midi.events[index].at.checked_add(command.delta_ticks)?;
+            }
+            sort_midi_events(midi);
+        }
+        Command::SetMidiEventValue(command) => {
+            let midi = midi_content_mut(project, command.clip)?;
+            midi.events[command.index].kind =
+                midi.events[command.index].kind.with_value(command.value)?;
         }
         Command::DeleteClip(command) => {
             let (track_id, _) = project
@@ -2228,6 +2335,12 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             validate_notes(&command.from)?;
             validate_velocity(command.velocity)?;
         }
+        Command::AddMidiEvents(command) => validate_midi_events(&command.events)?,
+        Command::DeleteMidiEvents(_) => {}
+        Command::MoveMidiEvents(command) => {
+            let _ = command.delta_ticks;
+        }
+        Command::SetMidiEventValue(_) => {}
         Command::InsertEffect(command) => {
             require_non_empty("plugin id", &command.plugin_id)?;
             parse_plugin_id(&command.plugin_id)?;
@@ -2584,6 +2697,26 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             ensure_notes_exist(project, command.clip, &command.from)?;
             validate_velocity(command.velocity)?;
         }
+        Command::AddMidiEvents(command) => {
+            midi_content(project, command.clip)?;
+            validate_midi_events(&command.events)?;
+        }
+        Command::DeleteMidiEvents(command) => {
+            validate_midi_event_indices(project, command.clip, &command.indices)?;
+        }
+        Command::MoveMidiEvents(command) => {
+            validate_midi_event_indices(project, command.clip, &command.indices)?;
+            let midi = midi_content(project, command.clip)?;
+            for &index in &command.indices {
+                midi.events[index].at.checked_add(command.delta_ticks)?;
+            }
+        }
+        Command::SetMidiEventValue(command) => {
+            validate_midi_event_indices(project, command.clip, &[command.index])?;
+            midi_content(project, command.clip)?.events[command.index]
+                .kind
+                .with_value(command.value)?;
+        }
         Command::InsertEffect(command) => {
             let track = require_track(project, command.track)?;
             if command.at > track.chain().len() {
@@ -2795,6 +2928,10 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::MoveNotes(_) => CommandKind::MoveNotes,
         Command::ResizeNotes(_) => CommandKind::ResizeNotes,
         Command::SetNoteVelocity(_) => CommandKind::SetNoteVelocity,
+        Command::AddMidiEvents(_) => CommandKind::AddMidiEvents,
+        Command::DeleteMidiEvents(_) => CommandKind::DeleteMidiEvents,
+        Command::MoveMidiEvents(_) => CommandKind::MoveMidiEvents,
+        Command::SetMidiEventValue(_) => CommandKind::SetMidiEventValue,
         Command::InsertEffect(_) => CommandKind::InsertEffect,
         Command::SetEffectParam(_) => CommandKind::SetEffectParam,
         Command::SetEffectEnabled(_) => CommandKind::SetEffectEnabled,
@@ -3052,6 +3189,10 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         Command::MoveNotes(command) => midi_note_change(project, &after, command.clip),
         Command::ResizeNotes(command) => midi_note_change(project, &after, command.clip),
         Command::SetNoteVelocity(command) => midi_note_change(project, &after, command.clip),
+        Command::AddMidiEvents(command) => midi_event_change(project, &after, command.clip),
+        Command::DeleteMidiEvents(command) => midi_event_change(project, &after, command.clip),
+        Command::MoveMidiEvents(command) => midi_event_change(project, &after, command.clip),
+        Command::SetMidiEventValue(command) => midi_event_change(project, &after, command.clip),
         Command::InsertEffect(command) => DiffChange {
             target: DiffTarget::Effect(command.instance),
             operation: DiffOperation::Add,
@@ -3533,6 +3674,36 @@ fn sort_notes(midi: &mut MidiClipContent) {
         .sort_by_key(|note| (note.start.get(), note.key, note.len.get(), note.velocity));
 }
 
+fn validate_midi_events(events: &[MidiEvent]) -> Result<(), CommandError> {
+    for event in events {
+        event.validate()?;
+    }
+    Ok(())
+}
+
+fn validate_midi_event_indices(
+    project: &Project,
+    clip: ClipId,
+    indices: &[usize],
+) -> Result<(), CommandError> {
+    let count = midi_content(project, clip)?.events.len();
+    let mut sorted = indices.to_vec();
+    sorted.sort_unstable();
+    for (position, &index) in sorted.iter().enumerate() {
+        if index >= count {
+            return Err(CommandError::MidiEventIndexOutOfBounds { index, count });
+        }
+        if position > 0 && sorted[position - 1] == index {
+            return Err(CommandError::DuplicateMidiEventIndex(index));
+        }
+    }
+    Ok(())
+}
+
+fn sort_midi_events(midi: &mut MidiClipContent) {
+    midi.events.sort_by_key(|event| event.at.get());
+}
+
 fn midi_note_change(project: &Project, after: &Project, clip: ClipId) -> DiffChange {
     DiffChange {
         target: DiffTarget::Clip(clip),
@@ -3543,6 +3714,20 @@ fn midi_note_change(project: &Project, after: &Project, clip: ClipId) -> DiffCha
         after: midi_content(after, clip)
             .ok()
             .map(|midi| DiffValue::Notes(midi.notes.clone())),
+        quantize_error_samples: None,
+    }
+}
+
+fn midi_event_change(project: &Project, after: &Project, clip: ClipId) -> DiffChange {
+    DiffChange {
+        target: DiffTarget::Clip(clip),
+        operation: DiffOperation::Set,
+        before: midi_content(project, clip)
+            .ok()
+            .map(|midi| DiffValue::MidiEvents(midi.events.clone())),
+        after: midi_content(after, clip)
+            .ok()
+            .map(|midi| DiffValue::MidiEvents(midi.events.clone())),
         quantize_error_samples: None,
     }
 }
@@ -4075,6 +4260,20 @@ fn split_midi(
         }
     }
     left.notes = left_notes;
+    let mut left_events = Vec::new();
+    let mut right_events = Vec::new();
+    for event in &left.events {
+        if event.at.get() < split {
+            left_events.push(*event);
+        } else {
+            right_events.push(MidiEvent {
+                at: BeatTick::new(event.at.get() - split)?,
+                kind: event.kind,
+            });
+        }
+    }
+    left.events = left_events;
+    right.events = right_events;
     left.local_len = BeatTick::new(left.local_len.get().min(split))?;
     right.notes = right_notes;
     right.local_start = right.local_start.checked_add(split_tick.get())?;
@@ -4097,6 +4296,17 @@ fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), Comma
         }
     }
     midi.notes = notes;
+    midi.events = midi
+        .events
+        .iter()
+        .filter(|event| event.at.get() >= removed)
+        .map(|event| {
+            Ok(MidiEvent {
+                at: BeatTick::new(event.at.get() - removed)?,
+                kind: event.kind,
+            })
+        })
+        .collect::<Result<Vec<_>, CommandError>>()?;
     midi.local_start = midi.local_start.checked_add(removed)?;
     midi.local_len = BeatTick::new(midi.local_len.get().saturating_sub(removed))?;
     Ok(())
@@ -4117,6 +4327,7 @@ fn trim_midi_end(midi: &mut MidiClipContent, retained: i64) -> Result<(), Comman
         }
     }
     midi.notes = notes;
+    midi.events.retain(|event| event.at.get() < retained);
     midi.local_len = BeatTick::new(midi.local_len.get().min(retained))?;
     Ok(())
 }

@@ -10,10 +10,11 @@ use float_core::{
     Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
     ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, CurveShape,
     Db, DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
-    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
-    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetAutomationCurve, SetCrossfade, SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode,
-    TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent, MidiEventKind, MixerState,
+    Note, Pan, PermissionLevel, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta,
+    SampleTime, SendRoute, SetAutomationCurve, SetCrossfade, SetEffectParam, SetLoopRegion,
+    SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
+    TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -129,6 +130,16 @@ fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
 }
 
 fn midi_clip(id: u128, timeline_start: i64, len: i64, notes: Vec<Note>) -> Clip {
+    midi_clip_with_events(id, timeline_start, len, notes, Vec::new())
+}
+
+fn midi_clip_with_events(
+    id: u128,
+    timeline_start: i64,
+    len: i64,
+    notes: Vec<Note>,
+    events: Vec<MidiEvent>,
+) -> Clip {
     Clip::new(
         clip_id(id),
         ClipPlacement::Musical {
@@ -139,6 +150,7 @@ fn midi_clip(id: u128, timeline_start: i64, len: i64, notes: Vec<Note>) -> Clip 
         },
         ClipContent::Midi(MidiClipContent {
             notes,
+            events,
             local_start: BeatTick::ZERO,
             local_len: BeatTick::new(len).unwrap(),
         }),
@@ -3259,11 +3271,24 @@ fn test_loop_playback_wrap() {
 fn loop_wrap_and_note_chase_are_allocation_free() {
     let track = midi_synth_track(
         64_100,
-        vec![midi_clip(
+        vec![midi_clip_with_events(
             64_101,
             0,
             1_920_000,
             vec![midi_note(0, 1_920_000, 60, 100)],
+            vec![
+                MidiEvent {
+                    at: BeatTick::ZERO,
+                    kind: MidiEventKind::PitchBend { value: 10_000 },
+                },
+                MidiEvent {
+                    at: BeatTick::ZERO,
+                    kind: MidiEventKind::ControlChange {
+                        controller: 1,
+                        value: 64,
+                    },
+                },
+            ],
         )],
         TrackMixState::default(),
     );
@@ -3349,6 +3374,132 @@ fn loop_wrap_chases_held_note_and_repeats_note_off() {
         "the repeated note-off must release the chased voice"
     );
     service.shutdown().unwrap();
+}
+
+fn expressive_synth_track(id: u128, events: Vec<MidiEvent>) -> Track {
+    let mut synth = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(id + 1)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.synth".to_owned(),
+        },
+        "expressive-synth",
+        0,
+    );
+    synth.set_param("waveform".to_owned(), 0.0);
+    synth.set_param("attack_ms".to_owned(), 0.1);
+    synth.set_param("filter_cutoff_hz".to_owned(), 4_000.0);
+    synth.set_param("filter_env_amount".to_owned(), 0.0);
+    Track::from_parts(
+        track_id(id),
+        TrackKind::Midi,
+        "Expressive MIDI",
+        vec![midi_clip_with_events(
+            id + 2,
+            0,
+            3_840_000,
+            vec![midi_note(0, 3_840_000, 69, 127)],
+            events,
+        )],
+        vec![synth],
+        Vec::new(),
+        TrackMixState::default(),
+    )
+}
+
+fn render_graph_range(graph: &float_engine::CompiledGraph, start: u64, frames: usize) -> Vec<f32> {
+    let mut output = vec![0.0_f32; frames * 2];
+    let mut rendered = 0_usize;
+    while rendered < frames {
+        let chunk = (frames - rendered).min(4_096);
+        graph.render_offline_block(
+            start + rendered as u64,
+            &mut output[rendered * 2..(rendered + chunk) * 2],
+        );
+        rendered += chunk;
+    }
+    output
+}
+
+fn positive_crossing_frequency(samples: &[f32], skip_frames: usize) -> f64 {
+    let frames = samples.len() / 2;
+    let mut previous = samples[skip_frames.saturating_sub(1) * 2];
+    let crossings = (skip_frames..frames)
+        .filter(|&frame| {
+            let current = samples[frame * 2];
+            let crossed = previous <= 0.0 && current > 0.0;
+            previous = current;
+            crossed
+        })
+        .count();
+    crossings as f64 * f64::from(SAMPLE_RATE) / (frames - skip_frames) as f64
+}
+
+#[test]
+fn midi_clip_pitch_bend_changes_builtin_synth_rendered_pitch() {
+    let center = GraphCompiler::new()
+        .compile(
+            &build_project(vec![expressive_synth_track(68_100, Vec::new())], &[]),
+            &HashMap::new(),
+            1,
+        )
+        .unwrap();
+    let bent = GraphCompiler::new()
+        .compile(
+            &build_project(
+                vec![expressive_synth_track(
+                    68_200,
+                    vec![MidiEvent {
+                        at: BeatTick::ZERO,
+                        kind: MidiEventKind::PitchBend { value: 16_383 },
+                    }],
+                )],
+                &[],
+            ),
+            &HashMap::new(),
+            2,
+        )
+        .unwrap();
+    let center_audio = render_graph_range(&center, 0, 48_000);
+    let bent_audio = render_graph_range(&bent, 0, 48_000);
+    let center_hz = positive_crossing_frequency(&center_audio, 4_800);
+    let bent_hz = positive_crossing_frequency(&bent_audio, 4_800);
+    assert!((center_hz - 440.0).abs() < 1.0, "center={center_hz}");
+    assert!((bent_hz - 493.88).abs() < 1.0, "bent={bent_hz}");
+}
+
+#[test]
+fn controller_chase_restores_pitch_bend_on_seek_and_loop_wrap() {
+    let graph = GraphCompiler::new()
+        .compile(
+            &build_project(
+                vec![expressive_synth_track(
+                    68_300,
+                    vec![
+                        MidiEvent {
+                            at: BeatTick::ZERO,
+                            kind: MidiEventKind::PitchBend { value: 8_192 },
+                        },
+                        MidiEvent {
+                            at: BeatTick::new(960_000).unwrap(),
+                            kind: MidiEventKind::PitchBend { value: 16_383 },
+                        },
+                    ],
+                )],
+                &[],
+            ),
+            &HashMap::new(),
+            3,
+        )
+        .unwrap();
+
+    let seek_audio = render_graph_range(&graph, 36_000, 16_000);
+    let seek_hz = positive_crossing_frequency(&seek_audio, 2_000);
+    assert!((seek_hz - 493.88).abs() < 1.5, "seek={seek_hz}");
+
+    let wrapped_audio = render_graph_range(&graph, 0, 16_000);
+    let wrapped_hz = positive_crossing_frequency(&wrapped_audio, 2_000);
+    assert!((wrapped_hz - 440.0).abs() < 1.5, "wrap={wrapped_hz}");
 }
 
 #[test]

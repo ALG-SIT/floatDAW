@@ -119,6 +119,29 @@ pub enum RtEvent {
         /// MIDI key number.
         key: u8,
     },
+    /// Fourteen-bit MIDI pitch bend for one track.
+    PitchBend {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// Bend value in `0..=16383`, centered at 8192.
+        value: u16,
+    },
+    /// Seven-bit MIDI control change for one track.
+    ControlChange {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// Controller number.
+        controller: u8,
+        /// Controller value.
+        value: u8,
+    },
+    /// Seven-bit MIDI channel pressure for one track.
+    ChannelPressure {
+        /// Direct compiled-track target.
+        track: TrackId,
+        /// Pressure value.
+        value: u8,
+    },
 }
 
 /// v3.3 §4 event already converted to a callback-local offset.
@@ -219,14 +242,22 @@ impl RtEventSender {
                 return Err(EventQueueError::InvalidPluginValue { value });
             }
             RtEvent::SetPluginParam { .. } => {}
-            RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => {}
+            RtEvent::NoteOn { .. }
+            | RtEvent::NoteOff { .. }
+            | RtEvent::PitchBend { .. }
+            | RtEvent::ControlChange { .. }
+            | RtEvent::ChannelPressure { .. } => {}
         }
         match self.producer.push(event) {
             Ok(()) => Ok(()),
             Err(PushError::Full(event)) => {
                 if matches!(
                     event.event,
-                    RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. }
+                    RtEvent::NoteOn { .. }
+                        | RtEvent::NoteOff { .. }
+                        | RtEvent::PitchBend { .. }
+                        | RtEvent::ControlChange { .. }
+                        | RtEvent::ChannelPressure { .. }
                 ) {
                     return Err(EventQueueError::OverflowMailboxesExhausted);
                 }
@@ -395,7 +426,11 @@ impl LatestSetParamSlot {
         let (value, write) = match event.event {
             RtEvent::SetParam { value, write, .. } => (value, write.map_or(u8::MAX, write_code)),
             RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
-            RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => return,
+            RtEvent::NoteOn { .. }
+            | RtEvent::NoteOff { .. }
+            | RtEvent::PitchBend { .. }
+            | RtEvent::ControlChange { .. }
+            | RtEvent::ChannelPressure { .. } => return,
         };
         self.sequence.fetch_add(1, Ordering::AcqRel);
         self.sample_offset
@@ -486,7 +521,11 @@ fn overflow_key(event: BlockEvent) -> Option<OverflowKey> {
             event_kind: 1,
             parameter: plugin_parameter_code(parameter),
         }),
-        RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => None,
+        RtEvent::NoteOn { .. }
+        | RtEvent::NoteOff { .. }
+        | RtEvent::PitchBend { .. }
+        | RtEvent::ControlChange { .. }
+        | RtEvent::ChannelPressure { .. } => None,
     }
 }
 

@@ -344,6 +344,27 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Applies MIDI pitch bend when this processor is an instrument.
+    pub fn pitch_bend(&self, value: u16) {
+        if let Self::Synth(processor) = self {
+            processor.pitch_bend(value);
+        }
+    }
+
+    /// Applies a MIDI control change when this processor is an instrument.
+    pub fn control_change(&self, controller: u8, value: u8) {
+        if let Self::Synth(processor) = self {
+            processor.control_change(controller, value);
+        }
+    }
+
+    /// Applies MIDI channel pressure when this processor is an instrument.
+    pub fn channel_pressure(&self, value: u8) {
+        if let Self::Synth(processor) = self {
+            processor.channel_pressure(value);
+        }
+    }
+
     /// Clears instrument voice history without changing parameters.
     pub fn reset_instrument(&self) {
         if let Self::Synth(processor) = self {

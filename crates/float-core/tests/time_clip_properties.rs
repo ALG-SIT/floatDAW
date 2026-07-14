@@ -107,6 +107,7 @@ fn arb_content() -> impl Strategy<Value = ClipContent> {
         |(notes, local_start, local_len)| {
             ClipContent::Midi(MidiClipContent {
                 notes,
+                events: Vec::new(),
                 local_start,
                 local_len,
             })

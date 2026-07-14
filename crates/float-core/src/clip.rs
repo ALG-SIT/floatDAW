@@ -35,6 +35,16 @@ pub enum ClipModelError {
     /// A pitch offset exceeded the supported two-octave range.
     #[error("clip pitch must be between -24 and 24 semitones, got {0}")]
     InvalidPitch(f64),
+    /// A typed MIDI value exceeded its protocol range.
+    #[error("{field} must be at most {maximum}, got {value}")]
+    InvalidMidiValue {
+        /// Name of the rejected MIDI field.
+        field: &'static str,
+        /// Rejected value.
+        value: u16,
+        /// Inclusive maximum.
+        maximum: u16,
+    },
     /// A sample nudge was requested for a musical placement.
     #[error("sample nudge requires an absolute clip placement")]
     SampleNudgeRequiresAbsolutePlacement,
@@ -388,11 +398,113 @@ pub struct Note {
     pub velocity: u8,
 }
 
+/// One non-note MIDI expression event stored in a MIDI clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MidiEventKind {
+    /// Fourteen-bit pitch bend in `0..=16383`, with 8192 as the center position.
+    PitchBend {
+        /// Fourteen-bit bend value.
+        value: u16,
+    },
+    /// Seven-bit MIDI control change.
+    ControlChange {
+        /// Seven-bit controller number.
+        controller: u8,
+        /// Seven-bit controller value.
+        value: u8,
+    },
+    /// Seven-bit MIDI channel pressure.
+    ChannelPressure {
+        /// Seven-bit pressure value.
+        value: u8,
+    },
+}
+
+impl MidiEventKind {
+    /// Validates the typed MIDI value ranges.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        match self {
+            Self::PitchBend { value } if value > 16_383 => Err(ClipModelError::InvalidMidiValue {
+                field: "pitch bend",
+                value,
+                maximum: 16_383,
+            }),
+            Self::ControlChange { controller, .. } if controller > 127 => {
+                Err(ClipModelError::InvalidMidiValue {
+                    field: "MIDI controller",
+                    value: u16::from(controller),
+                    maximum: 127,
+                })
+            }
+            Self::ControlChange { value, .. } | Self::ChannelPressure { value } if value > 127 => {
+                Err(ClipModelError::InvalidMidiValue {
+                    field: "MIDI controller value",
+                    value: u16::from(value),
+                    maximum: 127,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Replaces this event's editable value while retaining its event type.
+    pub fn with_value(self, value: u16) -> Result<Self, ClipModelError> {
+        let updated = match self {
+            Self::PitchBend { .. } => Self::PitchBend { value },
+            Self::ControlChange { controller, .. } if value <= 127 => Self::ControlChange {
+                controller,
+                value: value as u8,
+            },
+            Self::ChannelPressure { .. } if value <= 127 => {
+                Self::ChannelPressure { value: value as u8 }
+            }
+            Self::ControlChange { .. } | Self::ChannelPressure { .. } => {
+                return Err(ClipModelError::InvalidMidiValue {
+                    field: "MIDI controller value",
+                    value,
+                    maximum: 127,
+                });
+            }
+        };
+        updated.validate()?;
+        Ok(updated)
+    }
+
+    /// Returns the editable numeric value regardless of event type.
+    pub const fn value(self) -> u16 {
+        match self {
+            Self::PitchBend { value } => value,
+            Self::ControlChange { value, .. } | Self::ChannelPressure { value } => value as u16,
+        }
+    }
+}
+
+/// One clip-local non-note MIDI event in musical time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MidiEvent {
+    /// Event position relative to the MIDI content.
+    pub at: BeatTick,
+    /// Typed MIDI event payload.
+    pub kind: MidiEventKind,
+}
+
+impl MidiEvent {
+    /// Validates the position and typed value range.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        self.at.validate()?;
+        self.kind.validate()
+    }
+}
+
 /// v3.3 §1.2: clip-local MIDI content whose times are all musical.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MidiClipContent {
     /// Clip-local musical notes.
     pub notes: Vec<Note>,
+    /// Clip-local controller and expression events.
+    #[serde(default)]
+    pub events: Vec<MidiEvent>,
     /// Musical offset into the MIDI content.
     pub local_start: BeatTick,
     /// Musical length of the MIDI content.
@@ -420,6 +532,9 @@ impl ClipContent {
                 for note in &midi.notes {
                     note.start.validate()?;
                     note.len.validate()?;
+                }
+                for event in &midi.events {
+                    event.validate()?;
                 }
                 Ok(())
             }

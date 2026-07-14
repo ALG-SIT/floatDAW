@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
 const ROUTING_SCHEMA_VERSION: u32 = 3;
 const CYCLE_SCHEMA_VERSION: u32 = 4;
+const AUTOMATION_SCHEMA_VERSION: u32 = 5;
 
 fn supported_schema(version: u32) -> bool {
     matches!(
@@ -23,6 +24,7 @@ fn supported_schema(version: u32) -> bool {
             | PRE_FADER_SCHEMA_VERSION
             | ROUTING_SCHEMA_VERSION
             | CYCLE_SCHEMA_VERSION
+            | AUTOMATION_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }

@@ -760,6 +760,8 @@ pub const SYNTH_PARAMETERS: &[ParameterMetadata] = &[
 ];
 
 const SYNTH_VOICE_FREE: u8 = u8::MAX;
+const PITCH_BEND_CENTER: u16 = 8_192;
+const PITCH_BEND_RANGE_SEMITONES: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -792,6 +794,7 @@ struct SynthVoice {
     age: AtomicU64,
     filter_low: AtomicU64,
     filter_band: AtomicU64,
+    key_down: AtomicBool,
 }
 
 impl SynthVoice {
@@ -805,6 +808,7 @@ impl SynthVoice {
             age: AtomicU64::new(0),
             filter_low: AtomicU64::new(0.0_f64.to_bits()),
             filter_band: AtomicU64::new(0.0_f64.to_bits()),
+            key_down: AtomicBool::new(false),
         }
     }
 
@@ -817,6 +821,7 @@ impl SynthVoice {
         self.velocity.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.filter_low.store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.filter_band.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.key_down.store(false, Ordering::Relaxed);
     }
 }
 
@@ -836,6 +841,10 @@ pub struct PolySynth {
     filter_env_amount: AtomicU64,
     velocity_sensitivity: AtomicU64,
     gain_db: AtomicU64,
+    pitch_bend: AtomicU32,
+    sustain_pedal: AtomicBool,
+    mod_wheel: AtomicU8,
+    channel_pressure: AtomicU8,
     next_age: AtomicU64,
     voices: [SynthVoice; SYNTH_VOICE_COUNT],
 }
@@ -855,6 +864,10 @@ impl PolySynth {
             filter_env_amount: AtomicU64::new(0.25_f64.to_bits()),
             velocity_sensitivity: AtomicU64::new(0.8_f64.to_bits()),
             gain_db: AtomicU64::new((-12.0_f64).to_bits()),
+            pitch_bend: AtomicU32::new(u32::from(PITCH_BEND_CENTER)),
+            sustain_pedal: AtomicBool::new(false),
+            mod_wheel: AtomicU8::new(0),
+            channel_pressure: AtomicU8::new(0),
             next_age: AtomicU64::new(1),
             voices: std::array::from_fn(|_| SynthVoice::new()),
         }
@@ -936,6 +949,7 @@ impl PolySynth {
         voice
             .filter_band
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        voice.key_down.store(true, Ordering::Release);
     }
 
     /// Releases the oldest held voice matching a MIDI note number.
@@ -945,18 +959,60 @@ impl PolySynth {
             .iter()
             .filter(|voice| {
                 voice.note.load(Ordering::Acquire) == note
+                    && voice.key_down.load(Ordering::Acquire)
                     && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
                         != EnvelopeStage::Release
             })
             .min_by_key(|voice| voice.age.load(Ordering::Acquire))
         {
-            voice
-                .stage
-                .store(EnvelopeStage::Release as u8, Ordering::Release);
+            voice.key_down.store(false, Ordering::Release);
+            if !self.sustain_pedal.load(Ordering::Acquire) {
+                voice
+                    .stage
+                    .store(EnvelopeStage::Release as u8, Ordering::Release);
+            }
         }
     }
 
-    /// Clears every voice and filter history without changing parameters.
+    /// Applies one fourteen-bit MIDI pitch-bend value to every active voice.
+    pub fn pitch_bend(&self, value: u16) {
+        self.pitch_bend
+            .store(u32::from(value.min(16_383)), Ordering::Release);
+    }
+
+    /// Applies a supported MIDI controller and harmlessly ignores unknown controllers.
+    pub fn control_change(&self, controller: u8, value: u8) {
+        let value = value.min(127);
+        match controller {
+            1 => self.mod_wheel.store(value, Ordering::Release),
+            64 => {
+                let enabled = value >= 64;
+                let was_enabled = self.sustain_pedal.swap(enabled, Ordering::AcqRel);
+                if was_enabled && !enabled {
+                    for voice in &self.voices {
+                        if !voice.key_down.load(Ordering::Acquire)
+                            && voice.note.load(Ordering::Acquire) != SYNTH_VOICE_FREE
+                            && EnvelopeStage::from_u8(voice.stage.load(Ordering::Acquire))
+                                != EnvelopeStage::Release
+                        {
+                            voice
+                                .stage
+                                .store(EnvelopeStage::Release as u8, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Stores MIDI channel pressure for forward-compatible controller state.
+    pub fn channel_pressure(&self, value: u8) {
+        self.channel_pressure
+            .store(value.min(127), Ordering::Release);
+    }
+
+    /// Clears every voice and filter history without changing parameters or controllers.
     pub fn reset(&self) {
         for voice in &self.voices {
             voice.reset();
@@ -991,6 +1047,13 @@ impl PolySynth {
         let velocity_sensitivity = self.load(&self.velocity_sensitivity);
         let gain = 10.0_f64.powf(self.load(&self.gain_db) / 20.0);
         let waveform = self.waveform.load(Ordering::Acquire);
+        let pitch_bend = self.pitch_bend.load(Ordering::Acquire) as u16;
+        let bend_semitones = if pitch_bend >= PITCH_BEND_CENTER {
+            f64::from(pitch_bend - PITCH_BEND_CENTER) / 8_191.0
+        } else {
+            -f64::from(PITCH_BEND_CENTER - pitch_bend) / 8_192.0
+        } * PITCH_BEND_RANGE_SEMITONES;
+        let mod_wheel = f64::from(self.mod_wheel.load(Ordering::Acquire)) / 127.0;
         let mut output = 0.0_f64;
         for voice in &self.voices {
             let note = voice.note.load(Ordering::Acquire);
@@ -1035,7 +1098,7 @@ impl PolySynth {
             if next_stage != stage {
                 voice.stage.store(next_stage as u8, Ordering::Relaxed);
             }
-            let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0) / 12.0);
+            let frequency = 440.0 * 2.0_f64.powf((f64::from(note) - 69.0 + bend_semitones) / 12.0);
             let phase_delta = (frequency / self.sample_rate).min(0.49);
             let phase = f64::from_bits(voice.phase.load(Ordering::Relaxed));
             let oscillator = oscillator_sample(waveform, phase, phase_delta);
@@ -1044,7 +1107,7 @@ impl PolySynth {
                 .store((phase + phase_delta).fract().to_bits(), Ordering::Relaxed);
             let velocity = f64::from_bits(voice.velocity.load(Ordering::Relaxed));
             let velocity_gain = 1.0 - velocity_sensitivity + velocity_sensitivity * velocity;
-            let voice_cutoff = (cutoff * 2.0_f64.powf(env_amount * level * 5.0))
+            let voice_cutoff = (cutoff * 2.0_f64.powf(env_amount * level * 5.0 + mod_wheel * 2.0))
                 .clamp(20.0, (self.sample_rate * 0.45).min(20_000.0));
             let filtered =
                 process_svf(voice, oscillator, self.sample_rate, voice_cutoff, resonance);
@@ -3057,6 +3120,84 @@ mod tests {
             assert_eq!(first_left.to_bits(), second_left.to_bits());
             assert_eq!(first_right.to_bits(), second_right.to_bits());
         }
+    }
+
+    fn synth_positive_crossing_frequency(synth: &PolySynth, frames: usize, skip: usize) -> f64 {
+        let mut previous = 0.0_f32;
+        let mut crossings = 0_usize;
+        for frame in 0..frames {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+            if frame >= skip && previous <= 0.0 && left > 0.0 {
+                crossings += 1;
+            }
+            previous = left;
+        }
+        crossings as f64 * 48_000.0 / (frames - skip) as f64
+    }
+
+    #[test]
+    fn synth_pitch_bend_changes_rendered_frequency_by_two_semitones() {
+        let center = PolySynth::new(48_000);
+        let bent = PolySynth::new(48_000);
+        for synth in [&center, &bent] {
+            assert!(synth.set_parameter("waveform", 0.0));
+            assert!(synth.set_parameter("attack_ms", 0.1));
+            assert!(synth.set_parameter("filter_cutoff_hz", 4_000.0));
+            assert!(synth.set_parameter("filter_env_amount", 0.0));
+            synth.note_on(69, 127);
+        }
+        bent.pitch_bend(16_383);
+        let center_hz = synth_positive_crossing_frequency(&center, 48_000, 4_800);
+        let bent_hz = synth_positive_crossing_frequency(&bent, 48_000, 4_800);
+        let expected_ratio = 2.0_f64.powf(2.0 / 12.0);
+        assert!((center_hz - 440.0).abs() < 1.0, "center={center_hz}");
+        assert!(
+            (bent_hz / center_hz - expected_ratio).abs() < 0.005,
+            "center={center_hz}, bent={bent_hz}"
+        );
+    }
+
+    #[test]
+    fn synth_cc64_holds_released_voice_until_pedal_is_lifted() {
+        let synth = PolySynth::new(48_000);
+        assert!(synth.set_parameter("attack_ms", 0.1));
+        assert!(synth.set_parameter("release_ms", 1.0));
+        synth.note_on(60, 100);
+        synth.control_change(64, 127);
+        synth.note_off(60);
+        for _ in 0..5_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 1);
+        synth.control_change(64, 0);
+        for _ in 0..5_000 {
+            let (mut left, mut right) = (0.0, 0.0);
+            synth.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn synth_cc1_changes_filter_response() {
+        let closed = PolySynth::new(48_000);
+        let open = PolySynth::new(48_000);
+        for synth in [&closed, &open] {
+            assert!(synth.set_parameter("filter_cutoff_hz", 300.0));
+            assert!(synth.set_parameter("filter_env_amount", 0.0));
+            synth.note_on(69, 127);
+        }
+        open.control_change(1, 127);
+        let mut difference = 0.0_f32;
+        for _ in 0..4_096 {
+            let (mut closed_left, mut closed_right) = (0.0, 0.0);
+            let (mut open_left, mut open_right) = (0.0, 0.0);
+            closed.process_frame(&mut closed_left, &mut closed_right);
+            open.process_frame(&mut open_left, &mut open_right);
+            difference += (closed_left - open_left).abs();
+        }
+        assert!(difference > 0.1);
     }
 
     #[test]

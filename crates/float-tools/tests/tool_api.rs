@@ -244,11 +244,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v10_capabilities_publish_embedding_analysis() {
-    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v5");
+fn schema_v11_capabilities_publish_embedding_analysis() {
+    let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v11");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 10);
-    assert_eq!(capabilities.command_schema_version, 10);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 11);
+    assert_eq!(capabilities.command_schema_version, 11);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -258,7 +258,7 @@ fn schema_v10_capabilities_publish_embedding_analysis() {
 }
 
 #[test]
-fn schema_v10_publishes_crossfade_as_one_command_envelope() {
+fn schema_v11_publishes_crossfade_as_one_command_envelope() {
     let schema = command_schema(CommandKind::SetCrossfade).unwrap();
     assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
     let encoded = serde_json::to_string(&schema).unwrap();
@@ -416,6 +416,16 @@ fn phase4_midi_commands_are_published() {
     assert!(api.get_command_schema(CommandKind::MoveNotes).is_ok());
     assert!(api.get_command_schema(CommandKind::ResizeNotes).is_ok());
     assert!(api.get_command_schema(CommandKind::SetNoteVelocity).is_ok());
+    assert!(api.get_command_schema(CommandKind::AddMidiEvents).is_ok());
+    assert!(
+        api.get_command_schema(CommandKind::DeleteMidiEvents)
+            .is_ok()
+    );
+    assert!(api.get_command_schema(CommandKind::MoveMidiEvents).is_ok());
+    assert!(
+        api.get_command_schema(CommandKind::SetMidiEventValue)
+            .is_ok()
+    );
     assert!(api.get_command_schema(CommandKind::InsertEffect).is_ok());
     assert!(
         api.get_command_schema(CommandKind::AddAutomationPoint)

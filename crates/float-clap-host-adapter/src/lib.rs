@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clack_extensions::latency::PluginLatency;
 use clack_extensions::params::PluginParams;
 use clack_extensions::state::PluginState;
-use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent, ParamValueEvent};
+use clack_host::events::event_types::{MidiEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::prelude::*;
 use clack_host::utils::Cookie;
 use thiserror::Error;
@@ -106,6 +106,41 @@ pub struct RetainedNoteEvent {
     pub note_on: bool,
 }
 
+/// One sample-accurate raw MIDI 1.0 event sent to a retained CLAP process call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetainedMidiEvent {
+    /// Direct `clap_event_header.time` block offset.
+    pub sample_offset: u32,
+    /// CLAP-native note or raw MIDI payload.
+    pub message: RetainedMidiMessage,
+}
+
+/// Allocation-free MIDI payload retained for one CLAP block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainedMidiMessage {
+    /// CLAP note-on payload.
+    NoteOn {
+        /// MIDI key number.
+        key: u8,
+        /// MIDI velocity.
+        velocity: u8,
+    },
+    /// CLAP note-off payload.
+    NoteOff {
+        /// MIDI key number.
+        key: u8,
+    },
+    /// Raw MIDI 1.0 payload used for CC, pitch bend, and channel pressure.
+    Raw([u8; 3]),
+}
+
+fn clap_midi_event(event: RetainedMidiEvent) -> MidiEvent {
+    let RetainedMidiMessage::Raw(data) = event.message else {
+        unreachable!("raw CLAP MIDI conversion requires a raw payload");
+    };
+    MidiEvent::new(event.sample_offset, 0, data)
+}
+
 struct RetainedRuntime {
     started: Option<StartedPluginAudioProcessor<FloatHost>>,
     stopped: Option<StoppedPluginAudioProcessor<FloatHost>>,
@@ -160,7 +195,7 @@ struct RetainedChainState {
     audio: Vec<f32>,
     dry: Vec<f32>,
     events: Vec<Vec<RetainedParameterEvent>>,
-    note_events: Vec<Vec<RetainedNoteEvent>>,
+    midi_events: Vec<Vec<RetainedMidiEvent>>,
     frames: usize,
 }
 
@@ -216,7 +251,7 @@ impl RetainedClapChain {
                 events: (0..processors.len())
                     .map(|_| Vec::with_capacity(event_capacity))
                     .collect(),
-                note_events: (0..processors.len())
+                midi_events: (0..processors.len())
                     .map(|_| Vec::with_capacity(event_capacity))
                     .collect(),
                 frames: 0,
@@ -271,7 +306,7 @@ impl RetainedClapChain {
         for events in &mut state.events {
             events.clear();
         }
-        for events in &mut state.note_events {
+        for events in &mut state.midi_events {
             events.clear();
         }
         self.access.store(false, Ordering::Release);
@@ -314,7 +349,7 @@ impl RetainedClapChain {
             && event.value.is_finite();
         let pushed = if valid {
             let events = &mut state.events[processor];
-            if events.len() + state.note_events[processor].len() < self.event_capacity
+            if events.len() + state.midi_events[processor].len() < self.event_capacity
                 && events
                     .last()
                     .is_none_or(|previous| previous.sample_offset <= event.sample_offset)
@@ -333,6 +368,26 @@ impl RetainedClapChain {
 
     /// Appends one ordered MIDI note event for one retained instance.
     pub fn push_note_event(&self, processor: usize, event: RetainedNoteEvent) -> bool {
+        self.push_midi_event(
+            processor,
+            RetainedMidiEvent {
+                sample_offset: event.sample_offset,
+                message: if event.note_on {
+                    RetainedMidiMessage::NoteOn {
+                        key: event.key.min(127),
+                        velocity: event.velocity.min(127),
+                    }
+                } else {
+                    RetainedMidiMessage::NoteOff {
+                        key: event.key.min(127),
+                    }
+                },
+            },
+        )
+    }
+
+    /// Appends one ordered raw MIDI event for one retained instance.
+    pub fn push_midi_event(&self, processor: usize, event: RetainedMidiEvent) -> bool {
         if self
             .access
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -343,9 +398,9 @@ impl RetainedClapChain {
         // SAFETY: guarded as in `begin_block`.
         let state = unsafe { &mut *self.state.get() };
         let valid =
-            processor < state.note_events.len() && (event.sample_offset as usize) < state.frames;
+            processor < state.midi_events.len() && (event.sample_offset as usize) < state.frames;
         let pushed = if valid {
-            let events = &mut state.note_events[processor];
+            let events = &mut state.midi_events[processor];
             if events.len() + state.events[processor].len() < self.event_capacity
                 && events
                     .last()
@@ -382,7 +437,7 @@ impl RetainedClapChain {
             if !processor.process_stereo_in_place(
                 &mut state.audio[..samples],
                 &state.events[index],
-                &state.note_events[index],
+                &state.midi_events[index],
             ) {
                 ok = false;
                 break;
@@ -606,7 +661,7 @@ impl RetainedClapProcessor {
         &self,
         audio: &mut [f32],
         events: &[RetainedParameterEvent],
-        note_events: &[RetainedNoteEvent],
+        midi_events: &[RetainedMidiEvent],
     ) -> bool {
         if !audio.len().is_multiple_of(2) {
             return false;
@@ -614,7 +669,7 @@ impl RetainedClapProcessor {
         let frames = audio.len() / 2;
         if frames > self.max_frames
             || events.len() > self.event_capacity
-            || events.len().saturating_add(note_events.len()) > self.event_capacity
+            || events.len().saturating_add(midi_events.len()) > self.event_capacity
         {
             return false;
         }
@@ -624,10 +679,10 @@ impl RetainedClapProcessor {
             || events
                 .windows(2)
                 .any(|pair| pair[0].sample_offset > pair[1].sample_offset)
-            || note_events
+            || midi_events
                 .iter()
                 .any(|event| event.sample_offset as usize >= frames)
-            || note_events
+            || midi_events
                 .windows(2)
                 .any(|pair| pair[0].sample_offset > pair[1].sample_offset)
         {
@@ -658,11 +713,11 @@ impl RetainedClapProcessor {
         runtime.input_events.clear();
         let mut parameter_index = 0;
         let mut note_index = 0;
-        while parameter_index < events.len() || note_index < note_events.len() {
-            let take_parameter = note_index == note_events.len()
+        while parameter_index < events.len() || note_index < midi_events.len() {
+            let take_parameter = note_index == midi_events.len()
                 || (parameter_index < events.len()
                     && events[parameter_index].sample_offset
-                        <= note_events[note_index].sample_offset);
+                        <= midi_events[note_index].sample_offset);
             if take_parameter {
                 let event = events[parameter_index];
                 runtime.input_events.push(&ParamValueEvent::new(
@@ -674,18 +729,27 @@ impl RetainedClapProcessor {
                 ));
                 parameter_index += 1;
             } else {
-                let event = note_events[note_index];
-                let target = Pckn::new(0_u16, 0_u16, u16::from(event.key), u32::from(event.key));
-                if event.note_on {
-                    runtime.input_events.push(&NoteOnEvent::new(
-                        event.sample_offset,
-                        target,
-                        f64::from(event.velocity) / 127.0,
-                    ));
-                } else {
-                    runtime
-                        .input_events
-                        .push(&NoteOffEvent::new(event.sample_offset, target, 0.0));
+                let event = midi_events[note_index];
+                match event.message {
+                    RetainedMidiMessage::NoteOn { key, velocity } => {
+                        let target = Pckn::new(0_u16, 0_u16, u16::from(key), u32::from(key));
+                        runtime.input_events.push(&NoteOnEvent::new(
+                            event.sample_offset,
+                            target,
+                            f64::from(velocity) / 127.0,
+                        ));
+                    }
+                    RetainedMidiMessage::NoteOff { key } => {
+                        let target = Pckn::new(0_u16, 0_u16, u16::from(key), u32::from(key));
+                        runtime.input_events.push(&NoteOffEvent::new(
+                            event.sample_offset,
+                            target,
+                            0.0,
+                        ));
+                    }
+                    RetainedMidiMessage::Raw(_) => {
+                        runtime.input_events.push(&clap_midi_event(event));
+                    }
                 }
                 note_index += 1;
             }
@@ -733,6 +797,28 @@ impl RetainedClapProcessor {
             audio[frame * 2 + 1] = runtime.output_channels[1][frame];
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_pitch_bend_and_cc_become_raw_clap_midi_events() {
+        let pitch_bend = clap_midi_event(RetainedMidiEvent {
+            sample_offset: 17,
+            message: RetainedMidiMessage::Raw([0xE0, 0x00, 0x40]),
+        });
+        assert_eq!(pitch_bend.header().time(), 17);
+        assert_eq!(pitch_bend.data(), [0xE0, 0x00, 0x40]);
+
+        let control_change = clap_midi_event(RetainedMidiEvent {
+            sample_offset: 23,
+            message: RetainedMidiMessage::Raw([0xB0, 64, 127]),
+        });
+        assert_eq!(control_change.header().time(), 23);
+        assert_eq!(control_change.data(), [0xB0, 64, 127]);
     }
 }
 

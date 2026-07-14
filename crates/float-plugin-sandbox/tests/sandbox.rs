@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    PluginHealth, SandboxGainChain, SandboxNoteEvent, SandboxParameterEvent, SandboxSupervisor,
+    PluginHealth, SandboxGainChain, SandboxMidiEvent, SandboxNoteEvent, SandboxParameterEvent,
+    SandboxSupervisor,
 };
 
 fn host_binary() -> &'static Path {
@@ -59,6 +60,25 @@ fn sandbox_bridge_accepts_ordered_sample_accurate_note_events() {
         velocity: 0,
         note_on: false,
     }));
+}
+
+#[test]
+fn sandbox_shm_preserves_pitch_bend_and_cc_for_vst3_and_au_children() {
+    let chain = SandboxGainChain::local_fallback(0);
+    let expected = vec![
+        SandboxMidiEvent {
+            sample_offset: 11,
+            data: [0xE0, 0x00, 0x40],
+        },
+        SandboxMidiEvent {
+            sample_offset: 29,
+            data: [0xB0, 64, 127],
+        },
+    ];
+    for event in &expected {
+        assert!(chain.push_midi_event(*event));
+    }
+    assert_eq!(chain.queued_midi_events_for_test(), expected);
 }
 
 #[test]

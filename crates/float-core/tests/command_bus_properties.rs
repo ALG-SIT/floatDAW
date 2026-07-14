@@ -1,17 +1,18 @@
 //! Transaction, permission, history, and structured-diff acceptance tests.
 
 use float_core::{
-    Actor, AddAutomationPoint, AddClip, AddMediaAsset, AddNotes, AddTrack, ApplyBatchResult,
-    ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent, ClipExtent, ClipFades,
-    ClipId, ClipPlacement, Command, CommandBus, CommandError, CommandImpl, CommandKind,
-    CommandPolicy, CreativeIntentId, CurveShape, Db, DeleteClip, DeleteNotes, DeleteTrack,
-    DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId,
-    MediaStorageMode, MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel,
-    Project, ProjectId, ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes,
-    SampleTime, SetAutomationCurve, SetClipGain, SetClipTimebase, SetCreativeIntent,
-    SetCreativeIntentVector, SetFade, SetLoopRegion, SetNoteVelocity, SetTempo, SetTrackParam,
-    SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
-    TrackKind, TrackMixState, TrackParam, TrimClip, UpsertSend,
+    Actor, AddAutomationPoint, AddClip, AddMediaAsset, AddMidiEvents, AddNotes, AddTrack,
+    ApplyBatchResult, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
+    ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandError, CommandImpl,
+    CommandKind, CommandPolicy, CreativeIntentId, CurveShape, Db, DeleteClip, DeleteMidiEvents,
+    DeleteNotes, DeleteTrack, DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement,
+    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent, MidiEventKind, MixerState,
+    MoveClip, MoveMidiEvents, MoveNotes, Note, PermissionLevel, Project, ProjectId, ProjectMeta,
+    RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetAutomationCurve,
+    SetClipGain, SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade,
+    SetLoopRegion, SetMidiEventValue, SetNoteVelocity, SetTempo, SetTrackParam, SplitClip,
+    StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId, TrackKind,
+    TrackMixState, TrackParam, TrimClip, UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -200,6 +201,7 @@ fn midi_clip(id: u128, start: i64, length: i64, notes: Vec<Note>) -> Clip {
         },
         ClipContent::Midi(MidiClipContent {
             notes,
+            events: Vec::new(),
             local_start: BeatTick::ZERO,
             local_len: BeatTick::new(length).unwrap(),
         }),
@@ -700,6 +702,96 @@ fn midi_note_commands_commit_diff_and_undo_through_command_bus() {
     )
     .unwrap();
     assert_eq!(bus.project(), &before);
+}
+
+#[test]
+fn midi_event_commands_validate_commit_diff_and_undo() {
+    let track = midi_track(
+        68,
+        vec![midi_clip(69, 0, 1_920_000, Vec::new())],
+        "MIDI expression",
+    );
+    let mut bus = CommandBus::new(project(vec![track]));
+    let before = bus.project().clone();
+    let events = vec![
+        MidiEvent {
+            at: BeatTick::new(100).unwrap(),
+            kind: MidiEventKind::PitchBend { value: 10_000 },
+        },
+        MidiEvent {
+            at: BeatTick::new(200).unwrap(),
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value: 64,
+            },
+        },
+        MidiEvent {
+            at: BeatTick::new(300).unwrap(),
+            kind: MidiEventKind::ChannelPressure { value: 80 },
+        },
+    ];
+    let result = bus
+        .apply_batch(
+            Batch::new(
+                "edit MIDI expression",
+                vec![
+                    Command::AddMidiEvents(AddMidiEvents {
+                        clip: clip_id(69),
+                        events,
+                    }),
+                    Command::MoveMidiEvents(MoveMidiEvents {
+                        clip: clip_id(69),
+                        indices: vec![0, 2],
+                        delta_ticks: 50,
+                    }),
+                    Command::SetMidiEventValue(SetMidiEventValue {
+                        clip: clip_id(69),
+                        index: 1,
+                        value: 99,
+                    }),
+                    Command::DeleteMidiEvents(DeleteMidiEvents {
+                        clip: clip_id(69),
+                        indices: vec![0],
+                    }),
+                ],
+            ),
+            user_context(
+                680,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            ),
+        )
+        .unwrap();
+    let ApplyBatchResult::Committed(commit) = result else {
+        panic!("MIDI event batch must commit");
+    };
+    assert_eq!(commit.structured_diff().changes().len(), 4);
+    assert!(matches!(
+        commit.structured_diff().changes()[0].after,
+        Some(float_core::DiffValue::MidiEvents(_))
+    ));
+    let (_, clip) = bus.project().clip(clip_id(69)).unwrap();
+    let ClipContent::Midi(midi) = &clip.content else {
+        panic!("clip should remain MIDI");
+    };
+    assert_eq!(midi.events.len(), 2);
+    assert_eq!(midi.events[0].kind.value(), 99);
+    assert_eq!(midi.events[1].at.get(), 350);
+
+    bus.undo(
+        &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        false,
+    )
+    .unwrap();
+    assert_eq!(bus.project(), &before);
+
+    let invalid = AddMidiEvents {
+        clip: clip_id(69),
+        events: vec![MidiEvent {
+            at: BeatTick::ZERO,
+            kind: MidiEventKind::PitchBend { value: 20_000 },
+        }],
+    };
+    assert!(invalid.validate(bus.project()).is_err());
 }
 
 #[test]

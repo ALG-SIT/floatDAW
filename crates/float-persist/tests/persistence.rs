@@ -6,10 +6,10 @@ use float_core::{
     AudioClipContent, AutomationLane, AutomationLaneId, AutomationTarget, BeatTick, Clip,
     ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId,
     CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve, InstanceId, IntentScope,
-    IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MidiClipContent,
-    MixerState, Note, Pan, PreferenceAction, PreferenceEvent, Project, ProjectId, ProjectMeta,
-    ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature, Track, TrackId,
-    TrackKind, TrackMixState,
+    IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent,
+    MidiEventKind, MixerState, Note, Pan, PreferenceAction, PreferenceEvent, Project, ProjectId,
+    ProjectMeta, ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature,
+    Track, TrackId, TrackKind, TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
@@ -177,6 +177,7 @@ fn generated_project(
                 key: 64,
                 velocity: 100,
             }],
+            events: Vec::new(),
             local_start: BeatTick::ZERO,
             local_len: BeatTick::new(beat_len).unwrap(),
         }),
@@ -318,6 +319,57 @@ fn legacy_project_without_markers_or_clip_attributes_loads_with_defaults() {
             assert!(!clip.reversed);
         }
     }
+}
+
+#[test]
+fn schema_five_midi_clip_without_events_migrates_to_empty_events() {
+    let project = generated_project(68, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(68), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(5);
+    json["tracks"][3]["clips"][0]["content"]["value"]
+        .as_object_mut()
+        .unwrap()
+        .remove("events");
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
+        panic!("expected MIDI clip");
+    };
+    assert!(midi.events.is_empty());
+}
+
+#[test]
+fn midi_expression_events_round_trip_in_schema_six() {
+    let project = generated_project(680, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
+    let bytes = serialize_project_json(&project, ProjectRevision::new(680), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    let expected = vec![
+        MidiEvent {
+            at: BeatTick::new(120).unwrap(),
+            kind: MidiEventKind::PitchBend { value: 12_000 },
+        },
+        MidiEvent {
+            at: BeatTick::new(240).unwrap(),
+            kind: MidiEventKind::ControlChange {
+                controller: 64,
+                value: 127,
+            },
+        },
+    ];
+    json["tracks"][3]["clips"][0]["content"]["value"]["events"] =
+        serde_json::to_value(&expected).unwrap();
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
+        panic!("expected MIDI clip");
+    };
+    assert_eq!(midi.events, expected);
+    let encoded =
+        serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap();
+    let reloaded = deserialize_project_json(&encoded).unwrap();
+    assert_eq!(reloaded.project(), loaded.project());
 }
 
 #[test]

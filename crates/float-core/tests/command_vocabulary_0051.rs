@@ -55,6 +55,7 @@ fn fixture() -> Project {
                 note(480, 100, 60, 90),
                 note(970, 100, 64, 100),
             ],
+            events: Vec::new(),
             local_start: BeatTick::ZERO,
             local_len: BeatTick::new(3_840).unwrap(),
         }),

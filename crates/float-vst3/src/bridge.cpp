@@ -4,6 +4,7 @@
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
@@ -363,6 +364,7 @@ struct FloatVst3Handle {
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
+    ParamID midi_mapping[kCountCtrlNumber] {};
     class InputEvents final : public IEventList {
     public:
         tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -449,7 +451,31 @@ bool create_component(FloatVst3Handle& handle, std::string& error) {
     return false;
 }
 
+bool decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
+                            CtrlNumber& controller, ParamValue& value) {
+    const uint8_t message = status & 0xF0;
+    if (message == 0xB0) {
+        controller = static_cast<CtrlNumber>(data1 & 0x7F);
+        value = static_cast<ParamValue>(data2 & 0x7F) / 127.0;
+        return true;
+    }
+    if (message == 0xD0) {
+        controller = kAfterTouch;
+        value = static_cast<ParamValue>(data1 & 0x7F) / 127.0;
+        return true;
+    }
+    if (message == 0xE0) {
+        controller = kPitchBend;
+        const uint16_t bend = static_cast<uint16_t>(data1 & 0x7F) |
+                              (static_cast<uint16_t>(data2 & 0x7F) << 7);
+        value = static_cast<ParamValue>(bend) / 16383.0;
+        return true;
+    }
+    return false;
+}
+
 bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
+    std::fill(handle.midi_mapping, handle.midi_mapping + kCountCtrlNumber, kNoParamId);
     if (handle.component->initialize(nullptr) != kResultOk) {
         error = "IComponent::initialize failed";
         return false;
@@ -469,6 +495,18 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
             handle.handler.set_restart_flags(handle.restart_flags);
             handle.controller->setComponentHandler(&handle.handler);
             handle.controller->initialize(&handle.handler);
+            IMidiMapping* mapping = nullptr;
+            if (handle.controller->queryInterface(
+                    IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
+                for (int32 controller = 0; controller < kCountCtrlNumber; ++controller) {
+                    ParamID parameter = kNoParamId;
+                    if (mapping->getMidiControllerAssignment(
+                            0, 0, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
+                        handle.midi_mapping[controller] = parameter;
+                    }
+                }
+                mapping->release();
+            }
             if (handle.component->queryInterface(
                     IConnectionPoint::iid,
                     reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
@@ -662,31 +700,52 @@ void float_vst3_clear_note_events(FloatVst3Handle* handle) {
     if (handle) handle->input_events.clear();
 }
 
-int32_t float_vst3_add_note_event(FloatVst3Handle* handle, int32_t sample_offset,
-                                  uint8_t key, uint8_t velocity, int32_t note_on) {
+int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset,
+                                  uint8_t status, uint8_t data1, uint8_t data2) {
     if (!handle || sample_offset < 0) return 0;
+    const uint8_t message = status & 0xF0;
+    CtrlNumber controller = 0;
+    ParamValue value = 0.0;
+    if (decode_midi_controller(status, data1, data2, controller, value)) {
+        const ParamID parameter = handle->midi_mapping[controller];
+        if (parameter == kNoParamId) return 0;
+        handle->input_params.add_change(parameter, sample_offset, value);
+        return 1;
+    }
+    if (message != 0x80 && message != 0x90) return 0;
     Event event {};
     event.busIndex = 0;
     event.sampleOffset = sample_offset;
     event.ppqPosition = 0.0;
     event.flags = Event::kIsLive;
-    if (note_on) {
+    if (message == 0x90 && data2 != 0) {
         event.type = Event::kNoteOnEvent;
         event.noteOn.channel = 0;
-        event.noteOn.pitch = key;
+        event.noteOn.pitch = data1 & 0x7F;
         event.noteOn.tuning = 0.0f;
-        event.noteOn.velocity = static_cast<float>(velocity) / 127.0f;
+        event.noteOn.velocity = static_cast<float>(data2 & 0x7F) / 127.0f;
         event.noteOn.length = 0;
-        event.noteOn.noteId = key;
+        event.noteOn.noteId = data1 & 0x7F;
     } else {
         event.type = Event::kNoteOffEvent;
         event.noteOff.channel = 0;
-        event.noteOff.pitch = key;
+        event.noteOff.pitch = data1 & 0x7F;
         event.noteOff.tuning = 0.0f;
         event.noteOff.velocity = 0.0f;
-        event.noteOff.noteId = key;
+        event.noteOff.noteId = data1 & 0x7F;
     }
     return handle->input_events.addEvent(event) == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
+                                          int16_t* controller, double* normalized) {
+    if (!controller || !normalized) return 0;
+    CtrlNumber decoded_controller = 0;
+    ParamValue decoded_value = 0.0;
+    if (!decode_midi_controller(status, data1, data2, decoded_controller, decoded_value)) return 0;
+    *controller = decoded_controller;
+    *normalized = decoded_value;
+    return 1;
 }
 
 int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,

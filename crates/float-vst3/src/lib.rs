@@ -207,7 +207,17 @@ impl Vst3Processor {
         velocity: u8,
         note_on: bool,
     ) -> bool {
-        ffi::add_note_event(self.raw, sample_offset, key, velocity, note_on)
+        self.add_midi_event(
+            sample_offset,
+            if note_on { 0x90 } else { 0x80 },
+            key,
+            if note_on { velocity } else { 0 },
+        )
+    }
+
+    /// Accumulates one sample-accurate raw MIDI channel event for the next block.
+    pub fn add_midi_event(&mut self, sample_offset: i32, status: u8, data1: u8, data2: u8) -> bool {
+        ffi::add_midi_event(self.raw, sample_offset, status, data1, data2)
     }
 
     /// Returns the number of parameters.
@@ -442,12 +452,20 @@ mod ffi {
             value: c_double,
         );
         fn float_vst3_clear_note_events(handle: *mut FloatVst3Handle);
-        fn float_vst3_add_note_event(
+        fn float_vst3_add_midi_event(
             handle: *mut FloatVst3Handle,
             sample_offset: c_int,
-            key: c_uchar,
-            velocity: c_uchar,
-            note_on: c_int,
+            status: c_uchar,
+            data1: c_uchar,
+            data2: c_uchar,
+        ) -> c_int;
+        #[cfg(test)]
+        fn float_vst3_decode_midi_controller(
+            status: c_uchar,
+            data1: c_uchar,
+            data2: c_uchar,
+            controller: *mut i16,
+            normalized: *mut c_double,
         ) -> c_int;
         fn float_vst3_get_parameter_count(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_get_parameter_info(
@@ -568,17 +586,32 @@ mod ffi {
         unsafe { float_vst3_clear_note_events(raw) }
     }
 
-    pub fn add_note_event(
+    pub fn add_midi_event(
         raw: *mut FloatVst3Handle,
         sample_offset: i32,
-        key: u8,
-        velocity: u8,
-        note_on: bool,
+        status: u8,
+        data1: u8,
+        data2: u8,
     ) -> bool {
         // SAFETY: raw is live and the bridge copies this value into fixed storage.
-        unsafe {
-            float_vst3_add_note_event(raw, sample_offset, key, velocity, i32::from(note_on)) != 0
-        }
+        unsafe { float_vst3_add_midi_event(raw, sample_offset, status, data1, data2) != 0 }
+    }
+
+    #[cfg(test)]
+    pub fn decode_midi_controller(status: u8, data1: u8, data2: u8) -> Option<(i16, f64)> {
+        let mut controller = 0_i16;
+        let mut normalized = 0.0_f64;
+        // SAFETY: both output pointers reference live stack values for this call.
+        let decoded = unsafe {
+            float_vst3_decode_midi_controller(
+                status,
+                data1,
+                data2,
+                &mut controller,
+                &mut normalized,
+            )
+        };
+        (decoded != 0).then_some((controller, normalized))
     }
 
     pub fn get_parameter_count(raw: *mut FloatVst3Handle) -> i32 {
@@ -773,6 +806,28 @@ mod ffi {
         _value: f64,
     ) {
     }
+    pub fn clear_note_events(_raw: *mut FloatVst3Handle) {}
+    pub fn add_midi_event(
+        _raw: *mut FloatVst3Handle,
+        _sample_offset: i32,
+        _status: u8,
+        _data1: u8,
+        _data2: u8,
+    ) -> bool {
+        false
+    }
+    #[cfg(test)]
+    pub fn decode_midi_controller(status: u8, data1: u8, data2: u8) -> Option<(i16, f64)> {
+        match status & 0xf0 {
+            0xb0 => Some((i16::from(data1 & 0x7f), f64::from(data2 & 0x7f) / 127.0)),
+            0xd0 => Some((128, f64::from(data1 & 0x7f) / 127.0)),
+            0xe0 => Some((
+                129,
+                f64::from(u16::from(data1 & 0x7f) | (u16::from(data2 & 0x7f) << 7)) / 16_383.0,
+            )),
+            _ => None,
+        }
+    }
     pub fn get_parameter_count(_raw: *mut FloatVst3Handle) -> i32 {
         0
     }
@@ -857,6 +912,23 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let error = Vst3Sdk::from_root(temp.path()).unwrap_err();
         assert!(matches!(error, Vst3Error::SdkUnavailable { .. }));
+    }
+
+    #[test]
+    fn pitch_bend_and_cc_decode_to_vst3_midi_mapping_parameters() {
+        let (pitch_controller, pitch_value) =
+            ffi::decode_midi_controller(0xE0, 0x7f, 0x7f).unwrap();
+        assert_eq!(pitch_controller, 129);
+        assert_eq!(pitch_value, 1.0);
+
+        let (cc_controller, cc_value) = ffi::decode_midi_controller(0xB0, 64, 127).unwrap();
+        assert_eq!(cc_controller, 64);
+        assert_eq!(cc_value, 1.0);
+
+        let (pressure_controller, pressure_value) =
+            ffi::decode_midi_controller(0xD0, 99, 0).unwrap();
+        assert_eq!(pressure_controller, 128);
+        assert!((pressure_value - 99.0 / 127.0).abs() < f64::EPSILON);
     }
 
     #[test]

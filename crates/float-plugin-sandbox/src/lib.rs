@@ -226,6 +226,15 @@ pub struct SandboxNoteEvent {
     pub note_on: bool,
 }
 
+/// One sample-accurate raw MIDI 1.0 event delivered across the sandbox bridge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxMidiEvent {
+    /// Block-local sample offset.
+    pub sample_offset: u32,
+    /// Complete channel-message bytes.
+    pub data: [u8; 3],
+}
+
 /// Parameter metadata exposed from a plugin instance.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct SandboxParameterInfo {
@@ -812,6 +821,18 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate MIDI note event without allocation or locks.
     pub fn push_note_event(&self, event: SandboxNoteEvent) -> bool {
+        self.push_midi_event(SandboxMidiEvent {
+            sample_offset: event.sample_offset,
+            data: if event.note_on {
+                [0x90, event.key.min(127), event.velocity.min(127)]
+            } else {
+                [0x80, event.key.min(127), 0]
+            },
+        })
+    }
+
+    /// Queues one sample-accurate raw MIDI event without allocation or locks.
+    pub fn push_midi_event(&self, event: SandboxMidiEvent) -> bool {
         let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
         let block = next_sequence as usize % SANDBOX_RING_BLOCKS;
         let mut current_count = self
@@ -841,12 +862,45 @@ impl SandboxGainChain {
             .store(event.sample_offset, Ordering::Release);
         self.transport
             .note_event_key(block, index)
-            .store(u32::from(event.key), Ordering::Release);
-        let flags = u32::from(event.velocity) | (u32::from(event.note_on) << 8);
+            .store(u32::from(event.data[1]), Ordering::Release);
+        let flags = u32::from(event.data[2]) | (u32::from(event.data[0]) << 8);
         self.transport
             .note_event_flags(block, index)
             .store(flags, Ordering::Release);
         true
+    }
+
+    /// Returns queued raw MIDI events for bridge contract tests.
+    #[doc(hidden)]
+    pub fn queued_midi_events_for_test(&self) -> Vec<SandboxMidiEvent> {
+        let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
+        let block = next_sequence as usize % SANDBOX_RING_BLOCKS;
+        let count = self
+            .transport
+            .note_event_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32) as usize;
+        (0..count)
+            .map(|index| {
+                let flags = self
+                    .transport
+                    .note_event_flags(block, index)
+                    .load(Ordering::Acquire);
+                SandboxMidiEvent {
+                    sample_offset: self
+                        .transport
+                        .note_event_offset(block, index)
+                        .load(Ordering::Acquire),
+                    data: [
+                        ((flags >> 8) & 0xff) as u8,
+                        self.transport
+                            .note_event_key(block, index)
+                            .load(Ordering::Acquire) as u8,
+                        (flags & 0xff) as u8,
+                    ],
+                }
+            })
+            .collect()
     }
 
     /// Last accepted event offset, exposed for bridge timing tests.
@@ -1363,9 +1417,9 @@ pub fn run_vst3_audio_child(
             let flags = transport
                 .note_event_flags(input_block, index)
                 .load(Ordering::Acquire);
-            let velocity = (flags & 0xff) as u8;
-            let note_on = flags & (1 << 8) != 0;
-            let _ = processor.add_note_event(offset, key, velocity, note_on);
+            let data2 = (flags & 0xff) as u8;
+            let status = ((flags >> 8) & 0xff) as u8;
+            let _ = processor.add_midi_event(offset, status, key, data2);
         }
 
         for frame in 0..frames {
@@ -1508,9 +1562,9 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
             let flags = transport
                 .note_event_flags(input_block, index)
                 .load(Ordering::Acquire);
-            let velocity = (flags & 0xff) as u8;
-            let status = if flags & (1 << 8) != 0 { 0x90 } else { 0x80 };
-            let _ = processor.send_midi_event(status, key, velocity, offset);
+            let data2 = (flags & 0xff) as u8;
+            let status = ((flags >> 8) & 0xff) as u8;
+            let _ = processor.send_midi_event(status, key, data2, offset);
         }
         processor
             .process_interleaved(

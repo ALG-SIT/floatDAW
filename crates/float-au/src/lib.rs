@@ -67,6 +67,19 @@ pub struct AuParameter {
     pub default: f64,
 }
 
+/// One sample-offset MIDI 1.0 channel message for an Audio Unit music device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuMidiEvent {
+    /// MIDI status byte including channel.
+    pub status: u8,
+    /// First MIDI data byte.
+    pub data1: u8,
+    /// Second MIDI data byte, or zero for two-byte messages.
+    pub data2: u8,
+    /// Offset within the current render block.
+    pub sample_offset: u32,
+}
+
 /// Audio Unit hosting failure.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum AuError {
@@ -167,8 +180,18 @@ impl AuProcessor {
         data2: u8,
         sample_offset: u32,
     ) -> Result<(), AuError> {
+        self.send_midi(AuMidiEvent {
+            status,
+            data1,
+            data2,
+            sample_offset,
+        })
+    }
+
+    /// Sends one typed sample-offset MIDI event through the Audio Unit music-device API.
+    pub fn send_midi(&mut self, event: AuMidiEvent) -> Result<(), AuError> {
         self.inner
-            .send_midi_event(status, data1, data2, sample_offset)
+            .send_midi_event(event.status, event.data1, event.data2, event.sample_offset)
     }
 }
 
@@ -820,6 +843,34 @@ mod tests {
         assert_eq!(
             parsed.component_manufacturer,
             descriptor.component_manufacturer
+        );
+    }
+
+    #[test]
+    fn pitch_bend_and_cc_contract_preserves_raw_au_midi_bytes() {
+        let pitch_bend = AuMidiEvent {
+            status: 0xE0,
+            data1: 0x00,
+            data2: 0x40,
+            sample_offset: 17,
+        };
+        assert_eq!(
+            (pitch_bend.status, pitch_bend.data1, pitch_bend.data2),
+            (0xE0, 0x00, 0x40)
+        );
+        let control_change = AuMidiEvent {
+            status: 0xB0,
+            data1: 64,
+            data2: 127,
+            sample_offset: 23,
+        };
+        assert_eq!(
+            (
+                control_change.status,
+                control_change.data1,
+                control_change.data2,
+            ),
+            (0xB0, 64, 127)
         );
     }
 

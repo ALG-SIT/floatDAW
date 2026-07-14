@@ -496,6 +496,7 @@ pub fn recorded_midi_content(
         placement,
         MidiClipContent {
             notes,
+            events: Vec::new(),
             local_start: BeatTick::ZERO,
             local_len: len,
         },
