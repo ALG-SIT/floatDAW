@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::{
     AutomationLane, AutomationLaneId, AutomationLaneState, AutomationPoint, AutomationTarget,
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
-    ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue, EffectInstance, Fade,
-    InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
+    ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db, DurationValue, EffectInstance,
+    Fade, InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
     MidiClipContent, Note, Pan, PluginBackendKind, PluginId, PreferenceEvent, Project,
     ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId, TempoMap, TimeBase,
     TimeModelError, Track, TrackId, TrackKind, set_clip_timebase, track_accepts_clip,
@@ -793,27 +793,35 @@ pub struct ReplacePluginChain {
 /// v2 §3.2: planned automation point insertion.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AddAutomationPoint {
-    /// Stable provider-defined target reference.
+    /// Stable provider-defined target reference, including `track:<uuid>:fader` and
+    /// `track:<uuid>:pan` for native track parameters.
     pub target: String,
     /// Explicit timeline placement.
     pub at: ClipPlacement,
     /// Parameter value.
     pub value: f64,
+    /// Segment shape beginning at the inserted point. Omission means linear.
+    #[serde(default)]
+    pub curve: Option<CurveShape>,
 }
 
 /// v2 §3.2: planned automation curve replacement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetAutomationCurve {
-    /// Stable provider-defined target reference.
+    /// Stable provider-defined target reference, including `track:<uuid>:fader` and
+    /// `track:<uuid>:pan` for native track parameters.
     pub target: String,
-    /// Opaque Phase 0 point count placeholder.
-    pub point_count: usize,
+    /// Point whose outgoing segment receives the shape.
+    pub point_index: usize,
+    /// New outgoing segment shape.
+    pub curve: CurveShape,
 }
 
 /// v2 §3.2: planned destructive automation clear.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ClearAutomation {
-    /// Stable provider-defined target reference.
+    /// Stable provider-defined target reference, including `track:<uuid>:fader` and
+    /// `track:<uuid>:pan` for native track parameters.
     pub target: String,
     /// Optional explicit range duration.
     pub range: Option<DurationValue>,
@@ -1794,7 +1802,11 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let track = project
                 .track_mut(command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
-            for lane in track.automation_mut() {
+            for lane in track
+                .automation_mut()
+                .iter_mut()
+                .filter(|lane| matches!(lane.target(), AutomationTarget::Plugin { .. }))
+            {
                 lane.set_state(AutomationLaneState::OrphanedMissingTarget);
             }
             let mut replacement = Vec::with_capacity(command.plugin_ids.len());
@@ -1809,22 +1821,12 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             *track.chain_mut() = replacement;
         }
         Command::AddAutomationPoint(command) => {
-            let (instance_id, param_id) = parse_automation_target(&command.target)?;
-            let (track_id, target) = {
-                let (track_id, effect) = find_effect_with_track(project, instance_id)?;
-                (
-                    track_id,
-                    AutomationTarget {
-                        instance_id,
-                        stable_slot_id: effect.stable_slot_id().to_owned(),
-                        plugin_id: effect.plugin_id().clone(),
-                        param_id,
-                    },
-                )
-            };
-            let timebase = match command.at {
-                ClipPlacement::Musical { .. } => AutomationTimebase::Musical,
-                ClipPlacement::Absolute { .. } => AutomationTimebase::AbsoluteSample,
+            let (track_id, target, lane_id) = resolve_automation_target(project, &command.target)?;
+            let timebase = match (&target, command.at) {
+                (AutomationTarget::Plugin { .. }, ClipPlacement::Absolute { .. }) => {
+                    AutomationTimebase::AbsoluteSample
+                }
+                _ => AutomationTimebase::Musical,
             };
             let track = project
                 .track_mut(track_id)
@@ -1836,11 +1838,9 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let lane = if let Some(index) = lane_index {
                 &mut track.automation_mut()[index]
             } else {
-                track.automation_mut().push(AutomationLane::new(
-                    derived_lane_id(instance_id, target.param_id.as_bytes()),
-                    target,
-                    timebase,
-                ));
+                track
+                    .automation_mut()
+                    .push(AutomationLane::new(lane_id, target, timebase));
                 track
                     .automation_mut()
                     .last_mut()
@@ -1849,6 +1849,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             lane.points_mut().push(AutomationPoint {
                 at: command.at,
                 value: command.value,
+                curve: command.curve.unwrap_or_default(),
             });
             lane.points_mut().sort_by_key(|point| match point.at {
                 ClipPlacement::Musical { start } => start.get(),
@@ -1858,7 +1859,9 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         Command::SetAutomationCurve(command) => {
             find_lane_mut(project, &command.target)?
                 .points_mut()
-                .truncate(command.point_count);
+                .get_mut(command.point_index)
+                .ok_or(CommandError::InvalidAutomationTarget)?
+                .curve = command.curve;
         }
         Command::ClearAutomation(command) => {
             if command.range.is_some() {
@@ -2166,7 +2169,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::AddAutomationPoint(command) => {
             require_non_empty("automation target", &command.target)?;
-            parse_automation_target(&command.target)?;
+            let target = parse_automation_target(&command.target)?;
             if !command.value.is_finite() {
                 return Err(ClipModelError::NonFiniteValue {
                     field: "automation value",
@@ -2174,10 +2177,23 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 }
                 .into());
             }
+            match target {
+                ParsedAutomationTarget::TrackFader(_) => {
+                    Db::new(command.value)?;
+                }
+                ParsedAutomationTarget::TrackPan(_) => {
+                    Pan::new(command.value)?;
+                }
+                ParsedAutomationTarget::Plugin { .. } => {}
+            }
+            if let Some(curve) = command.curve {
+                validate_curve_shape(curve)?;
+            }
         }
         Command::SetAutomationCurve(command) => {
             require_non_empty("automation target", &command.target)?;
             parse_automation_target(&command.target)?;
+            validate_curve_shape(command.curve)?;
         }
         Command::ClearAutomation(command) => {
             require_non_empty("automation target", &command.target)?;
@@ -2505,12 +2521,19 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::ReplacePluginChain(command) => {
             require_track(project, command.track)?;
         }
-        Command::AddAutomationPoint(command) => {
-            let (instance, _) = parse_automation_target(&command.target)?;
-            find_effect(project, instance)?;
-        }
+        Command::AddAutomationPoint(command) => match parse_automation_target(&command.target)? {
+            ParsedAutomationTarget::Plugin { instance, .. } => {
+                find_effect(project, instance)?;
+            }
+            ParsedAutomationTarget::TrackFader(track) | ParsedAutomationTarget::TrackPan(track) => {
+                require_track(project, track)?;
+            }
+        },
         Command::SetAutomationCurve(command) => {
-            find_lane(project, &command.target)?;
+            let lane = find_lane(project, &command.target)?;
+            if command.point_index >= lane.points().len() {
+                return Err(CommandError::InvalidAutomationTarget);
+            }
         }
         Command::ClearAutomation(command) => {
             find_lane(project, &command.target)?;
@@ -3315,7 +3338,30 @@ fn parse_plugin_id(value: &str) -> Result<PluginId, CommandError> {
     })
 }
 
-fn parse_automation_target(value: &str) -> Result<(InstanceId, String), CommandError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedAutomationTarget {
+    Plugin {
+        instance: InstanceId,
+        param_id: String,
+    },
+    TrackFader(TrackId),
+    TrackPan(TrackId),
+}
+
+fn parse_automation_target(value: &str) -> Result<ParsedAutomationTarget, CommandError> {
+    if let Some(track_target) = value.strip_prefix("track:") {
+        let (track, parameter) = track_target
+            .rsplit_once(':')
+            .ok_or(CommandError::InvalidAutomationTarget)?;
+        let track = Uuid::parse_str(track).map_err(|_| CommandError::InvalidAutomationTarget)?;
+        return match parameter {
+            "fader" => Ok(ParsedAutomationTarget::TrackFader(TrackId::from_uuid(
+                track,
+            ))),
+            "pan" => Ok(ParsedAutomationTarget::TrackPan(TrackId::from_uuid(track))),
+            _ => Err(CommandError::InvalidAutomationTarget),
+        };
+    }
     let (instance, param_id) = value
         .split_once(':')
         .ok_or(CommandError::InvalidAutomationTarget)?;
@@ -3323,7 +3369,69 @@ fn parse_automation_target(value: &str) -> Result<(InstanceId, String), CommandE
         return Err(CommandError::InvalidAutomationTarget);
     }
     let instance = Uuid::parse_str(instance).map_err(|_| CommandError::InvalidAutomationTarget)?;
-    Ok((InstanceId::from_uuid(instance), param_id.to_owned()))
+    Ok(ParsedAutomationTarget::Plugin {
+        instance: InstanceId::from_uuid(instance),
+        param_id: param_id.to_owned(),
+    })
+}
+
+fn resolve_automation_target(
+    project: &Project,
+    value: &str,
+) -> Result<(TrackId, AutomationTarget, AutomationLaneId), CommandError> {
+    match parse_automation_target(value)? {
+        ParsedAutomationTarget::Plugin { instance, param_id } => {
+            let (track, effect) = find_effect_with_track(project, instance)?;
+            let lane_id = derived_lane_id(instance.as_uuid(), param_id.as_bytes());
+            Ok((
+                track,
+                AutomationTarget::Plugin {
+                    instance_id: instance,
+                    stable_slot_id: effect.stable_slot_id().to_owned(),
+                    plugin_id: effect.plugin_id().clone(),
+                    param_id,
+                },
+                lane_id,
+            ))
+        }
+        ParsedAutomationTarget::TrackFader(track) => {
+            require_track(project, track)?;
+            Ok((
+                track,
+                AutomationTarget::TrackFader { track },
+                derived_lane_id(track.as_uuid(), b"fader"),
+            ))
+        }
+        ParsedAutomationTarget::TrackPan(track) => {
+            require_track(project, track)?;
+            Ok((
+                track,
+                AutomationTarget::TrackPan { track },
+                derived_lane_id(track.as_uuid(), b"pan"),
+            ))
+        }
+    }
+}
+
+fn automation_target_matches(parsed: &ParsedAutomationTarget, target: &AutomationTarget) -> bool {
+    match (parsed, target) {
+        (
+            ParsedAutomationTarget::Plugin { instance, param_id },
+            AutomationTarget::Plugin {
+                instance_id,
+                param_id: target_param,
+                ..
+            },
+        ) => instance == instance_id && param_id == target_param,
+        (
+            ParsedAutomationTarget::TrackFader(parsed_track),
+            AutomationTarget::TrackFader { track },
+        )
+        | (ParsedAutomationTarget::TrackPan(parsed_track), AutomationTarget::TrackPan { track }) => {
+            parsed_track == track
+        }
+        _ => false,
+    }
 }
 
 fn find_effect(project: &Project, id: InstanceId) -> Result<&EffectInstance, CommandError> {
@@ -3365,12 +3473,12 @@ fn find_effect_mut(
 }
 
 fn find_lane<'a>(project: &'a Project, target: &str) -> Result<&'a AutomationLane, CommandError> {
-    let (instance, param_id) = parse_automation_target(target)?;
+    let parsed = parse_automation_target(target)?;
     project
         .tracks()
         .iter()
         .flat_map(Track::automation)
-        .find(|lane| lane.target().instance_id == instance && lane.target().param_id == param_id)
+        .find(|lane| automation_target_matches(&parsed, lane.target()))
         .ok_or(CommandError::InvalidAutomationTarget)
 }
 
@@ -3378,11 +3486,13 @@ fn find_lane_mut<'a>(
     project: &'a mut Project,
     target: &str,
 ) -> Result<&'a mut AutomationLane, CommandError> {
-    let (instance, param_id) = parse_automation_target(target)?;
+    let parsed = parse_automation_target(target)?;
     for track in project.tracks_mut() {
-        if let Some(index) = track.automation().iter().position(|lane| {
-            lane.target().instance_id == instance && lane.target().param_id == param_id
-        }) {
+        if let Some(index) = track
+            .automation()
+            .iter()
+            .position(|lane| automation_target_matches(&parsed, lane.target()))
+        {
             return Ok(&mut track.automation_mut()[index]);
         }
     }
@@ -3395,15 +3505,26 @@ fn derived_instance_id(track: TrackId, index: usize) -> InstanceId {
     ))
 }
 
-fn derived_lane_id(instance: InstanceId, parameter: &[u8]) -> AutomationLaneId {
+fn derived_lane_id(target: Uuid, parameter: &[u8]) -> AutomationLaneId {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in parameter {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    AutomationLaneId::from_uuid(Uuid::from_u128(
-        instance.as_uuid().as_u128() ^ u128::from(hash),
-    ))
+    AutomationLaneId::from_uuid(Uuid::from_u128(target.as_u128() ^ u128::from(hash)))
+}
+
+fn validate_curve_shape(curve: CurveShape) -> Result<(), CommandError> {
+    if let CurveShape::Bezier { tension } = curve
+        && !tension.is_finite()
+    {
+        return Err(ClipModelError::NonFiniteValue {
+            field: "automation curve tension",
+            value: tension,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn require_non_empty(field: &'static str, value: &str) -> Result<(), CommandError> {

@@ -244,11 +244,11 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v8_capabilities_publish_embedding_analysis() {
+fn schema_v9_capabilities_publish_embedding_analysis() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v5");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 8);
-    assert_eq!(capabilities.command_schema_version, 8);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 9);
+    assert_eq!(capabilities.command_schema_version, 9);
     assert!(
         capabilities
             .supported_analysis_kinds
@@ -410,6 +410,22 @@ fn phase4_midi_commands_are_published() {
         api.get_command_schema(CommandKind::AddAutomationPoint)
             .is_ok()
     );
+    assert!(
+        api.get_command_schema(CommandKind::SetAutomationCurve)
+            .is_ok()
+    );
+    let add_automation = api
+        .get_command_schema(CommandKind::AddAutomationPoint)
+        .unwrap();
+    let add_schema = add_automation.schema.to_string();
+    assert!(add_schema.contains("curve"));
+    assert!(add_schema.contains("track:<uuid>:fader"));
+    let set_curve = api
+        .get_command_schema(CommandKind::SetAutomationCurve)
+        .unwrap();
+    let curve_schema = set_curve.schema.to_string();
+    assert!(curve_schema.contains("point_index"));
+    assert!(curve_schema.contains("bezier"));
     assert!(api.get_command_schema(CommandKind::SetTempo).is_ok());
     assert!(api.get_command_schema(CommandKind::AddTempoChange).is_ok());
     assert!(api.get_command_schema(CommandKind::MoveTempoChange).is_ok());

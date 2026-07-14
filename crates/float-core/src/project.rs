@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -754,29 +754,135 @@ pub struct AutomationPoint {
     pub at: ClipPlacement,
     /// Display-domain parameter value.
     pub value: f64,
+    /// Shape used to interpolate from this point to the next point.
+    #[serde(default)]
+    pub curve: CurveShape,
 }
 
-/// Automation target stability information.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct AutomationTarget {
-    /// Preferred exact effect instance.
-    pub instance_id: InstanceId,
-    /// Stable chain slot used as the second reconnect key.
-    pub stable_slot_id: String,
-    /// Backend-qualified plug-in identity.
-    pub plugin_id: PluginId,
-    /// Stable plug-in parameter identifier.
-    pub param_id: String,
+/// Interpolation shape for the segment beginning at one automation point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "curve", rename_all = "snake_case")]
+pub enum CurveShape {
+    /// Interpolate at a constant rate.
+    #[default]
+    Linear,
+    /// Keep the left point's value until the next point.
+    Hold,
+    /// Apply a monotonic cubic easing shape.
+    Bezier {
+        /// Easing bias in `-1.0..=1.0`; values are clamped during rendering.
+        tension: f64,
+    },
+}
+
+/// Stable automation destination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationTarget {
+    /// Plug-in parameter with reconnect metadata.
+    Plugin {
+        /// Preferred exact effect instance.
+        instance_id: InstanceId,
+        /// Stable chain slot used as the second reconnect key.
+        stable_slot_id: String,
+        /// Backend-qualified plug-in identity.
+        plugin_id: PluginId,
+        /// Stable plug-in parameter identifier.
+        param_id: String,
+    },
+    /// Track fader in the dB display domain.
+    TrackFader {
+        /// Target track.
+        track: TrackId,
+    },
+    /// Track pan in the normalized `-1.0..=1.0` domain.
+    TrackPan {
+        /// Target track.
+        track: TrackId,
+    },
 }
 
 impl Default for AutomationTarget {
     fn default() -> Self {
-        Self {
+        Self::Plugin {
             instance_id: InstanceId::from_uuid(Uuid::nil()),
             stable_slot_id: String::new(),
             plugin_id: PluginId::default(),
             param_id: String::new(),
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TaggedAutomationTarget {
+    Plugin {
+        instance_id: InstanceId,
+        stable_slot_id: String,
+        plugin_id: PluginId,
+        param_id: String,
+    },
+    TrackFader {
+        track: TrackId,
+    },
+    TrackPan {
+        track: TrackId,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyAutomationTarget {
+    instance_id: InstanceId,
+    stable_slot_id: String,
+    plugin_id: PluginId,
+    param_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AutomationTargetRepresentation {
+    Tagged(TaggedAutomationTarget),
+    Legacy(LegacyAutomationTarget),
+}
+
+impl<'de> Deserialize<'de> for AutomationTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(
+            match AutomationTargetRepresentation::deserialize(deserializer)? {
+                AutomationTargetRepresentation::Tagged(TaggedAutomationTarget::Plugin {
+                    instance_id,
+                    stable_slot_id,
+                    plugin_id,
+                    param_id,
+                }) => Self::Plugin {
+                    instance_id,
+                    stable_slot_id,
+                    plugin_id,
+                    param_id,
+                },
+                AutomationTargetRepresentation::Tagged(TaggedAutomationTarget::TrackFader {
+                    track,
+                }) => Self::TrackFader { track },
+                AutomationTargetRepresentation::Tagged(TaggedAutomationTarget::TrackPan {
+                    track,
+                }) => Self::TrackPan { track },
+                AutomationTargetRepresentation::Legacy(LegacyAutomationTarget {
+                    instance_id,
+                    stable_slot_id,
+                    plugin_id,
+                    param_id,
+                }) => Self::Plugin {
+                    instance_id,
+                    stable_slot_id,
+                    plugin_id,
+                    param_id,
+                },
+            },
+        )
     }
 }
 
@@ -830,7 +936,7 @@ impl AutomationLane {
     pub fn placeholder(id: AutomationLaneId) -> Self {
         Self {
             id,
-            target: AutomationTarget {
+            target: AutomationTarget::Plugin {
                 instance_id: InstanceId::from_uuid(Uuid::nil()),
                 stable_slot_id: String::new(),
                 plugin_id: PluginId {
@@ -899,25 +1005,29 @@ pub fn reconnect_automation_lane(
     lane: &mut AutomationLane,
     effects: &[EffectInstance],
 ) -> AutomationReconnect {
-    if effects
-        .iter()
-        .any(|effect| effect.id() == lane.target.instance_id)
-    {
+    let AutomationTarget::Plugin {
+        instance_id,
+        stable_slot_id,
+        plugin_id,
+        ..
+    } = &mut lane.target
+    else {
+        lane.state = AutomationLaneState::Active;
+        return AutomationReconnect::ExactInstance;
+    };
+    if effects.iter().any(|effect| effect.id() == *instance_id) {
         lane.state = AutomationLaneState::Active;
         return AutomationReconnect::ExactInstance;
     }
-    if let Some(effect) = effects.iter().find(|effect| {
-        effect.stable_slot_id == lane.target.stable_slot_id
-            && effect.plugin_id == lane.target.plugin_id
-    }) {
-        lane.target.instance_id = effect.id;
+    if let Some(effect) = effects
+        .iter()
+        .find(|effect| effect.stable_slot_id == *stable_slot_id && effect.plugin_id == *plugin_id)
+    {
+        *instance_id = effect.id;
         lane.state = AutomationLaneState::Active;
         return AutomationReconnect::StableSlot;
     }
-    if let Some(effect) = effects
-        .iter()
-        .find(|effect| effect.plugin_id == lane.target.plugin_id)
-    {
+    if let Some(effect) = effects.iter().find(|effect| effect.plugin_id == *plugin_id) {
         lane.state = AutomationLaneState::OrphanedMissingTarget;
         return AutomationReconnect::NeedsUserConfirmation(effect.id);
     }

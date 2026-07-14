@@ -89,6 +89,8 @@ pub enum RtEvent {
         parameter: RtTrackParameter,
         /// New finite value.
         value: f64,
+        /// Optional touch, latch, or suspend behavior for an active track lane.
+        write: Option<AutomationWrite>,
     },
     /// Set one BuiltIn parameter at a block-local sample.
     SetPluginParam {
@@ -391,7 +393,7 @@ impl LatestSetParamSlot {
 
     fn publish(&self, event: BlockEvent) {
         let (value, write) = match event.event {
-            RtEvent::SetParam { value, .. } => (value, 0),
+            RtEvent::SetParam { value, write, .. } => (value, write.map_or(u8::MAX, write_code)),
             RtEvent::SetPluginParam { value, write, .. } => (value, write_code(write)),
             RtEvent::NoteOn { .. } | RtEvent::NoteOff { .. } => return,
         };
@@ -432,6 +434,11 @@ impl LatestSetParamSlot {
                     RtTrackParameter::Pan
                 },
                 value: f64::from_bits(value_bits),
+                write: if write == u8::MAX {
+                    None
+                } else {
+                    Some(write_from_code(write)?)
+                },
             }
         } else {
             RtEvent::SetPluginParam {

@@ -11,6 +11,7 @@ fn event(sample: u64, value: f64) -> ScheduledEvent {
             track: TrackId::from_uuid(Uuid::nil()),
             parameter: RtTrackParameter::GainDb,
             value,
+            write: None,
         },
     }
 }

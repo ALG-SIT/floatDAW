@@ -8,12 +8,12 @@ use std::time::Instant;
 
 use float_core::{
     Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
-    ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db,
-    DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
+    ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, CurveShape,
+    Db, DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
     MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
     PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode, TimeSignature, Timestamp, Track,
-    TrackId, TrackKind, TrackMixState, TrackParam,
+    SetAutomationCurve, SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode, TimeSignature,
+    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -1770,6 +1770,7 @@ fn automation_is_sample_accurate_and_overrides_the_manual_parameter() {
                         start: SampleTime::new(0).unwrap(),
                     },
                     value: 0.0,
+                    curve: None,
                 }),
                 Command::AddAutomationPoint(AddAutomationPoint {
                     target,
@@ -1777,6 +1778,7 @@ fn automation_is_sample_accurate_and_overrides_the_manual_parameter() {
                         start: SampleTime::new(3).unwrap(),
                     },
                     value: 6.0,
+                    curve: None,
                 }),
             ],
         ),
@@ -1800,6 +1802,124 @@ fn automation_is_sample_accurate_and_overrides_the_manual_parameter() {
     let (rt, service) = render(service, 0, 1, 4);
     assert_samples_bit_exact(&rt, &offline.samples);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
+    let media = media_id(7_067);
+    let source = [1.0_f32; 4];
+    let track = audio_track(
+        7_067,
+        vec![audio_clip(7_067, media, 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let fader_target = format!("track:{}:fader", track_id(7_067).as_uuid());
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Automate track fader",
+            vec![
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: fader_target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: -12.0,
+                    curve: None,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: fader_target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(3).unwrap(),
+                    },
+                    value: 0.0,
+                    curve: None,
+                }),
+                Command::SetAutomationCurve(SetAutomationCurve {
+                    target: fader_target,
+                    point_index: 0,
+                    curve: CurveShape::Bezier { tension: 0.5 },
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 32),
+        ),
+    )
+    .unwrap();
+    let media = media_map(&[(media, 1, &source)]);
+    let graph = GraphCompiler::new()
+        .compile(bus.project(), &media, 0)
+        .unwrap();
+    let mut fader_output = [0.0_f32; 8];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut fader_output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    let fader_left = fader_output
+        .chunks_exact(2)
+        .map(|frame| frame[0])
+        .collect::<Vec<_>>();
+    assert!(fader_left.windows(2).all(|window| window[1] > window[0]));
+    assert!((fader_left[0] - 10.0_f32.powf(-12.0 / 20.0)).abs() < 1.0e-6);
+    assert_eq!(fader_left[3].to_bits(), 1.0_f32.to_bits());
+
+    let track = audio_track(
+        7_068,
+        vec![audio_clip(7_068, media_id(7_068), 0, 0, 4)],
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media_id(7_068)]);
+    let pan_target = format!("track:{}:pan", track_id(7_068).as_uuid());
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        Batch::new(
+            "Automate track pan",
+            vec![
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: pan_target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: -1.0,
+                    curve: None,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: pan_target,
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(3).unwrap(),
+                    },
+                    value: 1.0,
+                    curve: None,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(2),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 32),
+        ),
+    )
+    .unwrap();
+    let pan_media = media_map(&[(media_id(7_068), 1, &source)]);
+    let graph = GraphCompiler::new()
+        .compile(bus.project(), &pan_media, 0)
+        .unwrap();
+    let mut pan_output = [0.0_f32; 8];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut pan_output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    let frames = pan_output.chunks_exact(2).collect::<Vec<_>>();
+    assert_eq!(frames[0][0].to_bits(), 1.0_f32.to_bits());
+    assert_eq!(frames[0][1].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(frames[3][0].to_bits(), 0.0_f32.to_bits());
+    assert_eq!(frames[3][1].to_bits(), 1.0_f32.to_bits());
+    assert!(frames.windows(2).all(|window| window[1][0] <= window[0][0]));
+    assert!(frames.windows(2).all(|window| window[1][1] >= window[0][1]));
+    assert!(frames[2][0] < frames[1][0]);
+    assert!(frames[1][1] > frames[0][1]);
 }
 
 #[test]
@@ -1831,6 +1951,7 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
                         start: SampleTime::new(0).unwrap(),
                     },
                     value: 0.0,
+                    curve: None,
                 }),
             ],
         ),
@@ -1895,6 +2016,7 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
                         start: SampleTime::new(0).unwrap(),
                     },
                     value: 0.0,
+                    curve: None,
                 }),
             ],
         ),
@@ -2279,6 +2401,7 @@ fn set_param_event_applies_at_exact_block_offset_and_boundaries() {
                     track,
                     parameter: RtTrackParameter::Pan,
                     value: 1.0,
+                    write: None,
                 },
             },
         )
@@ -2306,6 +2429,7 @@ fn set_param_event_applies_at_exact_block_offset_and_boundaries() {
                     track,
                     parameter: RtTrackParameter::Pan,
                     value: -1.0,
+                    write: None,
                 },
             },
         )
@@ -2320,6 +2444,7 @@ fn set_param_event_applies_at_exact_block_offset_and_boundaries() {
                     track,
                     parameter: RtTrackParameter::Pan,
                     value: 1.0,
+                    write: None,
                 },
             },
         )
@@ -2335,6 +2460,7 @@ fn set_param_event_applies_at_exact_block_offset_and_boundaries() {
                         track,
                         parameter: RtTrackParameter::Pan,
                         value: 0.0,
+                        write: None,
                     },
                 },
             )
@@ -2371,6 +2497,7 @@ fn full_event_queue_coalesces_to_latest_set_param_without_allocating() {
                         track,
                         parameter: RtTrackParameter::Pan,
                         value,
+                        write: None,
                     },
                 },
             )

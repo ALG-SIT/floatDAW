@@ -1,17 +1,17 @@
 //! Transaction, permission, history, and structured-diff acceptance tests.
 
 use float_core::{
-    Actor, AddClip, AddMediaAsset, AddNotes, AddTrack, ApplyBatchResult, ApplyContext,
-    AudioClipContent, Batch, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
-    ClipPlacement, Command, CommandBus, CommandError, CommandImpl, CommandKind, CommandPolicy,
-    CreativeIntentId, Db, DeleteClip, DeleteNotes, DeleteTrack, DurationValue, Edge, Fade,
-    FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId, MediaStorageMode,
-    MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel, Project, ProjectId,
-    ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetClipGain,
-    SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade, SetLoopRegion,
-    SetNoteVelocity, SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase,
-    TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
-    UpsertSend,
+    Actor, AddAutomationPoint, AddClip, AddMediaAsset, AddNotes, AddTrack, ApplyBatchResult,
+    ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent, ClipExtent, ClipFades,
+    ClipId, ClipPlacement, Command, CommandBus, CommandError, CommandImpl, CommandKind,
+    CommandPolicy, CreativeIntentId, CurveShape, Db, DeleteClip, DeleteNotes, DeleteTrack,
+    DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement, MediaAsset, MediaId,
+    MediaStorageMode, MidiClipContent, MixerState, MoveClip, MoveNotes, Note, PermissionLevel,
+    Project, ProjectId, ProjectMeta, RefineRouting, RenameTrack, ReorderTrack, ResizeNotes,
+    SampleTime, SetAutomationCurve, SetClipGain, SetClipTimebase, SetCreativeIntent,
+    SetCreativeIntentVector, SetFade, SetLoopRegion, SetNoteVelocity, SetTempo, SetTrackParam,
+    SplitClip, StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId,
+    TrackKind, TrackMixState, TrackParam, TrimClip, UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -741,7 +741,7 @@ fn automation_reconnect_uses_exact_slot_plugin_then_orphan_priority() {
         backend: float_core::PluginBackendKind::BuiltIn,
         id: "float.eq".to_owned(),
     };
-    let target = float_core::AutomationTarget {
+    let target = float_core::AutomationTarget::Plugin {
         instance_id: original_instance,
         stable_slot_id: "slot-a".to_owned(),
         plugin_id: plugin_id.clone(),
@@ -782,6 +782,64 @@ fn automation_reconnect_uses_exact_slot_plugin_then_orphan_priority() {
     assert_eq!(
         float_core::reconnect_automation_lane(&mut lane, &[]),
         float_core::AutomationReconnect::Orphaned
+    );
+}
+
+#[test]
+fn track_automation_curve_command_is_undoable_and_uses_musical_lane_default() {
+    let track = audio_track(920, Vec::new());
+    let target = format!("track:{}:fader", track.id().as_uuid());
+    let mut bus = CommandBus::new(project(vec![track]));
+    bus.apply_batch(
+        Batch::new(
+            "Add native automation",
+            vec![
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    value: -6.0,
+                    curve: None,
+                }),
+                Command::AddAutomationPoint(AddAutomationPoint {
+                    target: target.clone(),
+                    at: ClipPlacement::Absolute {
+                        start: SampleTime::new(10).unwrap(),
+                    },
+                    value: 0.0,
+                    curve: None,
+                }),
+            ],
+        ),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.project().tracks()[0].automation()[0].timebase(),
+        float_core::AutomationTimebase::Musical
+    );
+
+    bus.apply_batch(
+        Batch::new(
+            "Set curve",
+            vec![Command::SetAutomationCurve(SetAutomationCurve {
+                target,
+                point_index: 0,
+                curve: CurveShape::Hold,
+            })],
+        ),
+        user_context(2, permissive_policy(16)),
+    )
+    .unwrap();
+    assert_eq!(
+        bus.project().tracks()[0].automation()[0].points()[0].curve,
+        CurveShape::Hold
+    );
+    bus.undo(&permissive_policy(16), false).unwrap();
+    assert_eq!(
+        bus.project().tracks()[0].automation()[0].points()[0].curve,
+        CurveShape::Linear
     );
 }
 

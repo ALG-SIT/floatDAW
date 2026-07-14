@@ -9,8 +9,9 @@ use float_clap_host_adapter::{
     RetainedClapChain, RetainedClapSpec, RetainedNoteEvent, RetainedParameterEvent,
 };
 use float_core::{
-    AutomationLaneState, BeatTick, ClipExtent, ClipPlacement, DurationValue, Fade, FadeCurve,
-    InstanceId, MediaId, Project, StretchMode, TempoMap, TimeSignature, TrackId, TrackKind,
+    AutomationLaneState, AutomationTarget, BeatTick, ClipExtent, ClipPlacement, CurveShape,
+    DurationValue, Fade, FadeCurve, InstanceId, MediaId, Project, StretchMode, TempoMap,
+    TimeSignature, TrackId, TrackKind,
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
@@ -374,17 +375,12 @@ impl GraphCompiler {
                 None
             };
             let mut automation = Vec::new();
+            let mut track_automation = Vec::new();
             for lane in track
                 .automation()
                 .iter()
                 .filter(|lane| lane.state() == &AutomationLaneState::Active)
             {
-                let Some(processor) = processors
-                    .iter()
-                    .position(|processor| processor.instance_id == lane.target().instance_id)
-                else {
-                    continue;
-                };
                 let mut points = lane
                     .points()
                     .iter()
@@ -395,24 +391,51 @@ impl GraphCompiler {
                             .get()
                             .max(0) as u64,
                         value: point.value,
+                        curve: point.curve,
                     })
                     .collect::<Vec<_>>();
                 points.sort_by_key(|point| point.sample);
-                if !points.is_empty()
-                    && processors[processor].set_parameter_rt(
-                        hosted_chain.as_ref(),
-                        lane.target().param_id.as_str(),
-                        points[0].value,
-                        0,
-                    )
-                {
-                    automation.push(CompiledAutomation {
-                        processor,
-                        parameter: lane.target().param_id.clone(),
-                        points,
-                        write_state: AtomicU8::new(0),
-                        manual_value: AtomicU64::new(0.0_f64.to_bits()),
-                    });
+                if points.is_empty() {
+                    continue;
+                }
+                match lane.target() {
+                    AutomationTarget::Plugin {
+                        instance_id,
+                        param_id,
+                        ..
+                    } => {
+                        let Some(processor) = processors
+                            .iter()
+                            .position(|processor| processor.instance_id == *instance_id)
+                        else {
+                            continue;
+                        };
+                        if processors[processor].set_parameter_rt(
+                            hosted_chain.as_ref(),
+                            param_id,
+                            points[0].value,
+                            0,
+                        ) {
+                            automation.push(CompiledAutomation {
+                                processor,
+                                parameter: param_id.clone(),
+                                values: CompiledAutomationValues::new(points),
+                            });
+                        }
+                    }
+                    AutomationTarget::TrackFader { track: target } if *target == track.id() => {
+                        track_automation.push(CompiledTrackParam {
+                            kind: CompiledTrackParamKind::Fader,
+                            values: CompiledAutomationValues::new(points),
+                        });
+                    }
+                    AutomationTarget::TrackPan { track: target } if *target == track.id() => {
+                        track_automation.push(CompiledTrackParam {
+                            kind: CompiledTrackParamKind::Pan,
+                            values: CompiledAutomationValues::new(points),
+                        });
+                    }
+                    AutomationTarget::TrackFader { .. } | AutomationTarget::TrackPan { .. } => {}
                 }
             }
             let mut clips = Vec::new();
@@ -559,6 +582,7 @@ impl GraphCompiler {
                 instrument_processors,
                 external_midi_processors,
                 automation,
+                track_automation,
                 hosted_chain,
                 compensated_delay: std::sync::atomic::AtomicU32::new(0),
                 gain_db_bits: AtomicU64::new(track.volume().get().to_bits()),
@@ -1047,7 +1071,7 @@ impl CompiledGraph {
                     &mut left,
                     &mut right,
                 );
-                track.apply_mix(&mut left, &mut right);
+                track.apply_mix(timeline_sample, &mut left, &mut right);
             }
             scratch[sample].store(left.to_bits(), Ordering::Release);
             scratch[sample + 1].store(right.to_bits(), Ordering::Release);
@@ -1129,7 +1153,7 @@ impl CompiledGraph {
                             &mut right,
                         );
                         self.track_pre_fader_scratch[track_index][frame_offset].store(left, right);
-                        track.apply_mix(&mut left, &mut right);
+                        track.apply_mix(timeline_sample, &mut left, &mut right);
                         self.track_output_scratch[track_index][frame_offset].store(left, right);
                     }
                 }
@@ -1148,7 +1172,8 @@ impl CompiledGraph {
                     continue;
                 };
                 self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                track.apply_mix(&mut left, &mut right);
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                track.apply_mix(timeline_sample, &mut left, &mut right);
                 self.track_output_scratch[track_index][frame].store(left, right);
             }
         }
@@ -1165,7 +1190,8 @@ impl CompiledGraph {
                     continue;
                 };
                 self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                track.apply_mix(&mut left, &mut right);
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                track.apply_mix(timeline_sample, &mut left, &mut right);
                 self.track_output_scratch[track_index][frame].store(left, right);
             }
         }
@@ -1202,11 +1228,11 @@ impl CompiledGraph {
                         &mut right,
                     );
                     self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    track.apply_mix(&mut left, &mut right);
+                    track.apply_mix(timeline_sample, &mut left, &mut right);
                     self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
-            self.finish_external_track_to_scratch(track_index, frames);
+            self.finish_external_track_to_scratch(track_index, timeline_start, frames);
         }
 
         for frame in 0..frames {
@@ -1237,7 +1263,7 @@ impl CompiledGraph {
                         &mut left,
                         &mut right,
                     );
-                    master.apply_mix(&mut left, &mut right);
+                    master.apply_mix(timeline_sample, &mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }
@@ -1249,19 +1275,25 @@ impl CompiledGraph {
         if let Some(master_index) = self.master {
             let master = &self.tracks[master_index];
             if master.hosted_chain.is_some() || master.has_sandbox_gain() {
-                self.finish_external_track_to_output(master_index, frames, output);
+                self.finish_external_track_to_output(master_index, timeline_start, frames, output);
             }
         }
     }
 
-    fn finish_external_track_to_scratch(&self, track_index: usize, frames: usize) {
+    fn finish_external_track_to_scratch(
+        &self,
+        track_index: usize,
+        timeline_start: u64,
+        frames: usize,
+    ) {
         let track = &self.tracks[track_index];
         if let Some(chain) = &track.hosted_chain {
             let _ = chain.process();
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
                     self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    track.apply_mix(&mut left, &mut right);
+                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                    track.apply_mix(timeline_sample, &mut left, &mut right);
                     self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
@@ -1270,7 +1302,8 @@ impl CompiledGraph {
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
                     self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    track.apply_mix(&mut left, &mut right);
+                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                    track.apply_mix(timeline_sample, &mut left, &mut right);
                     self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
@@ -1280,6 +1313,7 @@ impl CompiledGraph {
     fn finish_external_track_to_output(
         &self,
         track_index: usize,
+        timeline_start: u64,
         frames: usize,
         output: &mut [f32],
     ) {
@@ -1288,7 +1322,8 @@ impl CompiledGraph {
             let _ = chain.process();
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    track.apply_mix(&mut left, &mut right);
+                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                    track.apply_mix(timeline_sample, &mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }
@@ -1297,7 +1332,8 @@ impl CompiledGraph {
             let _ = chain.process_block_rt(frames);
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    track.apply_mix(&mut left, &mut right);
+                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                    track.apply_mix(timeline_sample, &mut left, &mut right);
                     output[frame * 2] = left;
                     output[frame * 2 + 1] = right;
                 }
@@ -1311,8 +1347,20 @@ impl CompiledGraph {
                 track,
                 parameter,
                 value,
+                write,
             } => {
                 if let Some(track) = self.tracks.iter().find(|candidate| candidate.id == track) {
+                    let kind = match parameter {
+                        RtTrackParameter::GainDb => CompiledTrackParamKind::Fader,
+                        RtTrackParameter::Pan => CompiledTrackParamKind::Pan,
+                    };
+                    if let Some(write) = write
+                        && let Some(lane) =
+                            track.track_automation.iter().find(|lane| lane.kind == kind)
+                    {
+                        lane.values.apply_write(write, value);
+                        return;
+                    }
                     match parameter {
                         RtTrackParameter::GainDb => {
                             track.gain_db_bits.store(value.to_bits(), Ordering::Release);
@@ -1407,6 +1455,7 @@ struct CompiledTrack {
     instrument_processors: Vec<usize>,
     external_midi_processors: Vec<usize>,
     automation: Vec<CompiledAutomation>,
+    track_automation: Vec<CompiledTrackParam>,
     hosted_chain: Option<RetainedClapChain>,
     chain_latency: std::sync::atomic::AtomicU32,
     compensated_delay: std::sync::atomic::AtomicU32,
@@ -1719,7 +1768,7 @@ impl CompiledTrack {
         }
     }
 
-    fn apply_mix(&self, left: &mut f32, right: &mut f32) {
+    fn apply_mix(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
         if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
             *left = 0.0;
             *right = 0.0;
@@ -1728,7 +1777,7 @@ impl CompiledTrack {
         let target_gain = f64::from_bits(self.gain_db_bits.load(Ordering::Acquire));
         let target_pan = f64::from_bits(self.pan_bits.load(Ordering::Acquire));
         let remaining = self.mix_ramp_remaining.load(Ordering::Acquire);
-        let (gain, pan) = if remaining == 0 {
+        let (mut gain, mut pan) = if remaining == 0 {
             (db_to_gain(target_gain), target_pan)
         } else {
             let gain_db = f64::from_bits(self.current_gain_db_bits.load(Ordering::Relaxed));
@@ -1746,6 +1795,16 @@ impl CompiledTrack {
                 .store(remaining - 1, Ordering::Release);
             (next_gain, next_pan)
         };
+        let sample = timeline_sample.max(0) as u64;
+        for automation in &self.track_automation {
+            let Some(value) = automation.values.rendered_value(sample) else {
+                continue;
+            };
+            match automation.kind {
+                CompiledTrackParamKind::Fader => gain = db_to_gain(value),
+                CompiledTrackParamKind::Pan => pan = value.clamp(-1.0, 1.0),
+            }
+        }
         let pan = pan as f32;
         let left_pan = if pan > 0.0 { 1.0 - pan } else { 1.0 };
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };
@@ -2014,12 +2073,34 @@ impl HostedProcessorKind {
 struct CompiledAutomation {
     processor: usize,
     parameter: String,
+    values: CompiledAutomationValues,
+}
+
+impl CompiledAutomation {
+    fn apply_write(&self, write: AutomationWrite, value: f64) {
+        self.values.apply_write(write, value);
+    }
+
+    fn rendered_value(&self, sample: u64) -> Option<f64> {
+        self.values.rendered_value(sample)
+    }
+}
+
+struct CompiledAutomationValues {
     points: Vec<CompiledAutomationPoint>,
     write_state: AtomicU8,
     manual_value: AtomicU64,
 }
 
-impl CompiledAutomation {
+impl CompiledAutomationValues {
+    fn new(points: Vec<CompiledAutomationPoint>) -> Self {
+        Self {
+            points,
+            write_state: AtomicU8::new(0),
+            manual_value: AtomicU64::new(0.0_f64.to_bits()),
+        }
+    }
+
     fn value_at(&self, sample: u64) -> Option<f64> {
         let first = self.points.first()?;
         if sample <= first.sample {
@@ -2036,7 +2117,12 @@ impl CompiledAutomation {
         }
         let position = sample.saturating_sub(left.sample);
         let amount = position as f64 / span as f64;
-        Some(left.value + (right.value - left.value) * amount)
+        let shaped = match left.curve {
+            CurveShape::Linear => amount,
+            CurveShape::Hold => return Some(left.value),
+            CurveShape::Bezier { tension } => cubic_ease(amount, tension),
+        };
+        Some(left.value + (right.value - left.value) * shaped)
     }
 
     fn apply_write(&self, write: AutomationWrite, value: f64) {
@@ -2074,6 +2160,35 @@ impl CompiledAutomation {
 struct CompiledAutomationPoint {
     sample: u64,
     value: f64,
+    curve: CurveShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompiledTrackParamKind {
+    Fader,
+    Pan,
+}
+
+struct CompiledTrackParam {
+    kind: CompiledTrackParamKind,
+    values: CompiledAutomationValues,
+}
+
+fn cubic_ease(t: f64, tension: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let tension = if tension.is_finite() {
+        tension.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let weight = tension.abs();
+    let cubic = if tension >= 0.0 {
+        t * t * t
+    } else {
+        let inverse = 1.0 - t;
+        1.0 - inverse * inverse * inverse
+    };
+    t + (cubic - t) * weight
 }
 
 struct CompiledSend {
@@ -2421,4 +2536,56 @@ fn discover_again_bundle() -> Option<PathBuf> {
             Some(manifest.join("../../target/vst3sdk-xcode/VST3/Release/again.vst3"))
         })
         .filter(|path| path.exists())
+}
+
+#[cfg(test)]
+mod automation_tests {
+    use super::*;
+
+    fn values(curve: CurveShape) -> CompiledAutomationValues {
+        CompiledAutomationValues::new(vec![
+            CompiledAutomationPoint {
+                sample: 0,
+                value: 0.0,
+                curve,
+            },
+            CompiledAutomationPoint {
+                sample: 10,
+                value: 1.0,
+                curve: CurveShape::Linear,
+            },
+        ])
+    }
+
+    #[test]
+    fn automation_value_at_applies_linear_hold_and_bezier_shapes() {
+        let linear = values(CurveShape::Linear);
+        assert_eq!(linear.value_at(0), Some(0.0));
+        assert_eq!(linear.value_at(5), Some(0.5));
+        assert_eq!(linear.value_at(10), Some(1.0));
+
+        let hold = values(CurveShape::Hold);
+        assert_eq!(hold.value_at(9), Some(0.0));
+        assert_eq!(hold.value_at(10), Some(1.0));
+
+        let ease_in = values(CurveShape::Bezier { tension: 1.0 });
+        let ease_out = values(CurveShape::Bezier { tension: -1.0 });
+        assert!(ease_in.value_at(5).unwrap() < 0.5);
+        assert!(ease_out.value_at(5).unwrap() > 0.5);
+    }
+
+    #[test]
+    fn cubic_ease_is_finite_monotonic_and_preserves_endpoints() {
+        for tension in [-1.0, -0.5, 0.0, 0.5, 1.0, f64::NAN] {
+            assert_eq!(cubic_ease(0.0, tension), 0.0);
+            assert_eq!(cubic_ease(1.0, tension), 1.0);
+            let mut previous = 0.0;
+            for step in 1..=100 {
+                let value = cubic_ease(f64::from(step) / 100.0, tension);
+                assert!(value.is_finite());
+                assert!(value >= previous);
+                previous = value;
+            }
+        }
+    }
 }

@@ -3,13 +3,13 @@
 use std::fs;
 
 use float_core::{
-    AudioClipContent, AutomationLane, AutomationLaneId, BeatTick, Clip, ClipContent, ClipExtent,
-    ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId, Db, DurationValue,
-    EffectInstance, Fade, FadeCurve, InstanceId, IntentScope, IntentStatement, LoopRegion,
-    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan,
-    PreferenceAction, PreferenceEvent, Project, ProjectId, ProjectMeta, ProjectRevision,
-    SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature, Track, TrackId, TrackKind,
-    TrackMixState,
+    AudioClipContent, AutomationLane, AutomationLaneId, AutomationTarget, BeatTick, Clip,
+    ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, CreativeIntent, CreativeIntentId,
+    CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve, InstanceId, IntentScope,
+    IntentStatement, LoopRegion, MediaAsset, MediaId, MediaStorageMode, MidiClipContent,
+    MixerState, Note, Pan, PreferenceAction, PreferenceEvent, Project, ProjectId, ProjectMeta,
+    ProjectRevision, SampleTime, SendRoute, StretchMode, TempoMap, TimeSignature, Track, TrackId,
+    TrackKind, TrackMixState,
 };
 use float_persist::{
     BackupFailureReason, CurrentFailureReason, LoadDecision, RecoveryReason, SCHEMA_VERSION,
@@ -390,6 +390,47 @@ fn cycle_region_round_trips_in_schema_four() {
     let bytes = serialize_project_json(&project, ProjectRevision::new(640), "0.1.0").unwrap();
     let loaded = deserialize_project_json(&bytes).unwrap();
     assert_eq!(loaded.project().loop_region(), project.loop_region());
+}
+
+#[test]
+fn schema_four_automation_without_kind_or_curve_migrates_to_plugin_linear() {
+    let project = simple_project("legacy automation");
+    let bytes = serialize_project_json(&project, ProjectRevision::new(67), "0.1.0").unwrap();
+    let mut json: Value = serde_json::from_slice(&bytes).unwrap();
+    json["schema_version"] = Value::from(4);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(0x67));
+    let lane = AutomationLaneId::from_uuid(Uuid::from_u128(0x6700));
+    json["tracks"][0]["automation"] = serde_json::json!([{
+        "id": lane,
+        "target": {
+            "instance_id": instance,
+            "stable_slot_id": "legacy-slot",
+            "plugin_id": {
+                "backend": "built_in",
+                "id": "float.eq"
+            },
+            "param_id": "mid_gain_db"
+        },
+        "timebase": "absolute_sample",
+        "state": { "state": "active" },
+        "points": [{
+            "at": { "type": "absolute", "start": 12 },
+            "value": -3.0
+        }]
+    }]);
+
+    let loaded = deserialize_project_json(&serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), SCHEMA_VERSION);
+    let lane = &loaded.project().tracks()[0].automation()[0];
+    assert!(matches!(
+        lane.target(),
+        AutomationTarget::Plugin {
+            instance_id,
+            param_id,
+            ..
+        } if *instance_id == instance && param_id == "mid_gain_db"
+    ));
+    assert_eq!(lane.points()[0].curve, CurveShape::Linear);
 }
 
 fn project_dir(temp: &TempDir) -> std::path::PathBuf {
