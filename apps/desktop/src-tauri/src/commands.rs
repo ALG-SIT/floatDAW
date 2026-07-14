@@ -141,9 +141,7 @@ pub async fn import_media(
 }
 
 #[tauri::command]
-pub async fn pick_audio_file(
-    app: tauri::AppHandle,
-) -> Result<Option<String>, String> {
+pub async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
     let selected = app
         .dialog()
         .file()

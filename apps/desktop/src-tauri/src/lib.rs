@@ -411,7 +411,8 @@ fn select_project_dir<R: tauri::Runtime>(
         return Ok(SelectedProject { path, force_new });
     }
 
-    let path = app.dialog()
+    let path = app
+        .dialog()
         .file()
         .set_title("Open or create a Float DAW project directory")
         .blocking_pick_folder()
