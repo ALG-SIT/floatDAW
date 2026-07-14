@@ -112,3 +112,26 @@ D&Dインポート) を補う。
 3. 0071 メーター (engine tap + UI)。
 4. 0072 D&D import (Codex または Fable、agy 不可のため)。
 各完了時に Fable が fmt/clippy/test + tsc/vitest を独立再検証しコミット。
+
+## Antigravity (`agy`) 復旧手順 (2026-07-14, Fable 確立)
+
+前記の agy 無成果は **起動方法の誤り**が原因と判明し、復旧した。動く起動法:
+
+```sh
+cd /Volumes/FastSSD02/dev/floatAIDAW
+agy --mode=accept-edits --prompt="<日本語タスク本文>" < /dev/null > tmp/agy_XXXX.log 2>&1
+# 長時間タスクは --print-timeout=30m0s を付与
+```
+
+**要点 (3つ揃わないと scratch に落ちて無成果になる):**
+1. **リポジトリをプロジェクト登録**: `~/.gemini/antigravity-cli/cache/projects.json` に
+   `"/Volumes/FastSSD02/dev/floatAIDAW": "<uuid>"` を追加済み。未登録だと既定
+   `default-cli-project` (scratch) で起動しリポジトリを見ない。
+2. **フラグは `=` 形式**。特にプロンプトは**位置引数にしない**。位置引数で渡すと
+   agy は直前フラグ (`--dangerously-skip-permissions` 等) の解説を始めタスクを実行しない。
+   `--prompt="..."` の値として渡すこと。
+3. **リポジトリ直下で実行**。`--dangerously-skip-permissions` は不要 (権限は既に allowed)。
+   実装タスクは `--mode=accept-edits` で確認スキップ。
+
+検証: `--prompt=` 形式で App.tsx を read させ、実ファイルの import 20 行を正しく返した。
+→ UI/量産タスクを Antigravity へ戻せる。Codex 枠温存の元方針を回復。
