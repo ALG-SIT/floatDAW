@@ -138,6 +138,26 @@ export interface TrackMeterLevel {
   peak_r: number;
 }
 
+export interface MasterMeterView {
+  lufs_m: number;
+  lufs_s: number;
+  lufs_i: number;
+  true_peak_db: number;
+}
+
+export interface GainReductionView {
+  instance_id: string;
+  gain_reduction_db: number;
+}
+
+export interface MasterSpectrumView {
+  sample_rate: number;
+  fft_size: number;
+  bin_hz: number;
+  magnitudes_db: number[];
+}
+
+
 export interface SendRoute {
   source: string;
   destination: string;

@@ -375,4 +375,10 @@ export const ko: Record<MessageKey, string> = {
   "browser.previewStop": "정지",
   "browser.previewNoSelection": "선택된 파일 없음",
   "browser.previewNoFiles": "미리듣기 목록에 파일이 없습니다. 파일을 추가하십시오.",
+  "metering.lufs_m": "순간값 (Momentary)",
+  "metering.lufs_s": "단기값 (Short-term)",
+  "metering.lufs_i": "통합값 (Integrated)",
+  "metering.true_peak": "트루 피크 (True Peak)",
+  "metering.gr": "게인 리덕션 (GR)",
+  "metering.spectrum": "스펙트럼 분석기",
 };

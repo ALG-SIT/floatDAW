@@ -373,6 +373,12 @@ export const en = {
   "browser.previewStop": "Stop",
   "browser.previewNoSelection": "No file selected",
   "browser.previewNoFiles": "No files in preview list. Add files to preview them.",
+  "metering.lufs_m": "Momentary",
+  "metering.lufs_s": "Short-term",
+  "metering.lufs_i": "Integrated",
+  "metering.true_peak": "True Peak",
+  "metering.gr": "Gain Reduction",
+  "metering.spectrum": "Spectrum Analyzer",
 } as const;
 
 export type MessageKey = keyof typeof en;

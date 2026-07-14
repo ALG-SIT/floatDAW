@@ -15,6 +15,8 @@ import type { SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
 import PeakMeter from "./components/PeakMeter";
+import MasterMeter from "./components/MasterMeter";
+import SpectrumAnalyzer from "./components/SpectrumAnalyzer";
 import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
@@ -44,6 +46,9 @@ import type {
   RecordingStatus,
   AppSettings,
   OutputDeviceView,
+  MasterMeterView,
+  GainReductionView,
+  MasterSpectrumView,
 } from "./types";
 
 function errorMessage(error: unknown): string {
@@ -810,6 +815,9 @@ export default function App() {
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
   const [meters, setMeters] = useState<Record<string, [number, number]>>({});
+  const [masterMeter, setMasterMeter] = useState<MasterMeterView | null>(null);
+  const [gainReductionMeters, setGainReductionMeters] = useState<Record<string, number>>({});
+  const [masterSpectrum, setMasterSpectrum] = useState<MasterSpectrumView | null>(null);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -1161,6 +1169,20 @@ export default function App() {
         const levels = await invoke<TrackMeterLevel[]>("query_track_meters");
         if (active) setMeters(Object.fromEntries(levels.map(level => [level.track_id, [level.peak_l, level.peak_r]])));
       } catch { /* meters are optional when no audio backend is available */ }
+      try {
+        const m = await invoke<MasterMeterView>("query_master_meter");
+        if (active) setMasterMeter(m);
+      } catch { /* meters are optional */ }
+      try {
+        const grs = await invoke<GainReductionView[]>("query_gain_reduction_meters");
+        if (active) {
+          setGainReductionMeters(Object.fromEntries(grs.map(gr => [gr.instance_id, gr.gain_reduction_db])));
+        }
+      } catch { /* meters are optional */ }
+      try {
+        const spec = await invoke<MasterSpectrumView>("query_master_spectrum");
+        if (active) setMasterSpectrum(spec);
+      } catch { /* meters are optional */ }
     };
     const timer = window.setInterval(() => void poll(), 33);
     return () => { active = false; window.clearInterval(timer); };
@@ -1983,10 +2005,19 @@ export default function App() {
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
           {bottomTab === "mixer" && <div className="mixer-strips">
-            {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
+            {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => setSelectedTrackId(track.track_id)}>
               <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
               <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
-              <div className="channel-fader"><Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} /><PeakMeter level={meters[track.track_id]} /></div>
+              <div className="channel-fader">
+                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
+                <PeakMeter level={meters[track.track_id]} />
+                {track.kind === "master" && (
+                  <div className="master-extra-meters">
+                    <MasterMeter data={masterMeter} />
+                    <SpectrumAnalyzer data={masterSpectrum} />
+                  </div>
+                )}
+              </div>
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }))}>S</button></div>
               {track.kind !== "master" && (
                 <div className="mixer-sends">
@@ -2123,7 +2154,67 @@ export default function App() {
                   <button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>
                   {effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}
                 </div>
-                {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => { const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id); const move = (offset: number) => { const reordered = [...selectedTrack.effects]; const [item] = reordered.splice(index, 1); reordered.splice(index + offset, 0, item); void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, `Move ${effect.plugin_id.id}`)); }; return <article className="rack-device" key={effect.id}><strong>{effect.plugin_id.id === "float.synth" ? t("synth.title") : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id) ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`) : effect.plugin_id.id)}</strong><div className="device-actions"><button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button><button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button><button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button></div><PluginHealthIndicator healthEntry={health} /><button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>{canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}{effect.plugin_id.id === "float.synth" ? <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="effect-param-grid">{metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => <label key={paramId}>{metadata.name}<input type="range" min={metadata.minimum} max={metadata.maximum} step="0.01" defaultValue={value} onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))} /></label>)}</div>}</article>; })}
+                {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
+                  const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
+                  const move = (offset: number) => {
+                    const reordered = [...selectedTrack.effects];
+                    const [item] = reordered.splice(index, 1);
+                    reordered.splice(index + offset, 0, item);
+                    void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, `Move ${effect.plugin_id.id}`));
+                  };
+                  
+                  const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
+                  const grValue = gainReductionMeters[effect.id] ?? 0;
+
+                  return (
+                    <article className="rack-device" key={effect.id}>
+                      <strong>
+                        {effect.plugin_id.id === "float.synth"
+                          ? t("synth.title")
+                          : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)
+                            ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`)
+                            : effect.plugin_id.id)}
+                      </strong>
+                      <div className="device-actions">
+                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button>
+                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button>
+                        <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button>
+                      </div>
+                      <PluginHealthIndicator healthEntry={health} />
+                      <button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
+                      {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}
+                      
+                      {isDynamics && (
+                        <div className="dynamics-gr-meter">
+                          <span className="gr-label">{t("metering.gr")}: {grValue.toFixed(1)} dB</span>
+                          <div className="gr-bar-container">
+                            <div className="gr-bar-fill" style={{ width: `${Math.max(0, Math.min(100, (Math.abs(grValue) / 24) * 100))}%` }} />
+                          </div>
+                        </div>
+                      )}
+
+                      {effect.plugin_id.id === "float.synth" ? (
+                        <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} />
+                      ) : (
+                        <div className="effect-param-grid">
+                          {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (
+                            <label key={paramId}>
+                              {metadata.name}
+                              <input
+                                type="range"
+                                min={metadata.minimum}
+                                max={metadata.maximum}
+                                step="0.01"
+                                defaultValue={value}
+                                onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))}
+                              />
+                            </label>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
               </div>
               {selectedTrack.kind !== "master" && (
                 <div className="device-sends-panel">

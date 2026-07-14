@@ -375,4 +375,10 @@ export const de: Record<MessageKey, string> = {
   "browser.previewStop": "Stoppen",
   "browser.previewNoSelection": "Keine Datei ausgewählt",
   "browser.previewNoFiles": "Keine Dateien in der Vorschauliste. Fügen Sie Dateien hinzu, um sie anzuhören.",
+  "metering.lufs_m": "Momentan (Momentary)",
+  "metering.lufs_s": "Kurzzeitig (Short-term)",
+  "metering.lufs_i": "Integriert (Integrated)",
+  "metering.true_peak": "True Peak",
+  "metering.gr": "Gain Reduction (GR)",
+  "metering.spectrum": "Spektrumanalysator",
 };

@@ -1569,3 +1569,191 @@ p {
   margin-top: auto;
 }
 
+/* Dynamics GR Meter Styles */
+.dynamics-gr-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 6px;
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.gr-label {
+  font-size: 10px;
+  color: #a0aec0;
+  font-family: 'Outfit', sans-serif;
+  font-weight: 500;
+}
+
+.gr-bar-container {
+  height: 6px;
+  background: #1a202c;
+  border-radius: 3px;
+  overflow: hidden;
+  position: relative;
+}
+
+.gr-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #ff5e7e, #e53e3e);
+  border-radius: 3px;
+  transition: width 0.05s ease-out;
+  float: right; /* Gain reduction shrinks from right to left */
+}
+
+/* Master Strip Customization */
+.channel-strip.master-strip {
+  min-width: 320px; /* Extra width to fit the master meters and analyzer */
+}
+
+.channel-strip.master-strip .channel-fader {
+  display: flex;
+  flex-direction: row; /* Horizontal layout for fader + extra meters */
+  align-items: stretch;
+  gap: 12px;
+  height: 180px; /* Align heights */
+}
+
+.master-extra-meters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex-grow: 1;
+  min-width: 220px;
+  justify-content: space-between;
+}
+
+/* Master Meter Component Styles */
+.master-meter-container {
+  display: flex;
+  gap: 8px;
+  background: #0f111a;
+  border: 1px solid #23283d;
+  border-radius: 6px;
+  padding: 8px;
+  height: 90px;
+  box-sizing: border-box;
+}
+
+.master-meter-values {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex: 1;
+  gap: 2px;
+}
+
+.value-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 9px;
+  color: #718096;
+  font-family: 'Outfit', sans-serif;
+}
+
+.value-row span {
+  font-weight: 500;
+}
+
+.value-row strong {
+  color: #e2e8f0;
+  font-weight: 600;
+  font-size: 10px;
+}
+
+.value-row strong.warning {
+  color: #dd6b20;
+}
+
+.value-row strong.clip {
+  color: #e53e3e;
+}
+
+.value-row strong.integrated-value {
+  color: #319795; /* Teal for integrated */
+  font-size: 11px;
+}
+
+.master-meter-bars {
+  display: flex;
+  gap: 6px;
+  width: 54px;
+}
+
+.lufs-bar-wrapper {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: 1;
+  gap: 4px;
+}
+
+.lufs-bar-wrapper .bar-label {
+  position: static;
+  font-size: 8px;
+  color: #a0aec0;
+  background: transparent;
+  padding: 0;
+}
+
+.lufs-bar-bg {
+  width: 10px;
+  flex-grow: 1;
+  background: #1a202c;
+  border-radius: 2px;
+  position: relative;
+  overflow: hidden;
+}
+
+.lufs-bar-fill {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  border-radius: 1px;
+  transition: height 0.05s ease-out;
+}
+
+.lufs-bar-fill.momentary {
+  background: linear-gradient(to top, #319795, #4fd1c5);
+}
+
+.lufs-bar-fill.shortterm {
+  background: linear-gradient(to top, #3182ce, #63b3ed);
+}
+
+.lufs-bar-fill.integrated {
+  background: linear-gradient(to top, #805ad5, #b794f4);
+}
+
+.lufs-target-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: rgba(255, 0, 0, 0.6);
+  box-shadow: 0 0 2px rgba(255, 0, 0, 0.8);
+  z-index: 2;
+}
+
+/* Spectrum Analyzer component */
+.spectrum-analyzer-wrapper {
+  border: 1px solid #23283d;
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.3);
+  height: 68px; /* Slightly compact */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0c0d12;
+}
+
+.spectrum-analyzer-wrapper canvas {
+  width: 100% !important;
+  height: 100% !important;
+}

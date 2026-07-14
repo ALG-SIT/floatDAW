@@ -375,4 +375,10 @@ export const ja: Record<MessageKey, string> = {
   "browser.previewStop": "停止",
   "browser.previewNoSelection": "ファイルが選択されていません",
   "browser.previewNoFiles": "試聴リストにファイルがありません。ファイルを追加してください。",
+  "metering.lufs_m": "瞬間値 (Momentary)",
+  "metering.lufs_s": "短期値 (Short-term)",
+  "metering.lufs_i": "統合値 (Integrated)",
+  "metering.true_peak": "トゥルーピーク (True Peak)",
+  "metering.gr": "ゲインリダクション (GR)",
+  "metering.spectrum": "スペクトラムアナライザ",
 };
