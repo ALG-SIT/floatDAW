@@ -2359,14 +2359,14 @@ impl CompiledClip {
             && fade.samples > 0
             && relative < fade.samples
         {
-            gain *= fade.value((relative + 1) as f32 / fade.samples as f32);
+            gain *= fade.value(fade.edge_progress(relative));
         }
         if let Some(fade) = self.fade_out
             && fade.samples > 0
         {
             let remaining = self.timeline_len.saturating_sub(relative);
             if remaining <= fade.samples {
-                gain *= fade.value(remaining as f32 / fade.samples as f32);
+                gain *= fade.value(fade.edge_progress(remaining.saturating_sub(1)));
             }
         }
         gain
@@ -2380,6 +2380,14 @@ struct CompiledFade {
 }
 
 impl CompiledFade {
+    fn edge_progress(self, edge_index: usize) -> f32 {
+        if self.samples <= 1 {
+            1.0
+        } else {
+            edge_index as f32 / self.samples.saturating_sub(1) as f32
+        }
+    }
+
     fn value(self, progress: f32) -> f32 {
         match self.curve {
             FadeCurve::Linear => progress,

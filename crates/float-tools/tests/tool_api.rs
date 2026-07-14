@@ -244,17 +244,28 @@ fn all_tool_api_operations_have_normal_paths() {
 }
 
 #[test]
-fn schema_v9_capabilities_publish_embedding_analysis() {
+fn schema_v10_capabilities_publish_embedding_analysis() {
     let (_service, api) = service_and_api(PermissionLevel::ProposeOnly, "session-schema-v5");
     let capabilities = api.get_capabilities().unwrap();
-    assert_eq!(COMMAND_SCHEMA_VERSION, 9);
-    assert_eq!(capabilities.command_schema_version, 9);
+    assert_eq!(COMMAND_SCHEMA_VERSION, 10);
+    assert_eq!(capabilities.command_schema_version, 10);
     assert!(
         capabilities
             .supported_analysis_kinds
             .contains(&AnalysisKind::Embedding)
     );
     assert!(!capabilities.semantic_available);
+}
+
+#[test]
+fn schema_v10_publishes_crossfade_as_one_command_envelope() {
+    let schema = command_schema(CommandKind::SetCrossfade).unwrap();
+    assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
+    let encoded = serde_json::to_string(&schema).unwrap();
+    assert!(encoded.contains("set_crossfade"));
+    assert!(encoded.contains("left_clip"));
+    assert!(encoded.contains("right_clip"));
+    assert!(encoded.contains("equal_power"));
 }
 
 #[test]

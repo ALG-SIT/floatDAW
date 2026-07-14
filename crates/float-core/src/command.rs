@@ -104,6 +104,41 @@ pub enum CommandError {
     /// A fade was longer than the clip extent or used another domain.
     #[error("fade length must use the clip extent domain and fit inside it")]
     FadeOutOfBounds,
+    /// A crossfade clip is not on the explicitly targeted track.
+    #[error("crossfade clip {clip:?} is not on track {track:?}")]
+    CrossfadeTrackMismatch {
+        /// Explicitly targeted track.
+        track: TrackId,
+        /// Clip found on another track.
+        clip: ClipId,
+    },
+    /// Crossfades only operate on audio clips.
+    #[error("crossfade clip {0:?} is not an audio clip")]
+    CrossfadeRequiresAudio(ClipId),
+    /// The requested pair is not ordered as one transition.
+    #[error("crossfade left clip must start first and end no later than the right clip")]
+    CrossfadeInvalidOrder,
+    /// Another timeline clip separates the requested pair.
+    #[error("crossfade clips must be adjacent in timeline order")]
+    CrossfadeNotAdjacent,
+    /// The requested pair has no positive overlap.
+    #[error("crossfade clips must overlap")]
+    CrossfadeNoOverlap,
+    /// A crossfade must cover the complete overlap on both clips.
+    #[error(
+        "crossfade length must resolve to the {expected_samples}-sample overlap (left: {left_samples}, right: {right_samples})"
+    )]
+    CrossfadeLengthMismatch {
+        /// Exact overlap in timeline samples.
+        expected_samples: i64,
+        /// Requested fade length resolved at the left clip.
+        left_samples: i64,
+        /// Requested fade length resolved at the right clip.
+        right_samples: i64,
+    },
+    /// A one-sample overlap cannot represent both equal-power endpoints.
+    #[error("crossfade overlap must contain at least two samples")]
+    CrossfadeTooShort,
     /// An empty batch was submitted.
     #[error("command batch must contain at least one command")]
     EmptyBatch,
@@ -215,6 +250,8 @@ pub enum CommandKind {
     TrimClip,
     /// Change one edge fade.
     SetFade,
+    /// Set or clear one overlap crossfade pair.
+    SetCrossfade,
     /// Change clip gain.
     SetClipGain,
     /// Convert clip placement timebase.
@@ -313,6 +350,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::SplitClip,
     CommandKind::TrimClip,
     CommandKind::SetFade,
+    CommandKind::SetCrossfade,
     CommandKind::SetClipGain,
     CommandKind::SetClipTimebase,
     CommandKind::DeleteClip,
@@ -576,6 +614,29 @@ pub struct SetFade {
     pub edge: Edge,
     /// New optional fade; `None` clears the edge fade.
     pub fade: Option<Fade>,
+}
+
+/// Sets both edges of one adjacent audio-clip overlap as one undoable edit.
+///
+/// A zero `len` clears the left fade-out and right fade-in. A non-zero length
+/// must resolve to the complete overlap for both clips.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetCrossfade {
+    /// Track containing both clips.
+    pub track: TrackId,
+    /// Earlier clip receiving the fade-out.
+    pub left_clip: ClipId,
+    /// Later clip receiving the fade-in.
+    pub right_clip: ClipId,
+    /// Complete overlap duration, or zero to clear both crossfade edges.
+    pub len: DurationValue,
+    /// Shared curve for the paired fades.
+    #[serde(default = "equal_power_fade_curve")]
+    pub curve: crate::FadeCurve,
+}
+
+const fn equal_power_fade_curve() -> crate::FadeCurve {
+    crate::FadeCurve::EqualPower
 }
 
 /// v3.3 §1.2: change clip gain.
@@ -1028,6 +1089,8 @@ pub enum Command {
     TrimClip(TrimClip),
     /// Set or clear a fade.
     SetFade(SetFade),
+    /// Set or clear a paired overlap crossfade.
+    SetCrossfade(SetCrossfade),
     /// Set clip gain.
     SetClipGain(SetClipGain),
     /// Change clip placement timebase.
@@ -1128,6 +1191,7 @@ enum PublishedCommandSchema {
     SplitClip(SplitClip),
     TrimClip(TrimClip),
     SetFade(SetFade),
+    SetCrossfade(SetCrossfade),
     SetClipGain(SetClipGain),
     SetClipTimebase(SetClipTimebase),
     DeleteClip(DeleteClip),
@@ -1442,6 +1506,7 @@ impl_command!(MoveClip, MoveClip, MoveClip);
 impl_command!(SplitClip, SplitClip, SplitClip);
 impl_command!(TrimClip, TrimClip, TrimClip);
 impl_command!(SetFade, SetFade, SetFade);
+impl_command!(SetCrossfade, SetCrossfade, SetCrossfade);
 impl_command!(SetClipGain, SetClipGain, SetClipGain);
 impl_command!(SetClipTimebase, SetClipTimebase, SetClipTimebase);
 impl_command!(DeleteClip, DeleteClip, DeleteClip);
@@ -1666,6 +1731,23 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             match command.edge {
                 Edge::Start => clip.fades.fade_in = command.fade,
                 Edge::End => clip.fades.fade_out = command.fade,
+            }
+        }
+        Command::SetCrossfade(command) => {
+            let fade = if duration_is_zero(command.len) {
+                None
+            } else {
+                Some(Fade::new(command.len, command.curve)?)
+            };
+            let track = project
+                .track_mut(command.track)
+                .ok_or(CommandError::TrackNotFound(command.track))?;
+            for clip in track.clips_mut() {
+                if clip.id == command.left_clip {
+                    clip.fades.fade_out = fade;
+                } else if clip.id == command.right_clip {
+                    clip.fades.fade_in = fade;
+                }
             }
         }
         Command::SetClipGain(command) => {
@@ -2087,6 +2169,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
                 fade.validate()?;
             }
         }
+        Command::SetCrossfade(command) => command.len.validate()?,
         Command::SetClipGain(command) => {
             Db::new(command.gain.get())?;
         }
@@ -2438,6 +2521,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 }
             }
         }
+        Command::SetCrossfade(command) => validate_crossfade(command, project)?,
         Command::SetClipGain(command) => {
             require_clip(project, command.clip)?;
             Db::new(command.gain.get())?;
@@ -2693,6 +2777,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::SplitClip(_) => CommandKind::SplitClip,
         Command::TrimClip(_) => CommandKind::TrimClip,
         Command::SetFade(_) => CommandKind::SetFade,
+        Command::SetCrossfade(_) => CommandKind::SetCrossfade,
         Command::SetClipGain(_) => CommandKind::SetClipGain,
         Command::SetClipTimebase(_) => CommandKind::SetClipTimebase,
         Command::DeleteClip(_) => CommandKind::DeleteClip,
@@ -2741,6 +2826,26 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
     let mut after = project.clone();
     if apply_command(command, &mut after).is_err() {
         return StructuredDiff::empty();
+    }
+
+    if let Command::SetCrossfade(command) = command {
+        let changes = [command.left_clip, command.right_clip]
+            .into_iter()
+            .map(|clip| DiffChange {
+                target: DiffTarget::Clip(clip),
+                operation: DiffOperation::Set,
+                before: clip_state(project, clip).map(DiffValue::Clip),
+                after: clip_state(&after, clip).map(DiffValue::Clip),
+                quantize_error_samples: None,
+            })
+            .collect();
+        return StructuredDiff {
+            changes,
+            impact: DiffImpact {
+                affected_entities: 2,
+                destructive_effects: 0,
+            },
+        };
     }
 
     let change = match command {
@@ -3207,6 +3312,128 @@ fn require_track(project: &Project, id: TrackId) -> Result<&Track, CommandError>
 
 fn require_clip(project: &Project, id: ClipId) -> Result<(TrackId, &Clip), CommandError> {
     project.clip(id).ok_or(CommandError::ClipNotFound(id))
+}
+
+fn validate_crossfade(command: &SetCrossfade, project: &Project) -> Result<(), CommandError> {
+    command.len.validate()?;
+    let track = require_track(project, command.track)?;
+    let left = require_crossfade_clip(project, track, command.track, command.left_clip)?;
+    let right = require_crossfade_clip(project, track, command.track, command.right_clip)?;
+    if !matches!(left.content, ClipContent::Audio(_)) {
+        return Err(CommandError::CrossfadeRequiresAudio(left.id));
+    }
+    if !matches!(right.content, ClipContent::Audio(_)) {
+        return Err(CommandError::CrossfadeRequiresAudio(right.id));
+    }
+
+    let tempo_map = project.meta().tempo_map();
+    let (left_start, left_end) = clip_sample_range(left, tempo_map)?;
+    let (right_start, right_end) = clip_sample_range(right, tempo_map)?;
+    if left_start >= right_start || left_end > right_end {
+        return Err(CommandError::CrossfadeInvalidOrder);
+    }
+
+    let mut timeline_order = track
+        .clips()
+        .iter()
+        .map(|clip| {
+            (
+                clip.placement.resolve_to_sample(tempo_map).get(),
+                clip.id.as_uuid(),
+                clip.id,
+            )
+        })
+        .collect::<Vec<_>>();
+    timeline_order.sort_unstable_by_key(|(start, id, _)| (*start, *id));
+    let left_index = timeline_order
+        .iter()
+        .position(|(_, _, id)| *id == command.left_clip)
+        .expect("crossfade left clip was resolved on the track");
+    let right_index = timeline_order
+        .iter()
+        .position(|(_, _, id)| *id == command.right_clip)
+        .expect("crossfade right clip was resolved on the track");
+    if right_index != left_index + 1 {
+        return Err(CommandError::CrossfadeNotAdjacent);
+    }
+
+    let overlap_samples = left_end.saturating_sub(right_start);
+    if overlap_samples <= 0 {
+        return Err(CommandError::CrossfadeNoOverlap);
+    }
+    if duration_is_zero(command.len) {
+        return Ok(());
+    }
+    if overlap_samples < 2 {
+        return Err(CommandError::CrossfadeTooShort);
+    }
+    let left_samples = resolve_duration_samples(command.len, left.placement, tempo_map)?;
+    let right_samples = resolve_duration_samples(command.len, right.placement, tempo_map)?;
+    if left_samples != overlap_samples || right_samples != overlap_samples {
+        return Err(CommandError::CrossfadeLengthMismatch {
+            expected_samples: overlap_samples,
+            left_samples,
+            right_samples,
+        });
+    }
+    Ok(())
+}
+
+fn require_crossfade_clip<'a>(
+    project: &Project,
+    track: &'a Track,
+    track_id: TrackId,
+    clip_id: ClipId,
+) -> Result<&'a Clip, CommandError> {
+    if let Some(clip) = track.clips().iter().find(|clip| clip.id == clip_id) {
+        return Ok(clip);
+    }
+    if project.clip(clip_id).is_some() {
+        Err(CommandError::CrossfadeTrackMismatch {
+            track: track_id,
+            clip: clip_id,
+        })
+    } else {
+        Err(CommandError::ClipNotFound(clip_id))
+    }
+}
+
+fn clip_sample_range(clip: &Clip, tempo_map: &TempoMap) -> Result<(i64, i64), CommandError> {
+    let start = clip.placement.resolve_to_sample(tempo_map).get();
+    let end = match clip.extent {
+        ClipExtent::Samples { len } => crate::SampleTime::new(start)?.checked_add(len)?.get(),
+        ClipExtent::Musical { len } => {
+            let start_beat = match clip.placement {
+                ClipPlacement::Musical { start } => start,
+                ClipPlacement::Absolute { start } => tempo_map.sample_to_beat(start),
+            };
+            tempo_map
+                .beat_to_sample(start_beat.checked_add(len.get())?)
+                .get()
+        }
+    };
+    Ok((start, end))
+}
+
+fn resolve_duration_samples(
+    duration: DurationValue,
+    placement: ClipPlacement,
+    tempo_map: &TempoMap,
+) -> Result<i64, CommandError> {
+    match duration {
+        DurationValue::Samples(samples) => Ok(samples),
+        DurationValue::Musical(len) => {
+            let start_beat = match placement {
+                ClipPlacement::Musical { start } => start,
+                ClipPlacement::Absolute { start } => tempo_map.sample_to_beat(start),
+            };
+            let start = placement.resolve_to_sample(tempo_map).get();
+            let end = tempo_map
+                .beat_to_sample(start_beat.checked_add(len.get())?)
+                .get();
+            Ok(end.saturating_sub(start))
+        }
+    }
 }
 
 fn require_media(project: &Project, id: MediaId) -> Result<(), CommandError> {
@@ -3940,6 +4167,7 @@ impl CommandKind {
             CommandKind::SetTrackParam
                 | CommandKind::RenameTrack
                 | CommandKind::SetFade
+                | CommandKind::SetCrossfade
                 | CommandKind::SetClipGain
                 | CommandKind::SetEffectParam
                 | CommandKind::SetEffectEnabled

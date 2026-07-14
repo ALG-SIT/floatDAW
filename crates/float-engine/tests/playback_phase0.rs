@@ -12,8 +12,8 @@ use float_core::{
     Db, DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
     MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MixerState, Note, Pan, PermissionLevel,
     PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetAutomationCurve, SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode, TimeSignature,
-    Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    SetAutomationCurve, SetCrossfade, SetEffectParam, SetLoopRegion, SetTrackParam, StretchMode,
+    TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -3092,11 +3092,12 @@ fn clip_gain_and_fades_shape_rt_output() {
     for frame in 0..CLIP_LEN {
         let mut fade = 1.0f32;
         if frame < FADE_LEN {
-            fade *= (frame + 1) as f32 / FADE_LEN as f32;
+            fade *= frame as f32 / (FADE_LEN - 1) as f32;
         }
         let remaining = CLIP_LEN - frame;
         if remaining <= FADE_LEN {
-            fade *= (remaining as f32 / FADE_LEN as f32 * std::f32::consts::FRAC_PI_2).sin();
+            fade *= ((remaining - 1) as f32 / (FADE_LEN - 1) as f32 * std::f32::consts::FRAC_PI_2)
+                .sin();
         }
         let expected = 1.0f32 * (gain * fade);
         assert!(
@@ -3106,6 +3107,96 @@ fn clip_gain_and_fades_shape_rt_output() {
         );
         assert_eq!(output[frame * 2], output[frame * 2 + 1]);
     }
+    service.shutdown().unwrap();
+}
+
+/// Task 0069: paired equal-power edges meet at exact overlap endpoints, keep
+/// squared gain constant, and add no work-time allocation to the RT callback.
+#[test]
+fn clip_crossfade_is_smooth_equal_power_and_rt_allocation_free() {
+    const CLIP_LEN: usize = 64;
+    const OVERLAP: usize = 16;
+    const RIGHT_START: usize = CLIP_LEN - OVERLAP;
+    let left_media = media_id(69_001);
+    let right_media = media_id(69_002);
+    let left_source = [1.0_f32, 0.0]
+        .into_iter()
+        .cycle()
+        .take(CLIP_LEN * 2)
+        .collect::<Vec<_>>();
+    let right_source = [0.0_f32, 1.0]
+        .into_iter()
+        .cycle()
+        .take(CLIP_LEN * 2)
+        .collect::<Vec<_>>();
+    let track = audio_track(
+        69_001,
+        vec![
+            audio_clip(69_001, left_media, 0, 0, CLIP_LEN as i64),
+            audio_clip(69_002, right_media, RIGHT_START as i64, 0, CLIP_LEN as i64),
+        ],
+        TrackMixState::default(),
+    );
+    let mut bus = CommandBus::new(build_project(vec![track], &[left_media, right_media]));
+    bus.apply_batch(
+        Batch::new(
+            "Set equal-power crossfade",
+            vec![Command::SetCrossfade(SetCrossfade {
+                track: track_id(69_001),
+                left_clip: clip_id(69_001),
+                right_clip: clip_id(69_002),
+                len: DurationValue::Samples(OVERLAP as i64),
+                curve: FadeCurve::EqualPower,
+            })],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(69),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        ),
+    )
+    .unwrap();
+    let project = bus.project().clone();
+    let playback = media_map(&[
+        (left_media, 2, left_source.as_slice()),
+        (right_media, 2, right_source.as_slice()),
+    ]);
+    let graph = GraphCompiler::new()
+        .compile(&project, &playback, 69)
+        .unwrap();
+    let timeline_len = RIGHT_START + CLIP_LEN;
+    let mut output = vec![0.0_f32; timeline_len * 2];
+    graph.render_offline_block(0, &mut output);
+
+    let frame = |index: usize| [output[index * 2], output[index * 2 + 1]];
+    assert_eq!(frame(RIGHT_START - 1), [1.0, 0.0]);
+    assert_eq!(frame(RIGHT_START), [1.0, 0.0]);
+    assert!((frame(CLIP_LEN - 1)[0]).abs() <= 1.0e-6);
+    assert!((frame(CLIP_LEN - 1)[1] - 1.0).abs() <= 1.0e-6);
+    assert_eq!(frame(CLIP_LEN), [0.0, 1.0]);
+
+    for index in RIGHT_START..CLIP_LEN {
+        let [left, right] = frame(index);
+        let power = left.mul_add(left, right * right);
+        assert!(
+            (power - 1.0).abs() <= 2.0e-6,
+            "frame {index}: left={left}, right={right}, power={power}"
+        );
+        if index > RIGHT_START {
+            let previous = frame(index - 1);
+            assert!((left - previous[0]).abs() < 0.11);
+            assert!((right - previous[1]).abs() < 0.11);
+        }
+    }
+
+    let mut service = build_service(project, playback);
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut rt_output = [0.0_f32; 256];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| rt.process(&mut rt_output));
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(rt);
     service.shutdown().unwrap();
 }
 
