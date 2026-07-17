@@ -22,6 +22,18 @@ import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { resolveLanguage, useI18n } from "./i18n";
+import {
+  markCommandIssued,
+  markCommandSettled,
+  markProjectionApplied,
+  markProjectionReceived,
+  markReactCommit,
+  startUiHealthForwarding,
+  setSyncStatusProvider,
+} from "./uiHealth";
+import { ResyncCoordinator } from "./resync";
+import type { DesktopState as DesktopStateType } from "./types";
+import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
 import type {
   Batch,
   ClipDetail,
@@ -910,12 +922,64 @@ export default function App() {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
   }, []);
 
+  // Re-sync coordinator: the backend revision is authoritative; this owns the
+  // local cursor and performs single-shot snapshot recovery whenever the
+  // frontend may have fallen behind (missed events, suspension, focus/visibility
+  // resume, subscription re-init). See resync.ts.
+  const resyncRef = useRef<ResyncCoordinator<{ revision: number; project: DesktopStateType; drafts: Draft[] }> | null>(null);
+  if (resyncRef.current === null) {
+    resyncRef.current = new ResyncCoordinator(
+      async () => {
+        const [project, drafts] = await Promise.all([
+          invoke<DesktopState>("query_state"),
+          invoke<Draft[]>("list_drafts"),
+        ]);
+        return { revision: project.revision, project, drafts };
+      },
+      ({ project, drafts }) => {
+        markProjectionApplied(project.revision);
+        dispatch({ type: "loaded", project, drafts });
+      },
+      (event, detail) => {
+        // Route resync lifecycle into the frontend diagnostic log.
+        // (uiHealth pushes these to .floatdaw/frontend.log in test builds.)
+        try {
+          (window as unknown as { __FLOAT_RESYNC_LOG__?: (e: string, d: unknown) => void })
+            .__FLOAT_RESYNC_LOG__?.(event, detail);
+        } catch {
+          /* logging is best-effort */
+        }
+      },
+    );
+    setSyncStatusProvider(() => resyncRef.current!.getStatus());
+  }
+
   const refresh = useCallback(async () => {
-    const [project, drafts] = await Promise.all([
-      invoke<DesktopState>("query_state"),
-      invoke<Draft[]>("list_drafts"),
-    ]);
-    dispatch({ type: "loaded", project, drafts });
+    await resyncRef.current!.requestResync("event");
+  }, []);
+
+  // Resync failure UX: surface a non-modal banner only when reconciliation is
+  // persistently failing (not for a single transient blip). A transient failure
+  // recovers silently on the next trigger.
+  const [syncBanner, setSyncBanner] = useState<null | "resyncing" | "stale">(null);
+  useEffect(() => {
+    let failingSince: number | null = null;
+    const timer = window.setInterval(() => {
+      const s = resyncRef.current!.getStatus();
+      if (s.resyncState === "failed") {
+        failingSince ??= Date.now();
+        // Only show the stale banner after ~3s of continuous failure.
+        setSyncBanner(Date.now() - failingSince > 3000 ? "stale" : null);
+      } else {
+        failingSince = null;
+        setSyncBanner(null);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const retrySync = useCallback(() => {
+    void resyncRef.current!.requestResync("manual");
   }, []);
 
   const refreshExpensiveMetadata = useCallback(async () => {
@@ -931,14 +995,19 @@ export default function App() {
     async (operation: () => Promise<unknown>, shouldRefresh = true) => {
       dispatch({ type: "busy", busy: true });
       dispatch({ type: "error", error: null });
+      markCommandIssued();
       try {
         await operation();
-        if (shouldRefresh) {
+        // In production, always refresh after a command. In test mode with the
+        // delivery gate closed, skip it so the frontend genuinely stays behind
+        // while the backend advances (Codex F5); resume then reconciles.
+        if (shouldRefresh && !frontendDeliveryFrozen()) {
           await refresh();
         }
       } catch (error) {
         dispatch({ type: "error", error: errorMessage(error) });
       } finally {
+        markCommandSettled();
         dispatch({ type: "busy", busy: false });
       }
     },
@@ -1114,10 +1183,80 @@ export default function App() {
   );
 
   useEffect(() => {
+    // Cancellation + generation fencing (Codex F2): the async setup may resolve
+    // `listen()` AFTER this effect has been torn down (StrictMode double-invoke,
+    // HMR, reload). We (a) call the returned unlisten immediately if cancelled,
+    // and (b) fence the callback on the subscription generation captured at
+    // registration, so a stale listener never feeds a newer coordinator.
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
+
+    // Bounded retry for the *critical* subscription path (Codex F4): a single
+    // transient failure must not leave the session with no revision stream.
+    const withRetry = async (label: string, fn: () => Promise<void>, attempts = 5) => {
+      for (let i = 0; i < attempts && !cancelled; i++) {
+        try {
+          await fn();
+          return;
+        } catch (error) {
+          if (i === attempts - 1) throw error;
+          const backoff = Math.min(2000, 150 * 2 ** i);
+          resyncRef.current!.getStatus(); // touch (no-op) to keep import used
+          console.warn(`setup: ${label} failed (attempt ${i + 1}), retrying in ${backoff}ms`, error);
+          await new Promise((r) => setTimeout(r, backoff));
+        }
+      }
+    };
+
     void (async () => {
-      await invoke("wait_until_ready");
-      await Promise.all([refresh(), refreshExpensiveMetadata()]);
+      await withRetry("wait_until_ready", async () => {
+        await invoke("wait_until_ready");
+      });
+      if (cancelled) return;
+      void startUiHealthForwarding(invoke as (cmd: string, args?: Record<string, unknown>) => Promise<unknown>);
+
+      // Register the listener BEFORE the heavy catch-up so no event is missed,
+      // and fence it on this generation.
+      const myGen = resyncRef.current!.newSubscriptionGeneration();
+      await withRetry("subscribe", async () => {
+        const un = await listen<DesktopEvent>("float://event", (message) => {
+          if (cancelled || resyncRef.current!.getStatus().subscriptionGeneration !== myGen) {
+            return; // stale listener from a torn-down/older generation
+          }
+          dispatch({ type: "event", event: message.payload });
+          if (message.payload.type === "revision") {
+            markProjectionReceived(message.payload.revision);
+            void resyncRef.current!.onRevisionEvent(message.payload.revision, {
+              emitted: message.payload.revision,
+              deliver: shouldDeliverRevision,
+            });
+          }
+          if (message.payload.type === "drafts_changed") {
+            // Drafts are carried in the DraftsChanged event itself and applied
+            // directly by the reducer above (dispatch { type: "event" }).
+            // Do NOT route drafts through requestResync / applySnapshot: the
+            // project snapshot's monotonic guard must not fence draft updates,
+            // because drafts live in a separate generation/source from the
+            // project revision (spec §A-8 / Codex F1 side-condition).
+            // We only need to refresh effect metadata that depends on the
+            // current draft composition (e.g. parameter lists).
+            void refreshExpensiveMetadata();
+          }
+        });
+        if (cancelled) {
+          un();
+          return;
+        }
+        unlisten = un;
+        await invoke("subscribe_events");
+      });
+      if (cancelled) return;
+
+      // Initial catch-up: the backend may have advanced before we subscribed.
+      await resyncRef.current!.requestResync("resubscribe");
+
+      // Non-critical metadata (best-effort; failures here don't lose the stream).
+      await Promise.all([refresh(), refreshExpensiveMetadata()]).catch(() => {});
       setInputDevices(await invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []));
       try {
         const loaded = await invoke<AppSettings>("get_app_settings");
@@ -1126,23 +1265,59 @@ export default function App() {
       } catch {
         /* settings backend unavailable (e.g. tests) */
       }
-      await refreshHttpGrants();
-      unlisten = await listen<DesktopEvent>("float://event", (message) => {
-        dispatch({ type: "event", event: message.payload });
-        if (
-          message.payload.type === "revision" ||
-          message.payload.type === "drafts_changed"
-        ) {
-          void refresh();
-        }
-        if (message.payload.type === "drafts_changed") void refreshExpensiveMetadata();
-      });
-      await invoke("subscribe_events");
+      await refreshHttpGrants().catch(() => {});
+      // Test-only: expose an explicit resume trigger.
+      installTestHooks((reason) => void resyncRef.current!.requestResync(reason));
     })().catch((error) => {
-      dispatch({ type: "error", error: errorMessage(error) });
+      if (!cancelled) dispatch({ type: "error", error: errorMessage(error) });
     });
-    return () => unlisten?.();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [refresh, refreshExpensiveMetadata, refreshHttpGrants]);
+
+  // Resume triggers: whenever the frontend may have missed events while it was
+  // backgrounded/suspended, reconcile against the authoritative backend.
+  useEffect(() => {
+    const onFocus = () => {
+      // The test gate models a fully suspended WebContent process. Incidental
+      // runner focus must not wake that simulation before the test explicitly
+      // reopens delivery and fires its resume trigger.
+      if (!frontendDeliveryFrozen()) void resyncRef.current!.requestResyncDebounced("focus");
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && !frontendDeliveryFrozen()) {
+        void resyncRef.current!.requestResyncDebounced("visibility");
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    // Heartbeat-resume detector: if the animation-frame clock stalls (WebContent
+    // suspended) and then resumes, recover once on the first live frame.
+    let lastTick = Date.now();
+    let rafId = 0;
+    const STALL_MS = 2000;
+    const tick = () => {
+      const now = Date.now();
+      if (now - lastTick > STALL_MS && !frontendDeliveryFrozen()) {
+        void resyncRef.current!.requestResync("heartbeat-resume");
+      }
+      lastTick = now;
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+      cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (ui.project) markReactCommit(ui.project.revision);
+  }, [ui.project]);
 
   useEffect(() => {
     if (!ui.project?.recording.recording) return;
@@ -1696,6 +1871,12 @@ export default function App() {
           <div className="notice">{ui.project.load_notice}</div>
         )}
         {ui.error && <div className="error">{ui.error}</div>}
+        {syncBanner === "stale" && (
+          <div className="notice" role="status" data-testid="sync-stale-banner">
+            表示が最新でない可能性があります（再同期に失敗）。
+            <button style={{ marginLeft: 8 }} onClick={retrySync}>再試行</button>
+          </div>
+        )}
         <MediaIssuesBanner
           issues={ui.project.media_issues ?? []}
           busy={ui.busy}
@@ -1951,7 +2132,7 @@ export default function App() {
                     });
                   }}
                 />)}
-                <div className="add-track-row"><button onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
+                <div className="add-track-row"><button data-testid="add-audio-track" onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
                 <button onClick={() => { const id = crypto.randomUUID(); void applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID())); }}>{t("arrangement.addMidiTrack")}</button></div>
               </div>
               <Timeline
@@ -2675,7 +2856,7 @@ export default function App() {
       </aside>
       <footer className="status-bar">
         <span><i className="status-ok" /> {t("statusbar.audioReady")}</span><span>{ui.project.sample_rate / 1000} kHz</span><span>{t("statusbar.bufferStable")}</span>
-        <span className="spacer" /><span>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        <span className="spacer" /><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
         <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>

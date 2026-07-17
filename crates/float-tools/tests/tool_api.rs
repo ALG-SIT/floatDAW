@@ -1532,3 +1532,69 @@ fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
         ToolErrorCode::RoutingViolation
     );
 }
+
+/// Atomicity: a single snapshot must yield state and revision as a consistent
+/// pair. Views built from the *same* `EngineSnapshot` never mix revisions, and
+/// a commit that lands after the snapshot is not partially visible through it.
+#[test]
+fn single_snapshot_pairs_state_and_revision_atomically() {
+    let (service, _api) = service_and_api(PermissionLevel::ExecuteSafe, "session-atomic");
+
+    // Snapshot at revision 0 (empty project).
+    let snap0 = service.snapshot().unwrap();
+    let ov0 = ToolApi::overview_from(&snap0);
+    let hist0 = ToolApi::history_from(&snap0, 100);
+    assert_eq!(ov0.revision, 0);
+    assert_eq!(ov0.tracks.len(), 0);
+    assert_eq!(hist0.revision, 0);
+
+    // Commit an AddTrack -> revision 1.
+    let track = TrackId::from_uuid(id(900));
+    service
+        .apply_batch(add_track_batch(track, "atomic track"), user_context(1))
+        .unwrap();
+
+    // The OLD snapshot is immutable: every view still reports revision 0 with 0
+    // tracks. It must NEVER show revision 0 with 1 track or revision 1 with 0.
+    let ov0_again = ToolApi::overview_from(&snap0);
+    assert_eq!(ov0_again.revision, 0);
+    assert_eq!(ov0_again.tracks.len(), 0);
+    assert_eq!(ToolApi::history_from(&snap0, 100).revision, 0);
+    assert!(ToolApi::track_detail_from(&snap0, track).is_err()); // not present at rev 0
+
+    // A FRESH snapshot pairs revision 1 with 1 track, consistently across views.
+    let snap1 = service.snapshot().unwrap();
+    let ov1 = ToolApi::overview_from(&snap1);
+    assert_eq!(ov1.revision, 1);
+    assert_eq!(ov1.tracks.len(), 1);
+    assert_eq!(ToolApi::history_from(&snap1, 100).revision, 1);
+    let detail = ToolApi::track_detail_from(&snap1, track).unwrap();
+    assert_eq!(detail.track_id, track);
+    // Cross-view revision/track-count agreement is the atomic-pair invariant.
+    assert_eq!(ov1.tracks.len(), 1);
+}
+
+/// Interleave many commits with snapshotting; each snapshot's revision must
+/// exactly match the number of tracks it reports (each AddTrack bumps both).
+#[test]
+fn snapshots_taken_between_commits_are_never_mixed() {
+    let (service, _api) = service_and_api(PermissionLevel::ExecuteSafe, "session-interleave");
+    for i in 0..16u128 {
+        let snap = service.snapshot().unwrap();
+        let ov = ToolApi::overview_from(&snap);
+        // Invariant: revision == committed AddTracks == tracks in this snapshot.
+        assert_eq!(
+            ov.revision as usize,
+            ov.tracks.len(),
+            "revision {} must equal track count {} in a single snapshot",
+            ov.revision,
+            ov.tracks.len()
+        );
+        service
+            .apply_batch(
+                add_track_batch(TrackId::from_uuid(id(1000 + i)), "t"),
+                user_context(i as i64 + 1),
+            )
+            .unwrap();
+    }
+}

@@ -51,25 +51,71 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "output_devices",
 ];
 
-#[test]
-fn registered_commands_permissions_and_main_capability_match() {
-    let lib_source = include_str!("../src/lib.rs");
-    let handler = lib_source
+/// Diagnostic/test-only commands. Registered ONLY under the `e2e` feature; their
+/// permissions live in the test config (tauri.test.conf.json), never in the
+/// production capability (capabilities/main.json).
+const DIAGNOSTIC_COMMANDS: &[&str] = &["ui_health_enabled", "frontend_log", "report_ui_health"];
+
+/// Extracts the `commands::X` names from the Nth `generate_handler!` block.
+fn handler_commands(lib_source: &str, block_index: usize) -> BTreeSet<&str> {
+    let block = lib_source
         .split("tauri::generate_handler![")
-        .nth(1)
-        .and_then(|tail| tail.split("])").next())
+        .nth(block_index + 1)
+        .and_then(|tail| tail.split(']').next())
         .expect("invoke handler block");
-    let registered: BTreeSet<_> = handler
+    block
         .lines()
         .filter_map(|line| line.trim().strip_prefix("commands::"))
         .map(|line| line.trim_end_matches(','))
-        .collect();
-    let expected: BTreeSet<_> = EXPECTED_COMMANDS.iter().copied().collect();
-    assert_eq!(registered, expected);
+        .collect()
+}
 
+#[test]
+fn registered_commands_permissions_and_main_capability_match() {
+    let lib_source = include_str!("../src/lib.rs");
+    let base_expected: BTreeSet<_> = EXPECTED_COMMANDS.iter().copied().collect();
+    let e2e_expected: BTreeSet<_> = EXPECTED_COMMANDS
+        .iter()
+        .chain(DIAGNOSTIC_COMMANDS.iter())
+        .copied()
+        .collect();
+
+    // Block 0 = base_invoke_handler (production), block 1 = e2e_invoke_handler.
+    assert_eq!(
+        handler_commands(lib_source, 0),
+        base_expected,
+        "production handler must be exactly the base commands"
+    );
+    assert_eq!(
+        handler_commands(lib_source, 1),
+        e2e_expected,
+        "e2e handler must be base + diagnostic commands"
+    );
+
+    // The production capability grants EXACTLY the base commands (no diagnostics,
+    // no wdio-webdriver).
+    let capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+    assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    let capability_permissions: BTreeSet<String> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|permission| permission.as_str())
+        .filter_map(|permission| permission.strip_prefix("allow-"))
+        .map(ToOwned::to_owned)
+        .collect();
+    let expected_capability: BTreeSet<String> = EXPECTED_COMMANDS
+        .iter()
+        .map(|command| command.replace('_', "-"))
+        .collect();
+    assert_eq!(capability_permissions, expected_capability);
+
+    // Every registered command (base + diagnostics) has a permission definition
+    // in the toml (the toml may also carry test-only permissions).
     let permissions: toml::Value =
         toml::from_str(include_str!("../permissions/desktop-commands.toml")).unwrap();
-    let allowed: BTreeSet<_> = permissions["permission"]
+    let defined: BTreeSet<String> = permissions["permission"]
         .as_array()
         .unwrap()
         .iter()
@@ -81,27 +127,13 @@ fn registered_commands_permissions_and_main_capability_match() {
                 .unwrap()
                 .as_str()
                 .unwrap()
+                .to_owned()
         })
         .collect();
-    assert_eq!(allowed, expected);
-
-    let capability: serde_json::Value =
-        serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
-    assert_eq!(capability["windows"], serde_json::json!(["main"]));
-    let capability_permissions: BTreeSet<_> = capability["permissions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|permission| permission.as_str())
-        .filter_map(|permission| permission.strip_prefix("allow-"))
-        .collect();
-    let expected_permissions: BTreeSet<_> = EXPECTED_COMMANDS
-        .iter()
-        .map(|command| command.replace('_', "-"))
-        .collect();
-    let actual_permissions: BTreeSet<_> = capability_permissions
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .collect();
-    assert_eq!(actual_permissions, expected_permissions);
+    for command in EXPECTED_COMMANDS.iter().chain(DIAGNOSTIC_COMMANDS.iter()) {
+        assert!(
+            defined.contains(*command),
+            "permission missing for command {command}"
+        );
+    }
 }

@@ -229,3 +229,18 @@ commands.allow = ["import_media_new_track"]
 identifier = "allow-pick-audio-file"
 description = "Allows selecting an audio file from a native file dialog for preview."
 commands.allow = ["pick_audio_file"]
+
+[[permission]]
+identifier = "allow-ui-health-enabled"
+description = "Allows the main editor to ask whether frontend diagnostics are enabled (debug builds)."
+commands.allow = ["ui_health_enabled"]
+
+[[permission]]
+identifier = "allow-frontend-log"
+description = "Allows the main editor to append frontend diagnostic lines to the project log (debug builds)."
+commands.allow = ["frontend_log"]
+
+[[permission]]
+identifier = "allow-report-ui-health"
+description = "TEST ONLY: allows the frontend to persist its last-known UI-health snapshot to .floatdaw/ui-health.json."
+commands.allow = ["report_ui_health"]

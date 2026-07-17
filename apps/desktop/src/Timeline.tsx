@@ -28,6 +28,7 @@ import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
+import { startRafLoop } from "./rafLoop";
 
 const LANE_HEIGHT_PX = 80;
 const RULER_HEIGHT_PX = 24;
@@ -403,21 +404,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, [tracks, dragVersion, quantize]);
 
   useEffect(() => {
-    let active = true;
-    let raf = 0;
     const isDraggingLoop = loopDragStart !== null && draggedLoopEnd !== null && Math.abs(loopDragStart - draggedLoopEnd) > 0;
     const currentLoopEnabled = isDraggingLoop ? true : loopEnabled;
     const currentLoopStart = isDraggingLoop ? Math.min(loopDragStart, draggedLoopEnd) : loopStart;
     const currentLoopEnd = isDraggingLoop ? Math.max(loopDragStart, draggedLoopEnd) : loopEnd;
 
-    const frame = () => {
-      if (!active) return;
-      raf = requestAnimationFrame(frame);
+    return startRafLoop(() => {
       const vp = buildViewport();
-      if (!vp) {
-        raf = requestAnimationFrame(frame);
-        return;
-      }
+      if (!vp) return;
       if (glRef.current!.width !== vp.widthPx || glRef.current!.height !== vp.heightPx
         || overlayRef.current!.width !== vp.widthPx || overlayRef.current!.height !== vp.heightPx) {
         rendererRef.current?.resize(vp.widthPx, vp.heightPx);
@@ -434,10 +428,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         trackLayouts,
       );
       loadVisiblePeaks(vp);
-      raf = requestAnimationFrame(frame);
-    };
-    raf = requestAnimationFrame(frame);
-    return () => { active = false; cancelAnimationFrame(raf); };
+    });
   }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd]);
 
   useEffect(() => {

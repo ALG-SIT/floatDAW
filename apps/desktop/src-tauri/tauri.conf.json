@@ -19,7 +19,8 @@
         "minWidth": 960,
         "minHeight": 640,
         "resizable": true,
-        "visible": false
+        "visible": false,
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {

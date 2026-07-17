@@ -314,6 +314,11 @@ pub struct DesktopFacade {
 }
 
 impl DesktopFacade {
+    /// Directory of the currently open project (diagnostics/log destination).
+    pub fn project_dir(&self) -> &std::path::Path {
+        &self.project_dir
+    }
+
     /// Creates a façade over one resident Engine Service and shared Tool API.
     pub fn new(
         service: Arc<EngineServiceThread>,
@@ -335,15 +340,23 @@ impl DesktopFacade {
     }
 
     /// Returns one immutable UI state snapshot.
+    ///
+    /// Atomicity: every project-derived field (revision, tracks, sends, markers,
+    /// history, undo/redo) is built from a SINGLE `EngineSnapshot`, so the
+    /// returned `revision` labels exactly the state returned. Previously this
+    /// took independent snapshots per sub-view, which could straddle a commit
+    /// and return a newer revision attached to older fields — making the
+    /// frontend believe it was synced to a revision it had not fully applied.
+    /// (transport/backend are runtime-only and intentionally live.)
     pub fn query_state(&self) -> Result<DesktopStateView, DesktopError> {
         let snapshot = self.service.snapshot()?;
-        let overview: ProjectOverview = self.tool_api.get_project_overview()?;
+        let overview: ProjectOverview = ToolApi::overview_from(&snapshot);
         let tracks = overview
             .tracks
             .iter()
-            .map(|track| self.tool_api.get_track_detail(track.track_id))
+            .map(|track| ToolApi::track_detail_from(&snapshot, track.track_id))
             .collect::<Result<Vec<_>, _>>()?;
-        let history = self.tool_api.get_history(100)?.entries;
+        let history = ToolApi::history_from(&snapshot, 100).entries;
         let transport = self.transport_view(&snapshot);
         let backend = self
             .backend

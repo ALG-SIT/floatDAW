@@ -1,5 +1,7 @@
 #![deny(missing_docs)]
-#![forbid(unsafe_code)]
+// Unsafe is denied crate-wide; `webview_tuning` opts back in for the scoped
+// objc2 calls needed to tune WKWebView scheduling (see module docs).
+#![deny(unsafe_code)]
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
@@ -8,6 +10,7 @@ mod facade;
 mod runtime;
 /// Application settings management.
 pub mod settings;
+mod webview_tuning;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -91,56 +94,20 @@ enum DesktopEvent {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![
-            commands::wait_until_ready,
-            commands::apply_batch,
-            commands::preview_track_param,
-            commands::query_state,
-            commands::reinstantiate_plugins,
-            commands::subscribe_events,
-            commands::import_media,
-            commands::pick_audio_file,
-            commands::import_media_to_track,
-            commands::import_media_new_track,
-            commands::save_project,
-            commands::resolve_missing_media,
-            commands::relink_missing_media,
-            commands::query_peaks,
-            commands::query_peaks_with_coverage,
-            commands::query_track_meters,
-            commands::query_master_meter,
-            commands::query_gain_reduction_meters,
-            commands::query_master_spectrum,
-            commands::transport_control,
-            commands::list_drafts,
-            commands::semantic_summary,
-            commands::render_preview,
-            commands::compare_preview,
-            commands::clean_drafts,
-            commands::refine_draft,
-            commands::get_parameter_metadata,
-            commands::adopt_draft,
-            commands::reject_draft,
-            commands::undo,
-            commands::redo,
-            commands::confirm_destructive,
-            commands::apply_internal_arrangement_batch,
-            commands::approve_http_grant,
-            commands::list_http_grants,
-            commands::revoke_http_grant,
-            commands::set_metronome,
-            commands::export_audio,
-            commands::consolidate_clips,
-            commands::recording_inputs,
-            commands::arm_recording,
-            commands::start_recording,
-            commands::stop_recording,
-            commands::get_app_settings,
-            commands::set_app_settings,
-            commands::output_devices,
-        ])
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
+    // under the `e2e` feature — release/production builds never link it, so no
+    // automation endpoint exists in shipped binaries.
+    #[cfg(feature = "e2e")]
+    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
+    // Diagnostic/test commands (ui_health_enabled, frontend_log, report_ui_health)
+    // are registered ONLY under the `e2e` feature. Production builds compile the
+    // base handler and never expose them (Codex F7 / release purity).
+    #[cfg(not(feature = "e2e"))]
+    let builder = builder.invoke_handler(base_invoke_handler());
+    #[cfg(feature = "e2e")]
+    let builder = builder.invoke_handler(e2e_invoke_handler());
+    builder
         .setup(|app| {
             let app_handle = app.handle().clone();
             std::thread::Builder::new()
@@ -164,6 +131,116 @@ pub fn run() {
                 runtime.close_session();
             }
         });
+}
+
+/// Production command surface (no diagnostic/test commands).
+#[cfg(not(feature = "e2e"))]
+fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
+{
+    tauri::generate_handler![
+        commands::wait_until_ready,
+        commands::apply_batch,
+        commands::preview_track_param,
+        commands::query_state,
+        commands::reinstantiate_plugins,
+        commands::subscribe_events,
+        commands::import_media,
+        commands::pick_audio_file,
+        commands::import_media_to_track,
+        commands::import_media_new_track,
+        commands::save_project,
+        commands::resolve_missing_media,
+        commands::relink_missing_media,
+        commands::query_peaks,
+        commands::query_peaks_with_coverage,
+        commands::query_track_meters,
+        commands::query_master_meter,
+        commands::query_gain_reduction_meters,
+        commands::query_master_spectrum,
+        commands::transport_control,
+        commands::list_drafts,
+        commands::semantic_summary,
+        commands::render_preview,
+        commands::compare_preview,
+        commands::clean_drafts,
+        commands::refine_draft,
+        commands::get_parameter_metadata,
+        commands::adopt_draft,
+        commands::reject_draft,
+        commands::undo,
+        commands::redo,
+        commands::confirm_destructive,
+        commands::apply_internal_arrangement_batch,
+        commands::approve_http_grant,
+        commands::list_http_grants,
+        commands::revoke_http_grant,
+        commands::set_metronome,
+        commands::export_audio,
+        commands::consolidate_clips,
+        commands::recording_inputs,
+        commands::arm_recording,
+        commands::start_recording,
+        commands::stop_recording,
+        commands::get_app_settings,
+        commands::set_app_settings,
+        commands::output_devices,
+    ]
+}
+
+/// E2E command surface: base plus diagnostic/test commands.
+#[cfg(feature = "e2e")]
+fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        commands::wait_until_ready,
+        commands::apply_batch,
+        commands::preview_track_param,
+        commands::query_state,
+        commands::reinstantiate_plugins,
+        commands::subscribe_events,
+        commands::import_media,
+        commands::pick_audio_file,
+        commands::import_media_to_track,
+        commands::import_media_new_track,
+        commands::save_project,
+        commands::resolve_missing_media,
+        commands::relink_missing_media,
+        commands::query_peaks,
+        commands::query_peaks_with_coverage,
+        commands::query_track_meters,
+        commands::query_master_meter,
+        commands::query_gain_reduction_meters,
+        commands::query_master_spectrum,
+        commands::transport_control,
+        commands::list_drafts,
+        commands::semantic_summary,
+        commands::render_preview,
+        commands::compare_preview,
+        commands::clean_drafts,
+        commands::refine_draft,
+        commands::get_parameter_metadata,
+        commands::adopt_draft,
+        commands::reject_draft,
+        commands::undo,
+        commands::redo,
+        commands::confirm_destructive,
+        commands::apply_internal_arrangement_batch,
+        commands::approve_http_grant,
+        commands::list_http_grants,
+        commands::revoke_http_grant,
+        commands::set_metronome,
+        commands::export_audio,
+        commands::consolidate_clips,
+        commands::recording_inputs,
+        commands::arm_recording,
+        commands::start_recording,
+        commands::stop_recording,
+        commands::get_app_settings,
+        commands::set_app_settings,
+        commands::output_devices,
+        commands::ui_health_enabled,
+        commands::frontend_log,
+        commands::report_ui_health,
+    ]
 }
 
 fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -295,8 +372,21 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
     spawn_autosave_timer(facade.clone());
     spawn_event_pump(app.clone(), facade);
     if let Some(window) = app.get_webview_window("main") {
+        // Experimental private-WebKit-API keep-alive: OFF by default. Not proven
+        // independently effective (see report §config-matrix); isolated to a
+        // default-off cargo feature so production ships without the private API.
+        #[cfg(feature = "experimental-webcontent-keepalive")]
+        webview_tuning::keep_webcontent_alive(&window);
         window.show()?;
         window.set_focus()?;
+        // Foregrounding the whole app process is a TEST-HARNESS concern only:
+        // a normally launched app is already activated by LaunchServices, and
+        // stealing focus unconditionally is user-hostile. Gated on an env var
+        // the wdio harness sets; never fires in ordinary product launches.
+        if std::env::var_os("FLOAT_TEST_ACTIVATE").is_some() {
+            // Activation must run on the main (UI) thread; startup is on a worker.
+            let _ = app.run_on_main_thread(webview_tuning::activate_app);
+        }
     }
     Ok(())
 }
@@ -474,9 +564,29 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
             let draft_changes = facade.subscribe_drafts();
             let mut backend = None;
             let mut plugin_health = Vec::new();
+            // A transient query_state failure must NOT permanently kill the event
+            // stream (Codex F4). Tolerate a bounded run of consecutive failures,
+            // sleeping between attempts; only give up if the engine is clearly
+            // gone (many consecutive failures).
+            let mut consecutive_failures = 0u32;
+            const MAX_CONSECUTIVE_FAILURES: u32 = 100; // ~6.6s at 66ms
             loop {
-                let Ok(state) = facade.query_state() else {
-                    break;
+                let state = match facade.query_state() {
+                    Ok(state) => {
+                        consecutive_failures = 0;
+                        state
+                    }
+                    Err(error) => {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            eprintln!(
+                                "float-ui-events: giving up after {consecutive_failures} consecutive query_state failures: {error}"
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(66));
+                        continue;
+                    }
                 };
                 while let Ok(revision) = revisions.try_recv() {
                     let summary = state

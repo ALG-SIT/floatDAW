@@ -604,3 +604,59 @@ pub async fn output_devices() -> Result<Vec<OutputDeviceView>, String> {
         })
         .collect())
 }
+
+/// Whether frontend diagnostics (console/error/revision log forwarding) are enabled.
+///
+/// Compiled ONLY under the `e2e` feature; production/release builds do not
+/// register this command at all (see `lib.rs` invoke handler), so the surface
+/// is absent, not merely inert.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn ui_health_enabled() -> bool {
+    true
+}
+
+/// Appends frontend diagnostic lines to `<project>/.floatdaw/frontend.log`.
+///
+/// Compiled ONLY under the `e2e` feature.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn frontend_log(
+    state: State<'_, DesktopRuntime>,
+    lines: Vec<String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let dir = state.facade.project_dir().join(".floatdaw");
+    std::fs::create_dir_all(&dir).map_err(error_string)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("frontend.log"))
+        .map_err(error_string)?;
+    for line in lines {
+        writeln!(file, "{line}").map_err(error_string)?;
+    }
+    Ok(())
+}
+
+/// Persists the frontend's last-known UI-health + projection-sync snapshot to
+/// `<project>/.floatdaw/ui-health.json`, so it is retrievable from the backend
+/// side (bridge/tests/tools) even when WebDriver/WebContent is unresponsive —
+/// the file then holds the last value the frontend reported, with its own
+/// timestamp so callers can tell current-vs-last-known.
+///
+/// Compiled ONLY under the `e2e` feature.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn report_ui_health(
+    state: State<'_, DesktopRuntime>,
+    health: String,
+) -> Result<(), String> {
+    let dir = state.facade.project_dir().join(".floatdaw");
+    std::fs::create_dir_all(&dir).map_err(error_string)?;
+    let tmp = dir.join("ui-health.json.tmp");
+    std::fs::write(&tmp, health.as_bytes()).map_err(error_string)?;
+    // Atomic replace so a reader never sees a half-written file.
+    std::fs::rename(&tmp, dir.join("ui-health.json")).map_err(error_string)?;
+    Ok(())
+}

@@ -402,7 +402,17 @@ impl ToolApi {
 
     /// Returns tempo, meter, sample rate, tracks, length, and recent mixed-actor history.
     pub fn get_project_overview(&self) -> ToolResult<ProjectOverview> {
-        let snapshot = self.snapshot()?;
+        Ok(Self::overview_from(&self.snapshot()?))
+    }
+
+    /// Builds a project overview from an already-taken snapshot.
+    ///
+    /// Callers that need several views of the *same* committed revision (e.g.
+    /// the desktop `query_state`) must take one `EngineSnapshot` and pass it to
+    /// all `*_from` builders, so state and revision form an atomic pair. Calling
+    /// the un-suffixed methods repeatedly takes independent snapshots that can
+    /// straddle a commit.
+    pub fn overview_from(snapshot: &float_engine::EngineSnapshot) -> ProjectOverview {
         let project = snapshot.project();
         let signature = project.meta().time_signature();
         let plugin_health = plugin_health_views(snapshot.plugin_health());
@@ -421,7 +431,7 @@ impl ToolApi {
                 plugin_health: plugin_health_for_effects(&plugin_health, track.chain()),
             })
             .collect();
-        Ok(ProjectOverview {
+        ProjectOverview {
             revision: snapshot.revision().get(),
             sample_rate: project.meta().sample_rate(),
             tempo_segments: project.meta().tempo_map().segments().to_vec(),
@@ -431,12 +441,19 @@ impl ToolApi {
             plugin_health,
             length_samples: project_length_samples(project),
             recent_history: history_views(snapshot.history(), 10),
-        })
+        }
     }
 
     /// Returns clip placement/extent/fades/gain plus one track's mix state.
     pub fn get_track_detail(&self, track_id: TrackId) -> ToolResult<TrackDetail> {
-        let snapshot = self.snapshot()?;
+        Self::track_detail_from(&self.snapshot()?, track_id)
+    }
+
+    /// Builds a track detail from an already-taken snapshot (see `overview_from`).
+    pub fn track_detail_from(
+        snapshot: &float_engine::EngineSnapshot,
+        track_id: TrackId,
+    ) -> ToolResult<TrackDetail> {
         let track = snapshot
             .project()
             .track(track_id)
@@ -472,11 +489,15 @@ impl ToolApi {
 
     /// Returns the newest `n` committed User and AI operations.
     pub fn get_history(&self, n: usize) -> ToolResult<HistoryResult> {
-        let snapshot = self.snapshot()?;
-        Ok(HistoryResult {
+        Ok(Self::history_from(&self.snapshot()?, n))
+    }
+
+    /// Builds a history result from an already-taken snapshot (see `overview_from`).
+    pub fn history_from(snapshot: &float_engine::EngineSnapshot, n: usize) -> HistoryResult {
+        HistoryResult {
             revision: snapshot.revision().get(),
             entries: history_views(snapshot.history(), n.min(100)),
-        })
+        }
     }
 
     /// Returns a structured DSP analysis for a clip, track, or explicit sample range.

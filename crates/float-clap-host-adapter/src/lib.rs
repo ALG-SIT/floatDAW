@@ -800,28 +800,6 @@ impl RetainedClapProcessor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retained_pitch_bend_and_cc_become_raw_clap_midi_events() {
-        let pitch_bend = clap_midi_event(RetainedMidiEvent {
-            sample_offset: 17,
-            message: RetainedMidiMessage::Raw([0xE0, 0x00, 0x40]),
-        });
-        assert_eq!(pitch_bend.header().time(), 17);
-        assert_eq!(pitch_bend.data(), [0xE0, 0x00, 0x40]);
-
-        let control_change = clap_midi_event(RetainedMidiEvent {
-            sample_offset: 23,
-            message: RetainedMidiMessage::Raw([0xB0, 64, 127]),
-        });
-        assert_eq!(control_change.header().time(), 23);
-        assert_eq!(control_change.data(), [0xB0, 64, 127]);
-    }
-}
-
 /// Loads a CLAP binary, runs its full lifecycle, and returns one processed stereo block.
 ///
 /// Dynamic loading is isolated here because `clack-host` correctly marks trusting a
@@ -1010,4 +988,26 @@ pub fn process_stereo_binary_configured(
         latency_samples,
         parameter_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_pitch_bend_and_cc_become_raw_clap_midi_events() {
+        let pitch_bend = clap_midi_event(RetainedMidiEvent {
+            sample_offset: 17,
+            message: RetainedMidiMessage::Raw([0xE0, 0x00, 0x40]),
+        });
+        assert_eq!(pitch_bend.header().time(), 17);
+        assert_eq!(pitch_bend.data(), [0xE0, 0x00, 0x40]);
+
+        let control_change = clap_midi_event(RetainedMidiEvent {
+            sample_offset: 23,
+            message: RetainedMidiMessage::Raw([0xB0, 64, 127]),
+        });
+        assert_eq!(control_change.header().time(), 23);
+        assert_eq!(control_change.data(), [0xB0, 64, 127]);
+    }
 }
