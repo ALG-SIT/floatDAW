@@ -656,7 +656,7 @@ fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
 
 #[cfg(target_os = "linux")]
 fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
-    use nix::sys::socket::{PeerCredentials, getsockopt};
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 
     getsockopt(stream, PeerCredentials)
         .map(|credentials| credentials.uid() == nix::unistd::geteuid().as_raw())
