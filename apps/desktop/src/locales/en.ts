@@ -118,6 +118,8 @@ export const en = {
   "browser.favoritesDetail": "Plugins & presets",
   "browser.importAudio": "Import audio",
   "browser.importAudioDetail": "WAV files",
+  "browser.resizerLeft": "Resize browser panel",
+  "browser.resizerRight": "Resize context panel",
 
   // Topbar / general UI
   "topbar.compose": "compose",

@@ -27,6 +27,9 @@ import {
   PluginHealthIndicator,
   proposalBranchKey,
   selectParallelProposalDrafts,
+  calculateBrowserWidth,
+  calculateContextWidth,
+  calculateGridColumns,
 } from "./App";
 import type {
   ComparePreviewResult,
@@ -347,5 +350,88 @@ describe("piano roll command helpers", () => {
       kind: "legato_notes",
       payload: { clip_id: clip, note_ids: notes },
     });
+  });
+});
+
+describe("Side Panel Resizing calculations", () => {
+  it("calculates browser width based on limits and layout", () => {
+    // Normal case
+    expect(calculateBrowserWidth(200, 356, 1200)).toBe(200);
+    // Min width limit
+    expect(calculateBrowserWidth(100, 356, 1200)).toBe(150);
+    // Max width limit (window is wide enough: 1400px)
+    expect(calculateBrowserWidth(500, 356, 1400)).toBe(400);
+    // Keep center panel width limit (min center width is 520px, window 1000px, context 400px -> max browser is 80px, clamps to min 150px)
+    expect(calculateBrowserWidth(300, 400, 1000)).toBe(150);
+    // Keep center panel width limit (window 1200px, context 400px -> max browser is 280px)
+    expect(calculateBrowserWidth(300, 400, 1200)).toBe(280);
+  });
+
+  it("calculates context width based on limits and layout", () => {
+    // Normal case (desired width = 1200 - 850 = 350px)
+    expect(calculateContextWidth(850, 238, 1200)).toBe(350);
+    // Min width limit
+    expect(calculateContextWidth(1100, 238, 1200)).toBe(200);
+    // Max width limit (window is wide enough: 1500px)
+    expect(calculateContextWidth(700, 238, 1500)).toBe(600);
+    // Keep center panel width limit (window 1000px, browser 200px -> max context is 280px)
+    expect(calculateContextWidth(600, 200, 1000)).toBe(280);
+  });
+
+  it("calculates grid columns under narrow width constraints", () => {
+    // isNarrow: true, browserOpen: true -> browser width params.browserWidth, context width 0px, left handle displayed, right hidden
+    const result1 = calculateGridColumns({
+      browserOpen: true,
+      isNarrow: true,
+      browserWidth: 238,
+      contextWidth: 356,
+    });
+    expect(result1.columns).toBe("238px 1px minmax(520px, 1fr) 0px 0px");
+    expect(result1.showLeftResizer).toBe(true);
+    expect(result1.showRightResizer).toBe(false);
+
+    // isNarrow: true, browserOpen: false -> browser width 0px, context width params.contextWidth, left handle hidden, right displayed
+    const result2 = calculateGridColumns({
+      browserOpen: false,
+      isNarrow: true,
+      browserWidth: 238,
+      contextWidth: 356,
+    });
+    expect(result2.columns).toBe("0px 0px minmax(520px, 1fr) 1px 356px");
+    expect(result2.showLeftResizer).toBe(false);
+    expect(result2.showRightResizer).toBe(true);
+  });
+
+  it("calculates browser width ignoring hidden context width under narrow mode", () => {
+    // windowWidth = 1000, minCenterWidth = 520.
+    // If context was counted (contextWidth = 400), maxAllowed would be 1000 - 520 - 400 = 80px (resulting in min clamp 150px).
+    // Under narrow mode, context is hidden, so we call calculateBrowserWidth with contextWidth = 0.
+    // maxAllowed becomes 1000 - 520 - 0 = 480px.
+    // Thus clientX = 300 should be allowed and result in 300px.
+    expect(calculateBrowserWidth(300, 0, 1000)).toBe(300);
+  });
+
+  it("calculates grid columns under normal width constraints", () => {
+    // isNarrow: false, browserOpen: true -> user width settings, both handles displayed
+    const result1 = calculateGridColumns({
+      browserOpen: true,
+      isNarrow: false,
+      browserWidth: 250,
+      contextWidth: 380,
+    });
+    expect(result1.columns).toBe("250px 1px minmax(520px, 1fr) 1px 380px");
+    expect(result1.showLeftResizer).toBe(true);
+    expect(result1.showRightResizer).toBe(true);
+
+    // isNarrow: false, browserOpen: false -> browser width 0px, context width 380px, left handle hidden, right displayed
+    const result2 = calculateGridColumns({
+      browserOpen: false,
+      isNarrow: false,
+      browserWidth: 250,
+      contextWidth: 380,
+    });
+    expect(result2.columns).toBe("0px 0px minmax(520px, 1fr) 1px 380px");
+    expect(result2.showLeftResizer).toBe(false);
+    expect(result2.showRightResizer).toBe(true);
   });
 });

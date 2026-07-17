@@ -120,6 +120,8 @@ export const ko: Record<MessageKey, string> = {
   "browser.favoritesDetail": "플러그인 및 프리셋",
   "browser.importAudio": "오디오 가져오기",
   "browser.importAudioDetail": "WAV 파일",
+  "browser.resizerLeft": "브라우저 패널 크기 조정",
+  "browser.resizerRight": "컨텍스트 패널 크기 조정",
 
   // Topbar / general UI
   "topbar.compose": "compose",

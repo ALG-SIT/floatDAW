@@ -76,14 +76,40 @@
   background: #10141b;
 }
 
-.pane-title,
+.pane-header {
+  display: grid;
+  grid-template-areas:
+    "title close"
+    "search search";
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+  min-height: 80px;
+}
+
+.pane-title {
+  grid-area: title;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.pane-close-btn {
+  grid-area: close;
+  border: 0;
+  padding: 4px 7px;
+  color: #8992a0;
+  background: transparent;
+  font-size: 17px;
+}
+
 .context-header,
 .brand-row {
   display: flex;
   align-items: center;
 }
 
-.pane-title,
 .context-header {
   justify-content: space-between;
   min-height: 52px;
@@ -95,6 +121,7 @@
 .icon-button { border: 0; padding: 4px 7px; color: #8992a0; background: transparent; font-size: 17px; }
 
 .search-field {
+  grid-area: search;
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
@@ -244,6 +271,26 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .inspector-empty { display: grid; place-items: center; min-height: 300px; padding: 32px 20px; color: #838d9c; text-align: center; }
 .inspector-empty h3 { margin: 12px 0 6px; color: #d8dee7; font-size: 13px; }.inspector-empty p { max-width: 240px; font-size: 10px; line-height: 1.5; }.inspector-glyph { color: var(--draft-accent); font-size: 30px; }
 
+/* Resizers */
+.resizer-left,
+.resizer-right {
+  width: 5px;
+  margin: 0 -2px;
+  background: var(--line-soft);
+  cursor: ew-resize;
+  z-index: 5;
+  user-select: none;
+  transition: background 0.15s ease;
+}
+
+.resizer-left:hover,
+.resizer-right:hover,
+.resizer-left:focus-visible,
+.resizer-right:focus-visible {
+  background: var(--mint);
+  outline: none;
+}
+
 .status-bar { grid-column: 1/-1; display: flex; align-items: center; gap: 15px; border-top: 1px solid var(--line); padding: 0 12px; color: #737d8c; background: #0d1015; font-size: 9px; }
 .status-bar span { white-space: nowrap; }.status-ok { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--mint); }
 .status-bar button { border: 0; padding: 3px 6px; color: #8c96a5; background: transparent; font-size: 9px; }
@@ -270,10 +317,28 @@ body { min-width: 1180px; background: #090c10; }
 .app-shell { --browser-width: 160px; --context-width: 380px; }
 .profile-compose { --browser-width: 160px; --context-width: 380px; }
 .browser-pane { padding: 6px; background: linear-gradient(180deg,#151a1e,#101418); }
-.pane-title { min-height: 30px; padding: 0 7px; }
+.pane-header {
+  grid-template-areas: "title search close";
+  grid-template-columns: 1fr auto auto;
+  gap: 4px;
+  min-height: 30px;
+  margin-bottom: 6px;
+}
+.pane-title {
+  min-height: 30px;
+  padding: 0;
+}
 .pane-title .eyebrow { display: none; }
 .pane-title h2 { font-size: 12px; font-weight: 550; }
-.search-field { position: absolute; top: 10px; left: 120px; width: 32px; border: 0; background: transparent; }
+.search-field {
+  position: static;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  justify-content: center;
+}
 .search-field input,.search-field kbd { display: none; }
 .browser-tabs { display: none; }
 .tree-label { margin: 9px 7px 4px; padding-top: 8px; border-top: 1px solid #30353a; color: #d3d7db; font-size: 9px; letter-spacing: 0; }
@@ -401,6 +466,18 @@ p {
   grid-template-rows: minmax(0, 1fr) 27px;
   height: 100vh;
 }
+
+/* Explicit column placement – prevents auto-placement from shifting
+   editor-pane / ai-pane into the wrong column when browser-pane and
+   resizer-left have display:none (browser closed).  The JS inline
+   style always provides a 5-column gridTemplateColumns; these rules
+   ensure each child occupies its correct column regardless of
+   display:none siblings. */
+.app-shell > .browser-pane  { grid-column: 1; }
+.app-shell > .resizer-left  { grid-column: 2; }
+.app-shell > .editor-pane   { grid-column: 3; }
+.app-shell > .resizer-right { grid-column: 4; }
+.app-shell > .ai-pane       { grid-column: 5; }
 
 .editor-pane {
   min-width: 0;

@@ -120,6 +120,8 @@ export const ja: Record<MessageKey, string> = {
   "browser.favoritesDetail": "プラグイン＆プリセット",
   "browser.importAudio": "オーディオのインポート",
   "browser.importAudioDetail": "WAVファイル",
+  "browser.resizerLeft": "ブラウザパネルのサイズ変更",
+  "browser.resizerRight": "コンテキストパネルのサイズ変更",
 
   // Topbar / general UI
   "topbar.compose": "compose",

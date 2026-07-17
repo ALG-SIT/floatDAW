@@ -90,6 +90,80 @@ export function proposalBranchKey(draft: Draft): string {
   return draft.intent_ref ?? draft.draft_id;
 }
 
+export function calculateBrowserWidth(
+  clientX: number,
+  contextWidth: number,
+  windowWidth: number,
+  minCenterWidth: number = 520
+): number {
+  const maxAllowed = windowWidth - minCenterWidth - contextWidth;
+  return Math.max(150, Math.min(400, maxAllowed, clientX));
+}
+
+export function calculateContextWidth(
+  clientX: number,
+  browserWidth: number,
+  windowWidth: number,
+  minCenterWidth: number = 520
+): number {
+  const maxAllowed = windowWidth - minCenterWidth - browserWidth;
+  const desiredWidth = windowWidth - clientX;
+  return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
+}
+
+export function calculateGridColumns(params: {
+  browserOpen: boolean;
+  isNarrow: boolean;
+  browserWidth: number;
+  contextWidth: number;
+}): {
+  columns: string;
+  showLeftResizer: boolean;
+  showRightResizer: boolean;
+} {
+  let bWidth = 0;
+  let cWidth = 0;
+  let showLeft = false;
+  let showRight = false;
+
+  if (params.isNarrow) {
+    if (params.browserOpen) {
+      bWidth = params.browserWidth;
+      cWidth = 0;
+      showLeft = true;
+      showRight = false;
+    } else {
+      bWidth = 0;
+      cWidth = params.contextWidth;
+      showLeft = false;
+      showRight = true;
+    }
+  } else {
+    if (params.browserOpen) {
+      bWidth = params.browserWidth;
+      cWidth = params.contextWidth;
+      showLeft = true;
+      showRight = true;
+    } else {
+      bWidth = 0;
+      cWidth = params.contextWidth;
+      showLeft = false;
+      showRight = true;
+    }
+  }
+
+  const leftResizerCol = showLeft ? "1px" : "0px";
+  const rightResizerCol = showRight ? "1px" : "0px";
+
+  const columns = `${bWidth}px ${leftResizerCol} minmax(520px, 1fr) ${rightResizerCol} ${cWidth}px`;
+
+  return {
+    columns,
+    showLeftResizer: showLeft,
+    showRightResizer: showRight,
+  };
+}
+
 export function selectParallelProposalDrafts(drafts: Draft[]): Draft[] {
   const selected: Draft[] = [];
   const counts = new Map<string, number>();
@@ -821,6 +895,123 @@ export default function App() {
   const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
   const [browserOpen, setBrowserOpen] = useState(true);
+  const [browserWidth, setBrowserWidth] = useState(() => {
+    const saved = localStorage.getItem("float-browser-width");
+    if (saved) {
+      const parsed = parseInt(saved, 10);
+      if (!isNaN(parsed)) {
+        return Math.max(150, Math.min(400, parsed));
+      }
+    }
+    return 238;
+  });
+  const [contextWidth, setContextWidth] = useState(() => {
+    const saved = localStorage.getItem("float-context-width");
+    if (saved) {
+      const parsed = parseInt(saved, 10);
+      if (!isNaN(parsed)) {
+        return Math.max(200, Math.min(600, parsed));
+      }
+    }
+    return 356;
+  });
+  const [windowWidth, setWindowWidth] = useState(() => typeof window !== "undefined" ? window.innerWidth : 1200);
+
+  useEffect(() => {
+    const handleResize = () => {
+      setWindowWidth(window.innerWidth);
+    };
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
+
+  const leftResizingRef = useRef(false);
+  const rightResizingRef = useRef(false);
+
+  const handleLeftPointerDown = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    leftResizingRef.current = true;
+    document.body.style.cursor = "ew-resize";
+    document.body.style.userSelect = "none";
+  }, []);
+
+  const handleRightPointerDown = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    rightResizingRef.current = true;
+    document.body.style.cursor = "ew-resize";
+    document.body.style.userSelect = "none";
+  }, []);
+
+  const isNarrow = windowWidth <= 1366;
+
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      if (leftResizingRef.current) {
+        const newWidth = calculateBrowserWidth(e.clientX, isNarrow ? 0 : contextWidth, window.innerWidth);
+        setBrowserWidth(newWidth);
+        localStorage.setItem("float-browser-width", String(newWidth));
+      } else if (rightResizingRef.current) {
+        const newWidth = calculateContextWidth(e.clientX, (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+        setContextWidth(newWidth);
+        localStorage.setItem("float-context-width", String(newWidth));
+      }
+    };
+
+    const handlePointerUpOrCancel = () => {
+      if (leftResizingRef.current || rightResizingRef.current) {
+        leftResizingRef.current = false;
+        rightResizingRef.current = false;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUpOrCancel);
+    window.addEventListener("pointercancel", handlePointerUpOrCancel);
+    window.addEventListener("blur", handlePointerUpOrCancel);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUpOrCancel);
+      window.removeEventListener("pointercancel", handlePointerUpOrCancel);
+      window.removeEventListener("blur", handlePointerUpOrCancel);
+      if (leftResizingRef.current || rightResizingRef.current) {
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
+    };
+  }, [browserOpen, browserWidth, contextWidth, isNarrow]);
+
+  const handleLeftKeyDown = useCallback((e: React.KeyboardEvent) => {
+    let nextWidth = browserWidth;
+    if (e.key === "ArrowLeft") {
+      nextWidth = Math.max(150, browserWidth - 10);
+    } else if (e.key === "ArrowRight") {
+      nextWidth = calculateBrowserWidth(browserWidth + 10, isNarrow ? 0 : contextWidth, window.innerWidth);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    setBrowserWidth(nextWidth);
+    localStorage.setItem("float-browser-width", String(nextWidth));
+  }, [browserWidth, contextWidth, isNarrow]);
+
+  const handleRightKeyDown = useCallback((e: React.KeyboardEvent) => {
+    let nextWidth = contextWidth;
+    if (e.key === "ArrowLeft") {
+      nextWidth = calculateContextWidth(window.innerWidth - (contextWidth + 10), (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+    } else if (e.key === "ArrowRight") {
+      nextWidth = Math.max(200, contextWidth - 10);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    setContextWidth(nextWidth);
+    localStorage.setItem("float-context-width", String(nextWidth));
+  }, [contextWidth, browserOpen, browserWidth, isNarrow]);
+
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
@@ -1636,18 +1827,31 @@ export default function App() {
     );
   }
 
+  const { columns, showLeftResizer, showRightResizer } = calculateGridColumns({
+    browserOpen,
+    isNarrow: windowWidth <= 1366,
+    browserWidth,
+    contextWidth
+  });
+
   return (
-    <main className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}>
+    <main
+      className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}
+      style={{ gridTemplateColumns: columns }}
+    >
       <aside className="browser-pane" aria-label={t("browser.title")}>
-        <div className="pane-title">
-          <div><span className="eyebrow">{t("browser.library")}</span><h2>{t("browser.title")}</h2></div>
-          <button className="icon-button" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
+        <div className="pane-header">
+          <div className="pane-title">
+            <span className="eyebrow">{t("browser.library")}</span>
+            <h2>{t("browser.title")}</h2>
+          </div>
+          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
+          <label className="search-field">
+            <span aria-hidden="true">⌕</span>
+            <input placeholder={t("browser.searchPlaceholder")} />
+            <kbd>⌘F</kbd>
+          </label>
         </div>
-        <label className="search-field">
-          <span aria-hidden="true">⌕</span>
-          <input placeholder={t("browser.searchPlaceholder")} />
-          <kbd>⌘F</kbd>
-        </label>
         <nav className="browser-tabs" aria-label="Browser categories">
           <button className="active">{t("browser.tabProject")}</button><button>{t("browser.tabPlugins")}</button><button>{t("browser.tabPresets")}</button>
         </nav>
@@ -1661,8 +1865,20 @@ export default function App() {
             </button>
           ))}
           <p className="tree-label">{t("browser.quickAccess")}</p>
-          <button className="tree-item"><span><strong>{t("browser.recentMedia")}</strong><small>{t("browser.recentMediaDetail")}</small></span></button>
-          <button className="tree-item"><span><strong>{t("browser.favorites")}</strong><small>{t("browser.favoritesDetail")}</small></span></button>
+          <button className="tree-item">
+            <i style={{ background: "transparent" }} />
+            <span>
+              <strong title={t("browser.recentMedia")}>{t("browser.recentMedia")}</strong>
+              <small>{t("browser.recentMediaDetail")}</small>
+            </span>
+          </button>
+          <button className="tree-item">
+            <i style={{ background: "transparent" }} />
+            <span>
+              <strong title={t("browser.favorites")}>{t("browser.favorites")}</strong>
+              <small>{t("browser.favoritesDetail")}</small>
+            </span>
+          </button>
           
           <p className="tree-label">{t("browser.previewTitle")}</p>
           <div className="preview-list" style={{ padding: "0 8px 8px 8px" }}>
@@ -1801,6 +2017,20 @@ export default function App() {
           <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
         </button>
       </aside>
+
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-valuemin={150}
+        aria-valuemax={400}
+        aria-valuenow={browserWidth}
+        className="resizer-left"
+        style={{ display: showLeftResizer ? "block" : "none" }}
+        onPointerDown={handleLeftPointerDown}
+        tabIndex={0}
+        onKeyDown={handleLeftKeyDown}
+      />
+
       <section className="editor-pane">
         <header className="topbar">
           <div>
@@ -2532,6 +2762,19 @@ export default function App() {
         </section>
 
       </section>
+
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-valuemin={200}
+        aria-valuemax={600}
+        aria-valuenow={contextWidth}
+        className="resizer-right"
+        style={{ display: showRightResizer ? "block" : "none" }}
+        onPointerDown={handleRightPointerDown}
+        tabIndex={0}
+        onKeyDown={handleRightKeyDown}
+      />
 
       <aside className="ai-pane" aria-label={t("inspector.askPartner")}>
         <div className="context-header">

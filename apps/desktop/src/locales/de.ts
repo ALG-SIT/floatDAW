@@ -120,6 +120,8 @@ export const de: Record<MessageKey, string> = {
   "browser.favoritesDetail": "Plugins & Presets",
   "browser.importAudio": "Audio importieren",
   "browser.importAudioDetail": "WAV-Dateien",
+  "browser.resizerLeft": "Browser-Panel-Größe anpassen",
+  "browser.resizerRight": "Kontext-Panel-Größe anpassen",
 
   // Topbar / general UI
   "topbar.compose": "compose",
