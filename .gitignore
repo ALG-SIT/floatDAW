@@ -13,3 +13,15 @@ apps/desktop/src-tauri/icons/StoreLogo.png
 external/
 test_out.txt
 apps/desktop/src-tauri/target/
+
+# Local Float DAW runtime project state
+/.floatdaw/
+/autosave/
+/manifests/
+/project.json
+
+# Local validation, automation, and agent artifacts
+/artifacts/
+/tmp/
+/apps/desktop/logs/
+/docs/ai/
