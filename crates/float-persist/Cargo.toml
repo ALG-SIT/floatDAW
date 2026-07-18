@@ -25,5 +25,12 @@ proptest = "1.7"
 tempfile = "3.27"
 uuid.workspace = true
 
-[lints]
-workspace = true
+# Mirrors the workspace lints, except unsafe_code is "deny" instead of
+# "forbid": platform.rs contains one scoped Win32 FFI boundary for atomic
+# replacement; all other code remains unsafe-free.
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

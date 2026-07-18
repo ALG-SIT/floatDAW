@@ -5,7 +5,9 @@ use std::path::Path;
 
 fn read_manifest_file(relative: &str) -> String {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    fs::read_to_string(manifest_dir.join(relative)).expect("test fixture source should be readable")
+    fs::read_to_string(manifest_dir.join(relative))
+        .expect("test fixture source should be readable")
+        .replace("\r\n", "\n")
 }
 
 #[test]

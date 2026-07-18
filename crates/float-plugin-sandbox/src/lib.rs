@@ -58,6 +58,8 @@ const HEALTH: usize = 20;
 const CHILD_DELAY_SAMPLES: usize = 24;
 const HEARTBEAT_SEQUENCE: usize = 32;
 static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(1);
+#[cfg(windows)]
+static WINDOWS_WORKING_SET_LOCK: Mutex<()> = Mutex::new(());
 const GAIN_BITS: usize = 40;
 const DETERMINISTIC_GAIN_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-gain";
 const VST3_AGAIN_TENANT: &str = "vst3:dev.steinberg.again";
@@ -1923,12 +1925,65 @@ fn map_file_mut(file: &File) -> Result<MmapMut, SandboxError> {
     Ok(mmap)
 }
 
+#[cfg(unix)]
 fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
     // SAFETY: the pointer and length come from a live mapping owned by `mmap`.
     // This is called only during non-RT setup to remove major-fault/writeback
     // risk from the later audio callback path.
     let result = unsafe { libc::mlock(mmap.as_ptr().cast(), mmap.len()) };
     if result == 0 {
+        Ok(())
+    } else {
+        Err(SandboxError::SharedMemory(
+            std::io::Error::last_os_error().to_string(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
+    use windows_sys::Win32::System::Memory::VirtualLock;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+    };
+
+    // Most mappings fit inside the default quota. Only grow the process
+    // working set after VirtualLock reports that the quota is exhausted.
+    if unsafe { VirtualLock(mmap.as_ptr().cast(), mmap.len()) } != 0 {
+        return Ok(());
+    }
+
+    // Serialize quota growth and retry first: another setup thread may have
+    // expanded the quota while this thread waited for the lock.
+    let _guard = WINDOWS_WORKING_SET_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unsafe { VirtualLock(mmap.as_ptr().cast(), mmap.len()) } != 0 {
+        return Ok(());
+    }
+    let process = unsafe { GetCurrentProcess() };
+    let mut minimum = 0;
+    let mut maximum = 0;
+    let queried = unsafe { GetProcessWorkingSetSize(process, &mut minimum, &mut maximum) };
+    if queried == 0 {
+        return Err(SandboxError::SharedMemory(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    let reserve = mmap.len().saturating_add(1024 * 1024);
+    let minimum = minimum.saturating_add(reserve);
+    let maximum = maximum.max(minimum).saturating_add(reserve);
+    let resized = unsafe { SetProcessWorkingSetSize(process, minimum, maximum) };
+    if resized == 0 {
+        return Err(SandboxError::SharedMemory(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+
+    // SAFETY: all VirtualLock calls use the pointer and length from the live
+    // mapping owned by `mmap`. Setup occurs before the RT callback can use it.
+    let result = unsafe { VirtualLock(mmap.as_ptr().cast(), mmap.len()) };
+    if result != 0 {
         Ok(())
     } else {
         Err(SandboxError::SharedMemory(

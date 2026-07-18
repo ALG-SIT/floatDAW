@@ -9,10 +9,9 @@ use float_core::{
     SetClipReversed, SetTrackParam, SplitClip, TrackId, TrackKind, TrackParam,
 };
 use float_desktop::{BackendStatusView, DesktopFacade, ResidentHttpServer};
-use float_tools::{
-    BridgeClient, BridgeServer, DraftStore, HttpAuthRegistry, ToolApi, ToolApiBackend,
-    open_project_service,
-};
+#[cfg(unix)]
+use float_tools::{BridgeClient, BridgeServer};
+use float_tools::{DraftStore, HttpAuthRegistry, ToolApi, ToolApiBackend, open_project_service};
 use tempfile::tempdir;
 use uuid::Uuid;
 
@@ -139,6 +138,7 @@ fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged()
 }
 
 #[test]
+#[cfg(unix)]
 fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
     let (temp, service, facade, drafts) = setup();
     let project_dir = temp.path().join("facade.floatproj");

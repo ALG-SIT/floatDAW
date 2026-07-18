@@ -13,6 +13,13 @@ use crate::facade::{BackendStatusView, SrModeView};
 
 const BLOCK_FRAMES: u32 = 256;
 const STEREO: usize = 2;
+// CoreAudio normally honours the requested block size, while WASAPI shared mode
+// can deliver the device period instead (for example 960 frames at 96 kHz).
+// Keep format-conversion storage large enough for either behaviour without
+// allocating in the realtime callback.
+const MIN_CALLBACK_CAPACITY_FRAMES: usize = 8_192;
+// CompiledGraph preallocates its per-track scratch for blocks up to this size.
+const MAX_PROCESS_BLOCK_FRAMES: usize = 4_096;
 
 /// Desktop-owned Tokio runtime and resident Streamable HTTP server handle.
 pub struct ResidentHttpServer {
@@ -326,13 +333,14 @@ fn open_stream(
     let device_sr = device_caps.default_sample_rate.unwrap_or(sample_rate);
 
     let rt_shared_inner = Arc::clone(rt_shared);
-    let rt_inner_cb = Box::new(move |output: &mut [f32]| {
+    let rt_inner_cb: RtCallback = Box::new(move |output: &mut [f32]| {
         if let Ok(mut rt) = rt_shared_inner.try_lock() {
             rt.process(output);
         } else {
             output.fill(0.0);
         }
     });
+    let rt_inner_cb = build_chunked_callback(rt_inner_cb);
 
     let callback = if device_sr != sample_rate {
         build_resampled_callback(rt_inner_cb, sample_rate, device_sr)?
@@ -346,7 +354,9 @@ fn open_stream(
         channels: 2,
         block_size: buffer_size,
         sample_format: None,
-        max_callback_frames: buffer_size as usize,
+        max_callback_frames: usize::try_from(buffer_size)
+            .unwrap_or(usize::MAX)
+            .max(MIN_CALLBACK_CAPACITY_FRAMES),
     };
 
     let stream = backend
@@ -396,27 +406,64 @@ fn build_resampled_callback(
     let mut planar_out: Vec<Vec<f32>> = (0..STEREO)
         .map(|_| vec![0f32; BLOCK_FRAMES as usize])
         .collect();
+    let mut pending_offset = BLOCK_FRAMES as usize;
+    let mut pending_frames = BLOCK_FRAMES as usize;
 
     Ok(Box::new(move |output: &mut [f32]| {
-        let n = resampler.input_frames_next();
-        rt_callback(&mut interleaved_in[..n * STEREO]);
-        for ch in 0..STEREO {
-            for f in 0..n {
-                planar_in[ch][f] = interleaved_in[f * STEREO + ch];
-            }
+        if !output.len().is_multiple_of(STEREO) {
+            output.fill(0.0);
+            return;
         }
-        if resampler
-            .process_into_buffer(&planar_in, &mut planar_out, None)
-            .is_ok()
-        {
-            let out_frames = (output.len() / STEREO).min(BLOCK_FRAMES as usize);
-            for f in 0..out_frames {
+
+        let output_frames = output.len() / STEREO;
+        let mut written_frames = 0;
+        while written_frames < output_frames {
+            if pending_offset >= pending_frames {
+                let input_frames = resampler.input_frames_next();
+                rt_callback(&mut interleaved_in[..input_frames * STEREO]);
                 for ch in 0..STEREO {
-                    output[f * STEREO + ch] = planar_out[ch][f];
+                    for frame in 0..input_frames {
+                        planar_in[ch][frame] = interleaved_in[frame * STEREO + ch];
+                    }
+                }
+                let Ok((_, produced_frames)) =
+                    resampler.process_into_buffer(&planar_in, &mut planar_out, None)
+                else {
+                    output[written_frames * STEREO..].fill(0.0);
+                    return;
+                };
+                if produced_frames == 0 {
+                    output[written_frames * STEREO..].fill(0.0);
+                    return;
+                }
+                pending_offset = 0;
+                pending_frames = produced_frames;
+            }
+
+            let copied_frames =
+                (pending_frames - pending_offset).min(output_frames - written_frames);
+            for frame in 0..copied_frames {
+                for ch in 0..STEREO {
+                    output[(written_frames + frame) * STEREO + ch] =
+                        planar_out[ch][pending_offset + frame];
                 }
             }
+            pending_offset += copied_frames;
+            written_frames += copied_frames;
         }
     }))
+}
+
+fn build_chunked_callback(mut callback: RtCallback) -> RtCallback {
+    Box::new(move |output: &mut [f32]| {
+        if !output.len().is_multiple_of(STEREO) {
+            output.fill(0.0);
+            return;
+        }
+        for chunk in output.chunks_mut(MAX_PROCESS_BLOCK_FRAMES * STEREO) {
+            callback(chunk);
+        }
+    })
 }
 
 fn update_status(status: &Arc<Mutex<BackendStatusView>>, state: &str, detail: String) {
@@ -447,5 +494,44 @@ fn record_event(status: &Arc<Mutex<BackendStatusView>>, event: BackendEvent) {
     if let Ok(mut s) = status.lock() {
         s.events.push(format!("{event:?}"));
         s.events.truncate(20);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[test]
+    fn chunked_callback_keeps_engine_blocks_within_scratch_capacity() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let callback_observed = Arc::clone(&observed);
+        let callback: RtCallback = Box::new(move |output| {
+            callback_observed.lock().unwrap().push(output.len());
+            output.fill(0.25);
+        });
+        let mut callback = build_chunked_callback(callback);
+        let frames = MAX_PROCESS_BLOCK_FRAMES + 128;
+        let mut output = vec![0.0; frames * STEREO];
+
+        callback(&mut output);
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![MAX_PROCESS_BLOCK_FRAMES * STEREO, 128 * STEREO]
+        );
+        assert!(output.iter().all(|sample| *sample == 0.25));
+    }
+
+    #[test]
+    fn resampled_callback_fills_a_wasapi_sized_buffer() {
+        let callback: RtCallback = Box::new(|output| output.fill(0.5));
+        let mut callback = build_resampled_callback(callback, 48_000, 96_000).unwrap();
+        let mut output = vec![f32::NAN; 960 * STEREO];
+
+        callback(&mut output);
+
+        assert!(output.iter().all(|sample| sample.is_finite()));
     }
 }

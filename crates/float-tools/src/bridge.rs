@@ -3,19 +3,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use float_core::{Batch, CommandKind, IntentScope, PermissionLevel, TrackId};
+#[cfg(unix)]
+use float_core::PermissionLevel;
+use float_core::{Batch, CommandKind, IntentScope, TrackId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+#[cfg(unix)]
+use crate::ToolApi;
 use crate::{
     AnalysisTarget, AnalyzeAudioResult, Capabilities, CommandSchemaResult, CommitView,
     ComparePreviewResult, DraftStore, ExplainResult, FxChainProposal, FxProposalContext,
     FxProposalResult, HistoryResult, IntentVectorEstimate, ParameterMetadata, PartnerMetrics,
     PreviewResult, ProjectOverview, ProjectPersistence, ProposalResult, RejectDraftResult,
-    SampleRange, SemanticDiversifyResult, SemanticSearchResult, ToolApi, ToolApiBackend, ToolError,
+    SampleRange, SemanticDiversifyResult, SemanticSearchResult, ToolApiBackend, ToolError,
     ToolErrorCode, ToolResult, TrackDetail, TransportStateView,
 };
 use float_dsp::AnalysisKind;
@@ -65,6 +69,7 @@ pub enum BridgeError {
     WindowsNamedPipePlanned,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeEnvelope {
     token: String,
@@ -154,12 +159,14 @@ enum BridgeRequest {
     GetPartnerMetrics,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BridgeReply {
     result: Option<Value>,
     error: Option<ToolError>,
 }
 
+#[cfg(unix)]
 impl BridgeReply {
     fn from_result<T: Serialize>(result: ToolResult<T>) -> Self {
         match result {
@@ -185,7 +192,9 @@ impl BridgeReply {
 /// MCP-side client that forwards Tool API calls to a running desktop process.
 #[derive(Clone, Debug)]
 pub struct BridgeClient {
+    #[cfg(unix)]
     discovery: BridgeDiscovery,
+    #[cfg(unix)]
     session_id: String,
 }
 
@@ -209,17 +218,24 @@ impl BridgeClient {
                 path: path.clone(),
                 source,
             })?;
-        if !discovery.socket_path.exists() {
-            return Ok(None);
+        #[cfg(windows)]
+        {
+            let _ = discovery;
+            Ok(None)
         }
         #[cfg(unix)]
-        if std::os::unix::net::UnixStream::connect(&discovery.socket_path).is_err() {
-            return Ok(None);
+        {
+            if !discovery.socket_path.exists() {
+                return Ok(None);
+            }
+            if std::os::unix::net::UnixStream::connect(&discovery.socket_path).is_err() {
+                return Ok(None);
+            }
+            Ok(Some(Self {
+                discovery,
+                session_id: Uuid::new_v4().to_string(),
+            }))
         }
-        Ok(Some(Self {
-            discovery,
-            session_id: Uuid::new_v4().to_string(),
-        }))
     }
 
     #[cfg(unix)]
@@ -663,16 +679,20 @@ fn peer_is_same_user(stream: &std::os::unix::net::UnixStream) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "linux"
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "linux"
+    ))
+))]
 fn peer_is_same_user(_stream: &std::os::unix::net::UnixStream) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn dispatch(api: &ToolApi, request: BridgeRequest) -> BridgeReply {
     match request {
         BridgeRequest::GetProjectOverview => BridgeReply::from_result(api.get_project_overview()),

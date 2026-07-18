@@ -4,9 +4,18 @@ This directory contains the task 0036 Python training harness. It reads datafact
 
 ## Setup
 
+macOS / Linux:
+
 ```bash
 python3 -m venv /tmp/float-training-venv
 /tmp/float-training-venv/bin/pip install -r training/requirements.txt
+```
+
+Windows (PowerShell, from the repository root):
+
+```powershell
+py -3.12 -m venv training_venv
+.\training_venv\Scripts\python.exe -m pip install -r training\requirements.txt
 ```
 
 If using the system Python instead of a venv:

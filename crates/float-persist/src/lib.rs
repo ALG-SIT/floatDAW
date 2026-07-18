@@ -13,7 +13,7 @@ mod platform;
 mod schema;
 mod session;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -781,7 +781,10 @@ fn preserve_previous_generation(project_dir: &Path) -> Result<(), SaveError> {
         path: backup_tmp.clone(),
         source,
     })?;
-    File::open(&backup_tmp)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&backup_tmp)
         .and_then(|file| file.sync_all())
         .map_err(|source| SaveError::Io {
             operation: "fsync backup temporary file",

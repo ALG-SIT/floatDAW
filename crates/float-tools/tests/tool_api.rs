@@ -23,6 +23,17 @@ use float_tools::{
 };
 use uuid::Uuid;
 
+fn training_python(workspace_root: &std::path::Path) -> PathBuf {
+    let candidates = [
+        workspace_root.join("training_venv/Scripts/python.exe"),
+        workspace_root.join("training_venv/bin/python"),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.exists())
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
+}
+
 fn id(value: u128) -> Uuid {
     Uuid::from_u128(value)
 }
@@ -1146,9 +1157,10 @@ fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
         .join("../../training/out/smoke/audio_to_parameters.onnx");
 
     if !onnx_path.exists() {
-        let _ = std::process::Command::new("python3")
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let _ = std::process::Command::new(training_python(&workspace_root))
             .arg("training/smoke.py")
-            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .current_dir(workspace_root)
             .status();
     }
 
@@ -1421,12 +1433,7 @@ fn test_refine_draft_with_model_success_and_degrade_and_routing_violation() {
     };
     let onnx_path = root_dir.join("training/out/smoke/refine_adjustment.onnx");
     if !onnx_path.exists() {
-        let python_bin = if root_dir.join("training_venv/bin/python").exists() {
-            root_dir.join("training_venv/bin/python")
-        } else {
-            PathBuf::from("python3")
-        };
-        let status = std::process::Command::new(&python_bin)
+        let status = std::process::Command::new(training_python(&root_dir))
             .arg("training/refine_smoke.py")
             .current_dir(&root_dir)
             .status()

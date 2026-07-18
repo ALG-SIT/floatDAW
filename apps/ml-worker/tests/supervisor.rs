@@ -1,6 +1,6 @@
 //! ML worker process lifecycle and IPC regression tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use float_ml::{
@@ -11,6 +11,17 @@ use float_ml::{
 
 fn worker_binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_ml-worker"))
+}
+
+fn training_python(workspace_root: &Path) -> PathBuf {
+    let candidates = [
+        workspace_root.join("training_venv/Scripts/python.exe"),
+        workspace_root.join("training_venv/bin/python"),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.exists())
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
 }
 
 fn config() -> SupervisorConfig {
@@ -309,9 +320,10 @@ fn param_inference_job_round_trips_over_ipc() {
     let onnx_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../training/out/smoke/audio_to_parameters.onnx");
     if !onnx_path.exists() {
-        let _ = std::process::Command::new("python3")
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let _ = std::process::Command::new(training_python(&workspace_root))
             .arg("training/smoke.py")
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .current_dir(workspace_root)
             .status();
     }
     if !onnx_path.exists() {
@@ -342,12 +354,7 @@ fn refine_inference_job_round_trips_over_ipc() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let onnx_path = workspace_root.join("training/out/smoke/refine_adjustment.onnx");
     if !onnx_path.exists() {
-        let python_bin = if workspace_root.join("training_venv/bin/python").exists() {
-            workspace_root.join("training_venv/bin/python")
-        } else {
-            Path::new("python3").to_path_buf()
-        };
-        let _ = std::process::Command::new(python_bin)
+        let _ = std::process::Command::new(training_python(&workspace_root))
             .arg("training/refine_smoke.py")
             .current_dir(&workspace_root)
             .status();
