@@ -2,6 +2,33 @@ export type Actor =
   | { type: "user" }
   | { type: "ai"; session_id: string };
 
+export type ActionSource = "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro";
+export type ActionRisk = "safe" | "destructive" | "irreversible";
+
+export interface ActionDefinition {
+  id: string;
+  label: string;
+  description: string;
+  command_kind: Command["kind"];
+  scope: "project" | "track" | "clip" | "device" | "selection";
+  parameters: { id: string; label: string; required: boolean }[];
+  preconditions: { type: "command_available" | "target_exists"; scope?: string }[];
+  risk: ActionRisk;
+  undo_label: string;
+  discoverability: "primary" | "contextual" | "advanced";
+}
+
+export interface ActionResult {
+  transaction_id: string;
+  action_id: string;
+  source: ActionSource;
+  base_snapshot_id: string;
+  resulting_snapshot_id: string;
+  changed_entities: DiffTarget[];
+  undo_label: string;
+  warnings: string[];
+}
+
 export interface DiffTarget {
   type: "project" | "media" | "track" | "clip" | "tempo_change" | "marker" | "effect" | "creative_intent";
   id?: string;
@@ -37,6 +64,11 @@ export interface HistoryEntry {
   timestamp: number;
   diff_summary: DiffSummary;
   diff: StructuredDiff;
+  source: ActionSource;
+  action_id: string;
+  undo_label: string;
+  base_snapshot_id: string;
+  resulting_snapshot_id: string;
 }
 
 // --- Clip model ---
@@ -267,7 +299,7 @@ export interface BackendStatus {
 }
 
 export interface AppSettings {
-  general: { language: string };
+  general: { language: string; terminology_mode: "friendly" | "technical" };
   audio: {
     output_device: string | null;
     sample_rate: number | null;
@@ -275,6 +307,15 @@ export interface AppSettings {
     default_input_device: string | null;
     metronome_volume: number;
   };
+  library: { loop_folders: string[] };
+}
+
+export interface LoopEntry {
+  id: string;
+  name: string;
+  path: string;
+  folder: string;
+  tags: string[];
 }
 
 export interface OutputDeviceView {
@@ -340,7 +381,12 @@ export interface Draft {
   diff: StructuredDiff;
   created_at_ms: number;
   expires_at_ms: number;
-  status: "pending" | "adopted" | "rejected" | "expired";
+  status: "pending" | "adopted" | "rejected" | "expired" | "outdated" | "failed" | "cancelled";
+  execution_status: "queued" | "preparing" | "processing" | "preview_available" | "applying" | "applied" | "failed" | "cancelled" | "outdated";
+  plan: { command_index: number; action_id: string; label: string; enabled: boolean }[];
+  scope_summary: string;
+  strength: number;
+  failure_reason?: string;
   parent?: string;
   routing?: "replace" | "extend" | "adjust";
   intent_ref?: string;

@@ -17,6 +17,10 @@ describe("reduceUiState", () => {
       created_at_ms: 0,
       expires_at_ms: 1,
       status: "pending",
+            execution_status: "preview_available",
+            plan: [],
+            scope_summary: "project",
+            strength: 1,
             diff: {
               changes: [],
               impact: { affected_entities: 1, destructive_effects: 0 },

@@ -58,6 +58,10 @@ function draftFixture(
     created_at_ms,
     expires_at_ms: created_at_ms + 1_000,
     status: "pending",
+    execution_status: "preview_available",
+    plan: [],
+    scope_summary: "project",
+    strength: 1,
     intent_ref,
   };
 }

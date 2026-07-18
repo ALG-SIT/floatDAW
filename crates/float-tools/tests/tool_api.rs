@@ -18,8 +18,8 @@ use float_dsp::AnalysisKind;
 use float_engine::{EngineService, EngineServiceThread};
 use float_media::MediaBuffer;
 use float_tools::{
-    AnalysisTarget, COMMAND_SCHEMA_VERSION, FxChainProposal, PreviewFidelity, SampleRange, ToolApi,
-    ToolErrorCode, command_schema, published_command_schema,
+    AiExecutionStatus, AnalysisTarget, COMMAND_SCHEMA_VERSION, DraftStatus, FxChainProposal,
+    PreviewFidelity, SampleRange, ToolApi, ToolErrorCode, command_schema, published_command_schema,
 };
 use uuid::Uuid;
 
@@ -241,6 +241,119 @@ fn all_tool_api_operations_have_normal_paths() {
     assert_eq!(seek.position_sample, 12_345);
     assert!(!api.transport_stop().unwrap().playing);
     assert_eq!(api.get_history(10).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn action_result_and_history_record_mcp_source_and_snapshots() {
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "source-audit");
+    let result = api
+        .execute_commands(add_track_batch(
+            TrackId::from_uuid(id(91_001)),
+            "Add vocal track",
+        ))
+        .unwrap();
+
+    assert_eq!(result.action.source, float_core::ActionSource::Mcp);
+    assert_eq!(result.action.action_id.as_str(), "command.add_track");
+    assert_eq!(result.action.base_snapshot_id, "0");
+    assert_eq!(result.action.resulting_snapshot_id, "1");
+    assert_eq!(result.action.undo_label, "Add vocal track");
+    assert_eq!(result.action.changed_entities.len(), 1);
+
+    let history = api.get_history(1).unwrap();
+    assert_eq!(history.entries[0].source, float_core::ActionSource::Mcp);
+    assert_eq!(history.entries[0].action_id.as_str(), "command.add_track");
+    assert_eq!(history.entries[0].base_snapshot_id, "0");
+    assert_eq!(history.entries[0].resulting_snapshot_id, "1");
+}
+
+#[test]
+fn ai_plan_can_be_pruned_retried_cancelled_and_marked_outdated() {
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "plan-lifecycle");
+    let first = TrackId::from_uuid(id(91_101));
+    let second = TrackId::from_uuid(id(91_102));
+    let proposal = api
+        .propose_commands(
+            Batch::new(
+                "Add two tracks",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: first,
+                        kind: TrackKind::Audio,
+                        name: "First".to_owned(),
+                    }),
+                    Command::AddTrack(AddTrack {
+                        id: second,
+                        kind: TrackKind::Audio,
+                        name: "Second".to_owned(),
+                    }),
+                ],
+            ),
+            None,
+        )
+        .unwrap();
+    let draft = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert_eq!(draft.plan.len(), 2);
+    assert_eq!(draft.execution_status, AiExecutionStatus::PreviewAvailable);
+
+    let edited = api
+        .edit_draft_plan(proposal.draft_id, vec![0], 0.5)
+        .unwrap();
+    let commit = api.adopt_draft(edited.draft_id).unwrap();
+    assert_eq!(commit.revision, 1);
+    assert!(api.get_track_detail(first).is_ok());
+    assert!(api.get_track_detail(second).is_err());
+
+    let outdated = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == proposal.draft_id)
+        .unwrap();
+    assert_eq!(outdated.status, DraftStatus::Cancelled);
+    assert_eq!(outdated.execution_status, AiExecutionStatus::Cancelled);
+
+    let retry_source = api
+        .propose_commands(
+            add_track_batch(TrackId::from_uuid(id(91_103)), "Retry source"),
+            None,
+        )
+        .unwrap();
+    api.execute_commands(add_track_batch(
+        TrackId::from_uuid(id(91_104)),
+        "Unrelated current edit",
+    ))
+    .unwrap();
+    let outdated_retry_source = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == retry_source.draft_id)
+        .unwrap();
+    assert_eq!(outdated_retry_source.status, DraftStatus::Outdated);
+    assert_eq!(
+        outdated_retry_source.execution_status,
+        AiExecutionStatus::Outdated
+    );
+    let stale_edit = api
+        .edit_draft_plan(retry_source.draft_id, vec![0], 1.0)
+        .unwrap_err();
+    assert_eq!(stale_edit.code(), ToolErrorCode::StaleDraft);
+    let retried = api.retry_draft(retry_source.draft_id).unwrap();
+    api.cancel_draft(retried.draft_id).unwrap();
+    let cancelled = api
+        .list_drafts()
+        .unwrap()
+        .into_iter()
+        .find(|draft| draft.draft_id == retried.draft_id)
+        .unwrap();
+    assert_eq!(cancelled.status, DraftStatus::Cancelled);
+    assert_eq!(cancelled.execution_status, AiExecutionStatus::Cancelled);
 }
 
 #[test]

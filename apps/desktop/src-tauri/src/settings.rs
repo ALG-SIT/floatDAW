@@ -11,6 +11,9 @@ pub struct AppSettings {
     pub general: GeneralSettings,
     /// Audio engine hardware configuration.
     pub audio: AudioSettings,
+    /// App-level media-library locations, never persisted into a project.
+    #[serde(default)]
+    pub library: LibrarySettings,
 }
 
 /// Settings related to generic user preferences (e.g. language).
@@ -18,6 +21,42 @@ pub struct AppSettings {
 pub struct GeneralSettings {
     /// Primary interface language, e.g. "ja" or "en".
     pub language: String,
+    /// Friendly or technical labels over the same actions and project data.
+    #[serde(default)]
+    pub terminology_mode: TerminologyMode,
+}
+
+/// Label resolution used by the progressive-disclosure UI.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminologyMode {
+    /// Result-oriented labels such as brightness and space.
+    #[default]
+    Friendly,
+    /// DAW terminology such as EQ and reverb.
+    Technical,
+}
+
+/// App-level loop library settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LibrarySettings {
+    /// User-approved folders recursively indexed for WAV loops.
+    pub loop_folders: Vec<std::path::PathBuf>,
+}
+
+/// Public, serializable loop-library item. Importing it still uses normal media commands.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoopEntry {
+    /// Stable path-derived identifier for UI selection.
+    pub id: String,
+    /// Filename without extension.
+    pub name: String,
+    /// Absolute user-approved source path.
+    pub path: String,
+    /// Root library folder containing this item.
+    pub folder: String,
+    /// Search terms derived from the filename.
+    pub tags: Vec<String>,
 }
 
 /// Settings related to the CPAL audio output/input engine.
@@ -53,7 +92,10 @@ impl Default for AppSettings {
         };
 
         AppSettings {
-            general: GeneralSettings { language: lang },
+            general: GeneralSettings {
+                language: lang,
+                terminology_mode: TerminologyMode::Friendly,
+            },
             audio: AudioSettings {
                 output_device: None,
                 sample_rate: None,
@@ -61,8 +103,75 @@ impl Default for AppSettings {
                 default_input_device: None,
                 metronome_volume: 1.0,
             },
+            library: LibrarySettings::default(),
         }
     }
+}
+
+/// Recursively indexes user-approved WAV folders without mutating projects.
+pub fn index_loop_library(settings: &AppSettings) -> Vec<LoopEntry> {
+    let mut entries = Vec::new();
+    for folder in &settings.library.loop_folders {
+        collect_wav_entries(folder, folder, 0, &mut entries);
+    }
+    entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    entries
+}
+
+fn collect_wav_entries(root: &Path, current: &Path, depth: u8, entries: &mut Vec<LoopEntry>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(children) = fs::read_dir(current) else {
+        return;
+    };
+    for child in children.flatten() {
+        let path = child.path();
+        if path.is_dir() {
+            collect_wav_entries(root, &path, depth + 1, entries);
+            continue;
+        }
+        let is_wav = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave")
+            });
+        if !is_wav {
+            continue;
+        }
+        let Some(path_string) = path.to_str().map(str::to_owned) else {
+            continue;
+        };
+        let name = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Loop")
+            .to_owned();
+        let tags = name
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let id = format!("loop:{:016x}", stable_path_hash(path_string.as_bytes()));
+        entries.push(LoopEntry {
+            id,
+            name,
+            path: path_string,
+            folder: root.to_string_lossy().into_owned(),
+            tags,
+        });
+    }
+}
+
+fn stable_path_hash(bytes: &[u8]) -> u64 {
+    // FNV-1a is deterministic across processes, unlike DefaultHasher.
+    let mut value = 0xcbf29ce484222325_u64;
+    for byte in bytes {
+        value ^= u64::from(*byte);
+        value = value.wrapping_mul(0x100000001b3);
+    }
+    value
 }
 
 /// Loads app settings from a JSON file, fallbacking to Default if not present.
@@ -101,10 +210,12 @@ mod tests {
         let path = dir.path().join("nested").join("settings.json");
         let mut settings = AppSettings::default();
         settings.general.language = "ja".to_owned();
+        settings.general.terminology_mode = TerminologyMode::Technical;
         settings.audio.output_device = Some("dev-1".to_owned());
         settings.audio.sample_rate = Some(96_000);
         settings.audio.buffer_size = Some(128);
         settings.audio.metronome_volume = 0.5;
+        settings.library.loop_folders.push(dir.path().join("loops"));
         save_settings(&path, &settings).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, settings);
@@ -116,5 +227,22 @@ mod tests {
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "not json").unwrap();
         assert!(load_settings(&path).is_err());
+    }
+
+    #[test]
+    fn old_settings_without_new_fields_use_safe_defaults() {
+        let encoded = r#"{
+          "general": { "language": "en" },
+          "audio": {
+            "output_device": null,
+            "sample_rate": null,
+            "buffer_size": null,
+            "default_input_device": null,
+            "metronome_volume": 1.0
+          }
+        }"#;
+        let settings: AppSettings = serde_json::from_str(encoded).unwrap();
+        assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
+        assert!(settings.library.loop_folders.is_empty());
     }
 }
