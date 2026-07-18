@@ -1582,13 +1582,13 @@ impl ToolApi {
                                                 }
                                             }
                                         }
-                                        Command::SetEffectParam(sep) => {
-                                            if Some(sep.instance) == eq_instance_id {
-                                                if sep.param_id == "low_gain_db" {
-                                                    sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
-                                                } else if sep.param_id == "mid_gain_db" {
-                                                    sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
-                                                }
+                                        Command::SetEffectParam(sep)
+                                            if Some(sep.instance) == eq_instance_id =>
+                                        {
+                                            if sep.param_id == "low_gain_db" {
+                                                sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
+                                            } else if sep.param_id == "mid_gain_db" {
+                                                sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
                                             }
                                         }
                                         _ => {}
@@ -1644,15 +1644,15 @@ impl ToolApi {
                                                 }
                                             }
                                         }
-                                        Command::SetEffectParam(sep) => {
-                                            if Some(sep.instance) == eq_instance_id {
-                                                if sep.param_id == "low_gain_db" {
-                                                    sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
-                                                    has_eq_low = true;
-                                                } else if sep.param_id == "mid_gain_db" {
-                                                    sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
-                                                    has_eq_mid = true;
-                                                }
+                                        Command::SetEffectParam(sep)
+                                            if Some(sep.instance) == eq_instance_id =>
+                                        {
+                                            if sep.param_id == "low_gain_db" {
+                                                sep.value = eq_low_gain_val.clamp(-12.0, 12.0);
+                                                has_eq_low = true;
+                                            } else if sep.param_id == "mid_gain_db" {
+                                                sep.value = eq_mid_gain_val.clamp(-12.0, 12.0);
+                                                has_eq_mid = true;
                                             }
                                         }
                                         _ => {}
