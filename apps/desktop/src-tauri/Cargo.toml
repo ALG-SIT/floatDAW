@@ -47,11 +47,15 @@ float-tools = { path = "../../../crates/float-tools" }
 rubato.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
 thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
 uuid.workspace = true
+reqwest = { version = "0.13.4", features = ["json"] }
+keyring = "3"
+tokio-util = { version = "0.7.18" }
 # Embedded WebDriver for macOS/WKWebView E2E. Optional: only linked with `e2e`.
 tauri-plugin-wdio-webdriver = { version = "1.2.0", optional = true }
 

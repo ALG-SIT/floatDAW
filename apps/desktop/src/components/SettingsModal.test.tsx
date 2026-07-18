@@ -15,6 +15,13 @@ const settings: AppSettings = {
     metronome_volume: 0.8,
   },
   library: { loop_folders: [] },
+  ai: {
+    provider: null,
+    endpoint: null,
+    model: null,
+    timeout_seconds: null,
+    cloud_consent: false,
+  },
 };
 
 const outputDevices = [
@@ -37,6 +44,7 @@ function render(language: "en" | "ja", extra?: Partial<React.ComponentProps<type
         onChangeTerminology={() => undefined}
         onChangeAudio={() => undefined}
         onApplyAudio={() => undefined}
+        onChangeAi={() => undefined}
         onClose={() => undefined}
         {...extra}
       />

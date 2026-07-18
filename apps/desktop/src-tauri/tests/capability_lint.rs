@@ -59,6 +59,14 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "add_loop_folder",
     "remove_loop_folder",
     "output_devices",
+    "save_ai_secret",
+    "delete_ai_secret",
+    "has_ai_secret",
+    "list_ai_models",
+    "chat_ai",
+    "test_ai_provider",
+    "mcp_endpoint_info",
+    "cancel_ai_request",
 ];
 
 /// Diagnostic/test-only commands. Registered ONLY under the `e2e` feature; their

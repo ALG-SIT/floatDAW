@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView } from "../types";
 import { useI18n } from "../i18n";
 import type { Language } from "../i18n";
@@ -19,8 +20,9 @@ export interface SettingsModalProps {
   onChangeTerminology: (mode: "friendly" | "technical") => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
+  onChangeAi: (ai: AppSettings["ai"]) => void;
   onClose: () => void;
-  initialTab?: "general" | "audio";
+  initialTab?: "general" | "audio" | "ai";
 }
 
 /** App-level settings dialog: General (language) and Audio (device/rates). */
@@ -37,13 +39,109 @@ export default function SettingsModal({
   onChangeTerminology,
   onChangeAudio,
   onApplyAudio,
+  onChangeAi,
   onClose,
   initialTab,
 }: SettingsModalProps) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<"general" | "audio">(initialTab ?? "general");
+  const [tab, setTab] = useState<"general" | "audio" | "ai">(initialTab ?? "general");
   const audio = settings.audio;
   const dialogRef = useRef<HTMLDivElement>(null);
+
+  // AI related states
+  const ai = settings.ai ?? { provider: null, endpoint: null, model: null, timeout_seconds: 30, cloud_consent: false };
+  const [secret, setSecret] = useState("");
+  const [sessionOnly, setSessionOnly] = useState(false);
+  const [hasSecret, setHasSecret] = useState(false);
+  const [models, setModels] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  const checkSecret = async (provider: string | null) => {
+    if (!provider) {
+      setHasSecret(false);
+      return;
+    }
+    try {
+      const active = await invoke<boolean>("has_ai_secret", { provider });
+      setHasSecret(active);
+    } catch {
+      setHasSecret(false);
+    }
+  };
+
+  useEffect(() => {
+    void checkSecret(ai.provider);
+  }, [ai.provider]);
+
+  const handleSaveSecret = async () => {
+    if (!ai.provider) return;
+    try {
+      await invoke("save_ai_secret", { provider: ai.provider, secret, sessionOnly });
+      setSecret("");
+      setTestResult("Secret saved successfully.");
+      setTestError(null);
+      void checkSecret(ai.provider);
+    } catch (err) {
+      setTestError(String(err));
+      setTestResult(null);
+    }
+  };
+
+  const handleDeleteSecret = async () => {
+    if (!ai.provider) return;
+    try {
+      await invoke("delete_ai_secret", { provider: ai.provider });
+      setTestResult("Secret deleted successfully.");
+      setTestError(null);
+      void checkSecret(ai.provider);
+    } catch (err) {
+      setTestError(String(err));
+      setTestResult(null);
+    }
+  };
+
+  const handleFetchModels = async () => {
+    if (!ai.provider) return;
+    setModelsLoading(true);
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const list = await invoke<{ id: string }[]>("list_ai_models", {
+        provider: ai.provider,
+        endpoint: ai.endpoint || null,
+        timeoutSeconds: ai.timeout_seconds || null,
+      });
+      const ids = list.map((m) => m.id);
+      setModels(ids);
+      if (ids.length > 0 && !ids.includes(ai.model ?? "")) {
+        onChangeAi({ ...ai, model: ids[0] });
+      }
+      setTestResult(`Successfully retrieved ${ids.length} models.`);
+    } catch (err) {
+      setTestError(String(err));
+    } finally {
+      setModelsLoading(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    if (!ai.provider) return;
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const msg = await invoke<string>("test_ai_provider", {
+        provider: ai.provider,
+        endpoint: ai.endpoint || null,
+        model: ai.model || null,
+        timeoutSeconds: ai.timeout_seconds || null,
+      });
+      setTestResult(msg);
+    } catch (err) {
+      setTestError(String(err));
+    }
+  };
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -89,6 +187,9 @@ export default function SettingsModal({
           </button>
           <button role="tab" aria-selected={tab === "audio"} aria-controls="settings-audio-panel" className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>
             {t("settings.tabAudio")}
+          </button>
+          <button role="tab" aria-selected={tab === "ai"} aria-controls="settings-ai-panel" className={tab === "ai" ? "active" : ""} onClick={() => setTab("ai")}>
+            {t("settings.tabAi") || "AI Assistant"}
           </button>
         </div>
 
@@ -226,7 +327,143 @@ export default function SettingsModal({
           </div>
         )}
 
+        {tab === "ai" && (
+          <div className="settings-section" id="settings-ai-panel" role="tabpanel">
+            <div className="export-field">
+              <label htmlFor="settings-ai-provider">AI Provider</label>
+              <select
+                id="settings-ai-provider"
+                value={ai.provider ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value === "" ? null : (e.target.value as any);
+                  onChangeAi({
+                    ...ai,
+                    provider: val,
+                    endpoint: val === "gemini" ? "" : (val === "ollama" ? "http://127.0.0.1:11434" : (val === "lm_studio" ? "http://127.0.0.1:1234" : "")),
+                    model: "",
+                  });
+                }}
+              >
+                <option value="">None (Disabled)</option>
+                <option value="ollama">Ollama</option>
+                <option value="lm_studio">LM Studio</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </div>
+
+            {ai.provider && (
+              <>
+                <div className="export-field">
+                  <label htmlFor="settings-ai-endpoint">Endpoint URL</label>
+                  <input
+                    id="settings-ai-endpoint"
+                    type="text"
+                    value={ai.endpoint ?? ""}
+                    onChange={(e) => onChangeAi({ ...ai, endpoint: e.target.value })}
+                    placeholder={ai.provider === "ollama" ? "http://127.0.0.1:11434" : (ai.provider === "lm_studio" ? "http://127.0.0.1:1234" : "https://generativelanguage.googleapis.com")}
+                  />
+                </div>
+
+                <div className="export-field">
+                  <label htmlFor="settings-ai-secret">
+                    {ai.provider === "gemini" ? "API Key" : "Bearer Token (Optional)"}
+                  </label>
+                  <input
+                    id="settings-ai-secret"
+                    type="password"
+                    value={secret}
+                    onChange={(e) => setSecret(e.target.value)}
+                    placeholder={hasSecret ? "•••••••• (Already registered)" : "Enter secret"}
+                  />
+                  <div style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
+                    <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", fontWeight: "normal" }}>
+                      <input
+                        type="checkbox"
+                        checked={sessionOnly}
+                        onChange={(e) => setSessionOnly(e.target.checked)}
+                      />
+                      Session-only
+                    </label>
+                    <button type="button" className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleSaveSecret}>
+                      Register Secret
+                    </button>
+                    {hasSecret && (
+                      <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px", color: "#f87171" }} onClick={handleDeleteSecret}>
+                        Delete Secret
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="export-field">
+                  <label htmlFor="settings-ai-model">Model ID</label>
+                  <div style={{ display: "flex", gap: "8px" }}>
+                    <input
+                      id="settings-ai-model"
+                      type="text"
+                      style={{ flex: 1 }}
+                      value={ai.model ?? ""}
+                      onChange={(e) => onChangeAi({ ...ai, model: e.target.value })}
+                      placeholder="e.g. gemini-2.5-flash, llama3"
+                    />
+                    <button type="button" className="secondary" disabled={modelsLoading} onClick={handleFetchModels}>
+                      {modelsLoading ? "Fetching..." : "Fetch Models"}
+                    </button>
+                  </div>
+                  {models.length > 0 && (
+                    <select
+                      style={{ marginTop: "6px" }}
+                      value={ai.model ?? ""}
+                      onChange={(e) => onChangeAi({ ...ai, model: e.target.value })}
+                    >
+                      {models.map(m => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <div className="export-field">
+                  <label htmlFor="settings-ai-timeout">Timeout (Seconds)</label>
+                  <input
+                    id="settings-ai-timeout"
+                    type="number"
+                    value={ai.timeout_seconds ?? 30}
+                    onChange={(e) => onChangeAi({ ...ai, timeout_seconds: Number(e.target.value) })}
+                    min="1"
+                    max="300"
+                  />
+                </div>
+
+                {ai.provider === "gemini" && (
+                  <div className="export-field">
+                    <label style={{ display: "flex", alignItems: "start", gap: "6px", fontWeight: "normal" }}>
+                      <input
+                        type="checkbox"
+                        checked={ai.cloud_consent}
+                        onChange={(e) => onChangeAi({ ...ai, cloud_consent: e.target.checked })}
+                      />
+                      <span>
+                        <strong>Cloud Consent:</strong> I agree to transmit project snapshot context
+                        (excluding audio/file bytes) to Gemini API over HTTPS.
+                      </span>
+                    </label>
+                  </div>
+                )}
+
+                <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
+                  <button type="button" className="secondary" onClick={handleTestConnection}>
+                    Test Connection
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {notice && <p className="settings-notice">{notice}</p>}
+        {testResult && <p className="settings-notice" style={{ color: "#4ade80" }}>{testResult}</p>}
+        {testError && <p className="export-error" role="alert">{testError}</p>}
         {error && <p className="export-error" role="alert">{error}</p>}
 
         <div className="export-actions">

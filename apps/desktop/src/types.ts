@@ -308,6 +308,13 @@ export interface AppSettings {
     metronome_volume: number;
   };
   library: { loop_folders: string[] };
+  ai?: {
+    provider: "ollama" | "lm_studio" | "gemini" | null;
+    endpoint: string | null;
+    model: string | null;
+    timeout_seconds: number | null;
+    cloud_consent: boolean;
+  };
 }
 
 export interface LoopEntry {

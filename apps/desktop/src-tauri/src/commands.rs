@@ -4,6 +4,7 @@ use float_tools::{
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
 };
 use serde::Serialize;
+use std::time::Duration;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
@@ -790,4 +791,305 @@ pub async fn report_ui_health(
     // Atomic replace so a reader never sees a half-written file.
     std::fs::rename(&tmp, dir.join("ui-health.json")).map_err(error_string)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn save_ai_secret(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+    secret: String,
+    session_only: bool,
+) -> Result<(), String> {
+    if secret.trim().is_empty() {
+        return Err("Secret key cannot be empty".to_string());
+    }
+    secrets.save_secret(&provider, &secret, session_only)
+}
+
+#[tauri::command]
+pub async fn delete_ai_secret(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+) -> Result<(), String> {
+    secrets.delete_secret(&provider)
+}
+
+#[tauri::command]
+pub async fn has_ai_secret(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+) -> Result<bool, String> {
+    Ok(secrets.has_secret(&provider))
+}
+
+#[tauri::command]
+pub async fn list_ai_models(
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    timeout_seconds: Option<u32>,
+) -> Result<Vec<crate::ai_provider::AiModelInfo>, String> {
+    let raw_secret = secrets.read_secret(&provider)?;
+    let redacted = raw_secret.map(crate::secrets::RedactedSecret);
+    let ep = endpoint.unwrap_or_default();
+    let to = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
+
+    provider_boundary
+        .list_models(&provider, &ep, redacted.as_ref(), to, false)
+        .await
+}
+
+#[derive(serde::Serialize)]
+pub struct ChatAiResult {
+    pub response: crate::ai_provider::AiResponse,
+    pub draft_id: Option<uuid::Uuid>,
+    pub base_revision: Option<u64>,
+}
+
+#[tauri::command]
+pub async fn cancel_ai_request(
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    request_id: String,
+) -> Result<(), String> {
+    registry.cancel(&request_id);
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn chat_ai(
+    state: State<'_, crate::DesktopRuntime>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+    messages: Vec<crate::ai_provider::AiChatRole>,
+    system_instruction: Option<String>,
+    timeout_seconds: Option<u32>,
+    scope_track_id: Option<String>,
+    scope_clip_id: Option<String>,
+) -> Result<ChatAiResult, String> {
+    if model.trim().is_empty() {
+        return Err("Model ID must be provided".to_string());
+    }
+
+    let raw_secret = secrets.read_secret(&provider)?;
+    let redacted = raw_secret.map(crate::secrets::RedactedSecret);
+    let ep = endpoint.unwrap_or_default();
+    let to = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
+
+    // Build structured context from active project state (excluding audio paths/bytes)
+    let project_opt = state.facade.query_state();
+    let mut context_str = String::new();
+    context_str.push_str("=== DAW Project Snapshot ===\n");
+    if let Ok(proj_state) = project_opt {
+        context_str.push_str(&format!("Sample Rate: {} Hz\n", proj_state.sample_rate));
+        context_str.push_str(&format!("Tempo: {} BPM\n", proj_state.tempo_bpm));
+        context_str.push_str(&format!("Total Tracks: {}\n\n", proj_state.tracks.len()));
+
+        for track in &proj_state.tracks {
+            let is_target =
+                scope_track_id.as_deref() == Some(track.track_id.as_uuid().to_string().as_str());
+            let target_indicator = if is_target { " [TARGET SCOPE]" } else { "" };
+            context_str.push_str(&format!(
+                "- Track: \"{}\" ({:?}){} (Gain: {:.1} dB, Pan: {:.2}, Mute: {}, Solo: {})\n",
+                track.name,
+                track.kind,
+                target_indicator,
+                track.gain_db.get(),
+                track.pan,
+                track.mute,
+                track.solo
+            ));
+
+            for (idx, fx) in track.effects.iter().enumerate() {
+                context_str.push_str(&format!(
+                    "  * FX slot {}: \"{}\" (Active: {})\n",
+                    idx,
+                    fx.plugin_id().id,
+                    fx.enabled()
+                ));
+            }
+
+            for clip in &track.clips {
+                let is_clip_target =
+                    scope_clip_id.as_deref() == Some(clip.clip_id.as_uuid().to_string().as_str());
+                let clip_target_indicator = if is_clip_target {
+                    " [TARGET CLIP SCOPE]"
+                } else {
+                    ""
+                };
+                let (clip_type, detail_str) = match &clip.content {
+                    float_core::ClipContent::Audio(audio) => {
+                        ("Audio", format!("Media: {}", audio.media_id.as_uuid()))
+                    }
+                    float_core::ClipContent::Midi(midi) => {
+                        ("MIDI", format!("Notes: {}", midi.notes.len()))
+                    }
+                };
+                let placement_str = match &clip.placement {
+                    float_core::ClipPlacement::Musical { start } => {
+                        format!("Start: {} ticks", start.get())
+                    }
+                    float_core::ClipPlacement::Absolute { start } => {
+                        format!("Start: {} samples", start.get())
+                    }
+                };
+                let extent_str = match &clip.extent {
+                    float_core::ClipExtent::Musical { len } => {
+                        format!("Length: {} ticks", len.get())
+                    }
+                    float_core::ClipExtent::Samples { len } => format!("Length: {} samples", len),
+                };
+                context_str.push_str(&format!(
+                    "  * Clip [{}] ({} / {}, {}){}\n",
+                    clip_type, placement_str, extent_str, detail_str, clip_target_indicator
+                ));
+            }
+        }
+    } else {
+        context_str.push_str("No active project loaded.\n");
+    }
+    context_str.push_str("============================\n");
+
+    let mut full_instruction = system_instruction.unwrap_or_default();
+    if !full_instruction.is_empty() {
+        full_instruction.push_str("\n\n");
+    }
+    full_instruction.push_str(&context_str);
+
+    // Get the tool command schema
+    let schema = serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap();
+
+    // Register active request token for cancellation
+    let cancellation_token = registry.register(request_id.clone());
+
+    // Execute provider chat call under select to support live cancellation
+    let provider_fut = provider_boundary.chat(
+        &provider,
+        &ep,
+        &model,
+        redacted.as_ref(),
+        &messages,
+        Some(&full_instruction),
+        Some(schema),
+        to,
+        false,
+    );
+
+    let chat_res = tokio::select! {
+        res = provider_fut => {
+            registry.unregister(&request_id);
+            res
+        }
+        _ = cancellation_token.cancelled() => {
+            registry.unregister(&request_id);
+            return Err("AI request was cancelled by user".to_string());
+        }
+    };
+
+    let response = chat_res?;
+
+    let mut draft_id = None;
+    let mut base_revision = None;
+
+    if let Some(ref batch_val) = response.proposed_batch {
+        // Strict structured Batch schema validation
+        if let Ok(mut batch) = serde_json::from_value::<float_core::Batch>(batch_val.to_owned()) {
+            if batch.label.is_empty() {
+                batch.label = "AI Proposal".to_string();
+            }
+            match state.facade.propose_ai_batch(batch) {
+                Ok(prop_res) => {
+                    draft_id = Some(prop_res.draft_id);
+                    base_revision = Some(prop_res.base_revision);
+                }
+                Err(e) => {
+                    return Err(format!("Failed to propose batch generated by AI: {}", e));
+                }
+            }
+        } else {
+            return Err("AI response contained an invalid batch schema".to_string());
+        }
+    }
+
+    Ok(ChatAiResult {
+        response,
+        draft_id,
+        base_revision,
+    })
+}
+
+#[tauri::command]
+pub async fn test_ai_provider(
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: Option<String>,
+    timeout_seconds: Option<u32>,
+) -> Result<String, String> {
+    let raw_secret = secrets.read_secret(&provider)?;
+    let redacted = raw_secret.map(crate::secrets::RedactedSecret);
+    let ep = endpoint.unwrap_or_default();
+    let to = Duration::from_secs(timeout_seconds.unwrap_or(10) as u64);
+
+    if let Some(m) = model {
+        let models = provider_boundary
+            .list_models(&provider, &ep, redacted.as_ref(), to, false)
+            .await?;
+        if models.iter().any(|x| x.id == m) {
+            Ok(format!(
+                "Successfully connected to provider. Model '{}' is available.",
+                m
+            ))
+        } else {
+            Ok(format!(
+                "Successfully connected, but model '{}' was not found in the available list.",
+                m
+            ))
+        }
+    } else {
+        let _ = provider_boundary
+            .list_models(&provider, &ep, redacted.as_ref(), to, false)
+            .await?;
+        Ok("Successfully connected to provider and retrieved model list.".to_string())
+    }
+}
+
+/// Information about the bound MCP loopback HTTP endpoint.
+#[derive(serde::Serialize)]
+pub struct McpEndpointInfo {
+    /// Bound URL of the local HTTP server.
+    pub url: Option<String>,
+    /// Absolute path to the current running DAW executable.
+    pub executable_path: Option<String>,
+    /// Absolute path to the current project directory.
+    pub project_path: Option<String>,
+}
+
+/// Tauri command to retrieve the bound loopback HTTP endpoint for external MCP.
+#[tauri::command]
+pub async fn mcp_endpoint_info(
+    state: State<'_, crate::DesktopRuntime>,
+) -> Result<McpEndpointInfo, String> {
+    let http = state.http.lock().map_err(|e| e.to_string())?;
+    let address = http.as_ref().and_then(|h| h.address());
+    let url = address.map(|addr| format!("http://{}/mcp", addr));
+
+    let executable_path = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+
+    let project_path = Some(state.facade.project_dir().to_string_lossy().to_string());
+
+    Ok(McpEndpointInfo {
+        url,
+        executable_path,
+        project_path,
+    })
 }

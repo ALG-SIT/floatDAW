@@ -65,6 +65,14 @@
     "allow-import-media-new-track",
     "allow-create-midi-clip",
     "allow-cancel-import",
-    "allow-pick-audio-file"
+    "allow-pick-audio-file",
+    "allow-save-ai-secret",
+    "allow-delete-ai-secret",
+    "allow-has-ai-secret",
+    "allow-list-ai-models",
+    "allow-chat-ai",
+    "allow-test-ai-provider",
+    "allow-mcp-endpoint-info",
+    "allow-cancel-ai-request"
   ]
 }

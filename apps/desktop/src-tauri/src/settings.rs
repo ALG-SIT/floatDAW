@@ -14,6 +14,36 @@ pub struct AppSettings {
     /// App-level media-library locations, never persisted into a project.
     #[serde(default)]
     pub library: LibrarySettings,
+    /// Settings related to the AI assistant partner.
+    #[serde(default)]
+    pub ai: AiSettings,
+}
+
+/// Settings related to the AI assistant partner.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AiSettings {
+    /// Selected provider.
+    pub provider: Option<crate::ai_provider::AiProviderKind>,
+    /// Provider base endpoint URL.
+    pub endpoint: Option<String>,
+    /// Selected model ID.
+    pub model: Option<String>,
+    /// API timeout in seconds.
+    pub timeout_seconds: Option<u32>,
+    /// Consent flags for cloud API usage.
+    pub cloud_consent: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            endpoint: None,
+            model: None,
+            timeout_seconds: Some(30),
+            cloud_consent: false,
+        }
+    }
 }
 
 /// Settings related to generic user preferences (e.g. language).
@@ -104,6 +134,7 @@ impl Default for AppSettings {
                 metronome_volume: 1.0,
             },
             library: LibrarySettings::default(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -244,5 +275,6 @@ mod tests {
         let settings: AppSettings = serde_json::from_str(encoded).unwrap();
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
         assert!(settings.library.loop_folders.is_empty());
+        assert_eq!(settings.ai, AiSettings::default());
     }
 }

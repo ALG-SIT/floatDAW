@@ -1,0 +1,449 @@
+//! Integration tests for AI provider implementation.
+
+use float_desktop::ai_provider::{
+    AiChatRole, AiProvider, AiProviderKind, AiRequestRegistry, RealAiProvider, validate_endpoint,
+};
+use float_desktop::secrets::{RedactedSecret, SecretStore, SessionSecretStore};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+/// A helper mock server running on an ephemeral loopback port.
+struct MockServer {
+    port: u16,
+    _handle: thread::JoinHandle<()>,
+}
+
+impl MockServer {
+    fn start<F>(handler: F) -> Self
+    where
+        F: Fn(String) -> (String, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0; 8192];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let (status_line, body) = handler(request);
+                    let response = format!(
+                        "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        status_line,
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        Self {
+            port,
+            _handle: handle,
+        }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+#[tokio::test]
+async fn test_endpoint_validation() {
+    // Plain HTTP is only allowed for loopback
+    assert!(validate_endpoint("http://127.0.0.1:11434", false, false).is_ok());
+    assert!(validate_endpoint("http://localhost:1234", false, false).is_ok());
+    assert!(validate_endpoint("http://example.com/v1", false, false).is_err());
+
+    // Gemini requires HTTPS (except when loopback test bypass flag is true)
+    assert!(validate_endpoint("https://generativelanguage.googleapis.com", true, false).is_ok());
+    assert!(validate_endpoint("http://example.com/v1", true, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", true, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", true, true).is_ok());
+}
+
+#[tokio::test]
+async fn test_endpoint_userinfo_fragment_rejection() {
+    // Userinfo should be rejected
+    assert!(validate_endpoint("http://user:pass@127.0.0.1:8080", false, false).is_err());
+    // Fragment should be rejected
+    assert!(validate_endpoint("http://127.0.0.1:8080/v1#section", false, false).is_err());
+    // Invalid scheme should be rejected
+    assert!(validate_endpoint("ftp://127.0.0.1:8080", false, false).is_err());
+}
+
+#[tokio::test]
+async fn test_redaction_and_secrets() {
+    let secret = RedactedSecret("my-secret-key-123".to_string());
+    assert_eq!(format!("{:?}", secret), "[REDACTED]");
+    assert_eq!(format!("{}", secret), "[REDACTED]");
+    assert_eq!(secret.as_str(), "my-secret-key-123");
+
+    let err_msg = "Failed to connect: key my-secret-key-123 is invalid";
+    let sanitized = float_desktop::ai_provider::sanitize_error(err_msg, Some(&secret));
+    assert!(!sanitized.contains("my-secret-key-123"));
+    assert!(sanitized.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn test_session_secret_store() {
+    let store = SessionSecretStore::new();
+    assert!(store.read_secret("gemini").unwrap().is_none());
+
+    store.save_secret("gemini", "my-key").unwrap();
+    assert_eq!(store.read_secret("gemini").unwrap().unwrap(), "my-key");
+
+    store.delete_secret("gemini").unwrap();
+    assert!(store.read_secret("gemini").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_list_models_openai_success() {
+    let server = MockServer::start(|_req| {
+        let body = r#"{"data": [{"id": "llama3"}, {"id": "mistral"}]}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let provider = RealAiProvider;
+    let models = provider
+        .list_models(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "llama3");
+    assert_eq!(models[1].id, "mistral");
+}
+
+#[tokio::test]
+async fn test_list_models_gemini_success() {
+    let server = MockServer::start(|_req| {
+        let body = r#"{"models": [{"name": "models/gemini-1.5-flash", "displayName": "Flash"}]}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let secret = RedactedSecret("test-key".to_string());
+    let provider = RealAiProvider;
+    let models = provider
+        .list_models(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            Some(&secret),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gemini-1.5-flash");
+    assert_eq!(models[0].name, "Flash");
+}
+
+#[tokio::test]
+async fn test_chat_openai_with_tool_call() {
+    let server = MockServer::start(|_req| {
+        let body = r#"{
+            "choices": [
+                {
+                    "message": {
+                        "content": "Suggested plan details...",
+                        "tool_calls": [
+                            {
+                                "function": {
+                                    "name": "propose_commands",
+                                    "arguments": "{\"label\": \"AI adjust track volume\", \"commands\": []}"
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "llama3",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "make track 1 quieter".to_string(),
+            }],
+            None,
+            Some(serde_json::json!({})),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(res.text.contains("Suggested plan details"));
+    let batch = res.proposed_batch.unwrap();
+    assert_eq!(
+        batch.get("label").unwrap().as_str().unwrap(),
+        "AI adjust track volume"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_gemini_with_tool_call() {
+    let server = MockServer::start(|req| {
+        // Assert API key was sent via x-goog-api-key header and NOT query parameter
+        assert!(req.contains("x-goog-api-key: secret-key-789"));
+        assert!(!req.contains("?key="));
+
+        let body = r#"{
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": "Sure, creating plan..."
+                            },
+                            {
+                                "functionCall": {
+                                    "name": "propose_commands",
+                                    "args": {
+                                        "label": "Gemini adjustments",
+                                        "commands": []
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let secret = RedactedSecret("secret-key-789".to_string());
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-1.5-flash",
+            Some(&secret),
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "optimize mix".to_string(),
+            }],
+            None,
+            Some(serde_json::json!({})),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(res.text.contains("Sure, creating plan"));
+    let batch = res.proposed_batch.unwrap();
+    assert_eq!(
+        batch.get("label").unwrap().as_str().unwrap(),
+        "Gemini adjustments"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_malformed_json_and_missing_tool() {
+    let server = MockServer::start(|_req| {
+        // Safe no-proposal state: no functionCall / tool_calls block
+        let body = r#"{"choices": [{"message": {"content": "Hello, I cannot make adjustments right now."}}]}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            Some(serde_json::json!({})),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(res.proposed_batch.is_none());
+    assert_eq!(res.text, "Hello, I cannot make adjustments right now.");
+}
+
+#[tokio::test]
+async fn test_chat_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_secs(2));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}");
+        }
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &format!("http://127.0.0.1:{}", port),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_millis(100),
+            true,
+        )
+        .await;
+
+    assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn test_chat_429_error() {
+    let server = MockServer::start(|_req| {
+        (
+            "HTTP/1.1 429 Too Many Requests".to_string(),
+            "Rate limit exceeded".to_string(),
+        )
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+
+    assert!(res.is_err());
+    assert!(res.err().unwrap().contains("429"));
+}
+
+#[tokio::test]
+async fn test_chat_5xx_error() {
+    let server = MockServer::start(|_req| {
+        (
+            "HTTP/1.1 500 Internal Server Error".to_string(),
+            "Server error".to_string(),
+        )
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+
+    assert!(res.is_err());
+    assert!(res.err().unwrap().contains("500"));
+}
+
+#[tokio::test]
+async fn test_redirect_rejection() {
+    let server = MockServer::start(|_req| {
+        (
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/redirected".to_string(),
+            "".to_string(),
+        )
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+
+    // The client builder blocks redirects, so this should return an error
+    assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn test_cancellation_prevents_late_proposal() {
+    let registry = AiRequestRegistry::new();
+    let req_id = "req-cancellation-test".to_string();
+
+    let cancellation_token = registry.register(req_id.clone());
+
+    // Spawn a delayed response server
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_millis(500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+
+    let provider = RealAiProvider;
+    let endpoint = format!("http://127.0.0.1:{}", port);
+    let provider_fut = provider.chat(
+        &AiProviderKind::Ollama,
+        &endpoint,
+        "llama3",
+        None,
+        &[],
+        None,
+        None,
+        Duration::from_secs(5),
+        true,
+    );
+
+    // Cancel the request registry in another thread or before execution resolves
+    registry.cancel(&req_id);
+
+    let chat_res = tokio::select! {
+        res = provider_fut => {
+            registry.unregister(&req_id);
+            res
+        }
+        _ = cancellation_token.cancelled() => {
+            registry.unregister(&req_id);
+            Err("Cancelled".to_string())
+        }
+    };
+
+    assert!(chat_res.is_err());
+    assert_eq!(chat_res.err().unwrap(), "Cancelled");
+}

@@ -22,6 +22,15 @@ import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { resolveLanguage, useI18n } from "./i18n";
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "model";
+  content: string;
+  provider?: string;
+  scope?: string;
+  draftId?: string;
+}
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
@@ -941,6 +950,13 @@ export default function App() {
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiAnnouncement, setAiAnnouncement] = useState("");
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
+  const [pendingPromptForConsent, setPendingPromptForConsent] = useState<string | null>(null);
+  const [lastPrompt, setLastPrompt] = useState("");
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
@@ -1264,8 +1280,30 @@ export default function App() {
     setPlayingPreview(null);
   };
 
+  const [mcpUrl, setMcpUrl] = useState<string | null>(null);
+  const [mcpExecutablePath, setMcpExecutablePath] = useState<string | null>(null);
+  const [mcpProjectPath, setMcpProjectPath] = useState<string | null>(null);
+
   const refreshHttpGrants = useCallback(async () => {
     setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
+  }, []);
+
+  useEffect(() => {
+    const fetchMcpUrl = async () => {
+      try {
+        const info = await invoke<{
+          url: string | null;
+          executable_path: string | null;
+          project_path: string | null;
+        }>("mcp_endpoint_info");
+        setMcpUrl(info.url);
+        setMcpExecutablePath(info.executable_path);
+        setMcpProjectPath(info.project_path);
+      } catch (err) {
+        console.error("Failed to fetch MCP endpoint info:", err);
+      }
+    };
+    void fetchMcpUrl();
   }, []);
 
   // Re-sync coordinator: the backend revision is authoritative; this owns the
@@ -2108,33 +2146,143 @@ export default function App() {
     dispatch({ type: "event", event: { type: "drafts_changed", drafts } });
   };
 
-  const submitAiPrompt = async () => {
-    const prompt = aiPrompt.trim();
-    if (!prompt) return;
-    const createsTrack = !aiTargetTrack;
-    const targetTrack: TrackDetail = aiTargetTrack ?? {
-      track_id: crypto.randomUUID(), kind: "audio", name: t("aiDock.newTrackName"), gain_db: 0, pan: 0,
-      mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
-    };
-    const normalized = prompt.toLocaleLowerCase();
-    let control: AbstractControl = "presence";
-    if (/bright|明る|抜け|brillant|밝/.test(normalized)) control = "brightness";
-    else if (/wide|width|広|stereo|breit|넓/.test(normalized)) control = "width";
-    else if (/space|reverb|空間|響|raum|공간/.test(normalized)) control = "space";
-    const strength = /slight|少し|light|控え|leicht|조금/.test(normalized) ? 0.58 : 0.76;
-    const batch = buildAbstractTrackBatch(targetTrack, control, strength);
-    if (createsTrack) {
-      batch.commands.unshift({ kind: "add_track", payload: { id: targetTrack.track_id, kind: "audio", name: targetTrack.name } });
+  const handleCloudConsentAgree = async () => {
+    setShowCloudConsentWarning(false);
+    if (appSettings?.ai) {
+      const updated = { ...appSettings, ai: { ...appSettings.ai, cloud_consent: true } };
+      setAppSettings(updated);
+      await persistSettings(updated, false);
     }
-    batch.label = prompt;
-    const ok = await run(async () => {
-      await invoke("propose_ai_batch", { batch });
-      await refreshDraftProjection();
-    }, false);
-    if (ok) {
-      setAiAnnouncement(t("aiDock.planReady", { target: targetTrack.name }));
-      setAiPrompt("");
-      setContextTab("partner");
+    if (pendingPromptForConsent) {
+      void submitAiPrompt(pendingPromptForConsent);
+      setPendingPromptForConsent(null);
+    }
+  };
+
+  const cancelActiveAiRequest = async () => {
+    if (activeRequestId) {
+      try {
+        await invoke("cancel_ai_request", { requestId: activeRequestId });
+      } catch (err) {
+        console.error("Failed to cancel active AI request:", err);
+      }
+    }
+    setAiGenerating(false);
+    setActiveRequestId(null);
+  };
+
+  const submitAiPrompt = async (overridePrompt?: string) => {
+    const prompt = (overridePrompt ?? aiPrompt).trim();
+    if (!prompt) return;
+
+    if (!appSettings?.ai?.provider) {
+      setAiError("AI Provider is not configured. Please open settings to configure it.");
+      return;
+    }
+
+    const provider = appSettings.ai.provider;
+    const endpoint = appSettings.ai.endpoint;
+    const model = appSettings.ai.model;
+    const timeoutSeconds = appSettings.ai.timeout_seconds;
+    const consent = appSettings.ai.cloud_consent;
+
+    if (!model || model.trim() === "") {
+      setAiError("Model ID must be provided. Please select or enter a model ID in settings.");
+      return;
+    }
+
+    // Check cloud consent for Gemini
+    if (provider === "gemini" && !consent) {
+      setPendingPromptForConsent(prompt);
+      setShowCloudConsentWarning(true);
+      return;
+    }
+
+    // Determine target scope string for frontend logs
+    const scopeStr = selectedClip
+      ? `Clip: ${selectedClip.clip.clip_id.slice(0, 8)}`
+      : aiTargetTrack
+      ? `Track: ${aiTargetTrack.name}`
+      : "Project";
+
+    const userMsgId = crypto.randomUUID();
+    const newUserMsg: ChatMessage = {
+      id: userMsgId,
+      role: "user",
+      content: prompt,
+      provider,
+      scope: scopeStr,
+    };
+
+    const nextMessages = [...chatMessages, newUserMsg];
+    setChatMessages(nextMessages);
+    setAiPrompt("");
+    setLastPrompt(prompt);
+    setAiGenerating(true);
+    setAiError(null);
+
+    const reqId = crypto.randomUUID();
+    setActiveRequestId(reqId);
+
+    try {
+      const apiMessages = nextMessages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+      const systemInstruction = `Please explain your mixing decisions, and then propose commands using the propose_commands tool.`;
+
+      interface ChatAiResult {
+        response: { text: string; proposed_batch: any };
+        draft_id?: string;
+        base_revision?: number;
+      }
+
+      const res = await invoke<ChatAiResult>("chat_ai", {
+        requestId: reqId,
+        provider,
+        endpoint,
+        model,
+        messages: apiMessages,
+        systemInstruction,
+        timeoutSeconds,
+        scopeTrackId: aiTargetTrack?.track_id || null,
+        scopeClipId: selectedClip?.clip?.clip_id || null,
+      });
+
+      const modelMsg: ChatMessage = {
+        id: crypto.randomUUID(),
+        role: "model",
+        content: res.response.text,
+        provider,
+        scope: scopeStr,
+        draftId: res.draft_id,
+      };
+
+      setChatMessages((prev) => [...prev, modelMsg]);
+      if (res.draft_id) {
+        await refreshDraftProjection();
+      }
+    } catch (err) {
+      const errStr = String(err);
+      let userFriendlyError = "An unexpected error occurred.";
+      if (errStr.includes("timeout") || errStr.includes("timed out")) {
+        userFriendlyError = "Request timed out. Please check your provider connectivity or increase timeout.";
+      } else if (errStr.includes("429")) {
+        userFriendlyError = "Rate limit exceeded (429). Please wait a moment and try again.";
+      } else if (errStr.includes("500") || errStr.includes("503") || errStr.includes("HTTP error: status 5")) {
+        userFriendlyError = "Provider server error (5xx). Please verify the server is running correctly.";
+      } else if (errStr.includes("invalid batch schema")) {
+        userFriendlyError = "The AI proposed changes but they failed schema validation.";
+      } else if (errStr.includes("cancelled")) {
+        userFriendlyError = "Request cancelled.";
+      } else {
+        userFriendlyError = `AI request failed: ${errStr.substring(0, 120)}`;
+      }
+      setAiError(userFriendlyError);
+    } finally {
+      setAiGenerating(false);
+      setActiveRequestId(null);
     }
   };
 
@@ -3287,7 +3435,64 @@ export default function App() {
         {contextTab === "partner" && <section id="context-panel-partner" role="tabpanel">
           <div className="section-heading">
             <div>
-              <h2>AI Proposals</h2>
+              <h2>{t("partner.title")}</h2>
+              <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || "no model"})` : t("partner.notConfigured")}</span>
+            </div>
+            <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => setShowSettings(true)}>
+              {t("partner.settings")}
+            </button>
+          </div>
+
+          {!appSettings?.ai?.provider ? (
+            <div className="ai-not-configured">
+              <p>{t("partner.notConfigured")}</p>
+              <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
+            </div>
+          ) : (
+            <>
+              {chatMessages.length === 0 ? (
+                <div style={{ padding: "16px", textAlign: "center", color: "#888", fontSize: "13px" }}>
+                  {t("partner.noHistory")}
+                </div>
+              ) : (
+                <div className="chat-messages-list">
+                  {chatMessages.map((msg) => (
+                    <div key={msg.id} className={`chat-message role-${msg.role}`}>
+                      <div className="chat-message-meta">
+                        <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
+                        <span>{msg.provider} · {msg.scope}</span>
+                      </div>
+                      <div className="chat-message-text">{msg.content}</div>
+                      {msg.draftId && (
+                        <div className="chat-message-draft">
+                          <span>{t("partner.draftGenerated")}</span>
+                          <code>{msg.draftId.slice(0, 8)}</code>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {aiGenerating && (
+                <div className="ai-status-container">
+                  <span className="ai-status-text">{t("partner.generating")}</span>
+                  <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={cancelActiveAiRequest}>{t("partner.cancel")}</button>
+                </div>
+              )}
+
+              {aiError && (
+                <div className="ai-error-container">
+                  <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}</span>
+                  <button className="secondary" style={{ alignSelf: "flex-end", padding: "2px 8px", fontSize: "11px" }} onClick={() => void submitAiPrompt(lastPrompt)}>{t("partner.btnRetry")}</button>
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="section-heading" style={{ marginTop: "16px" }}>
+            <div>
+              <h2>AI Proposals / Drafts</h2>
               <span>{t("partner.pending", { count: pendingDrafts.length })}</span>
             </div>
           </div>
@@ -3581,14 +3786,14 @@ export default function App() {
         {contextTab === "analysis" && <section className="http-grants">
           <div className="section-heading">
             <div>
-              <h2>Local HTTP Access</h2>
+              <h2>External MCP Server</h2>
               <span>{t("http.grantsCount", { count: httpGrants.length })}</span>
             </div>
             <button
               onClick={() =>
                 void run(async () => {
                   const approved = await invoke<ApprovedHttpGrant>("approve_http_grant", {
-                    label: "Local MCP client",
+                    label: "External MCP client",
                   });
                   setNewHttpToken(approved.token);
                   await refreshHttpGrants();
@@ -3598,12 +3803,79 @@ export default function App() {
               {t("http.btnApprove")}
             </button>
           </div>
+
+          <div style={{ margin: "10px 0", fontSize: "13px", padding: "8px 12px", backgroundColor: "#2d3748", borderRadius: "4px" }}>
+            <strong>Bound Endpoint:</strong> <code style={{ fontSize: "11px" }}>{mcpUrl ?? "Not bound"}</code>
+          </div>
+
           {newHttpToken && (
-            <div className="notice">
+            <div className="notice" style={{ marginBottom: "16px" }}>
               <strong>{t("http.newTokenTitle")}</strong>
-              <code>{newHttpToken}</code>
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "6px" }}>
+                <code style={{ flex: 1, wordBreak: "break-all", fontSize: "11px" }}>{newHttpToken}</code>
+                <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => navigator.clipboard.writeText(newHttpToken)}>Copy</button>
+              </div>
             </div>
           )}
+
+          {mcpUrl && (
+            <div style={{ margin: "16px 0", fontSize: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div>
+                <strong style={{ display: "block", marginBottom: "4px" }}>HTTP MCP Lifecycle Sequence (Initialize):</strong>
+                <div style={{ position: "relative" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                    {`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curl-test","version":"1.0"}},"id":1}'`}
+                  </pre>
+                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"curl-test","version":"1.0"}},"id":1}'`)}>Copy</button>
+                </div>
+              </div>
+
+              <div>
+                <strong style={{ display: "block", marginBottom: "4px" }}>HTTP MCP Lifecycle Sequence (List Tools):</strong>
+                <div style={{ position: "relative" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                    {`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"tools/list","params":{},"id":2}'`}
+                  </pre>
+                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"tools/list","params":{},"id":2}'`)}>Copy</button>
+                </div>
+              </div>
+
+              <div>
+                <strong style={{ display: "block", marginBottom: "4px" }}>HTTP MCP Lifecycle Sequence (Call get_project_overview):</strong>
+                <div style={{ position: "relative" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                    {`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_project_overview","arguments":{}},"id":3}'`}
+                  </pre>
+                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(`curl -X POST ${mcpUrl} \\\n  -H "Authorization: Bearer ${newHttpToken ?? "YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"get_project_overview","arguments":{}},"id":3}'`)}>Copy</button>
+                </div>
+              </div>
+
+              <div>
+                <strong style={{ display: "block", marginBottom: "4px" }}>Claude Desktop stdio config (config.json):</strong>
+                <div style={{ position: "relative" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap" }}>
+                    {JSON.stringify({
+                      mcpServers: {
+                        "float-daw": {
+                          command: mcpExecutablePath || "float-desktop",
+                          args: ["--mcp-stdio", "--project", mcpProjectPath || "/path/to/project"]
+                        }
+                      }
+                    }, null, 2)}
+                  </pre>
+                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(JSON.stringify({
+                    mcpServers: {
+                      "float-daw": {
+                        command: mcpExecutablePath || "float-desktop",
+                        args: ["--mcp-stdio", "--project", mcpProjectPath || "/path/to/project"]
+                      }
+                    }
+                  }, null, 2))}>Copy</button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="grant-list">
             {httpGrants.map((grant) => (
               <div key={grant.id}>
@@ -3838,6 +4110,13 @@ export default function App() {
           onApplyAudio={() => {
             if (appSettings) void persistSettings(appSettings, true);
           }}
+          onChangeAi={(ai) => {
+            setAppSettings((prev) => {
+              const updated = prev ? { ...prev, ai } : prev;
+              if (updated) void persistSettings(updated, false);
+              return updated;
+            });
+          }}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -3895,6 +4174,20 @@ export default function App() {
             </div>
             <div className="modal-actions" style={{ justifyContent: "flex-end" }}>
               <button onClick={() => setShowShortcutsHelp(false)}>{t("shortcuts.close")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showCloudConsentWarning && (
+        <div className="export-dialog-backdrop" style={{ zIndex: 9999 }} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
+          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "450px" }}>
+            <h3>Cloud API Context Consent</h3>
+            <p style={{ margin: "12px 0", fontSize: "13px", lineHeight: "1.4" }}>
+              Sending requests to Gemini requires transmitting DAW track information (metadata like names, numbers of tracks, clips) to Google cloud servers. No audio raw bytes or files will be sent.
+            </p>
+            <div className="export-actions" style={{ display: "flex", gap: "12px", justifyContent: "flex-end", marginTop: "16px" }}>
+              <button className="btn-cancel" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>Cancel</button>
+              <button className="btn-confirm" onClick={handleCloudConsentAgree}>Agree & Send</button>
             </div>
           </div>
         </div>

@@ -294,3 +294,43 @@ commands.allow = ["frontend_log"]
 identifier = "allow-report-ui-health"
 description = "TEST ONLY: allows the frontend to persist its last-known UI-health snapshot to .floatdaw/ui-health.json."
 commands.allow = ["report_ui_health"]
+
+[[permission]]
+identifier = "allow-save-ai-secret"
+description = "Allows saving the AI provider credentials to the secure store."
+commands.allow = ["save_ai_secret"]
+
+[[permission]]
+identifier = "allow-delete-ai-secret"
+description = "Allows deleting the AI provider credentials from the secure store."
+commands.allow = ["delete_ai_secret"]
+
+[[permission]]
+identifier = "allow-has-ai-secret"
+description = "Allows checking if an AI provider credential exists."
+commands.allow = ["has_ai_secret"]
+
+[[permission]]
+identifier = "allow-list-ai-models"
+description = "Allows listing the models available from the configured AI provider."
+commands.allow = ["list_ai_models"]
+
+[[permission]]
+identifier = "allow-chat-ai"
+description = "Allows chatting with the configured AI provider."
+commands.allow = ["chat_ai"]
+
+[[permission]]
+identifier = "allow-test-ai-provider"
+description = "Allows testing the connectivity to the configured AI provider."
+commands.allow = ["test_ai_provider"]
+
+[[permission]]
+identifier = "allow-mcp-endpoint-info"
+description = "Allows reading the external MCP server configuration and paths."
+commands.allow = ["mcp_endpoint_info"]
+
+[[permission]]
+identifier = "allow-cancel-ai-request"
+description = "Allows cancelling an active AI partner request."
+commands.allow = ["cancel_ai_request"]

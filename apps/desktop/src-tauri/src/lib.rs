@@ -5,9 +5,13 @@
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
+/// AI provider clients and types.
+pub mod ai_provider;
 mod commands;
 mod facade;
 mod runtime;
+/// Secure storage for credentials and API keys.
+pub mod secrets;
 /// Application settings management.
 pub mod settings;
 mod webview_tuning;
@@ -285,6 +289,51 @@ enum DesktopEvent {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut args = std::env::args().skip(1);
+    let mut mcp_stdio = false;
+    let mut project = None;
+    let permission = float_core::PermissionLevel::ProposeOnly;
+    let mut no_audio = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mcp-stdio" => mcp_stdio = true,
+            "--project" => {
+                if let Some(p) = args.next() {
+                    project = Some(std::path::PathBuf::from(p));
+                }
+            }
+            "--permission" => {
+                if args.next().is_some() {
+                    eprintln!(
+                        "Warning: --permission option is ignored when running float-desktop --mcp-stdio. It is forced to propose-only."
+                    );
+                }
+            }
+            "--no-audio" => no_audio = true,
+            _ => {}
+        }
+    }
+
+    if mcp_stdio {
+        if let Some(proj_path) = project {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            if let Err(error) = rt.block_on(float_tools::run_mcp_stdio_server(
+                proj_path, permission, no_audio,
+            )) {
+                eprintln!("float-desktop mcp error: {error}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        } else {
+            eprintln!("--project PATH is required when running with --mcp-stdio");
+            std::process::exit(1);
+        }
+    }
+
     let launch_document = Arc::new(LaunchDocument::default());
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
@@ -578,6 +627,14 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::add_loop_folder,
         commands::remove_loop_folder,
         commands::output_devices,
+        commands::save_ai_secret,
+        commands::delete_ai_secret,
+        commands::has_ai_secret,
+        commands::list_ai_models,
+        commands::chat_ai,
+        commands::test_ai_provider,
+        commands::mcp_endpoint_info,
+        commands::cancel_ai_request,
     ]
 }
 
@@ -644,6 +701,14 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::ui_health_enabled,
         commands::frontend_log,
         commands::report_ui_health,
+        commands::save_ai_secret,
+        commands::delete_ai_secret,
+        commands::has_ai_secret,
+        commands::list_ai_models,
+        commands::chat_ai,
+        commands::test_ai_provider,
+        commands::mcp_endpoint_info,
+        commands::cancel_ai_request,
     ]
 }
 
@@ -784,6 +849,11 @@ fn initialize_desktop_runtime(
     };
 
     app.manage(runtime);
+    let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
+        std::sync::Arc::new(crate::ai_provider::RealAiProvider);
+    app.manage(provider);
+    app.manage(crate::ai_provider::AiRequestRegistry::new());
+    app.manage(crate::secrets::AiSecretManager::new());
     spawn_autosave_timer(facade.clone());
     spawn_event_pump(app.clone(), facade);
     if let Some(window) = app.get_webview_window("main") {
