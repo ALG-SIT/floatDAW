@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Command, Project, StructuredDiff};
+use crate::{ActionId, ActionSource, Command, Project, ProjectRevision, StructuredDiff};
 
 /// v3 §3.4: stable monotonic identifier for one in-memory history entry.
 #[derive(
@@ -116,6 +116,11 @@ pub struct HistoryEntry {
     undo_strategy: UndoStrategy,
     timestamp: Timestamp,
     lineage: Option<LineageSummary>,
+    source: ActionSource,
+    action_id: ActionId,
+    undo_label: String,
+    base_revision: ProjectRevision,
+    resulting_revision: ProjectRevision,
 }
 
 impl HistoryEntry {
@@ -130,6 +135,11 @@ impl HistoryEntry {
         undo_strategy: UndoStrategy,
         timestamp: Timestamp,
         lineage: Option<LineageSummary>,
+        source: ActionSource,
+        action_id: ActionId,
+        undo_label: String,
+        base_revision: ProjectRevision,
+        resulting_revision: ProjectRevision,
     ) -> Self {
         Self {
             id,
@@ -140,6 +150,11 @@ impl HistoryEntry {
             undo_strategy,
             timestamp,
             lineage,
+            source,
+            action_id,
+            undo_label,
+            base_revision,
+            resulting_revision,
         }
     }
 
@@ -181,5 +196,30 @@ impl HistoryEntry {
     /// Returns the refinement lineage summary, if present.
     pub const fn lineage(&self) -> Option<&LineageSummary> {
         self.lineage.as_ref()
+    }
+
+    /// Returns the concrete entry point that requested this transaction.
+    pub const fn source(&self) -> ActionSource {
+        self.source
+    }
+
+    /// Returns the stable registry or composite action identifier.
+    pub const fn action_id(&self) -> &ActionId {
+        &self.action_id
+    }
+
+    /// Returns the concrete label shown by Undo.
+    pub fn undo_label(&self) -> &str {
+        &self.undo_label
+    }
+
+    /// Returns the revision snapshot that the transaction validated against.
+    pub const fn base_revision(&self) -> ProjectRevision {
+        self.base_revision
+    }
+
+    /// Returns the revision snapshot produced by the transaction.
+    pub const fn resulting_revision(&self) -> ProjectRevision {
+        self.resulting_revision
     }
 }

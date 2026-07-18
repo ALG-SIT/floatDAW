@@ -186,6 +186,11 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::query_master_spectrum,
         commands::transport_control,
         commands::list_drafts,
+        commands::list_action_registry,
+        commands::edit_draft_plan,
+        commands::propose_ai_batch,
+        commands::retry_draft,
+        commands::cancel_draft,
         commands::semantic_summary,
         commands::render_preview,
         commands::compare_preview,
@@ -210,6 +215,9 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::stop_recording,
         commands::get_app_settings,
         commands::set_app_settings,
+        commands::list_loop_library,
+        commands::add_loop_folder,
+        commands::remove_loop_folder,
         commands::output_devices,
     ]
 }
@@ -240,6 +248,11 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::query_master_spectrum,
         commands::transport_control,
         commands::list_drafts,
+        commands::list_action_registry,
+        commands::edit_draft_plan,
+        commands::propose_ai_batch,
+        commands::retry_draft,
+        commands::cancel_draft,
         commands::semantic_summary,
         commands::render_preview,
         commands::compare_preview,
@@ -264,6 +277,9 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::stop_recording,
         commands::get_app_settings,
         commands::set_app_settings,
+        commands::list_loop_library,
+        commands::add_loop_folder,
+        commands::remove_loop_folder,
         commands::output_devices,
         commands::ui_health_enabled,
         commands::frontend_log,
@@ -347,7 +363,8 @@ fn initialize_desktop_runtime(
             float_core::PermissionLevel::ExecuteSafe,
             None,
             drafts.clone(),
-        );
+        )
+        .with_action_source(float_core::ActionSource::Ai);
         if let (Ok(worker), Ok(model)) = (
             std::env::var("FLOAT_ML_WORKER"),
             std::env::var("FLOAT_EMBEDDING_MODEL"),

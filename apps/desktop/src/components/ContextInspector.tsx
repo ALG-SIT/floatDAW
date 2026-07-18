@@ -1,0 +1,509 @@
+import { useEffect, useState } from "react";
+import { useI18n } from "../i18n";
+import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
+
+// ---- helper ----------------------------------------------------------------
+
+/** Convert a sample offset to a coarse mm:ss.s string for display */
+function formatSampleTime(samples: number, sampleRate: number): string {
+  if (sampleRate <= 0) return `${samples} smp`;
+  const totalSec = samples / sampleRate;
+  const min = Math.floor(totalSec / 60);
+  const sec = (totalSec % 60).toFixed(1).padStart(4, "0");
+  return `${min}:${sec}`;
+}
+
+/** Clamp gain_db to a display-friendly range */
+function formatGainDb(db: number): string {
+  if (!Number.isFinite(db)) return "—";
+  return `${db >= 0 ? "+" : ""}${db.toFixed(1)} dB`;
+}
+
+// ---- sub-panels ------------------------------------------------------------
+
+interface NoSelectionPanelProps {
+  onClickOutline: () => void;
+}
+
+function NoSelectionPanel({ onClickOutline }: NoSelectionPanelProps) {
+  const { t } = useI18n();
+  return (
+    <section
+      className="ci-panel ci-no-selection"
+      data-testid="ci-no-selection"
+    >
+      <span className="ci-empty-glyph" aria-hidden="true">◎</span>
+      <h3 className="ci-empty-heading">
+        {t("contextInspector.noSelection.heading")}
+      </h3>
+      <p className="ci-empty-detail">
+        {t("contextInspector.noSelection.detail")}
+      </p>
+      {/* Nudge toward the history tab as a useful secondary action */}
+      <button className="ci-link-btn" onClick={onClickOutline}>
+        {t("inspector.askPartner")}
+      </button>
+    </section>
+  );
+}
+
+interface TrackPanelProps {
+  track: TrackDetail;
+  sampleRate: number;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+  onShowDeviceChain: () => void;
+  terminologyMode: "friendly" | "technical";
+}
+
+function TrackPanel({
+  track,
+  sampleRate,
+  busy,
+  onApplyBatch,
+  onShowDeviceChain,
+  terminologyMode,
+}: TrackPanelProps) {
+  const { t } = useI18n();
+  const effectsLabel =
+    track.effects.length === 0
+      ? t("contextInspector.track.noEffects")
+      : t("contextInspector.track.effectsCount", {
+          count: track.effects.length,
+        });
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [abstractValues, setAbstractValues] = useState(() => abstractValuesForTrack(track));
+  useEffect(() => setAbstractValues(abstractValuesForTrack(track)), [track]);
+
+  const commitAbstract = (control: AbstractControl) => {
+    onApplyBatch(buildAbstractTrackBatch(track, control, abstractValues[control]));
+  };
+
+  const handleMuteToggle = () => {
+    onApplyBatch({
+      label: t("contextInspector.track.toggleMuteCommand", { name: track.name }),
+      commands: [
+        {
+          kind: "set_track_param",
+          payload: {
+            track: track.track_id,
+            value: { type: "mute", value: !track.mute },
+          },
+        },
+      ],
+    });
+  };
+
+  const handleSoloToggle = () => {
+    onApplyBatch({
+      label: t("contextInspector.track.toggleSoloCommand", { name: track.name }),
+      commands: [
+        {
+          kind: "set_track_param",
+          payload: {
+            track: track.track_id,
+            value: { type: "solo", value: !track.solo },
+          },
+        },
+      ],
+    });
+  };
+
+  const totalClipCount = track.clips.length;
+  const allClipsUseSamples = track.clips.every(
+    (candidate) => candidate.extent.type === "samples",
+  );
+  const totalDuration = track.clips.reduce(
+    (sum, candidate) => sum + candidate.extent.len,
+    0,
+  );
+
+  return (
+    <section
+      className="ci-panel ci-track-panel"
+      data-testid="ci-track-panel"
+    >
+      {/* Track identity */}
+      <header className="ci-track-header">
+        <span className="ci-track-kind" aria-label={track.kind}>
+          {track.kind.toUpperCase()}
+        </span>
+        <h3 className="ci-track-name">{track.name}</h3>
+      </header>
+
+      {/* Mixer snapshot — read-only; editable from bottom dock / mixer */}
+      <dl className="ci-props">
+        <dt>{t("contextInspector.track.volumeLabel")}</dt>
+        <dd data-testid="ci-track-volume">{formatGainDb(track.gain_db)}</dd>
+
+        <dt>{t("contextInspector.track.panLabel")}</dt>
+        <dd data-testid="ci-track-pan">
+          {track.pan === 0
+            ? "C"
+            : track.pan > 0
+            ? `R ${Math.round(Math.abs(track.pan) * 100)}`
+            : `L ${Math.round(Math.abs(track.pan) * 100)}`}
+        </dd>
+      </dl>
+
+      {/* Quick action buttons */}
+      <div className="ci-actions">
+        <button
+          className={`ci-toggle-btn${track.mute ? " active" : ""}`}
+          disabled={busy}
+          onClick={handleMuteToggle}
+          aria-pressed={track.mute}
+          data-testid="ci-track-mute"
+        >
+          {t("contextInspector.track.muteLabel")}
+        </button>
+        <button
+          className={`ci-toggle-btn${track.solo ? " active" : ""}`}
+          disabled={busy}
+          onClick={handleSoloToggle}
+          aria-pressed={track.solo}
+          data-testid="ci-track-solo"
+        >
+          {t("contextInspector.track.soloLabel")}
+        </button>
+      </div>
+
+      {/* Stats row */}
+      <dl className="ci-props ci-props-secondary">
+        <dt>{t("contextInspector.track.clipCount")}</dt>
+        <dd>{totalClipCount}</dd>
+        <dt>{t("contextInspector.track.totalDuration")}</dt>
+        <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
+      </dl>
+
+      <div className="ci-abstract-controls" aria-label="Sound character">
+        <div className="ci-mode-row" role="tablist" aria-label="Inspector detail level">
+          <button role="tab" aria-selected={!detailOpen} className={!detailOpen ? "active" : ""} onClick={() => setDetailOpen(false)}>Basic</button>
+          <button role="tab" aria-selected={detailOpen} className={detailOpen ? "active" : ""} onClick={() => setDetailOpen(true)}>Detail</button>
+        </div>
+        {!detailOpen ? ((["presence", "brightness", "width", "space"] as const).map((control) => (
+          <label className="ci-abstract-slider" key={control}>
+            <span>{abstractControlLabel(control, terminologyMode)}</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={abstractValues[control]}
+              disabled={busy}
+              aria-valuetext={`${Math.round(abstractValues[control] * 100)} percent`}
+              onChange={(event) => setAbstractValues((current) => ({ ...current, [control]: Number(event.target.value) }))}
+              onPointerUp={() => commitAbstract(control)}
+              onKeyUp={(event) => {
+                if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) commitAbstract(control);
+              }}
+            />
+            <output>{Math.round(abstractValues[control] * 100)}%</output>
+          </label>
+        ))) : (
+          <div className="ci-technical-map">
+            <p><strong>Presence</strong><span>EQ mid gain + Compressor threshold</span></p>
+            <p><strong>Brightness</strong><span>EQ high gain</span></p>
+            <p><strong>Width</strong><span>Reverb width</span></p>
+            <p><strong>Space</strong><span>Reverb room size + mix</span></p>
+            <button className="ci-link-btn" onClick={onShowDeviceChain}>{t("contextInspector.track.showDetail")}</button>
+          </div>
+        )}
+      </div>
+
+      {/* Effects summary with navigation shortcut */}
+      <div className="ci-row-link" role="group">
+        <span className="ci-effects-count">{effectsLabel}</span>
+        <button
+          className="ci-link-btn"
+          onClick={onShowDeviceChain}
+          disabled={busy}
+        >
+          {t("contextInspector.track.showDetail")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+interface ClipPanelProps {
+  track: TrackDetail;
+  clip: ClipDetail;
+  sampleRate: number;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+  onShowClipDetail: () => void;
+}
+
+function ClipPanel({
+  track,
+  clip,
+  sampleRate,
+  busy,
+  onApplyBatch,
+  onShowClipDetail,
+}: ClipPanelProps) {
+  const { t } = useI18n();
+
+  const startSamples =
+    clip.placement.type === "absolute"
+      ? clip.placement.start
+      : clip.placement.start; // musical ticks — show raw for now
+
+  const durationSamples = clip.extent.len ?? 0;
+
+  const clipKind = clip.content.type === "audio" ? "Audio" : "MIDI";
+
+  const handleMuteToggle = () => {
+    onApplyBatch({
+      label: t("contextInspector.clip.toggleMuteCommand", { name: track.name }),
+      commands: [
+        {
+          kind: "set_clip_muted",
+          payload: { clip_id: clip.clip_id, muted: !clip.muted },
+        },
+      ],
+    });
+  };
+
+  return (
+    <section
+      className="ci-panel ci-clip-panel"
+      data-testid="ci-clip-panel"
+    >
+      {/* Clip identity */}
+      <header className="ci-track-header">
+        <span className="ci-track-kind" aria-label={clipKind}>
+          {clipKind}
+        </span>
+        <h3 className="ci-track-name">{track.name}</h3>
+      </header>
+
+      {/* Clip metrics */}
+      <dl className="ci-props">
+        <dt>{t("contextInspector.clip.gainLabel")}</dt>
+        <dd data-testid="ci-clip-gain">{formatGainDb(clip.gain_db)}</dd>
+
+        <dt>{t("contextInspector.clip.startLabel")}</dt>
+        <dd data-testid="ci-clip-start">
+          {clip.placement.type === "absolute"
+            ? formatSampleTime(startSamples, sampleRate)
+            : t("contextInspector.clip.ticks", {
+                ticks: startSamples,
+              })}
+        </dd>
+
+        <dt>{t("contextInspector.clip.durationLabel")}</dt>
+        <dd data-testid="ci-clip-duration">
+          {clip.extent.type === "samples"
+            ? formatSampleTime(durationSamples, sampleRate)
+            : t("contextInspector.clip.ticks", {
+                ticks: durationSamples,
+              })}
+        </dd>
+      </dl>
+
+      {/* Mute toggle */}
+      {clip.content.type === "audio" && (
+        <div className="ci-actions">
+          <button
+            className={`ci-toggle-btn${clip.muted ? " active" : ""}`}
+            disabled={busy}
+            onClick={handleMuteToggle}
+            aria-pressed={!!clip.muted}
+            data-testid="ci-clip-mute"
+          >
+            {t("contextInspector.track.muteLabel")}
+          </button>
+        </div>
+      )}
+
+      {/* Deep-link to the clip tab */}
+      <div className="ci-row-link" role="group">
+        <span className="ci-effects-count">
+          {clip.clip_id.slice(0, 8)}
+        </span>
+        <button
+          className="ci-link-btn"
+          onClick={onShowClipDetail}
+          disabled={busy}
+        >
+          {t("contextInspector.clip.showDetail")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+// ---- public component ------------------------------------------------------
+
+export interface ContextInspectorSelection {
+  kind: "none";
+}
+export interface TrackSelection {
+  kind: "track";
+  track: TrackDetail;
+}
+export interface ClipSelection {
+  kind: "clip";
+  track: TrackDetail;
+  clip: ClipDetail;
+}
+export type InspectorSelection =
+  | ContextInspectorSelection
+  | TrackSelection
+  | ClipSelection;
+
+export interface ContextInspectorProps {
+  selection: InspectorSelection;
+  sampleRate: number;
+  busy: boolean;
+  onApplyBatch: (batch: Batch) => void;
+  /** Navigate to the partner (AI) context tab */
+  onOpenPartner: () => void;
+  /** Navigate to the device-chain bottom tab */
+  onShowDeviceChain: () => void;
+  /** Navigate to the clip inspector bottom tab */
+  onShowClipDetail: () => void;
+  /** Result-oriented or DAW-technical labels over the same controls. */
+  terminologyMode?: "friendly" | "technical";
+}
+
+/**
+ * Right-panel inspector that renders three states:
+ *  - `"none"` – nothing selected
+ *  - `"track"` – a track is selected
+ *  - `"clip"` – a clip (and its parent track) is selected
+ *
+ * Uses ONLY existing applyBatch / facade command paths.
+ */
+export function ContextInspector({
+  selection,
+  sampleRate,
+  busy,
+  onApplyBatch,
+  onOpenPartner,
+  onShowDeviceChain,
+  onShowClipDetail,
+  terminologyMode = "friendly",
+}: ContextInspectorProps) {
+  if (selection.kind === "clip") {
+    return (
+      <ClipPanel
+        track={selection.track}
+        clip={selection.clip}
+        sampleRate={sampleRate}
+        busy={busy}
+        onApplyBatch={onApplyBatch}
+        onShowClipDetail={onShowClipDetail}
+      />
+    );
+  }
+
+  if (selection.kind === "track") {
+    return (
+      <TrackPanel
+        track={selection.track}
+        sampleRate={sampleRate}
+        busy={busy}
+        onApplyBatch={onApplyBatch}
+        onShowDeviceChain={onShowDeviceChain}
+        terminologyMode={terminologyMode}
+      />
+    );
+  }
+
+  return <NoSelectionPanel onClickOutline={onOpenPartner} />;
+}
+
+export type AbstractControl = "presence" | "brightness" | "width" | "space";
+
+export function abstractControlLabel(
+  control: AbstractControl,
+  terminologyMode: "friendly" | "technical",
+): string {
+  const friendly: Record<AbstractControl, string> = {
+    presence: "Bring forward",
+    brightness: "Brightness",
+    width: "Width",
+    space: "Space",
+  };
+  const technical: Record<AbstractControl, string> = {
+    presence: "EQ mid + Compressor",
+    brightness: "EQ high gain",
+    width: "Reverb width",
+    space: "Reverb room + mix",
+  };
+  return (terminologyMode === "technical" ? technical : friendly)[control];
+}
+
+function abstractValuesForTrack(track: TrackDetail): Record<AbstractControl, number> {
+  const eq = track.effects.find((effect) => effect.plugin_id.id === "float.eq");
+  const reverb = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
+  const clamp = (value: number) => Math.max(0, Math.min(1, value));
+  return {
+    presence: clamp(((eq?.params.mid_gain_db ?? 0) + 4) / 8),
+    brightness: clamp(((eq?.params.high_gain_db ?? 0) + 6) / 12),
+    width: clamp(reverb?.params.width ?? 0.5),
+    space: clamp(reverb?.params.room_size ?? 0.35),
+  };
+}
+
+/** Maps beginner-facing controls to ordinary, persisted effect commands. */
+export function buildAbstractTrackBatch(
+  track: TrackDetail,
+  control: AbstractControl,
+  rawValue: number,
+): Batch {
+  const value = Math.max(0, Math.min(1, rawValue));
+  const commands: Command[] = [];
+  const newEffects = new Map<string, string>();
+  const ensureEffect = (pluginId: "float.eq" | "float.comp" | "float.reverb") => {
+    const current = track.effects.find((effect) => effect.plugin_id.id === pluginId);
+    if (current) return current.id;
+    const pending = newEffects.get(pluginId);
+    if (pending) return pending;
+    const instance = crypto.randomUUID();
+    newEffects.set(pluginId, instance);
+    commands.push({
+      kind: "insert_effect",
+      payload: {
+        track: track.track_id,
+        instance,
+        plugin_id: `builtin:${pluginId}`,
+        at: track.effects.length + newEffects.size - 1,
+      },
+    });
+    return instance;
+  };
+  const setParam = (instance: string, param_id: string, parameterValue: number) => commands.push({
+    kind: "set_effect_param",
+    payload: { instance, param_id, value: parameterValue },
+  });
+
+  if (control === "brightness") {
+    setParam(ensureEffect("float.eq"), "high_gain_db", -6 + value * 12);
+  } else if (control === "presence") {
+    const eq = ensureEffect("float.eq");
+    const compressor = ensureEffect("float.comp");
+    setParam(eq, "mid_gain_db", -4 + value * 8);
+    setParam(eq, "mid_frequency_hz", 2800);
+    setParam(compressor, "threshold_db", -8 - value * 20);
+    setParam(compressor, "ratio", 1 + value * 3);
+  } else if (control === "width") {
+    const reverb = ensureEffect("float.reverb");
+    setParam(reverb, "width", value);
+    if (!track.effects.some((effect) => effect.plugin_id.id === "float.reverb")) {
+      setParam(reverb, "mix", 0.12);
+    }
+  } else {
+    const reverb = ensureEffect("float.reverb");
+    setParam(reverb, "room_size", value);
+    setParam(reverb, "mix", value * 0.35);
+  }
+
+  return {
+    label: `${abstractControlLabel(control, "friendly")}: ${Math.round(value * 100)}%`,
+    commands,
+  };
+}

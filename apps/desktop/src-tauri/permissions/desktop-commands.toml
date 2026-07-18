@@ -96,6 +96,31 @@ description = "Allows the main editor to list pending process-wide proposals."
 commands.allow = ["list_drafts"]
 
 [[permission]]
+identifier = "allow-list-action-registry"
+description = "Allows the main editor to read the shared Action Registry."
+commands.allow = ["list_action_registry"]
+
+[[permission]]
+identifier = "allow-edit-draft-plan"
+description = "Allows the main editor to create a validated draft from edited AI plan steps."
+commands.allow = ["edit_draft_plan"]
+
+[[permission]]
+identifier = "allow-propose-ai-batch"
+description = "Allows the in-process AI dock to validate and store a command plan."
+commands.allow = ["propose_ai_batch"]
+
+[[permission]]
+identifier = "allow-retry-draft"
+description = "Allows the main editor to revalidate an AI draft against the latest snapshot."
+commands.allow = ["retry_draft"]
+
+[[permission]]
+identifier = "allow-cancel-draft"
+description = "Allows the main editor to cancel a pending AI draft."
+commands.allow = ["cancel_draft"]
+
+[[permission]]
 identifier = "allow-semantic-summary"
 description = "Allows the main editor to read semantic similarity and proposal-spacing summaries."
 commands.allow = ["semantic_summary"]
@@ -214,6 +239,21 @@ commands.allow = ["get_app_settings"]
 identifier = "allow-set-app-settings"
 description = "Allows the main editor to save and apply the app-level settings."
 commands.allow = ["set_app_settings"]
+
+[[permission]]
+identifier = "allow-list-loop-library"
+description = "Allows the main editor to index user-approved WAV loop folders."
+commands.allow = ["list_loop_library"]
+
+[[permission]]
+identifier = "allow-add-loop-folder"
+description = "Allows the main editor to select and index one loop-library folder."
+commands.allow = ["add_loop_folder"]
+
+[[permission]]
+identifier = "allow-remove-loop-folder"
+description = "Allows the main editor to stop indexing one loop-library folder."
+commands.allow = ["remove_loop_folder"]
 
 [[permission]]
 identifier = "allow-output-devices"

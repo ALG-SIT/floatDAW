@@ -19,4 +19,8 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).toContain("record-arm active");
   expect(html).toContain("Studio Mic");
   expect(html).not.toContain("Keyboard");
+  expect(html).toContain('aria-label="Voice, Mute"');
+  expect(html).toContain('aria-pressed="false"');
+  expect(html).toContain('aria-valuemin="-60"');
+  expect(html).toContain('aria-valuemax="6"');
 });

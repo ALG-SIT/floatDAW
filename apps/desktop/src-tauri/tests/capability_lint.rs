@@ -25,6 +25,11 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "wait_until_ready",
     "transport_control",
     "list_drafts",
+    "list_action_registry",
+    "edit_draft_plan",
+    "propose_ai_batch",
+    "retry_draft",
+    "cancel_draft",
     "semantic_summary",
     "render_preview",
     "compare_preview",
@@ -49,6 +54,9 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "stop_recording",
     "get_app_settings",
     "set_app_settings",
+    "list_loop_library",
+    "add_loop_folder",
+    "remove_loop_folder",
     "output_devices",
 ];
 

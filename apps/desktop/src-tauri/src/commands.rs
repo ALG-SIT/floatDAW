@@ -1,4 +1,4 @@
-use float_core::{Batch, ClipId, MediaId, TrackId, TrackParam};
+use float_core::{ActionId, ActionSource, Batch, ClipId, MediaId, TrackId, TrackParam};
 use float_tools::{
     CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
@@ -69,8 +69,19 @@ pub async fn revoke_http_grant(
 pub async fn apply_batch(
     state: State<'_, DesktopRuntime>,
     batch: Batch,
+    source: Option<ActionSource>,
+    action_id: Option<String>,
+    base_revision: Option<u64>,
 ) -> Result<CommitView, String> {
-    state.facade.apply_batch(batch).map_err(error_string)
+    state
+        .facade
+        .apply_batch_with_metadata(
+            batch,
+            source.unwrap_or(ActionSource::Ui),
+            action_id.map(ActionId::new),
+            base_revision,
+        )
+        .map_err(error_string)
 }
 
 #[tauri::command]
@@ -321,6 +332,50 @@ pub async fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftVi
 }
 
 #[tauri::command]
+pub async fn list_action_registry(
+    state: State<'_, DesktopRuntime>,
+) -> Result<Vec<float_core::ActionDefinition>, String> {
+    Ok(state.facade.action_registry())
+}
+
+#[tauri::command]
+pub async fn edit_draft_plan(
+    state: State<'_, DesktopRuntime>,
+    draft_id: Uuid,
+    enabled_command_indices: Vec<usize>,
+    strength: f32,
+) -> Result<ProposalResult, String> {
+    state
+        .facade
+        .edit_draft_plan(draft_id, enabled_command_indices, strength)
+        .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn propose_ai_batch(
+    state: State<'_, DesktopRuntime>,
+    batch: Batch,
+) -> Result<ProposalResult, String> {
+    state.facade.propose_ai_batch(batch).map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn retry_draft(
+    state: State<'_, DesktopRuntime>,
+    draft_id: Uuid,
+) -> Result<ProposalResult, String> {
+    state.facade.retry_draft(draft_id).map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn cancel_draft(
+    state: State<'_, DesktopRuntime>,
+    draft_id: Uuid,
+) -> Result<RejectDraftResult, String> {
+    state.facade.cancel_draft(draft_id).map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn semantic_summary(
     state: State<'_, DesktopRuntime>,
 ) -> Result<DesktopSemanticSummary, String> {
@@ -453,10 +508,19 @@ pub async fn redo(
 pub async fn confirm_destructive(
     state: State<'_, DesktopRuntime>,
     batch: Batch,
+    source: Option<ActionSource>,
+    action_id: Option<String>,
+    base_revision: Option<u64>,
 ) -> Result<Option<CommitView>, String> {
     state
         .facade
-        .apply_confirmed_destructive(batch, true)
+        .apply_confirmed_destructive_with_metadata(
+            batch,
+            true,
+            source.unwrap_or(ActionSource::Ui),
+            action_id.map(ActionId::new),
+            base_revision,
+        )
         .map(Some)
         .map_err(error_string)
 }
@@ -591,6 +655,49 @@ pub async fn set_app_settings(
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn list_loop_library(
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::settings::LoopEntry>, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    Ok(crate::settings::index_loop_library(&settings))
+}
+
+#[tauri::command]
+pub async fn add_loop_folder(
+    app: tauri::AppHandle,
+) -> Result<Vec<crate::settings::LoopEntry>, String> {
+    let selected = app.dialog().file().blocking_pick_folder();
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&path)?;
+    if let Some(selected) = selected {
+        let selected = selected.into_path().map_err(error_string)?;
+        if !settings.library.loop_folders.contains(&selected) {
+            settings.library.loop_folders.push(selected);
+            crate::settings::save_settings(&path, &settings)?;
+        }
+    }
+    Ok(crate::settings::index_loop_library(&settings))
+}
+
+#[tauri::command]
+pub async fn remove_loop_folder(
+    app: tauri::AppHandle,
+    folder: String,
+) -> Result<Vec<crate::settings::LoopEntry>, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&path)?;
+    settings
+        .library
+        .loop_folders
+        .retain(|candidate| candidate.to_string_lossy() != folder);
+    crate::settings::save_settings(&path, &settings)?;
+    Ok(crate::settings::index_loop_library(&settings))
 }
 
 /// Serializable view of an audio output device.

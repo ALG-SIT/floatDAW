@@ -1,9 +1,10 @@
 //! v3 §4 transactional CommandBus, permission enforcement, drafts, and undo/redo.
 
 use crate::{
-    Actor, Batch, Command, CommandCapability, CommandError, CommandImpl, CommandKind, HistoryEntry,
-    HistoryEntryId, PermissionClass, Project, SnapshotRef, StructuredDiff, Timestamp, UndoStrategy,
-    apply_command, command_capability, ensure_available, validate_batch_structure,
+    ActionId, ActionSource, Actor, Batch, Command, CommandCapability, CommandError, CommandImpl,
+    CommandKind, HistoryEntry, HistoryEntryId, PermissionClass, Project, SnapshotRef,
+    StructuredDiff, Timestamp, UndoStrategy, apply_command, command_capability, ensure_available,
+    validate_batch_structure,
 };
 
 /// v3 §4: monotonically increasing committed project revision.
@@ -148,11 +149,14 @@ pub struct ApplyContext {
     confirmed: bool,
     /// Refinement lineage summary associated with adoption.
     pub lineage_summary: Option<crate::LineageSummary>,
+    source: ActionSource,
+    action_id: Option<ActionId>,
 }
 
 impl ApplyContext {
     /// Creates a direct-execution context.
     pub fn execute(actor: Actor, timestamp: Timestamp, policy: CommandPolicy) -> Self {
+        let source = default_source(&actor);
         Self {
             actor,
             timestamp,
@@ -160,11 +164,14 @@ impl ApplyContext {
             mode: ApplyMode::Execute,
             confirmed: false,
             lineage_summary: None,
+            source,
+            action_id: None,
         }
     }
 
     /// Creates a proposal context.
     pub fn propose(actor: Actor, timestamp: Timestamp, policy: CommandPolicy) -> Self {
+        let source = default_source(&actor);
         Self {
             actor,
             timestamp,
@@ -172,6 +179,8 @@ impl ApplyContext {
             mode: ApplyMode::Propose,
             confirmed: false,
             lineage_summary: None,
+            source,
+            action_id: None,
         }
     }
 
@@ -184,6 +193,18 @@ impl ApplyContext {
     /// Attaches refinement lineage summary to this execution context.
     pub fn with_lineage_summary(mut self, lineage_summary: Option<crate::LineageSummary>) -> Self {
         self.lineage_summary = lineage_summary;
+        self
+    }
+
+    /// Records the concrete UI, shortcut, controller, AI, MCP, or macro entry point.
+    pub const fn with_source(mut self, source: ActionSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Records a stable registry or composite Action ID for history and results.
+    pub fn with_action_id(mut self, action_id: impl Into<ActionId>) -> Self {
+        self.action_id = Some(action_id.into());
         self
     }
 
@@ -211,17 +232,55 @@ impl ApplyContext {
     pub const fn confirmed(&self) -> bool {
         self.confirmed
     }
+
+    /// Returns the concrete request entry point.
+    pub const fn source(&self) -> ActionSource {
+        self.source
+    }
+
+    /// Returns a caller-supplied registry or composite Action ID.
+    pub const fn action_id(&self) -> Option<&ActionId> {
+        self.action_id.as_ref()
+    }
+}
+
+impl From<String> for ActionId {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for ActionId {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+fn default_source(actor: &Actor) -> ActionSource {
+    match actor {
+        Actor::User => ActionSource::Ui,
+        Actor::AI { .. } => ActionSource::Ai,
+    }
 }
 
 /// v3 §4 stage-five direct commit result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommitResult {
+    base_revision: ProjectRevision,
     revision: ProjectRevision,
     history_entry: HistoryEntryId,
     structured_diff: StructuredDiff,
+    source: ActionSource,
+    action_id: ActionId,
+    undo_label: String,
 }
 
 impl CommitResult {
+    /// Returns the snapshot revision validated by the committed action.
+    pub const fn base_revision(&self) -> ProjectRevision {
+        self.base_revision
+    }
+
     /// Returns the new project revision.
     pub const fn revision(&self) -> ProjectRevision {
         self.revision
@@ -235,6 +294,21 @@ impl CommitResult {
     /// Returns the committed structured diff.
     pub const fn structured_diff(&self) -> &StructuredDiff {
         &self.structured_diff
+    }
+
+    /// Returns the concrete entry point that requested the action.
+    pub const fn source(&self) -> ActionSource {
+        self.source
+    }
+
+    /// Returns the stable registry or composite action identifier.
+    pub const fn action_id(&self) -> &ActionId {
+        &self.action_id
+    }
+
+    /// Returns the concrete Undo label retained in history.
+    pub fn undo_label(&self) -> &str {
+        &self.undo_label
     }
 }
 
@@ -503,7 +577,8 @@ impl CommandBus {
         structured_diff: StructuredDiff,
         context: ApplyContext,
     ) -> Result<CommitResult, CommandError> {
-        let revision = self.revision.next()?;
+        let base_revision = self.revision;
+        let revision = base_revision.next()?;
         let next_history_id = self
             .next_history_id
             .checked_add(1)
@@ -526,6 +601,14 @@ impl CommandBus {
         }
 
         let after = SnapshotRef::new(draft_project.clone());
+        let action_id = context.action_id.clone().unwrap_or_else(|| {
+            if batch.commands.len() == 1 {
+                ActionId::for_command(batch.commands[0].kind())
+            } else {
+                ActionId::new("batch.custom")
+            }
+        });
+        let undo_label = batch.label.clone();
         let entry = HistoryEntry::new(
             history_id,
             context.actor.clone(),
@@ -535,6 +618,11 @@ impl CommandBus {
             UndoStrategy::Snapshot { before, after },
             context.timestamp,
             context.lineage_summary,
+            context.source,
+            action_id.clone(),
+            undo_label.clone(),
+            base_revision,
+            revision,
         );
 
         self.history.truncate(self.history_cursor);
@@ -545,9 +633,13 @@ impl CommandBus {
         self.next_history_id = next_history_id;
 
         Ok(CommitResult {
+            base_revision,
             revision,
             history_entry: history_id,
             structured_diff,
+            source: context.source,
+            action_id,
+            undo_label,
         })
     }
 }

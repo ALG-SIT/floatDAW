@@ -1,0 +1,73 @@
+import { useI18n } from "../i18n";
+import { useEffect, useRef } from "react";
+
+export interface ProjectStartProps {
+  busy: boolean;
+  onRecord: () => void;
+  onBeat: () => void;
+  onImport: () => void;
+  onMix: () => void;
+  onAskAI: () => void;
+  onBlank: () => void;
+  onGuidedTemplate: () => void;
+}
+
+/** Purpose-first entry surface shown only for an initial empty project. */
+export function ProjectStart({
+  busy,
+  onRecord,
+  onBeat,
+  onImport,
+  onMix,
+  onAskAI,
+  onBlank,
+  onGuidedTemplate,
+}: ProjectStartProps) {
+  const { t } = useI18n();
+  const dialogRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    dialogRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    return () => previous?.focus();
+  }, []);
+  const options = [
+    ["●", t("projectStart.record"), t("projectStart.recordDetail"), onRecord],
+    ["▦", t("projectStart.beat"), t("projectStart.beatDetail"), onBeat],
+    ["⌁", t("projectStart.editAudio"), t("projectStart.editAudioDetail"), onImport],
+    ["≋", t("projectStart.mix"), t("projectStart.mixDetail"), onMix],
+    ["◇", t("projectStart.ai"), t("projectStart.aiDetail"), onAskAI],
+    ["＋", t("projectStart.blank"), t("projectStart.blankDetail"), onBlank],
+  ] as const;
+
+  return (
+    <div className="project-start-backdrop">
+      <section ref={dialogRef} className="project-start" role="dialog" aria-modal="true" aria-labelledby="project-start-title" onKeyDown={(event) => {
+        if (event.key === "Escape") { event.preventDefault(); onBlank(); return; }
+        if (event.key !== "Tab") return;
+        const buttons = Array.from(dialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+        if (buttons.length === 0) return;
+        if (event.shiftKey && document.activeElement === buttons[0]) { event.preventDefault(); buttons[buttons.length - 1].focus(); }
+        else if (!event.shiftKey && document.activeElement === buttons[buttons.length - 1]) { event.preventDefault(); buttons[0].focus(); }
+      }}>
+        <span className="project-start-mark" aria-hidden="true">F</span>
+        <p className="eyebrow">FLOAT</p>
+        <h2 id="project-start-title">{t("projectStart.title")}</h2>
+        <p className="project-start-lead">{t("projectStart.lead")}</p>
+        <div className="project-start-grid">
+          {options.map(([icon, label, detail, action]) => (
+            <button key={label} disabled={busy} onClick={action}>
+              <span aria-hidden="true">{icon}</span>
+              <strong>{label}</strong>
+              <small>{detail}</small>
+            </button>
+          ))}
+        </div>
+        <button className="project-start-template" disabled={busy} onClick={onGuidedTemplate}>
+          <strong>{t("projectStart.guided")}</strong>
+          <span>{t("projectStart.guidedDetail")}</span>
+        </button>
+        <p className="project-start-footnote">{t("projectStart.settingsHint")}</p>
+      </section>
+    </div>
+  );
+}

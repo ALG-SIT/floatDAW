@@ -77,6 +77,8 @@ export default function TrackHeader({
   return (
     <article
       className={`track-header${selected ? " selected" : ""}`}
+      aria-label={`${track.name}, ${track.kind} track`}
+      aria-current={selected ? "true" : undefined}
       onClick={onSelect}
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
       draggable
@@ -179,6 +181,8 @@ export default function TrackHeader({
         <small>{track.kind.toUpperCase()}</small>
         <button
           className="track-menu"
+          aria-label={`${track.name}, more actions`}
+          aria-expanded={menu}
           onClick={(e) => {
             e.stopPropagation();
             setMenu(!menu);
@@ -227,6 +231,8 @@ export default function TrackHeader({
         />
         <button
           className={track.mute ? "active" : ""}
+          aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
+          aria-pressed={track.mute}
           onClick={(e) => {
             e.stopPropagation();
             onToggle("mute");
@@ -236,6 +242,8 @@ export default function TrackHeader({
         </button>
         <button
           className={track.solo ? "active" : ""}
+          aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`}
+          aria-pressed={track.solo}
           onClick={(e) => {
             e.stopPropagation();
             onToggle("solo");
@@ -246,6 +254,8 @@ export default function TrackHeader({
         <button
           className={expanded ? "active" : ""}
           title={t("automation.toggle")}
+          aria-label={`${track.name}, ${t("automation.toggle")}`}
+          aria-pressed={expanded}
           onClick={(e) => {
             e.stopPropagation();
             onToggleExpand();

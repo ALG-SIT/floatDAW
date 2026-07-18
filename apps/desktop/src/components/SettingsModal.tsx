@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView } from "../types";
 import { useI18n } from "../i18n";
 import type { Language } from "../i18n";
@@ -16,6 +16,7 @@ export interface SettingsModalProps {
   notice?: string | null;
   error?: string | null;
   onChangeLanguage: (language: Language) => void;
+  onChangeTerminology: (mode: "friendly" | "technical") => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
   onClose: () => void;
@@ -33,6 +34,7 @@ export default function SettingsModal({
   notice,
   error,
   onChangeLanguage,
+  onChangeTerminology,
   onChangeAudio,
   onApplyAudio,
   onClose,
@@ -41,27 +43,57 @@ export default function SettingsModal({
   const { t } = useI18n();
   const [tab, setTab] = useState<"general" | "audio">(initialTab ?? "general");
   const audio = settings.audio;
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    dialogRef.current?.querySelector<HTMLElement>("button, select, input")?.focus();
+    return () => previous?.focus();
+  }, []);
+
+  const containFocus = (event: React.KeyboardEvent) => {
+    if (event.key === "Escape" && !busy) {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), select:not(:disabled), input:not(:disabled), [tabindex='0']") ?? []);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
 
   return (
     <div className="export-dialog-backdrop" onClick={() => !busy && onClose()}>
       <div
+        ref={dialogRef}
         className="export-dialog-content settings-dialog"
         role="dialog"
-        aria-label={t("settings.title")}
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={containFocus}
       >
-        <h3>{t("settings.title")}</h3>
-        <div className="settings-tabs">
-          <button className={tab === "general" ? "active" : ""} onClick={() => setTab("general")}>
+        <h3 id="settings-dialog-title">{t("settings.title")}</h3>
+        <div className="settings-tabs" role="tablist" aria-label={t("settings.title")}>
+          <button role="tab" aria-selected={tab === "general"} aria-controls="settings-general-panel" className={tab === "general" ? "active" : ""} onClick={() => setTab("general")}>
             {t("settings.tabGeneral")}
           </button>
-          <button className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>
+          <button role="tab" aria-selected={tab === "audio"} aria-controls="settings-audio-panel" className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>
             {t("settings.tabAudio")}
           </button>
         </div>
 
         {tab === "general" && (
-          <div className="settings-section">
+          <div className="settings-section" id="settings-general-panel" role="tabpanel">
             <div className="export-field">
               <label htmlFor="settings-language">{t("settings.language")}</label>
               <select
@@ -75,11 +107,18 @@ export default function SettingsModal({
                 <option value="de">{t("settings.languageDe")}</option>
               </select>
             </div>
+            <div className="export-field">
+              <label htmlFor="settings-terminology">{t("settings.terminology")}</label>
+              <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => onChangeTerminology(event.target.value as "friendly" | "technical")}>
+                <option value="friendly">{t("settings.terminologyFriendly")}</option>
+                <option value="technical">{t("settings.terminologyTechnical")}</option>
+              </select>
+            </div>
           </div>
         )}
 
         {tab === "audio" && (
-          <div className="settings-section">
+          <div className="settings-section" id="settings-audio-panel" role="tabpanel">
             <div className="export-field">
               <label htmlFor="settings-output-device">{t("settings.outputDevice")}</label>
               <select

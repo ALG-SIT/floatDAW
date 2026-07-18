@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use float_core::{
-    Actor, Batch, COMMAND_KINDS, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
-    Command, CommandAvailability, CommandCapability, CommandError, CommandImpl, CommandKind,
-    CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry, HistoryEntryId, InsertEffect,
-    IntentScope, MeterSegment, PermissionClass, PermissionLevel, PreferenceAction, Project,
-    ProjectRevision, SetClipGain, SetEffectEnabled, SetEffectParam, SetLoopRegion, SetTrackParam,
-    StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId, TrackKind, TrackParam,
-    command_capability,
+    ActionId, ActionSource, Actor, Batch, COMMAND_KINDS, ClipContent, ClipExtent, ClipFades,
+    ClipId, ClipPlacement, Command, CommandAvailability, CommandCapability, CommandError,
+    CommandImpl, CommandKind, CommandPolicy, CreativeIntent, Db, DiffOperation, HistoryEntry,
+    HistoryEntryId, InsertEffect, IntentScope, MeterSegment, PermissionClass, PermissionLevel,
+    PreferenceAction, Project, ProjectRevision, SetClipGain, SetEffectEnabled, SetEffectParam,
+    SetLoopRegion, SetTrackParam, StructuredDiff, TempoSegment, TimeSignature, Timestamp, TrackId,
+    TrackKind, TrackParam, command_capability,
 };
 use float_dsp::{AnalysisKind, AnalysisSummary, EmbeddingSummary};
 use float_engine::{
@@ -170,6 +170,11 @@ struct StoredDraft {
     analysis_before: Option<float_dsp::AnalysisSummary>,
     analysis_after: Option<float_dsp::AnalysisSummary>,
     semantic_embedding: Option<Vec<f32>>,
+    action_source: ActionSource,
+    execution_status: AiExecutionStatus,
+    plan: Vec<AiPlanStep>,
+    strength: f32,
+    failure_reason: Option<String>,
 }
 
 struct SemanticRuntime {
@@ -223,6 +228,11 @@ impl DraftStore {
                         nearest_distance: nearest_embedding_distance(*draft_id, vector, &store),
                     }
                 }),
+                execution_status: draft.execution_status,
+                plan: draft.plan.clone(),
+                scope_summary: summarize_plan_scope(&draft.diff),
+                strength: draft.strength,
+                failure_reason: draft.failure_reason.clone(),
             })
             .collect();
         drafts.sort_by_key(|draft| draft.draft_id);
@@ -244,9 +254,10 @@ impl DraftStore {
             .get(&draft_id)
             .cloned()
             .ok_or_else(|| not_found("draft", json!(draft_id)))?;
-        if draft.status != DraftStatus::Pending || draft.expires_at_ms <= now_millis() {
+        if draft.status == DraftStatus::Pending && draft.expires_at_ms <= now_millis() {
             if let Some(stored) = store.get_mut(&draft_id) {
                 stored.status = DraftStatus::Expired;
+                stored.execution_status = AiExecutionStatus::Cancelled;
             }
             return Err(ToolError::new(
                 ToolErrorCode::NotFound,
@@ -254,7 +265,40 @@ impl DraftStore {
             )
             .with_detail("draft_id", json!(draft_id)));
         }
+        if draft.status == DraftStatus::Outdated {
+            return Err(ToolError::new(
+                ToolErrorCode::StaleDraft,
+                "The requested draft is based on an outdated project snapshot.",
+            )
+            .with_detail("draft_id", json!(draft_id))
+            .with_detail("base_revision", json!(draft.base_revision.get()))
+            .with_hint("Retry the plan against the current project state."));
+        }
+        if draft.status != DraftStatus::Pending {
+            return Err(ToolError::new(
+                ToolErrorCode::NotFound,
+                "The requested draft is no longer pending.",
+            )
+            .with_detail("draft_id", json!(draft_id)));
+        }
         Ok(draft)
+    }
+
+    fn mark_outdated(&self, current_revision: ProjectRevision) -> ToolResult<usize> {
+        let mut store = self.lock()?;
+        let mut changed = 0;
+        for draft in store.values_mut() {
+            if draft.status == DraftStatus::Pending && draft.base_revision != current_revision {
+                draft.status = DraftStatus::Outdated;
+                draft.execution_status = AiExecutionStatus::Outdated;
+                changed += 1;
+            }
+        }
+        drop(store);
+        if changed > 0 {
+            self.notify();
+        }
+        Ok(changed)
     }
 
     /// Removes retained rejected and expired records.
@@ -324,6 +368,7 @@ pub struct ToolApi {
     refine_model: Option<float_ml::RefineModelSpec>,
     preference_embeddings: Arc<Mutex<HashMap<(float_core::CreativeIntentId, i64), Vec<f32>>>>,
     estimated_vectors: Arc<Mutex<HashMap<String, Vec<f32>>>>,
+    action_source: ActionSource,
 }
 
 impl ToolApi {
@@ -362,7 +407,14 @@ impl ToolApi {
             refine_model: None,
             preference_embeddings: Arc::new(Mutex::new(HashMap::new())),
             estimated_vectors: Arc::new(Mutex::new(HashMap::new())),
+            action_source: ActionSource::Mcp,
         }
+    }
+
+    /// Overrides the default external MCP source for an in-process AI or other entry point.
+    pub const fn with_action_source(mut self, source: ActionSource) -> Self {
+        self.action_source = source;
+        self
     }
 
     /// Attaches the non-RT ML worker supervisor used for semantic embedding routes.
@@ -659,7 +711,8 @@ impl ToolApi {
                     self.actor(),
                     now_timestamp(),
                     self.policy.clone(),
-                ),
+                )
+                .with_source(self.action_source),
             )
             .map_err(map_service_thread_error)?;
         Ok(ExplainResult {
@@ -1337,13 +1390,15 @@ impl ToolApi {
                     self.actor(),
                     now_timestamp(),
                     self.policy.clone(),
-                ),
+                )
+                .with_source(self.action_source),
             )
             .map_err(map_service_thread_error)?;
         let destructive = batch_is_destructive(&batch)
             || draft.structured_diff().impact().destructive_effects() > 0;
         let draft_id = Uuid::new_v4();
         let now = now_millis();
+        let plan = plan_for_batch(&batch);
         self.drafts.insert(
             draft_id,
             StoredDraft {
@@ -1361,6 +1416,11 @@ impl ToolApi {
                 analysis_before: None,
                 analysis_after: None,
                 semantic_embedding: None,
+                action_source: self.action_source,
+                execution_status: AiExecutionStatus::PreviewAvailable,
+                plan,
+                strength: 1.0,
+                failure_reason: None,
             },
         )?;
         Ok(ProposalResult {
@@ -1807,6 +1867,11 @@ impl ToolApi {
                 analysis_before: None,
                 analysis_after: None,
                 semantic_embedding: None,
+                action_source: self.action_source,
+                execution_status: AiExecutionStatus::PreviewAvailable,
+                plan: plan_for_batch(&batch_delta),
+                strength: 1.0,
+                failure_reason: None,
             },
         )?;
 
@@ -1834,10 +1899,13 @@ impl ToolApi {
                     self.actor(),
                     now_timestamp(),
                     self.policy.clone(),
-                ),
+                )
+                .with_source(self.action_source),
             )
             .map_err(map_service_thread_error)?;
+        let revision = result.revision();
         self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
 
@@ -1934,22 +2002,52 @@ impl ToolApi {
             self.cache_preference_embedding(intent_ref, now, &draft);
         }
 
-        let result = self
-            .service
-            .apply_batch_at_revision(
-                draft.batch,
-                draft.base_revision,
-                float_core::ApplyContext::execute(
-                    self.actor(),
-                    timestamp,
-                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
-                )
-                .with_lineage_summary(Some(lineage)),
+        if let Ok(mut store) = self.drafts.lock()
+            && let Some(stored) = store.get_mut(&draft_id)
+        {
+            stored.execution_status = AiExecutionStatus::Applying;
+        }
+        self.drafts.notify();
+        let result = self.service.apply_batch_at_revision(
+            draft.batch,
+            draft.base_revision,
+            float_core::ApplyContext::execute(
+                self.actor(),
+                timestamp,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, DEFAULT_MAX_BATCH_SIZE),
             )
-            .map_err(map_service_thread_error)?;
+            .with_source(draft.action_source)
+            .with_lineage_summary(Some(lineage)),
+        );
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let mapped = map_service_thread_error(error);
+                let outdated = mapped.code() == ToolErrorCode::StaleDraft;
+                if let Ok(mut store) = self.drafts.lock()
+                    && let Some(stored) = store.get_mut(&draft_id)
+                {
+                    stored.status = if outdated {
+                        DraftStatus::Outdated
+                    } else {
+                        DraftStatus::Failed
+                    };
+                    stored.execution_status = if outdated {
+                        AiExecutionStatus::Outdated
+                    } else {
+                        AiExecutionStatus::Failed
+                    };
+                    stored.failure_reason = (!outdated).then(|| mapped.to_string());
+                }
+                self.drafts.notify();
+                return Err(mapped);
+            }
+        };
+        let revision = result.revision();
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
         self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
 
@@ -2003,25 +2101,55 @@ impl ToolApi {
             self.cache_preference_embedding(intent_ref, now, &draft);
         }
 
-        let result = self
-            .service
-            .apply_batch_at_revision(
-                draft.batch,
-                draft.base_revision,
-                float_core::ApplyContext::execute(
-                    Actor::AI {
-                        session_id: draft.session_id,
-                    },
-                    timestamp,
-                    CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
-                )
-                .with_confirmation(confirmed)
-                .with_lineage_summary(Some(lineage)),
+        if let Ok(mut store) = self.drafts.lock()
+            && let Some(stored) = store.get_mut(&draft_id)
+        {
+            stored.execution_status = AiExecutionStatus::Applying;
+        }
+        self.drafts.notify();
+        let result = self.service.apply_batch_at_revision(
+            draft.batch,
+            draft.base_revision,
+            float_core::ApplyContext::execute(
+                Actor::AI {
+                    session_id: draft.session_id,
+                },
+                timestamp,
+                CommandPolicy::for_level(policy_level, DEFAULT_MAX_BATCH_SIZE),
             )
-            .map_err(map_service_thread_error)?;
+            .with_source(draft.action_source)
+            .with_confirmation(confirmed)
+            .with_lineage_summary(Some(lineage)),
+        );
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let mapped = map_service_thread_error(error);
+                let outdated = mapped.code() == ToolErrorCode::StaleDraft;
+                if let Ok(mut store) = self.drafts.lock()
+                    && let Some(stored) = store.get_mut(&draft_id)
+                {
+                    stored.status = if outdated {
+                        DraftStatus::Outdated
+                    } else {
+                        DraftStatus::Failed
+                    };
+                    stored.execution_status = if outdated {
+                        AiExecutionStatus::Outdated
+                    } else {
+                        AiExecutionStatus::Failed
+                    };
+                    stored.failure_reason = (!outdated).then(|| mapped.to_string());
+                }
+                self.drafts.notify();
+                return Err(mapped);
+            }
+        };
+        let revision = result.revision();
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
         self.persist_after_commit()?;
+        let _ = self.drafts.mark_outdated(revision);
         Ok(CommitView::from(result))
     }
 
@@ -2083,7 +2211,124 @@ impl ToolApi {
     /// Lists all process-wide pending proposals for the trusted desktop UI.
     pub fn list_drafts(&self) -> ToolResult<Vec<DraftView>> {
         let _ = self.check_and_process_expired_drafts();
+        let current_revision = self.snapshot()?.revision();
+        let _ = self.drafts.mark_outdated(current_revision)?;
         self.drafts.list()
+    }
+
+    /// Creates a newly validated child draft from selected plan steps and strength.
+    pub fn edit_draft_plan(
+        &self,
+        draft_id: Uuid,
+        enabled_command_indices: Vec<usize>,
+        strength: f32,
+    ) -> ToolResult<ProposalResult> {
+        let parent = self.drafts.get(draft_id)?;
+        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+            return Err(not_found("draft", json!(draft_id)));
+        }
+        let current_revision = self.snapshot()?.revision();
+        if parent.base_revision != current_revision {
+            let _ = self.drafts.mark_outdated(current_revision);
+            return Err(ToolError::new(
+                ToolErrorCode::StaleDraft,
+                "The AI plan changed after this draft was created.",
+            )
+            .with_detail("draft_id", json!(draft_id))
+            .with_detail("base_revision", json!(parent.base_revision.get()))
+            .with_detail("current_revision", json!(current_revision.get()))
+            .with_hint("Retry the plan before editing its steps or strength."));
+        }
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "AI plan strength must be between 0 and 1.",
+            ));
+        }
+        let mut indices = enabled_command_indices;
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty()
+            || indices
+                .iter()
+                .any(|index| *index >= parent.batch.commands.len())
+        {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "The edited AI plan must contain valid enabled steps.",
+            ));
+        }
+        let mut commands = Vec::with_capacity(indices.len());
+        for index in indices {
+            commands.push(scale_plan_command(
+                parent.batch.commands[index].clone(),
+                strength,
+            )?);
+        }
+        let batch = Batch::new(format!("{} (edited)", parent.batch.label), commands);
+        let proposal = self.propose_commands(batch, parent.intent_ref)?;
+        if let Ok(mut store) = self.drafts.lock() {
+            if let Some(parent) = store.get_mut(&draft_id) {
+                parent.status = DraftStatus::Cancelled;
+                parent.execution_status = AiExecutionStatus::Cancelled;
+            }
+            if let Some(child) = store.get_mut(&proposal.draft_id) {
+                child.parent = Some(draft_id);
+                child.strength = strength;
+                child.action_source = parent.action_source;
+            }
+        }
+        self.drafts.notify();
+        Ok(proposal)
+    }
+
+    /// Rebuilds a draft against the current project snapshot after failure or staleness.
+    pub fn retry_draft(&self, draft_id: Uuid) -> ToolResult<ProposalResult> {
+        let parent = {
+            let store = self.drafts.lock()?;
+            store
+                .get(&draft_id)
+                .cloned()
+                .ok_or_else(|| not_found("draft", json!(draft_id)))?
+        };
+        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+            return Err(not_found("draft", json!(draft_id)));
+        }
+        let proposal = self.propose_commands(parent.batch.clone(), parent.intent_ref)?;
+        if let Ok(mut store) = self.drafts.lock()
+            && let Some(child) = store.get_mut(&proposal.draft_id)
+        {
+            child.parent = Some(draft_id);
+            child.strength = parent.strength;
+            child.action_source = parent.action_source;
+        }
+        self.drafts.notify();
+        Ok(proposal)
+    }
+
+    /// Cancels a pending draft without applying any part of its command batch.
+    pub fn cancel_draft(&self, draft_id: Uuid) -> ToolResult<RejectDraftResult> {
+        let mut drafts = self.drafts.lock()?;
+        let draft = drafts
+            .get_mut(&draft_id)
+            .ok_or_else(|| not_found("draft", json!(draft_id)))?;
+        if draft.session_id != self.session_id && self.session_id != "desktop-ui" {
+            return Err(not_found("draft", json!(draft_id)));
+        }
+        if draft.status != DraftStatus::Pending {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "Only a pending AI plan can be cancelled.",
+            ));
+        }
+        draft.status = DraftStatus::Cancelled;
+        draft.execution_status = AiExecutionStatus::Cancelled;
+        drop(drafts);
+        self.drafts.notify();
+        Ok(RejectDraftResult {
+            draft_id,
+            rejected: true,
+        })
     }
 
     /// Discards one connection-owned proposal.
@@ -2233,6 +2478,7 @@ impl ToolApi {
             permission_level: self.policy.permission_level(),
             allowed_command_kinds,
             availability,
+            action_registry: float_core::action_registry(),
             supported_analysis_kinds: vec![
                 AnalysisKind::Full,
                 AnalysisKind::Loudness,
@@ -2457,6 +2703,16 @@ pub struct HistoryEntryView {
     pub diff_summary: DiffSummary,
     /// Complete structured diff.
     pub diff: StructuredDiff,
+    /// Concrete UI, keyboard, MIDI, AI, MCP, or macro entry point.
+    pub source: ActionSource,
+    /// Stable Action Registry identifier.
+    pub action_id: ActionId,
+    /// Concrete label shown by Undo.
+    pub undo_label: String,
+    /// Revision snapshot validated before the transaction.
+    pub base_snapshot_id: String,
+    /// Revision snapshot produced by the transaction.
+    pub resulting_snapshot_id: String,
 }
 
 /// Compact structured diff counts.
@@ -2522,6 +2778,59 @@ pub struct DraftView {
     /// Embedding-space dispersion summary. Raw coordinates are intentionally hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic_distance: Option<SemanticDistanceSummary>,
+    /// Detailed execution progress, separate from retained draft lifecycle.
+    #[serde(default)]
+    pub execution_status: AiExecutionStatus,
+    /// Editable plan steps mapped to command indices.
+    #[serde(default)]
+    pub plan: Vec<AiPlanStep>,
+    /// Plain-language target summary derived from the structured diff.
+    #[serde(default)]
+    pub scope_summary: String,
+    /// Requested relative edit strength from 0.0 through 1.0.
+    #[serde(default = "default_plan_strength")]
+    pub strength: f32,
+    /// Controlled failure detail when lifecycle or execution failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+}
+
+/// One editable AI plan item, mapped to one command in the stored batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AiPlanStep {
+    /// Stable zero-based command index used by prune requests.
+    pub command_index: usize,
+    /// Registry action identifier for this command.
+    pub action_id: ActionId,
+    /// Result-oriented user-visible step label.
+    pub label: String,
+    /// Whether the step is included in the current draft.
+    pub enabled: bool,
+}
+
+/// Detailed AI execution progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AiExecutionStatus {
+    /// Waiting for work to begin.
+    Queued,
+    /// Resolving target and preconditions.
+    Preparing,
+    /// Building and validating the edit.
+    Processing,
+    /// Validated preview and plan are available.
+    #[default]
+    PreviewAvailable,
+    /// Atomic commit is in progress.
+    Applying,
+    /// Atomic commit completed.
+    Applied,
+    /// No edit was committed because execution failed.
+    Failed,
+    /// Cancelled before commit.
+    Cancelled,
+    /// Base snapshot no longer matches current project state.
+    Outdated,
 }
 
 /// Embedding-space proposal spacing without exposing coordinates.
@@ -2543,6 +2852,12 @@ pub enum DraftStatus {
     Rejected,
     /// Expired before adoption.
     Expired,
+    /// A newer project revision invalidated this pending plan.
+    Outdated,
+    /// Planning or execution failed without a partial commit.
+    Failed,
+    /// Explicitly cancelled before commit.
+    Cancelled,
 }
 
 /// Result of a committed execute or adopt operation.
@@ -2554,14 +2869,54 @@ pub struct CommitView {
     pub history_entry_id: HistoryEntryId,
     /// Structured committed change.
     pub diff: StructuredDiff,
+    /// Source-aware result shared by UI, AI, and external automation.
+    pub action: ActionResult,
+}
+
+/// Source-aware result of one atomic project action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionResult {
+    /// Stable identifier for this committed transaction.
+    pub transaction_id: String,
+    /// Stable registry or composite action identifier.
+    pub action_id: ActionId,
+    /// Concrete request entry point.
+    pub source: ActionSource,
+    /// Revision snapshot validated before execution.
+    pub base_snapshot_id: String,
+    /// Revision snapshot produced by execution.
+    pub resulting_snapshot_id: String,
+    /// Unique entities changed by the structured diff.
+    pub changed_entities: Vec<float_core::DiffTarget>,
+    /// Concrete label shown by Undo.
+    pub undo_label: String,
+    /// Controlled warnings generated during execution.
+    pub warnings: Vec<String>,
 }
 
 impl From<float_core::CommitResult> for CommitView {
     fn from(value: float_core::CommitResult) -> Self {
+        let mut changed_entities = Vec::new();
+        for change in value.structured_diff().changes() {
+            if !changed_entities.contains(&change.target) {
+                changed_entities.push(change.target);
+            }
+        }
+        let action = ActionResult {
+            transaction_id: value.history_entry().get().to_string(),
+            action_id: value.action_id().clone(),
+            source: value.source(),
+            base_snapshot_id: value.base_revision().get().to_string(),
+            resulting_snapshot_id: value.revision().get().to_string(),
+            changed_entities,
+            undo_label: value.undo_label().to_owned(),
+            warnings: Vec::new(),
+        };
         Self {
             revision: value.revision().get(),
             history_entry_id: value.history_entry(),
             diff: value.structured_diff().clone(),
+            action,
         }
     }
 }
@@ -2622,6 +2977,9 @@ pub struct Capabilities {
     pub allowed_command_kinds: Vec<CommandKind>,
     /// Full catalog, including Planned kinds hidden from command schemas.
     pub availability: Vec<CommandCapability>,
+    /// Shared Action Registry metadata used by AI, MCP, generated UI, and help.
+    #[serde(default)]
+    pub action_registry: Vec<float_core::ActionDefinition>,
     /// DSP analysis kinds supported by this build.
     pub supported_analysis_kinds: Vec<AnalysisKind>,
     /// Whether this Tool API instance has an ML worker supervisor attached.
@@ -3009,6 +3367,11 @@ fn history_views(history: &[HistoryEntry], n: usize) -> Vec<HistoryEntryView> {
                         .collect(),
                 },
                 diff: diff.clone(),
+                source: entry.source(),
+                action_id: entry.action_id().clone(),
+                undo_label: entry.undo_label().to_owned(),
+                base_snapshot_id: entry.base_revision().get().to_string(),
+                resulting_snapshot_id: entry.resulting_revision().get().to_string(),
             }
         })
         .collect()
@@ -3578,6 +3941,110 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
 fn batch_is_destructive(batch: &Batch) -> bool {
     batch.commands.iter().any(|command| {
         command_capability(command.kind()).permission_class() == PermissionClass::Destructive
+    })
+}
+
+fn plan_for_batch(batch: &Batch) -> Vec<AiPlanStep> {
+    batch
+        .commands
+        .iter()
+        .enumerate()
+        .map(|(command_index, command)| {
+            let definition = float_core::action_definition(command.kind());
+            AiPlanStep {
+                command_index,
+                action_id: definition.id,
+                label: definition.label,
+                enabled: true,
+            }
+        })
+        .collect()
+}
+
+fn summarize_plan_scope(diff: &StructuredDiff) -> String {
+    let mut tracks = 0usize;
+    let mut clips = 0usize;
+    let mut effects = 0usize;
+    let mut project = false;
+    let mut seen = Vec::new();
+    for change in diff.changes() {
+        if seen.contains(&change.target) {
+            continue;
+        }
+        seen.push(change.target);
+        match change.target {
+            float_core::DiffTarget::Track(_) => tracks += 1,
+            float_core::DiffTarget::Clip(_) => clips += 1,
+            float_core::DiffTarget::Effect(_) => effects += 1,
+            float_core::DiffTarget::Project
+            | float_core::DiffTarget::Media(_)
+            | float_core::DiffTarget::CreativeIntent(_)
+            | float_core::DiffTarget::Marker(_)
+            | float_core::DiffTarget::TempoChange(_)
+            | float_core::DiffTarget::MeterChange(_) => project = true,
+        }
+    }
+    let mut parts = Vec::new();
+    if tracks > 0 {
+        parts.push(format!(
+            "{tracks} track{}",
+            if tracks == 1 { "" } else { "s" }
+        ));
+    }
+    if clips > 0 {
+        parts.push(format!("{clips} clip{}", if clips == 1 { "" } else { "s" }));
+    }
+    if effects > 0 {
+        parts.push(format!(
+            "{effects} effect{}",
+            if effects == 1 { "" } else { "s" }
+        ));
+    }
+    if project || parts.is_empty() {
+        parts.push("project".to_owned());
+    }
+    parts.join(", ")
+}
+
+const fn default_plan_strength() -> f32 {
+    1.0
+}
+
+fn scale_plan_command(command: Command, strength: f32) -> ToolResult<Command> {
+    let strength = f64::from(strength);
+    Ok(match command {
+        Command::SetEffectParam(mut value) => {
+            if !value.param_id.contains("frequency") && !value.param_id.ends_with("_hz") {
+                value.value = if value.param_id.contains("ratio") {
+                    1.0 + (value.value - 1.0) * strength
+                } else {
+                    value.value * strength
+                };
+            }
+            Command::SetEffectParam(value)
+        }
+        Command::SetClipGain(mut value) => {
+            value.gain = Db::new(value.gain.get() * strength)
+                .map_err(|error| ToolError::new(ToolErrorCode::Validation, error.to_string()))?;
+            Command::SetClipGain(value)
+        }
+        Command::SetTrackParam(mut value) => {
+            value.value = match value.value {
+                TrackParam::Volume(db) => {
+                    TrackParam::Volume(Db::new(db.get() * strength).map_err(|error| {
+                        ToolError::new(ToolErrorCode::Validation, error.to_string())
+                    })?)
+                }
+                TrackParam::Pan(pan) => {
+                    TrackParam::Pan(float_core::Pan::new(pan.get() * strength).map_err(
+                        |error| ToolError::new(ToolErrorCode::Validation, error.to_string()),
+                    )?)
+                }
+                other => other,
+            };
+            Command::SetTrackParam(value)
+        }
+        other => other,
     })
 }
 

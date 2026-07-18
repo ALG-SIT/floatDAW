@@ -6,7 +6,7 @@ import { I18nProvider } from "../i18n";
 import type { AppSettings } from "../types";
 
 const settings: AppSettings = {
-  general: { language: "en" },
+  general: { language: "en", terminology_mode: "friendly" },
   audio: {
     output_device: "dev-1",
     sample_rate: 48000,
@@ -14,6 +14,7 @@ const settings: AppSettings = {
     default_input_device: null,
     metronome_volume: 0.8,
   },
+  library: { loop_folders: [] },
 };
 
 const outputDevices = [
@@ -33,6 +34,7 @@ function render(language: "en" | "ja", extra?: Partial<React.ComponentProps<type
         actualSampleRate={48000}
         actualBufferSize={256}
         onChangeLanguage={() => undefined}
+        onChangeTerminology={() => undefined}
         onChangeAudio={() => undefined}
         onApplyAudio={() => undefined}
         onClose={() => undefined}
@@ -48,6 +50,9 @@ describe("SettingsModal", () => {
     expect(html).toContain("Settings");
     expect(html).toContain("General");
     expect(html).toContain("Audio");
+    expect(html).toContain("Friendly (results)");
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain('role="tablist"');
   });
 
   it("renders Japanese labels with ja language", () => {

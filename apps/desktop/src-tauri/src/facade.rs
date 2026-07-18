@@ -6,11 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
 use float_core::{
-    Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, BeatTick,
-    ClipContent, ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy,
-    DeleteClip, MediaId, MidiClipContent, MixerState, PermissionClass, PermissionLevel, Project,
-    SampleTime, SetLoopRegion, StretchMode, TICKS_PER_QUARTER, Timestamp, Track, TrackId,
-    TrackKind, TrackMixState, TrackParam, command_capability,
+    ActionId, ActionSource, Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext,
+    AudioClipContent, Batch, BeatTick, ClipContent, ClipExtent, ClipId, ClipPlacement, Command,
+    CommandImpl, CommandPolicy, DeleteClip, MediaId, MidiClipContent, MixerState, PermissionClass,
+    PermissionLevel, Project, ProjectRevision, SampleTime, SetLoopRegion, StretchMode,
+    TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
+    command_capability,
 };
 use float_engine::{
     AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
@@ -756,8 +757,12 @@ impl DesktopFacade {
                         content: ClipContent::Midi(content),
                     })],
                 );
-                self.service
-                    .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+                self.service.apply_batch(
+                    batch,
+                    user_context(PermissionLevel::ExecuteSafe, false)
+                        .with_source(ActionSource::Midi)
+                        .with_action_id("recording.midi_take"),
+                )?;
                 self.recording
                     .lock()
                     .map_err(|_| DesktopError::StateLock)?
@@ -852,6 +857,17 @@ impl DesktopFacade {
 
     /// Applies a safe untrusted WebView batch through the normal Service pipeline.
     pub fn apply_batch(&self, batch: Batch) -> Result<CommitView, DesktopError> {
+        self.apply_batch_with_metadata(batch, ActionSource::Ui, None, None)
+    }
+
+    /// Applies a safe WebView batch with explicit Action metadata and optional snapshot fence.
+    pub fn apply_batch_with_metadata(
+        &self,
+        batch: Batch,
+        source: ActionSource,
+        action_id: Option<ActionId>,
+        base_revision: Option<u64>,
+    ) -> Result<CommitView, DesktopError> {
         if batch_is_destructive(&batch) {
             return Err(DesktopError::Service(
                 float_engine::EngineServiceError::Command(
@@ -860,9 +876,19 @@ impl DesktopFacade {
                 .into(),
             ));
         }
-        let result = self
-            .service
-            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+        let mut context = user_context(PermissionLevel::ExecuteSafe, false).with_source(source);
+        if let Some(action_id) = action_id {
+            context = context.with_action_id(action_id);
+        }
+        let result = if let Some(base_revision) = base_revision {
+            self.service.apply_batch_at_revision(
+                batch,
+                ProjectRevision::new(base_revision),
+                context,
+            )?
+        } else {
+            self.service.apply_batch(batch, context)?
+        };
         Ok(CommitView::from(result))
     }
 
@@ -962,16 +988,44 @@ impl DesktopFacade {
         batch: Batch,
         confirmed: bool,
     ) -> Result<CommitView, DesktopError> {
+        self.apply_confirmed_destructive_with_metadata(
+            batch,
+            confirmed,
+            ActionSource::Ui,
+            None,
+            None,
+        )
+    }
+
+    /// Applies a confirmed destructive batch with source and snapshot audit metadata.
+    pub fn apply_confirmed_destructive_with_metadata(
+        &self,
+        batch: Batch,
+        confirmed: bool,
+        source: ActionSource,
+        action_id: Option<ActionId>,
+        base_revision: Option<u64>,
+    ) -> Result<CommitView, DesktopError> {
         if !batch_is_destructive(&batch) {
             return Err(DesktopError::NotDestructive);
         }
-        let result = self.service.apply_batch(
-            batch,
-            user_context(
-                PermissionLevel::ExecuteDestructiveRequiresConfirm,
-                confirmed,
-            ),
-        )?;
+        let mut context = user_context(
+            PermissionLevel::ExecuteDestructiveRequiresConfirm,
+            confirmed,
+        )
+        .with_source(source);
+        if let Some(action_id) = action_id {
+            context = context.with_action_id(action_id);
+        }
+        let result = if let Some(base_revision) = base_revision {
+            self.service.apply_batch_at_revision(
+                batch,
+                ProjectRevision::new(base_revision),
+                context,
+            )?
+        } else {
+            self.service.apply_batch(batch, context)?
+        };
         Ok(CommitView::from(result))
     }
 
@@ -1409,6 +1463,38 @@ impl DesktopFacade {
     /// Lists process-wide MCP proposals.
     pub fn list_drafts(&self) -> Result<Vec<DraftView>, DesktopError> {
         Ok(self.tool_api.list_drafts()?)
+    }
+
+    /// Returns the complete shared Action Registry for generated UI and help.
+    pub fn action_registry(&self) -> Vec<float_core::ActionDefinition> {
+        float_core::action_registry()
+    }
+
+    /// Creates a newly validated AI draft from enabled plan steps and strength.
+    pub fn edit_draft_plan(
+        &self,
+        draft_id: Uuid,
+        enabled_command_indices: Vec<usize>,
+        strength: f32,
+    ) -> Result<ProposalResult, DesktopError> {
+        Ok(self
+            .tool_api
+            .edit_draft_plan(draft_id, enabled_command_indices, strength)?)
+    }
+
+    /// Validates and stores an in-process AI plan without committing it.
+    pub fn propose_ai_batch(&self, batch: Batch) -> Result<ProposalResult, DesktopError> {
+        Ok(self.tool_api.propose_commands(batch, None)?)
+    }
+
+    /// Revalidates an AI draft against the latest project snapshot.
+    pub fn retry_draft(&self, draft_id: Uuid) -> Result<ProposalResult, DesktopError> {
+        Ok(self.tool_api.retry_draft(draft_id)?)
+    }
+
+    /// Cancels a pending AI draft without applying it.
+    pub fn cancel_draft(&self, draft_id: Uuid) -> Result<RejectDraftResult, DesktopError> {
+        Ok(self.tool_api.cancel_draft(draft_id)?)
     }
 
     /// Returns a small semantic-layer summary for the desktop UI.
