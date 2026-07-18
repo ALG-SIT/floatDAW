@@ -182,6 +182,20 @@ pub async fn import_media_new_track(
 }
 
 #[tauri::command]
+pub async fn create_midi_clip(
+    state: State<'_, DesktopRuntime>,
+    track_id: TrackId,
+    clip_id: ClipId,
+    start_sample: i64,
+    bars: u32,
+) -> Result<CommitView, String> {
+    state
+        .facade
+        .create_midi_clip(track_id, clip_id, start_sample, bars)
+        .map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
 }

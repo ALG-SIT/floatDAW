@@ -1014,6 +1014,8 @@ export default function App() {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [browserQuery, setBrowserQuery] = useState("");
+  const [importActivity, setImportActivity] = useState<null | { fileName: string; current: number; total: number }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
@@ -1183,7 +1185,7 @@ export default function App() {
   }, []);
 
   const run = useCallback(
-    async (operation: () => Promise<unknown>, shouldRefresh = true) => {
+    async (operation: () => Promise<unknown>, shouldRefresh = true): Promise<boolean> => {
       dispatch({ type: "busy", busy: true });
       dispatch({ type: "error", error: null });
       markCommandIssued();
@@ -1195,8 +1197,10 @@ export default function App() {
         if (shouldRefresh && !frontendDeliveryFrozen()) {
           await refresh();
         }
+        return true;
       } catch (error) {
         dispatch({ type: "error", error: errorMessage(error) });
+        return false;
       } finally {
         markCommandSettled();
         dispatch({ type: "busy", busy: false });
@@ -1205,23 +1209,82 @@ export default function App() {
     [refresh],
   );
 
-  const handleDroppedFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
-    await run(async () => {
-      for (const path of paths) {
-        if (trackId) {
-          await invoke("import_media_to_track", { path, trackId, startSample: sample });
-        } else {
-          await invoke("import_media_new_track", { path, startSample: sample });
+  const importFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
+    if (paths.length === 0 || importActivity) return;
+    try {
+      await run(async () => {
+        for (const [index, path] of paths.entries()) {
+          const fileName = path.split(/[/\\]/).pop() ?? path;
+          setImportActivity({ fileName, current: index + 1, total: paths.length });
+          try {
+            if (trackId) {
+              await invoke("import_media_to_track", { path, trackId, startSample: sample });
+            } else {
+              await invoke("import_media_new_track", { path, startSample: sample });
+            }
+            addRecentFile(path);
+          } catch (error) {
+            throw new Error(`${fileName}: ${errorMessage(error)}`);
+          }
         }
-        addRecentFile(path);
-      }
-    });
-  }, [run, addRecentFile]);
+      });
+    } finally {
+      setImportActivity(null);
+    }
+  }, [run, addRecentFile, importActivity]);
+
+  const chooseAndImportAudio = useCallback(async (trackId: string | null = null) => {
+    try {
+      const path = await invoke<string | null>("pick_audio_file");
+      if (path) await importFiles([path], trackId, transport?.position_sample ?? 0);
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
+  }, [importFiles, transport?.position_sample]);
+
+  const handleDroppedFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
+    const target = trackId && tracks.find((track) => track.track_id === trackId)?.kind === "audio" ? trackId : null;
+    await importFiles(paths, target, sample);
+  }, [importFiles, tracks]);
 
   const applyBatch = useCallback(
     (batch: Batch) => run(() => invoke("apply_batch", { batch })),
     [run],
   );
+
+  const saveProject = useCallback(async () => {
+    await run(async () => {
+      await invoke("save_project");
+      const project = await invoke<DesktopStateType>("query_state");
+      markProjectionApplied(project.revision);
+      dispatch({ type: "project", project });
+    }, false);
+  }, [run]);
+
+  const addAudioTrack = useCallback(async () => {
+    const id = crypto.randomUUID();
+    if (await applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] })) {
+      setSelectedTrackId(id);
+    }
+  }, [applyBatch, tracks.length]);
+
+  const addMidiTrack = useCallback(async () => {
+    const id = crypto.randomUUID();
+    if (await applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID()))) {
+      setSelectedTrackId(id);
+    }
+  }, [applyBatch, tracks.length]);
+
+  const createMidiClip = useCallback(async (trackId: string, startSample: number) => {
+    const clipId = crypto.randomUUID();
+    const ok = await run(() => invoke("create_midi_clip", { trackId, clipId, startSample: Math.max(0, Math.round(startSample)), bars: 4 }));
+    if (ok) {
+      setSelectedTrackId(trackId);
+      setSelectedClipIds(new Set([clipId]));
+      setLastSelectedClipId(clipId);
+      setBottomTab("piano");
+    }
+  }, [run]);
 
   const controlTransport = useCallback(async (action: "play" | "stop") => {
     const started = performance.now();
@@ -1588,7 +1651,7 @@ export default function App() {
 
       if (isCmdOrCtrl && event.key.toLowerCase() === "s") {
         event.preventDefault();
-        void run(() => invoke("save_project"), false);
+        void saveProject();
         return;
       }
 
@@ -1668,7 +1731,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -1808,6 +1871,21 @@ export default function App() {
 
 
   const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+  const normalizedBrowserQuery = browserQuery.trim().toLocaleLowerCase();
+  const filteredTracks = normalizedBrowserQuery
+    ? tracks.filter((track) => `${track.name} ${track.kind}`.toLocaleLowerCase().includes(normalizedBrowserQuery))
+    : tracks;
+  const filteredRecentFiles = normalizedBrowserQuery
+    ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
+    : recentFiles;
+  const paletteCommands = [
+    { label: "Import audio", icon: "⌘", action: () => void chooseAndImportAudio() },
+    { label: "Add audio track", icon: "⌘", action: () => void addAudioTrack() },
+    { label: "Add MIDI track", icon: "⌘", action: () => void addMidiTrack() },
+    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "⌘", action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
+    { label: "Save project", icon: "⌘", action: () => void saveProject() },
+    { label: "Ask Partner about selection", icon: "◇", action: () => setContextTab("partner") },
+  ];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
@@ -1848,31 +1926,31 @@ export default function App() {
           <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
           <label className="search-field">
             <span aria-hidden="true">⌕</span>
-            <input placeholder={t("browser.searchPlaceholder")} />
+            <input value={browserQuery} onChange={(event) => setBrowserQuery(event.target.value)} placeholder={t("browser.searchPlaceholder")} />
             <kbd>⌘F</kbd>
           </label>
         </div>
         <nav className="browser-tabs" aria-label="Browser categories">
-          <button className="active">{t("browser.tabProject")}</button><button>{t("browser.tabPlugins")}</button><button>{t("browser.tabPresets")}</button>
+          <button className="active">{t("browser.tabProject")}</button><button disabled title="Coming soon">{t("browser.tabPlugins")}</button><button disabled title="Coming soon">{t("browser.tabPresets")}</button>
         </nav>
         <div className="browser-tree">
           <p className="tree-label">{t("browser.projectTracks")}</p>
-          {tracks.map((track, index) => (
-            <button className="tree-item" key={track.track_id} onClick={() => setContextTab("inspector")}>
+          {filteredTracks.map((track, index) => (
+            <button className="tree-item" key={track.track_id} onClick={() => { setSelectedTrackId(track.track_id); setContextTab("inspector"); }}>
               <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
               <span><strong>{track.name}</strong><small>{track.kind} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
               <b>{track.effects.length}</b>
             </button>
           ))}
           <p className="tree-label">{t("browser.quickAccess")}</p>
-          <button className="tree-item">
+          <button className="tree-item" onClick={() => setBrowserQuery("")}>
             <i style={{ background: "transparent" }} />
             <span>
               <strong title={t("browser.recentMedia")}>{t("browser.recentMedia")}</strong>
               <small>{t("browser.recentMediaDetail")}</small>
             </span>
           </button>
-          <button className="tree-item">
+          <button className="tree-item" disabled title="Coming soon">
             <i style={{ background: "transparent" }} />
             <span>
               <strong title={t("browser.favorites")}>{t("browser.favorites")}</strong>
@@ -1911,11 +1989,11 @@ export default function App() {
               )}
             </div>
             
-            {recentFiles.length === 0 ? (
+            {filteredRecentFiles.length === 0 ? (
               <p style={{ fontSize: "11px", color: "#888", margin: "8px 0" }}>{t("browser.previewNoFiles")}</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxHeight: "150px", overflowY: "auto" }}>
-                {recentFiles.map((file) => {
+                {filteredRecentFiles.map((file) => {
                   const parts = file.split(/[/\\]/);
                   const name = parts[parts.length - 1];
                   const isSelected = selectedPreviewFile === file;
@@ -1994,16 +2072,10 @@ export default function App() {
                 gap: "6px"
               }}>
                 <button 
-                  disabled={ui.busy}
+                  disabled={ui.busy || !!importActivity}
                   onClick={() => {
-                    void run(async () => {
-                      const playhead = transport?.position_sample ?? 0;
-                      if (selectedTrackId) {
-                        await invoke("import_media_to_track", { path: selectedPreviewFile, trackId: selectedTrackId, startSample: playhead });
-                      } else {
-                        await invoke("import_media_new_track", { path: selectedPreviewFile, startSample: playhead });
-                      }
-                    });
+                    const target = selectedTrack?.kind === "audio" ? selectedTrack.track_id : null;
+                    void importFiles([selectedPreviewFile], target, transport?.position_sample ?? 0);
                   }}
                   style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "#ff9900", border: "none", color: "#000", fontWeight: "bold", borderRadius: "3px" }}
                 >
@@ -2013,7 +2085,7 @@ export default function App() {
             )}
           </div>
         </div>
-        <button className="import-drop" disabled={ui.busy} onClick={() => void run(() => invoke("import_media"))}>
+        <button className="import-drop" disabled={ui.busy || !!importActivity} onClick={() => void chooseAndImportAudio()}>
           <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
         </button>
       </aside>
@@ -2034,7 +2106,7 @@ export default function App() {
       <section className="editor-pane">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className="project-state">● {t("topbar.saved")}</span></div>
+            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
@@ -2074,14 +2146,14 @@ export default function App() {
               {backend?.state ?? "unknown"}
             </span>
             <button
-              disabled={ui.busy}
-              onClick={() => void run(() => invoke("import_media"))}
+              disabled={ui.busy || !!importActivity}
+              onClick={() => void chooseAndImportAudio()}
             >
               {t("app.import")}
             </button>
             <button
               disabled={ui.busy}
-              onClick={() => void run(() => invoke("save_project"), false)}
+              onClick={() => void saveProject()}
             >
               {t("app.save")}
             </button>
@@ -2100,11 +2172,15 @@ export default function App() {
         {ui.project.load_notice && (
           <div className="notice">{ui.project.load_notice}</div>
         )}
-        {ui.error && <div className="error">{ui.error}</div>}
+        {importActivity && <div className="import-activity" role="status" aria-live="polite">
+          <div><strong>{t("import.loading")}</strong><span>{importActivity.fileName}</span><small>{importActivity.current} / {importActivity.total}</small></div>
+          <div className="indeterminate-progress" aria-hidden="true"><i /></div>
+        </div>}
+        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}>×</button></div>}
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
-            表示が最新でない可能性があります（再同期に失敗）。
-            <button style={{ marginLeft: 8 }} onClick={retrySync}>再試行</button>
+            {t("sync.stale")}
+            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
           </div>
         )}
         <MediaIssuesBanner
@@ -2362,8 +2438,9 @@ export default function App() {
                     });
                   }}
                 />)}
-                <div className="add-track-row"><button data-testid="add-audio-track" onClick={() => { const id = crypto.randomUUID(); void applyBatch({ label: "Add audio track", commands: [{ kind: "add_track", payload: { id, kind: "audio", name: `Audio ${tracks.length + 1}` } }] }); }}>{t("arrangement.addAudioTrack")}</button>
-                <button onClick={() => { const id = crypto.randomUUID(); void applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID())); }}>{t("arrangement.addMidiTrack")}</button></div>
+                <div className="add-track-row"><button data-testid="add-audio-track" onClick={() => void addAudioTrack()}>{t("arrangement.addAudioTrack")}</button>
+                <button onClick={() => void addMidiTrack()}>{t("arrangement.addMidiTrack")}</button>
+                {selectedTrack?.kind === "midi" && <button className="primary-action" onClick={() => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0)}>{t("arrangement.createMidiClip")}</button>}</div>
               </div>
               <Timeline
               ref={timelineRef}
@@ -2376,6 +2453,7 @@ export default function App() {
               expandedTrackIds={expandedTrackIds}
               parameterMetadata={parameterMetadata}
               onDroppedFiles={handleDroppedFiles}
+              onCreateMidiClip={(trackId, sample) => void createMidiClip(trackId, sample)}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               selectedClipIds={selectedClipIds}
@@ -3105,7 +3183,7 @@ export default function App() {
         <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>
           <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
           <p className="tree-label">{t("palette.availableCommands")}</p>
-          {["Import audio", "Add audio track", "Add MIDI track", "Save project", "Ask Partner about selected audio"].filter((item) => item.toLowerCase().includes(paletteQuery.toLowerCase())).map((item, index) => <button key={item}><span>{index < 4 ? "⌘" : "◇"}</span><strong>{item}</strong><small>{index < 4 ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
+          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><span>{item.icon}</span><strong>{item.label}</strong><small>{item.icon === "⌘" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
         </section>
       </div>}
       {showExportDialog && (

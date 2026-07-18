@@ -60,6 +60,7 @@ interface Props {
   expandedTrackIds: Set<string>;
   parameterMetadata: ParameterMetadata[];
   onDroppedFiles?: (paths: string[], trackId: string | null, sample: number) => void;
+  onCreateMidiClip?: (trackId: string, sample: number) => void;
 }
 
 interface ViewState { startSample: number; samplesPerPixel: number }
@@ -77,7 +78,7 @@ interface DragState {
   altPressed?: boolean;
 }
 interface RubberBand { startX: number; startY: number; x: number; y: number }
-interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null }
+interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null; trackId?: string | null; sample?: number }
 
 export interface TimelineRef {
   remove: () => void;
@@ -157,6 +158,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [dragVersion, setDragVersion] = useState(0);
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null } | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
@@ -171,6 +173,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const dropLoc = pendingDropLocation.current;
       if (!dropLoc) return;
       pendingDropLocation.current = null;
+      setDropTarget(null);
       const { trackId, sample } = dropLoc;
       const paths = event.payload.paths;
       if (paths && paths.length > 0 && props.onDroppedFiles) {
@@ -851,14 +854,21 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       onDragOver={(e) => {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
+        const rect = containerRef.current!.getBoundingClientRect();
+        const y = e.clientY - rect.top;
+        const layout = trackLayouts.find((item) => y >= item.top && y < item.top + item.height);
+        const track = layout ? tracks.find((item) => item.track_id === layout.trackId) : null;
+        setDropTarget(layout && track?.kind === "audio" ? { top: layout.top, height: layout.height, trackId: layout.trackId } : { top: RULER_HEIGHT_PX, height: totalHeight - RULER_HEIGHT_PX, trackId: null });
       }}
+      onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropTarget(null); }}
       onDrop={(e) => {
         e.preventDefault();
         const rect = containerRef.current!.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         const targetLayout = trackLayouts.find((l) => y >= l.top && y < l.top + l.height);
-        const trackId = targetLayout ? targetLayout.trackId : null;
+        const targetTrack = targetLayout ? tracks.find((track) => track.track_id === targetLayout.trackId) : null;
+        const trackId = targetTrack?.kind === "audio" ? targetTrack.track_id : null;
         const vp = buildViewport();
         let sample = 0;
         if (vp) {
@@ -873,9 +883,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         if (p.y < RULER_HEIGHT_PX) return;
         const hit = hitTest(p.x, p.y);
         if (hit && !selectedClipIds.has(hit.clip.clip_id)) onSelectionChange(new Set([hit.clip.clip_id]), hit.clip.clip_id);
-        setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null });
+        const layout = trackLayouts.find((item) => p.y >= item.top && p.y < item.top + item.height);
+        const vp = buildViewport();
+        const sample = vp ? quantize(Math.max(0, Math.round(xToSample(p.x * vp.dpr, vp)))) : 0;
+        setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null, trackId: layout?.trackId ?? null, sample });
       }}>
       <canvas ref={glRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+      {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{dropTarget.trackId ? t("timeline.dropOnTrack") : t("timeline.dropNewTrack")}</strong></div>}
 
       {/* Marker Lane */}
       <div className="timeline-marker-lane"
@@ -1023,7 +1037,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { deleteMarker(menu.markerId!); setMenu(null); }}>{t("timeline.menuDeleteMarker")}</button>
           </>
         ) : (
-          <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
+          <>
+            {menu.trackId && tracks.find((track) => track.track_id === menu.trackId)?.kind === "midi" && <button onClick={() => { props.onCreateMidiClip?.(menu.trackId!, menu.sample ?? 0); setMenu(null); }}>{t("timeline.createMidiClip")}</button>}
+            <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
+          </>
         )}
       </div>}
     </div>

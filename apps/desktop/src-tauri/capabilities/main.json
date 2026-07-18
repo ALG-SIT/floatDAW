@@ -55,6 +55,7 @@
     "allow-output-devices",
     "allow-import-media-to-track",
     "allow-import-media-new-track",
+    "allow-create-midi-clip",
     "allow-pick-audio-file"
   ]
 }

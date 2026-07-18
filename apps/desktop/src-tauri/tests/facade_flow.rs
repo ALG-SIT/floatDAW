@@ -40,6 +40,7 @@ fn setup() -> (
         project_dir,
         "test",
         None,
+        Some(0),
         Arc::new(Mutex::new(BackendStatusView::default())),
     );
     (temp, service, facade, drafts)
@@ -75,6 +76,43 @@ fn facade_apply_batch_revalidates_untrusted_webview_commands() {
         .apply_batch(add_track_batch(missing, "Validated track"))
         .unwrap();
     assert_eq!(facade.query_state().unwrap().revision, 1);
+}
+
+#[test]
+fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
+    let (_temp, _service, facade, _drafts) = setup();
+    assert!(!facade.query_state().unwrap().has_unsaved_changes);
+
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add MIDI track",
+            vec![Command::AddTrack(AddTrack {
+                id: track,
+                kind: TrackKind::Midi,
+                name: "MIDI 1".to_owned(),
+            })],
+        ))
+        .unwrap();
+    assert!(facade.query_state().unwrap().has_unsaved_changes);
+
+    let clip = ClipId::from_uuid(Uuid::new_v4());
+    facade.create_midi_clip(track, clip, 0, 4).unwrap();
+    let state = facade.query_state().unwrap();
+    let created = &state.tracks[0].clips[0];
+    assert_eq!(created.clip_id, clip);
+    assert!(matches!(
+        &created.content,
+        float_core::ClipContent::Midi(content)
+            if content.notes.is_empty()
+                && content.events.is_empty()
+                && content.local_len.get() == 4 * 4 * float_core::TICKS_PER_QUARTER
+    ));
+
+    let saved = facade.save_project().unwrap();
+    let state = facade.query_state().unwrap();
+    assert_eq!(saved, state.revision);
+    assert!(!state.has_unsaved_changes);
 }
 
 #[test]

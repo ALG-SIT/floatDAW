@@ -13,7 +13,7 @@ pub mod settings;
 mod webview_tuning;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use float_engine::EngineServiceThread;
@@ -23,7 +23,9 @@ use float_tools::{
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+};
 
 pub use facade::{
     BackendStatusView, DesktopError, DesktopFacade, DesktopStateView, HistoryMoveView,
@@ -33,6 +35,12 @@ pub use facade::{
 use runtime::AudioHost;
 
 pub use runtime::ResidentHttpServer;
+
+#[derive(Default)]
+struct LaunchDocument {
+    path: Mutex<Option<PathBuf>>,
+    ready: Condvar,
+}
 
 /// Managed lifetime state for the resident engine, audio host, and local MCP bridge.
 pub struct DesktopRuntime {
@@ -94,6 +102,7 @@ enum DesktopEvent {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch_document = Arc::new(LaunchDocument::default());
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
@@ -107,13 +116,17 @@ pub fn run() {
     let builder = builder.invoke_handler(base_invoke_handler());
     #[cfg(feature = "e2e")]
     let builder = builder.invoke_handler(e2e_invoke_handler());
+    let startup_document = Arc::clone(&launch_document);
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let app_handle = app.handle().clone();
+            let startup_document = Arc::clone(&startup_document);
             std::thread::Builder::new()
                 .name("float-desktop-startup".to_owned())
                 .spawn(move || {
-                    if let Err(error) = initialize_desktop_runtime(app_handle.clone()) {
+                    if let Err(error) =
+                        initialize_desktop_runtime(app_handle.clone(), &startup_document)
+                    {
                         eprintln!("Float DAW desktop startup aborted: {error}");
                         app_handle.exit(0);
                     }
@@ -123,7 +136,20 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Float DAW desktop")
-        .run(|app_handle, event| {
+        .run(move |app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = &event
+                && app_handle.try_state::<DesktopRuntime>().is_none()
+                && let Some(path) = urls
+                    .iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"))
+                && let Ok(mut pending) = launch_document.path.lock()
+                && pending.is_none()
+            {
+                *pending = Some(path);
+                launch_document.ready.notify_all();
+            }
             if let tauri::RunEvent::Exit = event
                 && let Some(runtime) = app_handle.try_state::<DesktopRuntime>()
             {
@@ -148,6 +174,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::pick_audio_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
+        commands::create_midi_clip,
         commands::save_project,
         commands::resolve_missing_media,
         commands::relink_missing_media,
@@ -201,6 +228,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::pick_audio_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
+        commands::create_midi_clip,
         commands::save_project,
         commands::resolve_missing_media,
         commands::relink_missing_media,
@@ -243,14 +271,17 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
     ]
 }
 
-fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+fn initialize_desktop_runtime(
+    app: tauri::AppHandle,
+    launch_document: &LaunchDocument,
+) -> Result<(), Box<dyn std::error::Error>> {
     debug_assert_eq!(
         std::thread::current().name(),
         Some("float-desktop-startup"),
         "desktop startup must not run on the main thread"
     );
 
-    let selected = select_project_dir(&app)?;
+    let selected = select_project_dir(&app, launch_document)?;
     let project_dir = selected.path;
     let force_new = selected.force_new;
 
@@ -272,6 +303,12 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
         let app_version = app.package_info().version.to_string();
         let (service, rt, decision) =
             open_project_service_from_plan(&project_dir, &app_version, plan)?;
+        let opened_revision = service.snapshot()?.revision().get();
+        let initial_saved_revision = match decision {
+            float_tools::ProjectOpenDecision::Created
+            | float_tools::ProjectOpenDecision::LoadedCurrent => Some(opened_revision),
+            float_tools::ProjectOpenDecision::LoadedBackup => None,
+        };
         let config_dir = app.path().app_config_dir()?;
         let settings_path = config_dir.join("settings.json");
         let settings = crate::settings::load_settings(&settings_path)
@@ -340,7 +377,8 @@ fn initialize_desktop_runtime(app: tauri::AppHandle) -> Result<(), Box<dyn std::
             tool_api,
             project_dir.clone(),
             app_version,
-            load_notice.or_else(|| Some(format!("Project open decision: {decision:?}"))),
+            load_notice,
+            initial_saved_revision,
             backend,
         );
         let bridge = BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None)?;
@@ -481,6 +519,7 @@ struct SelectedProject {
 
 fn select_project_dir<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
+    launch_document: &LaunchDocument,
 ) -> Result<SelectedProject, Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let force_new = args.iter().any(|arg| arg == "--new-project");
@@ -500,18 +539,90 @@ fn select_project_dir<R: tauri::Runtime>(
     }
 
     if force_new {
-        let path = std::env::temp_dir().join(format!("float-daw-{}", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("float-daw-{}.floatproj", uuid::Uuid::new_v4()));
         return Ok(SelectedProject { path, force_new });
     }
 
-    let path = app
+    let opened_path = launch_document
+        .path
+        .lock()
+        .ok()
+        .and_then(|pending| {
+            launch_document
+                .ready
+                .wait_timeout(pending, Duration::from_millis(800))
+                .ok()
+        })
+        .and_then(|(mut pending, _)| pending.take());
+    if let Some(path) = opened_path {
+        return Ok(SelectedProject {
+            path,
+            force_new: false,
+        });
+    }
+
+    let choice = app
         .dialog()
-        .file()
-        .set_title("Open or create a Float DAW project directory")
-        .blocking_pick_folder()
-        .ok_or_else(|| -> Box<dyn std::error::Error> { "project selection was cancelled".into() })?
-        .into_path()
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+        .message("Create a new Float project or open an existing .floatproj project?")
+        .title("Float DAW")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "New Project".to_owned(),
+            "Open Project".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .blocking_show_with_result();
+
+    let create_new = matches!(choice, MessageDialogResult::Yes)
+        || matches!(&choice, MessageDialogResult::Custom(label) if label == "New Project");
+    let open_existing = matches!(choice, MessageDialogResult::No)
+        || matches!(&choice, MessageDialogResult::Custom(label) if label == "Open Project");
+    let (path, force_new) = if create_new {
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Create Float DAW Project")
+            .set_file_name("Untitled.floatproj")
+            .add_filter("Float DAW Project", &["floatproj"])
+            .blocking_save_file()
+            .ok_or_else(|| -> Box<dyn std::error::Error> {
+                "project creation was cancelled".into()
+            })?;
+        let mut path = selected
+            .into_path()
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "floatproj")
+        {
+            path.set_extension("floatproj");
+        }
+        if path.exists() {
+            return Err(
+                "choose a new project name; replacing an existing project is not supported".into(),
+            );
+        }
+        (path, true)
+    } else if open_existing {
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Open Float DAW Project")
+            .add_filter("Float DAW Project", &["floatproj"])
+            .blocking_pick_file()
+            .ok_or_else(|| -> Box<dyn std::error::Error> {
+                "project selection was cancelled".into()
+            })?;
+        (
+            selected
+                .into_path()
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?,
+            false,
+        )
+    } else {
+        return Err("project selection was cancelled".into());
+    };
 
     Ok(SelectedProject { path, force_new })
 }

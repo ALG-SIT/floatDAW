@@ -41,6 +41,11 @@ description = "Allows the main editor to request atomic project save."
 commands.allow = ["save_project"]
 
 [[permission]]
+identifier = "allow-create-midi-clip"
+description = "Allows the main editor to create a validated empty MIDI clip."
+commands.allow = ["create_midi_clip"]
+
+[[permission]]
 identifier = "allow-resolve-missing-media"
 description = "Allows the main editor to apply one missing-file resolver decision."
 commands.allow = ["resolve_missing_media"]

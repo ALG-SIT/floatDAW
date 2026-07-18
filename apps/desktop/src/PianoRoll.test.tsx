@@ -4,6 +4,7 @@ import {
   xToTick,
   keyToY,
   yToKey,
+  createMidiNoteAtGridPosition,
   getSnapTicks,
   snapTick,
   midiValueToY,
@@ -12,6 +13,7 @@ import {
   getNotesInRubberband,
   isBlackKey,
   TICKS_PER_QUARTER,
+  DEFAULT_NOTE_LEN,
 } from "./PianoRoll";
 import type { MidiNote } from "./types";
 
@@ -62,6 +64,49 @@ describe("PianoRoll Coordinates and Helpers", () => {
 
       // If useSnap is false (e.g. Alt key pressed)
       expect(snapTick(500_000, snapMode, false)).toBe(500_000);
+    });
+  });
+
+  describe("Note drawing", () => {
+    it("creates a snapped note at the clicked pitch", () => {
+      const note = createMidiNoteAtGridPosition(
+        52,
+        keyToY(64, 20) + 5,
+        100,
+        20,
+        "1/8",
+        true,
+        480_000,
+        TICKS_PER_QUARTER * 4,
+      );
+
+      expect(note).toEqual({
+        start: 480_000,
+        len: 480_000,
+        key: 64,
+        velocity: 96,
+      });
+    });
+
+    it("keeps drawn notes inside the MIDI clip and clamps the pitch", () => {
+      const clipLength = TICKS_PER_QUARTER;
+      const note = createMidiNoteAtGridPosition(
+        10_000,
+        -100,
+        100,
+        20,
+        "off",
+        false,
+        DEFAULT_NOTE_LEN,
+        clipLength,
+      );
+
+      expect(note?.key).toBe(127);
+      expect((note?.start ?? 0) + (note?.len ?? 0)).toBe(clipLength);
+    });
+
+    it("does not create a note for an empty clip extent", () => {
+      expect(createMidiNoteAtGridPosition(0, 0, 100, 20, "1/16", true, DEFAULT_NOTE_LEN, 0)).toBeNull();
     });
   });
 

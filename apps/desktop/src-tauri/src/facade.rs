@@ -6,11 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Emitter;
 
 use float_core::{
-    Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent,
-    ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy, DeleteClip, MediaId,
-    MixerState, PermissionClass, PermissionLevel, Project, SampleTime, SetLoopRegion, StretchMode,
-    TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
-    command_capability,
+    Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext, AudioClipContent, Batch, BeatTick,
+    ClipContent, ClipExtent, ClipId, ClipPlacement, Command, CommandImpl, CommandPolicy,
+    DeleteClip, MediaId, MidiClipContent, MixerState, PermissionClass, PermissionLevel, Project,
+    SampleTime, SetLoopRegion, StretchMode, TICKS_PER_QUARTER, Timestamp, Track, TrackId,
+    TrackKind, TrackMixState, TrackParam, command_capability,
 };
 use float_engine::{
     AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
@@ -31,6 +31,32 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_UI_BATCH_SIZE: usize = 64;
+
+fn advance_musical_bars(
+    meter_map: &float_core::MeterMap,
+    start: BeatTick,
+    bars: u32,
+) -> Result<BeatTick, float_core::TimeModelError> {
+    let mut cursor = start;
+    for _ in 0..bars {
+        let signature = meter_map.time_signature_at(cursor);
+        let ticks_per_beat = TICKS_PER_QUARTER
+            .checked_mul(4)
+            .and_then(|ticks| ticks.checked_div(i64::from(signature.denominator())))
+            .ok_or(float_core::TimeModelError::ArithmeticOverflow { kind: "BeatTick" })?;
+        let bar_ticks = ticks_per_beat
+            .checked_mul(i64::from(signature.numerator()))
+            .ok_or(float_core::TimeModelError::ArithmeticOverflow { kind: "BeatTick" })?;
+        let nominal_end = cursor.checked_add(bar_ticks)?;
+        cursor = meter_map
+            .segments()
+            .iter()
+            .map(float_core::MeterSegment::start_beat)
+            .find(|change| *change > cursor && *change < nominal_end)
+            .unwrap_or(nominal_end);
+    }
+    Ok(cursor)
+}
 
 /// JSON waveform response carrying explicit covered source bounds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -145,6 +171,8 @@ pub struct DesktopStateView {
     pub load_notice: Option<String>,
     /// Current committed project revision.
     pub revision: u64,
+    /// Whether the current revision differs from the last explicit successful save.
+    pub has_unsaved_changes: bool,
     /// Project timeline sample rate.
     pub sample_rate: u32,
     /// Tempo at musical origin, retained for compact transport controls.
@@ -274,6 +302,12 @@ pub enum DesktopError {
     /// Consolidation requires one or more audio clips on exactly one track.
     #[error("consolidate requires audio clips from one track")]
     InvalidConsolidation,
+    /// Empty MIDI clips can only be created on MIDI tracks.
+    #[error("MIDI clips can only be created on a MIDI track")]
+    InvalidMidiClipTarget,
+    /// Empty MIDI clip length is deliberately bounded at the IPC boundary.
+    #[error("MIDI clip bars must be between 1 and 64")]
+    InvalidMidiClipBars,
 }
 
 enum ActiveRecording {
@@ -309,6 +343,7 @@ pub struct DesktopFacade {
     project_dir: PathBuf,
     app_version: String,
     load_notice: Option<String>,
+    last_saved_revision: Arc<Mutex<Option<u64>>>,
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
 }
@@ -326,6 +361,7 @@ impl DesktopFacade {
         project_dir: PathBuf,
         app_version: impl Into<String>,
         load_notice: Option<String>,
+        initial_saved_revision: Option<u64>,
         backend: Arc<Mutex<BackendStatusView>>,
     ) -> Self {
         Self {
@@ -334,6 +370,7 @@ impl DesktopFacade {
             project_dir,
             app_version: app_version.into(),
             load_notice,
+            last_saved_revision: Arc::new(Mutex::new(initial_saved_revision)),
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
         }
@@ -393,10 +430,16 @@ impl DesktopFacade {
             .tempo_segments
             .first()
             .map_or(120.0, float_core::TempoSegment::bpm);
+        let has_unsaved_changes = self
+            .last_saved_revision
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .is_none_or(|saved| saved != overview.revision);
         Ok(DesktopStateView {
             project_path: self.project_dir.clone(),
             load_notice: self.load_notice.clone(),
             revision: overview.revision,
+            has_unsaved_changes,
             sample_rate: overview.sample_rate,
             tempo_bpm,
             tempo_changes: overview.tempo_segments,
@@ -817,6 +860,51 @@ impl DesktopFacade {
                 .into(),
             ));
         }
+        let result = self
+            .service
+            .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
+        Ok(CommitView::from(result))
+    }
+
+    /// Creates one empty, meter-aware MIDI clip through the normal command pipeline.
+    pub fn create_midi_clip(
+        &self,
+        track: TrackId,
+        clip: ClipId,
+        start_sample: i64,
+        bars: u32,
+    ) -> Result<CommitView, DesktopError> {
+        if !(1..=64).contains(&bars) {
+            return Err(DesktopError::InvalidMidiClipBars);
+        }
+        let start_sample = SampleTime::new(start_sample)?;
+        let snapshot = self.service.snapshot()?;
+        let project = snapshot.project();
+        let Some(target) = project.track(track) else {
+            return Err(DesktopError::InvalidMidiClipTarget);
+        };
+        if target.kind() != TrackKind::Midi {
+            return Err(DesktopError::InvalidMidiClipTarget);
+        }
+
+        let start = project.meta().tempo_map().sample_to_beat(start_sample);
+        let end = advance_musical_bars(project.meta().meter_map(), start, bars)?;
+        let len = BeatTick::new(end.get() - start.get())?;
+        let batch = Batch::new(
+            "Create MIDI clip",
+            vec![Command::AddClip(AddClip {
+                track,
+                clip,
+                placement: ClipPlacement::Musical { start },
+                extent: ClipExtent::Musical { len },
+                content: ClipContent::Midi(MidiClipContent {
+                    notes: Vec::new(),
+                    events: Vec::new(),
+                    local_start: BeatTick::ZERO,
+                    local_len: len,
+                }),
+            })],
+        );
         let result = self
             .service
             .apply_batch(batch, user_context(PermissionLevel::ExecuteSafe, false))?;
@@ -1274,7 +1362,12 @@ impl DesktopFacade {
         let result = self
             .service
             .save_project(&self.project_dir, self.app_version.clone())?;
-        Ok(result.manifest().project_revision().get())
+        let revision = result.manifest().project_revision().get();
+        *self
+            .last_saved_revision
+            .lock()
+            .map_err(|_| DesktopError::StateLock)? = Some(revision);
+        Ok(revision)
     }
 
     /// Applies one runtime-only transport action.

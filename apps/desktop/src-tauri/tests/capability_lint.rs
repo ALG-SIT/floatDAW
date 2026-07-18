@@ -11,6 +11,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "import_media",
     "import_media_to_track",
     "import_media_new_track",
+    "create_midi_clip",
     "pick_audio_file",
     "save_project",
     "resolve_missing_media",

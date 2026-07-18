@@ -315,6 +315,7 @@ export interface DesktopState {
   project_path: string;
   load_notice: string | null;
   revision: number;
+  has_unsaved_changes: boolean;
   sample_rate: number;
   tempo_bpm: number;
   tempo_changes: TempoChange[];

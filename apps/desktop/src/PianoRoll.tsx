@@ -27,6 +27,38 @@ export function yToKey(y: number, zoomY: number): number {
   return 127 - Math.floor(y / zoomY);
 }
 
+export function createMidiNoteAtGridPosition(
+  x: number,
+  y: number,
+  zoomX: number,
+  zoomY: number,
+  snapMode: SnapMode,
+  useSnap: boolean,
+  requestedLength: number,
+  clipLength: number,
+): MidiNote | null {
+  const safeClipLength = Math.max(0, Math.round(clipLength));
+  if (safeClipLength === 0) return null;
+
+  const minimumLength = Math.min(MIN_NOTE_LEN, safeClipLength);
+  const maximumStart = Math.max(0, safeClipLength - minimumLength);
+  const start = Math.min(
+    maximumStart,
+    snapTick(xToTick(x, zoomX), snapMode, useSnap),
+  );
+  const len = Math.max(
+    minimumLength,
+    Math.min(Math.max(minimumLength, Math.round(requestedLength)), safeClipLength - start),
+  );
+
+  return {
+    start,
+    len,
+    key: Math.max(0, Math.min(127, yToKey(y, zoomY))),
+    velocity: 96,
+  };
+}
+
 export function getSnapTicks(snapMode: SnapMode): number {
   switch (snapMode) {
     case "bar":
@@ -163,6 +195,7 @@ export function PianoRoll({
   const [selectedNotes, setSelectedNotes] = useState<MidiNote[]>([]);
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
 
   // Mouse editing states
   const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity" | "cc_move">("idle");
@@ -190,6 +223,23 @@ export function PianoRoll({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setSelectedNotes([]);
+    setSelectedEventIndices([]);
+    setDraggedNotes(null);
+    setDraggedEvents(null);
+    setEditMode("idle");
+  }, [clip.clip_id]);
+
+  useEffect(() => {
+    setSelectedNotes((previous) =>
+      previous.filter((selected) => notes.some((note) => isNoteSelected(selected, [note]))),
+    );
+    setSelectedEventIndices((previous) =>
+      previous.filter((index) => index >= 0 && index < (midiContent?.events?.length ?? 0)),
+    );
+  }, [notes, midiContent?.events]);
 
   // Total ticks to render (clip length or max note end, at least 4 bars)
   const totalTicks = useMemo(() => {
@@ -243,7 +293,7 @@ export function PianoRoll({
     return kind.value;
   }, []);
 
-  const ccLaneHeight = 120;
+  const ccLaneHeight = 80;
 
   const eventToY = useCallback((value: number): number => {
     return midiValueToY(value, laneType, ccLaneHeight);
@@ -332,6 +382,8 @@ export function PianoRoll({
       const step = getSnapTicks(snapMode);
 
       if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        e.stopPropagation();
         if (selectedNotes.length > 0) {
           onApplyBatch({
             label: "Delete MIDI notes",
@@ -355,8 +407,14 @@ export function PianoRoll({
           });
           setSelectedEventIndices([]);
         }
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "d") {
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();
+        e.stopPropagation();
+        setSelectedNotes([...notes]);
+        setSelectedEventIndices([]);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
+        e.preventDefault();
+        e.stopPropagation();
         if (selectedNotes.length > 0) {
           // Duplicate: shift notes by their total span or snap interval
           const starts = selectedNotes.map((n) => n.start);
@@ -366,24 +424,26 @@ export function PianoRoll({
           const span = maxEnd - minStart;
           const shift = span > 0 ? span : step;
 
-          const duplicated: MidiNote[] = selectedNotes.map((n) => ({
-            ...n,
-            start: n.start + shift,
-          }));
+          const duplicated: MidiNote[] = selectedNotes
+            .map((n) => ({ ...n, start: n.start + shift }))
+            .filter((n) => n.start + n.len <= clipLen);
 
-          onApplyBatch({
-            label: "Duplicate MIDI notes",
-            commands: [
-              {
-                kind: "add_notes",
-                payload: { clip: clip.clip_id, notes: duplicated },
-              },
-            ],
-          });
-          setSelectedNotes(duplicated);
+          if (duplicated.length > 0) {
+            onApplyBatch({
+              label: "Duplicate MIDI notes",
+              commands: [
+                {
+                  kind: "add_notes",
+                  payload: { clip: clip.clip_id, notes: duplicated },
+                },
+              ],
+            });
+            setSelectedNotes(duplicated);
+          }
         }
       } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
         e.preventDefault();
+        e.stopPropagation();
         if (selectedNotes.length > 0) {
           const diff = e.key === "ArrowUp" ? (e.shiftKey ? 12 : 1) : e.shiftKey ? -12 : -1;
           // Transpose command
@@ -403,29 +463,44 @@ export function PianoRoll({
         }
       } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
+        e.stopPropagation();
         if (selectedNotes.length > 0) {
           const diff = e.key === "ArrowRight" ? step : -step;
-          const commands: Command[] = selectedNotes.map((note) => ({
-            kind: "move_notes",
-            payload: {
-              clip: clip.clip_id,
-              from: [note],
-              start: Math.max(0, note.start + diff),
-            },
+          const movedNotes = selectedNotes.map((note) => ({
+            ...note,
+            start: Math.max(0, Math.min(clipLen - note.len, note.start + diff)),
           }));
+          const ordered = selectedNotes
+            .map((note, index) => ({ note, moved: movedNotes[index] }))
+            .sort((left, right) => diff > 0
+              ? right.note.start - left.note.start
+              : left.note.start - right.note.start);
+          const commands: Command[] = ordered
+            .filter(({ note, moved }) => moved.start !== note.start)
+            .map(({ note, moved }) => ({
+              kind: "move_notes",
+              payload: {
+                clip: clip.clip_id,
+                from: [note],
+                start: moved.start,
+              },
+            }));
 
-          onApplyBatch({
-            label: "Move MIDI notes",
-            commands,
-          });
-
-          setSelectedNotes((prev) =>
-            prev.map((n) => ({ ...n, start: Math.max(0, n.start + diff) }))
-          );
+          if (commands.length > 0) {
+            onApplyBatch({ label: "Move MIDI notes", commands });
+            setSelectedNotes(movedNotes);
+          }
         }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedNotes([]);
+        setSelectedEventIndices([]);
+        setEditMode("idle");
+        setDraggedNotes(null);
       }
     },
-    [selectedNotes, selectedEventIndices, clip.clip_id, busy, midiContent, snapMode, onApplyBatch]
+    [selectedNotes, selectedEventIndices, clip.clip_id, clipLen, busy, midiContent, notes, snapMode, onApplyBatch]
   );
 
   // Mouse handlers for Note Grid
@@ -436,11 +511,49 @@ export function PianoRoll({
     return { x, y };
   };
 
+  const findNoteAtPoint = (x: number, y: number): MidiNote | null => {
+    for (const note of notes) {
+      const noteX = tickToX(note.start, zoomX);
+      const noteW = Math.max(4, tickToX(note.len, zoomX));
+      const noteY = keyToY(note.key, zoomY);
+      if (x >= noteX && x <= noteX + noteW && y >= noteY && y <= noteY + zoomY) {
+        return note;
+      }
+    }
+    return null;
+  };
+
+  const addNoteAtPoint = (x: number, y: number, useSnap: boolean) => {
+    const newNote = createMidiNoteAtGridPosition(
+      x,
+      y,
+      zoomX,
+      zoomY,
+      snapMode,
+      useSnap,
+      lastNoteLen,
+      clipLen,
+    );
+    if (!newNote) return;
+
+    onApplyBatch({
+      label: "Add MIDI note",
+      commands: [
+        {
+          kind: "add_notes",
+          payload: { clip: clip.clip_id, notes: [newNote] },
+        },
+      ],
+    });
+    setSelectedNotes([newNote]);
+    setSelectedEventIndices([]);
+  };
+
   const handleGridMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent) return;
+    if (busy || !midiContent || e.button !== 0) return;
 
     // Focus container to capture key events
-    e.currentTarget.focus();
+    scrollContainerRef.current?.focus();
 
     const { x, y } = getMouseCoords(e);
     const tick = xToTick(x, zoomX);
@@ -498,26 +611,11 @@ export function PianoRoll({
         });
       }
     } else {
-      // Empty grid space clicked
-      if (e.detail === 2) {
-        // Double click to draw
-        const newNote: MidiNote = {
-          start: snTick,
-          len: lastNoteLen,
-          key,
-          velocity: 96,
-        };
-        onApplyBatch({
-          label: "Add MIDI note",
-          commands: [
-            {
-              kind: "add_notes",
-              payload: { clip: clip.clip_id, notes: [newNote] },
-            },
-          ],
-        });
-        setSelectedNotes([newNote]);
-      } else {
+      // Draw mode uses one click. Select mode keeps single-click rubberband
+      // selection and creates a note on explicit double-click below.
+      if (toolMode === "draw") {
+        if (e.detail === 1) addNoteAtPoint(x, y, useSnap);
+      } else if (e.detail === 1) {
         // Start rubberband selection
         setEditMode("rubberband");
         const clientRect = e.currentTarget.getBoundingClientRect();
@@ -532,6 +630,18 @@ export function PianoRoll({
     }
   };
 
+  const handleGridDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (busy || !midiContent || e.button !== 0 || toolMode !== "select") return;
+    const { x, y } = getMouseCoords(e);
+    if (findNoteAtPoint(x, y)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setEditMode("idle");
+    setRubberbandStart(null);
+    setRubberbandCurrent(null);
+    addNoteAtPoint(x, y, !e.altKey);
+  };
+
   const handleGridMouseMove = (e: MouseEvent<HTMLDivElement>) => {
     if (busy || !midiContent || editMode === "idle") return;
 
@@ -542,7 +652,13 @@ export function PianoRoll({
     const snTick = snapTick(tick, snapMode, useSnap);
 
     if (editMode === "move" && selectedNotes.length > 0) {
-      const deltaTicks = snTick - dragStartTick;
+      const requestedDelta = snTick - dragStartTick;
+      const earliestStart = Math.min(...selectedNotes.map((note) => note.start));
+      const latestEnd = Math.max(...selectedNotes.map((note) => note.start + note.len));
+      const deltaTicks = Math.max(
+        -earliestStart,
+        Math.min(Math.max(0, clipLen - latestEnd), requestedDelta),
+      );
       const deltaKey = key - dragStartKey;
 
       if (deltaTicks !== 0 || deltaKey !== 0) {
@@ -558,10 +674,14 @@ export function PianoRoll({
     } else if (editMode === "resize" && selectedNotes.length > 0) {
       // We resize the selected notes relative to the drag start
       const deltaTicks = snTick - dragStartTick;
-      const preview = selectedNotes.map((n) => ({
-        ...n,
-        len: Math.max(MIN_NOTE_LEN, n.len + deltaTicks),
-      }));
+      const preview = selectedNotes.map((n) => {
+        const maximumLength = Math.max(1, clipLen - n.start);
+        const minimumLength = Math.min(MIN_NOTE_LEN, maximumLength);
+        return {
+          ...n,
+          len: Math.max(minimumLength, Math.min(maximumLength, n.len + deltaTicks)),
+        };
+      });
       setDraggedNotes(preview);
     } else if (editMode === "rubberband" && rubberbandStart) {
       const clientRect = e.currentTarget.getBoundingClientRect();
@@ -570,12 +690,10 @@ export function PianoRoll({
       setRubberbandCurrent({ x: currentX, y: currentY });
 
       // Identify selected notes in rubberband
-      const scrollL = e.currentTarget.scrollLeft;
-      const scrollT = e.currentTarget.scrollTop;
-      const rX1 = Math.min(rubberbandStart.x, currentX) + scrollL;
-      const rX2 = Math.max(rubberbandStart.x, currentX) + scrollL;
-      const rY1 = Math.min(rubberbandStart.y, currentY) + scrollT;
-      const rY2 = Math.max(rubberbandStart.y, currentY) + scrollT;
+      const rX1 = Math.min(rubberbandStart.x, currentX);
+      const rX2 = Math.max(rubberbandStart.x, currentX);
+      const rY1 = Math.min(rubberbandStart.y, currentY);
+      const rY2 = Math.max(rubberbandStart.y, currentY);
 
       const t1 = xToTick(rX1, zoomX);
       const t2 = xToTick(rX2, zoomX);
@@ -607,19 +725,23 @@ export function PianoRoll({
     }
 
     if (editMode === "move" && draggedNotes) {
-      // Apply move batch
-      const commands: Command[] = selectedNotes.map((orig, idx) => ({
-        kind: "move_notes",
-        payload: {
-          clip: clip.clip_id,
-          from: [orig],
-          start: draggedNotes[idx].start,
-        },
+      // Core applies commands sequentially. Move first, then identify notes by
+      // their moved values before transposing, otherwise a two-axis drag fails.
+      const movePairs = selectedNotes.map((orig, idx) => ({ orig, moved: draggedNotes[idx] }));
+      const timeDirection = dragCurrentTick - dragStartTick;
+      const orderedMovePairs = [...movePairs].sort((left, right) => timeDirection > 0
+        ? right.orig.start - left.orig.start
+        : left.orig.start - right.orig.start);
+      const commands: Command[] = orderedMovePairs
+        .filter(({ orig, moved }) => orig.start !== moved.start)
+        .map(({ orig, moved }) => ({
+          kind: "move_notes",
+          payload: { clip: clip.clip_id, from: [orig], start: moved.start },
+        }));
+      const notesAfterTimeMove = selectedNotes.map((orig, idx) => ({
+        ...orig,
+        start: draggedNotes[idx].start,
       }));
-      // Note: We also need to handle transposition since move_notes in Rust core
-      // only replaces note.start, not note.key!
-      // Let's verify this. Yes, MoveNotes: note.start = command.start;
-      // We must issue transpose_notes if key changed!
       const keyDiffs = draggedNotes.map((dn, idx) => dn.key - selectedNotes[idx].key);
       const uniqueKeyDiff = Array.from(new Set(keyDiffs));
       if (uniqueKeyDiff.length === 1 && uniqueKeyDiff[0] !== 0) {
@@ -627,7 +749,7 @@ export function PianoRoll({
           kind: "transpose_notes",
           payload: {
             clip_id: clip.clip_id,
-            note_ids: selectedNotes,
+            note_ids: notesAfterTimeMove,
             semitones: uniqueKeyDiff[0],
           },
         });
@@ -640,7 +762,7 @@ export function PianoRoll({
               kind: "transpose_notes",
               payload: {
                 clip_id: clip.clip_id,
-                note_ids: [selectedNotes[idx]],
+                note_ids: [notesAfterTimeMove[idx]],
                 semitones: diff,
               },
             });
@@ -648,11 +770,10 @@ export function PianoRoll({
         });
       }
 
-      onApplyBatch({
-        label: "Move MIDI notes",
-        commands,
-      });
-      setSelectedNotes(draggedNotes);
+      if (commands.length > 0) {
+        onApplyBatch({ label: "Move MIDI notes", commands });
+        setSelectedNotes(draggedNotes);
+      }
     } else if (editMode === "resize" && draggedNotes) {
       // Apply resize batch
       const commands: Command[] = selectedNotes.map((orig, idx) => ({
@@ -684,7 +805,14 @@ export function PianoRoll({
 
   // Velocity Lane Mouse Event Handlers
   const handleVelocityMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent) return;
+    if (busy || !midiContent || e.button !== 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
+    const hit = notes.find((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
+    if (hit && !isNoteSelected(hit, selectedNotes)) {
+      setSelectedNotes([hit]);
+      setSelectedEventIndices([]);
+    }
     setEditMode("velocity");
     handleVelocityDrag(e);
   };
@@ -760,7 +888,8 @@ export function PianoRoll({
     const y = e.clientY - rect.top;
 
     const useSnap = !e.altKey;
-    const currentTick = snapTick(xToTick(x, zoomX), snapMode, useSnap);
+    const lastPlayableTick = Math.max(0, clipLen - 1);
+    const currentTick = Math.min(lastPlayableTick, snapTick(xToTick(x, zoomX), snapMode, useSnap));
     const currentValue = yToEventValue(y);
 
     const origEvent = midiContent?.events?.[ccDragStartIndex];
@@ -785,16 +914,8 @@ export function PianoRoll({
         const tickChanged = deltaTicks !== 0;
 
         const commands: Command[] = [];
-        if (tickChanged) {
-          commands.push({
-            kind: "move_midi_events",
-            payload: {
-              clip: clip.clip_id,
-              indices: [ccDragStartIndex],
-              delta_ticks: deltaTicks,
-            },
-          });
-        }
+        // Changing value does not reorder events. Do it before moving because
+        // move_midi_events sorts the lane and can change the selected index.
         if (valueChanged) {
           commands.push({
             kind: "set_midi_event_value",
@@ -805,12 +926,23 @@ export function PianoRoll({
             },
           });
         }
+        if (tickChanged) {
+          commands.push({
+            kind: "move_midi_events",
+            payload: {
+              clip: clip.clip_id,
+              indices: [ccDragStartIndex],
+              delta_ticks: deltaTicks,
+            },
+          });
+        }
 
         if (commands.length > 0) {
           onApplyBatch({
             label: "Edit MIDI Event",
             commands,
           });
+          if (tickChanged) setSelectedEventIndices([]);
         }
       }
     }
@@ -843,7 +975,10 @@ export function PianoRoll({
       setSelectedEventIndices([]);
     } else {
       const useSnap = !e.altKey;
-      const at = snapTick(xToTick(x, zoomX), snapMode, useSnap);
+      const at = Math.min(
+        Math.max(0, clipLen - 1),
+        snapTick(xToTick(x, zoomX), snapMode, useSnap),
+      );
       const value = yToEventValue(y);
 
       let kind: MidiEventKind;
@@ -992,6 +1127,25 @@ export function PianoRoll({
         </div>
 
         <div className="toolbar-middle">
+          <div className="control-group piano-tool-selector" aria-label={t("piano.toolMode")}>
+            <button
+              className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
+              onClick={() => setToolMode("select")}
+              title={t("piano.selectToolHint")}
+              aria-pressed={toolMode === "select"}
+            >
+              ↖ {t("piano.selectTool")}
+            </button>
+            <button
+              className={`tool-btn ${toolMode === "draw" ? "active" : ""}`}
+              onClick={() => setToolMode("draw")}
+              title={t("piano.drawToolHint")}
+              aria-pressed={toolMode === "draw"}
+            >
+              ✎ {t("piano.drawTool")}
+            </button>
+          </div>
+
           {/* Snap Controls */}
           <div className="control-group">
             <button
@@ -1108,8 +1262,10 @@ export function PianoRoll({
         className="piano-roll-workspace"
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={(event) => event.stopPropagation()}
         onKeyDown={handleKeyDown}
         tabIndex={0}
+        aria-label={t("piano.ariaLabel")}
         style={{ outline: "none" }}
       >
         <div
@@ -1225,13 +1381,15 @@ export function PianoRoll({
             onMouseDown={handleGridMouseDown}
             onMouseMove={handleGridMouseMove}
             onMouseUp={handleGridMouseUp}
+            onMouseLeave={handleGridMouseUp}
+            onDoubleClick={handleGridDoubleClick}
             style={{
               position: "absolute",
               top: 0,
               left: "60px",
               right: 0,
               height: "100%",
-              cursor: editMode === "resize" ? "ew-resize" : "default",
+              cursor: editMode === "resize" ? "ew-resize" : toolMode === "draw" ? "crosshair" : "default",
             }}
           >
             {/* Render midi notes */}
@@ -1330,7 +1488,7 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "#1e1e1e" }}>
+      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "#1e1e1e" }}>
         {/* Left selector sidebar */}
         <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "#252525", zIndex: 2 }}>
           <select

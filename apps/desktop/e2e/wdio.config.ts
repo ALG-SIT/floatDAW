@@ -59,13 +59,13 @@ export const config: WebdriverIO.Config = {
       browserName: "tauri",
       "tauri:options": {
         application: APP,
-        args: ["--project", PROJECT],
+        args: ["--project", PROJECT, "--new-project"],
       },
       // The embedded provider reads launch args from appArgs (tauri:options.args
       // is only honoured by the external tauri-driver provider).
       "wdio:tauriServiceOptions": {
         driverProvider: "embedded",
-        appArgs: ["--project", PROJECT],
+        appArgs: ["--project", PROJECT, "--new-project"],
         captureBackendLogs: true,
         captureFrontendLogs: true,
         backendLogLevel: "debug",

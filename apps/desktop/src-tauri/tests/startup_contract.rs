@@ -11,7 +11,7 @@ fn read_manifest_file(relative: &str) -> String {
 #[test]
 fn setup_does_not_call_blocking_dialogs() {
     let lib = read_manifest_file("src/lib.rs");
-    let setup_start = lib.find(".setup(|app|").expect("setup block should exist");
+    let setup_start = lib.find(".setup(").expect("setup block should exist");
     let run_start = lib[setup_start..]
         .find(".build(")
         .map(|offset| setup_start + offset)
@@ -60,6 +60,25 @@ fn startup_visibility_and_frontend_readiness_contract_are_present() {
         readiness_body.contains("tokio::time::sleep")
             && !readiness_body.contains("std::thread::sleep"),
         "readiness polling must yield instead of sleeping on Tauri's main thread"
+    );
+}
+
+#[test]
+fn e2e_launch_bypasses_interactive_project_selection() {
+    let config =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../e2e/wdio.config.ts"))
+            .expect("E2E WebDriver configuration should be readable");
+
+    assert!(
+        config.contains("args: [\"--project\", PROJECT, \"--new-project\"]"),
+        "both E2E launch providers must select a fresh project without opening the startup dialog"
+    );
+    assert_eq!(
+        config
+            .matches("[\"--project\", PROJECT, \"--new-project\"]")
+            .count(),
+        2,
+        "external and embedded WebDriver providers must use the same non-interactive launch args"
     );
 }
 
