@@ -48,3 +48,29 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Audio decode/resample is optimized even in `dev`.
+#
+# These crates are hot numeric loops that are unusably slow at opt-level 0: importing a
+# 5-minute 48 kHz file into a 44.1 kHz project takes 3.59s unoptimized versus 0.96s with this
+# block (measured via the `bench_5m_import_with_resample` benchmark in
+# apps/desktop/src-tauri/tests/import_waveform_latency_tests.rs, debug profile, same machine).
+# Under `tauri dev` the unoptimized cost is what makes an import feel like a hang.
+#
+# This only affects the `dev` profile, so release builds are byte-for-byte unaffected. Only
+# leaf numeric dependencies and float-media are listed; the rest of the workspace stays at
+# opt-level 0 so debugging and incremental rebuild times are preserved.
+[profile.dev.package.float-media]
+opt-level = 3
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.symphonia-core]
+opt-level = 3
+[profile.dev.package.symphonia-codec-pcm]
+opt-level = 3
+[profile.dev.package.symphonia-format-riff]
+opt-level = 3

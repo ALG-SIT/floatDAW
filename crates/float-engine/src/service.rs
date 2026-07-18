@@ -755,10 +755,11 @@ impl EngineService {
         context: ApplyContext,
     ) -> Result<ImportedMedia, EngineServiceError> {
         let imported = importer.import_wav(source, media_id)?;
-        // Build peaks before publishing the revision. Revision subscribers refresh the
-        // timeline immediately, so publishing first leaves a visible clip with no
-        // waveform while the (potentially expensive) pyramid is still being built.
-        let pyramid = float_media::PeakPyramid::build(imported.buffer());
+        let pyramid = if let Some(peaks) = imported.peaks() {
+            peaks.clone()
+        } else {
+            float_media::PeakPyramid::build_with_base(imported.buffer(), 65536)
+        };
         self.media.insert(media_id, imported.buffer().clone());
         self.peaks.insert(media_id, pyramid);
         let result = self.apply_batch(
@@ -786,9 +787,11 @@ impl EngineService {
         context: ApplyContext,
     ) -> Result<CommitResult, EngineServiceError> {
         let media_id = imported.asset().id();
-        // Keep peak generation on the pre-commit side of the revision boundary so
-        // the first timeline refresh can query the waveform immediately.
-        let pyramid = float_media::PeakPyramid::build(imported.buffer());
+        let pyramid = if let Some(peaks) = imported.peaks() {
+            peaks.clone()
+        } else {
+            float_media::PeakPyramid::build_with_base(imported.buffer(), 65536)
+        };
         self.media.insert(media_id, imported.buffer().clone());
         self.peaks.insert(media_id, pyramid);
         match self.apply_batch(batch, context) {
@@ -799,6 +802,34 @@ impl EngineService {
                 Err(error)
             }
         }
+    }
+
+    /// Installs a peak pyramid only if it still describes the live media for `media_id`.
+    ///
+    /// Peak generation runs in the background and finishes long after the import that started
+    /// it. By then the user may have undone the import, closed the project, or replaced the
+    /// asset. Installing unconditionally publishes waveform data for media the project no
+    /// longer has and fires a revision notification for a change that did not happen, so every
+    /// precondition is rechecked here against current state:
+    ///
+    /// - the asset is still registered in the committed project,
+    /// - a playback buffer is still loaded for it,
+    /// - the pyramid's frame count and channel layout match that buffer.
+    ///
+    /// Returns `true` when the peaks were installed and `false` when the work was stale.
+    pub fn install_peaks(&mut self, media_id: MediaId, peaks: float_media::PeakPyramid) -> bool {
+        if self.bus.project().media_asset(media_id).is_none() {
+            return false;
+        }
+        let Some(buffer) = self.media.get(&media_id) else {
+            return false;
+        };
+        if !peaks.matches_buffer(buffer) {
+            return false;
+        }
+        self.peaks.insert(media_id, peaks);
+        self.notify_revision();
+        true
     }
 
     /// Applies one snapshot undo only after the candidate graph compiles.
@@ -1142,6 +1173,12 @@ enum ServiceRequest {
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
+    RegisterPeaks {
+        media_id: MediaId,
+        peaks: float_media::PeakPyramid,
+        /// `true` when installed, `false` when rejected as stale.
+        response: mpsc::SyncSender<bool>,
+    },
     Undo {
         policy: CommandPolicy,
         confirmed: bool,
@@ -1442,6 +1479,29 @@ impl EngineServiceThread {
         Ok(result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Registers a peak pyramid for a media asset, if it is still current.
+    ///
+    /// Returns `Ok(true)` when the peaks were installed and `Ok(false)` when they were rejected
+    /// as stale — see [`EngineService::install_peaks`]. Callers must treat `Ok(false)` as a
+    /// normal outcome for background work, not an error.
+    pub fn register_peaks(
+        &self,
+        media_id: MediaId,
+        peaks: float_media::PeakPyramid,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RegisterPeaks {
+                media_id,
+                peaks,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
     /// Applies one snapshot undo on the Service thread.
@@ -1854,6 +1914,14 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.apply_imported_media(imported, batch, context));
+            }
+            ServiceRequest::RegisterPeaks {
+                media_id,
+                peaks,
+                response,
+            } => {
+                let installed = service.install_peaks(media_id, peaks);
+                let _ = response.send(installed);
             }
             ServiceRequest::Undo {
                 policy,

@@ -78,3 +78,4 @@ objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder"] }
 hound.workspace = true
 tempfile = "3.27"
 toml = "1.1.2"
+tauri = { version = "2.11.2", features = ["test"] }

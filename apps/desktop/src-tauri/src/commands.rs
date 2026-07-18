@@ -167,29 +167,39 @@ pub async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, St
 
 #[tauri::command]
 pub async fn import_media_to_track(
+    app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     path: String,
     track_id: TrackId,
     start_sample: i64,
-) -> Result<CommitView, String> {
+    job_id: String,
+) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     state
         .facade
-        .import_media_to_track(&path, track_id, start_sample)
+        .import_media_to_track(app, &path, track_id, start_sample, job_id)
         .map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn import_media_new_track(
+    app: tauri::AppHandle,
     state: State<'_, DesktopRuntime>,
     path: String,
     start_sample: i64,
-) -> Result<CommitView, String> {
+    job_id: String,
+) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
     state
         .facade
-        .import_media_new_track(&path, start_sample)
+        .import_media_new_track(app, &path, start_sample, job_id)
         .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn cancel_import(state: State<'_, DesktopRuntime>, job_id: String) -> Result<(), String> {
+    state.facade.cancel_import(&job_id);
+    Ok(())
 }
 
 #[tauri::command]

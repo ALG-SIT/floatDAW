@@ -202,8 +202,22 @@ impl DesktopRuntime {
     }
 }
 
+impl DesktopRuntime {
+    /// Stops all background import work before the project is released.
+    ///
+    /// Must run before `close_session`: once the guard is gone another process may open the
+    /// project, and an import worker still writing proxies or peaks into it would corrupt
+    /// media the new owner is reading.
+    pub fn shutdown_imports(&self) {
+        self.facade.shutdown_imports();
+    }
+}
+
 impl Drop for DesktopRuntime {
     fn drop(&mut self) {
+        // Imports first: they write into the project directory that the audio host, bridge,
+        // and HTTP server are all shutting down around.
+        self.facade.shutdown_imports();
         if let Ok(audio) = self.audio.get_mut() {
             audio.take();
         }
@@ -392,6 +406,9 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event
                 && let Some(runtime) = app_handle.try_state::<DesktopRuntime>()
             {
+                // Join import workers before dropping the lock, so the "clean shutdown" marker
+                // is only written once nothing is still writing into the project.
+                runtime.shutdown_imports();
                 // Clean shutdown marker: only an actual crash leaves the lock behind.
                 let _ = runtime.close_session();
             }
@@ -413,6 +430,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::pick_audio_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
+        commands::cancel_import,
         commands::create_midi_clip,
         commands::save_project,
         commands::resolve_missing_media,
@@ -475,6 +493,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::pick_audio_file,
         commands::import_media_to_track,
         commands::import_media_new_track,
+        commands::cancel_import,
         commands::create_midi_clip,
         commands::save_project,
         commands::resolve_missing_media,

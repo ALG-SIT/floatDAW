@@ -40,6 +40,7 @@ import {
 import { ResyncCoordinator } from "./resync";
 import type { DesktopState as DesktopStateType } from "./types";
 import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
+import { runImportJob, type ImportProgressPayload } from "./importJob";
 import type {
   Batch,
   ClipDetail,
@@ -72,6 +73,43 @@ import type {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Maps a backend import stage to its translation key.
+ *
+ * Explicit rather than interpolated so an unrecognised stage from a newer backend renders
+ * nothing instead of leaking a raw key like `import.stage.foo` into the UI.
+ */
+const IMPORT_STAGE_KEYS = {
+  validate: "import.stage.validate",
+  read: "import.stage.read",
+  decode: "import.stage.decode",
+  resample: "import.stage.resample",
+  write_proxy: "import.stage.write_proxy",
+  publish: "import.stage.publish",
+  peaks: "import.stage.peaks",
+  done: "import.stage.done",
+  cancelled: "import.stage.cancelled",
+  failed: "import.stage.failed",
+} as const;
+
+function importStageKey(stage: string): (typeof IMPORT_STAGE_KEYS)[keyof typeof IMPORT_STAGE_KEYS] | null {
+  return (IMPORT_STAGE_KEYS as Record<string, (typeof IMPORT_STAGE_KEYS)[keyof typeof IMPORT_STAGE_KEYS]>)[stage] ?? null;
+}
+
+/**
+ * Mints an import job id on the client.
+ *
+ * The id must exist before `invoke` so the progress listener can be registered first; see
+ * `importFiles`. `crypto.randomUUID` is unavailable in some non-secure/test contexts, so a
+ * non-cryptographic fallback is used — uniqueness within a session is all that is required.
+ */
+function newJobId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function actorLabel(actor: DesktopState["history"][number]["actor"]): string {
@@ -1123,7 +1161,14 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [browserQuery, setBrowserQuery] = useState("");
-  const [importActivity, setImportActivity] = useState<null | { fileName: string; current: number; total: number }>(null);
+  const [importActivity, setImportActivity] = useState<null | {
+    fileName: string;
+    current: number;
+    total: number;
+    jobId?: string;
+    progress?: number;
+    stage?: string;
+  }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
@@ -1319,27 +1364,50 @@ export default function App() {
 
   const importFiles = useCallback(async (paths: string[], trackId: string | null, sample: number) => {
     if (paths.length === 0 || importActivity) return;
+    // Import deliberately does NOT go through `run()`: that sets the global busy flag, which
+    // disables the whole UI. An import can take tens of seconds, and the task requires the app
+    // to stay operable while it runs. Errors and refreshes are handled per file instead.
+    dispatch({ type: "error", error: null });
     try {
-      await run(async () => {
-        for (const [index, path] of paths.entries()) {
-          const fileName = path.split(/[/\\]/).pop() ?? path;
-          setImportActivity({ fileName, current: index + 1, total: paths.length });
-          try {
-            if (trackId) {
-              await invoke("import_media_to_track", { path, trackId, startSample: sample });
-            } else {
-              await invoke("import_media_new_track", { path, startSample: sample });
-            }
-            addRecentFile(path);
-          } catch (error) {
-            throw new Error(`${fileName}: ${errorMessage(error)}`);
-          }
+      for (const [index, path] of paths.entries()) {
+        const fileName = path.split(/[/\\]/).pop() ?? path;
+        // The client owns the job id so the listener can be installed before the backend has
+        // any chance to emit. Minting it backend-side and returning it from `invoke` lost the
+        // terminal event for fast (cache-hit) imports, hanging this promise forever.
+        const jobId = newJobId();
+        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, progress: 0, stage: "validate" });
+
+        try {
+          await runImportJob(
+            {
+              invoke: (command, args) => invoke(command, args),
+              listen: (event, handler) => listen<ImportProgressPayload>(event, handler),
+              onProgress: (payload) =>
+                setImportActivity({
+                  fileName,
+                  current: index + 1,
+                  total: paths.length,
+                  jobId,
+                  progress: payload.progress,
+                  stage: payload.stage,
+                }),
+            },
+            { path, trackId, startSample: sample, jobId },
+          );
+          addRecentFile(path);
+          // Publish each file as it lands rather than after the whole batch, so a long
+          // multi-file import shows finished clips as they arrive.
+          if (!frontendDeliveryFrozen()) await refresh();
+        } catch (error) {
+          throw new Error(`${fileName}: ${errorMessage(error)}`);
         }
-      });
+      }
+    } catch (error) {
+      dispatch({ type: "error", error: errorMessage(error) });
     } finally {
       setImportActivity(null);
     }
-  }, [run, addRecentFile, importActivity]);
+  }, [refresh, addRecentFile, importActivity]);
 
   const chooseAndImportAudio = useCallback(async (trackId: string | null = null) => {
     try {
@@ -2421,8 +2489,50 @@ export default function App() {
           <div className="notice">{ui.project.load_notice}</div>
         )}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
-          <div><strong>{t("import.loading")}</strong><span>{importActivity.fileName}</span><small>{importActivity.current} / {importActivity.total}</small></div>
-          <div className="indeterminate-progress" aria-hidden="true"><i /></div>
+          <div className="import-activity-header">
+            <div>
+              <strong>{t("import.loading")}</strong>
+              <span>{importActivity.fileName}</span>
+              <small>{importActivity.current} / {importActivity.total}</small>
+              {importActivity.stage && importStageKey(importActivity.stage) && (
+                <small className="import-activity-stage">
+                  ({t(importStageKey(importActivity.stage)!)})
+                </small>
+              )}
+            </div>
+            {importActivity.jobId && (
+              <button
+                type="button"
+                className="import-cancel-button"
+                aria-label={t("import.cancel")}
+                onClick={async () => {
+                  try {
+                    await invoke("cancel_import", { jobId: importActivity.jobId });
+                  } catch (e) {
+                    console.error("Cancel failed:", e);
+                  }
+                }}
+              >
+                {t("import.cancel")}
+              </button>
+            )}
+          </div>
+          {importActivity.progress !== undefined ? (
+            <div
+              className="import-progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(importActivity.progress * 100)}
+            >
+              <div
+                className="import-progress-fill"
+                style={{ width: `${importActivity.progress * 100}%` }}
+              />
+            </div>
+          ) : (
+            <div className="indeterminate-progress" aria-hidden="true"><i /></div>
+          )}
         </div>}
         {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}>×</button></div>}
         {syncBanner === "stale" && (

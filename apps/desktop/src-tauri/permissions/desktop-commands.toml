@@ -271,6 +271,11 @@ description = "Allows importing media onto a new track at a specified position."
 commands.allow = ["import_media_new_track"]
 
 [[permission]]
+identifier = "allow-cancel-import"
+description = "Allows cancelling an active audio import job."
+commands.allow = ["cancel_import"]
+
+[[permission]]
 identifier = "allow-pick-audio-file"
 description = "Allows selecting an audio file from a native file dialog for preview."
 commands.allow = ["pick_audio_file"]

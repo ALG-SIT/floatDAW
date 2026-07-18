@@ -225,16 +225,33 @@ impl PeakPyramid {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        let mut file = fs::File::create(path).map_err(|source| MediaError::Io {
-            operation: "create peaks cache file",
-            path: path.to_path_buf(),
-            source,
-        })?;
-        file.write_all(&bytes).map_err(|source| MediaError::Io {
-            operation: "write peaks cache file",
-            path: path.to_path_buf(),
-            source,
-        })
+        // Write to a unique sibling and publish with one rename. `load` treats any malformed
+        // file as a miss and rebuilds, but a torn file that still parses would install wrong
+        // peaks; an atomic publish removes that window, and makes concurrent saves of the same
+        // content-addressed pyramid safe.
+        let temp_path = crate::temp_sibling_path(path);
+        let write_result = (|| -> Result<(), MediaError> {
+            let mut file = fs::File::create(&temp_path).map_err(|source| MediaError::Io {
+                operation: "create peaks cache file",
+                path: temp_path.clone(),
+                source,
+            })?;
+            file.write_all(&bytes).map_err(|source| MediaError::Io {
+                operation: "write peaks cache file",
+                path: temp_path.clone(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| MediaError::Io {
+                operation: "flush peaks cache file",
+                path: temp_path.clone(),
+                source,
+            })
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+            return write_result;
+        }
+        crate::publish_atomically(&temp_path, path)
     }
 
     /// Loads a serialized pyramid; any inconsistency yields `None` (cache is

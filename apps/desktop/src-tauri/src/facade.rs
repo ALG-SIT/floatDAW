@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -300,8 +301,15 @@ pub enum DesktopError {
     /// Input capture or recording finalization failed.
     #[error(transparent)]
     Recording(#[from] RecordingError),
+    /// The import operation was cancelled by the user.
+    #[error("import operation was cancelled")]
+    Cancelled,
+    /// The runtime is tearing down or handing the project off; no new imports may start.
+    #[error("imports are shutting down")]
+    ImportsShuttingDown,
     /// Consolidation requires one or more audio clips on exactly one track.
     #[error("consolidate requires audio clips from one track")]
+    #[allow(dead_code)]
     InvalidConsolidation,
     /// Empty MIDI clips can only be created on MIDI tracks.
     #[error("MIDI clips can only be created on a MIDI track")]
@@ -347,6 +355,7 @@ pub struct DesktopFacade {
     last_saved_revision: Arc<Mutex<Option<u64>>>,
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
+    imports: Arc<ImportManager>,
 }
 
 impl DesktopFacade {
@@ -364,6 +373,28 @@ impl DesktopFacade {
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
         Ok(last_saved.is_none_or(|saved| saved != revision))
+    }
+
+    /// Requests cancellation of a running import job and returns immediately.
+    pub fn cancel_import(&self, job_id: &str) {
+        self.imports.cancel(job_id);
+    }
+
+    /// Cancels every in-flight import and blocks until all workers have exited.
+    ///
+    /// Call this before tearing down the runtime or handing the project to another process.
+    /// Relying on `Drop` is not sufficient: [`DesktopFacade`] is `Clone` and the event pump,
+    /// autosave timer, and command handlers each hold a clone, so the shared
+    /// [`ImportManager`] can easily outlive the runtime that owns the project directory. An
+    /// import worker still writing proxies into a project another process has taken over is
+    /// exactly the corruption the session guard exists to prevent.
+    pub fn shutdown_imports(&self) {
+        self.imports.shutdown();
+    }
+
+    /// Returns the number of imports still being tracked (test/diagnostic hook).
+    pub fn active_import_count(&self) -> usize {
+        self.imports.active_job_count()
     }
 
     /// Creates a façade over one resident Engine Service and shared Tool API.
@@ -385,6 +416,7 @@ impl DesktopFacade {
             last_saved_revision: Arc::new(Mutex::new(initial_saved_revision)),
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
+            imports: Arc::new(ImportManager::new()),
         }
     }
 
@@ -1091,109 +1123,156 @@ impl DesktopFacade {
         Ok(CommitView::from(result))
     }
 
-    /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
-    pub fn import_media_to_track(
+    /// Starts an import worker for `job_id`, registering it before the thread exists.
+    ///
+    /// `job_id` is supplied by the caller (ultimately the frontend) so a progress listener can
+    /// be installed *before* any work starts. When the backend minted the id and returned it,
+    /// a cache hit could complete — and emit `done` — before the client had subscribed, and
+    /// the client then waited forever for an event that had already been delivered.
+    fn spawn_import_job<R, F>(
         &self,
+        app: tauri::AppHandle<R>,
+        source: &Path,
+        job_id: String,
+        build_batch: F,
+    ) -> Result<String, DesktopError>
+    where
+        R: tauri::Runtime,
+        F: FnOnce(&float_media::ImportedMedia, i64) -> Result<Batch, DesktopError> + Send + 'static,
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let file_name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        if !self.imports.register_pending(
+            job_id.clone(),
+            file_name,
+            Arc::clone(&cancel),
+            Arc::clone(&finished),
+        ) {
+            return Err(DesktopError::ImportsShuttingDown);
+        }
+
+        let service = self.service.clone();
+        let project_dir = self.project_dir.clone();
+        let source_path = source.to_path_buf();
+        let thread_job_id = job_id.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("import-job-{job_id}"))
+            .spawn(move || {
+                run_import_job(
+                    app,
+                    service,
+                    project_dir,
+                    source_path,
+                    thread_job_id,
+                    cancel,
+                    finished,
+                    build_batch,
+                );
+            });
+
+        match handle {
+            Ok(handle) => {
+                self.imports.attach_handle(&job_id, handle);
+                Ok(job_id)
+            }
+            Err(_) => {
+                self.imports.abandon_pending(&job_id);
+                Err(DesktopError::StateLock)
+            }
+        }
+    }
+
+    /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
+    pub fn import_media_to_track<R: tauri::Runtime>(
+        &self,
+        app: tauri::AppHandle<R>,
         source: &Path,
         track_id: TrackId,
         start_sample: i64,
-    ) -> Result<CommitView, DesktopError> {
-        let snapshot = self.service.snapshot()?;
-        let media_id = MediaId::from_uuid(Uuid::new_v4());
-        let clip_id = ClipId::from_uuid(Uuid::new_v4());
-        let importer =
-            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
-        let imported = importer.import_wav(source, media_id)?;
-        let frames =
-            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        job_id: String,
+    ) -> Result<String, DesktopError> {
         let track_name = source
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("Imported audio")
-            .to_owned();
-        let batch = Batch::new(
-            format!("Import {track_name}"),
-            vec![
-                Command::AddMediaAsset(AddMediaAsset {
-                    asset: imported.asset().clone(),
-                }),
-                Command::AddClip(AddClip {
-                    track: track_id,
-                    clip: clip_id,
-                    placement: ClipPlacement::Absolute {
-                        start: SampleTime::new(start_sample)?,
-                    },
-                    extent: ClipExtent::Samples { len: frames },
-                    content: ClipContent::Audio(AudioClipContent::new(
-                        media_id,
-                        SampleTime::ZERO,
-                        frames,
-                        StretchMode::None,
-                    )?),
-                }),
-            ],
-        );
-        let result = self.service.apply_imported_media(
-            imported,
-            batch,
-            user_context(PermissionLevel::ExecuteSafe, false),
-        )?;
-        Ok(CommitView::from(result))
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        self.spawn_import_job(app, source, job_id, move |imported, frames| {
+            let clip_id = ClipId::from_uuid(Uuid::new_v4());
+            Ok(Batch::new(
+                format!("Import {track_name}"),
+                vec![
+                    Command::AddMediaAsset(AddMediaAsset {
+                        asset: imported.asset().clone(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track: track_id,
+                        clip: clip_id,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(start_sample)?,
+                        },
+                        extent: ClipExtent::Samples { len: frames },
+                        content: ClipContent::Audio(AudioClipContent::new(
+                            imported.asset().id(),
+                            SampleTime::ZERO,
+                            frames,
+                            StretchMode::None,
+                        )?),
+                    }),
+                ],
+            ))
+        })
     }
 
     /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
-    pub fn import_media_new_track(
+    pub fn import_media_new_track<R: tauri::Runtime>(
         &self,
+        app: tauri::AppHandle<R>,
         source: &Path,
         start_sample: i64,
-    ) -> Result<CommitView, DesktopError> {
-        let snapshot = self.service.snapshot()?;
-        let media_id = MediaId::from_uuid(Uuid::new_v4());
-        let track_id = TrackId::from_uuid(Uuid::new_v4());
-        let clip_id = ClipId::from_uuid(Uuid::new_v4());
-        let importer =
-            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
-        let imported = importer.import_wav(source, media_id)?;
-        let frames =
-            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+        job_id: String,
+    ) -> Result<String, DesktopError> {
         let track_name = source
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("Imported audio")
-            .to_owned();
-        let batch = Batch::new(
-            format!("Import {track_name}"),
-            vec![
-                Command::AddMediaAsset(AddMediaAsset {
-                    asset: imported.asset().clone(),
-                }),
-                Command::AddTrack(AddTrack {
-                    id: track_id,
-                    kind: TrackKind::Audio,
-                    name: track_name.clone(),
-                }),
-                Command::AddClip(AddClip {
-                    track: track_id,
-                    clip: clip_id,
-                    placement: ClipPlacement::Absolute {
-                        start: SampleTime::new(start_sample)?,
-                    },
-                    extent: ClipExtent::Samples { len: frames },
-                    content: ClipContent::Audio(AudioClipContent::new(
-                        media_id,
-                        SampleTime::ZERO,
-                        frames,
-                        StretchMode::None,
-                    )?),
-                }),
-            ],
-        );
-        let result = self.service.apply_imported_media(
-            imported,
-            batch,
-            user_context(PermissionLevel::ExecuteSafe, false),
-        )?;
-        Ok(CommitView::from(result))
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        self.spawn_import_job(app, source, job_id, move |imported, frames| {
+            let track_id = TrackId::from_uuid(Uuid::new_v4());
+            let clip_id = ClipId::from_uuid(Uuid::new_v4());
+            Ok(Batch::new(
+                format!("Import {track_name}"),
+                vec![
+                    Command::AddMediaAsset(AddMediaAsset {
+                        asset: imported.asset().clone(),
+                    }),
+                    Command::AddTrack(AddTrack {
+                        id: track_id,
+                        kind: TrackKind::Audio,
+                        name: track_name.clone(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track: track_id,
+                        clip: clip_id,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(start_sample)?,
+                        },
+                        extent: ClipExtent::Samples { len: frames },
+                        content: ClipContent::Audio(AudioClipContent::new(
+                            imported.asset().id(),
+                            SampleTime::ZERO,
+                            frames,
+                            StretchMode::None,
+                        )?),
+                    }),
+                ],
+            ))
+        })
     }
 
     /// Renders selected audio clips without track processing and replaces them in one history step.
@@ -1761,4 +1840,367 @@ fn summarize_diff(diff: &float_core::StructuredDiff) -> DiffSummary {
             .map(|change| change.operation)
             .collect(),
     }
+}
+
+/// Progress event emitted during asynchronous media import.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImportProgress {
+    /// Unique ID for the import job.
+    pub job_id: String,
+    /// Base name of the file being imported.
+    pub file_name: String,
+    /// Stage of the import process: "validate", "decode", "write_proxy", "publish", "peaks", "done", "failed", "cancelled".
+    pub stage: String,
+    /// Completion progress from 0.0 to 1.0.
+    pub progress: f32,
+    /// Error message, if the import failed.
+    pub error: Option<String>,
+}
+
+/// Bookkeeping for one import worker.
+///
+/// The manager owns the `JoinHandle` and the worker owns neither the handle nor a reference to
+/// the manager. That asymmetry is deliberate: when a worker held `Arc<ImportManager>`, the
+/// manager's refcount could never reach zero while any import was running, so shutdown never
+/// ran and threads were left detached at process exit.
+struct ImportJobRecord {
+    #[allow(dead_code)]
+    file_name: String,
+    cancel: Arc<AtomicBool>,
+    /// Set by the worker as its very last action, so the manager can reap without joining.
+    finished: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct ImportManagerState {
+    jobs: HashMap<String, ImportJobRecord>,
+    /// Once set, no new job may be registered: the runtime is tearing down or handing the
+    /// project off, and late work must not attach itself to a project that is going away.
+    shutting_down: bool,
+}
+
+/// Tracks active import jobs, cancels them promptly, and guarantees they are joined.
+pub struct ImportManager {
+    state: Mutex<ImportManagerState>,
+}
+
+impl ImportManager {
+    /// Creates a new empty import manager.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ImportManagerState::default()),
+        }
+    }
+
+    /// Records a job before its worker is spawned.
+    ///
+    /// Registering first closes the window where a fast job (a cache hit finishes in
+    /// milliseconds) completed and tried to deregister itself before the registration landed,
+    /// leaving a phantom entry that was never cleaned up and could never be cancelled.
+    ///
+    /// Returns `false` when the manager is shutting down and the caller must not spawn.
+    pub fn register_pending(
+        &self,
+        job_id: String,
+        file_name: String,
+        cancel: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.shutting_down {
+            return false;
+        }
+        Self::reap_locked(&mut state);
+        state.jobs.insert(
+            job_id,
+            ImportJobRecord {
+                file_name,
+                cancel,
+                finished,
+                handle: None,
+            },
+        );
+        true
+    }
+
+    /// Attaches the worker's join handle to an already-registered job.
+    pub fn attach_handle(&self, job_id: &str, handle: JoinHandle<()>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        match state.jobs.get_mut(job_id) {
+            Some(record) => record.handle = Some(handle),
+            // The job was already reaped (it finished between spawn and attach). Join here so
+            // the thread is never left detached.
+            None => {
+                drop(state);
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Drops a registration whose worker was never spawned.
+    pub fn abandon_pending(&self, job_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.jobs.remove(job_id);
+        }
+    }
+
+    /// Requests cancellation of one job and returns immediately.
+    ///
+    /// This must never join: the caller is a Tauri command thread, and the worker can be inside
+    /// a multi-second decode. The worker observes the flag at its next chunk boundary and exits;
+    /// the manager reaps the thread later.
+    pub fn cancel(&self, job_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(record) = state.jobs.get(job_id) {
+                record.cancel.store(true, Ordering::SeqCst);
+            }
+            Self::reap_locked(&mut state);
+        }
+    }
+
+    /// Returns the number of jobs the manager is still tracking (test/diagnostic hook).
+    pub fn active_job_count(&self) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        Self::reap_locked(&mut state);
+        state.jobs.len()
+    }
+
+    /// Joins and removes every worker that has already signalled completion.
+    fn reap_locked(state: &mut ImportManagerState) {
+        let finished_ids: Vec<String> = state
+            .jobs
+            .iter()
+            .filter(|(_, record)| record.finished.load(Ordering::SeqCst) && record.handle.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in finished_ids {
+            if let Some(mut record) = state.jobs.remove(&id)
+                && let Some(handle) = record.handle.take()
+            {
+                // The worker has already set `finished`, so this join returns promptly.
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Cancels every active job and joins every worker thread.
+    ///
+    /// After this returns, no import worker is running and none can start, so the caller may
+    /// safely tear down or hand off the project the workers were writing into.
+    pub fn shutdown(&self) {
+        let handles = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            state.shutting_down = true;
+            for record in state.jobs.values() {
+                record.cancel.store(true, Ordering::SeqCst);
+            }
+            std::mem::take(&mut state.jobs)
+                .into_values()
+                .filter_map(|mut record| record.handle.take())
+                .collect::<Vec<_>>()
+        };
+        // Joining outside the lock: a worker may still be emitting its final progress event,
+        // and holding the manager lock across a join is a deadlock waiting to happen.
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Default for ImportManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ImportManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Relays cancellation and real decode/resample progress from `float-media` to the frontend.
+struct ImportJobObserver<F: Fn(&str, f32) + Sync> {
+    cancel: Arc<AtomicBool>,
+    emit: F,
+}
+
+impl<F: Fn(&str, f32) + Sync> float_media::ImportObserver for ImportJobObserver<F> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn progress(&self, stage: float_media::ImportStage, fraction: f32) {
+        // Each stage owns a slice of the 0..1 bar. The fractions come from actual work done
+        // (frames decoded, input frames consumed), not from a fixed number emitted before the
+        // work starts.
+        let (name, base, span) = match stage {
+            float_media::ImportStage::Read => ("read", 0.00, 0.05),
+            float_media::ImportStage::Decode => ("decode", 0.05, 0.45),
+            float_media::ImportStage::Resample => ("resample", 0.50, 0.25),
+            float_media::ImportStage::WriteProxy => ("write_proxy", 0.75, 0.05),
+        };
+        (self.emit)(name, base + span * fraction.clamp(0.0, 1.0));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_import_job<R, F>(
+    app: tauri::AppHandle<R>,
+    service: Arc<EngineServiceThread>,
+    project_dir: PathBuf,
+    source: PathBuf,
+    job_id: String,
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    build_batch: F,
+) where
+    R: tauri::Runtime,
+    F: FnOnce(&float_media::ImportedMedia, i64) -> Result<Batch, DesktopError> + Send + 'static,
+{
+    let file_name = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    let emit_progress = {
+        let app = app.clone();
+        let job_id = job_id.clone();
+        let file_name = file_name.clone();
+        move |stage: &str, progress: f32, error: Option<String>| {
+            let _ = app.emit(
+                "float://import-progress",
+                ImportProgress {
+                    job_id: job_id.clone(),
+                    file_name: file_name.clone(),
+                    stage: stage.to_owned(),
+                    progress,
+                    error,
+                },
+            );
+        }
+    };
+
+    let timing_enabled = std::env::var("FLOAT_IMPORT_TIMING").is_ok_and(|v| v == "1");
+    let start_time = std::time::Instant::now();
+    let mut timing_import = std::time::Duration::ZERO;
+    let mut timing_publish = std::time::Duration::ZERO;
+    let mut timing_peaks = std::time::Duration::ZERO;
+    let mut proxy_reused = false;
+    let mut peaks_installed = false;
+
+    let result = (|| -> Result<(), DesktopError> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DesktopError::Cancelled);
+        }
+
+        emit_progress("validate", 0.0, None);
+
+        let snapshot = service.snapshot()?;
+        let sample_rate = snapshot.project().meta().sample_rate();
+        let importer = MediaImportService::new(&project_dir, sample_rate);
+        let media_id = MediaId::from_uuid(Uuid::new_v4());
+
+        let observer = ImportJobObserver {
+            cancel: Arc::clone(&cancel),
+            emit: {
+                let emit_progress = emit_progress.clone();
+                move |stage: &str, progress: f32| emit_progress(stage, progress, None)
+            },
+        };
+
+        // Decode/resample/proxy-write all report progress and honour cancellation from inside
+        // float-media. Any abort happens before an artifact is published, so a cancelled import
+        // leaves no partial file and never touches an existing content-addressed one.
+        let import_start = std::time::Instant::now();
+        let imported = importer
+            .import_wav_observed(
+                &source,
+                media_id,
+                float_media::ImportOwnership::CopyOriginal,
+                &observer,
+            )
+            .map_err(|error| match error {
+                float_media::MediaError::Cancelled => DesktopError::Cancelled,
+                other => DesktopError::Media(other),
+            })?;
+        timing_import = import_start.elapsed();
+
+        let hash = imported.asset().hash().to_owned();
+        proxy_reused = imported.provenance() == float_media::ProxyProvenance::Reused;
+
+        let frames =
+            i64::try_from(imported.buffer().frames()).map_err(|_| DesktopError::MediaTooLong)?;
+
+        // Last cancellation point. Past the commit the clip is a real, undoable part of the
+        // project and cancelling can no longer roll it back — the user undoes instead.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DesktopError::Cancelled);
+        }
+
+        emit_progress("publish", 0.80, None);
+        let batch = build_batch(&imported, frames)?;
+        let publish_start = std::time::Instant::now();
+        // A failed commit must stop the job: building and installing peaks for media that was
+        // never added to the project publishes waveforms for a clip that does not exist.
+        service.apply_imported_media(
+            imported.clone(),
+            batch,
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        timing_publish = publish_start.elapsed();
+
+        // Peak generation is best-effort refinement of an already-committed clip. A cancel
+        // here only skips the refinement; it does not undo the commit.
+        if imported.peaks().is_none() {
+            emit_progress("peaks", 0.90, None);
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+
+            let peaks_start = std::time::Instant::now();
+            let pyramid = float_media::PeakPyramid::build(imported.buffer());
+            let peaks_path = float_media::peaks_cache_path(&project_dir, &hash, sample_rate);
+            let _ = pyramid.save(&peaks_path);
+            timing_peaks = peaks_start.elapsed();
+
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+
+            // The engine rejects the install if the user undid the import or closed the
+            // project while peaks were building.
+            peaks_installed = service.register_peaks(media_id, pyramid).unwrap_or(false);
+        } else {
+            peaks_installed = true;
+        }
+
+        Ok(())
+    })();
+
+    if timing_enabled {
+        eprintln!(
+            "FLOAT_IMPORT_TIMING: file={file_name}, total={:?}, import(decode+resample+proxy)={timing_import:?}, publish/commit={timing_publish:?}, peaks={timing_peaks:?}, proxy_reused={proxy_reused}, peaks_installed={peaks_installed}",
+            start_time.elapsed(),
+        );
+    }
+
+    match result {
+        Ok(()) => emit_progress("done", 1.0, None),
+        Err(DesktopError::Cancelled) => emit_progress("cancelled", 1.0, None),
+        Err(e) => emit_progress("failed", 1.0, Some(e.to_string())),
+    }
+
+    // Must be the last statement: the manager reaps and joins this thread once the flag is set.
+    finished.store(true, Ordering::SeqCst);
 }
