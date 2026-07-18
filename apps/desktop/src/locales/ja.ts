@@ -134,6 +134,7 @@ export const ja: Record<MessageKey, string> = {
   "topbar.unsaved": "未保存",
   "import.loading": "オーディオを読み込み中…",
   "error.dismiss": "エラーを閉じる",
+  "error.retry": "再試行",
   "sync.stale": "同期に失敗したため、表示が最新でない可能性があります。",
   "sync.retry": "再試行",
   "topbar.layoutProfile": "レイアウトプロファイル",

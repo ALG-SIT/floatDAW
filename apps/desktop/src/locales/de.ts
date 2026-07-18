@@ -134,6 +134,7 @@ export const de: Record<MessageKey, string> = {
   "topbar.unsaved": "Nicht gespeichert",
   "import.loading": "Audio wird importiert…",
   "error.dismiss": "Fehler schließen",
+  "error.retry": "Erneut versuchen",
   "sync.stale": "Die Ansicht ist möglicherweise veraltet, da die Synchronisierung fehlgeschlagen ist.",
   "sync.retry": "Erneut versuchen",
   "topbar.layoutProfile": "Layout-Profil",

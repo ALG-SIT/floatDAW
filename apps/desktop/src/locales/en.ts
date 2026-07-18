@@ -132,6 +132,7 @@ export const en = {
   "topbar.unsaved": "Unsaved",
   "import.loading": "Importing audio…",
   "error.dismiss": "Dismiss error",
+  "error.retry": "Retry",
   "sync.stale": "The view may be out of date because synchronization failed.",
   "sync.retry": "Retry",
   "topbar.layoutProfile": "Layout profile",

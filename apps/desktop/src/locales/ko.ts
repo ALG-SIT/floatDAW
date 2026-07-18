@@ -134,6 +134,7 @@ export const ko: Record<MessageKey, string> = {
   "topbar.unsaved": "저장되지 않음",
   "import.loading": "오디오 가져오는 중…",
   "error.dismiss": "오류 닫기",
+  "error.retry": "다시 시도",
   "sync.stale": "동기화에 실패하여 보기가 최신이 아닐 수 있습니다.",
   "sync.retry": "다시 시도",
   "topbar.layoutProfile": "레이아웃 프로필",

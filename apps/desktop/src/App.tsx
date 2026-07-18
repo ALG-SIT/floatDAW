@@ -118,6 +118,20 @@ export function calculateContextWidth(
   return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
 }
 
+export function clampBottomHeight(
+  value: unknown,
+  editorHeight: number
+): number {
+  let num = Number(value);
+  if (value === null || value === undefined || isNaN(num)) {
+    num = 360;
+  }
+  const minHeight = 200; // dock >= 200px
+  const availableHeight = editorHeight - 120;
+  const maxHeight = Math.max(minHeight, availableHeight - 180); // timeline >= 180px
+  return Math.max(minHeight, Math.min(maxHeight, num));
+}
+
 export function calculateGridColumns(params: {
   browserOpen: boolean;
   isNarrow: boolean;
@@ -938,10 +952,12 @@ export default function App() {
     return 356;
   });
   const [windowWidth, setWindowWidth] = useState(() => typeof window !== "undefined" ? window.innerWidth : 1200);
+  const [windowHeight, setWindowHeight] = useState(() => typeof window !== "undefined" ? window.innerHeight : 800);
 
   useEffect(() => {
     const handleResize = () => {
       setWindowWidth(window.innerWidth);
+      setWindowHeight(window.innerHeight);
     };
     window.addEventListener("resize", handleResize);
     return () => {
@@ -949,8 +965,28 @@ export default function App() {
     };
   }, []);
 
+  const [bottomHeight, setBottomHeight] = useState(() => {
+    let saved: string | null = null;
+    if (typeof window !== "undefined") {
+      saved = localStorage.getItem("float-bottom-height");
+    }
+    const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+    return clampBottomHeight(saved, initialEditorHeight);
+  });
+
+  useEffect(() => {
+    const editorPane = document.querySelector(".editor-pane");
+    const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
+    const clamped = clampBottomHeight(bottomHeight, editorHeight);
+    if (clamped !== bottomHeight) {
+      setBottomHeight(clamped);
+      localStorage.setItem("float-bottom-height", String(clamped));
+    }
+  }, [windowHeight, bottomHeight]);
+
   const leftResizingRef = useRef(false);
   const rightResizingRef = useRef(false);
+  const bottomResizingRef = useRef(false);
 
   const handleLeftPointerDown = useCallback((e: React.PointerEvent) => {
     e.preventDefault();
@@ -966,6 +1002,31 @@ export default function App() {
     document.body.style.userSelect = "none";
   }, []);
 
+  const handleBottomPointerDown = useCallback((e: React.PointerEvent) => {
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch (err) {
+      console.warn("setPointerCapture failed", err);
+    }
+    bottomResizingRef.current = true;
+    document.body.style.cursor = "ns-resize";
+    document.body.style.userSelect = "none";
+  }, []);
+
+  const handleBottomPointerUpOrCancel = useCallback((e: React.PointerEvent) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch (err) {
+      // ignore
+    }
+    bottomResizingRef.current = false;
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+  }, []);
+
   const isNarrow = windowWidth <= 1366;
 
   useEffect(() => {
@@ -978,13 +1039,21 @@ export default function App() {
         const newWidth = calculateContextWidth(e.clientX, (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
         setContextWidth(newWidth);
         localStorage.setItem("float-context-width", String(newWidth));
+      } else if (bottomResizingRef.current) {
+        const newHeight = window.innerHeight - e.clientY;
+        const editorPane = document.querySelector(".editor-pane");
+        const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : window.innerHeight;
+        const clampedHeight = clampBottomHeight(newHeight, editorHeight);
+        setBottomHeight(clampedHeight);
+        localStorage.setItem("float-bottom-height", String(clampedHeight));
       }
     };
 
     const handlePointerUpOrCancel = () => {
-      if (leftResizingRef.current || rightResizingRef.current) {
+      if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
         leftResizingRef.current = false;
         rightResizingRef.current = false;
+        bottomResizingRef.current = false;
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
       }
@@ -999,12 +1068,12 @@ export default function App() {
       window.removeEventListener("pointerup", handlePointerUpOrCancel);
       window.removeEventListener("pointercancel", handlePointerUpOrCancel);
       window.removeEventListener("blur", handlePointerUpOrCancel);
-      if (leftResizingRef.current || rightResizingRef.current) {
+      if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
       }
     };
-  }, [browserOpen, browserWidth, contextWidth, isNarrow]);
+  }, [browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight]);
 
   const handleLeftKeyDown = useCallback((e: React.KeyboardEvent) => {
     let nextWidth = browserWidth;
@@ -1033,6 +1102,23 @@ export default function App() {
     setContextWidth(nextWidth);
     localStorage.setItem("float-context-width", String(nextWidth));
   }, [contextWidth, browserOpen, browserWidth, isNarrow]);
+
+  const handleBottomKeyDown = useCallback((e: React.KeyboardEvent) => {
+    const editorPane = document.querySelector(".editor-pane");
+    const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : window.innerHeight;
+
+    let nextHeight = bottomHeight;
+    if (e.key === "ArrowUp") {
+      nextHeight = clampBottomHeight(bottomHeight + 10, editorHeight);
+    } else if (e.key === "ArrowDown") {
+      nextHeight = clampBottomHeight(bottomHeight - 10, editorHeight);
+    } else {
+      return;
+    }
+    e.preventDefault();
+    setBottomHeight(nextHeight);
+    localStorage.setItem("float-bottom-height", String(nextHeight));
+  }, [bottomHeight]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
@@ -2005,6 +2091,7 @@ export default function App() {
     ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "⌘", action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
     { label: "Save project", icon: "⌘", action: () => void saveProject() },
     { label: "Ask Partner about selection", icon: "◇", action: () => setContextTab("partner") },
+    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "⌥B", action: () => setBrowserOpen(!browserOpen) },
   ];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
@@ -2021,6 +2108,11 @@ export default function App() {
       <main className="loading">
         <h1>Float DAW</h1>
         <p>{ui.error ?? "Opening project…"}</p>
+        {ui.error && (
+          <button onClick={() => window.location.reload()} className="retry-button" style={{ marginTop: "16px", padding: "8px 16px" }}>
+            {t("error.retry")}
+          </button>
+        )}
       </main>
     );
   }
@@ -2262,7 +2354,7 @@ export default function App() {
       <section className="editor-pane">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><button className="icon-button browser-trigger" style={{ display: !browserOpen ? "inline-block" : undefined }} onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
@@ -2530,15 +2622,15 @@ export default function App() {
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
           <div className="timeline-viewport" style={{ position: "relative" }}>
-            {tracks.length === 0 && (
-              <EmptyTimelinePrompt
-                busy={ui.busy}
-                onImportFile={() => void chooseAndImportAudio()}
-                onRecord={() => void startRecordingFromEmpty()}
-                onAskAI={() => setContextTab("partner")}
-              />
-            )}
-            <div className="arrangement-grid">
+            <div className="arrangement-grid" style={{ position: "relative" }}>
+              {tracks.length === 0 && (
+                <EmptyTimelinePrompt
+                  busy={ui.busy}
+                  onImportFile={() => void chooseAndImportAudio()}
+                  onRecord={() => void startRecordingFromEmpty()}
+                  onAskAI={() => setContextTab("partner")}
+                />
+              )}
               <div className="track-headers">
                 <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
@@ -2663,7 +2755,22 @@ export default function App() {
           </div>
         </section>
 
-        <section className="bottom-dock">
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-valuemin={200}
+          aria-valuemax={Math.max(200, windowHeight - 300)}
+          aria-valuenow={bottomHeight}
+          aria-label="Mixer and Editor panel height resizer"
+          className="resizer-bottom"
+          onPointerDown={handleBottomPointerDown}
+          onPointerUp={handleBottomPointerUpOrCancel}
+          onPointerCancel={handleBottomPointerUpOrCancel}
+          tabIndex={0}
+          onKeyDown={handleBottomKeyDown}
+        />
+
+        <section className="bottom-dock" style={{ flex: `0 0 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <nav className="deck-tabs" role="tablist" aria-label="Editor detail panels">
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>

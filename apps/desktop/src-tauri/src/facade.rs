@@ -355,6 +355,17 @@ impl DesktopFacade {
         &self.project_dir
     }
 
+    /// Returns true if there are unsaved changes.
+    pub fn has_unsaved_changes(&self) -> Result<bool, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let revision = snapshot.revision().get();
+        let last_saved = self
+            .last_saved_revision
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        Ok(last_saved.is_none_or(|saved| saved != revision))
+    }
+
     /// Creates a façade over one resident Engine Service and shared Tool API.
     pub fn new(
         service: Arc<EngineServiceThread>,
