@@ -97,6 +97,52 @@ pub trait HandoffEnv {
     fn exit(&self, code: i32);
 }
 
+/// Why a warm-open handoff did not complete.
+///
+/// The distinction is a safety boundary, not cosmetics: after an aborted handoff the process
+/// either still owns the project's session lock (and may keep editing) or does not (and must
+/// not). Collapsing both into one error string is what let the app silently continue editing an
+/// unguarded project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffFailure {
+    /// The handoff aborted and the session guard is still held. Editing may safely continue.
+    Recoverable(String),
+    /// The session guard was released and could not be restored. The project is no longer
+    /// protected against concurrent edits or a false "unclean shutdown" verdict, so the process
+    /// must not continue as an editor.
+    Fatal(String),
+}
+
+impl HandoffFailure {
+    /// Returns the human-readable explanation.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Recoverable(message) | Self::Fatal(message) => message,
+        }
+    }
+
+    /// Returns `true` when the process can no longer be trusted to edit the project.
+    pub const fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
+    }
+}
+
+impl std::fmt::Display for HandoffFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Classifies an aborted handoff by whether the session guard survived the abort.
+fn abort_handoff<E: HandoffEnv>(env: &E, cause: String) -> HandoffFailure {
+    match env.reacquire_session() {
+        Ok(()) => HandoffFailure::Recoverable(format!("{cause} Session lock was restored.")),
+        Err(reacquire_err) => HandoffFailure::Fatal(format!(
+            "{cause}\nAlso failed to restore session lock: {reacquire_err}."
+        )),
+    }
+}
+
 /// Executes the warm-open handoff lifecycle: releases the session guard, spawns the child process,
 /// and reacquires the guard on failure.
 ///
@@ -109,36 +155,28 @@ pub trait HandoffEnv {
 /// `guard.close()` fails (e.g. a filesystem error removing the lock file), the guard has already
 /// been consumed and `session` is now `None`. The handoff is aborted, but to prevent the app from
 /// continuing without a guard, we always attempt `reacquire_session` when `close_session` fails.
+/// If that restore also fails the caller receives [`HandoffFailure::Fatal`] and must terminate
+/// rather than keep editing an unguarded project.
 pub fn execute_handoff<E: HandoffEnv>(
     env: &E,
     project_path: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<(), HandoffFailure> {
     if let Err(close_err) = env.close_session() {
         // close_session may have already consumed the guard (via session.take()) before the
         // underlying close() failed. Always try to reacquire so the app is not left guardless.
-        let reacquire_result = env.reacquire_session();
-        return match reacquire_result {
-            Ok(()) => Err(format!(
-                "Failed to release session lock: {close_err}. Session lock was restored."
-            )),
-            Err(reacquire_err) => Err(format!(
-                "Failed to release session lock: {close_err}.\nAlso failed to restore session lock: {reacquire_err}."
-            )),
-        };
+        return Err(abort_handoff(
+            env,
+            format!("Failed to release session lock: {close_err}."),
+        ));
     }
 
     let exe = match env.current_exe() {
         Ok(exe) => exe,
         Err(e) => {
-            let reacquire_result = env.reacquire_session();
-            return match reacquire_result {
-                Ok(()) => Err(format!(
-                    "Failed to determine current executable path: {e}. Session lock was restored."
-                )),
-                Err(reacquire_err) => Err(format!(
-                    "Failed to determine current executable path: {e}.\nAlso failed to restore session lock: {reacquire_err}."
-                )),
-            };
+            return Err(abort_handoff(
+                env,
+                format!("Failed to determine current executable path: {e}."),
+            ));
         }
     };
 
@@ -147,17 +185,10 @@ pub fn execute_handoff<E: HandoffEnv>(
             env.exit(0);
             Ok(())
         }
-        Err(spawn_err) => {
-            let reacquire_result = env.reacquire_session();
-            match reacquire_result {
-                Ok(()) => Err(format!(
-                    "Failed to spawn editor process: {spawn_err}. Session lock was restored."
-                )),
-                Err(reacquire_err) => Err(format!(
-                    "Failed to spawn editor process: {spawn_err}.\nAlso failed to restore session lock: {reacquire_err}."
-                )),
-            }
-        }
+        Err(spawn_err) => Err(abort_handoff(
+            env,
+            format!("Failed to spawn editor process: {spawn_err}."),
+        )),
     }
 }
 
@@ -289,118 +320,26 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build Float DAW desktop")
         .run(move |app_handle, event| {
-            // Safety note: RunEvent::Opened is delivered on the main thread. The
-            // tauri-plugin-dialog documentation warns against calling blocking_show from
-            // the main thread in general; however on macOS the native NSAlert runs its own
-            // modal event loop via [NSApp runModalForWindow:], so the call does not deadlock.
-            // This is a macOS-only warm-open path (#[cfg(target_os = "macos")]) and is
-            // therefore acceptable. If porting to other platforms, this must be refactored to
-            // use async dialog APIs from a non-main thread.
+            // RunEvent::Opened is delivered on the main (event-loop) thread. Nothing in this
+            // arm may block it: the whole UI, including the WebView, stops rendering while the
+            // main thread is parked. Every dialog below therefore uses the plugin's callback
+            // API (`show`/`show_with_result`), whose callback runs on a worker thread, and the
+            // handoff itself runs on a worker thread that re-acquires `DesktopRuntime` state.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &event {
-                if let Some(runtime) = app_handle.try_state::<DesktopRuntime>() {
-                    if let Some(path) = urls
-                        .iter()
-                        .filter_map(|url| url.to_file_path().ok())
-                        .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"))
-                    {
-                        let has_unsaved = runtime.facade.has_unsaved_changes().unwrap_or(false);
-                        let proceed = if has_unsaved {
-                            let choice = app_handle
-                                .dialog()
-                                .message("You have unsaved changes. Do you want to save them before opening another project?")
-                                .title("Unsaved Changes")
-                                .kind(MessageDialogKind::Warning)
-                                .buttons(MessageDialogButtons::YesNoCancelCustom(
-                                    "Save".to_owned(),
-                                    "Don't Save".to_owned(),
-                                    "Cancel".to_owned(),
-                                ))
-                                .blocking_show_with_result();
-
-                            match decide_handoff(true, &choice) {
-                                HandoffDecision::SaveAndSpawn => {
-                                    if let Err(e) = runtime.facade.save_project() {
-                                        let _ = app_handle
-                                            .dialog()
-                                            .message(format!("Failed to save project: {e}"))
-                                            .title("Error")
-                                            .kind(MessageDialogKind::Error)
-                                            .blocking_show();
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                }
-                                HandoffDecision::SpawnWithoutSaving => true,
-                                HandoffDecision::Cancel => false,
-                            }
-                        } else {
-                            true
-                        };
-
-                        if proceed {
-                            struct TauriHandoffEnv<'a, R: tauri::Runtime> {
-                                runtime: &'a DesktopRuntime,
-                                app_handle: &'a tauri::AppHandle<R>,
-                            }
-
-                            impl<'a, R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'a, R> {
-                                type Error = String;
-
-                                fn close_session(&self) -> Result<(), Self::Error> {
-                                    self.runtime.close_session()
-                                }
-
-                                fn reacquire_session(&self) -> Result<(), Self::Error> {
-                                    self.runtime.reacquire_session()
-                                }
-
-                                fn current_exe(&self) -> Result<std::path::PathBuf, Self::Error> {
-                                    std::env::current_exe().map_err(|e| e.to_string())
-                                }
-
-                                fn spawn_child(
-                                    &self,
-                                    exe: &std::path::Path,
-                                    project_path: &std::path::Path,
-                                ) -> Result<(), Self::Error> {
-                                    std::process::Command::new(exe)
-                                        .arg("--project")
-                                        .arg(project_path)
-                                        .spawn()
-                                        .map(|_| ())
-                                        .map_err(|e| e.to_string())
-                                }
-
-                                fn exit(&self, code: i32) {
-                                    self.app_handle.exit(code);
-                                }
-                            }
-
-                            let env = TauriHandoffEnv {
-                                runtime: &runtime,
-                                app_handle,
-                            };
-                            if let Err(e) = execute_handoff(&env, &path) {
-                                let _ = app_handle
-                                    .dialog()
-                                    .message(e)
-                                    .title("Error")
-                                    .kind(MessageDialogKind::Error)
-                                    .blocking_show();
-                            }
-                        }
-                    }
-                } else if let Some(path) = urls
+                let opened_project = urls
                     .iter()
                     .filter_map(|url| url.to_file_path().ok())
-                    .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"))
-                    && let Ok(mut pending) = launch_document.path.lock()
-                    && pending.is_none()
-                {
-                    *pending = Some(path);
-                    launch_document.ready.notify_all();
+                    .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"));
+                if let Some(path) = opened_project {
+                    if app_handle.try_state::<DesktopRuntime>().is_some() {
+                        begin_warm_open_handoff(app_handle.clone(), path);
+                    } else if let Ok(mut pending) = launch_document.path.lock()
+                        && pending.is_none()
+                    {
+                        *pending = Some(path);
+                        launch_document.ready.notify_all();
+                    }
                 }
             }
             if let tauri::RunEvent::Exit = event
@@ -413,6 +352,169 @@ pub fn run() {
                 let _ = runtime.close_session();
             }
         });
+}
+
+/// Real-process implementation of [`HandoffEnv`].
+///
+/// Holds owned handles only, so it can be constructed on the worker thread that actually runs
+/// the handoff rather than borrowing anything from the main-thread event callback.
+#[cfg(target_os = "macos")]
+struct TauriHandoffEnv<'a, R: tauri::Runtime> {
+    runtime: &'a DesktopRuntime,
+    app_handle: &'a tauri::AppHandle<R>,
+}
+
+#[cfg(target_os = "macos")]
+impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
+    type Error = String;
+
+    fn close_session(&self) -> Result<(), Self::Error> {
+        // Stop and join every import worker before releasing the lock, so no background thread
+        // is still writing into a project the successor process is about to take over.
+        self.runtime.shutdown_imports();
+        self.runtime.close_session()
+    }
+
+    fn reacquire_session(&self) -> Result<(), Self::Error> {
+        self.runtime.reacquire_session()
+    }
+
+    fn current_exe(&self) -> Result<std::path::PathBuf, Self::Error> {
+        std::env::current_exe().map_err(|e| e.to_string())
+    }
+
+    fn spawn_child(
+        &self,
+        exe: &std::path::Path,
+        project_path: &std::path::Path,
+    ) -> Result<(), Self::Error> {
+        std::process::Command::new(exe)
+            .arg("--project")
+            .arg(project_path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn exit(&self, code: i32) {
+        self.app_handle.exit(code);
+    }
+}
+
+/// Shows a non-blocking error dialog. Safe to call from the main thread.
+#[cfg(target_os = "macos")]
+fn show_error_dialog<R: tauri::Runtime>(app: &tauri::AppHandle<R>, title: &str, message: String) {
+    let builder = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Error);
+    builder.show(|_| {});
+}
+
+/// Reports a fatal handoff failure and terminates once the user acknowledges it.
+///
+/// The session guard is gone, so continuing to edit would let a second process open the same
+/// project and would misreport the next launch as an unclean shutdown. Exiting is the only
+/// safe outcome, but the user is told why first.
+#[cfg(target_os = "macos")]
+fn exit_after_fatal_handoff_failure<R: tauri::Runtime>(app: tauri::AppHandle<R>, message: String) {
+    let app_for_exit = app.clone();
+    let builder = app
+        .dialog()
+        .message(format!(
+            "{message}\n\nThis project is no longer protected by a session lock, so Float DAW must close to avoid corrupting it. Your saved work is intact."
+        ))
+        .title("Float DAW must close")
+        .kind(MessageDialogKind::Error);
+    builder.show(move |_| {
+        app_for_exit.exit(1);
+    });
+}
+
+/// Runs the release-spawn-exit sequence and reports the outcome, off the main thread.
+#[cfg(target_os = "macos")]
+fn run_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
+    // Runtime state is re-acquired here rather than captured: the dialog the user just
+    // answered may have been open for minutes.
+    let Some(runtime) = app.try_state::<DesktopRuntime>() else {
+        return;
+    };
+    let env = TauriHandoffEnv {
+        runtime: &runtime,
+        app_handle: &app,
+    };
+    match execute_handoff(&env, &path) {
+        Ok(()) => {}
+        Err(failure @ HandoffFailure::Recoverable(_)) => {
+            show_error_dialog(&app, "Could not open project", failure.message().to_owned());
+        }
+        Err(failure @ HandoffFailure::Fatal(_)) => {
+            exit_after_fatal_handoff_failure(app.clone(), failure.message().to_owned());
+        }
+    }
+}
+
+/// Entry point for a warm open: asks about unsaved changes if needed, then hands off.
+///
+/// Returns immediately; all work happens on worker threads or dialog callbacks.
+#[cfg(target_os = "macos")]
+fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
+    let has_unsaved = app
+        .try_state::<DesktopRuntime>()
+        .and_then(|runtime| runtime.facade.has_unsaved_changes().ok())
+        .unwrap_or(false);
+
+    if !has_unsaved {
+        spawn_handoff_thread(app, path);
+        return;
+    }
+
+    let builder = app
+        .dialog()
+        .message(
+            "You have unsaved changes. Do you want to save them before opening another project?",
+        )
+        .title("Unsaved Changes")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            "Save".to_owned(),
+            "Don't Save".to_owned(),
+            "Cancel".to_owned(),
+        ));
+    builder.show_with_result(move |choice| match decide_handoff(true, &choice) {
+        HandoffDecision::SaveAndSpawn => {
+            let saved = app
+                .try_state::<DesktopRuntime>()
+                .map(|runtime| runtime.facade.save_project());
+            match saved {
+                Some(Ok(_)) => spawn_handoff_thread(app, path),
+                // Saving failed: keep the current project and the session guard. This is
+                // recoverable by definition, since no handoff step has run yet.
+                Some(Err(e)) => show_error_dialog(
+                    &app,
+                    "Could not save project",
+                    format!("Failed to save project: {e}\n\nThe current project is unchanged."),
+                ),
+                None => {}
+            }
+        }
+        HandoffDecision::SpawnWithoutSaving => spawn_handoff_thread(app, path),
+        HandoffDecision::Cancel => {}
+    });
+}
+
+/// Runs [`run_warm_open_handoff`] on a named worker thread.
+#[cfg(target_os = "macos")]
+fn spawn_handoff_thread<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
+    if std::thread::Builder::new()
+        .name("float-warm-open-handoff".to_owned())
+        .spawn(move || run_warm_open_handoff(app, path))
+        .is_err()
+    {
+        // Nothing has been released yet, so the current session is still valid.
+        eprintln!("float-desktop: failed to spawn warm-open handoff thread");
+    }
 }
 
 /// Production command surface (no diagnostic/test commands).

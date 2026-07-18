@@ -1,4 +1,11 @@
-//! Source-level startup contract tests for the desktop bootstrap path.
+//! Startup contract tests for the desktop bootstrap path.
+//!
+//! Most of this file is behavioral: the warm-open lifecycle is exercised through the
+//! [`float_desktop::HandoffEnv`] seam with a fake environment, so the assertions describe what
+//! the code *does* rather than what it *says*. The two remaining source-level checks are
+//! deliberately narrow lints for properties that have no in-process observable (whether a
+//! blocking call appears on the main-thread event callback), and are named as lints so their
+//! weaker guarantee is not mistaken for behavioral coverage.
 
 use std::fs;
 use std::path::Path;
@@ -10,15 +17,42 @@ fn read_manifest_file(relative: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+/// Extracts the body of the `.run(...)` event callback only.
+///
+/// Bounding this precisely matters: the cold-open path (`select_project_dir`,
+/// `approve_load_plan`, `propose_autosave_recovery`) legitimately uses blocking dialogs because
+/// it runs on the `float-desktop-startup` worker thread, and those functions are defined later
+/// in the same file. A lint that scanned to end-of-file would flag them.
+fn run_callback_body(lib: &str) -> &str {
+    let start = lib
+        .find(".run(move |app_handle, event|")
+        .expect("the builder must have a .run() callback");
+    let end = lib[start..]
+        .find("\n        });\n}\n")
+        .map(|offset| start + offset)
+        .expect("the .run() callback must be the last statement of pub fn run()");
+    &lib[start..end]
+}
+
+/// Lint: neither `.setup()` nor the `.run()` event callback may call a blocking dialog.
+///
+/// Both run on Tauri's main (event-loop) thread. `tauri-plugin-dialog`'s `blocking_show*`
+/// parks the calling thread on a `sync_channel` until the user answers, which stops the event
+/// loop and therefore all rendering — the plugin's own documentation says it "will freeze your
+/// application". It is additionally fragile: the dialog only resolves at all because a
+/// parentless `rfd` message dialog is dispatched to a worker thread and displayed via
+/// `CFUserNotificationDisplayAlert`, independent of this app's run loop. Attaching a parent
+/// window (`.parent(...)`) switches `rfd` to `ModalFuture`, which *does* require the main run
+/// loop to pump and would deadlock outright. The callback APIs have neither property.
 #[test]
-fn setup_does_not_call_blocking_dialogs() {
+fn lint_main_thread_callbacks_never_use_blocking_dialogs() {
     let lib = read_manifest_file("src/lib.rs");
     let setup_start = lib.find(".setup(").expect("setup block should exist");
-    let run_start = lib[setup_start..]
+    let build_start = lib[setup_start..]
         .find(".build(")
         .map(|offset| setup_start + offset)
         .expect("builder should call build after setup");
-    let setup_body = &lib[setup_start..run_start];
+    let setup_body = &lib[setup_start..build_start];
 
     assert!(
         !setup_body.contains("blocking_"),
@@ -29,19 +63,29 @@ fn setup_does_not_call_blocking_dialogs() {
         ".setup() should only spawn the off-main-thread desktop startup worker"
     );
 
-    // The warm-open blocking_show calls must be inside the .run() callback and scoped
-    // to macOS only. Verify they appear after .build() and under #[cfg(target_os = "macos")].
-    let run_callback_start = lib
-        .find(".run(move |app_handle, event|")
-        .expect("the builder must have a .run() callback");
-    let run_callback_body = &lib[run_callback_start..];
+    let callback = run_callback_body(&lib);
     assert!(
-        run_callback_body.contains("blocking_show"),
-        "blocking_show for warm-open dialog must exist somewhere in the .run() callback"
+        !callback.contains("blocking_"),
+        "the .run() event callback must use non-blocking dialog APIs (show / show_with_result); \
+         a blocking dialog there parks the event loop and freezes the whole UI"
     );
     assert!(
-        run_callback_body.contains("#[cfg(target_os = \"macos\")]"),
-        "warm-open blocking_show must be gated behind #[cfg(target_os = \"macos\")]"
+        callback.contains("#[cfg(target_os = \"macos\")]"),
+        "the warm-open branch must stay gated behind #[cfg(target_os = \"macos\")]"
+    );
+}
+
+/// Lint: the warm-open handoff must not run inline on the main-thread event callback.
+#[test]
+fn lint_warm_open_handoff_runs_off_the_event_callback() {
+    let lib = read_manifest_file("src/lib.rs");
+    assert!(
+        lib.contains("float-warm-open-handoff"),
+        "the handoff must run on its own named worker thread, not on the event callback"
+    );
+    assert!(
+        !run_callback_body(&lib).contains("execute_handoff("),
+        "execute_handoff must not be invoked directly from the main-thread event callback"
     );
 }
 
@@ -119,50 +163,6 @@ fn tauri_commands_never_block_the_main_thread() {
     }
 
     assert!(command_count > 0, "the command audit must inspect commands");
-}
-
-#[test]
-fn warm_open_reliability_and_handoff_contract_are_present() {
-    let lib = read_manifest_file("src/lib.rs");
-
-    assert!(
-        lib.contains("runtime.facade.has_unsaved_changes()"),
-        "warm open must check if current project has unsaved changes before handoff"
-    );
-
-    assert!(
-        lib.contains("\"Save\".to_owned()")
-            && lib.contains("\"Don't Save\".to_owned()")
-            && lib.contains("\"Cancel\".to_owned()"),
-        "warm open dialog must prompt user with Save, Don't Save, and Cancel buttons"
-    );
-
-    assert!(
-        lib.contains("std::env::current_exe()")
-            && lib.contains(".arg(\"--project\")")
-            && lib.contains(".spawn()"),
-        "warm open handoff must spawn a new process with --project argument"
-    );
-
-    assert!(
-        lib.contains("app_handle.exit(0)"),
-        "warm open handoff must exit the current process with 0 after spawning the new process"
-    );
-
-    // Verify that execute_handoff attempts reacquire_session after close_session failure.
-    // close_session consumes the guard via session.take() before calling guard.close().
-    // If guard.close() errors, the app would be left guardless without this recovery attempt.
-    assert!(
-        lib.contains("if let Err(close_err) = env.close_session()"),
-        "execute_handoff must attempt reacquire_session after close_session failure to avoid a guardless app"
-    );
-
-    // Verify that the warm-open handler uses execute_handoff for the full lifecycle
-    // (release → spawn → reacquire-on-failure) rather than inline ad-hoc logic.
-    assert!(
-        lib.contains("execute_handoff(&env, &path)"),
-        "warm open handler must delegate the full release/spawn/reacquire lifecycle to execute_handoff"
-    );
 }
 
 #[test]
@@ -281,6 +281,44 @@ fn test_execute_handoff_success() {
     assert_eq!(*env.exit_code.lock().unwrap(), Some(0));
 }
 
+/// Every abort path must be classified by whether the session guard survived.
+///
+/// This is the safety property that matters: `Recoverable` means the process still owns the
+/// project lock and may keep editing, `Fatal` means it does not and must terminate.
+fn assert_recoverable(result: Result<(), float_desktop::HandoffFailure>, expected: &str) {
+    let failure = result.expect_err("handoff should have aborted");
+    assert!(
+        !failure.is_fatal(),
+        "guard was restored, so the abort must be recoverable: {failure:?}"
+    );
+    assert!(
+        failure.message().contains(expected),
+        "message should explain the cause: {failure:?}"
+    );
+    assert!(
+        failure.message().contains("Session lock was restored."),
+        "a recoverable abort must tell the user the lock is back: {failure:?}"
+    );
+}
+
+fn assert_fatal(result: Result<(), float_desktop::HandoffFailure>, expected: &str) {
+    let failure = result.expect_err("handoff should have aborted");
+    assert!(
+        failure.is_fatal(),
+        "guard could not be restored, so the abort must be fatal: {failure:?}"
+    );
+    assert!(
+        failure.message().contains(expected),
+        "message should explain the cause: {failure:?}"
+    );
+    assert!(
+        failure
+            .message()
+            .contains("Also failed to restore session lock: lock file locked."),
+        "a fatal abort must report the restore failure: {failure:?}"
+    );
+}
+
 #[test]
 fn test_execute_handoff_close_session_fails_restores_session() {
     // When close_session fails, the guard may already be consumed (session.take() ran before
@@ -289,17 +327,10 @@ fn test_execute_handoff_close_session_fails_restores_session() {
     let mut env = MockHandoffEnv::new();
     env.close_session_result = Err("permission denied".to_owned());
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
 
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err();
-    assert!(
-        err_msg.contains("Failed to release session lock: permission denied"),
-        "error message should mention the close failure: {err_msg}"
-    );
-    assert!(
-        err_msg.contains("Session lock was restored."),
-        "error message should confirm session was restored: {err_msg}"
+    assert_recoverable(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to release session lock: permission denied",
     );
 
     // reacquire_session must be called after close_session fails to prevent the app from
@@ -314,24 +345,18 @@ fn test_execute_handoff_close_session_fails_restores_session() {
 }
 
 #[test]
-fn test_execute_handoff_close_session_fails_and_restore_fails() {
-    // The most critical failure path: both releasing and reacquiring the session fail.
-    // The app is left in a guardless state — we cannot recover, but we must report both errors.
+fn test_execute_handoff_close_session_fails_and_restore_fails_is_fatal() {
+    // The most critical failure path: both releasing and reacquiring the session fail. The
+    // project is now unguarded, so the caller must be told to terminate rather than keep
+    // editing — a recoverable classification here is what let the app run on unprotected.
     let mut env = MockHandoffEnv::new();
     env.close_session_result = Err("permission denied".to_owned());
     env.reacquire_session_result = Err("lock file locked".to_owned());
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
 
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err();
-    assert!(
-        err_msg.contains("Failed to release session lock: permission denied."),
-        "error message should mention the close failure: {err_msg}"
-    );
-    assert!(
-        err_msg.contains("Also failed to restore session lock: lock file locked."),
-        "error message should mention the reacquire failure: {err_msg}"
+    assert_fatal(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to release session lock: permission denied.",
     );
 
     let calls = env.calls.lock().unwrap().clone();
@@ -348,13 +373,11 @@ fn test_execute_handoff_current_exe_fails_restores_session() {
     let mut env = MockHandoffEnv::new();
     env.current_exe_result = Err("not found".to_owned());
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
 
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err();
-    assert!(err_msg.contains(
-        "Failed to determine current executable path: not found. Session lock was restored."
-    ));
+    assert_recoverable(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to determine current executable path: not found.",
+    );
 
     let calls = env.calls.lock().unwrap().clone();
     assert_eq!(
@@ -365,17 +388,29 @@ fn test_execute_handoff_current_exe_fails_restores_session() {
 }
 
 #[test]
+fn test_execute_handoff_current_exe_fails_and_restore_fails_is_fatal() {
+    let mut env = MockHandoffEnv::new();
+    env.current_exe_result = Err("not found".to_owned());
+    env.reacquire_session_result = Err("lock file locked".to_owned());
+    let project = std::path::Path::new("/dummy/project.floatproj");
+
+    assert_fatal(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to determine current executable path: not found.",
+    );
+    assert_eq!(*env.exit_code.lock().unwrap(), None);
+}
+
+#[test]
 fn test_execute_handoff_spawn_fails_restores_session() {
     let mut env = MockHandoffEnv::new();
     env.spawn_child_result = Err("spawn limit reached".to_owned());
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
 
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err();
-    assert!(err_msg.contains(
-        "Failed to spawn editor process: spawn limit reached. Session lock was restored."
-    ));
+    assert_recoverable(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to spawn editor process: spawn limit reached.",
+    );
 
     let calls = env.calls.lock().unwrap().clone();
     assert_eq!(
@@ -391,17 +426,16 @@ fn test_execute_handoff_spawn_fails_restores_session() {
 }
 
 #[test]
-fn test_execute_handoff_spawn_fails_and_restore_fails() {
+fn test_execute_handoff_spawn_fails_and_restore_fails_is_fatal() {
     let mut env = MockHandoffEnv::new();
     env.spawn_child_result = Err("spawn limit reached".to_owned());
     env.reacquire_session_result = Err("lock file locked".to_owned());
     let project = std::path::Path::new("/dummy/project.floatproj");
-    let result = float_desktop::execute_handoff(&env, project);
 
-    assert!(result.is_err());
-    let err_msg = result.unwrap_err();
-    assert!(err_msg.contains("Failed to spawn editor process: spawn limit reached."));
-    assert!(err_msg.contains("Also failed to restore session lock: lock file locked."));
+    assert_fatal(
+        float_desktop::execute_handoff(&env, project),
+        "Failed to spawn editor process: spawn limit reached.",
+    );
 
     let calls = env.calls.lock().unwrap().clone();
     assert_eq!(
@@ -413,5 +447,10 @@ fn test_execute_handoff_spawn_fails_and_restore_fails() {
             "reacquire_session"
         ]
     );
-    assert_eq!(*env.exit_code.lock().unwrap(), None);
+    assert_eq!(
+        *env.exit_code.lock().unwrap(),
+        None,
+        "execute_handoff must not exit on its own; the caller exits only after the user \
+         acknowledges the fatal dialog"
+    );
 }

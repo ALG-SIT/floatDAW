@@ -66,15 +66,42 @@
 
 **更新ファイル**: `apps/desktop/src-tauri/src/lib.rs`
 
-### ⑥ `RunEvent::Opened` での `blocking_show` のメインスレッド使用に関する文書化
+### ⑥ `RunEvent::Opened` のダイアログを非ブロッキング化（旧記述の訂正を含む）
+
+**旧レポートの誤り（訂正）**:
+
+本節の以前の記述は「macOS では `NSAlert` が独自のモーダルイベントループ（`[NSApp runModalForWindow:]`）を保持するため安全」としていました。**この根拠は誤りです。** 依存クレートの実装を直接確認した結果：
+
+- `tauri-plugin-dialog` 2.7.1 の `show_message_dialog` は `AppHandle::run_on_main_thread` 経由で `rfd` を呼び出す（`src/desktop.rs:222`）。
+- 親ウィンドウを指定しない場合、`rfd` 0.16.0 は `NSAlert` を使わず `async_pop_dialog` → **別スレッド**上の `CFUserNotificationDisplayAlert` を使う（`src/backend/macos/utils/user_alert.rs:177`）。`NSAlert`/`runModalForWindow:` は `parent` 指定時の `ModalFuture` 経路でのみ使われる。
+
+**「デッドロックする」という指摘も同様に誤りです。** `tauri-runtime-wry` 2.11.2 の `send_user_message` はメインスレッド上では `Message::Task` をキューイングせず**その場で実行**する fast path を持つため（`src/lib.rs:239`）、`run_on_main_thread` はインラインで走ります。したがって旧コードは実際にはデッドロックしていませんでした。
+
+**それでも修正した理由**（結論は同じ、根拠が違う）:
+
+1. `blocking_show*` はメインスレッドを `sync_channel` で停止させるため、ダイアログ表示中は**イベントループごと停止し、WebView を含む UI 全体が描画を止めます**（プラグイン自身のドキュメントも "will freeze your application" と明記）。
+2. 動作していたのは「親ウィンドウを指定していない」という実装詳細に依存していたためであり、将来 `.parent(...)` を追加すると `rfd` は `ModalFuture` 経路に切り替わり、メインループのポンプを必要とするため**本物のデッドロックになります**。
+
+**修正内容**:
+- warm-open のダイアログとすべてのエラーダイアログを、コールバック API（`show` / `show_with_result`）へ移行。コールバックはプラグインが生成したワーカースレッド上で実行されます。
+- handoff 本体は `float-warm-open-handoff` という専用ワーカースレッドで実行し、`DesktopRuntime` はメインスレッドのクロージャからキャプチャせず**コールバック内で再取得**します（ダイアログは数分開かれている可能性があるため）。
+- Save / Don't Save / Cancel の 3 択は維持。
+- cold-open 経路（`select_project_dir` / `approve_load_plan` / `propose_autosave_recovery`）は `float-desktop-startup` ワーカースレッド上で動くため、`blocking_*` のままで正しく、変更していません。
+
+**更新ファイル**: `apps/desktop/src-tauri/src/lib.rs`
+
+---
+
+### ⑦ handoff 失敗の recoverable / fatal 型分離
 
 **問題の詳細**:
-`tauri-plugin-dialog` の `blocking_show`/`blocking_show_with_result` はドキュメントで「メインスレッドから使うべきでない」と明記されています。`RunEvent::Opened` はTauriのメインスレッドで処理されます。
+`execute_handoff` は失敗をすべて `Err(String)` で返していたため、呼び出し側は「セッションガードが復元できた（編集継続可）」と「復元できなかった（編集継続不可）」を区別できませんでした。後者ではプロセスがロックを持たないまま編集を続行でき、別プロセスが同じプロジェクトを開ける／次回起動が不正に unclean 判定される状態になります。
 
-**調査結果**:
-`blocking_fn!` マクロの実装は `sync_channel` + `rx.recv()` によるブロックです。macOS では `NSAlert` が独自のモーダルイベントループ（`[NSApp runModalForWindow:]`）を保持するため、メインスレッドがブロックされていても動作します。したがってデッドロックは発生せず、`#[cfg(target_os = "macos")]` ガードもあるため他プラットフォームへの影響はありません。
+**修正内容**:
+- `HandoffFailure::{Recoverable, Fatal}` を導入し、`execute_handoff` は `Result<(), HandoffFailure>` を返す。分類は「`reacquire_session` が成功したか」のみで決まります。
+- `Fatal` の場合、UI は非ブロッキングのエラーダイアログを表示し、**ユーザーが確認したのち `exit(1)` します**（`exit_after_fatal_handoff_failure`）。`execute_handoff` 自身は exit せず、通知と終了の責務は呼び出し側にあります。
 
-**対処**: コードに詳細な安全性コメントを追加し、macOS固有の理由と他プラットフォームへの対応方針を文書化しました。
+**更新ファイル**: `apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/src-tauri/tests/startup_contract.rs`
 
 ---
 
@@ -101,11 +128,15 @@
   - 新規テスト `test_execute_handoff_close_session_fails_and_restore_fails`:
     - `close_session` と `reacquire_session` が両方失敗するfatalケースを確認
     - エラーメッセージに両方のエラー（`Also failed to restore session lock:`）が含まれることを確認
-  - 拡張テスト `warm_open_reliability_and_handoff_contract_are_present`:
-    - `execute_handoff` が `close_session` 失敗時に `reacquire_session` を呼ぶパターンの確認
-    - warm-open が `execute_handoff` にライフサイクル全体を委譲していることの確認
-  - 拡張テスト `setup_does_not_call_blocking_dialogs`:
-    - warm-open の `blocking_show` が `.run()` コールバック内・`#[cfg(target_os = "macos")]` ガード下にのみ存在することを確認
+  - **削除**: `warm_open_reliability_and_handoff_contract_are_present` は `lib.contains("...")` によるソース文字列一致のみで、振る舞いを一切検証していなかったため削除しました。同じ内容は `test_decide_handoff_helper` と `execute_handoff` 系の振る舞いテストが実際に担保しています。
+  - 新規テスト（fatal 分類、`MockHandoffEnv` による振る舞い検証）:
+    - `test_execute_handoff_close_session_fails_and_restore_fails_is_fatal`
+    - `test_execute_handoff_current_exe_fails_and_restore_fails_is_fatal`
+    - `test_execute_handoff_spawn_fails_and_restore_fails_is_fatal`
+    - いずれも `HandoffFailure::is_fatal()` と呼び出し順序、および `execute_handoff` が自ら exit しないことを確認
+  - リント（振る舞いテストではない旨をテスト名で明示）:
+    - `lint_main_thread_callbacks_never_use_blocking_dialogs`: `.setup()` と `.run()` コールバック**本体**に `blocking_` が現れないことを確認。cold-open 経路の正当な `blocking_*` を誤検知しないよう、`.run()` クロージャの範囲を正確に切り出しています。
+    - `lint_warm_open_handoff_runs_off_the_event_callback`: `execute_handoff` がメインスレッドのイベントコールバックから直接呼ばれていないことを確認
 
 ### ③ Rustフォーマットおよび静的解析 (Clippy)
 フォーマットチェックおよび clippy による静的解析が警告なしで正常に通過しました。
@@ -128,6 +159,6 @@
 | リスク | 対応状況 |
 |--------|---------|
 | close_session 失敗時のguardless実行 | **修正済み**: `execute_handoff` で `reacquire_session` を呼ぶよう修正 |
-| close_session + reacquire 両方失敗（fatal） | **軽減済み**: 両エラーを含む詳細なメッセージをユーザーへ表示。次回起動時に unclean recovery が提案される（lockファイルが残るため） |
-| RunEvent::Opened の blocking_show（メインスレッド） | **文書化済み**: macOS のNSAlertは独自のモーダルループを持つため動作する。`#[cfg(target_os = "macos")]` で他プラットフォームから隔離済み |
+| close_session + reacquire 両方失敗（fatal） | **修正済み**: `HandoffFailure::Fatal` として分類し、非ブロッキングのダイアログでユーザーへ通知したのち `exit(1)`。ガードを持たないまま編集を継続させない |
+| RunEvent::Opened の blocking_show（メインスレッド） | **修正済み**: コールバック API（`show` / `show_with_result`）へ移行し、handoff は専用ワーカースレッドで実行。旧レポートの「NSAlert のモーダルループがあるので安全」という根拠は誤りであり、⑥ で訂正済み |
 | 複数プロセスのロック競合 | **排除済み**: 旧プロセスは `spawn` 前に `close_session()` 完了を必須とし、失敗時は handoff を中止する |
