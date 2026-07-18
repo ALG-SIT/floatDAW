@@ -295,6 +295,321 @@ mod tests {
         drop(service);
     }
 
+    async fn send_http_request_full(
+        address: SocketAddr,
+        origin: &str,
+        token: &str,
+        session_id: Option<&str>,
+        body: &str,
+    ) -> (u16, String, Option<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let session_header = session_id
+            .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nAuthorization: Bearer {token}\r\n{session_header}Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            address.port(),
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => response.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        let response_str = String::from_utf8_lossy(&response).into_owned();
+        let (headers, raw_body) = response_str
+            .split_once("\r\n\r\n")
+            .unwrap_or((&response_str, ""));
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_ascii_whitespace().nth(1))
+            .and_then(|status| status.parse().ok())
+            .unwrap_or(500);
+        let response_session_id = headers.lines().find_map(|line| {
+            line.split_once(':').and_then(|(name, value)| {
+                name.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| value.trim().to_owned())
+            })
+        });
+        let decoded_body = if headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+        {
+            decode_chunked_body(raw_body)
+        } else {
+            raw_body.to_owned()
+        };
+        let body_content = if headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("content-type: text/event-stream"))
+        {
+            decoded_body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .next_back()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            decoded_body
+        };
+
+        (status, body_content, response_session_id)
+    }
+
+    fn decode_chunked_body(mut body: &str) -> String {
+        let mut decoded = String::new();
+        loop {
+            let Some((size_line, rest)) = body.split_once("\r\n") else {
+                break;
+            };
+            let size_text = size_line.split(';').next().unwrap_or(size_line);
+            let Ok(size) = usize::from_str_radix(size_text.trim(), 16) else {
+                break;
+            };
+            if size == 0 || rest.len() < size {
+                break;
+            }
+            decoded.push_str(&rest[..size]);
+            body = rest.get(size + 2..).unwrap_or_default();
+        }
+        decoded
+    }
+
+    #[tokio::test]
+    async fn test_propose_only_http_limits_and_trusted_ui_adoption_flow() {
+        use crate::DraftStore;
+        use float_core::{CommandBus, MixerState, TempoMap, TimeSignature};
+        use float_engine::{EngineService, EngineServiceThread};
+
+        let sample_rate = 48_000;
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(Uuid::from_u128(1)),
+                sample_rate,
+                TempoMap::constant(sample_rate, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let service = EngineService::new(CommandBus::new(project), HashMap::new(), 32).unwrap();
+        let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+        drop(rt);
+        let service = Arc::new(service);
+        let drafts = DraftStore::default();
+
+        // 1. ProposeOnly HTTP ToolApi (Mcp)
+        let http_api = Arc::new(
+            crate::ToolApi::new_with_draft_store(
+                Arc::clone(&service),
+                "http-test-mcp",
+                PermissionLevel::ProposeOnly,
+                None,
+                drafts.clone(),
+            )
+            .with_action_source(float_core::ActionSource::Mcp),
+        );
+
+        // 2. Trusted UI ToolApi (Ai)
+        let trusted_ui_api = Arc::new(
+            crate::ToolApi::new_with_draft_store(
+                Arc::clone(&service),
+                "desktop-ui",
+                PermissionLevel::ExecuteSafe,
+                None,
+                drafts.clone(),
+            )
+            .with_action_source(float_core::ActionSource::Ai),
+        );
+
+        let auth = HttpAuthRegistry::default();
+        let (_grant, token) = auth.issue_named_connection_token("HTTP client");
+
+        let handle = match serve_streamable_http(
+            http_api,
+            auth.clone(),
+            vec!["http://127.0.0.1".to_owned()],
+        )
+        .await
+        {
+            Ok(handle) => handle,
+            Err(_) => return,
+        };
+
+        // Initialize session
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1"}
+            }
+        });
+        let (init_status, _, session_id) = send_http_request_full(
+            handle.address,
+            "http://127.0.0.1",
+            &token,
+            None,
+            &initialize.to_string(),
+        )
+        .await;
+        assert_eq!(init_status, 200);
+        let session_id = session_id.expect("initialize must return an MCP session ID");
+
+        // a) execute_commands must fail with permission_denied
+        let track_id = Uuid::from_u128(200);
+        let execute_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "execute_commands",
+                "arguments": {
+                    "batch": {
+                        "label": "Execute Test Track",
+                        "commands": [{
+                            "kind": "add_track",
+                            "payload": {
+                                "id": track_id,
+                                "kind": "audio",
+                                "name": "HTTP Track"
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let (_, exec_body, _) = send_http_request_full(
+            handle.address,
+            "http://127.0.0.1",
+            &token,
+            Some(&session_id),
+            &execute_payload.to_string(),
+        )
+        .await;
+        let exec_resp: serde_json::Value = serde_json::from_str(&exec_body).unwrap();
+        assert_eq!(exec_resp["result"]["structuredContent"]["ok"], json!(false));
+        assert_eq!(
+            exec_resp["result"]["structuredContent"]["error"]["code"],
+            json!("permission_denied")
+        );
+
+        // b) adopt_draft must fail with permission_denied
+        let adopt_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "adopt_draft",
+                "arguments": {
+                    "draft_id": Uuid::from_u128(999)
+                }
+            }
+        });
+        let (_, adopt_body, _) = send_http_request_full(
+            handle.address,
+            "http://127.0.0.1",
+            &token,
+            Some(&session_id),
+            &adopt_payload.to_string(),
+        )
+        .await;
+        let adopt_resp: serde_json::Value = serde_json::from_str(&adopt_body).unwrap();
+        assert_eq!(
+            adopt_resp["result"]["structuredContent"]["ok"],
+            json!(false)
+        );
+        assert_eq!(
+            adopt_resp["result"]["structuredContent"]["error"]["code"],
+            json!("permission_denied")
+        );
+
+        // c) propose_commands must succeed and output draft
+        let propose_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_commands",
+                "arguments": {
+                    "batch": {
+                        "label": "HTTP Propose Track",
+                        "commands": [{
+                            "kind": "add_track",
+                            "payload": {
+                                "id": track_id,
+                                "kind": "audio",
+                                "name": "HTTP Track"
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let (_, prop_body, _) = send_http_request_full(
+            handle.address,
+            "http://127.0.0.1",
+            &token,
+            Some(&session_id),
+            &propose_payload.to_string(),
+        )
+        .await;
+        let prop_resp: serde_json::Value = serde_json::from_str(&prop_body).unwrap();
+        assert_eq!(prop_resp["result"]["structuredContent"]["ok"], json!(true));
+
+        let draft_id_str = prop_resp["result"]["structuredContent"]["result"]["draft_id"]
+            .as_str()
+            .unwrap();
+        let draft_id = Uuid::parse_str(draft_id_str).unwrap();
+
+        // Shared drafts check
+        assert!(
+            drafts
+                .list()
+                .unwrap()
+                .iter()
+                .any(|d| d.draft_id == draft_id)
+        );
+
+        // d) Adopt draft from trusted facade
+        let commit_res = trusted_ui_api
+            .adopt_draft_from_trusted_ui(draft_id, false)
+            .unwrap();
+        assert_eq!(commit_res.revision, 1);
+        assert_eq!(service.snapshot().unwrap().project().tracks().len(), 1);
+
+        // e) Undo restores state
+        let undo_res = service
+            .undo(
+                float_core::CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 100),
+                true,
+            )
+            .unwrap();
+        assert_eq!(undo_res.revision().get(), 2);
+        assert!(service.snapshot().unwrap().project().tracks().is_empty());
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown()).await;
+        drop(service);
+    }
+
     async fn send_http_request(address: SocketAddr, origin: &str, token: &str, body: &str) -> u16 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

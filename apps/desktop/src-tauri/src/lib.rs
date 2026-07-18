@@ -292,7 +292,6 @@ pub fn run() {
     let mut args = std::env::args().skip(1);
     let mut mcp_stdio = false;
     let mut project = None;
-    let permission = float_core::PermissionLevel::ProposeOnly;
     let mut no_audio = false;
 
     while let Some(arg) = args.next() {
@@ -304,11 +303,8 @@ pub fn run() {
                 }
             }
             "--permission" => {
-                if args.next().is_some() {
-                    eprintln!(
-                        "Warning: --permission option is ignored when running float-desktop --mcp-stdio. It is forced to propose-only."
-                    );
-                }
+                eprintln!("Error: --permission is rejected for external stdio entry points");
+                std::process::exit(1);
             }
             "--no-audio" => no_audio = true,
             _ => {}
@@ -321,9 +317,8 @@ pub fn run() {
                 .enable_all()
                 .build()
                 .unwrap();
-            if let Err(error) = rt.block_on(float_tools::run_mcp_stdio_server(
-                proj_path, permission, no_audio,
-            )) {
+            if let Err(error) = rt.block_on(float_tools::run_mcp_stdio_server(proj_path, no_audio))
+            {
                 eprintln!("float-desktop mcp error: {error}");
                 std::process::exit(1);
             }
@@ -391,14 +386,19 @@ pub fn run() {
                     }
                 }
             }
-            if let tauri::RunEvent::Exit = event
-                && let Some(runtime) = app_handle.try_state::<DesktopRuntime>()
-            {
-                // Join import workers before dropping the lock, so the "clean shutdown" marker
-                // is only written once nothing is still writing into the project.
-                runtime.shutdown_imports();
-                // Clean shutdown marker: only an actual crash leaves the lock behind.
-                let _ = runtime.close_session();
+            if let tauri::RunEvent::Exit = event {
+                if let Some(registry) =
+                    app_handle.try_state::<crate::ai_provider::AiRequestRegistry>()
+                {
+                    registry.cancel_all();
+                }
+                if let Some(runtime) = app_handle.try_state::<DesktopRuntime>() {
+                    // Join import workers before dropping the lock, so the "clean shutdown" marker
+                    // is only written once nothing is still writing into the project.
+                    runtime.shutdown_imports();
+                    // Clean shutdown marker: only an actual crash leaves the lock behind.
+                    let _ = runtime.close_session();
+                }
             }
         });
 }
@@ -418,6 +418,12 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
     type Error = String;
 
     fn close_session(&self) -> Result<(), Self::Error> {
+        if let Some(registry) = self
+            .app_handle
+            .try_state::<crate::ai_provider::AiRequestRegistry>()
+        {
+            registry.cancel_all();
+        }
         // Stop and join every import worker before releasing the lock, so no background thread
         // is still writing into a project the successor process is about to take over.
         self.runtime.shutdown_imports();
@@ -811,9 +817,39 @@ fn initialize_desktop_runtime(
             }
         }
         let tool_api = Arc::new(tool_api);
+
+        let mut http_tool_api = ToolApi::new_with_draft_store(
+            Arc::clone(&service),
+            "desktop-http",
+            float_core::PermissionLevel::ProposeOnly,
+            None,
+            drafts.clone(),
+        )
+        .with_action_source(float_core::ActionSource::Mcp);
+        if let (Ok(worker), Ok(model)) = (
+            std::env::var("FLOAT_ML_WORKER"),
+            std::env::var("FLOAT_EMBEDDING_MODEL"),
+        ) {
+            http_tool_api = http_tool_api.with_embedding_worker(
+                float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
+                float_ml::EmbeddingModelSpec {
+                    model_id: "desktop-embedding".to_owned(),
+                    model_version: "env".to_owned(),
+                    model_path: model.into(),
+                },
+            );
+            if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
+                http_tool_api = http_tool_api.with_param_model(float_ml::ParamModelSpec {
+                    model_id: "audio-to-parameters".to_owned(),
+                    model_version: "env".to_owned(),
+                    model_path: param_model.into(),
+                });
+            }
+        }
+        let http_tool_api = Arc::new(http_tool_api);
+
         let http_auth = HttpAuthRegistry::default();
-        let http_api: Arc<dyn float_tools::ToolApiBackend> = tool_api.clone();
-        let http = ResidentHttpServer::start(http_api, http_auth.clone())?;
+        let http = ResidentHttpServer::start(http_tool_api, http_auth.clone())?;
         let facade = DesktopFacade::new(
             Arc::clone(&service),
             tool_api,

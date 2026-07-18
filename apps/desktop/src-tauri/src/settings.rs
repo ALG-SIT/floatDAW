@@ -214,6 +214,15 @@ pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
     serde_json::from_str(&content).map_err(|e| e.to_string())
 }
 
+/// Helper to verify cloud consent from a persisted settings file.
+pub fn verify_cloud_consent_from_path(settings_path: &Path) -> Result<(), String> {
+    let settings = load_settings(settings_path)?;
+    if !settings.ai.cloud_consent {
+        return Err("Cloud AI consent not granted in AppSettings".to_string());
+    }
+    Ok(())
+}
+
 /// Atomically saves app settings to a JSON file.
 pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -226,6 +235,26 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_cloud_consent_helper_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // 1. Missing file: default has consent false, must fail
+        assert!(verify_cloud_consent_from_path(&path).is_err());
+
+        // 2. Saved with consent false: must fail
+        let mut settings = AppSettings::default();
+        settings.ai.cloud_consent = false;
+        save_settings(&path, &settings).unwrap();
+        assert!(verify_cloud_consent_from_path(&path).is_err());
+
+        // 3. Saved with consent true: must succeed
+        settings.ai.cloud_consent = true;
+        save_settings(&path, &settings).unwrap();
+        assert!(verify_cloud_consent_from_path(&path).is_ok());
+    }
 
     #[test]
     fn missing_file_falls_back_to_defaults() {

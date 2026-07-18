@@ -80,11 +80,11 @@ export default function SettingsModal({
     try {
       await invoke("save_ai_secret", { provider: ai.provider, secret, sessionOnly });
       setSecret("");
-      setTestResult("Secret saved successfully.");
+      setTestResult(t("aiSettings.secretSaved"));
       setTestError(null);
       void checkSecret(ai.provider);
     } catch (err) {
-      setTestError(String(err));
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
       setTestResult(null);
     }
   };
@@ -93,11 +93,11 @@ export default function SettingsModal({
     if (!ai.provider) return;
     try {
       await invoke("delete_ai_secret", { provider: ai.provider });
-      setTestResult("Secret deleted successfully.");
+      setTestResult(t("aiSettings.secretDeleted"));
       setTestError(null);
       void checkSecret(ai.provider);
     } catch (err) {
-      setTestError(String(err));
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
       setTestResult(null);
     }
   };
@@ -118,9 +118,9 @@ export default function SettingsModal({
       if (ids.length > 0 && !ids.includes(ai.model ?? "")) {
         onChangeAi({ ...ai, model: ids[0] });
       }
-      setTestResult(`Successfully retrieved ${ids.length} models.`);
+      setTestResult(t("aiSettings.modelsLoaded", { count: ids.length }));
     } catch (err) {
-      setTestError(String(err));
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
     } finally {
       setModelsLoading(false);
     }
@@ -131,15 +131,15 @@ export default function SettingsModal({
     setTestResult(null);
     setTestError(null);
     try {
-      const msg = await invoke<string>("test_ai_provider", {
+      await invoke<string>("test_ai_provider", {
         provider: ai.provider,
         endpoint: ai.endpoint || null,
         model: ai.model || null,
         timeoutSeconds: ai.timeout_seconds || null,
       });
-      setTestResult(msg);
+      setTestResult(t("aiSettings.connectionOk"));
     } catch (err) {
-      setTestError(String(err));
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
     }
   };
 
@@ -189,7 +189,7 @@ export default function SettingsModal({
             {t("settings.tabAudio")}
           </button>
           <button role="tab" aria-selected={tab === "ai"} aria-controls="settings-ai-panel" className={tab === "ai" ? "active" : ""} onClick={() => setTab("ai")}>
-            {t("settings.tabAi") || "AI Assistant"}
+            {t("settings.tabAi")}
           </button>
         </div>
 
@@ -330,7 +330,7 @@ export default function SettingsModal({
         {tab === "ai" && (
           <div className="settings-section" id="settings-ai-panel" role="tabpanel">
             <div className="export-field">
-              <label htmlFor="settings-ai-provider">AI Provider</label>
+              <label htmlFor="settings-ai-provider">{t("aiSettings.provider")}</label>
               <select
                 id="settings-ai-provider"
                 value={ai.provider ?? ""}
@@ -344,7 +344,7 @@ export default function SettingsModal({
                   });
                 }}
               >
-                <option value="">None (Disabled)</option>
+                <option value="">{t("aiSettings.disabled")}</option>
                 <option value="ollama">Ollama</option>
                 <option value="lm_studio">LM Studio</option>
                 <option value="gemini">Gemini</option>
@@ -354,7 +354,7 @@ export default function SettingsModal({
             {ai.provider && (
               <>
                 <div className="export-field">
-                  <label htmlFor="settings-ai-endpoint">Endpoint URL</label>
+                  <label htmlFor="settings-ai-endpoint">{t("aiSettings.endpoint")}</label>
                   <input
                     id="settings-ai-endpoint"
                     type="text"
@@ -366,14 +366,14 @@ export default function SettingsModal({
 
                 <div className="export-field">
                   <label htmlFor="settings-ai-secret">
-                    {ai.provider === "gemini" ? "API Key" : "Bearer Token (Optional)"}
+                    {ai.provider === "gemini" ? t("aiSettings.apiKey") : t("aiSettings.bearerToken")}
                   </label>
                   <input
                     id="settings-ai-secret"
                     type="password"
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
-                    placeholder={hasSecret ? "•••••••• (Already registered)" : "Enter secret"}
+                    placeholder={hasSecret ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
                   />
                   <div style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
                     <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", fontWeight: "normal" }}>
@@ -382,21 +382,21 @@ export default function SettingsModal({
                         checked={sessionOnly}
                         onChange={(e) => setSessionOnly(e.target.checked)}
                       />
-                      Session-only
+                      {t("aiSettings.sessionOnly")}
                     </label>
                     <button type="button" className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleSaveSecret}>
-                      Register Secret
+                      {t("aiSettings.registerSecret")}
                     </button>
                     {hasSecret && (
                       <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px", color: "#f87171" }} onClick={handleDeleteSecret}>
-                        Delete Secret
+                        {t("aiSettings.deleteSecret")}
                       </button>
                     )}
                   </div>
                 </div>
 
                 <div className="export-field">
-                  <label htmlFor="settings-ai-model">Model ID</label>
+                  <label htmlFor="settings-ai-model">{t("aiSettings.model")}</label>
                   <div style={{ display: "flex", gap: "8px" }}>
                     <input
                       id="settings-ai-model"
@@ -404,10 +404,10 @@ export default function SettingsModal({
                       style={{ flex: 1 }}
                       value={ai.model ?? ""}
                       onChange={(e) => onChangeAi({ ...ai, model: e.target.value })}
-                      placeholder="e.g. gemini-2.5-flash, llama3"
+                      placeholder={t("aiSettings.modelPlaceholder")}
                     />
                     <button type="button" className="secondary" disabled={modelsLoading} onClick={handleFetchModels}>
-                      {modelsLoading ? "Fetching..." : "Fetch Models"}
+                      {modelsLoading ? t("aiSettings.fetching") : t("aiSettings.fetchModels")}
                     </button>
                   </div>
                   {models.length > 0 && (
@@ -424,7 +424,7 @@ export default function SettingsModal({
                 </div>
 
                 <div className="export-field">
-                  <label htmlFor="settings-ai-timeout">Timeout (Seconds)</label>
+                  <label htmlFor="settings-ai-timeout">{t("aiSettings.timeout")}</label>
                   <input
                     id="settings-ai-timeout"
                     type="number"
@@ -444,8 +444,7 @@ export default function SettingsModal({
                         onChange={(e) => onChangeAi({ ...ai, cloud_consent: e.target.checked })}
                       />
                       <span>
-                        <strong>Cloud Consent:</strong> I agree to transmit project snapshot context
-                        (excluding audio/file bytes) to Gemini API over HTTPS.
+                        <strong>{t("aiSettings.cloudConsentTitle")}</strong> {t("aiSettings.cloudConsentBody")}
                       </span>
                     </label>
                   </div>
@@ -453,7 +452,7 @@ export default function SettingsModal({
 
                 <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
                   <button type="button" className="secondary" onClick={handleTestConnection}>
-                    Test Connection
+                    {t("aiSettings.testConnection")}
                   </button>
                 </div>
               </>

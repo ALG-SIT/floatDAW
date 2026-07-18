@@ -53,25 +53,40 @@ impl MockServer {
 #[tokio::test]
 async fn test_endpoint_validation() {
     // Plain HTTP is only allowed for loopback
-    assert!(validate_endpoint("http://127.0.0.1:11434", false, false).is_ok());
-    assert!(validate_endpoint("http://localhost:1234", false, false).is_ok());
-    assert!(validate_endpoint("http://example.com/v1", false, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", false, false, false).is_ok());
+    assert!(validate_endpoint("http://localhost:1234", false, false, false).is_ok());
+    assert!(validate_endpoint("http://example.com/v1", false, false, false).is_err());
 
     // Gemini requires HTTPS (except when loopback test bypass flag is true)
-    assert!(validate_endpoint("https://generativelanguage.googleapis.com", true, false).is_ok());
-    assert!(validate_endpoint("http://example.com/v1", true, false).is_err());
-    assert!(validate_endpoint("http://127.0.0.1:11434", true, false).is_err());
-    assert!(validate_endpoint("http://127.0.0.1:11434", true, true).is_ok());
+    assert!(
+        validate_endpoint(
+            "https://generativelanguage.googleapis.com",
+            true,
+            false,
+            false
+        )
+        .is_ok()
+    );
+    assert!(validate_endpoint("http://example.com/v1", true, false, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", true, false, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", true, true, false).is_ok());
+
+    // Loopback validation check
+    assert!(validate_endpoint("http://example.com/v1", false, false, true).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:11434", false, false, true).is_ok());
+    assert!(validate_endpoint("http://127.0.0.9:11434", false, false, true).is_ok());
+    assert!(validate_endpoint("http://[::1]:11434", false, false, true).is_ok());
+    assert!(validate_endpoint("http://localhost:11434", false, false, true).is_ok());
 }
 
 #[tokio::test]
 async fn test_endpoint_userinfo_fragment_rejection() {
     // Userinfo should be rejected
-    assert!(validate_endpoint("http://user:pass@127.0.0.1:8080", false, false).is_err());
+    assert!(validate_endpoint("http://user:pass@127.0.0.1:8080", false, false, false).is_err());
     // Fragment should be rejected
-    assert!(validate_endpoint("http://127.0.0.1:8080/v1#section", false, false).is_err());
+    assert!(validate_endpoint("http://127.0.0.1:8080/v1#section", false, false, false).is_err());
     // Invalid scheme should be rejected
-    assert!(validate_endpoint("ftp://127.0.0.1:8080", false, false).is_err());
+    assert!(validate_endpoint("ftp://127.0.0.1:8080", false, false, false).is_err());
 }
 
 #[tokio::test]
@@ -446,4 +461,180 @@ async fn test_cancellation_prevents_late_proposal() {
 
     assert!(chat_res.is_err());
     assert_eq!(chat_res.err().unwrap(), "Cancelled");
+}
+
+#[tokio::test]
+async fn test_gemini_request_payload_json_schema() {
+    let mock = MockServer::start(|req| {
+        // Assert that the request contains "parametersJsonSchema" and type "object"
+        assert!(req.contains("parametersJsonSchema"));
+        assert!(req.contains("\"type\":\"object\""));
+
+        let body = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": "Gemini answer"
+                    }]
+                }
+            }]
+        });
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "test": {"type": "string"}
+        }
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Gemini,
+            &mock.endpoint(),
+            "gemini-2.5-flash",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "hello".to_string(),
+            }],
+            None,
+            Some(schema),
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+
+    assert!(res.is_ok());
+    let response = res.unwrap();
+    assert_eq!(response.text, "Gemini answer");
+}
+
+#[tokio::test]
+async fn test_strict_tool_calls_validation() {
+    // 1. Multiple tool calls rejection
+    let mock_multi = MockServer::start(|_| {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "thinking...",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "propose_commands",
+                                "arguments": "{}"
+                            }
+                        },
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "propose_commands",
+                                "arguments": "{}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let provider = RealAiProvider;
+    let res = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &mock_multi.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+    assert!(res.is_err());
+    assert!(res.err().unwrap().contains("Multiple tool calls"));
+
+    // 2. Wrong tool name rejection
+    let mock_wrong = MockServer::start(|_| {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "thinking...",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "execute_commands_hack",
+                                "arguments": "{}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let res_wrong = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &mock_wrong.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+    assert!(res_wrong.is_err());
+    assert!(res_wrong.err().unwrap().contains("Unsupported tool name"));
+
+    // 3. Malformed arguments rejection
+    let mock_malformed = MockServer::start(|_| {
+        let body = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "thinking...",
+                    "tool_calls": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "propose_commands",
+                                "arguments": "{malformed json"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let res_malformed = provider
+        .chat(
+            &AiProviderKind::Ollama,
+            &mock_malformed.endpoint(),
+            "llama3",
+            None,
+            &[],
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await;
+    assert!(res_malformed.is_err());
+    assert!(
+        res_malformed
+            .err()
+            .unwrap()
+            .contains("Invalid arguments for propose_commands")
+    );
 }

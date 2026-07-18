@@ -82,6 +82,7 @@ pub fn validate_endpoint(
     endpoint: &str,
     require_https: bool,
     allow_loopback_http_for_https: bool,
+    require_loopback: bool,
 ) -> Result<(), String> {
     let url = reqwest::Url::parse(endpoint).map_err(|e| format!("Invalid URL: {}", e))?;
     if url.scheme() != "http" && url.scheme() != "https" {
@@ -95,10 +96,27 @@ pub fn validate_endpoint(
     }
 
     let is_loopback = if let Some(host) = url.host_str() {
-        host == "127.0.0.1" || host == "localhost" || host == "::1"
+        let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+        if clean_host == "localhost" {
+            true
+        } else if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(ipv4) => ipv4.is_loopback(),
+                std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
+            }
+        } else {
+            false
+        }
     } else {
         false
     };
+
+    if require_loopback && !is_loopback {
+        return Err(
+            "This provider requires a local loopback endpoint (127.0.0.0/8, ::1, or localhost)"
+                .to_string(),
+        );
+    }
 
     if require_https && url.scheme() != "https" && !(allow_loopback_http_for_https && is_loopback) {
         return Err("HTTPS is required for this provider".to_string());
@@ -158,7 +176,7 @@ impl AiProvider for RealAiProvider {
             let client = build_client(timeout)?;
             match kind {
                 AiProviderKind::Ollama | AiProviderKind::LmStudio => {
-                    validate_endpoint(endpoint, false, allow_loopback_http_for_https)?;
+                    validate_endpoint(endpoint, false, allow_loopback_http_for_https, true)?;
                     let url = join_openai_path(endpoint, "models")?;
                     let mut req = client.get(&url);
                     if let Some(sec) = secret.filter(|s| !s.as_str().is_empty()) {
@@ -170,12 +188,7 @@ impl AiProvider for RealAiProvider {
                         .map_err(|e| sanitize_error(&e.to_string(), secret))?;
                     let status = resp.status();
                     if !status.is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!(
-                            "HTTP error: status {}, body: {}",
-                            status,
-                            sanitize_error(&err_text, secret)
-                        ));
+                        return Err(format!("HTTP error: status {}", status));
                     }
 
                     #[derive(Deserialize)]
@@ -206,7 +219,7 @@ impl AiProvider for RealAiProvider {
                     } else {
                         endpoint
                     };
-                    validate_endpoint(base_url, true, allow_loopback_http_for_https)?;
+                    validate_endpoint(base_url, true, allow_loopback_http_for_https, false)?;
 
                     let url = format!("{}/v1beta/models", base_url.trim_end_matches('/'));
                     let mut req = client.get(&url);
@@ -220,12 +233,7 @@ impl AiProvider for RealAiProvider {
                         .map_err(|e| sanitize_error(&e.to_string(), secret))?;
                     let status = resp.status();
                     if !status.is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!(
-                            "HTTP error: status {}, body: {}",
-                            status,
-                            sanitize_error(&err_text, secret)
-                        ));
+                        return Err(format!("HTTP error: status {}", status));
                     }
 
                     #[derive(Deserialize)]
@@ -280,7 +288,7 @@ impl AiProvider for RealAiProvider {
             let client = build_client(timeout)?;
             match kind {
                 AiProviderKind::Ollama | AiProviderKind::LmStudio => {
-                    validate_endpoint(endpoint, false, allow_loopback_http_for_https)?;
+                    validate_endpoint(endpoint, false, allow_loopback_http_for_https, true)?;
                     let url = join_openai_path(endpoint, "chat/completions")?;
 
                     #[derive(Serialize)]
@@ -366,12 +374,7 @@ impl AiProvider for RealAiProvider {
                         .map_err(|e| sanitize_error(&e.to_string(), secret))?;
                     let status = resp.status();
                     if !status.is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!(
-                            "HTTP error: status {}, body: {}",
-                            status,
-                            sanitize_error(&err_text, secret)
-                        ));
+                        return Err(format!("HTTP error: status {}", status));
                     }
 
                     #[derive(Deserialize)]
@@ -413,16 +416,19 @@ impl AiProvider for RealAiProvider {
                     let mut proposed_batch = None;
 
                     if let Some(tool_calls) = &choice.message.tool_calls {
-                        for tc in tool_calls {
-                            if tc.function.name == "propose_commands" {
-                                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(
-                                    &tc.function.arguments,
-                                ) else {
-                                    continue;
-                                };
-                                proposed_batch = Some(parsed);
-                                break;
+                        if tool_calls.len() > 1 {
+                            return Err("Multiple tool calls are not allowed".to_string());
+                        }
+                        if let Some(tc) = tool_calls.first() {
+                            if tc.function.name != "propose_commands" {
+                                return Err(format!("Unsupported tool name: {}", tc.function.name));
                             }
+                            let parsed =
+                                serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                                    .map_err(|e| {
+                                    format!("Invalid arguments for propose_commands: {}", e)
+                                })?;
+                            proposed_batch = Some(parsed);
                         }
                     }
 
@@ -437,7 +443,7 @@ impl AiProvider for RealAiProvider {
                     } else {
                         endpoint
                     };
-                    validate_endpoint(base_url, true, allow_loopback_http_for_https)?;
+                    validate_endpoint(base_url, true, allow_loopback_http_for_https, false)?;
 
                     let model_prefix = if model.starts_with("models/") {
                         model.to_string()
@@ -486,7 +492,8 @@ impl AiProvider for RealAiProvider {
                     struct GeminiFunctionDecl {
                         name: String,
                         description: String,
-                        parameters: serde_json::Value,
+                        #[serde(rename = "parametersJsonSchema")]
+                        parameters_json_schema: serde_json::Value,
                     }
                     #[derive(Serialize)]
                     struct GeminiToolConfig {
@@ -522,7 +529,7 @@ impl AiProvider for RealAiProvider {
                             function_declarations: vec![GeminiFunctionDecl {
                                 name: "propose_commands".to_string(),
                                 description: "Proposes a batch of editing commands to modify the DAW timeline/project.".to_string(),
-                                parameters: sch,
+                                parameters_json_schema: sch,
                             }],
                         };
                         let cfg = GeminiToolConfig {
@@ -555,12 +562,7 @@ impl AiProvider for RealAiProvider {
                         .map_err(|e| sanitize_error(&e.to_string(), secret))?;
                     let status = resp.status();
                     if !status.is_success() {
-                        let err_text = resp.text().await.unwrap_or_default();
-                        return Err(format!(
-                            "HTTP error: status {}, body: {}",
-                            status,
-                            sanitize_error(&err_text, secret)
-                        ));
+                        return Err(format!("HTTP error: status {}", status));
                     }
 
                     #[derive(Deserialize)]
@@ -603,6 +605,7 @@ impl AiProvider for RealAiProvider {
 
                     let mut text = String::new();
                     let mut proposed_batch = None;
+                    let mut function_calls_count = 0;
 
                     for part in &candidate.content.parts {
                         match part {
@@ -610,9 +613,14 @@ impl AiProvider for RealAiProvider {
                                 text.push_str(t);
                             }
                             GeminiCandidatePart::FunctionCall { function_call: fc } => {
-                                if fc.name == "propose_commands" {
-                                    proposed_batch = Some(fc.args.clone());
+                                function_calls_count += 1;
+                                if function_calls_count > 1 {
+                                    return Err("Multiple tool calls are not allowed".to_string());
                                 }
+                                if fc.name != "propose_commands" {
+                                    return Err(format!("Unsupported tool name: {}", fc.name));
+                                }
+                                proposed_batch = Some(fc.args.clone());
                             }
                         }
                     }
@@ -644,10 +652,14 @@ impl AiRequestRegistry {
     /// Registers a new request with a client-supplied ID, returning a cancellation token.
     pub fn register(&self, request_id: String) -> tokio_util::sync::CancellationToken {
         let token = tokio_util::sync::CancellationToken::new();
-        self.requests
+        let old = self
+            .requests
             .lock()
             .unwrap()
             .insert(request_id, token.clone());
+        if let Some(old_token) = old {
+            old_token.cancel();
+        }
         token
     }
 
@@ -659,6 +671,14 @@ impl AiRequestRegistry {
     /// Triggers cancellation on the request token associated with the given ID.
     pub fn cancel(&self, request_id: &str) {
         if let Some(token) = self.requests.lock().unwrap().remove(request_id) {
+            token.cancel();
+        }
+    }
+
+    /// Cancels all active requests.
+    pub fn cancel_all(&self) {
+        let mut reqs = self.requests.lock().unwrap();
+        for (_, token) in reqs.drain() {
             token.cancel();
         }
     }

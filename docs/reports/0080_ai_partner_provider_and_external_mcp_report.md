@@ -1,75 +1,67 @@
-# Task 0080: AI Partner Provider and External MCP 実装完了レポート
+# Task 0080: AI Partner / External MCP 統合レポート
 
-## 1. 背景と要件
-本タスク（0080）では、Float DAW において AI パートナー（非リアルタイム LLM 連携）と外部 MCP（Model Context Protocol）連携の完全なバーティカル・スライスを実装しました。モック UI に依存しないセキュリティ、キャンセルの実現、厳格な入力値検証、およびバックエンド主導の構造化されたプロジェクトコンテキスト生成など、製品レベルの要件を満たす実装を行いました。
+## 結論
 
----
+Float DAW 内の AI Partner と、外部クライアント向け MCP の最初の縦断実装を追加した。初回実装後の独立レビューで公開阻害点が見つかったため、外部 MCP の権限分離、キャンセル競合、クラウド同意、ツール呼び出し検証、ローカル接続先制限を追加修正した。
 
-## 2. 実装概要とセキュリティ対応
+本タスクで AI が生成する編集は自動実行されない。DAW 内 AI と外部 MCP のどちらも Draft を作成し、ユーザーが DAW の信頼済み UI で採用した場合だけプロジェクトへ反映される。
 
-### A. 抽象化された AI プロバイダ境界（`AiProvider` Trait）
-- `ai_provider.rs` に `AiProvider` トレイトを定義し、非同期の `list_models` および `chat` 呼び出しを抽象化しました。
-- 動的ディスパッチをサポートするため、各メソッドは `BoxFuture` を返すシグネチャに統一しています。
-- トレイト実装体として `RealAiProvider` を追加し、Tauri の State 管理（`Arc<dyn AiProvider>`）として登録し、Tauri コマンドから呼び出せるようにしました。
-- **JSON抽出フォールバックの完全排除**: OpenAI / Gemini レスポンスのテキストからの正規表現等による JSON 抽出処理をすべて削除し、名前付きツール呼び出し（`propose_commands`）のみを唯一の有効な Batch 提案ソースとしました。
+## 実装内容
 
-### B. Gemini 認証と HTTPS ポリシー
-- **認証ヘッダー方式**: Gemini API キーは URL クエリパラメータ（`?key=`）ではなく、`x-goog-api-key` ヘッダーを用いて安全に送信されます。
-- **厳格なエンドポイントポリシー**:
-  - `http` および `https` 以外のスキームは拒否。
-  - 認証情報（`userinfo`）やフラグメント（`#...`）を含む URL は即座にエラーと判定。
-  - リダイレクトは追従しない（`reqwest::redirect::Policy::none()` を適用）。
-  - loopback（`127.0.0.1`, `localhost`）以外の平文 HTTP はすべて拒否。Gemini は本番環境では HTTPS のみを強制。
-  - テスト時にモックサーバと安全に通信するため、テスト専用の bypass フラグ（`allow_loopback_http_for_https`）を設計段階でシームとして導入しました。
+### AI プロバイダー
 
-### C. 本物のキャンセルの実装（`AiRequestRegistry`）
-- `tokio_util::sync::CancellationToken` を利用したスレッドセーフな `AiRequestRegistry` を実装。
-- Tauri コマンド `chat_ai` は、クライアントから渡される一意 of `request_id` を用いて登録され、`tokio::select!` により、リクエスト処理中に `cancel_ai_request` コマンドが発火された場合に即座に処理を中断し、遅延して届いた提案が適用されないようにガードします。
+- `AiProvider` 境界を設け、Ollama / LM Studio の OpenAI 互換 API と Gemini API を実装した。
+- 設定画面から接続先、モデル、タイムアウト、認証情報を設定できる。
+- 認証情報は OS キーチェーンまたはセッションメモリへ保存し、通常設定ファイルへ平文保存しない。
+- Gemini の API キーは URL ではなく `x-goog-api-key` ヘッダーで送る。
+- Gemini のツール定義は `parametersJsonSchema` を使用する。
+- 応答本文から JSON を推測抽出せず、名前が一致する単一の `propose_commands` ツール呼び出しだけを受理する。複数呼び出し、未知のツール名、不正な引数、Batch スキーマ不一致は拒否する。
+- Ollama / LM Studio の接続先は loopback（`localhost`、`127.0.0.0/8`、`::1`）に限定した。userinfo、fragment、非 HTTP(S)、リダイレクトを拒否する。
+- HTTP エラー本文や内部スタックを UI へそのまま返さず、状態コードを基に分類したメッセージへ変換する。
 
-### D. バックエンド主導 of 構造化コンテキスト生成
-- フロントエンドに頼らず、バックエンドの `chat_ai` コマンド内で、現在ロードされているプロジェクトのサンプルレート、テンポ（BPM）、トラック一覧、エフェクト、クリップ情報を詳細かつ安全にテキスト化（構造化）し、`system_instruction` に自動マージします。
+### プロジェクトコンテキストと同意
 
-### E. MCP Stdio CLI と ProposeOnly ポリシー
-- CLI から `--mcp-stdio` で起動された場合は、権限レベルを `PermissionLevel::ProposeOnly` に完全に固定します。引数 `--permission` による権限の昇格要求（`ExecuteSafe` など）は警告を出して無視・拒否するセキュリティ機構を導入しました。
-- MCP endpoint 情報を取得するコマンド `mcp_endpoint_info` は、実際の `/mcp` HTTP サーバーパスと、実行中のバイナリパス（`current_exe`）、アクティブなプロジェクトフォルダ（`project_dir`）を動的に取得して JSON エスケープして返します。
+- コンテキストはフロントエンド入力ではなく、バックエンドが現在のプロジェクト状態から生成する。
+- トラック ID、クリップ ID、配置、長さ、ミキサー状態、エフェクト、利用可能な Action Registry を含める。
+- 音声バイト、ファイルパス、Media ID は含めない。
+- Gemini への送信は UI の確認だけでなく、永続化済み設定をバックエンドでも検証する。未同意や設定ファイル欠落時は送信しない。
 
----
+### キャンセルと多重送信
 
-## 3. フロントエンドの連携と改善
+- リクエストごとの `CancellationToken` を登録し、キャンセル、プロジェクト引き継ぎ、アプリ終了時に中断する。
+- キャンセル確認をプロバイダー待機後だけでなく Draft 保存直前にも行う。
+- フロントエンドは同期的な request gate で同時送信を一件に制限し、キャンセル済みまたは古い要求の遅延応答を表示・提案へ反映しない。
+- 同じ request ID が再登録された場合は古い token をキャンセルする。
 
-- **キャンセルの紐付け**: チャット生成中に Cancel ボタンが押された際、フロントエンドの生成中フラグ（`aiGenerating`）の初期化とともに `cancel_ai_request(requestId)` コマンドを発火。
-- **&nbsp;リトライ機能**: チャット送信のたびに `lastPrompt` ステートに最後のプロンプトを保持。エラー発生時の Retry ボタン押下によって、最後に失敗したプロンプトを自動的に再送するように修正しました。
-- **エラー情報の区別**: `timeout`、`429`（レート制限）、`5xx`（サーバーエラー）、`schema validation error` などを判別し、巨大な HTML や内部スタックトレースをダンプさせず、わかりやすいユーザー向けメッセージを表示。
-- **ハードコードの排除**: プロバイダ変更（Gemini選択）時にモデル名（`gemini-2.5-flash`）を初期設定せず空にし、送信時にモデル名が非空であることをクライアント側で厳密にバリデーションします。
-- **MCP Config 画面の表示変更**:
-  - Bound Endpoint 表示を実際の `/mcp` URL に更新。
-  - HTTP JSON-RPC 例を `initialize` -> `tools/list` -> `tools/call` の正確なライフサイクルシーケンスで curl 表示。
-  - Claude Desktop 設定ファイル用 JSON（config.json）について、バックエンドから動的取得した実行バイナリパスとプロジェクトパスを差し込んで表示するように修正。
-- **CSSと多言語化の移行**:
-  - チャット表示やステータス表示の巨大なインラインスタイルを `styles.css` へクラス定義（`.chat-messages-list`, `.chat-message`, etc.）として移行。
-  - インラインの英語文字列を `en.ts`, `ja.ts`, `de.ts`, `ko.ts` locales へ移行し、多言語表示を完了させました。
+### 外部 MCP
 
----
+- パッケージ済みデスクトップの `--mcp-stdio` と standalone `float-daw` は常に `ProposeOnly` で起動する。
+- 外部入口の `--permission` は無視せずエラーとして拒否する。
+- 常駐 HTTP MCP 用 `ToolApi` を内部 UI 用 `ToolApi` から分離し、共有するのは Draft Store と Engine State のみにした。外部 HTTP MCP は `ActionSource::Mcp` / `ProposeOnly`、内部 UI は信頼済み採用経路を保持する。
+- 外部 HTTP / stdio から `execute_commands` と `adopt_draft` は拒否される。`propose_commands` で作った Draft は DAW UI から採用・Undo できる。
+- UI には curl の疑似ライフサイクルではなく、Streamable HTTP クライアント記述子と stdio クライアント設定 JSON を表示する。実行ファイル・プロジェクトパスに空白があっても JSON 配列として保持される。
 
-## 4. 検証結果
+### UI
 
-### A. バックエンド統合・ユニットテスト（Cargo Tests）
-追加したすべての検証用テストを含め、`float-desktop` のテストが全件パスしました。
-- `cargo test --test ai_provider_tests` (14 passed)
-  - `test_endpoint_validation` (loopback / https の厳格性)
-  - `test_endpoint_userinfo_fragment_rejection` (URL脆弱性拒否)
-  - `test_redaction_and_secrets` (キーの機密性)
-  - `test_list_models_gemini_success` / `test_list_models_openai_success` (正常系)
-  - `test_chat_openai_with_tool_call` / `test_chat_gemini_with_tool_call` (Function Call パース確認、Gemini 側でクエリではなくヘッダーに API キーが含まれていることの検証)
-  - `test_chat_malformed_json_and_missing_tool` (JSONフォールバック排除の確認、プロポーザルなしの安全な状態へのフォールバック)
-  - `test_chat_5xx_error` / `test_chat_429_error` / `test_chat_timeout` (異常系)
-  - `test_redirect_rejection` (リダイレクト拒否の確認)
-  - `test_cancellation_prevents_late_proposal` (登録キーベースのキャンセルと提案阻止の検証)
+- Partner タブに履歴、生成状態、Cancel、Retry、提案一覧を追加した。
+- 設定、同意、エラー、MCP 接続情報を英語・日本語・ドイツ語・韓国語へ追加した。
+- API エラーは timeout、429、5xx、schema、cancelled などへ分類する。
 
-- **Tauri Capability Lint**: `cargo test -p float-desktop --test capability_lint` 
-  - 新設した 8 個の AI コマンドすべてを個別のパーミッションとして `desktop-commands.toml` と `main.json` に設定し、登録・権限一致テストが正常にパスしました。
+## 検証
 
-### B. フロントエンドテスト（Vitest Tests）
-- `vitest run` (23 Test Files, 137 passed)
-  - `SettingsModal.test.tsx` をはじめとする全 137 件のテストケースが成功しました。
-  - `onChangeAi` 等の型シグネチャ不整合も完全に修正し、TypeScript ビルド（`tsc -b`）もパスしています。
+- AI provider 統合テスト: 16件成功
+- AI キャンセル直前境界・コンテキスト秘匿テスト: 2件成功
+- MCP stdio プロセステスト: 2件成功
+- MCP HTTP 権限分離 → Draft 共有 → 信頼済み採用 → Undo の統合テスト: 成功
+- フロントエンド: 23ファイル / 139件成功
+- TypeScript 型検査・Vite production build: 成功
+- `cargo fmt --all -- --check`: 成功
+- `cargo clippy --workspace --all-targets -- -D warnings`: 成功
+- `cargo test --workspace`: 成功（既存の明示的な benchmark / release-only テスト5件は ignored）
+
+## 残る確認・制約
+
+- 実 Ollama、LM Studio、Gemini アカウントへの接続はこの環境では未確認。テスト用 HTTP サーバーによる契約検証まで。
+- 実 Claude Desktop 等からの接続と、Tauri 画面上の手動操作は未確認。
+- 応答ストリーミングは未実装。現在は一括応答で、Cancel はネットワーク待機と Draft 公開を中断する。
+- Task 0079 の音声取り込みはデコード・必要なリサンプル後にクリップを公開する。波形キャッシュは高速化済みだが、長尺素材の段階的なクリップ公開は今後の追加改善候補。

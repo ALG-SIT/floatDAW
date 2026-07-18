@@ -186,3 +186,32 @@ fn stdio_initialize_list_capabilities_and_propose_only_adopt_rejection() {
     assert!(child.wait().unwrap().success());
     assert!(project.join("project.json").is_file());
 }
+
+#[test]
+fn stdio_rejects_permission_escalation_argument() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("stdio_escalate.floatproj");
+    let child = Command::new(env!("CARGO_BIN_EXE_float-daw"))
+        .args([
+            "--mcp-stdio",
+            "--project",
+            project.to_str().unwrap(),
+            "--permission",
+            "execute-safe",
+            "--no-audio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("rejected")
+            || stderr.contains("unknown argument")
+            || stderr.contains("float-daw:")
+    );
+}

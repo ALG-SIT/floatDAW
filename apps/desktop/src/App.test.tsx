@@ -30,6 +30,9 @@ import {
   calculateBrowserWidth,
   calculateContextWidth,
   calculateGridColumns,
+  AiRequestGate,
+  buildHttpMcpDescriptor,
+  buildStdioMcpConfig,
 } from "./App";
 import type {
   ComparePreviewResult,
@@ -172,6 +175,36 @@ describe("parallel proposal selection", () => {
       "draft-c",
     ]);
     expect(selected).toHaveLength(MAX_PARALLEL_PROPOSALS_PER_INTENT);
+  });
+});
+
+describe("AI request and MCP client helpers", () => {
+  it("allows one active AI request and rejects late results after cancellation", () => {
+    const gate = new AiRequestGate();
+    expect(gate.tryStart("request-a")).toBe(true);
+    expect(gate.tryStart("request-b")).toBe(false);
+    expect(gate.cancel()).toBe("request-a");
+    expect(gate.isCurrent("request-a")).toBe(false);
+    expect(gate.tryStart("request-b")).toBe(true);
+    expect(gate.finish("request-a")).toBe(false);
+    expect(gate.finish("request-b")).toBe(true);
+  });
+
+  it("builds copyable HTTP and stdio client configuration without shell quoting", () => {
+    expect(JSON.parse(buildHttpMcpDescriptor("http://127.0.0.1:3210/mcp", "token"))).toEqual({
+      type: "streamable-http",
+      url: "http://127.0.0.1:3210/mcp",
+      headers: { Authorization: "Bearer token" },
+    });
+    expect(JSON.parse(buildStdioMcpConfig("/Applications/Float DAW.app/Float", "/Music/My Project.floatproj")))
+      .toEqual({
+        mcpServers: {
+          "float-daw": {
+            command: "/Applications/Float DAW.app/Float",
+            args: ["--mcp-stdio", "--project", "/Music/My Project.floatproj"],
+          },
+        },
+      });
   });
 });
 

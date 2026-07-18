@@ -11,7 +11,6 @@ use float_engine::{AudioBackendAdapter, AudioOutputStream, CpalBackend, StreamRe
 /// Runs the MCP stdio server in the current tokio context.
 pub async fn run_mcp_stdio_server(
     project: PathBuf,
-    permission: PermissionLevel,
     no_audio: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let app_version = env!("CARGO_PKG_VERSION");
@@ -59,7 +58,7 @@ pub async fn run_mcp_stdio_server(
     let mut api = ToolApi::new(
         Arc::clone(&service),
         Uuid::new_v4().to_string(),
-        permission,
+        PermissionLevel::ProposeOnly,
         Some(ProjectPersistence::new(&project, app_version)),
     );
     if let (Ok(worker), Ok(model)) = (
