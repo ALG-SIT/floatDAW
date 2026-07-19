@@ -214,6 +214,48 @@ async fn test_chat_openai_with_tool_call() {
 }
 
 #[tokio::test]
+async fn test_lm_studio_uses_supported_required_tool_choice() {
+    let server = MockServer::start(|req| {
+        assert!(req.contains("\"tool_choice\":\"required\""));
+        assert!(!req.contains("\"tool_choice\":{\"function\""));
+        let body = r#"{
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "function": {
+                            "name": "propose_commands",
+                            "arguments": "{\"label\":\"LM Studio proposal\",\"commands\":[]}"
+                        }
+                    }]
+                }
+            }]
+        }"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "local-model",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "propose a change".to_string(),
+            }],
+            None,
+            Some(serde_json::json!({ "type": "object" })),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert!(response.proposed_batch.is_some());
+}
+
+#[tokio::test]
 async fn test_chat_gemini_with_tool_call() {
     let server = MockServer::start(|req| {
         // Assert API key was sent via x-goog-api-key header and NOT query parameter
@@ -637,4 +679,76 @@ async fn test_strict_tool_calls_validation() {
             .unwrap()
             .contains("Invalid arguments for propose_commands")
     );
+}
+
+async fn assert_live_local_generation(provider_kind: AiProviderKind, endpoint: &str, model: &str) {
+    let provider = RealAiProvider;
+    let models = provider
+        .list_models(
+            &provider_kind,
+            endpoint,
+            None,
+            Duration::from_secs(30),
+            false,
+        )
+        .await
+        .expect("live local model listing must succeed");
+    assert!(
+        models.iter().any(|candidate| candidate.id == model),
+        "configured live model {model:?} was not advertised by {endpoint}; advertised: {:?}",
+        models
+            .iter()
+            .map(|candidate| &candidate.id)
+            .collect::<Vec<_>>()
+    );
+
+    let schema = serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap();
+    let response = provider
+        .chat(
+            &provider_kind,
+            endpoint,
+            model,
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "Use propose_commands to propose exactly one new audio track named Live Provider Test. Do not merely describe the change.".to_string(),
+            }],
+            Some("You are the Float DAW editing partner. Always use the requested tool and return a valid command Batch."),
+            Some(schema),
+            Duration::from_secs(300),
+            false,
+        )
+        .await
+        .expect("live local generation must succeed through RealAiProvider");
+
+    let proposed = response
+        .proposed_batch
+        .expect("live model must return a propose_commands tool call");
+    let batch: float_core::Batch = serde_json::from_value(proposed)
+        .expect("live propose_commands arguments must deserialize as a Float Batch");
+    assert_eq!(batch.commands.len(), 1);
+    assert!(matches!(
+        batch.commands[0],
+        float_core::Command::AddTrack(_)
+    ));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Ollama server and a local tool-capable model"]
+async fn live_ollama_generates_valid_float_batch() {
+    let endpoint = std::env::var("FLOAT_LIVE_OLLAMA_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
+    let model =
+        std::env::var("FLOAT_LIVE_OLLAMA_MODEL").unwrap_or_else(|_| "qwen3.6:27b".to_string());
+    assert_live_local_generation(AiProviderKind::Ollama, &endpoint, &model).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running LM Studio server and a local tool-capable model"]
+async fn live_lm_studio_generates_valid_float_batch() {
+    let endpoint = std::env::var("FLOAT_LIVE_LM_STUDIO_ENDPOINT")
+        .unwrap_or_else(|_| "http://127.0.0.1:1234".to_string());
+    let model = std::env::var("FLOAT_LIVE_LM_STUDIO_MODEL")
+        .unwrap_or_else(|_| "qwen/qwen3.6-27b".to_string());
+    assert_live_local_generation(AiProviderKind::LmStudio, &endpoint, &model).await;
 }

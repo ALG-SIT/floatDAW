@@ -59,9 +59,23 @@ Float DAW 内の AI Partner と、外部クライアント向け MCP の最初�
 - `cargo clippy --workspace --all-targets -- -D warnings`: 成功
 - `cargo test --workspace`: 成功（既存の明示的な benchmark / release-only テスト5件は ignored）
 
+### 実ローカルモデル検証（2026-07-19）
+
+モックではなく、ローカルで起動中の各サーバーへ `RealAiProvider` から接続し、モデル一覧取得、完全な Float `Batch` JSON Schema を指定した生成、`propose_commands` の解析、`float_core::Batch` へのデシリアライズ、`AddTrack` 1件の内容検証まで実施した。
+
+- Ollama `http://127.0.0.1:11434` / `qwen3.6:27b`: 成功（101.79秒）
+- LM Studio `http://127.0.0.1:1234` / `qwen/qwen3.6-27b`: 成功（118.09秒）
+
+LM Studioの初回試験では、名前付きOpenAI `tool_choice`オブジェクトがHTTP 400で拒否された。LM Studioが公開する互換仕様に合わせて同プロバイダーだけ文字列 `"required"` を送るよう修正し、自動契約テストを追加した後、実モデル生成まで成功した。Ollamaは従来どおり名前付き関数選択を使う。
+
+再実行用に以下の ignored live tests を追加した。接続先とモデルは `FLOAT_LIVE_OLLAMA_ENDPOINT` / `FLOAT_LIVE_OLLAMA_MODEL` / `FLOAT_LIVE_LM_STUDIO_ENDPOINT` / `FLOAT_LIVE_LM_STUDIO_MODEL` で差し替えられる。
+
+- `live_ollama_generates_valid_float_batch`
+- `live_lm_studio_generates_valid_float_batch`
+
 ## 残る確認・制約
 
-- 実 Ollama、LM Studio、Gemini アカウントへの接続はこの環境では未確認。テスト用 HTTP サーバーによる契約検証まで。
+- 実 Gemini アカウントへの接続はこの環境では未確認。OllamaとLM Studioは実ローカルモデルで確認済み。
 - 実 Claude Desktop 等からの接続と、Tauri 画面上の手動操作は未確認。
 - 応答ストリーミングは未実装。現在は一括応答で、Cancel はネットワーク待機と Draft 公開を中断する。
 - Task 0079 の音声取り込みはデコード・必要なリサンプル後にクリップを公開する。波形キャッシュは高速化済みだが、長尺素材の段階的なクリップ公開は今後の追加改善候補。

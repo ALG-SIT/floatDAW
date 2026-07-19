@@ -346,10 +346,17 @@ impl AiProvider for RealAiProvider {
                                 parameters: sch,
                             },
                         };
-                        let choice = serde_json::json!({
-                            "type": "function",
-                            "function": { "name": "propose_commands" }
-                        });
+                        // LM Studio's OpenAI-compatible endpoint currently accepts only
+                        // the string values none/auto/required for tool_choice, while
+                        // Ollama accepts the named OpenAI function selector.
+                        let choice = if *kind == AiProviderKind::LmStudio {
+                            serde_json::json!("required")
+                        } else {
+                            serde_json::json!({
+                                "type": "function",
+                                "function": { "name": "propose_commands" }
+                            })
+                        };
                         (Some(vec![tool]), Some(choice))
                     } else {
                         (None, None)
