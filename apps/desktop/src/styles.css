@@ -2286,25 +2286,26 @@ p {
 .ci-technical-map p { display: grid; margin: 0; font-size: 10px; }
 .ci-technical-map span { color: var(--text-secondary); }
 
-/* AI command dock and editable plan --------------------------------------- */
+/* AI chat and editable plan ----------------------------------------------- */
 .browser-pane, .resizer-left, .editor-pane, .resizer-right, .ai-pane { grid-row: 1; }
-.ai-command-dock {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  z-index: 20;
+.ai-chat-composer {
   display: grid;
-  grid-template-columns: auto minmax(240px, 1fr) auto auto auto;
-  align-items: center;
-  gap: 9px;
-  border-top: 1px solid var(--line);
-  padding: 7px 12px;
+  gap: 8px;
+  margin: 12px 0 18px;
+  border: 1px solid #343d4d;
+  border-radius: 8px;
+  padding: 10px;
   background: #111620;
 }
 .ai-dock-mark { color: var(--draft-accent); font-size: 18px; }
-.ai-command-dock label input { width: 100%; box-sizing: border-box; border: 1px solid #384155; border-radius: 7px; padding: 8px 10px; color: var(--text-primary); background: #0c1016; }
-.ai-target { display: grid; min-width: 145px; max-width: 240px; overflow: hidden; color: var(--text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.ai-target b { color: var(--text-primary); font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
-.status-bar { grid-row: 3; }
+.ai-chat-target { display: flex; min-width: 0; gap: 8px; align-items: center; color: var(--text-secondary); font-size: 10px; }
+.ai-chat-target > span:last-child { display: grid; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-chat-target b { color: var(--text-primary); font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
+.ai-chat-composer label { display: block; }
+.ai-chat-composer textarea { width: 100%; min-height: 66px; box-sizing: border-box; resize: vertical; border: 1px solid #384155; border-radius: 7px; padding: 8px 10px; outline: none; color: var(--text-primary); background: #0c1016; font: inherit; line-height: 1.4; }
+.ai-chat-composer textarea:focus { border-color: var(--draft-accent); box-shadow: 0 0 0 2px rgb(143 131 255 / 14%); }
+.ai-chat-composer > button { justify-self: end; }
+.status-bar { grid-row: 2; }
 .ai-execution-status { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 7px 0; border-left: 3px solid var(--draft-accent); padding: 6px 8px; background: rgb(143 131 255 / 9%); font-size: 10px; text-transform: capitalize; }
 .ai-execution-status small { grid-column: 1 / -1; color: var(--text-secondary); }
 .status-outdated, .status-failed { border-left-color: var(--warning); }
@@ -2318,8 +2319,6 @@ p {
 
 @media (max-width: 760px) {
   .project-start-grid { grid-template-columns: 1fr 1fr; }
-  .ai-command-dock { grid-template-columns: auto minmax(150px, 1fr) auto auto; }
-  .ai-target { display: none; }
 }
 
 /* ============================================================
@@ -2384,10 +2383,33 @@ p {
 }
 
 .chat-message-text {
-  white-space: pre-wrap;
   font-size: 13px;
   line-height: 1.4;
 }
+
+.markdown-message { overflow-wrap: anywhere; }
+.markdown-message > :first-child { margin-top: 0; }
+.markdown-message > :last-child { margin-bottom: 0; }
+.markdown-message p { margin: 0 0 8px; }
+.markdown-message h1,
+.markdown-message h2,
+.markdown-message h3,
+.markdown-message h4,
+.markdown-message h5,
+.markdown-message h6 { margin: 10px 0 5px; color: var(--text-primary); font-size: 1em; line-height: 1.25; }
+.markdown-message h1 { font-size: 1.25em; }
+.markdown-message h2 { font-size: 1.15em; }
+.markdown-message ul,
+.markdown-message ol { margin: 5px 0 8px; padding-left: 20px; }
+.markdown-message li { margin: 3px 0; }
+.markdown-message blockquote { margin: 7px 0; border-left: 3px solid var(--draft-accent); padding-left: 10px; color: #c2c8d2; }
+.markdown-message hr { margin: 10px 0; border: 0; border-top: 1px solid var(--line); }
+.markdown-message code { border-radius: 3px; padding: 1px 4px; color: #d7c8ff; background: #11151c; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+.markdown-message pre { max-width: 100%; overflow-x: auto; margin: 8px 0; border: 1px solid var(--line); border-radius: 5px; padding: 8px; background: #0b0e13; }
+.markdown-message pre code { display: block; overflow-wrap: normal; padding: 0; color: #d5dde9; background: transparent; font-size: .85em; white-space: pre; }
+.markdown-message a { color: #9ecbff; text-decoration: underline; text-underline-offset: 2px; }
+.markdown-message strong { color: #fff; }
+.markdown-message del { color: #c1aab0; }
 
 .chat-message-draft {
   margin-top: 6px;

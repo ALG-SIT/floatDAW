@@ -495,7 +495,7 @@ export const ja: Record<MessageKey, string> = {
   "partner.settings": "設定",
   "partner.notConfigured": "AI パートナーが設定されていません。",
   "partner.btnConfigure": "AI 設定を構成",
-  "partner.noHistory": "会話履歴はまだありません。画面下部の入力バーからパートナーに質問してください。",
+  "partner.noHistory": "会話履歴はまだありません。右サイドバーの入力欄からパートナーに質問してください。",
   "partner.generating": "プロポーザルを生成中...",
   "partner.errorPrefix": "エラー:",
   "partner.btnRetry": "再試行",

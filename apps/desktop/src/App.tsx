@@ -32,6 +32,7 @@ export interface ChatMessage {
   draftId?: string;
 }
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
+import { MarkdownMessage } from "./components/MarkdownMessage";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
@@ -3496,7 +3497,7 @@ export default function App() {
           </div>
         </section>}
 
-        {contextTab === "partner" && <section id="context-panel-partner" role="tabpanel">
+        {contextTab === "partner" && <section id="context-panel-partner" className="partner-panel" role="tabpanel">
           <div className="section-heading">
             <div>
               <h2>{t("partner.title")}</h2>
@@ -3526,7 +3527,7 @@ export default function App() {
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                         <span>{msg.provider} · {msg.scope}</span>
                       </div>
-                      <div className="chat-message-text">{msg.content}</div>
+                      <div className="chat-message-text"><MarkdownMessage>{msg.content}</MarkdownMessage></div>
                       {msg.draftId && (
                         <div className="chat-message-draft">
                           <span>{t("partner.draftGenerated")}</span>
@@ -3551,6 +3552,38 @@ export default function App() {
                   <button className="secondary" style={{ alignSelf: "flex-end", padding: "2px 8px", fontSize: "11px" }} onClick={() => void submitAiPrompt(lastPrompt, true)}>{t("partner.btnRetry")}</button>
                 </div>
               )}
+
+              <form
+                className="ai-chat-composer"
+                aria-label={t("aiDock.label")}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitAiPrompt();
+                }}
+              >
+                <div className="ai-chat-target">
+                  <span className="ai-dock-mark" aria-hidden="true">◇</span>
+                  <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
+                </div>
+                <label>
+                  <span className="sr-only">{t("aiDock.label")}</span>
+                  <textarea
+                    value={aiPrompt}
+                    disabled={aiGenerating}
+                    rows={3}
+                    onChange={(event) => setAiPrompt(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
+                        event.preventDefault();
+                        void submitAiPrompt();
+                      }
+                    }}
+                    placeholder={t("aiDock.placeholder")}
+                  />
+                </label>
+                <button type="submit" disabled={ui.busy || aiGenerating || !aiPrompt.trim()}>{t("aiDock.plan")}</button>
+                <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
+              </form>
             </>
           )}
 
@@ -3949,25 +3982,6 @@ export default function App() {
           </div>
         </section>}
       </aside>
-      <section className="ai-command-dock" aria-label={t("aiDock.label")}>
-        <span className="ai-dock-mark" aria-hidden="true">◇</span>
-        <label>
-          <span className="sr-only">{t("aiDock.label")}</span>
-          <input
-            value={aiPrompt}
-            disabled={aiGenerating}
-            onChange={(event) => setAiPrompt(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing && !aiGenerating) void submitAiPrompt();
-            }}
-            placeholder={t("aiDock.placeholder")}
-          />
-        </label>
-        <span className="ai-target"><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
-        <button disabled={ui.busy || aiGenerating || !aiPrompt.trim()} onClick={() => void submitAiPrompt()}>{t("aiDock.plan")}</button>
-        <button className="secondary" onClick={() => setContextTab("partner")} aria-label={t("aiDock.openPlans")}>⌃</button>
-        <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
-      </section>
       <footer className="status-bar">
         <span><i className="status-ok" /> {t("statusbar.audioReady")}</span><span>{ui.project.sample_rate / 1000} kHz</span><span>{t("statusbar.bufferStable")}</span>
         <span className="spacer" /><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>

@@ -463,7 +463,7 @@ export const de: Record<MessageKey, string> = {
   "partner.settings": "Einstellungen",
   "partner.notConfigured": "AI-Partner ist nicht konfiguriert.",
   "partner.btnConfigure": "AI-Einstellungen konfigurieren",
-  "partner.noHistory": "Noch kein Gesprächsverlauf. Verwenden Sie die untere Eingabeleiste, um den Partner zu fragen.",
+  "partner.noHistory": "Noch kein Gesprächsverlauf. Fragen Sie den Partner über das Eingabefeld in dieser Seitenleiste.",
   "partner.generating": "Vorschlag wird generiert...",
   "partner.errorPrefix": "Fehler:",
   "partner.btnRetry": "Wiederholen",

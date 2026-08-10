@@ -463,7 +463,7 @@ export const ko: Record<MessageKey, string> = {
   "partner.settings": "설정",
   "partner.notConfigured": "AI 파트너가 설정되지 않았습니다.",
   "partner.btnConfigure": "AI 설정 구성",
-  "partner.noHistory": "대화 기록이 없습니다. 하단 입력바를 통해 파트너에게 질문해 보세요.",
+  "partner.noHistory": "대화 기록이 없습니다. 이 사이드바의 입력란에서 파트너에게 질문해 보세요.",
   "partner.generating": "제안 생성 중...",
   "partner.errorPrefix": "오류:",
   "partner.btnRetry": "재시도",

@@ -493,7 +493,7 @@ export const en = {
   "partner.settings": "Settings",
   "partner.notConfigured": "AI Partner is not configured.",
   "partner.btnConfigure": "Configure AI Settings",
-  "partner.noHistory": "No conversation history yet. Use the bottom input bar to ask the partner.",
+  "partner.noHistory": "No conversation history yet. Ask the partner from the input in this sidebar.",
   "partner.generating": "Generating proposal...",
   "partner.errorPrefix": "Error:",
   "partner.btnRetry": "Retry",
