@@ -972,6 +972,52 @@ impl SandboxGainChain {
         true
     }
 
+    /// Processes one block for a non-RT offline render, waiting for the child result.
+    ///
+    /// Unlike [`Self::process_block_rt`], this method may yield while a cross-process
+    /// tenant finishes the fixed-latency block. It must never be called from an audio
+    /// callback.
+    pub fn process_block_offline(&self, frames: usize) -> bool {
+        let frames = frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        if self.health() != PluginHealth::Available {
+            self.copy_input_to_output(frames);
+            return false;
+        }
+        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
+        self.transport
+            .param_event_count(next_block)
+            .store(0, Ordering::Release);
+        self.transport
+            .note_event_count(next_block)
+            .store(0, Ordering::Release);
+
+        self.transport
+            .write_input(sequence, frames, &self.input_block);
+        if !self.cross_process {
+            self.process_locally(sequence, frames);
+        }
+        let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
+        if expected == 0 {
+            self.clear_output(frames);
+            return false;
+        }
+
+        let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
+        while self.transport.output_sequence().load(Ordering::Acquire) < expected {
+            if self.health() != PluginHealth::Available || Instant::now() >= deadline {
+                self.copy_input_to_output(frames);
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        self.transport
+            .read_output(expected, frames, &self.output_block);
+        self.output_sequence.store(expected, Ordering::Release);
+        true
+    }
+
     /// Returns one stereo output frame from the last processed block.
     pub fn output_frame(&self, frame: usize) -> Option<(f32, f32)> {
         if frame >= DEFAULT_SANDBOX_BLOCK_FRAMES {

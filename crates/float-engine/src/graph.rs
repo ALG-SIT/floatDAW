@@ -1175,6 +1175,7 @@ impl CompiledGraph {
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
     ) {
+        let offline = events.is_none();
         output.fill(0.0);
         let frames = output.len() / 2;
         assert!(
@@ -1275,7 +1276,7 @@ impl CompiledGraph {
             let Some(chain) = track.sandbox_gain_chain() else {
                 continue;
             };
-            let _ = chain.process_block_rt(frames);
+            process_sandbox_block(chain, frames, offline);
             for frame in 0..frames {
                 let Some((mut left, mut right)) = chain.output_frame(frame) else {
                     continue;
@@ -1323,7 +1324,7 @@ impl CompiledGraph {
                     self.track_output_scratch[track_index][frame].store(left, right);
                 }
             }
-            self.finish_external_track_to_scratch(track_index, timeline_start, frames);
+            self.finish_external_track_to_scratch(track_index, timeline_start, frames, offline);
         }
 
         for frame in 0..frames {
@@ -1366,7 +1367,13 @@ impl CompiledGraph {
         if let Some(master_index) = self.master {
             let master = &self.tracks[master_index];
             if master.hosted_chain.is_some() || master.has_sandbox_gain() {
-                self.finish_external_track_to_output(master_index, timeline_start, frames, output);
+                self.finish_external_track_to_output(
+                    master_index,
+                    timeline_start,
+                    frames,
+                    output,
+                    offline,
+                );
             }
         }
     }
@@ -1376,6 +1383,7 @@ impl CompiledGraph {
         track_index: usize,
         timeline_start: u64,
         frames: usize,
+        offline: bool,
     ) {
         let track = &self.tracks[track_index];
         if let Some(chain) = &track.hosted_chain {
@@ -1389,7 +1397,7 @@ impl CompiledGraph {
                 }
             }
         } else if let Some(chain) = track.sandbox_gain_chain() {
-            let _ = chain.process_block_rt(frames);
+            process_sandbox_block(chain, frames, offline);
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
                     self.track_pre_fader_scratch[track_index][frame].store(left, right);
@@ -1407,6 +1415,7 @@ impl CompiledGraph {
         timeline_start: u64,
         frames: usize,
         output: &mut [f32],
+        offline: bool,
     ) {
         let track = &self.tracks[track_index];
         if let Some(chain) = &track.hosted_chain {
@@ -1420,7 +1429,7 @@ impl CompiledGraph {
                 }
             }
         } else if let Some(chain) = track.sandbox_gain_chain() {
-            let _ = chain.process_block_rt(frames);
+            process_sandbox_block(chain, frames, offline);
             for frame in 0..frames {
                 if let Some((mut left, mut right)) = chain.output_frame(frame) {
                     let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
@@ -2079,6 +2088,14 @@ enum CompiledProcessorKind {
         chain_index: usize,
         kind: HostedProcessorKind,
     },
+}
+
+fn process_sandbox_block(chain: &SandboxGainChain, frames: usize, offline: bool) {
+    if offline {
+        let _ = chain.process_block_offline(frames);
+    } else {
+        let _ = chain.process_block_rt(frames);
+    }
 }
 
 fn midi_event_bytes(kind: MidiEventKind) -> [u8; 3] {
