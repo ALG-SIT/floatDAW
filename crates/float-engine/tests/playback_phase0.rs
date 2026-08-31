@@ -1051,7 +1051,7 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     assert!(offline.warnings.is_empty());
     assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
     assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
-    let (rt, service) = render(service, 0, 2, 128);
+    let (rt, service) = render_sandbox(service, 0, 2, 128);
     assert_samples_bit_exact(&rt, &offline.samples);
     service.shutdown().unwrap();
 }
@@ -1277,7 +1277,7 @@ fn pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly() {
     );
     let project = build_project(vec![left, right], &[media]);
     let service = build_service(project, media_map(&[(media, 1, &impulse)]));
-    let (rendered, service) = render(service, 0, 2, 128);
+    let (rendered, service) = render_sandbox(service, 0, 2, 128);
     let left_peak = rendered
         .as_chunks::<2>()
         .0
@@ -2224,6 +2224,37 @@ fn render(
         .unwrap();
     let mut output = vec![0.0; blocks * block_size as usize * 2];
     stream.process_blocks(&mut output).unwrap();
+    drop(stream);
+    (output, service)
+}
+
+fn render_sandbox(
+    mut service: EngineService,
+    seek: u64,
+    blocks: usize,
+    block_size: u32,
+) -> (Vec<f32>, EngineService) {
+    let transport = service.transport();
+    transport.seek(seek);
+    transport.play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(
+            StreamRequest::stereo(SAMPLE_RATE, block_size),
+            rt.into_callback(),
+        )
+        .unwrap();
+    let block_samples = block_size as usize * 2;
+    let mut output = vec![0.0; blocks * block_samples];
+    for (index, block) in output.chunks_mut(block_samples).enumerate() {
+        stream.process_block(block).unwrap();
+        if index + 1 < blocks {
+            // NullBackend normally calls blocks back-to-back. A real audio backend
+            // leaves one callback period for the sandbox child to publish the
+            // preceding fixed-latency block.
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     drop(stream);
     (output, service)
 }
