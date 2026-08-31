@@ -30,7 +30,9 @@ import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
 import { startRafLoop } from "./rafLoop";
 
-const LANE_HEIGHT_PX = 80;
+// Must match TrackHeader's non-automation height so the header and canvas
+// remain aligned when the input-device control takes a dedicated row.
+const LANE_HEIGHT_PX = 96;
 const RULER_HEIGHT_PX = 24;
 const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;

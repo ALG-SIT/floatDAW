@@ -1,0 +1,131 @@
+import type { Page } from "@playwright/test";
+
+/** Install a small, stateful implementation of the Tauri boundary before Vite
+ * loads application modules. It intentionally models only test-owned backend
+ * responses; production IPC and the native WDIO suite are unaffected. */
+export async function installTauriFixture(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    type Track = {
+      track_id: string;
+      kind: "audio";
+      name: string;
+      gain_db: number;
+      pan: number;
+      mute: boolean;
+      solo: boolean;
+      effects: unknown[];
+      plugin_health: unknown[];
+      automation: unknown[];
+      clips: unknown[];
+    };
+
+    const emptyProject = () => ({
+      project_path: "/tmp/playwright.floatproj",
+      load_notice: null,
+      revision: 0,
+      has_unsaved_changes: false,
+      sample_rate: 48_000,
+      tempo_bpm: 120,
+      tempo_changes: [{ id: "tempo-0", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" }],
+      tracks: [] as Track[],
+      sends: [],
+      markers: [],
+      history: [],
+      can_undo: false,
+      can_redo: false,
+      transport: {
+        playing: false,
+        position_sample: 0,
+        musical: { bar: 1, beat: 1, tick: 0 },
+        loop_enabled: false,
+        loop_start: 0,
+        loop_end: 0,
+        metronome_enabled: false,
+        metronome_volume: 0.7,
+      },
+      backend: {
+        state: "ready",
+        detail: "Playwright fixture",
+        events: [],
+        sr_mode: { is_resampled: false, device_sr: 48_000, project_sr: 48_000 },
+      },
+      media_issues: [],
+      recording: {
+        recording: false,
+        armed_track: null,
+        input_source: null,
+        input_level: 0,
+        received_note: null,
+        preview_frames: 0,
+        dropped_samples: 0,
+        count_in_bars: 0,
+      },
+    });
+
+    let project = emptyProject();
+    let redoTrack: Track | null = null;
+    const clone = () => structuredClone(project);
+    const callbacks = new Map<number, (message: unknown) => void>();
+    let callbackId = 0;
+
+    const settings = {
+      general: { language: "en", terminology_mode: "friendly" as const },
+      audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 },
+      library: { loop_folders: [] },
+      ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, cloud_consent: false },
+    };
+
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback: (message: unknown) => void) {
+        const id = ++callbackId;
+        callbacks.set(id, callback);
+        return id;
+      },
+      unregisterCallback(id: number) { callbacks.delete(id); },
+      convertFileSrc(path: string) { return `asset://localhost/${path}`; },
+      async invoke(command: string, args: Record<string, unknown> = {}) {
+        if (command === "query_state") return clone();
+        if (command === "list_drafts" || command === "list_loop_library" || command === "list_http_grants") return [];
+        if (command === "wait_until_ready" || command === "subscribe_events" || command === "append_ui_health") return null;
+        if (command === "semantic_summary") return null;
+        if (command === "get_parameter_metadata" || command === "output_devices" || command === "recording_inputs") return [];
+        if (command === "get_app_settings") return structuredClone(settings);
+        if (command === "mcp_endpoint_info") return { url: null, executable_path: null, project_path: project.project_path };
+        if (command === "plugin:event|listen") return 1;
+        if (command === "plugin:event|unlisten") return null;
+        if (command === "apply_batch") {
+          const batch = args.batch as { commands?: Array<{ kind: string; payload: Record<string, unknown> }> };
+          const add = batch.commands?.find((entry) => entry.kind === "add_track");
+          if (add) {
+            redoTrack = null;
+            project.tracks.push({
+              track_id: String(add.payload.id), kind: "audio", name: String(add.payload.name),
+              gain_db: 0, pan: 0, mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
+            });
+            project.revision += 1;
+            project.has_unsaved_changes = true;
+            project.can_undo = true;
+          }
+          return { revision: project.revision };
+        }
+        if (command === "undo") {
+          redoTrack = project.tracks.pop() ?? null;
+          project.revision += 1;
+          project.can_undo = false;
+          project.can_redo = true;
+          return null;
+        }
+        if (command === "redo") {
+          if (redoTrack) project.tracks.push(structuredClone(redoTrack));
+          project.revision += 1;
+          project.can_undo = true;
+          project.can_redo = false;
+          return null;
+        }
+        if (command === "save_project") { project.has_unsaved_changes = false; return null; }
+        return null;
+      },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  });
+}

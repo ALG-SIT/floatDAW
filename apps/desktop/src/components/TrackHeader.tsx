@@ -72,7 +72,9 @@ export default function TrackHeader({
   const activeColor = customColor || trackColor(index);
 
   const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
-  const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
+  // The input picker occupies its own row so long device names never overlap
+  // the arrangement canvas. Keep this base height in sync with Timeline.
+  const headerHeight = 96 + (automationCount * 60) + (expanded ? 24 : 0);
 
   return (
     <article
@@ -278,6 +280,7 @@ export default function TrackHeader({
         )}
         {(track.kind === "audio" || track.kind === "midi") && (
           <select
+            className="track-input-select"
             aria-label={t("track.inputAriaLabel", { name: track.name })}
             value={inputSource ?? ""}
             onClick={(e) => e.stopPropagation()}

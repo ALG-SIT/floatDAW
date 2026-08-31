@@ -26,3 +26,5 @@ apps/desktop/src-tauri/target/
 /tmp/
 /apps/desktop/logs/
 /docs/ai/
+apps/desktop/test-results/
+apps/desktop/playwright-report/

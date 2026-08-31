@@ -1058,6 +1058,17 @@ export default function App() {
   const [windowWidth, setWindowWidth] = useState(() => typeof window !== "undefined" ? window.innerWidth : 1200);
   const [windowHeight, setWindowHeight] = useState(() => typeof window !== "undefined" ? window.innerHeight : 800);
 
+  // At compact desktop widths the library and Context Dock intentionally share
+  // the side-panel slot. Contextual actions must therefore reveal the dock;
+  // otherwise a successful action changes an invisible panel.
+  const revealContextPanel = useCallback(
+    (tab: "partner" | "inspector") => {
+      setContextTab(tab);
+      if (windowWidth <= 1366) setBrowserOpen(false);
+    },
+    [windowWidth],
+  );
+
   useEffect(() => {
     const handleResize = () => {
       setWindowWidth(window.innerWidth);
@@ -2371,7 +2382,7 @@ export default function App() {
     { label: "Add MIDI track", icon: "⌘", action: () => void addMidiTrack() },
     ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "⌘", action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
     { label: "Save project", icon: "⌘", action: () => void saveProject() },
-    { label: "Ask Partner about selection", icon: "◇", action: () => setContextTab("partner") },
+    { label: "Ask Partner about selection", icon: "◇", action: () => revealContextPanel("partner") },
     { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "⌥B", action: () => setBrowserOpen(!browserOpen) },
   ];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
@@ -2417,7 +2428,7 @@ export default function App() {
           onBeat={() => void startBeatProject()}
           onImport={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
           onMix={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
-          onAskAI={() => { setShowProjectStart(false); setContextTab("partner"); }}
+          onAskAI={() => { setShowProjectStart(false); revealContextPanel("partner"); }}
           onBlank={() => setShowProjectStart(false)}
           onGuidedTemplate={() => void startGuidedTemplate()}
         />
@@ -2464,7 +2475,7 @@ export default function App() {
               setSelectedTrackId(track.track_id);
               setSelectedClipIds(new Set());
               setLastSelectedClipId(null);
-              setContextTab("inspector");
+              revealContextPanel("inspector");
             }}>
               <i style={{ background: `hsl(${184 + index * 38} 54% 56%)` }} />
               <span><strong>{track.name}</strong><small>{track.kind} · {t("browser.clipsCount", { count: track.clips.length })}</small></span>
@@ -2774,6 +2785,7 @@ export default function App() {
           <button className={ui.project.recording.recording ? "recording active" : "recording"} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
           <button
             className={transport?.playing ? "active" : ""}
+            title={t("transport.play")}
             onClick={() =>
               void controlTransport("play")
             }
@@ -2781,6 +2793,7 @@ export default function App() {
             <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
           </button>
           <button
+            title={t("transport.stop")}
             onClick={() =>
               void controlTransport("stop")
             }
@@ -2924,7 +2937,7 @@ export default function App() {
         <section className="intent-strip">
           <span className="intent-icon">◎</span>
           <div><span className="eyebrow">{t("intent.title")}</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
-          <button className="scope-chip" onClick={() => setContextTab("partner")}>
+          <button className="scope-chip" onClick={() => revealContextPanel("partner")}>
             {selectedClip ? t("intent.scope", { name: selectedClip.track.name }) : t("intent.scopeAll")}
           </button>
           <span className="draft-count">
@@ -2951,7 +2964,7 @@ export default function App() {
                   busy={ui.busy}
                   onImportFile={() => void chooseAndImportAudio()}
                   onRecord={() => void startRecordingFromEmpty()}
-                  onAskAI={() => setContextTab("partner")}
+                  onAskAI={() => revealContextPanel("partner")}
                 />
               )}
               <div className="track-headers">
@@ -3873,7 +3886,7 @@ export default function App() {
             sampleRate={ui.project.sample_rate}
             busy={ui.busy}
             onApplyBatch={(batch) => void applyBatch(batch)}
-            onOpenPartner={() => setContextTab("partner")}
+            onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => setBottomTab("device")}
             onShowClipDetail={() => setBottomTab("clip")}
             terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}

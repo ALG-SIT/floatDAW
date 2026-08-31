@@ -1,0 +1,46 @@
+import { expect, test } from "@playwright/test";
+import { installTauriFixture } from "./tauriFixture";
+
+test.beforeEach(async ({ page }) => {
+  await installTauriFixture(page);
+});
+
+test("creates an audio track through the visible UI and supports undo/redo", async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await page.goto("/");
+  const trackStatus = page.getByTestId("statusbar-tracks");
+  await expect(trackStatus).toHaveAttribute("data-track-count", "0");
+  await expect(page.getByTestId("empty-timeline-prompt")).toBeVisible();
+
+  // A first-run project opens the guided start dialog. Dismiss it through its
+  // own visible action before interacting with the arrangement underneath.
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByTestId("add-audio-track").click();
+  await expect(trackStatus).toHaveAttribute("data-track-count", "1");
+  await expect(trackStatus).toHaveAttribute("data-revision", "1");
+  await expect(page.getByText("Audio 1", { exact: true }).first()).toBeVisible();
+
+  const [headerBounds, inputBounds] = await Promise.all([
+    page.locator(".track-header").boundingBox(),
+    page.getByLabel("Input for Audio 1").boundingBox(),
+  ]);
+  expect(headerBounds).not.toBeNull();
+  expect(inputBounds).not.toBeNull();
+  expect(inputBounds!.x).toBeGreaterThanOrEqual(headerBounds!.x);
+  expect(inputBounds!.x + inputBounds!.width).toBeLessThanOrEqual(headerBounds!.x + headerBounds!.width);
+
+  // At the compact viewport used by the browser test, the Context Dock and
+  // library share a side-panel slot. A contextual action must reveal its
+  // destination instead of changing a panel that is currently hidden.
+  await page.getByRole("button", { name: /Scope/ }).click();
+  await expect(page.getByRole("heading", { name: "Context Dock · Partner" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Undo" }).click();
+  await expect(trackStatus).toHaveAttribute("data-track-count", "0");
+
+  await page.getByRole("button", { name: "Redo" }).click();
+  await expect(trackStatus).toHaveAttribute("data-track-count", "1");
+  expect(pageErrors).toEqual([]);
+});
