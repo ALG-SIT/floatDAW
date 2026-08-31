@@ -706,7 +706,7 @@ impl RetainedClapProcessor {
         // SAFETY: the single-callback invariant is checked above. No control-side
         // method can access the runtime after this processor is published.
         let runtime = unsafe { &mut *self.runtime.get() };
-        for (frame, samples) in audio.chunks_exact(2).enumerate() {
+        for (frame, samples) in audio.as_chunks::<2>().0.iter().enumerate() {
             runtime.input_channels[0][frame] = samples[0];
             runtime.input_channels[1][frame] = samples[1];
         }
@@ -920,7 +920,7 @@ pub fn process_stereo_binary_configured(
         .map_err(|error| ClapAdapterError::Host(error.to_string()))?;
 
     let mut input_channels = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    for (frame, samples) in input.chunks_exact(2).enumerate() {
+    for (frame, samples) in input.as_chunks::<2>().0.iter().enumerate() {
         input_channels[0][frame] = samples[0];
         input_channels[1][frame] = samples[1];
     }

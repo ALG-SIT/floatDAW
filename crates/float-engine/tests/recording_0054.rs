@@ -71,7 +71,7 @@ fn synthetic_audio_arm_record_stop_commit_and_undo_is_sample_exact() {
             sink.into_callback(),
         )
         .unwrap();
-    for block in signal.chunks_exact(128) {
+    for block in signal.as_chunks::<128>().0 {
         input.inject(block).unwrap();
         disk_writer.drain().unwrap();
     }

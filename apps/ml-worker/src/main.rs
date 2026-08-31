@@ -540,7 +540,7 @@ fn mid_side_two_stem(input: &AudioBuffer) -> Vec<AudioStem> {
     if input.channels == 2 {
         let mut vocal = Vec::with_capacity(input.samples.len());
         let mut accompaniment = Vec::with_capacity(input.samples.len());
-        for frame in input.samples.chunks_exact(2) {
+        for frame in input.samples.as_chunks::<2>().0 {
             let left = frame[0];
             let right = frame[1];
             let mid = (left + right) * 0.5;

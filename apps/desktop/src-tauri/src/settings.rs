@@ -145,7 +145,7 @@ pub fn index_loop_library(settings: &AppSettings) -> Vec<LoopEntry> {
     for folder in &settings.library.loop_folders {
         collect_wav_entries(folder, folder, 0, &mut entries);
     }
-    entries.sort_by(|left, right| left.name.to_lowercase().cmp(&right.name.to_lowercase()));
+    entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries
 }
 

@@ -577,7 +577,7 @@ fn measure_discontinuities(
     discontinuities: &mut usize,
     max_delta: &mut f32,
 ) {
-    for frame in output.chunks_exact(2) {
+    for frame in output.as_chunks::<2>().0 {
         for channel in 0..2 {
             let delta = (frame[channel] - previous[channel]).abs();
             *max_delta = max_delta.max(delta);
@@ -707,7 +707,7 @@ fn repeated_track_previews_then_commit_do_not_mutate_state_or_click() {
         );
         output.fill(0.0);
         rt.process(&mut output);
-        for frame in output.chunks_exact(2) {
+        for frame in output.as_chunks::<2>().0 {
             for channel in 0..2 {
                 let delta = (frame[channel] - previous[channel]).abs();
                 max_delta = max_delta.max(delta);
@@ -874,8 +874,16 @@ fn pdc_aligns_tracks_through_a_live_latency_processor_exactly() {
     let project = build_project(vec![left, right], &[media]);
     let service = build_service(project, media_map(&[(media, 1, &impulse)]));
     let (rendered, service) = render(service, 0, 1, 64);
-    let left_peak = rendered.chunks_exact(2).position(|frame| frame[0] == 1.0);
-    let right_peak = rendered.chunks_exact(2).position(|frame| frame[1] == 1.0);
+    let left_peak = rendered
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|frame| frame[0] == 1.0);
+    let right_peak = rendered
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|frame| frame[1] == 1.0);
     assert_eq!(left_peak, Some(32));
     assert_eq!(right_peak, Some(32));
     service.shutdown().unwrap();
@@ -923,10 +931,14 @@ fn builtin_limiter_lookahead_flows_through_track_pdc() {
     let service = build_service(project, media_map(&[(media, 1, &impulse)]));
     let (rendered, service) = render(service, 0, 3, 128);
     let left_peak = rendered
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .position(|frame| frame[0].abs() > 0.1);
     let right_peak = rendered
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .position(|frame| frame[1].abs() > 0.1);
     assert_eq!(left_peak, Some(240));
     assert_eq!(right_peak, Some(240));
@@ -1266,8 +1278,16 @@ fn pdc_aligns_tracks_through_sandbox_gain_test_latency_exactly() {
     let project = build_project(vec![left, right], &[media]);
     let service = build_service(project, media_map(&[(media, 1, &impulse)]));
     let (rendered, service) = render(service, 0, 2, 128);
-    let left_peak = rendered.chunks_exact(2).position(|frame| frame[0] == 1.0);
-    let right_peak = rendered.chunks_exact(2).position(|frame| frame[1] == 1.0);
+    let left_peak = rendered
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|frame| frame[0] == 1.0);
+    let right_peak = rendered
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|frame| frame[1] == 1.0);
     assert_eq!(left_peak, Some(160));
     assert_eq!(right_peak, Some(160));
     service.shutdown().unwrap();
@@ -1806,7 +1826,9 @@ fn automation_is_sample_accurate_and_overrides_the_manual_parameter() {
     let offline = service.render_current(0, 4).unwrap();
     let left: Vec<_> = offline
         .samples
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|frame| frame[0])
         .collect();
     assert_eq!(left[0].to_bits(), 0.1_f32.to_bits());
@@ -1871,7 +1893,9 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
     assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut fader_output));
     assert_eq!(assert_no_alloc::violation_count(), 0);
     let fader_left = fader_output
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|frame| frame[0])
         .collect::<Vec<_>>();
     assert!(fader_left.windows(2).all(|window| window[1] > window[0]));
@@ -1923,7 +1947,7 @@ fn track_fader_and_pan_automation_change_rendered_mix_sample_by_sample() {
     assert_no_alloc::reset_violation_count();
     assert_no_alloc::assert_no_alloc(|| graph.render_offline_block(0, &mut pan_output));
     assert_eq!(assert_no_alloc::violation_count(), 0);
-    let frames = pan_output.chunks_exact(2).collect::<Vec<_>>();
+    let frames = pan_output.as_chunks::<2>().0.iter().collect::<Vec<_>>();
     assert_eq!(frames[0][0].to_bits(), 1.0_f32.to_bits());
     assert_eq!(frames[0][1].to_bits(), 0.0_f32.to_bits());
     assert_eq!(frames[3][0].to_bits(), 0.0_f32.to_bits());
@@ -1998,7 +2022,12 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
             .unwrap();
     }
     let (touch, service) = render(service, 0, 1, 4);
-    let touch_left: Vec<_> = touch.chunks_exact(2).map(|frame| frame[0]).collect();
+    let touch_left: Vec<_> = touch
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| frame[0])
+        .collect();
     assert!(touch_left[0] < 0.1);
     assert_eq!(touch_left[1].to_bits(), 0.1_f32.to_bits());
     assert!(touch_left[2] > 0.1);
@@ -2058,7 +2087,12 @@ fn automation_touch_latch_and_suspend_follow_lane_priority() {
             .unwrap();
     }
     let (latch, service) = render(service, 0, 1, 4);
-    let latch_left: Vec<_> = latch.chunks_exact(2).map(|frame| frame[0]).collect();
+    let latch_left: Vec<_> = latch
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| frame[0])
+        .collect();
     assert_eq!(latch_left[0].to_bits(), 0.1_f32.to_bits());
     assert!(latch_left[1] > 0.1);
     assert_eq!(latch_left[2].to_bits(), latch_left[1].to_bits());

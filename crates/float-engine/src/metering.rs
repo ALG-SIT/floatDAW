@@ -189,7 +189,7 @@ impl MasterMeter {
 
     /// Captures final stereo frames using only fixed storage, filtering, and arithmetic.
     pub(crate) fn capture(&self, interleaved: &[f32]) {
-        for frame in interleaved.chunks_exact(2) {
+        for frame in interleaved.as_chunks::<2>().0 {
             self.capture_frame(frame[0], frame[1]);
         }
     }

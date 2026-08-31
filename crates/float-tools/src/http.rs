@@ -357,8 +357,7 @@ mod tests {
                 .lines()
                 .filter_map(|line| line.strip_prefix("data:"))
                 .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .next_back()
+                .rfind(|line| !line.is_empty())
                 .unwrap_or_default()
                 .to_owned()
         } else {
@@ -370,10 +369,7 @@ mod tests {
 
     fn decode_chunked_body(mut body: &str) -> String {
         let mut decoded = String::new();
-        loop {
-            let Some((size_line, rest)) = body.split_once("\r\n") else {
-                break;
-            };
+        while let Some((size_line, rest)) = body.split_once("\r\n") {
             let size_text = size_line.split(';').next().unwrap_or(size_line);
             let Ok(size) = usize::from_str_radix(size_text.trim(), 16) else {
                 break;

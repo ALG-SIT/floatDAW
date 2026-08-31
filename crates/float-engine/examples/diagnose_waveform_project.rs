@@ -103,7 +103,9 @@ fn diagnose(project_dir: &Path, rebuild_cache: bool) -> Result<(), Box<dyn std::
                     .query_peaks(audio.media_id, 0, start, end, bins)
                     .ok_or("query failed")?;
                 let pairs: Vec<(f32, f32)> = bytes
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|pair| {
                         (
                             f32::from_le_bytes(pair[0..4].try_into().unwrap()),

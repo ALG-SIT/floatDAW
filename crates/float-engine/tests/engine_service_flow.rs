@@ -390,11 +390,15 @@ fn thirty_second_wav_peak_query_returns_requested_bins_across_full_range() {
         );
         assert_eq!(bytes.len(), bins as usize * 8);
         let pairs: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         let active = pairs
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter(|pair| pair[1] - pair[0] > 1e-4)
             .count();
         eprintln!("peak_harness active_bins={active}/{bins}");
