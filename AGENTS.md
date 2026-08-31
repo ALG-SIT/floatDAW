@@ -1,0 +1,155 @@
+# AGENTS.md
+
+このファイルは、Float DAWを変更する人間およびコーディングエージェント向けの共同開発ルールです。リポジトリ全体に適用します。より深いディレクトリに別の`AGENTS.md`が追加された場合は、そちらがその配下で優先されます。
+
+## プロジェクトの目的
+
+Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ編集言語を使うDAW」です。UIとAIは共通の`Command`を発行し、`CommandBus`が検証、dry-run、差分生成、権限確認、コミット、履歴を担います。
+
+設計の参照順は次のとおりです。
+
+1. `docs/float_daw_architecture_v3.md`
+2. `docs/float_daw_architecture_v3_1_addendum.md`
+3. `docs/float_daw_v3_2_pre_implementation_fixes.md`
+4. `docs/float_daw_v3_3_final_patch.md`
+5. 対象領域の`docs/adr/`、`docs/tasks/`、`docs/reports/`
+
+後の文書が前の文書を明示的に修正している場合は、後の文書を優先してください。コードと文書が食い違う場合は推測で大きく変更せず、現状をテストで確認し、必要ならADRを追加または更新します。
+
+## 絶対に守る設計境界
+
+- UI、AI、MCPからプロジェクト状態を直接変更しない。必ず既存または新規の`Command`と`CommandBus`を通す。
+- Batchはall-or-nothingにする。検証失敗や権限拒否で部分適用を残さない。
+- AI／モデル出力は事実や権限として扱わない。外部MCPは`ProposeOnly`で、信頼済みUIから採用されるまでプロジェクトへ反映しない。
+- `project.json`を現在状態の正、メディア／プラグインstate blobを再生可能状態、`history.jsonl`を監査・Undo補助として扱う。
+- 時間変換を各層で再実装しない。`float-core`の`BeatTick` / `SampleTime`と変換APIを使う。
+- RTオーディオコールバックでは、ヒープ確保、ロック、ファイルI/O、ネットワーク、待機、ログ出力など非決定的・ブロッキング処理を行わない。グラフ構築と破棄は非RT側で行う。
+- 外部依存は既存Adapter境界（audio backend、renderer、plugin backendなど）を越えて拡散させない。
+- 認証情報を設定ファイル、ログ、テストfixture、コミットへ平文で残さない。クラウド送信は明示的同意を維持する。
+- `e2e` featureはテスト専用であり、リリースビルドで有効化しない。
+- unsafeを追加しない。FFIやOS APIで不可避な場合は、既存の許可された境界内に最小化し、安全条件をコメントとテストで示す。
+
+## 主な領域と責務
+
+| 領域 | 責務 | 変更時の主な確認 |
+| --- | --- | --- |
+| `crates/float-core` | データモデル、時間、Command、CommandBus | schema roundtrip、validation、Undo、property test |
+| `crates/float-engine` | 再生、録音、MIDI、RTグラフ | allocation gate、bit-exact／音声パス、Miri |
+| `crates/float-dsp` | 内蔵DSP／音源 | 決定性、ステレオ／境界入力、無割り当て |
+| `crates/float-persist` | 保存、履歴、migration | roundtrip、atomic save、recovery、旧schema |
+| `crates/float-tools` | Tool API、MCP、提案 | capability schema、権限、注入境界、degrade |
+| `apps/desktop/src-tauri` | アプリ統合、IPC、OS境界 | command capability、起動、引き継ぎ、security |
+| `apps/desktop/src` | React UI、状態投影、WebGL2 | Vitest、TypeScript、production build |
+| `training`, `apps/ml-worker` | 訓練とONNX推論 | pytest/smoke、I/O contract、worker不在時degrade |
+| plugin関連crate | CLAP/VST3/AUとsandbox | crash隔離、state roundtrip、PDC、SDK有無のdegrade |
+
+## 開発手順
+
+1. `git status --short --branch`で開始状態を確認し、他人の未コミット変更を上書きしない。
+2. 対象の設計、ADR、近い実装、既存テストを読んでから変更する。
+3. バグ修正では、可能な限り先に失敗を再現するテストを追加する。機能追加では、正常系だけでなく境界、拒否、Undo、degradeを含める。
+4. 変更範囲に合う狭いテストを先に回し、最後にCI相当チェックを実行する。
+5. 振る舞い、schema、権限境界、運用手順が変わる場合はREADME、ADR、関連文書を同じPRで更新する。
+6. 生成物やローカル状態（`target/`、`node_modules/`、`dist/`、`tmp/`、`artifacts/`、`.floatdaw/`、プロジェクト実データ）をコミットしない。
+
+## テスト手順
+
+### CI相当の必須チェック
+
+```bash
+cd apps/desktop
+npm ci
+npm run build
+npm test
+cd ../..
+
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+GitHub ActionsはLinuxの最新stable Rustで実行されます。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
+
+### 変更範囲別の追加チェック
+
+- Rustのみ: まず`cargo test -p <package>`と`cargo clippy -p <package> --all-targets -- -D warnings`、完了前にworkspace全体。
+- フロントエンド: `apps/desktop`で`npm test`と`npm run build`。IPC型やコマンドを変えた場合は対応するRustテストも実行。
+- RT／共有メモリ: allocation-gatedテストに加え、次のMiri gateを実行。
+
+  ```bash
+  cargo +nightly miri test -p float-engine \
+    --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
+  ```
+
+- Tauri E2E: macOSで`npm run e2e:build && npm run e2e`。`e2e` featureを製品ビルドに混ぜない。実行前後に残留プロセスと生成artifactを確認する。
+- Python／ONNX: 専用venvへ`training/requirements.txt`を導入し、`python -m pytest training`を実行。I/O名、shape、dtype、特徴量順を変更する場合はRust側workerとの契約テストも更新。
+- plugin／実機依存: SDK、プラグイン、オーディオ／MIDI機器がない場合のdegradeテストを必須とし、実機未確認はPRに明記する。実機結果を自動テスト成功と混同しない。
+- 性能変更: debug/release、サンプルレート、buffer size、track数など測定条件とbefore/afterを記録する。偶発的な単発値だけで結論を出さない。
+
+テストを実行できない場合は、未実行のコマンドと理由をPRへ明記します。「通るはず」を成功扱いにしません。ignoredテストは、その前提（実機、live service、release計測など）を満たしたときだけ明示的に実行します。
+
+## 実装・レビューの基準
+
+- Rustは`rustfmt`準拠、Clippy warning 0。公開APIには意味のあるdoc commentを付ける。
+- TypeScriptはstrict設定を維持し、`any`や型アサーションでIPC契約を迂回しない。
+- UIはエンジン状態の投影として扱う。楽観更新を行う場合も、commit失敗、event loss、resyncを処理する。
+- Command追加時は、型、validation、apply、diff、permission、Undo、capability、serialization、Tool API schema、UI配線の影響を確認する。
+- schema変更時は`schema_version`、migration、旧データ読み込み、save/load roundtripを同時に扱う。
+- エラーは構造化し、秘密情報、内部パス、外部サービスの本文をそのままUIやログへ出さない。
+- 新規依存は責務、ライセンス、RT／バイナリサイズ／platformへの影響を説明する。既存機能で足りる依存は追加しない。
+- テストを通すためだけの広い`allow`、条件分岐による無効化、閾値の根拠なき緩和はしない。
+
+## Git、コミット、PR
+
+### ブランチとコミット
+
+- 通常は最新の`main`から短命ブランチを作り、直接`main`へpushしない。
+- コミットはレビュー可能な論理単位に分ける。コード変更とそのテストは同じコミットに含めてよいが、無関係な整形や生成物を混ぜない。
+- 既存履歴に合わせ、`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`を先頭に付ける。必要なら`fix(engine): ...`のようにscopeを加える。
+- 件名は命令形で変更結果を簡潔に表す。本文には「なぜ」、設計上の判断、互換性や移行上の注意を書く。
+- rebase、force-push、履歴書き換えは共同作業者への影響を確認してから行う。他人の変更を無断で巻き戻さない。
+
+### PRタイトル
+
+コミットと同じ形式を推奨します。
+
+```text
+fix(dsp): keep stereo processing compatible with current Clippy
+feat(desktop): add automation lane editing
+docs: add contributor test workflow
+```
+
+### PR本文
+
+最低限、次の内容を記載してください。
+
+```markdown
+## Summary
+- 何を、なぜ変更したか
+
+## Design / Risk
+- Command、RT、schema、権限、互換性への影響
+- 採用しなかった案や既知の制約（該当時）
+
+## Test plan
+- [x] 実行したコマンドと結果
+- [ ] 未実行の実機／手動確認と理由
+
+## UI / Performance
+- UI変更の画像・動画、または「該当なし」
+- 性能変更の測定条件とbefore/after、または「該当なし」
+
+## Documentation / Migration
+- 更新した文書、schema migration、利用者の作業、または「該当なし」
+```
+
+レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、レビュー依頼前にCI、説明、スクリーンショット、migration情報を揃えます。
+
+## 完了条件
+
+- 要求された振る舞いが実装され、回帰テストがある。
+- 対象範囲のテストとCI相当チェックが成功している。
+- GitHub Actionsが成功している。
+- 設計、利用手順、migrationが必要なら文書も更新されている。
+- `git diff`と`git status`を確認し、秘密情報、生成物、無関係な変更がない。
+- PRが変更理由、リスク、検証結果、未確認事項を第三者に説明できる。
