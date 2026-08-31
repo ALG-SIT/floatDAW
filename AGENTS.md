@@ -63,12 +63,14 @@ npm run build
 npm test
 cd ../..
 
+python3 -m venv training_venv  # 初回のみ
+training_venv/bin/pip install -r training/requirements.txt
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-GitHub ActionsはLinuxの最新stable Rustで実行されます。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
+GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。`cargo test --workspace`にはONNX fixtureを生成するテストがあるため、`training/requirements.txt`の導入も必須です。ローカルで成功しても、新しいClippy lintやOS条件分岐でCIだけ失敗することがあります。push後は必ずActionsの結果と失敗ログを確認してください。warningはCIではエラーです。
 
 ### 変更範囲別の追加チェック
 

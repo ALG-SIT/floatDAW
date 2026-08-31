@@ -44,7 +44,7 @@ AI Partner / MCP ─────── Tool API ─────────┤
   - macOS: Xcode Command Line Tools
   - Linux: WebKitGTK 4.1、ALSA、OpenSSL、AppIndicator、librsvg、xdotool開発パッケージ
   - Windows: Microsoft C++ Build ToolsとWebView2
-- Python訓練コードを変更・実行する場合はPython 3.12を推奨
+- Python 3.12（workspace全テスト内のONNX fixture生成で使用）
 
 Ubuntu系のCIと同じシステム依存は次のコマンドで導入できます。
 
@@ -61,6 +61,8 @@ sudo apt-get install -y \
 git clone https://github.com/maluyuu/floatAIDAW.git
 cd floatAIDAW
 rustup component add clippy rustfmt
+python3 -m venv training_venv
+training_venv/bin/pip install -r training/requirements.txt
 
 cd apps/desktop
 npm ci
@@ -82,6 +84,7 @@ npm run build
 npm test
 cd ../..
 
+training_venv/bin/pip install -r training/requirements.txt
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
