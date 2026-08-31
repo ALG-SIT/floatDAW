@@ -1137,7 +1137,7 @@ impl StereoProcessor for PolySynth {
     }
 
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -1276,7 +1276,7 @@ impl StereoProcessor for ThreeBandEq {
         let low_gain = db_to_linear(self.low_gain_db);
         let mid_gain = db_to_linear(self.mid_gain_db);
         let high_gain = db_to_linear(self.high_gain_db);
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let input = *sample;
                 let low = self.low[channel].process(input);
@@ -1356,7 +1356,7 @@ impl StereoProcessor for Compressor {
         let attack = time_coefficient(self.sample_rate, self.attack_ms);
         let release = time_coefficient(self.sample_rate, self.release_ms);
         let makeup = db_to_linear(self.makeup_gain_db);
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let detector = f64::from(frame[0].abs().max(frame[1].abs()));
             let coefficient = if detector > self.envelope {
                 attack
@@ -1640,7 +1640,7 @@ impl StereoProcessor for StereoDelay {
         StereoDelay::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -1844,7 +1844,7 @@ impl StereoProcessor for Reverb {
         Reverb::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -1993,7 +1993,7 @@ impl StereoProcessor for Limiter {
         Limiter::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -2115,7 +2115,7 @@ impl StereoProcessor for Saturator {
         Saturator::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -2259,7 +2259,7 @@ impl StereoProcessor for Chorus {
         Chorus::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
@@ -2399,7 +2399,7 @@ impl StereoProcessor for NoiseGate {
         NoiseGate::parameter(self, id)
     }
     fn process_stereo(&mut self, samples: &mut [f32]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (left, right) = frame.split_at_mut(1);
             self.process_frame(&mut left[0], &mut right[0]);
         }
