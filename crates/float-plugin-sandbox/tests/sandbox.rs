@@ -102,6 +102,28 @@ fn cross_process_shared_memory_gain_returns_fixed_latency_output() {
 }
 
 #[test]
+fn offline_processing_does_not_skip_a_block_when_host_outpaces_child() {
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 0,
+        value: 0.25,
+    }));
+
+    assert!(chain.begin_block(2));
+    assert!(chain.set_input_frame(0, 1.0, -1.0));
+    assert!(chain.set_input_frame(1, 0.5, -0.5));
+    assert!(!chain.process_block_offline(2));
+
+    assert!(chain.begin_block(2));
+    assert!(chain.set_input_frame(0, 0.125, -0.125));
+    assert!(chain.set_input_frame(1, 0.25, -0.25));
+    assert!(chain.process_block_offline(2));
+    assert_eq!(chain.output_frame(0), Some((0.25, -0.25)));
+    assert_eq!(chain.output_frame(1), Some((0.125, -0.125)));
+}
+
+#[test]
 fn au_child_instantiates_and_renders_when_system_effect_exists() {
     let descriptors = float_au::scan_effects().unwrap();
     let Some((chain, _descriptor)) = descriptors.into_iter().find_map(|descriptor| {

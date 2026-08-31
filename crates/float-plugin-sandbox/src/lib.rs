@@ -985,6 +985,14 @@ impl SandboxGainChain {
         }
         let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
 
+        // The child consumes the latest published sequence. Offline rendering can
+        // run faster than the child and must not publish a newer block until the
+        // preceding one has been consumed, or that preceding block could be skipped.
+        if !self.wait_for_output_offline(sequence.saturating_sub(1)) {
+            self.copy_input_to_output(frames);
+            return false;
+        }
+
         let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
         self.transport
             .param_event_count(next_block)
@@ -1004,17 +1012,27 @@ impl SandboxGainChain {
             return false;
         }
 
-        let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
-        while self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            if self.health() != PluginHealth::Available || Instant::now() >= deadline {
-                self.copy_input_to_output(frames);
-                return false;
-            }
-            std::thread::yield_now();
+        if !self.wait_for_output_offline(expected) {
+            self.copy_input_to_output(frames);
+            return false;
         }
         self.transport
             .read_output(expected, frames, &self.output_block);
         self.output_sequence.store(expected, Ordering::Release);
+        true
+    }
+
+    fn wait_for_output_offline(&self, expected: u64) -> bool {
+        if expected == 0 {
+            return true;
+        }
+        let deadline = Instant::now() + SANDBOX_HEARTBEAT_DEADLINE;
+        while self.transport.output_sequence().load(Ordering::Acquire) < expected {
+            if self.health() != PluginHealth::Available || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
         true
     }
 
