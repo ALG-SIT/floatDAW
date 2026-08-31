@@ -52,6 +52,13 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 5. 振る舞い、schema、権限境界、運用手順が変わる場合はREADME、ADR、関連文書を同じPRで更新する。
 6. 生成物やローカル状態（`target/`、`node_modules/`、`dist/`、`tmp/`、`artifacts/`、`.floatdaw/`、プロジェクト実データ）をコミットしない。
 
+## worktreeと依存関係
+
+- Git worktreeは隔離された作業ディレクトリとして扱う。`node_modules/`、Rustの`target/`、Python venv、生成物はworktree間で共有・流用した前提にしない。
+- 新しいworktreeでは、ロックファイルに従い`apps/desktop`で`npm ci`を実行する。フロントエンドのパッケージマネージャはnpmに固定し、pnpm、yarn、Bunなどによるlockfileや依存状態の混在を持ち込まない。
+- 並行するworktreeで開発サーバーを起動する場合、Viteの標準ポート`1420`を共有しない。`npm run dev -- --port <未使用ポート>`のようにworktreeごとに明示的なポートを割り当て、起動済みサーバーを確認してから使う。
+- Tauri E2Eの実行前後には、対象worktreeの残留プロセスと`dist/`、`target/`などの生成物を確認する。別worktreeのプロセスや成果物をテスト成功の根拠にしない。
+
 ## テスト手順
 
 ### CI相当の必須チェック
@@ -87,6 +94,8 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 - Python／ONNX: 専用venvへ`training/requirements.txt`を導入し、`python -m pytest training`を実行。I/O名、shape、dtype、特徴量順を変更する場合はRust側workerとの契約テストも更新。
 - plugin／実機依存: SDK、プラグイン、オーディオ／MIDI機器がない場合のdegradeテストを必須とし、実機未確認はPRに明記する。実機結果を自動テスト成功と混同しない。
 - 性能変更: debug/release、サンプルレート、buffer size、track数など測定条件とbefore/afterを記録する。偶発的な単発値だけで結論を出さない。
+
+各機能、修正、リファクタリングの完了時に、変更範囲に対応する上記の品質ゲートを実行する。複数タスクを進める場合も、最後にまとめて実行するのではなく、タスクごとに結果を記録して回帰箇所を特定できるようにする。`apps/desktop/src-tauri`またはRust crateを変更した場合は、少なくとも対象crateの`cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、対象テストを実行する。`apps/desktop/src`のみの変更では、少なくとも`npm run build`と`npm test`を実行する。完了前には、変更内容に応じてCI相当の必須チェックも実行する。
 
 テストを実行できない場合は、未実行のコマンドと理由をPRへ明記します。「通るはず」を成功扱いにしません。ignoredテストは、その前提（実機、live service、release計測など）を満たしたときだけ明示的に実行します。
 
