@@ -1362,6 +1362,7 @@ dependencies = [
 name = "float-desktop"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "float-core",
  "float-engine",
  "float-media",
@@ -1386,6 +1387,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "uuid",

@@ -55,3 +55,30 @@ jobs:
         with:
           components: miri, rust-src
       - run: cargo miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
+
+  agent-acceptance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libasound2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build -p float-desktop -p float-tools --bins
+      - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
+      - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
+      - name: Upload agent acceptance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-acceptance
+          path: |
+            ${{ runner.temp }}/float-agent-accept/capture.wav
+            ${{ runner.temp }}/float-agent-accept/analyze.json

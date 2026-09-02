@@ -3775,3 +3775,61 @@ fn test_reorder_track_rendering_invariance() {
     // 音声出力が完全に一致することを確認
     assert_eq!(output1, output2);
 }
+
+#[test]
+fn output_tap_capture_is_bit_exact_and_rt_callback_does_not_allocate() {
+    let media = media_id(58_000);
+    let source: Vec<f32> = (0..2_048).map(|i| ((i % 64) as f32 / 64.0) - 0.5).collect();
+    let track = Track::from_parts(
+        track_id(58_000),
+        TrackKind::Audio,
+        "tap source",
+        vec![audio_clip(58_000, media, 0, 0, source.len() as i64)],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let playback = media_map(&[(media, 1, &source)]);
+    let mut service = build_service(project, playback);
+    let tap = service.output_tap();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav_path = dir.path().join("tap.wav");
+    let session = tap.start_capture(&wav_path, SAMPLE_RATE).unwrap();
+    assert!(tap.is_enabled());
+
+    let mut expected = Vec::new();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc::reset_violation_count();
+    for _ in 0..8 {
+        assert_no_alloc::assert_no_alloc(|| rt.process(&mut output));
+        expected.extend_from_slice(&output);
+        thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    let report = session.stop().unwrap();
+    assert!(!tap.is_enabled());
+    assert_eq!(report.dropped_samples, 0);
+    assert_eq!(report.frames, expected.len() as u64 / 2);
+    assert_eq!(report.non_finite, 0);
+    assert!(report.peak > 0.0);
+
+    let mut reader = hound::WavReader::open(&wav_path).unwrap();
+    assert_eq!(reader.spec().channels, 2);
+    assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
+    let captured: Vec<f32> = reader.samples::<f32>().map(Result::unwrap).collect();
+    assert_eq!(
+        captured, expected,
+        "capture must be a bit-exact copy of the RT output"
+    );
+
+    // Disabled again: further callbacks must not touch the ring.
+    let captured_before = tap.captured_samples();
+    rt.process(&mut output);
+    assert_eq!(tap.captured_samples(), captured_before);
+    drop(rt);
+    service.shutdown().unwrap();
+}

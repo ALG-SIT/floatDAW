@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod capture;
 mod event;
 mod graph;
+mod injection;
 mod metering;
 mod recording;
 mod runtime;
@@ -15,9 +17,11 @@ mod transport;
 mod worker_pool;
 
 pub use backend::*;
+pub use capture::*;
 pub use event::*;
 pub use float_plugin_sandbox::PluginHealth;
 pub use graph::*;
+pub use injection::*;
 pub use metering::*;
 pub use recording::*;
 pub use runtime::*;

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+BIN_DIR="target/debug"
+WORK_DIR=""
+KEEP=0
+
+while (($#)); do
+  case "$1" in
+    --bin-dir) BIN_DIR=${2:?--bin-dir requires DIR}; shift 2 ;;
+    --work) WORK_DIR=${2:?--work requires DIR}; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    *) echo "agent_accept.sh: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$BIN_DIR" in
+  /*) ;;
+  *) BIN_DIR="$ROOT_DIR/$BIN_DIR" ;;
+esac
+if [[ -z "$WORK_DIR" ]]; then
+  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/float-agent-accept.XXXXXX")
+  CREATED_WORK=1
+else
+  mkdir -p "$WORK_DIR"
+  CREATED_WORK=0
+fi
+
+PROJECT="$WORK_DIR/project"
+CONFIG="$WORK_DIR/config"
+INPUT="$WORK_DIR/input.wav"
+CAPTURE="$WORK_DIR/capture.wav"
+CAPTURE_JSON="$WORK_DIR/capture.json"
+ANALYZE_JSON="$WORK_DIR/analyze.json"
+DISCOVERY="$PROJECT/.floatdaw/automation.json"
+FLOATCTL="$BIN_DIR/floatctl"
+AUDIO_LAB="$BIN_DIR/float-audio-lab"
+LAUNCHED=0
+
+fail() { echo "agent_accept.sh: $*" >&2; exit 1; }
+cleanup() {
+  if ((LAUNCHED)); then
+    FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null 2>&1 || true
+    if [[ -f "$DISCOVERY" ]]; then
+      PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DISCOVERY" | head -n 1)
+      [[ -n "${PID:-}" ]] && kill "$PID" 2>/dev/null || true
+    fi
+  fi
+  if ((CREATED_WORK)) && ((KEEP == 0)); then
+    rm -rf "$WORK_DIR"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+[[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (build float-desktop first)"
+[[ -x "$AUDIO_LAB" ]] || fail "missing $AUDIO_LAB (build float-tools first)"
+
+cd "$ROOT_DIR"
+"$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 2 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
+LAUNCH_JSON=$(FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" launch --project "$PROJECT" --new-project --no-audio --http-port 0)
+LAUNCHED=1
+mkdir -p "$CONFIG"
+for _ in {1..50}; do [[ -f "$DISCOVERY" ]] && break; sleep 0.1; done
+[[ -f "$DISCOVERY" ]] || fail "headless runtime did not publish discovery"
+TOKEN=$(sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$LAUNCH_JSON" | head -n 1)
+HTTP_URL=$(sed -n 's/.*"http_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$LAUNCH_JSON" | head -n 1)
+[[ -n "$TOKEN" && -n "$HTTP_URL" ]] || fail "launch discovery lacks token/http_url: $LAUNCH_JSON"
+
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" add-track "Acceptance track" >/dev/null
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" import_media_new_track \
+  "{\"path\":\"$INPUT\",\"start_sample\":0,\"job_id\":\"agent-accept\"}" >/dev/null
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" wait_revision \
+  '{"min_revision":2,"timeout_ms":10000}' >/dev/null
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" seek 0 >/dev/null
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" play >/dev/null
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" capture "$CAPTURE" --seconds 1 >"$CAPTURE_JSON"
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" stop >/dev/null
+"$AUDIO_LAB" analyze --wav "$CAPTURE" --kind full --report-json "$ANALYZE_JSON" >/dev/null
+
+number() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([-+0-9.eE]*\).*/\1/p" "$2" | head -n 1; }
+[[ "$(number dropped_samples "$CAPTURE_JSON")" == 0 ]] || fail "dropped_samples is not zero"
+[[ "$(number non_finite "$CAPTURE_JSON")" == 0 ]] || fail "non_finite is not zero"
+PEAK=$(number peak "$CAPTURE_JSON")
+FRAMES=$(number frames "$CAPTURE_JSON")
+DISCONT=$(number discontinuities "$ANALYZE_JSON")
+awk -v v="$PEAK" 'BEGIN { exit !(v >= 0.45 && v <= 0.55) }' || fail "peak is outside 0.45..0.55: $PEAK"
+awk -v v="$FRAMES" 'BEGIN { exit !(v >= 40000) }' || fail "frames is below 40000: $FRAMES"
+[[ "$DISCONT" == 0 ]] || fail "discontinuities is not zero: $DISCONT"
+
+QUERY=$(curl --fail --silent --show-error -X POST \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data '{}' "$HTTP_URL/invoke/query_state")
+grep -q '"result"' <<<"$QUERY" || fail "HTTP query_state response lacks result"
+
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null
+LAUNCHED=0
+for _ in {1..50}; do
+  [[ ! -f "$DISCOVERY" ]] && break
+  sleep 0.1
+done
+[[ ! -f "$DISCOVERY" ]] || fail "automation discovery file remains after shutdown"
+echo "agent acceptance passed: peak=$PEAK frames=$FRAMES discontinuities=$DISCONT work=$WORK_DIR"
