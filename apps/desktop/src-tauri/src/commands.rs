@@ -633,7 +633,7 @@ pub async fn stop_recording(
 /// Injects MIDI messages into an active automation recording.
 #[tauri::command]
 pub async fn inject_midi(
-    state: State<'_, crate::DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     events: Vec<float_engine::InjectedMidiEvent>,
 ) -> Result<usize, String> {
     state.facade.inject_midi(events).map_err(error_string)
@@ -1110,7 +1110,7 @@ pub async fn cancel_ai_request(
 #[tauri::command]
 pub async fn chat_ai(
     app: tauri::AppHandle,
-    state: State<'_, crate::DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
     registry: State<'_, crate::ai_provider::AiRequestRegistry>,
@@ -1211,7 +1211,7 @@ pub struct McpEndpointInfo {
 /// Tauri command to retrieve the bound loopback HTTP endpoint for external MCP.
 #[tauri::command]
 pub async fn mcp_endpoint_info(
-    state: State<'_, crate::DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<McpEndpointInfo, String> {
     let http = state.http.lock().map_err(|e| e.to_string())?;
     let address = http.as_ref().and_then(|h| h.address());

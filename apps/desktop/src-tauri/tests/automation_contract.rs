@@ -54,3 +54,20 @@ fn every_tauri_command_is_registered_for_automation() {
         "Automation mirror methods absent from Tauri: {stale:?}"
     );
 }
+
+#[test]
+fn commands_state_parameters_use_arc_desktop_runtime() {
+    let source = include_str!("../src/commands.rs");
+    for (line_num, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        assert!(
+            !trimmed.contains("State<'_, DesktopRuntime>")
+                && !trimmed.contains("State<'_, crate::DesktopRuntime>"),
+            "Line {}: DesktopRuntime state must be wrapped in Arc<DesktopRuntime> to match managed state type",
+            line_num + 1
+        );
+    }
+}
