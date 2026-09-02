@@ -74,6 +74,17 @@ pub enum AudioHostMessage {
     },
 }
 
+/// How the audio host drives the RT processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AudioMode {
+    /// Open the configured (or default) CPAL output device.
+    #[default]
+    Device,
+    /// No device: pace a `NullBackend` in real time so transport, meters, and the output
+    /// tap behave exactly as with a device. Used by `--headless --no-audio` and CI.
+    Null,
+}
+
 pub struct AudioHost {
     sender: mpsc::Sender<AudioHostMessage>,
     thread: Option<JoinHandle<()>>,
@@ -87,6 +98,7 @@ struct AudioHostControl {
 impl AudioHost {
     pub fn start(
         rt: RtProcessor,
+        mode: AudioMode,
         device_id: Option<String>,
         sample_rate: u32,
         buffer_size: u32,
@@ -96,8 +108,8 @@ impl AudioHost {
         let (sender, receiver) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("float-audio-host".to_owned())
-            .spawn(move || {
-                run_audio_host(
+            .spawn(move || match mode {
+                AudioMode::Device => run_audio_host(
                     rt,
                     device_id,
                     sample_rate,
@@ -105,7 +117,10 @@ impl AudioHost {
                     receiver,
                     status,
                     service,
-                )
+                ),
+                AudioMode::Null => {
+                    run_null_audio_host(rt, sample_rate, buffer_size, receiver, status, service)
+                }
             })
             .ok();
         Self { sender, thread }
@@ -284,6 +299,106 @@ fn run_audio_host(
                 let _ = stream.stop();
                 break;
             }
+        }
+    }
+}
+
+/// Real-time-paced null backend: one block per `buffer_size / sample_rate` seconds.
+///
+/// Reconfiguration only changes the pacing parameters; there is no device to reopen.
+fn run_null_audio_host(
+    mut rt: RtProcessor,
+    initial_sample_rate: u32,
+    initial_buffer_size: u32,
+    receiver: mpsc::Receiver<AudioHostMessage>,
+    status: Arc<Mutex<BackendStatusView>>,
+    service: Arc<EngineServiceThread>,
+) {
+    let mut sample_rate = initial_sample_rate.max(1);
+    let mut buffer_size = initial_buffer_size.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
+    let mut block = vec![0.0_f32; buffer_size as usize * STEREO];
+    let mut project_sr = sample_rate;
+    let apply_status = |sample_rate: u32, buffer_size: u32| {
+        set_sr_mode_and_actual(
+            &status,
+            "running",
+            format!("Null backend paced at {sample_rate} Hz / {buffer_size} frames (no device)"),
+            SrModeView {
+                is_resampled: false,
+                device_sr: sample_rate,
+                project_sr: sample_rate,
+            },
+            Some(sample_rate),
+            Some(buffer_size),
+        );
+    };
+    apply_status(sample_rate, buffer_size);
+    let mut deadline = std::time::Instant::now();
+    loop {
+        let budget = Duration::from_secs_f64(f64::from(buffer_size) / f64::from(sample_rate));
+        match receiver.try_recv() {
+            Ok(AudioHostMessage::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(AudioHostMessage::Reconfigure {
+                sample_rate: next_sr,
+                buffer_size: next_buffer,
+                response,
+                ..
+            }) => {
+                // Mirror the device path: reconfiguration is never audible mid-playback.
+                service.transport().stop();
+                let next_sr = next_sr.max(1);
+                if next_sr != project_sr {
+                    match service.update_sample_rate(next_sr) {
+                        Ok(_) => project_sr = next_sr,
+                        Err(error) => {
+                            let _ =
+                                response.send(Err(format!("Graph recompilation failed: {error}")));
+                            continue;
+                        }
+                    }
+                }
+                sample_rate = next_sr;
+                buffer_size = next_buffer.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
+                block.resize(buffer_size as usize * STEREO, 0.0);
+                apply_status(sample_rate, buffer_size);
+                let _ = response.send(Ok(()));
+                deadline = std::time::Instant::now();
+                continue;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let started = std::time::Instant::now();
+        rt.process(&mut block);
+        let elapsed = started.elapsed();
+        if elapsed > budget {
+            record_event(
+                &status,
+                BackendEvent::StreamError {
+                    kind: float_engine::AudioErrorKind::Xrun,
+                    message: format!(
+                        "null backend block overran its budget: {elapsed:?} > {budget:?}"
+                    ),
+                },
+            );
+        }
+        deadline += budget;
+        let now = std::time::Instant::now();
+        if now < deadline {
+            std::thread::sleep(deadline - now);
+        } else if now - deadline > budget * 4 {
+            // A device would have underrun here rather than replaying the missed blocks.
+            // Resynchronize (dropping the backlog) and record it as an xrun so agents see it.
+            record_event(
+                &status,
+                BackendEvent::StreamError {
+                    kind: float_engine::AudioErrorKind::Xrun,
+                    message: format!(
+                        "null backend fell {:?} behind real time; resynchronized",
+                        now - deadline
+                    ),
+                },
+            );
+            deadline = now;
         }
     }
 }

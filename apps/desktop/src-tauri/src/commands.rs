@@ -4,6 +4,7 @@ use float_tools::{
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
 };
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -33,7 +34,7 @@ pub struct ApprovedHttpGrant {
 pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
-        if app.try_state::<DesktopRuntime>().is_some() {
+        if app.try_state::<Arc<DesktopRuntime>>().is_some() {
             return Ok(());
         }
         // A synchronous command runs on Tauri's main thread. Yielding here is
@@ -46,7 +47,7 @@ pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn approve_http_grant(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     label: String,
 ) -> Result<ApprovedHttpGrant, String> {
     let (grant, token) = state.http_auth.issue_named_connection_token(label);
@@ -54,13 +55,15 @@ pub async fn approve_http_grant(
 }
 
 #[tauri::command]
-pub async fn list_http_grants(state: State<'_, DesktopRuntime>) -> Result<Vec<HttpGrant>, String> {
+pub async fn list_http_grants(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<Vec<HttpGrant>, String> {
     Ok(state.http_auth.grants())
 }
 
 #[tauri::command]
 pub async fn revoke_http_grant(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     grant_id: String,
 ) -> Result<bool, String> {
     Ok(state.http_auth.revoke_grant(&grant_id))
@@ -68,7 +71,7 @@ pub async fn revoke_http_grant(
 
 #[tauri::command]
 pub async fn apply_batch(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
     source: Option<ActionSource>,
     action_id: Option<String>,
@@ -87,7 +90,7 @@ pub async fn apply_batch(
 
 #[tauri::command]
 pub async fn apply_internal_arrangement_batch(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<CommitView, String> {
     state
@@ -99,7 +102,7 @@ pub async fn apply_internal_arrangement_batch(
 /// Updates only the active graph's track target atomics.
 #[tauri::command]
 pub async fn preview_track_param(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     track: TrackId,
     value: TrackParam,
 ) -> Result<(), String> {
@@ -114,12 +117,14 @@ pub async fn preview_track_param(
 }
 
 #[tauri::command]
-pub async fn query_state(state: State<'_, DesktopRuntime>) -> Result<DesktopStateView, String> {
+pub async fn query_state(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<DesktopStateView, String> {
     state.facade.query_state().map_err(error_string)
 }
 
 #[tauri::command]
-pub async fn reinstantiate_plugins(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
+pub async fn reinstantiate_plugins(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
     state.facade.reinstantiate_plugins().map_err(error_string)
 }
 
@@ -134,7 +139,7 @@ pub async fn subscribe_events() -> SubscriptionView {
 #[tauri::command]
 pub async fn import_media(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<CommitView>, String> {
     let selected = app
         .dialog()
@@ -169,7 +174,7 @@ pub async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, St
 #[tauri::command]
 pub async fn import_media_to_track(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     path: String,
     track_id: TrackId,
     start_sample: i64,
@@ -178,14 +183,14 @@ pub async fn import_media_to_track(
     let path = std::path::PathBuf::from(path);
     state
         .facade
-        .import_media_to_track(app, &path, track_id, start_sample, job_id)
+        .import_media_to_track(state.sink_with(app), &path, track_id, start_sample, job_id)
         .map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn import_media_new_track(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     path: String,
     start_sample: i64,
     job_id: String,
@@ -193,19 +198,22 @@ pub async fn import_media_new_track(
     let path = std::path::PathBuf::from(path);
     state
         .facade
-        .import_media_new_track(app, &path, start_sample, job_id)
+        .import_media_new_track(state.sink_with(app), &path, start_sample, job_id)
         .map_err(error_string)
 }
 
 #[tauri::command]
-pub async fn cancel_import(state: State<'_, DesktopRuntime>, job_id: String) -> Result<(), String> {
+pub async fn cancel_import(
+    state: State<'_, Arc<DesktopRuntime>>,
+    job_id: String,
+) -> Result<(), String> {
     state.facade.cancel_import(&job_id);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn create_midi_clip(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     track_id: TrackId,
     clip_id: ClipId,
     start_sample: i64,
@@ -218,14 +226,14 @@ pub async fn create_midi_clip(
 }
 
 #[tauri::command]
-pub async fn save_project(state: State<'_, DesktopRuntime>) -> Result<u64, String> {
+pub async fn save_project(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
     state.facade.save_project().map_err(error_string)
 }
 
 /// v3 §10.2 Phase 1: applies one non-relink missing-file resolver decision.
 #[tauri::command]
 pub async fn resolve_missing_media(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
     action: MediaResolutionAction,
 ) -> Result<CommitView, String> {
@@ -239,7 +247,7 @@ pub async fn resolve_missing_media(
 #[tauri::command]
 pub async fn relink_missing_media(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
 ) -> Result<Option<CommitView>, String> {
     let selected = app
@@ -261,7 +269,7 @@ pub async fn relink_missing_media(
 /// Returns waveform peak data as a binary `ArrayBuffer` (`bins × 8` bytes: min_f32_LE + max_f32_LE).
 #[tauri::command]
 pub async fn query_peaks(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
     channel: u16,
     start_frame: u64,
@@ -277,7 +285,7 @@ pub async fn query_peaks(
 
 #[tauri::command]
 pub async fn query_peaks_with_coverage(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
     channel: u16,
     start_frame: u64,
@@ -292,21 +300,21 @@ pub async fn query_peaks_with_coverage(
 
 #[tauri::command]
 pub async fn query_track_meters(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::TrackMeterView>, String> {
     state.facade.query_track_meters().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn query_master_meter(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterMeterView, String> {
     state.facade.query_master_meter().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn query_gain_reduction_meters(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::GainReductionView>, String> {
     state
         .facade
@@ -316,14 +324,14 @@ pub async fn query_gain_reduction_meters(
 
 #[tauri::command]
 pub async fn query_master_spectrum(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterSpectrumView, String> {
     state.facade.query_master_spectrum().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn transport_control(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     action: TransportAction,
 ) -> Result<TransportStateView, String> {
     let started = std::time::Instant::now();
@@ -338,20 +346,20 @@ pub async fn transport_control(
 }
 
 #[tauri::command]
-pub async fn list_drafts(state: State<'_, DesktopRuntime>) -> Result<Vec<DraftView>, String> {
+pub async fn list_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<Vec<DraftView>, String> {
     state.facade.list_drafts().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn list_action_registry(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<float_core::ActionDefinition>, String> {
     Ok(state.facade.action_registry())
 }
 
 #[tauri::command]
 pub async fn edit_draft_plan(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
     enabled_command_indices: Vec<usize>,
     strength: f32,
@@ -364,7 +372,7 @@ pub async fn edit_draft_plan(
 
 #[tauri::command]
 pub async fn propose_ai_batch(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<ProposalResult, String> {
     state.facade.propose_ai_batch(batch).map_err(error_string)
@@ -372,7 +380,7 @@ pub async fn propose_ai_batch(
 
 #[tauri::command]
 pub async fn retry_draft(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<ProposalResult, String> {
     state.facade.retry_draft(draft_id).map_err(error_string)
@@ -380,7 +388,7 @@ pub async fn retry_draft(
 
 #[tauri::command]
 pub async fn cancel_draft(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
     state.facade.cancel_draft(draft_id).map_err(error_string)
@@ -388,14 +396,14 @@ pub async fn cancel_draft(
 
 #[tauri::command]
 pub async fn semantic_summary(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopSemanticSummary, String> {
     state.facade.semantic_summary().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn render_preview(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     range: SampleRange,
 ) -> Result<PreviewResult, String> {
     state.facade.render_preview(range).map_err(error_string)
@@ -403,7 +411,7 @@ pub async fn render_preview(
 
 #[tauri::command]
 pub async fn compare_preview(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
     range: SampleRange,
 ) -> Result<ComparePreviewResult, String> {
@@ -414,13 +422,13 @@ pub async fn compare_preview(
 }
 
 #[tauri::command]
-pub async fn clean_drafts(state: State<'_, DesktopRuntime>) -> Result<usize, String> {
+pub async fn clean_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<usize, String> {
     state.facade.clean_drafts().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn refine_draft(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     parent_draft_id: Uuid,
     routing: float_core::RefineRouting,
     batch_delta: Batch,
@@ -434,7 +442,7 @@ pub async fn refine_draft(
 
 #[tauri::command]
 pub async fn get_parameter_metadata(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<ParameterMetadata>, String> {
     state.facade.parameter_metadata().map_err(error_string)
 }
@@ -442,7 +450,7 @@ pub async fn get_parameter_metadata(
 #[tauri::command]
 pub async fn adopt_draft(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<Option<CommitView>, String> {
     let destructive = state
@@ -467,7 +475,7 @@ pub async fn adopt_draft(
 
 #[tauri::command]
 pub async fn reject_draft(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
     state.facade.reject_draft(draft_id).map_err(error_string)
@@ -476,7 +484,7 @@ pub async fn reject_draft(
 #[tauri::command]
 pub async fn undo(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<HistoryMoveView>, String> {
     match state.facade.undo(false) {
         Ok(result) => Ok(Some(result)),
@@ -497,7 +505,7 @@ pub async fn undo(
 #[tauri::command]
 pub async fn redo(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<HistoryMoveView>, String> {
     match state.facade.redo(false) {
         Ok(result) => Ok(Some(result)),
@@ -517,7 +525,7 @@ pub async fn redo(
 
 #[tauri::command]
 pub async fn confirm_destructive(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
     source: Option<ActionSource>,
     action_id: Option<String>,
@@ -555,7 +563,7 @@ fn error_string(error: impl std::fmt::Display) -> String {
 
 #[tauri::command]
 pub async fn set_metronome(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     enabled: bool,
     volume: f32,
 ) -> Result<(), String> {
@@ -568,15 +576,18 @@ pub async fn set_metronome(
 #[tauri::command]
 pub async fn export_audio(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     config: float_engine::ExportConfig,
 ) -> Result<(), String> {
-    state.facade.export_audio(app, config).map_err(error_string)
+    state
+        .facade
+        .export_audio(state.sink_with(app), config)
+        .map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn consolidate_clips(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     clip_ids: Vec<ClipId>,
 ) -> Result<CommitView, String> {
     state
@@ -587,14 +598,14 @@ pub async fn consolidate_clips(
 
 #[tauri::command]
 pub async fn recording_inputs(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<float_engine::InputDeviceInfo>, String> {
     state.facade.recording_inputs().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn arm_recording(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     track: Option<float_core::TrackId>,
     input_source: Option<String>,
     count_in_bars: u8,
@@ -607,16 +618,25 @@ pub async fn arm_recording(
 
 #[tauri::command]
 pub async fn start_recording(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
     state.facade.start_recording().map_err(error_string)
 }
 
 #[tauri::command]
 pub async fn stop_recording(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
     state.facade.stop_recording().map_err(error_string)
+}
+
+/// Injects MIDI messages into an active automation recording.
+#[tauri::command]
+pub async fn inject_midi(
+    state: State<'_, Arc<DesktopRuntime>>,
+    events: Vec<float_engine::InjectedMidiEvent>,
+) -> Result<usize, String> {
+    state.facade.inject_midi(events).map_err(error_string)
 }
 
 pub const fn event_name() -> &'static str {
@@ -635,7 +655,7 @@ pub async fn get_app_settings(
 #[tauri::command]
 pub async fn set_app_settings(
     app: tauri::AppHandle,
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     settings: crate::settings::AppSettings,
     apply_audio: bool,
 ) -> Result<(), String> {
@@ -754,7 +774,7 @@ pub async fn ui_health_enabled() -> bool {
 #[cfg(feature = "e2e")]
 #[tauri::command]
 pub async fn frontend_log(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     lines: Vec<String>,
 ) -> Result<(), String> {
     use std::io::Write;
@@ -781,7 +801,7 @@ pub async fn frontend_log(
 #[cfg(feature = "e2e")]
 #[tauri::command]
 pub async fn report_ui_health(
-    state: State<'_, DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     health: String,
 ) -> Result<(), String> {
     let dir = state.facade.project_dir().join(".floatdaw");
@@ -842,6 +862,7 @@ pub async fn list_ai_models(
 
 #[derive(serde::Serialize)]
 pub struct ChatAiResult {
+    /// Provider response.
     pub response: crate::ai_provider::AiResponse,
     pub draft_id: Option<uuid::Uuid>,
     pub base_revision: Option<u64>,
@@ -1001,7 +1022,7 @@ fn build_ai_context(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn chat_ai_core(
+pub(crate) async fn chat_ai_core(
     facade: &crate::DesktopFacade,
     provider_boundary: &dyn crate::ai_provider::AiProvider,
     raw_secret: Option<String>,
@@ -1089,7 +1110,7 @@ pub async fn cancel_ai_request(
 #[tauri::command]
 pub async fn chat_ai(
     app: tauri::AppHandle,
-    state: State<'_, crate::DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
     registry: State<'_, crate::ai_provider::AiRequestRegistry>,
@@ -1190,7 +1211,7 @@ pub struct McpEndpointInfo {
 /// Tauri command to retrieve the bound loopback HTTP endpoint for external MCP.
 #[tauri::command]
 pub async fn mcp_endpoint_info(
-    state: State<'_, crate::DesktopRuntime>,
+    state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<McpEndpointInfo, String> {
     let http = state.http.lock().map_err(|e| e.to_string())?;
     let address = http.as_ref().and_then(|h| h.address());

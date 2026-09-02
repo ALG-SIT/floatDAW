@@ -53,6 +53,7 @@
     "allow-arm-recording",
     "allow-start-recording",
     "allow-stop-recording",
+    "allow-inject-midi",
     "allow-get-app-settings",
     "allow-set-app-settings",
     "allow-list-loop-library",

@@ -7,8 +7,18 @@
 
 /// AI provider clients and types.
 pub mod ai_provider;
+/// Automation RPC server (headless mode, or the GUI shell with `--automation`).
+pub mod automation;
+/// Shell-independent runtime construction and startup policies.
+pub mod boot;
 mod commands;
+/// Backend event delivery abstraction.
+pub mod events;
 mod facade;
+/// Headless (no window, no Tauri) entry point.
+pub mod headless;
+/// Launch argument parsing.
+pub mod launch;
 mod runtime;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
@@ -21,12 +31,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use float_engine::EngineServiceThread;
-use float_tools::{
-    BridgeServer, DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi,
-    open_project_service_from_plan, plan_project_open,
-};
+use float_tools::{BridgeServer, HttpAuthRegistry};
 use serde::Serialize;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+
+use crate::boot::{BootOptions, BootedRuntime, RecoveryChoice, StartupPrompter, boot_runtime};
+use crate::events::EventSink;
+use crate::launch::LaunchArgs;
 use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
@@ -38,7 +49,7 @@ pub use facade::{
 
 use runtime::AudioHost;
 
-pub use runtime::ResidentHttpServer;
+pub use runtime::{AudioMode, ResidentHttpServer};
 
 #[derive(Default)]
 struct LaunchDocument {
@@ -198,13 +209,45 @@ pub fn execute_handoff<E: HandoffEnv>(
 
 /// Managed lifetime state for the resident engine, audio host, and local MCP bridge.
 pub struct DesktopRuntime {
-    audio: Mutex<Option<AudioHost>>,
-    bridge: Mutex<Option<BridgeServer>>,
-    http: Mutex<Option<ResidentHttpServer>>,
-    facade: DesktopFacade,
-    session: Mutex<Option<float_persist::SessionGuard>>,
-    http_auth: HttpAuthRegistry,
-    _service: Arc<EngineServiceThread>,
+    pub(crate) audio: Mutex<Option<AudioHost>>,
+    pub(crate) bridge: Mutex<Option<BridgeServer>>,
+    pub(crate) http: Mutex<Option<ResidentHttpServer>>,
+    pub(crate) facade: DesktopFacade,
+    pub(crate) session: Mutex<Option<float_persist::SessionGuard>>,
+    pub(crate) http_auth: HttpAuthRegistry,
+    pub(crate) _service: Arc<EngineServiceThread>,
+    /// Automation subscribers to mirror shell-initiated progress events into (when enabled).
+    pub(crate) mirror_sink: Mutex<Option<Arc<dyn crate::events::DynEventSink>>>,
+}
+
+impl DesktopRuntime {
+    /// Installs a secondary sink that every shell-initiated progress event is mirrored to.
+    pub fn set_mirror_sink(&self, sink: Arc<dyn crate::events::DynEventSink>) {
+        if let Ok(mut slot) = self.mirror_sink.lock() {
+            *slot = Some(sink);
+        }
+    }
+
+    /// Wraps a shell sink so progress events also reach automation subscribers.
+    pub fn sink_with<S: EventSink>(&self, primary: S) -> crate::events::FanOutSink<S> {
+        let secondary = self.mirror_sink.lock().ok().and_then(|slot| slot.clone());
+        crate::events::FanOutSink::new(primary, secondary)
+    }
+
+    /// Returns the facade every shell (Tauri, headless, automation) drives.
+    pub fn facade(&self) -> &DesktopFacade {
+        &self.facade
+    }
+
+    /// Returns the engine service thread handle (for output-tap capture and metrics).
+    pub fn service(&self) -> &Arc<EngineServiceThread> {
+        &self._service
+    }
+
+    /// Returns the resident HTTP MCP grant registry.
+    pub fn http_auth(&self) -> &HttpAuthRegistry {
+        &self.http_auth
+    }
 }
 
 impl DesktopRuntime {
@@ -225,7 +268,7 @@ impl DesktopRuntime {
     /// Reacquires the session lock after a failed spawn attempt.
     pub fn reacquire_session(&self) -> Result<(), String> {
         let project_dir = self.facade.project_dir();
-        let now = now_unix_seconds();
+        let now = crate::boot::now_unix_seconds();
         let (guard, _state) = float_persist::SessionGuard::acquire(project_dir, now)
             .map_err(|e| format!("failed to acquire session lock: {e}"))?;
         let mut session = self
@@ -267,7 +310,7 @@ impl Drop for DesktopRuntime {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum DesktopEvent {
+pub(crate) enum DesktopEvent {
     Revision {
         revision: u64,
         summary: Option<float_tools::DiffSummary>,
@@ -289,43 +332,35 @@ enum DesktopEvent {
 /// Builds and runs the Phase 0 desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut args = std::env::args().skip(1);
-    let mut mcp_stdio = false;
-    let mut project = None;
-    let mut no_audio = false;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--mcp-stdio" => mcp_stdio = true,
-            "--project" => {
-                if let Some(p) = args.next() {
-                    project = Some(std::path::PathBuf::from(p));
-                }
-            }
-            "--permission" => {
-                eprintln!("Error: --permission is rejected for external stdio entry points");
-                std::process::exit(1);
-            }
-            "--no-audio" => no_audio = true,
-            _ => {}
+    let args = match LaunchArgs::from_process() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(2);
         }
+    };
+
+    if args.mcp_stdio {
+        let proj_path = args.project.clone().expect("validated by LaunchArgs");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        if let Err(error) = rt.block_on(float_tools::run_mcp_stdio_server(proj_path, args.no_audio))
+        {
+            eprintln!("float-desktop mcp error: {error}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
     }
 
-    if mcp_stdio {
-        if let Some(proj_path) = project {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            if let Err(error) = rt.block_on(float_tools::run_mcp_stdio_server(proj_path, no_audio))
-            {
-                eprintln!("float-desktop mcp error: {error}");
+    if args.headless {
+        match headless::run_headless(&args) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("Float DAW headless startup aborted: {error}");
                 std::process::exit(1);
             }
-            std::process::exit(0);
-        } else {
-            eprintln!("--project PATH is required when running with --mcp-stdio");
-            std::process::exit(1);
         }
     }
 
@@ -344,16 +379,20 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     let builder = builder.invoke_handler(e2e_invoke_handler());
     let startup_document = Arc::clone(&launch_document);
+    let startup_args = args.clone();
     builder
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let startup_document = Arc::clone(&startup_document);
+            let startup_args = startup_args.clone();
             std::thread::Builder::new()
                 .name("float-desktop-startup".to_owned())
                 .spawn(move || {
-                    if let Err(error) =
-                        initialize_desktop_runtime(app_handle.clone(), &startup_document)
-                    {
+                    if let Err(error) = initialize_desktop_runtime(
+                        app_handle.clone(),
+                        &startup_args,
+                        &startup_document,
+                    ) {
                         eprintln!("Float DAW desktop startup aborted: {error}");
                         app_handle.exit(0);
                     }
@@ -376,7 +415,7 @@ pub fn run() {
                     .filter_map(|url| url.to_file_path().ok())
                     .find(|path| path.extension().is_some_and(|ext| ext == "floatproj"));
                 if let Some(path) = opened_project {
-                    if app_handle.try_state::<DesktopRuntime>().is_some() {
+                    if app_handle.try_state::<Arc<DesktopRuntime>>().is_some() {
                         begin_warm_open_handoff(app_handle.clone(), path);
                     } else if let Ok(mut pending) = launch_document.path.lock()
                         && pending.is_none()
@@ -387,12 +426,16 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(server) = app_handle.try_state::<crate::automation::AutomationServer>()
+                {
+                    server.remove_discovery();
+                }
                 if let Some(registry) =
                     app_handle.try_state::<crate::ai_provider::AiRequestRegistry>()
                 {
                     registry.cancel_all();
                 }
-                if let Some(runtime) = app_handle.try_state::<DesktopRuntime>() {
+                if let Some(runtime) = app_handle.try_state::<Arc<DesktopRuntime>>() {
                     // Join import workers before dropping the lock, so the "clean shutdown" marker
                     // is only written once nothing is still writing into the project.
                     runtime.shutdown_imports();
@@ -492,7 +535,7 @@ fn exit_after_fatal_handoff_failure<R: tauri::Runtime>(app: tauri::AppHandle<R>,
 fn run_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
     // Runtime state is re-acquired here rather than captured: the dialog the user just
     // answered may have been open for minutes.
-    let Some(runtime) = app.try_state::<DesktopRuntime>() else {
+    let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() else {
         return;
     };
     let env = TauriHandoffEnv {
@@ -516,7 +559,7 @@ fn run_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Path
 #[cfg(target_os = "macos")]
 fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
     let has_unsaved = app
-        .try_state::<DesktopRuntime>()
+        .try_state::<Arc<DesktopRuntime>>()
         .and_then(|runtime| runtime.facade.has_unsaved_changes().ok())
         .unwrap_or(false);
 
@@ -540,7 +583,7 @@ fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Pa
     builder.show_with_result(move |choice| match decide_handoff(true, &choice) {
         HandoffDecision::SaveAndSpawn => {
             let saved = app
-                .try_state::<DesktopRuntime>()
+                .try_state::<Arc<DesktopRuntime>>()
                 .map(|runtime| runtime.facade.save_project());
             match saved {
                 Some(Ok(_)) => spawn_handoff_thread(app, path),
@@ -627,6 +670,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::arm_recording,
         commands::start_recording,
         commands::stop_recording,
+        commands::inject_midi,
         commands::get_app_settings,
         commands::set_app_settings,
         commands::list_loop_library,
@@ -698,6 +742,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::arm_recording,
         commands::start_recording,
         commands::stop_recording,
+        commands::inject_midi,
         commands::get_app_settings,
         commands::set_app_settings,
         commands::list_loop_library,
@@ -718,8 +763,53 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
     ]
 }
 
+/// Dialog-backed [`StartupPrompter`] for the interactive Tauri shell.
+struct DialogPrompter<'a, R: tauri::Runtime> {
+    app: &'a tauri::AppHandle<R>,
+}
+
+impl<R: tauri::Runtime> StartupPrompter for DialogPrompter<'_, R> {
+    fn confirm_autosave_recovery(&self, message: &str) -> RecoveryChoice {
+        let accepted = self
+            .app
+            .dialog()
+            .message(message)
+            .title("Float DAW recovery")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show();
+        // Historical behaviour: declining the proposal aborts the launch.
+        if accepted {
+            RecoveryChoice::Restore
+        } else {
+            RecoveryChoice::Abort
+        }
+    }
+
+    fn confirm_backup(&self, notice: &str) -> bool {
+        self.app
+            .dialog()
+            .message(notice)
+            .title("Float DAW backup available")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show()
+    }
+
+    fn report_recovery_required(&self, notice: &str) {
+        self.app
+            .dialog()
+            .message(notice)
+            .title("Project recovery required")
+            .kind(MessageDialogKind::Error)
+            .buttons(MessageDialogButtons::Ok)
+            .blocking_show();
+    }
+}
+
 fn initialize_desktop_runtime(
     app: tauri::AppHandle,
+    args: &LaunchArgs,
     launch_document: &LaunchDocument,
 ) -> Result<(), Box<dyn std::error::Error>> {
     debug_assert_eq!(
@@ -728,163 +818,75 @@ fn initialize_desktop_runtime(
         "desktop startup must not run on the main thread"
     );
 
-    let selected = select_project_dir(&app, launch_document)?;
-    let project_dir = selected.path;
-    let force_new = selected.force_new;
-
-    // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
-    let (session_guard, session_state) =
-        float_persist::SessionGuard::acquire(&project_dir, now_unix_seconds())?;
-    let mut session_guard = Some(session_guard);
-
-    let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
-        if !force_new && session_state == float_persist::SessionState::PreviousUnclean {
-            propose_autosave_recovery(&app, &project_dir)?;
-        }
-
-        let (plan, load_notice) = if force_new {
-            (ProjectOpenPlan::CreateNew, None)
+    let selected = select_project_dir(&app, args, launch_document)?;
+    let options = BootOptions {
+        project_dir: selected.path,
+        force_new: selected.force_new,
+        app_version: app.package_info().version.to_string(),
+        config_dir: app.path().app_config_dir()?,
+        audio: if args.no_audio {
+            AudioMode::Null
         } else {
-            approve_load_plan(&app, &project_dir)?
-        };
-        let app_version = app.package_info().version.to_string();
-        let (service, rt, decision) =
-            open_project_service_from_plan(&project_dir, &app_version, plan)?;
-        let opened_revision = service.snapshot()?.revision().get();
-        let initial_saved_revision = match decision {
-            float_tools::ProjectOpenDecision::Created
-            | float_tools::ProjectOpenDecision::LoadedCurrent => Some(opened_revision),
-            float_tools::ProjectOpenDecision::LoadedBackup => None,
-        };
-        let config_dir = app.path().app_config_dir()?;
-        let settings_path = config_dir.join("settings.json");
-        let settings = crate::settings::load_settings(&settings_path)
-            .unwrap_or_else(|_| crate::settings::AppSettings::default());
-
-        let project_sr = service.snapshot()?.project().meta().sample_rate();
-        let sample_rate = settings.audio.sample_rate.unwrap_or(project_sr);
-        let buffer_size = settings.audio.buffer_size.unwrap_or(256);
-        let device_id = settings.audio.output_device.clone();
-
-        // Apply metronome volume default on startup
-        service
-            .transport()
-            .set_metronome_volume(settings.audio.metronome_volume);
-
-        let backend = Arc::new(Mutex::new(BackendStatusView {
-            state: "starting".to_owned(),
-            detail: "Opening default audio output".to_owned(),
-            events: Vec::new(),
-            sr_mode: Default::default(),
-            actual_sample_rate: None,
-            actual_buffer_size: None,
-        }));
-        let audio = AudioHost::start(
-            rt,
-            device_id,
-            sample_rate,
-            buffer_size,
-            Arc::clone(&backend),
-            Arc::clone(&service),
-        );
-        let drafts = DraftStore::default();
-        let mut tool_api = ToolApi::new_with_draft_store(
-            Arc::clone(&service),
-            "desktop-ui",
-            float_core::PermissionLevel::ExecuteSafe,
-            None,
-            drafts.clone(),
-        )
-        .with_action_source(float_core::ActionSource::Ai);
-        if let (Ok(worker), Ok(model)) = (
-            std::env::var("FLOAT_ML_WORKER"),
-            std::env::var("FLOAT_EMBEDDING_MODEL"),
-        ) {
-            tool_api = tool_api.with_embedding_worker(
-                float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
-                float_ml::EmbeddingModelSpec {
-                    model_id: "desktop-embedding".to_owned(),
-                    model_version: "env".to_owned(),
-                    model_path: model.into(),
-                },
-            );
-            if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
-                tool_api = tool_api.with_param_model(float_ml::ParamModelSpec {
-                    model_id: "audio-to-parameters".to_owned(),
-                    model_version: "env".to_owned(),
-                    model_path: param_model.into(),
-                });
-            }
-        }
-        let tool_api = Arc::new(tool_api);
-
-        let mut http_tool_api = ToolApi::new_with_draft_store(
-            Arc::clone(&service),
-            "desktop-http",
-            float_core::PermissionLevel::ProposeOnly,
-            None,
-            drafts.clone(),
-        )
-        .with_action_source(float_core::ActionSource::Mcp);
-        if let (Ok(worker), Ok(model)) = (
-            std::env::var("FLOAT_ML_WORKER"),
-            std::env::var("FLOAT_EMBEDDING_MODEL"),
-        ) {
-            http_tool_api = http_tool_api.with_embedding_worker(
-                float_ml::MlWorkerSupervisor::new(float_ml::SupervisorConfig::new(&worker)),
-                float_ml::EmbeddingModelSpec {
-                    model_id: "desktop-embedding".to_owned(),
-                    model_version: "env".to_owned(),
-                    model_path: model.into(),
-                },
-            );
-            if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
-                http_tool_api = http_tool_api.with_param_model(float_ml::ParamModelSpec {
-                    model_id: "audio-to-parameters".to_owned(),
-                    model_version: "env".to_owned(),
-                    model_path: param_model.into(),
-                });
-            }
-        }
-        let http_tool_api = Arc::new(http_tool_api);
-
-        let http_auth = HttpAuthRegistry::default();
-        let http = ResidentHttpServer::start(http_tool_api, http_auth.clone())?;
-        let facade = DesktopFacade::new(
-            Arc::clone(&service),
-            tool_api,
-            project_dir.clone(),
-            app_version,
-            load_notice,
-            initial_saved_revision,
-            backend,
-        );
-        let bridge = BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None)?;
-        Ok((
-            DesktopRuntime {
-                audio: Mutex::new(Some(audio)),
-                bridge: Mutex::new(Some(bridge)),
-                http: Mutex::new(Some(http)),
-                facade: facade.clone(),
-                session: Mutex::new(session_guard.take()),
-                http_auth,
-                _service: service,
-            },
-            facade,
-        ))
-    })();
-
-    let (runtime, facade) = match ready {
-        Ok(ready) => ready,
-        Err(error) => {
-            if let Some(session_guard) = session_guard.take() {
-                let _ = session_guard.close();
-            }
-            return Err(error);
-        }
+            AudioMode::Device
+        },
     };
+    let booted = if args.dialogs_allowed() {
+        boot_runtime(&options, &DialogPrompter { app: &app })?
+    } else {
+        boot_runtime(
+            &options,
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: args.on_unclean,
+                on_backup: args.on_backup,
+            },
+        )?
+    };
+    let BootedRuntime {
+        runtime,
+        facade,
+        drafts,
+    } = booted;
+    let runtime = Arc::new(runtime);
+    if args.automation {
+        let events = crate::events::EventBroadcaster::default();
+        spawn_event_pump(events.clone(), facade.clone());
+        // GUI-initiated progress → RPC subscribers, and RPC-initiated progress → webview.
+        runtime.set_mirror_sink(Arc::new(events.clone()));
+        let server = match crate::automation::AutomationServer::start(
+            Arc::clone(&runtime),
+            events,
+            crate::automation::AutomationConfig::from_launch(
+                args,
+                &facade,
+                options.config_dir.clone(),
+            )
+            .with_mirror_sink(Arc::new(app.clone())),
+        ) {
+            Ok(server) => server,
+            Err(error) => {
+                // Leave the project cleanly closed; otherwise the next open reports an
+                // unclean shutdown for what was a startup failure.
+                let _ = runtime.close_session();
+                return Err(error);
+            }
+        };
+        // RPC `shutdown` must end the GUI process too, not just flip a flag.
+        let shutdown_app = app.clone();
+        let shutdown_ctx = server.context();
+        std::thread::Builder::new()
+            .name("float-automation-shutdown".to_owned())
+            .spawn(move || {
+                while !shutdown_ctx.shutdown_requested() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                shutdown_app.exit(0);
+            })
+            .ok();
+        app.manage(server);
+    }
+    let _ = &drafts;
 
-    app.manage(runtime);
+    app.manage(Arc::clone(&runtime));
     let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
         std::sync::Arc::new(crate::ai_provider::RealAiProvider);
     app.manage(provider);
@@ -912,63 +914,14 @@ fn initialize_desktop_runtime(
     Ok(())
 }
 
-fn now_unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
+/// Headless-visible wrapper for the UI event pump.
+pub(crate) fn spawn_event_pump_public<S: EventSink>(sink: S, facade: DesktopFacade) {
+    spawn_event_pump(sink, facade);
 }
 
-/// v3 §8: offers the newest valid autosave after an unclean shutdown. Accepting it
-/// commits the autosave as the new current generation through the full save
-/// transaction before the normal load plan runs.
-fn propose_autosave_recovery<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    project_dir: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let Some(candidate) = float_persist::latest_valid_autosave(project_dir) else {
-        return Ok(());
-    };
-    let committed_revision = float_persist::load_project(project_dir)
-        .loaded()
-        .map(|loaded| loaded.revision().get());
-    if committed_revision.is_some_and(|revision| candidate.revision.get() <= revision) {
-        return Ok(());
-    }
-    let unreflected = float_persist::read_history_log(project_dir)
-        .records
-        .into_iter()
-        .filter(|record| Some(record.revision) > committed_revision)
-        .map(|record| format!("- {}", record.label))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let message = format!(
-        "The previous session did not close cleanly.\n\nAn autosave with newer, unsaved work was found (revision {} vs saved {}).\nUnsaved operations:\n{}\n\nRestore the autosave?",
-        candidate.revision.get(),
-        committed_revision.unwrap_or(0),
-        if unreflected.is_empty() {
-            "(unknown)".to_owned()
-        } else {
-            unreflected
-        },
-    );
-    let accepted = app
-        .dialog()
-        .message(&message)
-        .title("Float DAW recovery")
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::YesNo)
-        .blocking_show();
-    if !accepted {
-        return Err("autosave recovery was declined".into());
-    }
-    float_persist::save_project(
-        project_dir,
-        candidate.loaded.project(),
-        candidate.revision,
-        candidate.loaded.app_version(),
-    )?;
-    Ok(())
+/// Headless-visible wrapper for the autosave timer.
+pub(crate) fn spawn_autosave_timer_public(facade: DesktopFacade) {
+    spawn_autosave_timer(facade);
 }
 
 /// v3 §8: rotating autosave every 2 minutes when the revision advanced.
@@ -1002,23 +955,19 @@ struct SelectedProject {
 
 fn select_project_dir<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
+    args: &LaunchArgs,
     launch_document: &LaunchDocument,
 ) -> Result<SelectedProject, Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let force_new = args.iter().any(|arg| arg == "--new-project");
+    let force_new = args.new_project;
 
-    let mut project_path = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--project" && i + 1 < args.len() {
-            project_path = Some(PathBuf::from(&args[i + 1]));
-            break;
-        }
-        i += 1;
+    if let Some(path) = args.project.clone() {
+        return Ok(SelectedProject { path, force_new });
     }
 
-    if let Some(path) = project_path {
-        return Ok(SelectedProject { path, force_new });
+    if !args.dialogs_allowed() {
+        // LaunchArgs already rejects this combination; keep the invariant explicit here so no
+        // future refactor can reach the dialog below in non-interactive mode.
+        return Err(crate::launch::LaunchArgsError::ProjectRequired.into());
     }
 
     if force_new {
@@ -1110,45 +1059,7 @@ fn select_project_dir<R: tauri::Runtime>(
     Ok(SelectedProject { path, force_new })
 }
 
-fn approve_load_plan<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    project_dir: &std::path::Path,
-) -> Result<(ProjectOpenPlan, Option<String>), Box<dyn std::error::Error>> {
-    let plan = plan_project_open(project_dir);
-    match &plan {
-        ProjectOpenPlan::LoadBackup { reason, .. } => {
-            let notice = format!(
-                "Current project state was rejected:\n{reason:?}\n\nOpen the validated backup?"
-            );
-            let accepted = app
-                .dialog()
-                .message(&notice)
-                .title("Float DAW backup available")
-                .kind(MessageDialogKind::Warning)
-                .buttons(MessageDialogButtons::YesNo)
-                .blocking_show();
-            if !accepted {
-                return Err("backup project selection was declined".into());
-            }
-            Ok((plan, Some(notice)))
-        }
-        ProjectOpenPlan::EnterRecovery { reason } => {
-            let notice = format!(
-                "Float DAW cannot safely load this project:\n{reason:?}\n\nRecovery editing is a Phase 1 task."
-            );
-            app.dialog()
-                .message(&notice)
-                .title("Project recovery required")
-                .kind(MessageDialogKind::Error)
-                .buttons(MessageDialogButtons::Ok)
-                .blocking_show();
-            Err(notice.into())
-        }
-        _ => Ok((plan, None)),
-    }
-}
-
-fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
+fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
     std::thread::Builder::new()
         .name("float-ui-events".to_owned())
         .spawn(move || {
@@ -1168,7 +1079,7 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
             const PLUGIN_HEALTH_POLL_TICKS: u8 = 15; // approximately once per second
             loop {
                 while let Ok(revision) = revisions.try_recv() {
-                    let _ = app.emit(
+                    app.emit_event(
                         commands::event_name(),
                         DesktopEvent::Revision {
                             revision: revision.get(),
@@ -1191,14 +1102,14 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                     drafts_changed = true;
                 }
                 if drafts_changed && let Ok(drafts) = facade.list_drafts() {
-                    let _ = app.emit(
+                    app.emit_event(
                         commands::event_name(),
                         DesktopEvent::DraftsChanged { drafts },
                     );
                 }
                 let current_transport = facade.query_ui_transport(&projection);
                 if transport.as_ref() != Some(&current_transport) {
-                    let _ = app.emit(
+                    app.emit_event(
                         commands::event_name(),
                         DesktopEvent::Transport {
                             transport: current_transport.clone(),
@@ -1210,7 +1121,7 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                     && let Ok(current_health) = facade.query_ui_plugin_health()
                     && current_health != plugin_health
                 {
-                    let _ = app.emit(
+                    app.emit_event(
                         commands::event_name(),
                         DesktopEvent::PluginHealth {
                             plugin_health: current_health.clone(),
@@ -1225,7 +1136,7 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                     .is_some_and(|status| backend.as_ref() != Some(status))
                 {
                     let current_backend = current_backend.expect("checked as some");
-                    let _ = app.emit(
+                    app.emit_event(
                         commands::event_name(),
                         DesktopEvent::Backend {
                             backend: current_backend.clone(),

@@ -97,19 +97,99 @@ pub struct PluginHealthSnapshot {
 #[derive(Clone, Default)]
 pub struct GraphCompiler {
     project_dir: Option<PathBuf>,
+    disabled_backends: DisabledPluginBackends,
+}
+
+/// Environment variable listing plug-in backends to treat as unavailable
+/// (`clap`, `vst3`, `au`, comma separated, or `all`). Used by the degrade matrix so agents can
+/// verify that a project keeps playing with every foreign backend missing.
+pub const DISABLED_PLUGIN_BACKENDS_ENV: &str = "FLOAT_DISABLED_PLUGIN_BACKENDS";
+
+/// Which foreign plug-in backends the compiler must bypass as `plugin_unavailable`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisabledPluginBackends {
+    /// Bypass CLAP effects.
+    pub clap: bool,
+    /// Bypass VST3 effects.
+    pub vst3: bool,
+    /// Bypass Audio Unit effects.
+    pub au: bool,
+}
+
+impl DisabledPluginBackends {
+    /// Nothing disabled.
+    pub const NONE: Self = Self {
+        clap: false,
+        vst3: false,
+        au: false,
+    };
+
+    /// Every foreign backend disabled (built-ins always stay available).
+    pub const ALL: Self = Self {
+        clap: true,
+        vst3: true,
+        au: true,
+    };
+
+    /// Parses `clap,vst3,au` / `all`; unknown names are ignored.
+    pub fn parse(list: &str) -> Self {
+        let mut result = Self::NONE;
+        for item in list.split(',').map(|item| item.trim().to_ascii_lowercase()) {
+            match item.as_str() {
+                "all" => return Self::ALL,
+                "clap" => result.clap = true,
+                "vst3" => result.vst3 = true,
+                "au" => result.au = true,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// Reads [`DISABLED_PLUGIN_BACKENDS_ENV`].
+    pub fn from_env() -> Self {
+        std::env::var(DISABLED_PLUGIN_BACKENDS_ENV)
+            .map(|value| Self::parse(&value))
+            .unwrap_or(Self::NONE)
+    }
+
+    /// Whether effects of `backend` must be bypassed.
+    pub const fn contains(&self, backend: float_core::PluginBackendKind) -> bool {
+        match backend {
+            float_core::PluginBackendKind::BuiltIn => false,
+            float_core::PluginBackendKind::Clap => self.clap,
+            float_core::PluginBackendKind::Vst3 => self.vst3,
+            float_core::PluginBackendKind::Au => self.au,
+        }
+    }
 }
 
 impl GraphCompiler {
-    /// Creates a stateless Phase 0 compiler.
-    pub const fn new() -> Self {
-        Self { project_dir: None }
+    /// Creates a stateless Phase 0 compiler honouring [`DISABLED_PLUGIN_BACKENDS_ENV`].
+    pub fn new() -> Self {
+        Self {
+            project_dir: None,
+            disabled_backends: DisabledPluginBackends::from_env(),
+        }
     }
 
     /// Creates a compiler that can resolve content-addressed plug-in state.
     pub fn with_project_dir(project_dir: impl Into<PathBuf>) -> Self {
         Self {
             project_dir: Some(project_dir.into()),
+            disabled_backends: DisabledPluginBackends::from_env(),
         }
+    }
+
+    /// Overrides the environment-derived backend bypass set (tests, degrade matrix).
+    pub fn with_disabled_backends(mut self, disabled: DisabledPluginBackends) -> Self {
+        self.disabled_backends = disabled;
+        self
+    }
+
+    /// The backend bypass set in effect.
+    pub const fn disabled_backends(&self) -> DisabledPluginBackends {
+        self.disabled_backends
     }
 
     /// Resolves every clip placement and embeds media `Arc` references into the graph.
@@ -164,6 +244,14 @@ impl GraphCompiler {
                 } else {
                     None
                 };
+                if self.disabled_backends.contains(effect.plugin_id().backend) {
+                    // Degrade exactly like a missing SDK/bundle: bypass and surface health.
+                    warnings.push(GraphCompileWarning {
+                        code: "plugin_unavailable",
+                        instance_id: effect.id(),
+                    });
+                    continue;
+                }
                 if effect.plugin_id().backend == float_core::PluginBackendKind::Clap {
                     if !clap_only {
                         warnings.push(GraphCompileWarning {

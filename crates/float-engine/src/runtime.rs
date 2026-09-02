@@ -15,7 +15,7 @@ use crate::{
 use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
 
 /// Runtime graph retirement and callback counters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeMetrics {
     /// Number of graph replacements published.
     pub graph_swaps: u64,
@@ -208,6 +208,8 @@ pub struct PlaybackRuntime {
     rt_transport: Arc<TransportState>,
     event_sender: RtEventSender,
     event_receiver: Option<RtEventReceiver>,
+    output_tap: crate::OutputTap,
+    output_tap_sink: Option<crate::OutputTapSink>,
 }
 
 impl PlaybackRuntime {
@@ -221,13 +223,22 @@ impl PlaybackRuntime {
             loop_region.end(),
         );
         let (event_sender, event_receiver) = event_queue(event_capacity);
+        let (output_tap_sink, output_tap) =
+            crate::output_tap_pair(crate::DEFAULT_OUTPUT_TAP_CAPACITY_FRAMES);
         Self {
             graph: GraphRuntime::new(initial),
             transport,
             rt_transport,
             event_sender,
             event_receiver: Some(event_receiver),
+            output_tap,
+            output_tap_sink: Some(output_tap_sink),
         }
+    }
+
+    /// Returns the non-RT handle of the master output tap used for capture and verification.
+    pub fn output_tap(&self) -> crate::OutputTap {
+        self.output_tap.clone()
     }
 
     /// Returns runtime-only transport control for UI/Service observation.
@@ -242,11 +253,13 @@ impl PlaybackRuntime {
 
     /// Moves the single RT processor into an audio backend callback.
     pub fn take_rt_processor(&mut self) -> Option<RtProcessor> {
+        let output_tap = self.output_tap_sink.take();
         self.event_receiver.take().map(|events| RtProcessor {
             current: Arc::clone(&self.graph.current),
             active_graph: None,
             transport: Arc::clone(&self.rt_transport),
             events,
+            output_tap,
             processed_blocks: 0,
             worker_pool: None,
             active_clicks: [
@@ -267,6 +280,7 @@ impl PlaybackRuntime {
         &mut self,
         config: WorkerPoolConfig,
     ) -> Option<RtProcessor> {
+        let output_tap = self.output_tap_sink.take();
         self.event_receiver.take().map(|events| {
             let current = Arc::clone(&self.graph.current);
             let worker_pool = DeadlineWorkerPool::new(Arc::clone(&current), config);
@@ -275,6 +289,7 @@ impl PlaybackRuntime {
                 active_graph: None,
                 transport: Arc::clone(&self.rt_transport),
                 events,
+                output_tap,
                 processed_blocks: 0,
                 worker_pool,
                 active_clicks: [
@@ -415,6 +430,8 @@ pub struct RtProcessor {
     active_graph: Option<Shared<CompiledGraph>>,
     transport: Arc<TransportState>,
     events: RtEventReceiver,
+    /// Master output tap; `None` only if a runtime detached two processors (impossible).
+    output_tap: Option<crate::OutputTapSink>,
     processed_blocks: u64,
     worker_pool: Option<DeadlineWorkerPool>,
     active_clicks: [ActiveClick; 4],
@@ -426,7 +443,17 @@ pub struct RtProcessor {
 
 impl RtProcessor {
     /// Processes one interleaved stereo callback without allocation, locking, or I/O.
+    ///
+    /// Every exit path, including the silent early returns, feeds the master output tap so
+    /// a capture is an exact copy of what the backend received.
     pub fn process(&mut self, output: &mut [f32]) {
+        self.process_untapped(output);
+        if let Some(tap) = &mut self.output_tap {
+            tap.push(output);
+        }
+    }
+
+    fn process_untapped(&mut self, output: &mut [f32]) {
         if !output.len().is_multiple_of(2) {
             output.fill(0.0);
             return;

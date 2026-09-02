@@ -231,6 +231,11 @@ description = "Allows the editor to stop capture and commit its Command batch."
 commands.allow = ["stop_recording"]
 
 [[permission]]
+identifier = "allow-inject-midi"
+description = "Allows the editor to inject MIDI into an active automation recording."
+commands.allow = ["inject_midi"]
+
+[[permission]]
 identifier = "allow-get-app-settings"
 description = "Allows the main editor to read the app-level settings."
 commands.allow = ["get_app_settings"]

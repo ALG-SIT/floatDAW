@@ -311,6 +311,11 @@ impl EngineService {
         self.runtime.transport()
     }
 
+    /// Returns the master output tap handle for capture-based verification.
+    pub fn output_tap(&self) -> crate::OutputTap {
+        self.runtime.output_tap()
+    }
+
     /// Returns the Service-side preallocated event producer.
     pub fn event_sender(&mut self) -> &mut RtEventSender {
         self.runtime.event_sender()
@@ -1311,6 +1316,9 @@ enum ServiceRequest {
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
     Collect,
+    RuntimeMetrics {
+        response: mpsc::SyncSender<RuntimeMetrics>,
+    },
     RecordPreference {
         intent_id: float_core::CreativeIntentId,
         action: float_core::PreferenceAction,
@@ -1336,6 +1344,7 @@ pub struct EngineServiceThread {
     requests: mpsc::Sender<ServiceRequest>,
     join: Option<JoinHandle<()>>,
     transport: TransportControl,
+    output_tap: crate::OutputTap,
 }
 
 impl EngineServiceThread {
@@ -1347,6 +1356,7 @@ impl EngineServiceThread {
             .take_rt_processor()
             .ok_or(EngineServiceThreadError::RtAlreadyDetached)?;
         let transport = service.transport();
+        let output_tap = service.output_tap();
         let (requests, receiver) = mpsc::channel();
         let join = thread::Builder::new()
             .name("float-audio-service".to_owned())
@@ -1357,6 +1367,7 @@ impl EngineServiceThread {
                 requests,
                 join: Some(join),
                 transport,
+                output_tap,
             },
             rt,
         ))
@@ -1365,6 +1376,11 @@ impl EngineServiceThread {
     /// Returns runtime-only transport control shared with RT.
     pub fn transport(&self) -> TransportControl {
         self.transport.clone()
+    }
+
+    /// Returns the master output tap handle shared with the RT processor.
+    pub fn output_tap(&self) -> crate::OutputTap {
+        self.output_tap.clone()
     }
 
     /// Returns a structurally shared project/history snapshot from the Service thread.
@@ -1895,6 +1911,17 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Returns the live graph-swap, block, xrun, and callback-timing counters.
+    pub fn runtime_metrics(&self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RuntimeMetrics { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Stops the Service thread after the backend stream/RT processor has been dropped.
     pub fn shutdown(mut self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
@@ -2113,6 +2140,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 let _ = response.send(service.update_sample_rate(sample_rate));
             }
             ServiceRequest::Collect => service.collect_retired(),
+            ServiceRequest::RuntimeMetrics { response } => {
+                let _ = response.send(service.runtime_metrics());
+            }
             ServiceRequest::RecordPreference {
                 intent_id,
                 action,
