@@ -1249,10 +1249,16 @@ export default function App() {
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
-  const [meters, setMeters] = useState<Record<string, [number, number]>>({});
-  const [masterMeter, setMasterMeter] = useState<MasterMeterView | null>(null);
-  const [gainReductionMeters, setGainReductionMeters] = useState<Record<string, number>>({});
-  const [masterSpectrum, setMasterSpectrum] = useState<MasterSpectrumView | null>(null);
+  const [metering, setMetering] = useState<{
+    tracks: Record<string, [number, number]>;
+    master: MasterMeterView | null;
+    gainReduction: Record<string, number>;
+    spectrum: MasterSpectrumView | null;
+  }>({ tracks: {}, master: null, gainReduction: {}, spectrum: null });
+  const meters = metering.tracks;
+  const masterMeter = metering.master;
+  const gainReductionMeters = metering.gainReduction;
+  const masterSpectrum = metering.spectrum;
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -1902,28 +1908,31 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const poll = async () => {
-      try {
-        const levels = await invoke<TrackMeterLevel[]>("query_track_meters");
-        if (active) setMeters(Object.fromEntries(levels.map(level => [level.track_id, [level.peak_l, level.peak_r]])));
-      } catch { /* meters are optional when no audio backend is available */ }
-      try {
-        const m = await invoke<MasterMeterView>("query_master_meter");
-        if (active) setMasterMeter(m);
-      } catch { /* meters are optional */ }
-      try {
-        const grs = await invoke<GainReductionView[]>("query_gain_reduction_meters");
-        if (active) {
-          setGainReductionMeters(Object.fromEntries(grs.map(gr => [gr.instance_id, gr.gain_reduction_db])));
-        }
-      } catch { /* meters are optional */ }
-      try {
-        const spec = await invoke<MasterSpectrumView>("query_master_spectrum");
-        if (active) setMasterSpectrum(spec);
-      } catch { /* meters are optional */ }
+      const [levels, master, gainReduction, spectrum] = await Promise.all([
+        invoke<TrackMeterLevel[]>("query_track_meters").catch(() => null),
+        invoke<MasterMeterView>("query_master_meter").catch(() => null),
+        invoke<GainReductionView[]>("query_gain_reduction_meters").catch(() => null),
+        invoke<MasterSpectrumView>("query_master_spectrum").catch(() => null),
+      ]);
+      if (!active) return;
+      setMetering((current) => ({
+        tracks: levels
+          ? Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]))
+          : current.tracks,
+        master: master ?? current.master,
+        gainReduction: gainReduction
+          ? Object.fromEntries(gainReduction.map((gr) => [gr.instance_id, gr.gain_reduction_db]))
+          : current.gainReduction,
+        spectrum: spectrum ?? current.spectrum,
+      }));
     };
-    const timer = window.setInterval(() => void poll(), 33);
+    void poll();
+    if (!(ui.transport?.playing ?? false)) {
+      return () => { active = false; };
+    }
+    const timer = window.setInterval(() => void poll(), 100);
     return () => { active = false; window.clearInterval(timer); };
-  }, []);
+  }, [ui.transport?.playing]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -3885,7 +3894,12 @@ export default function App() {
             ) satisfies InspectorSelection}
             sampleRate={ui.project.sample_rate}
             busy={ui.busy}
-            onApplyBatch={(batch) => void applyBatch(batch)}
+            onApplyBatch={(batch) => {
+              // Abstract controls can insert multiple effects in one structural batch. Fence the
+              // commit to the projection that produced that batch so a second gesture cannot
+              // duplicate the chain while the first revision is still being reconciled.
+              void applyBatch(batch, "ui", undefined, ui.project?.revision);
+            }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => setBottomTab("device")}
             onShowClipDetail={() => setBottomTab("clip")}

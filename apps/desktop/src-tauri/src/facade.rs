@@ -203,6 +203,16 @@ pub struct DesktopStateView {
     pub recording: RecordingStatus,
 }
 
+/// Minimal project state retained by the UI event pump between committed revisions.
+///
+/// `Project` is structurally shared, so cloning it here is cheap. Keeping this projection avoids
+/// rebuilding every track, clip, history entry, and plug-in parameter description merely to
+/// convert the live sample cursor into bars and beats.
+#[derive(Clone)]
+pub(crate) struct UiEventProjection {
+    project: Project,
+}
+
 /// One missing-media report routed to the resolver UI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaIssueView {
@@ -498,6 +508,28 @@ impl DesktopFacade {
             media_issues,
             recording,
         })
+    }
+
+    /// Captures the small immutable project projection needed by the transport event stream.
+    /// Refresh it after a committed revision, not on every transport tick.
+    pub(crate) fn ui_event_projection(&self) -> Result<UiEventProjection, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        Ok(UiEventProjection {
+            project: snapshot.project().clone(),
+        })
+    }
+
+    /// Reads live transport atomics and converts them using a cached project projection.
+    pub(crate) fn query_ui_transport(&self, projection: &UiEventProjection) -> TransportView {
+        self.transport_view_for_project(&projection.project)
+    }
+
+    /// Returns the narrow runtime plug-in health view used by the UI event pump.
+    pub(crate) fn query_ui_plugin_health(
+        &self,
+    ) -> Result<Vec<float_tools::PluginHealthView>, DesktopError> {
+        let health = self.service.query_plugin_health()?;
+        Ok(ToolApi::plugin_health_views(&health))
     }
 
     /// Lists audio and MIDI input sources for track-header selectors.
@@ -1733,17 +1765,16 @@ impl DesktopFacade {
     }
 
     fn transport_view(&self, snapshot: &float_engine::EngineSnapshot) -> TransportView {
+        self.transport_view_for_project(snapshot.project())
+    }
+
+    fn transport_view_for_project(&self, project: &Project) -> TransportView {
         let transport = self.service.transport();
         let position_sample = transport.position();
         let sample = SampleTime::new(i64::try_from(position_sample).unwrap_or(i64::MAX))
             .unwrap_or(SampleTime::ZERO);
-        let tick = snapshot
-            .project()
-            .meta()
-            .tempo_map()
-            .sample_to_beat(sample)
-            .get();
-        let signature = snapshot.project().meta().time_signature();
+        let tick = project.meta().tempo_map().sample_to_beat(sample).get();
+        let signature = project.meta().time_signature();
         let beat_ticks = TICKS_PER_QUARTER.saturating_mul(4) / i64::from(signature.denominator());
         let bar_ticks = beat_ticks.saturating_mul(i64::from(signature.numerator()));
         let bar_index = if bar_ticks > 0 { tick / bar_ticks } else { 0 };

@@ -26,6 +26,7 @@ const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
 const MIDI_SYNTH_GAIN: f32 = 0.12;
 const MIX_RAMP_MILLISECONDS: u32 = 15;
+const EFFECT_RAMP_MILLISECONDS: u32 = 30;
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -710,6 +711,7 @@ impl GraphCompiler {
             .collect();
         Ok(CompiledGraph {
             generation,
+            parameter_revision: AtomicU64::new(0),
             tracks,
             sends,
             bus_order,
@@ -783,6 +785,7 @@ fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -
 /// Prebuilt Phase 0 RT graph. It performs no allocation, locking, lookup, or I/O.
 pub struct CompiledGraph {
     generation: u64,
+    parameter_revision: AtomicU64,
     tracks: Vec<CompiledTrack>,
     sends: Vec<CompiledSend>,
     bus_order: Vec<usize>,
@@ -805,6 +808,36 @@ impl CompiledGraph {
     /// Returns the monotonically increasing Service compilation generation.
     pub const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Returns the control-side parameter revision observed by the RT processor.
+    pub(crate) fn parameter_revision(&self) -> u64 {
+        self.parameter_revision.load(Ordering::Acquire)
+    }
+
+    /// Applies only the effect parameters named by the committed command batch.
+    ///
+    /// This avoids re-sending every parameter in every plug-in whenever one knob changes.
+    pub(crate) fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
+        for (instance, parameter, value) in updates {
+            let Some((track, processor)) = self.tracks.iter().find_map(|track| {
+                track
+                    .processors
+                    .iter()
+                    .find(|processor| processor.instance_id == *instance)
+                    .map(|processor| (track, processor))
+            }) else {
+                return false;
+            };
+            if !processor.set_parameter_rt(track.hosted_chain.as_ref(), parameter, *value, 0) {
+                return false;
+            }
+        }
+        if !updates.is_empty() {
+            self.resolve_pdc();
+            self.parameter_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        true
     }
 
     /// Returns effects bypassed during degraded compilation.
@@ -894,6 +927,7 @@ impl CompiledGraph {
             }
         }
         self.resolve_pdc();
+        self.parameter_revision.fetch_add(1, Ordering::AcqRel);
         true
     }
 
@@ -1065,6 +1099,10 @@ impl CompiledGraph {
 
     pub(crate) fn declick_ramp_samples(&self) -> u32 {
         mix_ramp_samples(self.sample_rate)
+    }
+
+    pub(crate) fn effect_declick_ramp_samples(&self) -> u32 {
+        self.sample_rate.saturating_mul(EFFECT_RAMP_MILLISECONDS) / 1_000
     }
 
     /// Renders through the same compiled graph code without an RT event source.
@@ -1494,9 +1532,15 @@ impl CompiledGraph {
                         );
                         return;
                     };
-                    if let Some(lane) = track.automation.iter().find(|lane| {
-                        lane.processor == processor && lane.parameter == parameter_name
-                    }) {
+                    let requires_output_transition = track.processors[processor]
+                        .parameter_requires_output_transition(parameter_name);
+                    let affects_latency =
+                        track.processors[processor].parameter_affects_latency(parameter_name);
+                    if write != AutomationWrite::Commit
+                        && let Some(lane) = track.automation.iter().find(|lane| {
+                            lane.processor == processor && lane.parameter == parameter_name
+                        })
+                    {
                         lane.apply_write(write, value);
                     } else {
                         track.processors[processor].set_parameter_rt(
@@ -1506,7 +1550,12 @@ impl CompiledGraph {
                             event.sample_offset,
                         );
                     }
-                    self.resolve_pdc();
+                    if affects_latency {
+                        self.resolve_pdc();
+                    }
+                    if requires_output_transition {
+                        self.parameter_revision.fetch_add(1, Ordering::AcqRel);
+                    }
                     return;
                 }
             }
@@ -2112,6 +2161,24 @@ fn midi_event_bytes(kind: MidiEventKind) -> [u8; 3] {
 }
 
 impl CompiledProcessor {
+    fn parameter_requires_output_transition(&self, parameter: &str) -> bool {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => {
+                !processor.parameter_is_smoothed(parameter)
+            }
+            CompiledProcessorKind::SandboxGain(_) | CompiledProcessorKind::Hosted { .. } => true,
+        }
+    }
+
+    fn parameter_affects_latency(&self, parameter: &str) -> bool {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => {
+                processor.parameter_affects_latency(parameter)
+            }
+            CompiledProcessorKind::SandboxGain(_) | CompiledProcessorKind::Hosted { .. } => false,
+        }
+    }
+
     fn is_instrument(&self) -> bool {
         matches!(&self.processor, CompiledProcessorKind::BuiltIn(processor) if processor.is_instrument())
     }
@@ -2463,6 +2530,7 @@ impl CompiledAutomationValues {
                 self.manual_value.store(value.to_bits(), Ordering::Release);
                 self.write_state.store(3, Ordering::Release);
             }
+            AutomationWrite::Commit => {}
         }
     }
 

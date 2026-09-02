@@ -115,7 +115,6 @@ export class WebGL2Renderer implements TimelineRenderer {
     vp: Viewport,
     tracks: TrackDetail[],
     selectedClipIds: ReadonlySet<string>,
-    playheadSample: number,
     _peaksMap: Map<string, PeakData>,
     loopEnabled: boolean,
     loopStart: number,
@@ -233,7 +232,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     gl.bindVertexArray(null);
 
     // Overlay: ruler text and clip labels (2D canvas)
-    this.drawOverlay(vp, tracks, selectedClipIds, contentY, playheadSample, loopEnabled, loopStart, loopEnd, trackLayouts);
+    this.drawOverlay(vp, tracks, selectedClipIds, contentY, loopEnabled, loopStart, loopEnd, trackLayouts);
   }
 
   private drawPeaks(
@@ -266,7 +265,6 @@ export class WebGL2Renderer implements TimelineRenderer {
     tracks: TrackDetail[],
     _selectedClipIds: ReadonlySet<string>,
     contentY: number,
-    playheadSample: number,
     loopEnabled: boolean,
     loopStart: number,
     loopEnd: number,
@@ -353,18 +351,6 @@ export class WebGL2Renderer implements TimelineRenderer {
       }
     }
 
-    // The playhead belongs on the top-most canvas. The HTML clip-label layer sits
-    // above WebGL, so drawing this in WebGL made it disappear over every clip.
-    const playheadX = sampleToX(playheadSample, vp);
-    if (playheadX >= 0 && playheadX <= vp.widthPx) {
-      ctx.fillStyle = "#ff6633";
-      ctx.fillRect(playheadX - vp.dpr, 0, Math.max(2, 2 * vp.dpr), vp.heightPx);
-      ctx.beginPath();
-      ctx.moveTo(playheadX - 5 * vp.dpr, 0);
-      ctx.lineTo(playheadX + 5 * vp.dpr, 0);
-      ctx.lineTo(playheadX, 7 * vp.dpr);
-      ctx.fill();
-    }
   }
 
   // pushQuad adds 6 vertices (2 triangles) for a pixel-space rect into this.verts.

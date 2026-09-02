@@ -89,6 +89,33 @@ fn lint_warm_open_handoff_runs_off_the_event_callback() {
     );
 }
 
+/// Lint: the 15 Hz transport pump must stay on the lightweight runtime projection path.
+///
+/// A full `query_state` rebuilds tracks, clips, history, and plug-in metadata. Doing that on
+/// every playback tick previously starved the WebView projection after inspector effect edits,
+/// even though the real-time audio callback itself kept running.
+#[test]
+fn lint_transport_event_pump_never_rebuilds_full_project_state() {
+    let lib = read_manifest_file("src/lib.rs");
+    let pump_start = lib
+        .find("fn spawn_event_pump")
+        .expect("the UI event pump should exist");
+    let pump = &lib[pump_start..];
+
+    assert!(
+        !pump.contains("query_state("),
+        "the transport event pump must not rebuild the full desktop state on every tick"
+    );
+    assert!(
+        pump.contains("query_ui_transport(&projection)"),
+        "the transport event pump should read live atomics through its cached projection"
+    );
+    assert!(
+        pump.contains("PLUGIN_HEALTH_POLL_TICKS"),
+        "plug-in health polling should remain decoupled from the 15 Hz transport projection"
+    );
+}
+
 #[test]
 fn startup_visibility_and_frontend_readiness_contract_are_present() {
     let config = read_manifest_file("tauri.conf.json");

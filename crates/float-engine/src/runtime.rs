@@ -102,6 +102,10 @@ impl GraphRuntime {
         self.current.get().update_parameters(project)
     }
 
+    fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
+        self.current.get().update_effect_parameters(updates)
+    }
+
     fn collect(&mut self) {
         self.collector
             .as_mut()
@@ -252,6 +256,9 @@ impl PlaybackRuntime {
                 ActiveClick::default(),
             ],
             loop_ramp_in_remaining: 0,
+            transition: OutputTransition::default(),
+            active_parameter_revision: 0,
+            active_seek_epoch: 0,
         })
     }
 
@@ -277,6 +284,9 @@ impl PlaybackRuntime {
                     ActiveClick::default(),
                 ],
                 loop_ramp_in_remaining: 0,
+                transition: OutputTransition::default(),
+                active_parameter_revision: 0,
+                active_seek_epoch: 0,
             }
         })
     }
@@ -295,6 +305,11 @@ impl PlaybackRuntime {
     /// Updates graph-shape-invariant parameters without replacing the active graph.
     pub fn update_parameters(&self, project: &float_core::Project) -> bool {
         self.graph.update_parameters(project)
+    }
+
+    /// Updates only parameters explicitly named by one committed effect edit batch.
+    pub fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
+        self.graph.update_effect_parameters(updates)
     }
 
     /// Updates one live track target without publishing a graph.
@@ -385,6 +400,15 @@ struct ActiveClick {
     trigger_frame: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct OutputTransition {
+    from: [f32; 2],
+    remaining: u32,
+    total: u32,
+    last: [f32; 2],
+    initialized: bool,
+}
+
 /// RT-owned processor. Only this type reads `SharedCell` and consumes block events.
 pub struct RtProcessor {
     current: Arc<SharedCell<CompiledGraph>>,
@@ -395,6 +419,9 @@ pub struct RtProcessor {
     worker_pool: Option<DeadlineWorkerPool>,
     active_clicks: [ActiveClick; 4],
     loop_ramp_in_remaining: u32,
+    transition: OutputTransition,
+    active_parameter_revision: u64,
+    active_seek_epoch: u64,
 }
 
 impl RtProcessor {
@@ -409,6 +436,13 @@ impl RtProcessor {
             return;
         }
         let mut position = self.transport.position();
+        let seek_epoch = self.transport.seek_epoch();
+        let seek_changed = seek_epoch != self.active_seek_epoch;
+        if seek_changed {
+            self.transition.remaining = 0;
+            self.transition.initialized = false;
+            self.active_seek_epoch = seek_epoch;
+        }
         let loop_enabled = self.transport.loop_enabled();
         let loop_start = self.transport.loop_start();
         let loop_end = self.transport.loop_end();
@@ -424,6 +458,7 @@ impl RtProcessor {
                 drop(active);
             }
             published.start_processing();
+            self.active_parameter_revision = published.parameter_revision();
             self.active_graph = Some(published);
         } else {
             drop(published);
@@ -434,6 +469,19 @@ impl RtProcessor {
             .expect("active graph was just installed");
         active.set_note_chase_enabled(self.transport.note_chase_enabled());
         let declick_samples = active.declick_ramp_samples();
+        let parameter_revision = active.parameter_revision();
+        let parameter_changed = parameter_revision != self.active_parameter_revision;
+        if self.transition.initialized && (changed || parameter_changed) {
+            self.transition.from = self.transition.last;
+            let transition_samples = if parameter_changed {
+                active.effect_declick_ramp_samples()
+            } else {
+                declick_samples
+            };
+            self.transition.remaining = transition_samples;
+            self.transition.total = transition_samples.max(1);
+            self.active_parameter_revision = parameter_revision;
+        }
 
         let mut offset = 0;
         let total_frames = output.len() / 2;
@@ -567,6 +615,35 @@ impl RtProcessor {
         if loop_enabled && loop_start < loop_end && position >= loop_end {
             position = loop_start;
             self.loop_ramp_in_remaining = declick_samples;
+        }
+
+        // A committed parameter event is consumed at sample offset zero inside render_block.
+        // Detect that revision here as well so the block containing the change is de-clicked,
+        // rather than noticing one callback too late.
+        let rendered_parameter_revision = active.parameter_revision();
+        if self.transition.initialized
+            && rendered_parameter_revision != self.active_parameter_revision
+        {
+            self.transition.from = self.transition.last;
+            let transition_samples = active.effect_declick_ramp_samples();
+            self.transition.remaining = transition_samples;
+            self.transition.total = transition_samples.max(1);
+        }
+        self.active_parameter_revision = rendered_parameter_revision;
+
+        for frame in output.as_chunks_mut::<2>().0 {
+            if self.transition.remaining > 0 {
+                let elapsed = self
+                    .transition
+                    .total
+                    .saturating_sub(self.transition.remaining) as f32;
+                let mix = elapsed / self.transition.total as f32;
+                frame[0] = self.transition.from[0] + (frame[0] - self.transition.from[0]) * mix;
+                frame[1] = self.transition.from[1] + (frame[1] - self.transition.from[1]) * mix;
+                self.transition.remaining = self.transition.remaining.saturating_sub(1);
+            }
+            self.transition.last = *frame;
+            self.transition.initialized = true;
         }
 
         self.transport.advance_to(position);

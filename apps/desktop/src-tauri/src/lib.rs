@@ -1156,44 +1156,35 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                 return;
             };
             let draft_changes = facade.subscribe_drafts();
+            let Ok(mut projection) = facade.ui_event_projection() else {
+                return;
+            };
+            let backend_status = facade.backend_status();
             let mut backend = None;
+            let mut transport = None;
             let mut plugin_health = Vec::new();
-            // A transient query_state failure must NOT permanently kill the event
-            // stream (Codex F4). Tolerate a bounded run of consecutive failures,
-            // sleeping between attempts; only give up if the engine is clearly
-            // gone (many consecutive failures).
-            let mut consecutive_failures = 0u32;
-            const MAX_CONSECUTIVE_FAILURES: u32 = 100; // ~6.6s at 66ms
+            let mut projection_stale = false;
+            let mut health_poll_tick = 0u8;
+            const PLUGIN_HEALTH_POLL_TICKS: u8 = 15; // approximately once per second
             loop {
-                let state = match facade.query_state() {
-                    Ok(state) => {
-                        consecutive_failures = 0;
-                        state
-                    }
-                    Err(error) => {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                            eprintln!(
-                                "float-ui-events: giving up after {consecutive_failures} consecutive query_state failures: {error}"
-                            );
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(66));
-                        continue;
-                    }
-                };
                 while let Ok(revision) = revisions.try_recv() {
-                    let summary = state
-                        .history
-                        .first()
-                        .map(|entry| entry.diff_summary.clone());
                     let _ = app.emit(
                         commands::event_name(),
                         DesktopEvent::Revision {
                             revision: revision.get(),
-                            summary,
+                            // The frontend fetches the authoritative state for this revision;
+                            // carrying a second history projection here only duplicated work.
+                            summary: None,
                         },
                     );
+                    projection_stale = true;
+                }
+                // Tempo/meter conversion only changes with project revisions. Retry a failed
+                // refresh without stopping transport delivery; the previous immutable
+                // projection remains safe until the Service becomes available again.
+                if projection_stale && let Ok(next) = facade.ui_event_projection() {
+                    projection = next;
+                    projection_stale = false;
                 }
                 let mut drafts_changed = false;
                 while draft_changes.try_recv().is_ok() {
@@ -1205,18 +1196,20 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                         DesktopEvent::DraftsChanged { drafts },
                     );
                 }
-                let _ = app.emit(
-                    commands::event_name(),
-                    DesktopEvent::Transport {
-                        transport: state.transport,
-                    },
-                );
-                let current_health = state
-                    .tracks
-                    .iter()
-                    .flat_map(|track| track.plugin_health.clone())
-                    .collect::<Vec<_>>();
-                if current_health != plugin_health {
+                let current_transport = facade.query_ui_transport(&projection);
+                if transport.as_ref() != Some(&current_transport) {
+                    let _ = app.emit(
+                        commands::event_name(),
+                        DesktopEvent::Transport {
+                            transport: current_transport.clone(),
+                        },
+                    );
+                    transport = Some(current_transport);
+                }
+                if health_poll_tick == 0
+                    && let Ok(current_health) = facade.query_ui_plugin_health()
+                    && current_health != plugin_health
+                {
                     let _ = app.emit(
                         commands::event_name(),
                         DesktopEvent::PluginHealth {
@@ -1225,14 +1218,20 @@ fn spawn_event_pump(app: tauri::AppHandle, facade: DesktopFacade) {
                     );
                     plugin_health = current_health;
                 }
-                if backend.as_ref() != Some(&state.backend) {
+                health_poll_tick = (health_poll_tick + 1) % PLUGIN_HEALTH_POLL_TICKS;
+                let current_backend = backend_status.lock().ok().map(|status| status.clone());
+                if current_backend
+                    .as_ref()
+                    .is_some_and(|status| backend.as_ref() != Some(status))
+                {
+                    let current_backend = current_backend.expect("checked as some");
                     let _ = app.emit(
                         commands::event_name(),
                         DesktopEvent::Backend {
-                            backend: state.backend.clone(),
+                            backend: current_backend.clone(),
                         },
                     );
-                    backend = Some(state.backend);
+                    backend = Some(current_backend);
                 }
                 std::thread::sleep(Duration::from_millis(66));
             }

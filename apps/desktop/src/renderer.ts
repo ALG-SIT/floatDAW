@@ -65,7 +65,6 @@ export interface TimelineRenderer {
     viewport: Viewport,
     tracks: TrackDetail[],
     selectedClipIds: ReadonlySet<string>,
-    playheadSample: number,
     peaks: Map<string, PeakData>,
     loopEnabled: boolean,
     loopStart: number,

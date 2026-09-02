@@ -462,6 +462,7 @@ fn dedicated_service_thread_commits_and_publishes_before_rt_continues() {
     .unwrap();
     let service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
     let (service_thread, rt) = EngineServiceThread::spawn(service).unwrap();
+    assert!(service_thread.query_plugin_health().unwrap().is_empty());
     service_thread
         .apply_batch(
             Batch::new(

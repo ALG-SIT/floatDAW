@@ -762,6 +762,129 @@ fn legacy_five_millisecond_large_delta_exceeds_click_threshold() {
     );
 }
 
+#[test]
+fn effect_parameter_commits_are_declicked_without_graph_swaps() {
+    let media = media_id(47_100);
+    let source = vec![0.25_f32; 64 * 80];
+    let track = audio_track(
+        47_100,
+        vec![audio_clip(47_100, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let instance = InstanceId::from_uuid(Uuid::from_u128(47_101));
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "insert compressor",
+            vec![Command::InsertEffect(InsertEffect {
+                track: track_id(47_100),
+                instance,
+                plugin_id: "builtin:float.comp".to_owned(),
+                at: 0,
+            })],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    rt.process(&mut output);
+    let mut previous = [output[126], output[127]];
+    service
+        .apply_batch(
+            Batch::new(
+                "large effect change",
+                vec![Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "makeup_gain_db".to_owned(),
+                    value: 12.0,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(2),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+    let mut discontinuities = 0;
+    let mut max_delta = 0.0;
+    for _ in 0..16 {
+        rt.process(&mut output);
+        measure_discontinuities(
+            &output,
+            &mut previous,
+            0.000_75,
+            &mut discontinuities,
+            &mut max_delta,
+        );
+    }
+    assert_eq!(discontinuities, 0, "max delta was {max_delta}");
+    assert_eq!(service.runtime_metrics().graph_swaps, 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn effect_insertion_during_playback_preserves_output_continuity() {
+    let media = media_id(47_200);
+    let source = vec![0.25_f32; 64 * 80];
+    let track = audio_track(
+        47_200,
+        vec![audio_clip(47_200, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let mut service = build_service(
+        build_project(vec![track], &[media]),
+        media_map(&[(media, 1, &source)]),
+    );
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    rt.process(&mut output);
+    let mut previous = [output[126], output[127]];
+    service
+        .apply_batch(
+            Batch::new(
+                "insert reverb while playing",
+                vec![Command::InsertEffect(InsertEffect {
+                    track: track_id(47_200),
+                    instance: InstanceId::from_uuid(Uuid::from_u128(47_201)),
+                    plugin_id: "builtin:float.reverb".to_owned(),
+                    at: 0,
+                })],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+    let mut discontinuities = 0;
+    let mut max_delta = 0.0;
+    for _ in 0..16 {
+        rt.process(&mut output);
+        measure_discontinuities(
+            &output,
+            &mut previous,
+            0.000_75,
+            &mut discontinuities,
+            &mut max_delta,
+        );
+    }
+    assert_eq!(discontinuities, 0, "max delta was {max_delta}");
+    assert_eq!(service.runtime_metrics().graph_swaps, 1);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
 fn configure_sdk_again_or_skip(test_name: &str) -> bool {
     let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let host = std::env::var_os("FLOAT_PLUGIN_HOST")
@@ -2969,6 +3092,56 @@ fn rt_block_time_distribution_is_reported() {
     let max = *durations.last().unwrap();
     println!(
         "phase3_rt effects=eq+comp block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
+        assert_no_alloc::violation_count()
+    );
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn reverb_rt_block_time_distribution_is_reported() {
+    let id = media_id(723);
+    let source = vec![0.125; 128 * 10_000];
+    let track = Track::from_parts(
+        track_id(31),
+        TrackKind::Audio,
+        "RT reverb benchmark",
+        vec![audio_clip(43, id, 0, 0, source.len() as i64)],
+        vec![EffectInstance::new(
+            InstanceId::from_uuid(Uuid::from_u128(724)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.reverb".to_owned(),
+            },
+            "benchmark-reverb",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[id]);
+    let mut service = build_service(project, media_map(&[(id, 1, &source)]));
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+    let mut output = [0.0; 256];
+    let mut durations = Vec::with_capacity(10_000);
+    assert_no_alloc::reset_violation_count();
+    for _ in 0..10_000 {
+        let started = Instant::now();
+        assert_no_alloc::assert_no_alloc(|| stream.process_block(&mut output).unwrap());
+        durations.push(started.elapsed().as_nanos() as u64);
+        std::hint::black_box(&output);
+    }
+    durations.sort_unstable();
+    let median = durations[durations.len() / 2];
+    let p99 = durations[durations.len() * 99 / 100];
+    let max = *durations.last().unwrap();
+    println!(
+        "phase3_rt effects=reverb block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
         assert_no_alloc::violation_count()
     );
     assert_eq!(assert_no_alloc::violation_count(), 0);

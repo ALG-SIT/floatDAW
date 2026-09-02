@@ -372,6 +372,17 @@ pub struct ToolApi {
 }
 
 impl ToolApi {
+    /// Maps the engine's narrow runtime health snapshot into the stable Tool/UI view.
+    ///
+    /// Callers that only need health should use this instead of taking a full
+    /// [`float_engine::EngineSnapshot`], which also clones retained history and parameter
+    /// metadata.
+    pub fn plugin_health_views(
+        health: &[float_engine::PluginHealthSnapshot],
+    ) -> Vec<PluginHealthView> {
+        plugin_health_views(health)
+    }
+
     /// Creates one connection-scoped Tool API and AI audit session.
     pub fn new(
         service: Arc<EngineServiceThread>,
@@ -4326,7 +4337,7 @@ mod tests {
             },
         ];
 
-        let views = plugin_health_views(&snapshots);
+        let views = ToolApi::plugin_health_views(&snapshots);
         assert_eq!(views.len(), 2);
 
         assert_eq!(views[0].status, PluginHealthStatus::Available);

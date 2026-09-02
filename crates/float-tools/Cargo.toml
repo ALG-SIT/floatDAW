@@ -15,6 +15,7 @@ float-engine = { path = "../float-engine" }
 float-media = { path = "../float-media" }
 float-ml = { path = "../float-ml" }
 float-persist = { path = "../float-persist" }
+hound.workspace = true
 axum = "0.8"
 blake3.workspace = true
 rmcp = { version = "1.7.0", features = ["transport-io", "transport-streamable-http-server"] }

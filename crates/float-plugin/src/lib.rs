@@ -309,6 +309,22 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Returns whether this processor de-zippers the parameter inside its DSP path.
+    pub fn parameter_is_smoothed(&self, id: &str) -> bool {
+        matches!(
+            (self, id),
+            (
+                Self::Reverb(_),
+                "predelay_ms" | "room_size" | "damping" | "width" | "mix"
+            )
+        )
+    }
+
+    /// Returns whether changing this parameter can alter reported processing latency.
+    pub fn parameter_affects_latency(&self, id: &str) -> bool {
+        matches!((self, id), (Self::Limiter(_), "lookahead_ms"))
+    }
+
     /// Processes one stereo frame in place without allocation or locking.
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         match self {

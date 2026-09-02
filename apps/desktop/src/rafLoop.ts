@@ -32,3 +32,21 @@ export function startRafLoop(
     scheduler.cancel(frameId);
   };
 }
+
+/** Schedules exactly one paint and returns a cancellation function. */
+export function scheduleRaf(
+  step: FrameRequestCallback,
+  scheduler: FrameScheduler = browserFrameScheduler,
+): () => void {
+  let active = true;
+  const frameId = scheduler.request((timestamp) => {
+    if (!active) return;
+    active = false;
+    step(timestamp);
+  });
+  return () => {
+    if (!active) return;
+    active = false;
+    scheduler.cancel(frameId);
+  };
+}

@@ -38,6 +38,8 @@ pub enum RtPluginParameter {
     CompressorReleaseMs,
     /// Compressor makeup gain.
     CompressorMakeupGainDb,
+    /// Any other registered built-in parameter, addressed by an allocation-free stable code.
+    BuiltinParamId(u8),
     /// Backend-neutral CLAP parameter id.
     ClapParamId(u32),
     /// Backend-neutral VST3 parameter id.
@@ -45,7 +47,7 @@ pub enum RtPluginParameter {
 }
 
 impl RtPluginParameter {
-    pub(crate) const fn builtin_id(self) -> Option<&'static str> {
+    pub(crate) fn builtin_id(self) -> Option<&'static str> {
         match self {
             Self::EqLowGainDb => Some("low_gain_db"),
             Self::EqMidGainDb => Some("mid_gain_db"),
@@ -56,8 +58,14 @@ impl RtPluginParameter {
             Self::CompressorAttackMs => Some("attack_ms"),
             Self::CompressorReleaseMs => Some("release_ms"),
             Self::CompressorMakeupGainDb => Some("makeup_gain_db"),
+            Self::BuiltinParamId(id) => builtin_parameter_name(id),
             Self::ClapParamId(_) | Self::Vst3ParamId(_) => None,
         }
+    }
+
+    /// Resolves a registered built-in parameter without retaining a heap-owned string in RT.
+    pub fn from_builtin_id(id: &str) -> Option<Self> {
+        builtin_parameter_code(id).map(Self::BuiltinParamId)
     }
 }
 
@@ -76,6 +84,8 @@ pub enum AutomationWrite {
     Suspend,
     /// Resume lane evaluation.
     Resume,
+    /// Apply a committed project parameter without changing automation write state.
+    Commit,
 }
 
 /// v3.3 §4 minimal Phase 0 processor event.
@@ -550,6 +560,7 @@ fn publish_overflow(
 const BUILTIN_PARAMETER_NAMESPACE: u64 = 0;
 const CLAP_PARAMETER_NAMESPACE: u64 = 1_u64 << 32;
 const VST3_PARAMETER_NAMESPACE: u64 = 2_u64 << 32;
+const GENERIC_BUILTIN_PARAMETER_NAMESPACE: u64 = 3_u64 << 32;
 
 const fn plugin_parameter_code(parameter: RtPluginParameter) -> u64 {
     match parameter {
@@ -562,15 +573,19 @@ const fn plugin_parameter_code(parameter: RtPluginParameter) -> u64 {
         RtPluginParameter::CompressorAttackMs => BUILTIN_PARAMETER_NAMESPACE + 6,
         RtPluginParameter::CompressorReleaseMs => BUILTIN_PARAMETER_NAMESPACE + 7,
         RtPluginParameter::CompressorMakeupGainDb => BUILTIN_PARAMETER_NAMESPACE + 8,
+        RtPluginParameter::BuiltinParamId(id) => GENERIC_BUILTIN_PARAMETER_NAMESPACE | id as u64,
         RtPluginParameter::ClapParamId(id) => CLAP_PARAMETER_NAMESPACE | id as u64,
         RtPluginParameter::Vst3ParamId(id) => VST3_PARAMETER_NAMESPACE | id as u64,
     }
 }
 
-const fn plugin_parameter_from_code(code: u64) -> Option<RtPluginParameter> {
+fn plugin_parameter_from_code(code: u64) -> Option<RtPluginParameter> {
     match code >> 32 {
         1 => Some(RtPluginParameter::ClapParamId(code as u32)),
         2 => Some(RtPluginParameter::Vst3ParamId(code as u32)),
+        3 => u8::try_from(code as u32).ok().and_then(|id| {
+            builtin_parameter_name(id).map(|_| RtPluginParameter::BuiltinParamId(id))
+        }),
         _ => match code {
             0 => Some(RtPluginParameter::EqLowGainDb),
             1 => Some(RtPluginParameter::EqMidGainDb),
@@ -594,6 +609,7 @@ const fn write_code(write: AutomationWrite) -> u8 {
         AutomationWrite::LatchEnd => 3,
         AutomationWrite::Suspend => 4,
         AutomationWrite::Resume => 5,
+        AutomationWrite::Commit => 6,
     }
 }
 
@@ -605,6 +621,110 @@ const fn write_from_code(code: u8) -> Option<AutomationWrite> {
         3 => Some(AutomationWrite::LatchEnd),
         4 => Some(AutomationWrite::Suspend),
         5 => Some(AutomationWrite::Resume),
+        6 => Some(AutomationWrite::Commit),
         _ => None,
+    }
+}
+
+fn builtin_parameter_code(id: &str) -> Option<u8> {
+    Some(match id {
+        "low_gain_db" => 0,
+        "mid_gain_db" => 1,
+        "mid_frequency_hz" => 2,
+        "high_gain_db" => 3,
+        "threshold_db" => 4,
+        "ratio" => 5,
+        "attack_ms" => 6,
+        "release_ms" => 7,
+        "makeup_gain_db" => 8,
+        "time_ms" => 9,
+        "sync" => 10,
+        "division" => 11,
+        "feedback" => 12,
+        "ping_pong" => 13,
+        "damping_hz" => 14,
+        "mix" => 15,
+        "predelay_ms" => 16,
+        "room_size" => 17,
+        "damping" => 18,
+        "width" => 19,
+        "ceiling_db" => 20,
+        "lookahead_ms" => 21,
+        "drive_db" => 22,
+        "output_trim_db" => 23,
+        "rate_hz" => 24,
+        "depth_ms" => 25,
+        "voices" => 26,
+        "hold_ms" => 27,
+        "waveform" => 28,
+        "decay_ms" => 29,
+        "sustain" => 30,
+        "filter_cutoff_hz" => 31,
+        "filter_resonance" => 32,
+        "filter_env_amount" => 33,
+        "velocity_sensitivity" => 34,
+        "gain_db" => 35,
+        _ => return None,
+    })
+}
+
+const fn builtin_parameter_name(id: u8) -> Option<&'static str> {
+    match id {
+        0 => Some("low_gain_db"),
+        1 => Some("mid_gain_db"),
+        2 => Some("mid_frequency_hz"),
+        3 => Some("high_gain_db"),
+        4 => Some("threshold_db"),
+        5 => Some("ratio"),
+        6 => Some("attack_ms"),
+        7 => Some("release_ms"),
+        8 => Some("makeup_gain_db"),
+        9 => Some("time_ms"),
+        10 => Some("sync"),
+        11 => Some("division"),
+        12 => Some("feedback"),
+        13 => Some("ping_pong"),
+        14 => Some("damping_hz"),
+        15 => Some("mix"),
+        16 => Some("predelay_ms"),
+        17 => Some("room_size"),
+        18 => Some("damping"),
+        19 => Some("width"),
+        20 => Some("ceiling_db"),
+        21 => Some("lookahead_ms"),
+        22 => Some("drive_db"),
+        23 => Some("output_trim_db"),
+        24 => Some("rate_hz"),
+        25 => Some("depth_ms"),
+        26 => Some("voices"),
+        27 => Some("hold_ms"),
+        28 => Some("waveform"),
+        29 => Some("decay_ms"),
+        30 => Some("sustain"),
+        31 => Some("filter_cutoff_hz"),
+        32 => Some("filter_resonance"),
+        33 => Some("filter_env_amount"),
+        34 => Some("velocity_sensitivity"),
+        35 => Some("gain_db"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod builtin_parameter_tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_builtin_parameter_round_trips_through_the_rt_code() {
+        for code in 0..=35 {
+            let name = builtin_parameter_name(code).expect("registered code");
+            let parameter = RtPluginParameter::from_builtin_id(name).expect("registered name");
+            assert_eq!(parameter.builtin_id(), Some(name));
+            assert_eq!(
+                plugin_parameter_from_code(plugin_parameter_code(parameter)),
+                Some(parameter)
+            );
+        }
+        assert!(RtPluginParameter::from_builtin_id("unknown").is_none());
     }
 }

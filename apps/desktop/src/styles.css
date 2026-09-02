@@ -261,6 +261,8 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .channel-buttons { display:flex; gap:3px; }.channel-buttons button { padding:3px 7px; font-size:8px; }.real-device-chain { display:flex; gap:6px; min-height:200px; padding:8px; overflow-x:auto; }.real-device-chain .rack-device { flex:0 0 190px; }.dock-empty { display:grid; min-height:200px; place-items:center; color:#7d8794; font-size:11px; }
 .effect-add { position:relative; flex:0 0 auto; }.effect-add > button { min-height:32px; }.effect-browser { position:absolute; z-index:20; bottom:38px; left:0; width:260px; max-height:360px; overflow:auto; padding:6px; border:1px solid #46515c; border-radius:5px; background:#171d22; box-shadow:0 12px 30px #0009; }.effect-browser > button { display:block; width:100%; padding:8px; text-align:left; border:0; border-bottom:1px solid #303943; background:transparent; }.effect-browser strong,.effect-browser small { display:block; }.effect-browser small { margin-top:3px; color:#9aa5af; white-space:normal; }.device-actions { display:flex; gap:3px; margin:5px 0; }.device-actions button { padding:2px 5px; font-size:8px; }
 .timeline-region-layer { position: absolute; z-index: 1; inset: 0; overflow: hidden; pointer-events: none; }
+.timeline-playhead { position: absolute; z-index: 2; top: 0; bottom: 0; width: 2px; pointer-events: none; background: #ff6633; transform: translateX(-1px); will-change: left; }
+.timeline-playhead::before { content: ""; position: absolute; top: 0; left: -4px; width: 0; height: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 7px solid #ff6633; }
 .timeline-region {
   position: absolute;
   display: flex;

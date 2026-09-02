@@ -28,7 +28,7 @@ import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
-import { startRafLoop } from "./rafLoop";
+import { scheduleRaf } from "./rafLoop";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
@@ -164,6 +164,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
+  const [peakVersion, setPeakVersion] = useState(0);
+  const [surfaceVersion, setSurfaceVersion] = useState(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   const projectEnd = Math.max(sampleRate, projectEndSample(tracks));
 
@@ -260,6 +262,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   }, []);
 
   useEffect(() => {
+    const canvas = glRef.current;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setSurfaceVersion((version) => version + 1));
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     const liveClipIds = new Set(tracks.flatMap((track) => track.clips.map((clip) => clip.clip_id)));
     for (const clipId of garbageCollectPeakCache(peaksRef.current, pendingPeaksRef.current, liveClipIds)) {
       rendererRef.current?.deletePeaks(clipId);
@@ -295,6 +305,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             startFrame: response.start_frame, endFrame: response.end_frame };
           peaksRef.current.set(clip.clip_id, peak);
           rendererRef.current?.updatePeaks(clip.clip_id, peak);
+          setPeakVersion((version) => version + 1);
         }).finally(() => pendingPeaksRef.current.delete(clip.clip_id));
       }
     }
@@ -414,7 +425,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const currentLoopStart = isDraggingLoop ? Math.min(loopDragStart, draggedLoopEnd) : loopStart;
     const currentLoopEnd = isDraggingLoop ? Math.max(loopDragStart, draggedLoopEnd) : loopEnd;
 
-    return startRafLoop(() => {
+    return scheduleRaf(() => {
       const vp = buildViewport();
       if (!vp) return;
       if (glRef.current!.width !== vp.widthPx || glRef.current!.height !== vp.heightPx
@@ -425,7 +436,6 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         vp,
         previewTracks,
         selectedClipIds,
-        playheadSample,
         peaksRef.current,
         currentLoopEnabled,
         currentLoopStart,
@@ -434,7 +444,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       );
       loadVisiblePeaks(vp);
     });
-  }, [buildViewport, loadVisiblePeaks, playheadSample, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd, peakVersion, surfaceVersion]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;
@@ -843,6 +853,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, trackLayouts.length > 0 ? trackLayouts[trackLayouts.length - 1].top + trackLayouts[trackLayouts.length - 1].height : RULER_HEIGHT_PX);
   const visibleSamples = view.samplesPerPixel * (glRef.current?.clientWidth ?? 1);
   const maxScroll = Math.max(0, projectEnd - visibleSamples);
+  const playheadLeft = (playheadSample - view.startSample) / view.samplesPerPixel;
+  const playheadVisible = playheadLeft >= 0 && playheadLeft <= (glRef.current?.clientWidth ?? 0);
 
   return <div className="timeline-editor">
     <div className="timeline-toolbar">
@@ -1005,6 +1017,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       </div>
 
       <canvas ref={overlayRef} className="timeline-overlay" style={{ position: "absolute", zIndex: 2, inset: 0, width: "100%", height: "100%", pointerEvents: "none" }} />
+      {playheadVisible && <div
+        className="timeline-playhead"
+        aria-hidden="true"
+        style={{ left: playheadLeft }}
+      />}
       {rubberBand && <div className="timeline-rubber-band" style={{ left: Math.min(rubberBand.startX, rubberBand.x), top: Math.min(rubberBand.startY, rubberBand.y),
         width: Math.abs(rubberBand.x - rubberBand.startX), height: Math.abs(rubberBand.y - rubberBand.startY) }} />}
       {menu && <div className="timeline-context-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>

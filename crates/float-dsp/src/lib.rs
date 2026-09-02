@@ -1711,6 +1711,10 @@ pub struct Reverb {
     predelay_position: AtomicUsize,
     combs: [[ReverbLine; 8]; 2],
     allpasses: [[ReverbLine; 4]; 2],
+    current_predelay_ms: AtomicFloat,
+    current_room_size: AtomicFloat,
+    current_damping: AtomicFloat,
+    current_width: AtomicFloat,
     current_mix: AtomicFloat,
     started: AtomicBool,
 }
@@ -1747,6 +1751,10 @@ impl Reverb {
                     )
                 })
             }),
+            current_predelay_ms: AtomicFloat::new(20.0),
+            current_room_size: AtomicFloat::new(0.65),
+            current_damping: AtomicFloat::new(0.35),
+            current_width: AtomicFloat::new(1.0),
             current_mix: AtomicFloat::new(0.25),
             started: AtomicBool::new(false),
         }
@@ -1761,8 +1769,15 @@ impl Reverb {
             "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
             _ => return false,
         }
-        if id == "mix" && !self.started.load(Ordering::Acquire) {
-            self.current_mix.store(value);
+        if !self.started.load(Ordering::Acquire) {
+            match id {
+                "predelay_ms" => self.current_predelay_ms.store(value),
+                "room_size" => self.current_room_size.store(value),
+                "damping" => self.current_damping.store(value),
+                "width" => self.current_width.store(value),
+                "mix" => self.current_mix.store(value),
+                _ => {}
+            }
         }
         true
     }
@@ -1782,12 +1797,15 @@ impl Reverb {
         let input = [*left, *right];
         self.started.store(true, Ordering::Release);
         let position = self.predelay_position.load(Ordering::Relaxed);
-        let delay = (self.predelay_ms.load() * self.sample_rate * 0.001).round() as usize;
+        let predelay_ms = smooth_atomic(&self.current_predelay_ms, self.predelay_ms.load(), 0.002);
+        let delay = (predelay_ms * self.sample_rate * 0.001).round() as usize;
         let read = (position + self.predelay[0].len() - delay.min(self.predelay[0].len() - 1))
             % self.predelay[0].len();
         let mut wet = [0.0; 2];
-        let feedback = (0.72 + self.room_size.load() * 0.25) as f32;
-        let damping = (self.damping.load() * 0.75) as f32;
+        let room_size = smooth_atomic(&self.current_room_size, self.room_size.load(), 0.002);
+        let damping = smooth_atomic(&self.current_damping, self.damping.load(), 0.002);
+        let feedback = (0.72 + room_size * 0.25) as f32;
+        let damping = (damping * 0.75) as f32;
         for channel in 0..2 {
             self.predelay[channel][position].store(input[channel].to_bits(), Ordering::Relaxed);
             let predelayed =
@@ -1801,7 +1819,7 @@ impl Reverb {
         }
         self.predelay_position
             .store((position + 1) % self.predelay[0].len(), Ordering::Relaxed);
-        let width = self.width.load() as f32;
+        let width = smooth_atomic(&self.current_width, self.width.load(), 0.002) as f32;
         let spread = [
             wet[0] * (0.5 + 0.5 * width) + wet[1] * (0.5 - 0.5 * width),
             wet[1] * (0.5 + 0.5 * width) + wet[0] * (0.5 - 0.5 * width),
@@ -1828,6 +1846,10 @@ impl Reverb {
             }
         }
         self.predelay_position.store(0, Ordering::Relaxed);
+        self.current_predelay_ms.store(self.predelay_ms.load());
+        self.current_room_size.store(self.room_size.load());
+        self.current_damping.store(self.damping.load());
+        self.current_width.store(self.width.load());
         self.current_mix.store(self.mix.load());
         self.started.store(false, Ordering::Release);
     }
@@ -2991,6 +3013,49 @@ mod tests {
             }
         }
         assert!(early > 0.0 && late < early, "early={early} late={late}");
+    }
+
+    #[test]
+    fn reverb_width_change_is_dezippered_inside_the_dsp() {
+        let control = Reverb::new(48_000);
+        let changed = Reverb::new(48_000);
+        for reverb in [&control, &changed] {
+            assert!(reverb.set_parameter("mix", 1.0));
+            assert!(reverb.set_parameter("predelay_ms", 0.0));
+        }
+        for frame in 0..8_000 {
+            let mut control_left = if frame == 0 { 1.0 } else { 0.0 };
+            let mut control_right = 0.0;
+            let mut changed_left = control_left;
+            let mut changed_right = control_right;
+            control.process_frame(&mut control_left, &mut control_right);
+            changed.process_frame(&mut changed_left, &mut changed_right);
+        }
+
+        assert!(changed.set_parameter("width", 0.0));
+        let mut first_delta = 0.0_f32;
+        let mut maximum_delta = 0.0_f32;
+        for frame in 0..4_000 {
+            let (mut control_left, mut control_right) = (0.0, 0.0);
+            let (mut changed_left, mut changed_right) = (0.0, 0.0);
+            control.process_frame(&mut control_left, &mut control_right);
+            changed.process_frame(&mut changed_left, &mut changed_right);
+            let delta = (changed_left - control_left)
+                .abs()
+                .max((changed_right - control_right).abs());
+            if frame == 0 {
+                first_delta = delta;
+            }
+            maximum_delta = maximum_delta.max(delta);
+        }
+        assert!(
+            maximum_delta > 0.0,
+            "width must eventually change the wet field"
+        );
+        assert!(
+            first_delta < maximum_delta * 0.05,
+            "first delta {first_delta} should be much smaller than settled delta {maximum_delta}"
+        );
     }
 
     #[test]

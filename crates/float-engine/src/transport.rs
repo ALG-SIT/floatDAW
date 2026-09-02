@@ -23,6 +23,7 @@ impl TransportControl {
     /// Moves the RT timeline position to an absolute project sample.
     pub fn seek(&self, sample: u64) {
         self.shared.position.store(sample, Ordering::Release);
+        self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Sets the runtime transport loop region.
@@ -96,6 +97,7 @@ impl TransportControl {
 pub(crate) struct TransportState {
     playing: AtomicBool,
     position: AtomicU64,
+    seek_epoch: AtomicU64,
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -109,6 +111,7 @@ impl TransportState {
         Arc::new(Self {
             playing: AtomicBool::new(false),
             position: AtomicU64::new(0),
+            seek_epoch: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
@@ -124,6 +127,10 @@ impl TransportState {
 
     pub(crate) fn position(&self) -> u64 {
         self.position.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn seek_epoch(&self) -> u64 {
+        self.seek_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn loop_enabled(&self) -> bool {

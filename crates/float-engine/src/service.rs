@@ -8,15 +8,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use float_core::{
     Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
     CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
-    InstanceId, MediaId, Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
+    InstanceId, MediaId, PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp,
+    TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
 
 use crate::{
-    BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia, PlaybackRuntime,
-    PluginHealthSnapshot, RtEventSender, RtProcessor, RuntimeMetrics, RuntimeShutdownError,
-    TransportControl, WorkerPoolConfig,
+    AutomationWrite, BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia,
+    PlaybackRuntime, PluginHealthSnapshot, RtEvent, RtEventSender, RtPluginParameter, RtProcessor,
+    RuntimeMetrics, RuntimeShutdownError, TransportControl, WorkerPoolConfig,
 };
 
 /// One stereo offline render produced by the normal graph compiler and processor.
@@ -370,6 +371,16 @@ impl EngineService {
                         | Command::SetCreativeIntentVector(_)
                 )
         });
+        let effect_updates = batch
+            .commands
+            .iter()
+            .map(|command| match command {
+                Command::SetEffectParam(update) => {
+                    Some((update.instance, update.param_id.clone(), update.value))
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, proposal_context)?
         else {
             unreachable!("propose context must return a draft");
@@ -386,6 +397,11 @@ impl EngineService {
         if let Some(graph) = graph {
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
+        } else if effect_updates
+            .as_ref()
+            .is_some_and(|updates| self.apply_effect_updates(updates))
+        {
+            // The exact live plug-in targets were updated without replaying the whole chain.
         } else if !self.runtime.update_parameters(self.bus.project()) {
             let graph =
                 self.compiler
@@ -396,6 +412,48 @@ impl EngineService {
         self.log_committed_entry(result.revision());
         self.notify_revision();
         Ok(result)
+    }
+
+    fn apply_effect_updates(&mut self, updates: &[(InstanceId, String, f64)]) -> bool {
+        let mut external = Vec::with_capacity(updates.len());
+        for (instance, parameter, value) in updates {
+            let builtin = self.bus.project().tracks().iter().find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == *instance)
+                    .map(|effect| effect.plugin_id().backend == PluginBackendKind::BuiltIn)
+            });
+            match builtin {
+                Some(true) => {
+                    let Some(parameter) = RtPluginParameter::from_builtin_id(parameter) else {
+                        return false;
+                    };
+                    if self
+                        .runtime
+                        .event_sender()
+                        .send(
+                            1,
+                            BlockEvent {
+                                sample_offset: 0,
+                                event: RtEvent::SetPluginParam {
+                                    instance: *instance,
+                                    parameter,
+                                    value: *value,
+                                    write: AutomationWrite::Commit,
+                                },
+                            },
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                Some(false) => external.push((*instance, parameter.clone(), *value)),
+                None => return false,
+            }
+        }
+        self.runtime.update_effect_parameters(&external)
     }
 
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
@@ -1130,6 +1188,9 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    QueryPluginHealth {
+        response: mpsc::SyncSender<Vec<PluginHealthSnapshot>>,
+    },
     QueryMasterMeter {
         response: mpsc::SyncSender<crate::MasterMeterSnapshot>,
     },
@@ -1311,6 +1372,20 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Snapshot { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Returns only the live plug-in health projection without cloning project history or
+    /// dynamic parameter metadata. This is suitable for low-frequency UI health polling.
+    pub fn query_plugin_health(
+        &self,
+    ) -> Result<Vec<PluginHealthSnapshot>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryPluginHealth { response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -1864,6 +1939,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
         match request {
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
+            }
+            ServiceRequest::QueryPluginHealth { response } => {
+                let _ = response.send(service.runtime.plugin_health());
             }
             ServiceRequest::Propose {
                 batch,
