@@ -1,0 +1,254 @@
+//! Launch argument parsing shared by the Tauri shell and the headless entry point.
+//!
+//! Parsing is pure so the exact dialog-free guarantees of `--non-interactive` and
+//! `--headless` can be unit tested without a window.
+
+use std::path::PathBuf;
+
+use crate::boot::{BackupPolicy, UncleanShutdownPolicy};
+
+/// Environment variable equivalent to `--non-interactive`.
+pub const NON_INTERACTIVE_ENV: &str = "FLOAT_NON_INTERACTIVE";
+
+/// Parsed command line of `float-desktop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchArgs {
+    /// Run as an MCP stdio server instead of an editor.
+    pub mcp_stdio: bool,
+    /// Explicit project directory.
+    pub project: Option<PathBuf>,
+    /// Create a new project instead of opening `project`.
+    pub new_project: bool,
+    /// Do not open an audio device (null backend, real-time paced).
+    pub no_audio: bool,
+    /// Never show any dialog; resolve startup questions by policy.
+    pub non_interactive: bool,
+    /// Do not create a window or initialize Tauri at all. Implies `non_interactive`.
+    pub headless: bool,
+    /// Autosave policy after an unclean shutdown.
+    pub on_unclean: UncleanShutdownPolicy,
+    /// Validated-backup policy.
+    pub on_backup: BackupPolicy,
+    /// Where the automation RPC socket and discovery file go (default: `<project>/.floatdaw`).
+    pub automation_dir: Option<PathBuf>,
+    /// Loopback HTTP port for the automation IPC shim (`0` = ephemeral, `None` = disabled).
+    pub automation_http_port: Option<u16>,
+    /// Enable the automation RPC server in the GUI shell (always on when headless).
+    pub automation: bool,
+}
+
+impl Default for LaunchArgs {
+    fn default() -> Self {
+        Self {
+            mcp_stdio: false,
+            project: None,
+            new_project: false,
+            no_audio: false,
+            non_interactive: false,
+            headless: false,
+            on_unclean: UncleanShutdownPolicy::Discard,
+            on_backup: BackupPolicy::Abort,
+            automation_dir: None,
+            automation_http_port: None,
+            automation: false,
+        }
+    }
+}
+
+/// Argument errors that must abort the process before any window exists.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LaunchArgsError {
+    /// `--permission` is reserved for internal trusted paths.
+    #[error("--permission is rejected for external stdio entry points")]
+    PermissionRejected,
+    /// A flag that requires a value was given without one.
+    #[error("{0} requires a value")]
+    MissingValue(String),
+    /// A flag value was not one of the accepted choices.
+    #[error("invalid value {value:?} for {flag}; expected one of {expected}")]
+    InvalidValue {
+        /// Flag name.
+        flag: String,
+        /// Offending value.
+        value: String,
+        /// Accepted values.
+        expected: &'static str,
+    },
+    /// `--non-interactive` / `--headless` without `--project`: nothing to open, and asking is
+    /// exactly what those flags forbid.
+    #[error("--project PATH is required with --non-interactive or --headless")]
+    ProjectRequired,
+    /// `--mcp-stdio` without `--project`.
+    #[error("--project PATH is required when running with --mcp-stdio")]
+    McpProjectRequired,
+}
+
+impl LaunchArgs {
+    /// Parses the process arguments (without the program name) plus the environment.
+    pub fn parse<I: IntoIterator<Item = String>>(
+        args: I,
+        env_non_interactive: bool,
+    ) -> Result<Self, LaunchArgsError> {
+        let mut result = Self {
+            non_interactive: env_non_interactive,
+            ..Self::default()
+        };
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let mut value = |flag: &str| {
+                args.next()
+                    .ok_or_else(|| LaunchArgsError::MissingValue(flag.to_owned()))
+            };
+            match arg.as_str() {
+                "--mcp-stdio" => result.mcp_stdio = true,
+                "--project" => result.project = Some(PathBuf::from(value("--project")?)),
+                "--new-project" => result.new_project = true,
+                "--no-audio" => result.no_audio = true,
+                "--non-interactive" => result.non_interactive = true,
+                "--headless" => {
+                    result.headless = true;
+                    result.non_interactive = true;
+                    result.automation = true;
+                }
+                "--automation" => result.automation = true,
+                "--automation-dir" => {
+                    result.automation_dir = Some(PathBuf::from(value("--automation-dir")?));
+                }
+                "--automation-http-port" => {
+                    let raw = value("--automation-http-port")?;
+                    result.automation_http_port =
+                        Some(raw.parse().map_err(|_| LaunchArgsError::InvalidValue {
+                            flag: "--automation-http-port".to_owned(),
+                            value: raw,
+                            expected: "0-65535",
+                        })?);
+                }
+                "--on-unclean" => {
+                    let raw = value("--on-unclean")?;
+                    result.on_unclean = match raw.as_str() {
+                        "recover" => UncleanShutdownPolicy::Recover,
+                        "discard" => UncleanShutdownPolicy::Discard,
+                        _ => {
+                            return Err(LaunchArgsError::InvalidValue {
+                                flag: "--on-unclean".to_owned(),
+                                value: raw,
+                                expected: "recover, discard",
+                            });
+                        }
+                    };
+                }
+                "--on-backup" => {
+                    let raw = value("--on-backup")?;
+                    result.on_backup = match raw.as_str() {
+                        "accept" => BackupPolicy::Accept,
+                        "abort" => BackupPolicy::Abort,
+                        _ => {
+                            return Err(LaunchArgsError::InvalidValue {
+                                flag: "--on-backup".to_owned(),
+                                value: raw,
+                                expected: "accept, abort",
+                            });
+                        }
+                    };
+                }
+                "--permission" => return Err(LaunchArgsError::PermissionRejected),
+                // Unknown arguments are ignored for compatibility with OS launch arguments
+                // (e.g. `-psn_...` on macOS).
+                _ => {}
+            }
+        }
+        if result.mcp_stdio && result.project.is_none() {
+            return Err(LaunchArgsError::McpProjectRequired);
+        }
+        if result.non_interactive && result.project.is_none() && !result.mcp_stdio {
+            return Err(LaunchArgsError::ProjectRequired);
+        }
+        Ok(result)
+    }
+
+    /// Parses `std::env::args()` and `FLOAT_NON_INTERACTIVE`.
+    pub fn from_process() -> Result<Self, LaunchArgsError> {
+        let env = std::env::var(NON_INTERACTIVE_ENV).is_ok_and(|v| v == "1" || v == "true");
+        Self::parse(std::env::args().skip(1), env)
+    }
+
+    /// Whether any native dialog may be shown during startup.
+    pub const fn dialogs_allowed(&self) -> bool {
+        !self.non_interactive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<LaunchArgs, LaunchArgsError> {
+        LaunchArgs::parse(args.iter().map(|s| (*s).to_owned()), false)
+    }
+
+    #[test]
+    fn headless_implies_non_interactive_and_automation() {
+        let args = parse(&["--headless", "--project", "/tmp/p.floatproj", "--no-audio"]).unwrap();
+        assert!(args.headless && args.non_interactive && args.automation && args.no_audio);
+        assert!(!args.dialogs_allowed());
+        assert_eq!(args.project, Some(PathBuf::from("/tmp/p.floatproj")));
+    }
+
+    #[test]
+    fn non_interactive_requires_project() {
+        assert_eq!(
+            parse(&["--non-interactive"]),
+            Err(LaunchArgsError::ProjectRequired)
+        );
+        assert_eq!(
+            parse(&["--headless"]),
+            Err(LaunchArgsError::ProjectRequired)
+        );
+        assert_eq!(
+            LaunchArgs::parse(std::iter::empty(), true),
+            Err(LaunchArgsError::ProjectRequired)
+        );
+    }
+
+    #[test]
+    fn policies_parse_and_reject_unknown_values() {
+        let args = parse(&[
+            "--non-interactive",
+            "--project",
+            "p",
+            "--on-unclean",
+            "recover",
+            "--on-backup",
+            "accept",
+            "--automation-http-port",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(args.on_unclean, UncleanShutdownPolicy::Recover);
+        assert_eq!(args.on_backup, BackupPolicy::Accept);
+        assert_eq!(args.automation_http_port, Some(0));
+        assert!(matches!(
+            parse(&["--project", "p", "--on-unclean", "maybe"]),
+            Err(LaunchArgsError::InvalidValue { .. })
+        ));
+        assert_eq!(
+            parse(&["--project", "p", "--on-backup"]),
+            Err(LaunchArgsError::MissingValue("--on-backup".to_owned()))
+        );
+    }
+
+    #[test]
+    fn interactive_launch_without_project_is_allowed_and_permission_is_rejected() {
+        let args = parse(&[]).unwrap();
+        assert!(args.dialogs_allowed());
+        assert_eq!(args.project, None);
+        assert_eq!(
+            parse(&["--permission", "x"]),
+            Err(LaunchArgsError::PermissionRejected)
+        );
+        assert_eq!(
+            parse(&["--mcp-stdio"]),
+            Err(LaunchArgsError::McpProjectRequired)
+        );
+    }
+}

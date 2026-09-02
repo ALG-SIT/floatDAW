@@ -23,6 +23,10 @@ crate-type = ["lib", "cdylib", "staticlib"]
 name = "float-desktop"
 path = "src/main.rs"
 
+[[bin]]
+name = "floatctl"
+path = "src/bin/floatctl.rs"
+
 [build-dependencies]
 tauri-build = { version = "2.6.2", features = [] }
 
@@ -51,7 +55,9 @@ schemars.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
 thiserror.workspace = true
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "time", "net", "sync"] }
+axum = "0.8"
+tokio-stream = "0.1"
 uuid.workspace = true
 reqwest = { version = "0.13.4", features = ["json"] }
 keyring = "3"

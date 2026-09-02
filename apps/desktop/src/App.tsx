@@ -50,6 +50,7 @@ import {
 import { ResyncCoordinator } from "./resync";
 import type { DesktopState as DesktopStateType } from "./types";
 import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
+import { registerAutomationSource } from "./automationHooks";
 import { runImportJob, type ImportProgressPayload } from "./importJob";
 import type {
   Batch,
@@ -1380,6 +1381,40 @@ export default function App() {
     };
     void fetchMcpUrl();
   }, []);
+
+  useEffect(() => {
+    registerAutomationSource(() => ({
+      project: ui.project,
+      transport: ui.transport ?? ui.project?.transport ?? null,
+      selectedClipIds,
+      lastSelectedClipId,
+      showProjectStart,
+      showSettings,
+      showShortcutsHelp,
+      paletteOpen,
+      browserOpen,
+      contextTab,
+      layoutProfile,
+      settingsNotice,
+      settingsError,
+      aiError,
+    }));
+  }, [
+    ui.project,
+    ui.transport,
+    selectedClipIds,
+    lastSelectedClipId,
+    showProjectStart,
+    showSettings,
+    showShortcutsHelp,
+    paletteOpen,
+    browserOpen,
+    contextTab,
+    layoutProfile,
+    settingsNotice,
+    settingsError,
+    aiError,
+  ]);
 
   // Re-sync coordinator: the backend revision is authoritative; this owns the
   // local cursor and performs single-shot snapshot recovery whenever the

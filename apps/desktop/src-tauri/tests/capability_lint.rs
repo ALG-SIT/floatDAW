@@ -53,6 +53,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "arm_recording",
     "start_recording",
     "stop_recording",
+    "inject_midi",
     "get_app_settings",
     "set_app_settings",
     "list_loop_library",

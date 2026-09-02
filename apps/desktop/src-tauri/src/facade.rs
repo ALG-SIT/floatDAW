@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+
+use crate::events::EventSink;
 
 use float_core::{
     ActionId, ActionSource, Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext,
@@ -16,9 +17,9 @@ use float_core::{
 };
 use float_engine::{
     AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
-    CpalInputStream, EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress,
-    InputDeviceInfo, InputStreamRequest, MidiCaptureMonitor, MidiInputStream, MidiRecordingWriter,
-    RecordedAudio, RecordingError, RecordingStatus,
+    EngineServiceThread, EngineServiceThreadError, ExportConfig, ExportProgress, InjectedMidiEvent,
+    InjectedMidiInput, InputDeviceInfo, InputStreamRequest, MidiCaptureMonitor, MidiInputStream,
+    MidiRecordingWriter, RecordedAudio, RecordingError, RecordingStatus, open_file_input,
 };
 use float_media::MediaImportService;
 use float_media::MissingFileResolution;
@@ -331,7 +332,7 @@ pub enum DesktopError {
 
 enum ActiveRecording {
     Audio {
-        stream: CpalInputStream,
+        stream: Box<dyn AudioInputStream + Send>,
         stop: Arc<AtomicBool>,
         writer: JoinHandle<Result<RecordedAudio, RecordingError>>,
         monitor: AudioCaptureMonitor,
@@ -339,7 +340,8 @@ enum ActiveRecording {
         track: TrackId,
     },
     Midi {
-        _stream: MidiInputStream,
+        _stream: Option<MidiInputStream>,
+        injected: Option<Arc<InjectedMidiInput>>,
         writer: MidiRecordingWriter,
         monitor: MidiCaptureMonitor,
         start_sample: u64,
@@ -536,9 +538,10 @@ impl DesktopFacade {
     pub fn recording_inputs(&self) -> Result<Vec<InputDeviceInfo>, DesktopError> {
         let mut devices = CpalBackend::new()
             .enumerate_input_devices()
-            .map_err(RecordingError::from)?;
+            .unwrap_or_default();
         devices.extend(
-            float_engine::enumerate_midi_inputs()?
+            float_engine::enumerate_midi_inputs()
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(id, name)| InputDeviceInfo {
                     id,
@@ -546,6 +549,16 @@ impl DesktopFacade {
                     is_default: false,
                 }),
         );
+        devices.push(InputDeviceInfo {
+            id: "midi-inject".to_owned(),
+            name: "Injected MIDI (automation)".to_owned(),
+            is_default: false,
+        });
+        devices.push(InputDeviceInfo {
+            id: "file:<path>".to_owned(),
+            name: "WAV file input (automation; replace <path>)".to_owned(),
+            is_default: false,
+        });
         Ok(devices)
     }
 
@@ -651,9 +664,23 @@ impl DesktopFacade {
                     channels: 1,
                     block_size: 256,
                 };
-                let stream = backend
-                    .open_input(request, sink.into_gated_callback(count_in))
-                    .map_err(RecordingError::from)?;
+                let callback = sink.into_gated_callback(count_in);
+                let stream: Box<dyn AudioInputStream + Send> = match controller
+                    .status
+                    .input_source
+                    .as_deref()
+                    .and_then(|source| source.strip_prefix("file:"))
+                {
+                    Some(path) => Box::new(
+                        open_file_input(Path::new(path), request, callback)
+                            .map_err(RecordingError::from)?,
+                    ),
+                    None => Box::new(
+                        backend
+                            .open_input(request, callback)
+                            .map_err(RecordingError::from)?,
+                    ),
+                };
                 stream.start().map_err(RecordingError::from)?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let worker_stop = Arc::clone(&stop);
@@ -681,20 +708,29 @@ impl DesktopFacade {
             TrackKind::Midi => {
                 let (sink, writer) = MidiRecordingWriter::create(65_536)?;
                 let monitor = sink.monitor();
-                let index = controller
-                    .status
-                    .input_source
-                    .as_deref()
-                    .and_then(|id| id.strip_prefix("midir:"))
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
-                let stream = float_engine::open_midi_input(
-                    index,
-                    snapshot.project().meta().sample_rate(),
-                    sink,
-                )?;
+                let sample_rate = snapshot.project().meta().sample_rate();
+                let (stream, injected) =
+                    if controller.status.input_source.as_deref() == Some("midi-inject") {
+                        (
+                            None,
+                            Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
+                        )
+                    } else {
+                        let index = controller
+                            .status
+                            .input_source
+                            .as_deref()
+                            .and_then(|id| id.strip_prefix("midir:"))
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0);
+                        (
+                            Some(float_engine::open_midi_input(index, sample_rate, sink)?),
+                            None,
+                        )
+                    };
                 controller.active = Some(ActiveRecording::Midi {
                     _stream: stream,
+                    injected,
                     writer,
                     monitor,
                     start_sample,
@@ -711,6 +747,24 @@ impl DesktopFacade {
         controller.status.recording = true;
         controller.status.preview_frames = 0;
         Ok(controller.status.clone())
+    }
+
+    /// Injects automation MIDI only while the active recording selected `midi-inject`.
+    pub fn inject_midi(&self, events: Vec<InjectedMidiEvent>) -> Result<usize, DesktopError> {
+        let injected = self
+            .recording
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .active
+            .as_ref()
+            .and_then(|active| match active {
+                ActiveRecording::Midi { injected, .. } => injected.clone(),
+                ActiveRecording::Audio { .. } => None,
+            })
+            .ok_or(RecordingError::InvalidConfiguration(
+                "recording is not using midi-inject input",
+            ))?;
+        Ok(injected.inject(&events)?)
     }
 
     /// Stops capture and commits the resulting clip as one undoable Command batch.
@@ -798,6 +852,7 @@ impl DesktopFacade {
             }
             ActiveRecording::Midi {
                 _stream: _,
+                injected: _,
                 mut writer,
                 monitor: _,
                 start_sample,
@@ -1161,15 +1216,15 @@ impl DesktopFacade {
     /// be installed *before* any work starts. When the backend minted the id and returned it,
     /// a cache hit could complete — and emit `done` — before the client had subscribed, and
     /// the client then waited forever for an event that had already been delivered.
-    fn spawn_import_job<R, F>(
+    fn spawn_import_job<S, F>(
         &self,
-        app: tauri::AppHandle<R>,
+        app: S,
         source: &Path,
         job_id: String,
         build_batch: F,
     ) -> Result<String, DesktopError>
     where
-        R: tauri::Runtime,
+        S: EventSink,
         F: FnOnce(&float_media::ImportedMedia, i64) -> Result<Batch, DesktopError> + Send + 'static,
     {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1221,9 +1276,9 @@ impl DesktopFacade {
     }
 
     /// Imports one WAV and commits media, and clip creation to an existing track as one batch.
-    pub fn import_media_to_track<R: tauri::Runtime>(
+    pub fn import_media_to_track<S: EventSink>(
         &self,
-        app: tauri::AppHandle<R>,
+        app: S,
         source: &Path,
         track_id: TrackId,
         start_sample: i64,
@@ -1262,9 +1317,9 @@ impl DesktopFacade {
     }
 
     /// Imports one WAV and commits media, track, and clip creation as one batch at a specified start sample.
-    pub fn import_media_new_track<R: tauri::Runtime>(
+    pub fn import_media_new_track<S: EventSink>(
         &self,
-        app: tauri::AppHandle<R>,
+        app: S,
         source: &Path,
         start_sample: i64,
         job_id: String,
@@ -1815,13 +1870,13 @@ impl DesktopFacade {
     }
 
     /// Spawns a background thread to export mixed-down or stemmed audio.
-    pub fn export_audio(
+    pub fn export_audio<S: EventSink>(
         &self,
-        app: tauri::AppHandle,
+        app: S,
         config: ExportConfig,
     ) -> Result<(), DesktopError> {
         let progress_callback = Box::new(move |event: ExportProgress| {
-            let _ = app.emit("float://export-progress", event);
+            app.emit_event("float://export-progress", event);
         });
         self.service.export_audio(config, progress_callback)?;
         Ok(())
@@ -2087,8 +2142,8 @@ impl<F: Fn(&str, f32) + Sync> float_media::ImportObserver for ImportJobObserver<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_import_job<R, F>(
-    app: tauri::AppHandle<R>,
+fn run_import_job<S, F>(
+    app: S,
     service: Arc<EngineServiceThread>,
     project_dir: PathBuf,
     source: PathBuf,
@@ -2097,7 +2152,7 @@ fn run_import_job<R, F>(
     finished: Arc<AtomicBool>,
     build_batch: F,
 ) where
-    R: tauri::Runtime,
+    S: EventSink,
     F: FnOnce(&float_media::ImportedMedia, i64) -> Result<Batch, DesktopError> + Send + 'static,
 {
     let file_name = source
@@ -2111,7 +2166,7 @@ fn run_import_job<R, F>(
         let job_id = job_id.clone();
         let file_name = file_name.clone();
         move |stage: &str, progress: f32, error: Option<String>| {
-            let _ = app.emit(
+            app.emit_event(
                 "float://import-progress",
                 ImportProgress {
                     job_id: job_id.clone(),
