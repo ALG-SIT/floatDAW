@@ -99,6 +99,29 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 
 テストを実行できない場合は、未実行のコマンドと理由をPRへ明記します。「通るはず」を成功扱いにしません。ignoredテストは、その前提（実機、live service、release計測など）を満たしたときだけ明示的に実行します。
 
+## エージェント単独での動作検証（人間の確認に依存しない）
+
+人間の目・耳・手を介さずに検証する公式経路は `docs/ai/agent_verification_guide.md` にまとめている。要点:
+
+- ウィンドウもダイアログも出さずに全機能を操作する: `floatctl launch --project P --new-project --no-audio --http-port 0`
+  → `floatctl --project P <Tauriコマンド名> '<params JSON>'`。メソッドは `commands.rs` の Tauri コマンドと同名で、
+  契約テスト `apps/desktop/src-tauri/tests/automation_contract.rs` が欠落を検出する。
+  **Tauri コマンドを追加・変更したら `automation.rs` の dispatch と `METHODS` も同じ PR で更新する。**
+- GUI を起動する必要がある場合も `--project P --non-interactive`（＋`--automation`）でダイアログを出さない。
+  `boot.rs` / `headless.rs` に `dialog()` や `tauri::` を持ち込まない（`tests/boot_non_interactive.rs` が検査する）。
+- 実際に出ている音は `floatctl … capture out.wav --seconds N`（RT コールバック末尾のマスター出力タップ、bit-exact）で保存し、
+  `float-audio-lab analyze` / `compare` で数値化する。決定的な比較はオフラインレンダ（`render_preview` / `compare_preview`）。
+- UI の描画・操作は `apps/desktop` の `npm run floatui -- --project P open|snapshot|screenshot|click|dom|console` で、
+  本物の React UI を Chromium から実バックエンドに接続して確認する。`snapshot` と `floatctl state` の突き合わせで
+  バックエンドと表示の一致を判定する。ネイティブ WKWebView 固有の確認だけ wdio E2E を使う。
+- 標準ゲート: `scripts/agent_accept.sh`（headless 一括受け入れ、CI の `agent-acceptance` job と同一）、
+  `scripts/plugin_degrade_matrix.sh`（`FLOAT_DISABLED_PLUGIN_BACKENDS` によるプラグイン欠如時の degrade）、
+  `cargo test -p float-engine --test golden_render_0082`（ゴールデン WAV 回帰。意図した DSP 変更は `FLOAT_UPDATE_GOLDEN=1` で更新し PR に説明）。
+  録音は `floatctl record-audio` / `record-midi`（`file:<wav>` / `midi-inject` 入力）で無人検証する。
+  受け入れ条件は `docs/tasks/_acceptance_template.md` の形式で機械判定可能に書く。
+- 報告書には、実行した `floatctl` / `floatui` / `float-audio-lab` の手順と数値（peak/rms/dropped/xrun、track 数、revision）、
+  スクリーンショットのパスを貼る。「動くはず」を成功扱いにしない。
+
 ## 実装・レビューの基準
 
 - Rustは`rustfmt`準拠、Clippy warning 0。公開APIには意味のあるdoc commentを付ける。
