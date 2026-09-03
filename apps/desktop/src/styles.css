@@ -224,22 +224,26 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .arrangement-grid { display:grid; grid-template-columns:200px minmax(0,1fr); min-width:720px; }
 .track-headers { position:relative; z-index:3; border-right:1px solid var(--line); background:#12171d; }
 .track-header-ruler { height:48px; padding:30px 8px 6px; border-bottom:1px solid var(--line); color:#6f7987; font-size:8px; letter-spacing:.12em; }
-.track-header { position:relative; height:96px; overflow:visible; border-bottom:1px solid #293039; border-left:4px solid; padding:5px 6px; background:#151b22; }
+.track-header { position:relative; height:96px; overflow:visible; border-bottom:1px solid #293039; border-left:4px solid; padding:4px 6px; background:#151b22; display:flex; flex-direction:column; gap:4px; }
 .track-header.selected,.channel-strip.selected { background:#202936; box-shadow:inset 0 0 0 1px #4a627b; }
-.track-header-title { position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:5px; align-items:center; }
+.track-header-title { position:relative; display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; gap:4px; align-items:center; min-height:22px; max-height:22px; }
 .track-header-title strong,.track-header-title input { min-width:0; overflow:hidden; border:0; color:#e8edf3; background:transparent; font-size:10px; text-overflow:ellipsis; white-space:nowrap; }
 .track-header-title small { color:#727e8c; font-size:7px; }.track-menu { border:0; padding:0 3px; background:transparent; }
-.track-delete-menu { position:absolute; z-index:8; top:22px; right:0; padding:5px 8px; color:#ff9eaa; white-space:nowrap; }
-.track-header-controls { display:grid; grid-template-columns:repeat(6, max-content); grid-template-rows:38px 22px; column-gap:4px; row-gap:2px; align-items:center; height:62px; }
-.track-header-controls > button { min-width:24px; min-height:24px; padding:3px 5px; font-size:8px; }
-.track-header-controls .track-input-select { grid-column:1 / -1; width:100%; min-width:0; height:22px; padding:1px 5px; overflow:hidden; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }
+.track-context-menu { position:absolute; z-index:8; top:22px; right:0; display:grid; min-width:130px; border:1px solid #46515f; border-radius:4px; padding:4px; background:#171d25; box-shadow:0 6px 18px #000a; }
+.track-context-menu button { border:0; border-radius:2px; padding:4px 8px; text-align:left; background:transparent; font-size:9px; white-space:nowrap; }
+.track-context-menu button:hover:not(:disabled) { background:#293543; }
+.track-context-menu .track-delete-item { color:#ff9eaa; }
+.track-header-controls { display:grid; grid-template-columns:repeat(6, max-content); grid-template-rows:28px 18px; column-gap:4px; row-gap:2px; align-items:center; }
+.track-header-controls > button { min-width:22px; min-height:20px; padding:2px 4px; font-size:8px; }
+.track-header-controls .track-input-select { grid-column:1 / -1; width:100%; min-width:0; height:18px; padding:1px 4px; overflow:hidden; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }
+/* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */
 .add-track-row { display:flex; gap:4px; height:50px; padding:8px 5px; }.add-track-row button { flex:1; padding:4px; font-size:8px; }
 .add-track-row .primary-action { border-color:#64cbb0; color:#09120f; background:#64cbb0; }
 .knob-control { display:grid; justify-items:center; gap:1px; }.knob-control > span { color:#8e98a5; font-size:7px; }
 .knob { position:relative; width:34px; height:34px; border:2px solid #3c4651; border-radius:50%; padding:0; background:#202831; }
 .knob-control.small .knob { width:25px; height:25px; }.knob i { position:absolute; left:50%; bottom:50%; width:2px; height:40%; background:#87cfba; transform-origin:50% 100%; }
 .peak-meter { display:flex; gap:1px; border:0; border-radius:2px; padding:1px; background:#080b0e; }
-.peak-meter.horizontal { position:absolute; right:6px; bottom:4px; width:76px; height:7px; flex-direction:column; }.peak-meter.vertical { width:11px; height:132px; align-items:flex-end; }
+.peak-meter.horizontal { position:relative; width:100%; height:7px; flex-direction:column; margin-top:auto; }.peak-meter.vertical { width:11px; height:132px; align-items:flex-end; }
 .peak-meter i { display:block; background:linear-gradient(90deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }.peak-meter.vertical i { width:4px; align-self:flex-end; background:linear-gradient(0deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }.peak-meter.clipped { box-shadow:inset 0 0 0 1px #f44; }
 .bottom-dock {
   display: flex;
