@@ -1,4 +1,4 @@
-import type { ClipDetail, TempoChange, TrackDetail } from "./types";
+import type { ClipDetail, ClipPlacement, DurationValue, TempoChange, TrackDetail } from "./types";
 
 export const TICKS_PER_QUARTER = 960_000;
 
@@ -157,6 +157,83 @@ function extentEndSample(
     ? clip.placement.start
     : sampleToBeatTick(startSample, vp);
   return beatTickToSample(startBeat + clip.extent.len, vp);
+}
+
+// --- Clip timebase boundary -------------------------------------------------
+// Clips carry either absolute (sample) or musical (canonical tick) placement and
+// extent. Every UI geometry and editing calculation works in timeline samples;
+// these helpers are the only place where a clip's own timebase is entered or
+// left, so no other module reimplements the conversion.
+
+/** Timeline sample of a clip's start, whatever timebase the clip uses. */
+export function clipStartSample(clip: ClipDetail, vp: Viewport): number {
+  return placementToSample(clip.placement, vp) ?? 0;
+}
+
+/** Timeline sample of a clip's end (exclusive). */
+export function clipEndSample(clip: ClipDetail, vp: Viewport): number {
+  const start = clipStartSample(clip, vp);
+  return extentEndSample(clip, start, vp) ?? start;
+}
+
+/** Clip length measured on the timeline in samples. */
+export function clipLengthSamples(clip: ClipDetail, vp: Viewport): number {
+  return Math.max(0, clipEndSample(clip, vp) - clipStartSample(clip, vp));
+}
+
+/**
+ * Exact musical tick of a clip's start.
+ *
+ * For a musical placement this is the stored tick itself: converting to samples
+ * and back rounds, and at 120 BPM / 48 kHz one sample is 40 ticks, so a
+ * round-tripped anchor drifts the endpoints of any length derived from it.
+ */
+export function clipStartTick(clip: ClipDetail, vp: Viewport): number {
+  return clip.placement.type === "musical"
+    ? clip.placement.start
+    : sampleToBeatTick(clip.placement.start, vp);
+}
+
+/** Exact musical tick of a clip's end (exclusive). */
+export function clipEndTick(clip: ClipDetail, vp: Viewport): number {
+  if (clip.extent.type === "musical") return clipStartTick(clip, vp) + clip.extent.len;
+  return sampleToBeatTick(clipEndSample(clip, vp), vp);
+}
+
+/** Expresses a timeline sample position in `clip`'s own placement timebase. */
+export function placementAtSample(
+  sample: number,
+  clip: ClipDetail,
+  vp: Viewport,
+): ClipPlacement {
+  const clamped = Math.max(0, sample);
+  if (clip.placement.type === "absolute") {
+    return { type: "absolute", start: Math.round(clamped) };
+  }
+  return { type: "musical", start: Math.max(0, Math.round(sampleToBeatTick(clamped, vp))) };
+}
+
+/**
+ * Expresses a timeline-sample duration in `clip`'s own extent domain.
+ * Musical extents are anchored at `anchorSample` because tempo changes make the
+ * tick-per-sample ratio position dependent.
+ */
+export function durationFromSamples(
+  lengthSamples: number,
+  anchorSample: number,
+  clip: ClipDetail,
+  vp: Viewport,
+  anchorTick?: number,
+): DurationValue {
+  const len = Math.max(0, lengthSamples);
+  if (clip.extent.type === "samples") {
+    return { type: "samples", value: Math.max(1, Math.round(len)) };
+  }
+  // Pass `anchorTick` whenever the exact tick is known (e.g. the clip's own
+  // start): deriving it from a rounded sample position drifts the endpoint.
+  const startTick = anchorTick ?? sampleToBeatTick(Math.max(0, anchorSample), vp);
+  const endTick = sampleToBeatTick(Math.max(0, anchorSample + len), vp);
+  return { type: "musical", value: Math.max(1, Math.round(endTick - startTick)) };
 }
 
 function normalizedTempoChanges(vp: Viewport): TempoChange[] {

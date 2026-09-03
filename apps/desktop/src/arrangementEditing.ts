@@ -1,3 +1,12 @@
+import {
+  clipEndSample,
+  clipLengthSamples,
+  clipStartSample,
+  clipStartTick,
+  durationFromSamples,
+  placementAtSample,
+  type Viewport,
+} from "./renderer";
 import type { ClipDetail, ClipPlacement, TrackDetail } from "./types";
 
 export type SnapMode =
@@ -65,14 +74,19 @@ export function compatibleTrack(track: TrackDetail, clip: ClipDetail): boolean {
   return track.kind === clip.content.type;
 }
 
-export function placementAt(sample: number, clip: ClipDetail): ClipPlacement {
-  return { type: clip.placement.type, start: Math.max(0, Math.round(sample)) };
+/**
+ * Converts a timeline sample position into `clip`'s own placement timebase.
+ * Musical clips store canonical ticks, so the raw sample count must never be
+ * written into `placement.start` directly.
+ */
+export function placementAt(sample: number, clip: ClipDetail, vp: Viewport): ClipPlacement {
+  return placementAtSample(sample, clip, vp);
 }
 
-export function projectEndSample(tracks: TrackDetail[]): number {
+export function projectEndSample(tracks: TrackDetail[], vp: Viewport): number {
   return tracks.reduce(
     (end, track) => track.clips.reduce(
-      (trackEnd, clip) => Math.max(trackEnd, clip.placement.start + clip.extent.len),
+      (trackEnd, clip) => Math.max(trackEnd, clipEndSample(clip, vp)),
       end,
     ),
     0,
@@ -91,6 +105,7 @@ import type { Command } from "./types";
 export function resolveOverlaps(
   tracks: TrackDetail[],
   movedClips: ClipDetail[],
+  vp: Viewport,
 ): Command[] {
   const commands: Command[] = [];
   const movedIds = new Set(movedClips.map((c) => c.clip_id));
@@ -103,15 +118,15 @@ export function resolveOverlaps(
       .filter((c) => !movedIds.has(c.clip_id))
       .map((c) => ({
         id: c.clip_id,
-        start: c.placement.start,
-        end: c.placement.start + c.extent.len,
+        start: clipStartSample(c, vp),
+        end: clipEndSample(c, vp),
         type: c.placement.type,
-        extentType: c.extent.type,
+        clip: c,
       }));
 
     for (const active of activeClips) {
-      const activeStart = active.placement.start;
-      const activeEnd = active.placement.start + active.extent.len;
+      const activeStart = clipStartSample(active, vp);
+      const activeEnd = clipEndSample(active, vp);
       const nextIntervals: typeof existingIntervals = [];
 
       for (const existing of existingIntervals) {
@@ -135,7 +150,13 @@ export function resolveOverlaps(
             payload: {
               clip: existing.id,
               edge: "end",
-              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: newLen },
+              new_length: durationFromSamples(
+                newLen,
+                existing.start,
+                existing.clip,
+                vp,
+                clipStartTick(existing.clip, vp),
+              ),
             },
           });
           nextIntervals.push({
@@ -152,7 +173,7 @@ export function resolveOverlaps(
             payload: {
               clip: existing.id,
               edge: "start",
-              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: newLen },
+              new_length: durationFromSamples(newLen, activeEnd, existing.clip, vp),
             },
           });
           nextIntervals.push({
@@ -172,7 +193,13 @@ export function resolveOverlaps(
             payload: {
               clip: existing.id,
               right_clip: rightClipId,
-              at: { type: existing.extentType === "musical" ? "musical" : "samples", value: leftLen },
+              at: durationFromSamples(
+                leftLen,
+                existing.start,
+                existing.clip,
+                vp,
+                clipStartTick(existing.clip, vp),
+              ),
             },
           });
 
@@ -181,7 +208,7 @@ export function resolveOverlaps(
             payload: {
               clip: rightClipId,
               edge: "start",
-              new_length: { type: existing.extentType === "musical" ? "musical" : "samples", value: rightLen },
+              new_length: durationFromSamples(rightLen, activeEnd, existing.clip, vp),
             },
           });
 
@@ -194,7 +221,7 @@ export function resolveOverlaps(
             start: activeEnd,
             end: existing.end,
             type: existing.type,
-            extentType: existing.extentType,
+            clip: existing.clip,
           });
         }
       }
@@ -209,9 +236,10 @@ export function createCrossfadeCommands(
   leftClip: ClipDetail,
   rightClip: ClipDetail,
   sampleRate: number,
+  vp: Viewport,
 ): Command[] {
-  const leftEnd = leftClip.placement.start + leftClip.extent.len;
-  const rightStart = rightClip.placement.start;
+  const leftEnd = clipEndSample(leftClip, vp);
+  const rightStart = clipStartSample(rightClip, vp);
 
   let fadeLen: number;
   if (leftEnd > rightStart) {
@@ -220,8 +248,24 @@ export function createCrossfadeCommands(
     fadeLen = Math.round(0.01 * sampleRate);
   }
 
-  const leftFadeLen = Math.min(fadeLen, leftClip.extent.len);
-  const rightFadeLen = Math.min(fadeLen, rightClip.extent.len);
+  // float-core's `duration_fits_extent` rejects a fade whose DurationValue
+  // domain differs from the clip's extent domain, so each fade is expressed in
+  // its own clip's units rather than always in samples.
+  const leftFadeSamples = Math.min(fadeLen, clipLengthSamples(leftClip, vp));
+  const rightFadeSamples = Math.min(fadeLen, clipLengthSamples(rightClip, vp));
+  const leftFadeLen = durationFromSamples(
+    leftFadeSamples,
+    leftEnd - leftFadeSamples,
+    leftClip,
+    vp,
+  );
+  const rightFadeLen = durationFromSamples(
+    rightFadeSamples,
+    rightStart,
+    rightClip,
+    vp,
+    clipStartTick(rightClip, vp),
+  );
 
   return [
     {
@@ -230,7 +274,7 @@ export function createCrossfadeCommands(
         clip: leftClip.clip_id,
         edge: "end",
         fade: {
-          len: { type: "samples", value: leftFadeLen },
+          len: leftFadeLen,
           curve: "equal_power",
         },
       },
@@ -241,7 +285,7 @@ export function createCrossfadeCommands(
         clip: rightClip.clip_id,
         edge: "start",
         fade: {
-          len: { type: "samples", value: rightFadeLen },
+          len: rightFadeLen,
           curve: "equal_power",
         },
       },
