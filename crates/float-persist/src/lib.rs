@@ -32,8 +32,8 @@ pub use export::{
 };
 pub use gc::{DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, read_gc_ledger, run_gc};
 pub use history_log::{
-    HISTORY_LOG, HistoryActorLog, HistoryLogRecord, ReadHistoryLog, append_history_record,
-    read_history_log, repair_history_log,
+    HISTORY_LOG, HistoryActorLog, HistoryLogRecord, HistoryLogWriter, ReadHistoryLog,
+    append_history_record, read_history_log, repair_history_log,
 };
 pub use journal::{
     JournalRecord, REFINE_JOURNAL, REFINE_JOURNAL_SCHEMA_VERSION, ReadJournalLog,
