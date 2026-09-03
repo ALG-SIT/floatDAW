@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-このリポジトリには詳細な共同開発ルールを記した [AGENTS.md](AGENTS.md) があります。**このファイルの内容と矛盾する場合はAGENTS.mdを優先してください。** 以下はAGENTS.mdの要点と、コードから読み取れるアーキテクチャ情報の要約です。
+このリポジトリには詳細な共同開発ルールを記した [AGENTS.md](AGENTS.md) があります。開発者ローカルの `CLAUDE.local.md`（gitignore 対象）が存在する場合、そこに書かれた運用指針（主任開発者・オーケストレーターとしての役割分担など）にも従ってください。**このファイルの内容と矛盾する場合はAGENTS.mdを優先してください。** 以下はAGENTS.mdの要点と、コードから読み取れるアーキテクチャ情報の要約です。
 
 ## プロジェクトの目的
 
