@@ -1380,6 +1380,101 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     service.shutdown().unwrap();
 }
 
+/// Pins what mute means for a sandboxed backend: silence at the mix point, and
+/// audio that is still on the timeline when the track comes back.
+///
+/// This locks the contract; it is not a regression test for the asymmetry that
+/// phase 0086 removed from `render_sandbox_input_sample`. The only sandbox
+/// plug-in available here is a stateless gain, and its output is byte-identical
+/// with and without that early return, so no test using it can tell the two
+/// apart. Demonstrating the difference needs a stateful sandboxed plug-in.
+///
+/// Mute is toggled through `preview_track_param` on purpose: the committed command
+/// path also raises the parameter revision, and the resulting master de-click
+/// crossfade would hide exactly the samples this test measures.
+#[test]
+fn muted_sandbox_track_keeps_its_chain_on_the_timeline() {
+    let _guard = sandbox_child_test_guard();
+    const BLOCK: usize = 128;
+    let media = media_id(7_040);
+    // A ramp makes every rendered sample identify its own timeline position.
+    let source: Vec<f32> = (0..BLOCK * 20).map(|index| index as f32 / 4096.0).collect();
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_041));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+        },
+        "sandbox-vst3-gain",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(7_040),
+        TrackKind::Audio,
+        "Muted sandbox track",
+        vec![audio_clip(7_040, media, 0, 0, source.len() as i64)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let track = track_id(7_040);
+    let transport = service.transport();
+    transport.seek(0);
+    transport.play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(
+            StreamRequest::stereo(SAMPLE_RATE, BLOCK as u32),
+            rt.into_callback(),
+        )
+        .unwrap();
+    let mut block = vec![0.0_f32; BLOCK * 2];
+    macro_rules! render_block {
+        () => {{
+            stream.process_block(&mut block).unwrap();
+            // A real backend leaves one callback period for the sandbox child to
+            // publish the preceding fixed-latency block.
+            thread::sleep(std::time::Duration::from_millis(20));
+        }};
+    }
+
+    // Fill the child's fixed-latency pipeline while the track is audible.
+    for _ in 0..6 {
+        render_block!();
+    }
+    assert!(service.preview_track_param(track, &TrackParam::Mute(true)));
+    for _ in 0..4 {
+        render_block!();
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "a muted track must be silent at the mix point"
+        );
+    }
+    assert!(service.preview_track_param(track, &TrackParam::Mute(false)));
+    render_block!();
+
+    // Eleven blocks have been rendered and the sandbox transport latency is one of
+    // them, so the block that just came out is the source one block behind.
+    let expected = &source[9 * BLOCK..10 * BLOCK];
+    for (index, expected) in expected.iter().enumerate() {
+        assert!(
+            (block[index * 2] - expected).abs() < 1e-6,
+            "unmuting must resume with current audio: frame {index} was {}, expected {expected}",
+            block[index * 2]
+        );
+    }
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
 #[test]
 fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
     let _guard = sandbox_child_test_guard();

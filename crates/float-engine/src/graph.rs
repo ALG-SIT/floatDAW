@@ -2096,9 +2096,13 @@ impl CompiledTrack {
         frame_offset: usize,
         note_chase_enabled: bool,
     ) {
-        if self.mute.load(Ordering::Acquire) || !self.audible_by_solo.load(Ordering::Acquire) {
-            return;
-        }
+        // Mute and solo silence a track at the mix point, never at its chain input:
+        // the effect chain keeps running so the DSP state stays tied to the timeline
+        // position and unmuting resumes with current audio. The built-in and hosted
+        // paths always worked this way; the sandbox path used to return early here,
+        // which made the audible result of the same mute depend on the plug-in
+        // backend and left the child's pipeline holding pre-mute audio (phase 0086,
+        // audit finding 4).
         let Some(chain) = self.sandbox_gain_chain() else {
             return;
         };
