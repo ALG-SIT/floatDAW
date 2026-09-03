@@ -75,6 +75,30 @@ pub enum CommandError {
     /// A referenced effect instance did not exist.
     #[error("effect instance {0:?} was not found")]
     EffectNotFound(InstanceId),
+    /// A parameter identifier is not present in a known built-in effect's catalog.
+    #[error("effect plug-in {plugin_id:?} has no parameter {param_id:?}")]
+    UnknownEffectParameter {
+        /// Built-in plug-in whose catalog was checked.
+        plugin_id: PluginId,
+        /// Rejected provider-defined parameter identifier.
+        param_id: String,
+    },
+    /// A parameter value is outside a known built-in effect's inclusive display-domain range.
+    #[error(
+        "effect parameter {param_id:?} for plug-in {plugin_id:?} must be in [{min}, {max}], got {value}"
+    )]
+    EffectParameterOutOfRange {
+        /// Built-in plug-in whose catalog was checked.
+        plugin_id: PluginId,
+        /// Provider-defined parameter identifier.
+        param_id: String,
+        /// Rejected display-domain value.
+        value: f64,
+        /// Inclusive minimum accepted value.
+        min: f64,
+        /// Inclusive maximum accepted value.
+        max: f64,
+    },
     /// An effect chain index was past the end of the chain.
     #[error("effect index {index} is out of bounds (chain length: {length})")]
     EffectIndexOutOfBounds {
@@ -960,7 +984,7 @@ pub struct SetEffectParam {
     pub instance: InstanceId,
     /// Provider-defined parameter identifier.
     pub param_id: String,
-    /// New normalized value.
+    /// New provider-defined display-domain value.
     pub value: f64,
 }
 
@@ -2904,7 +2928,28 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             }
         }
         Command::SetEffectParam(command) => {
-            find_effect(project, command.instance)?;
+            let effect = find_effect(project, command.instance)?;
+            let plugin_id = effect.plugin_id();
+            if plugin_id.backend == PluginBackendKind::BuiltIn
+                && let Some(parameters) = crate::builtin_effect_parameters(&plugin_id.id)
+            {
+                let parameter = parameters
+                    .iter()
+                    .find(|parameter| parameter.id == command.param_id)
+                    .ok_or_else(|| CommandError::UnknownEffectParameter {
+                        plugin_id: plugin_id.clone(),
+                        param_id: command.param_id.clone(),
+                    })?;
+                if !(parameter.min..=parameter.max).contains(&command.value) {
+                    return Err(CommandError::EffectParameterOutOfRange {
+                        plugin_id: plugin_id.clone(),
+                        param_id: command.param_id.clone(),
+                        value: command.value,
+                        min: parameter.min,
+                        max: parameter.max,
+                    });
+                }
+            }
         }
         Command::SetEffectEnabled(command) => {
             find_effect(project, command.instance)?;
