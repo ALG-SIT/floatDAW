@@ -41,6 +41,8 @@ export const de: Record<MessageKey, string> = {
   "export.completed": "Export abgeschlossen!",
   "export.error": "Fehler: {message}",
   "track.delete": "Spur löschen",
+  "track.rename": "Umbenennen",
+  "track.changeColor": "Farbe ändern",
   "track.defaultInput": "Standardeingang",
   "track.gain": "Gain",
   "track.pan": "Pan",
@@ -347,6 +349,13 @@ export const de: Record<MessageKey, string> = {
   "history.title": "Verlauf",
   "history.subtitle": "Benutzer und KI",
   "history.changesCount": "{count} Änderungen",
+  "history.empty": "Noch keine Bearbeitungen aufgezeichnet.",
+  "history.priorTitle": "Frühere Sitzungen",
+  "history.priorSubtitle": "Audit-Protokoll · nicht widerrufbar",
+  "history.priorTruncated": "Das Audit-Protokoll wurde durch eine beschädigte Zeile abgeschnitten; ältere Einträge werden nicht angezeigt.",
+  "history.revisionLabel": "Revision {revision}",
+  "history.actorUser": "Benutzer",
+  "history.actorAi": "KI",
 
   // Status Bar
   "statusbar.audioReady": "Audio bereit",

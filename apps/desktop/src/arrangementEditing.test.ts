@@ -30,8 +30,23 @@ describe("arrangement editing calculations", () => {
     expect(snapIntervalSamples("1/16t", 100, 48_000, 60)).toBe(beat / 6);
   });
 });
-import { resolveOverlaps } from "./arrangementEditing";
+import { createCrossfadeCommands, placementAt, projectEndSample, resolveOverlaps } from "./arrangementEditing";
+import type { Viewport } from "./renderer";
+import { TICKS_PER_QUARTER } from "./renderer";
 import type { TrackDetail, ClipDetail } from "./types";
+
+/** 48 kHz / 120 BPM: one beat is 24 000 samples and TICKS_PER_QUARTER ticks. */
+const vp: Viewport = {
+  startSample: 0,
+  endSample: 48_000,
+  widthPx: 100,
+  heightPx: 100,
+  trackCount: 1,
+  laneHeightPx: 96,
+  sampleRate: 48_000,
+  tempoBpm: 120,
+  dpr: 1,
+};
 
 describe("resolveOverlaps", () => {
   it("does not treat exactly adjacent clips as overlapping", () => {
@@ -47,8 +62,8 @@ describe("resolveOverlaps", () => {
       effects: [], plugin_health: [], automation: [], clips: [left, right],
     };
 
-    expect(resolveOverlaps([track], [left])).toEqual([]);
-    expect(resolveOverlaps([track], [right])).toEqual([]);
+    expect(resolveOverlaps([track], [left], vp)).toEqual([]);
+    expect(resolveOverlaps([track], [right], vp)).toEqual([]);
   });
 
   it("resolves overlap cases correctly", () => {
@@ -83,7 +98,7 @@ describe("resolveOverlaps", () => {
       automation: [],
       clips: [existingClip, activeCover],
     };
-    const cmds1 = resolveOverlaps([track1], [activeCover]);
+    const cmds1 = resolveOverlaps([track1], [activeCover], vp);
     expect(cmds1).toEqual([
       { kind: "delete_clip", payload: { clip: "clip-existing" } },
     ]);
@@ -98,7 +113,7 @@ describe("resolveOverlaps", () => {
       gain_db: 0,
     };
     const track2 = { ...track1, clips: [existingClip, activeLeft] };
-    const cmds2 = resolveOverlaps([track2], [activeLeft]);
+    const cmds2 = resolveOverlaps([track2], [activeLeft], vp);
     expect(cmds2).toEqual([
       {
         kind: "trim_clip",
@@ -116,7 +131,7 @@ describe("resolveOverlaps", () => {
       gain_db: 0,
     };
     const track3 = { ...track1, clips: [existingClip, activeRight] };
-    const cmds3 = resolveOverlaps([track3], [activeRight]);
+    const cmds3 = resolveOverlaps([track3], [activeRight], vp);
     expect(cmds3).toEqual([
       {
         kind: "trim_clip",
@@ -134,7 +149,7 @@ describe("resolveOverlaps", () => {
       gain_db: 0,
     };
     const track4 = { ...track1, clips: [existingClip, activeInner] };
-    const cmds4 = resolveOverlaps([track4], [activeInner]);
+    const cmds4 = resolveOverlaps([track4], [activeInner], vp);
     expect(cmds4.length).toBe(2);
     expect(cmds4[0].kind).toBe("split_clip");
     expect((cmds4[0].payload as any).clip).toBe("clip-existing");
@@ -147,7 +162,6 @@ describe("resolveOverlaps", () => {
   });
 });
 
-import { createCrossfadeCommands } from "./arrangementEditing";
 
 describe("createCrossfadeCommands", () => {
   it("creates crossfade commands with overlap width", () => {
@@ -167,7 +181,7 @@ describe("createCrossfadeCommands", () => {
       fades: { fade_in: null, fade_out: null },
       gain_db: 0,
     };
-    const cmds = createCrossfadeCommands(left, right, 48000);
+    const cmds = createCrossfadeCommands(left, right, 48000, vp);
     expect(cmds).toEqual([
       {
         kind: "set_fade",
@@ -206,7 +220,7 @@ describe("createCrossfadeCommands", () => {
       gain_db: 0,
     };
     // 48000Hz * 10ms = 480 samples
-    const cmds = createCrossfadeCommands(left, right, 48000);
+    const cmds = createCrossfadeCommands(left, right, 48000, vp);
     expect(cmds).toEqual([
       {
         kind: "set_fade",
@@ -225,5 +239,172 @@ describe("createCrossfadeCommands", () => {
         },
       },
     ]);
+  });
+});
+
+describe("musical clip timebase", () => {
+  const midiClip: ClipDetail = {
+    clip_id: "midi",
+    // 4 bars at 120 BPM = 16 beats. Musical placement and extent are canonical
+    // ticks (TICKS_PER_QUARTER per beat), not samples.
+    placement: { type: "musical", start: 0 },
+    extent: { type: "musical", len: 16 * TICKS_PER_QUARTER },
+    content: { type: "midi", value: { notes: [], events: [], local_start: 0, local_len: 16 * TICKS_PER_QUARTER } },
+    fades: { fade_in: null, fade_out: null },
+    gain_db: 0,
+  };
+  const audioClip: ClipDetail = {
+    clip_id: "audio",
+    placement: { type: "absolute", start: 0 },
+    extent: { type: "samples", len: 144_000 },
+    content: { type: "audio", value: { media_id: "m", source_start: 0, source_len: 144_000, stretch: { type: "none" } } },
+    fades: { fade_in: null, fade_out: null },
+    gain_db: 0,
+  };
+
+  it("measures a musical clip on the timeline in samples, not ticks", () => {
+    // 16 beats at 120 BPM = 8 s = 384 000 samples.
+    const track: TrackDetail = {
+      track_id: "t", kind: "midi", name: "Keys", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [midiClip],
+    };
+    expect(projectEndSample([track], vp)).toBe(384_000);
+  });
+
+  it("writes a dragged musical clip back as ticks", () => {
+    // Dropping the clip at timeline sample 96 000 (= beat 4) must store 4 beats
+    // of ticks, never the sample count.
+    expect(placementAt(96_000, midiClip, vp)).toEqual({
+      type: "musical",
+      start: 4 * TICKS_PER_QUARTER,
+    });
+    expect(placementAt(96_000, audioClip, vp)).toEqual({ type: "absolute", start: 96_000 });
+  });
+
+  it("trims an overlapped musical clip using a musical length", () => {
+    // Active audio clip covers samples 192 000.. so the MIDI clip must be
+    // trimmed to 4 beats, expressed in ticks.
+    const active: ClipDetail = {
+      ...audioClip,
+      clip_id: "active",
+      placement: { type: "absolute", start: 96_000 },
+      extent: { type: "samples", len: 288_000 },
+    };
+    const track: TrackDetail = {
+      track_id: "t", kind: "midi", name: "Keys", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [midiClip, active],
+    };
+    expect(resolveOverlaps([track], [active], vp)).toEqual([
+      {
+        kind: "trim_clip",
+        payload: {
+          clip: "midi",
+          edge: "end",
+          new_length: { type: "musical", value: 4 * TICKS_PER_QUARTER },
+        },
+      },
+    ]);
+  });
+
+  it("expresses each crossfade side in its own clip's extent domain", () => {
+    // MIDI clip spans 0..384 000 samples; the audio clip starts at 336 000, so
+    // the overlap is 48 000 samples (= 2 beats). float-core rejects a fade whose
+    // DurationValue domain differs from the clip extent, so the musical clip
+    // must get musical ticks and the sample clip must get samples.
+    const right: ClipDetail = { ...audioClip, placement: { type: "absolute", start: 336_000 } };
+    const commands = createCrossfadeCommands(midiClip, right, 48_000, vp);
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).toMatchObject({
+      kind: "set_fade",
+      payload: {
+        clip: "midi",
+        edge: "end",
+        fade: { len: { type: "musical", value: 2 * TICKS_PER_QUARTER } },
+      },
+    });
+    expect(commands[1]).toMatchObject({
+      kind: "set_fade",
+      payload: {
+        clip: "audio",
+        edge: "start",
+        fade: { len: { type: "samples", value: 48_000 } },
+      },
+    });
+  });
+
+  it("anchors a trimmed musical length on the clip's exact tick, not a rounded sample", () => {
+    // A start tick that does not land on a whole sample: 1 sample is 40 ticks at
+    // 120 BPM / 48 kHz, so a round-tripped anchor would drift the trimmed end.
+    const offset: ClipDetail = {
+      ...midiClip,
+      clip_id: "offset",
+      placement: { type: "musical", start: TICKS_PER_QUARTER + 17 },
+      extent: { type: "musical", len: 8 * TICKS_PER_QUARTER },
+    };
+    const active: ClipDetail = {
+      ...audioClip,
+      clip_id: "active",
+      placement: { type: "absolute", start: 120_000 },
+      extent: { type: "samples", len: 240_000 },
+    };
+    const track: TrackDetail = {
+      track_id: "t", kind: "midi", name: "Keys", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [offset, active],
+    };
+    const commands = resolveOverlaps([track], [active], vp);
+    expect(commands).toHaveLength(1);
+    const trim = commands[0] as { payload: { new_length: { type: string; value: number } } };
+    expect(trim.payload.new_length.type).toBe("musical");
+    // Clip starts at tick TICKS_PER_QUARTER + 17 and must end exactly where the
+    // active clip starts (sample 120 000 = tick 5 * TICKS_PER_QUARTER).
+    expect(trim.payload.new_length.value).toBe(4 * TICKS_PER_QUARTER - 17);
+  });
+
+  it("converts across a tempo change instead of assuming one constant tempo", () => {
+    // 120 BPM until sample 96 000 (beat 4), then 60 BPM: one beat becomes 48 000
+    // samples, so beat 6 sits at 96 000 + 2 * 48 000 = 192 000.
+    const mapped: Viewport = {
+      ...vp,
+      tempoChanges: [
+        { id: "origin", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" },
+        {
+          id: "slow",
+          start_beat: 4 * TICKS_PER_QUARTER,
+          start_sample: 96_000,
+          bpm: 60,
+          curve: "constant",
+        },
+      ],
+    };
+    const clip: ClipDetail = {
+      ...midiClip,
+      placement: { type: "musical", start: 4 * TICKS_PER_QUARTER },
+      extent: { type: "musical", len: 2 * TICKS_PER_QUARTER },
+    };
+    const track: TrackDetail = {
+      track_id: "t", kind: "midi", name: "Keys", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [clip],
+    };
+    expect(projectEndSample([track], mapped)).toBe(192_000);
+    expect(placementAt(192_000, clip, mapped)).toEqual({
+      type: "musical",
+      start: 6 * TICKS_PER_QUARTER,
+    });
+  });
+
+  it("handles an absolute placement that carries a musical extent", () => {
+    const hybrid: ClipDetail = {
+      ...audioClip,
+      clip_id: "hybrid",
+      placement: { type: "absolute", start: 24_000 },
+      extent: { type: "musical", len: 4 * TICKS_PER_QUARTER },
+    };
+    const track: TrackDetail = {
+      track_id: "t", kind: "audio", name: "A", gain_db: 0, pan: 0, mute: false, solo: false,
+      effects: [], plugin_health: [], automation: [], clips: [hybrid],
+    };
+    // Starts at beat 1 and lasts 4 beats, so it ends at beat 5 = 120 000 samples.
+    expect(projectEndSample([track], vp)).toBe(120_000);
+    expect(placementAt(48_000, hybrid, vp)).toEqual({ type: "absolute", start: 48_000 });
   });
 });

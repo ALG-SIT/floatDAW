@@ -3,6 +3,9 @@ import {
   type PeakData,
   type TimelineRenderer,
   type Viewport,
+  clipEndTick,
+  clipLengthSamples,
+  clipStartTick,
   clipToPixels,
   beatTickToSample,
   sampleToBeatTick,
@@ -197,7 +200,10 @@ export class WebGL2Renderer implements TimelineRenderer {
             const stretch = clip.content.value.stretch;
             const sourcePass = stretch.type === "rate" ? sourceLength * stretch.value : sourceLength;
             const looped = clip.content.value.looped === true && sourcePass > 0;
-            const periodW = looped ? px.fullW * sourcePass / clip.extent.len : px.fullW;
+            // The loop period is a fraction of the clip's timeline length, which is
+            // ticks for a musical extent; compare like with like in samples.
+            const clipSamples = clipLengthSamples(clip, vp);
+            const periodW = looped && clipSamples > 0 ? px.fullW * sourcePass / clipSamples : px.fullW;
             const repeats = looped ? Math.max(1, Math.ceil(px.fullW / periodW)) : 1;
             const columnsPerRepeat = Math.max(1, Math.floor(waveformColumnLimit / repeats));
             for (let repeat = 0; repeat < repeats; repeat++) {
@@ -216,7 +222,12 @@ export class WebGL2Renderer implements TimelineRenderer {
 
         // MIDI note preview: one quad per note inside the clip body so a MIDI clip is
         // distinguishable from an empty one without opening the piano roll.
-        if (clip.content.type === "midi" && clip.extent.type === "musical" && clip.extent.len > 0) {
+        // Note positions are canonical ticks, so a sample-extent MIDI clip needs
+        // its length converted rather than skipped (which left it looking empty).
+        const midiClipTicks = clip.content.type === "midi"
+          ? clipEndTick(clip, vp) - clipStartTick(clip, vp)
+          : 0;
+        if (clip.content.type === "midi" && midiClipTicks > 0) {
           const notes = clip.content.value.notes;
           if (notes.length > 0 && px.w > 4) {
             let minKey = 127;
@@ -230,7 +241,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             const innerTop = cy + 16 * vp.dpr;
             const innerH = Math.max(4 * vp.dpr, px.h - 20 * vp.dpr);
             const rowH = innerH / span;
-            const clipLen = clip.extent.len;
+            const clipLen = midiClipTicks;
             const localStart = clip.content.value.local_start;
             const budget = Math.max(0, MAX_QUADS - this.quadCount - 8);
             const step = Math.max(1, Math.ceil(notes.length / Math.max(1, budget)));

@@ -981,15 +981,21 @@ impl EngineService {
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
         let mut metrics = self.runtime.metrics();
+        let timing = if self.callback_timing.sample_count > 0 {
+            self.callback_timing
+        } else {
+            self.runtime.callback_timing()
+        };
         metrics.xrun_count = self
             .media
             .values()
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
-            .saturating_add(self.callback_timing.xrun_count);
-        metrics.callback_median_ns = self.callback_timing.median_ns;
-        metrics.callback_p99_ns = self.callback_timing.p99_ns;
-        metrics.callback_worst_ns = self.callback_timing.max_ns;
+            .saturating_add(self.runtime.worker_xrun_count())
+            .saturating_add(timing.xrun_count);
+        metrics.callback_median_ns = timing.median_ns;
+        metrics.callback_p99_ns = timing.p99_ns;
+        metrics.callback_worst_ns = timing.max_ns;
         metrics
     }
 
@@ -1135,17 +1141,23 @@ impl EngineService {
 
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
+        let timing = if self.callback_timing.sample_count > 0 {
+            self.callback_timing
+        } else {
+            self.runtime.callback_timing()
+        };
         let xrun_count = self
             .media
             .values()
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
-            .saturating_add(self.callback_timing.xrun_count);
+            .saturating_add(self.runtime.worker_xrun_count())
+            .saturating_add(timing.xrun_count);
         let mut metrics = self.runtime.shutdown()?;
         metrics.xrun_count = xrun_count;
-        metrics.callback_median_ns = self.callback_timing.median_ns;
-        metrics.callback_p99_ns = self.callback_timing.p99_ns;
-        metrics.callback_worst_ns = self.callback_timing.max_ns;
+        metrics.callback_median_ns = timing.median_ns;
+        metrics.callback_p99_ns = timing.p99_ns;
+        metrics.callback_worst_ns = timing.max_ns;
         Ok(metrics)
     }
 }

@@ -9,11 +9,16 @@ export interface UiClipRect {
 
 export interface UiClipSnapshot {
   id: string;
+  /** Label as rendered on the timeline region (the track name). */
   name: string;
   startSample: number;
   lengthSample: number;
   selected: boolean;
   rect?: UiClipRect;
+  /** Pool asset backing an audio clip. */
+  mediaId?: string;
+  /** Note count of a MIDI clip. */
+  noteCount?: number;
 }
 
 export interface UiTrackSnapshot {

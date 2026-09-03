@@ -1,22 +1,22 @@
-//! Allocation-free backend callback timestamp aggregation.
+//! Allocation-free callback timing aggregation.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const TIMING_CAPACITY: usize = 4_096;
 
-/// Control-side summary of backend-native callback arrival intervals.
+/// Control-side summary of callback durations or backend-native arrival intervals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallbackTimingSummary {
-    /// Median callback interval in nanoseconds.
+    /// Median callback timing measurement in nanoseconds.
     pub median_ns: u64,
-    /// 99th percentile callback interval in nanoseconds.
+    /// 99th percentile callback timing measurement in nanoseconds.
     pub p99_ns: u64,
-    /// Maximum callback interval in nanoseconds.
+    /// Maximum callback timing measurement in nanoseconds.
     pub max_ns: u64,
-    /// Number of intervals larger than the configured callback deadline.
+    /// Number of measurements larger than the configured callback deadline.
     pub xrun_count: u64,
-    /// Number of retained intervals represented by this summary.
+    /// Number of retained measurements represented by this summary.
     pub sample_count: usize,
 }
 
@@ -61,10 +61,14 @@ impl CallbackTimingProbe {
         if previous == 0 || timestamp_ns < previous {
             return;
         }
-        let interval = timestamp_ns - previous;
+        self.record_measurement(timestamp_ns - previous, deadline_ns);
+    }
+
+    /// Records one already-measured callback duration or interval without allocation or locking.
+    pub(crate) fn record_measurement(&self, measured_ns: u64, deadline_ns: u64) {
         let index = self.inner.write_index.fetch_add(1, Ordering::Relaxed);
-        self.inner.intervals[index % TIMING_CAPACITY].store(interval, Ordering::Release);
-        if deadline_ns > 0 && interval > deadline_ns {
+        self.inner.intervals[index % TIMING_CAPACITY].store(measured_ns, Ordering::Release);
+        if deadline_ns > 0 && measured_ns > deadline_ns {
             self.inner.xrun_count.fetch_add(1, Ordering::Relaxed);
         }
     }

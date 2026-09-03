@@ -27,6 +27,26 @@ export function yToKey(y: number, zoomY: number): number {
   return 127 - Math.floor(y / zoomY);
 }
 
+export function getPianoRollInitialScrollTop(
+  notes: MidiNote[],
+  zoomY: number,
+  clientHeight: number,
+  scrollHeight: number,
+): number {
+  const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+  const centerY = notes.length === 0
+    ? keyToY(60, zoomY) + zoomY / 2
+    : (() => {
+        const minKey = notes.reduce((min, note) => Math.min(min, note.key), 127);
+        const maxKey = notes.reduce((max, note) => Math.max(max, note.key), 0);
+        const topY = keyToY(maxKey, zoomY);
+        const bottomY = keyToY(minKey, zoomY) + zoomY;
+        return (topY + bottomY) / 2;
+      })();
+
+  return Math.max(0, Math.min(maxScrollTop, centerY - clientHeight / 2));
+}
+
 export function createMidiNoteAtGridPosition(
   x: number,
   y: number,
@@ -223,6 +243,7 @@ export function PianoRoll({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
+  const lastAutoScrolledClipIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setSelectedNotes([]);
@@ -365,14 +386,23 @@ export function PianoRoll({
     }
   }, [playheadTick, playing, followPlayhead, zoomX]);
 
-  // Initial scroll to middle C (key 60)
+  // Scroll to the opened clip's note range once, without fighting later user scrolls.
   useEffect(() => {
     if (scrollContainerRef.current) {
       const container = scrollContainerRef.current;
-      const targetY = keyToY(60, zoomY) - container.clientHeight / 2;
-      container.scrollTop = targetY;
+      if (lastAutoScrolledClipIdRef.current === clip.clip_id) return;
+      // Before the panel has been laid out there is nothing to centre on; retry
+      // on the next render rather than marking the clip as already scrolled.
+      if (container.clientHeight === 0) return;
+      container.scrollTop = getPianoRollInitialScrollTop(
+        notes,
+        zoomY,
+        container.clientHeight,
+        container.scrollHeight,
+      );
+      lastAutoScrolledClipIdRef.current = clip.clip_id;
     }
-  }, [zoomY]);
+  }, [clip.clip_id, notes, zoomY]);
 
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(

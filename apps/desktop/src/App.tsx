@@ -912,8 +912,8 @@ function ClipInspector({
                 const res = await invoke<{ data: number[] }>("query_peaks_with_coverage", {
                   mediaId: audioVal.media_id,
                   channel: 0,
-                  startFrame: 0,
-                  endFrame: clip.extent.len,
+                  startFrame: audioVal.source_start,
+                  endFrame: audioVal.source_start + audioVal.source_len,
                   bins: 1,
                 });
                 let maxVal = 0.0;
@@ -1023,6 +1023,7 @@ export default function App() {
   const transport = ui.transport ?? ui.project?.transport;
   const tracks = ui.project?.tracks ?? [];
   const history = ui.project?.history ?? [];
+  const priorHistory = ui.project?.prior_history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
@@ -4073,7 +4074,10 @@ export default function App() {
               <span>{t("history.subtitle")}</span>
             </div>
           </div>
-          <div className="history-list">
+          <div className="history-list" data-testid="history-session-list">
+            {history.length === 0 && priorHistory.length === 0 && (
+              <p className="history-empty">{t("history.empty")}</p>
+            )}
             {history.map((entry) => (
               <article key={entry.history_entry_id}>
                 <div>
@@ -4087,6 +4091,36 @@ export default function App() {
               </article>
             ))}
           </div>
+          {priorHistory.length > 0 && <>
+            {/* history.jsonl stores labels and command kinds only, so entries from
+                earlier sessions are shown for audit but cannot be undone. */}
+            <div className="section-heading">
+              <div>
+                <h2>{t("history.priorTitle")}</h2>
+                <span>{t("history.priorSubtitle")}</span>
+              </div>
+            </div>
+            <div className="history-list prior" data-testid="history-prior-list">
+              {ui.project?.prior_history_truncated && (
+                <p className="history-empty">{t("history.priorTruncated")}</p>
+              )}
+              {/* `history_entry_id` restarts at 1 in every session, so the log can
+                  hold several entries with the same id; the append order is the
+                  only stable key. */}
+              {priorHistory.map((entry, index) => (
+                <article key={`prior-${index}-${entry.history_entry_id}`}>
+                  <div>
+                    <strong>{entry.label}</strong>
+                    <span>{entry.actor === "ai" ? t("history.actorAi") : t("history.actorUser")}</span>
+                  </div>
+                  <small>
+                    {t("history.revisionLabel", { revision: entry.revision })} ·{" "}
+                    {entry.command_kinds.join(", ")}
+                  </small>
+                </article>
+              ))}
+            </div>
+          </>}
         </section>}
       </aside>
       <footer className="status-bar">

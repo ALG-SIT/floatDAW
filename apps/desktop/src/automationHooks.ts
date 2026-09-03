@@ -14,7 +14,13 @@ import type {
 } from "./automationTypes";
 import { isRemoteBackendEnabled } from "./remoteBackend";
 import { testHooksEnabled } from "./testHooks";
-import { TICKS_PER_QUARTER, formatMusicalTick } from "./renderer";
+import {
+  TICKS_PER_QUARTER,
+  clipLengthSamples,
+  clipStartSample,
+  formatMusicalTick,
+  type Viewport,
+} from "./renderer";
 
 export interface AutomationStateSource {
   project: DesktopState | null;
@@ -123,37 +129,40 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
   const selectedClipIds = src?.selectedClipIds ? Array.from(src.selectedClipIds) : [];
   const selectedClipIdSet = new Set(selectedClipIds);
 
+  // Tempo-map-aware conversion viewport. Reusing the renderer helpers keeps the
+  // snapshot on the same piecewise tempo map the timeline draws with, instead of
+  // re-deriving a constant-tempo formula here.
+  const timebase: Viewport = {
+    startSample: 0,
+    endSample: 1,
+    widthPx: 1,
+    heightPx: 1,
+    trackCount: project?.tracks.length ?? 0,
+    laneHeightPx: 1,
+    sampleRate,
+    tempoBpm,
+    tempoChanges: project?.tempo_changes,
+    dpr: 1,
+  };
+
   const tracks: UiTrackSnapshot[] = (project?.tracks ?? []).map((t) => {
     const clips: UiClipSnapshot[] = t.clips.map((c) => {
-      let clipStart = 0;
-      if (c.placement.type === "absolute") {
-        clipStart = c.placement.start;
-      } else {
-        // Musical placement is expressed in canonical ticks (TICKS_PER_QUARTER per beat), not beats.
-        clipStart = Math.round((c.placement.start / TICKS_PER_QUARTER) * sampleRate * 60 / tempoBpm);
-      }
+      const clipStart = clipStartSample(c, timebase);
+      const clipLen = clipLengthSamples(c, timebase);
 
-      let clipLen = 0;
-      if (c.extent.type === "samples") {
-        clipLen = c.extent.len;
-      } else {
-        clipLen = Math.round((c.extent.len / TICKS_PER_QUARTER) * sampleRate * 60 / tempoBpm);
-      }
-
-      let clipName = c.clip_id;
-      if (c.content.type === "audio") {
-        clipName = c.content.value.media_id ?? c.clip_id;
-      } else if (c.content.type === "midi") {
-        clipName = `MIDI (${c.content.value.notes.length} notes)`;
-      }
-
+      // The timeline labels every region with its track name, so the snapshot
+      // reports that same string: `floatui snapshot` is compared against what is
+      // actually rendered. Media and note identity stay available as separate
+      // fields instead of being encoded into the label.
       return {
         id: c.clip_id,
-        name: clipName,
+        name: t.name,
         startSample: clipStart,
         lengthSample: clipLen,
         selected: selectedClipIdSet.has(c.clip_id),
         rect: getClipRect(c.clip_id),
+        ...(c.content.type === "audio" ? { mediaId: c.content.value.media_id } : {}),
+        ...(c.content.type === "midi" ? { noteCount: c.content.value.notes.length } : {}),
       };
     });
 

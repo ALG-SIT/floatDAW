@@ -193,16 +193,36 @@ export default function TrackHeader({
           …
         </button>
         {menu && (
-          <button
-            className="track-delete-menu"
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete();
-              setMenu(false);
-            }}
+          <div
+            className="track-context-menu"
+            onClick={(e) => e.stopPropagation()}
           >
-            {t("track.delete")}
-          </button>
+            <button
+              onClick={() => {
+                setEditing(true);
+                setMenu(false);
+              }}
+            >
+              {t("track.rename")}
+            </button>
+            <button
+              onClick={() => {
+                setPickerOpen(true);
+                setMenu(false);
+              }}
+            >
+              {t("track.changeColor")}
+            </button>
+            <button
+              className="track-delete-item"
+              onClick={() => {
+                onDelete();
+                setMenu(false);
+              }}
+            >
+              {t("track.delete")}
+            </button>
+          </div>
         )}
       </div>
       <div className="track-header-controls">

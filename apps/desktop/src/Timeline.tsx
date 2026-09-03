@@ -17,7 +17,11 @@ import {
 import { trackColor } from "./components/trackColors";
 import {
   beatTickToSample,
+  clipEndSample,
+  clipLengthSamples,
+  clipStartSample,
   clipToPixels,
+  durationFromSamples,
   sampleToBeatTick,
   xToSample,
   type PeakData,
@@ -33,6 +37,22 @@ import { scheduleRaf } from "./rafLoop";
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
 const LANE_HEIGHT_PX = 96;
+
+/** Returns a copy of `clip` whose extent expresses `lengthSamples` in the clip's own domain. */
+function withExtentSamples(
+  clip: ClipDetail,
+  lengthSamples: number,
+  anchorSample: number,
+  vp: Viewport,
+): ClipDetail {
+  const duration = durationFromSamples(lengthSamples, anchorSample, clip, vp);
+  return {
+    ...clip,
+    extent: duration.type === "musical"
+      ? { type: "musical", len: duration.value }
+      : { type: "samples", len: duration.value },
+  };
+}
 const RULER_HEIGHT_PX = 24;
 const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;
@@ -167,7 +187,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [peakVersion, setPeakVersion] = useState(0);
   const [surfaceVersion, setSurfaceVersion] = useState(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
-  const projectEnd = Math.max(sampleRate, projectEndSample(tracks));
+
+  // Tempo-map-only viewport for clip timebase conversion. The tick<->sample
+  // helpers ignore the pixel geometry, so this stays valid before the canvas is
+  // mounted and in callbacks that must not depend on layout.
+  const timebase = useMemo<Viewport>(() => ({
+    startSample: view.startSample,
+    endSample: view.startSample + view.samplesPerPixel,
+    widthPx: 1,
+    heightPx: 1,
+    trackCount: tracks.length,
+    laneHeightPx: LANE_HEIGHT_PX,
+    sampleRate,
+    tempoBpm,
+    tempoChanges,
+    dpr: 1,
+  }), [sampleRate, tempoBpm, tempoChanges, tracks.length, view.startSample, view.samplesPerPixel]);
+
+  const projectEnd = Math.max(sampleRate, projectEndSample(tracks, timebase));
 
   const pendingDropLocation = useRef<{ trackId: string | null; sample: number } | null>(null);
 
@@ -281,7 +318,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       for (const clip of tracks[ti].clips) {
         if (clip.content.type !== "audio" || pendingPeaksRef.current.has(clip.clip_id)
           || !clipToPixels(clip, ti, vp)) continue;
-        const fullWidthCss = clip.extent.len / view.samplesPerPixel;
+        const fullWidthCss = clipLengthSamples(clip, vp) / view.samplesPerPixel;
         const plan = peakQueryPlan(clip.content.value.source_start, clip.content.value.source_len, fullWidthCss);
         if (!plan) continue;
         const { startFrame: sourceStart, endFrame: sourceEnd, bins } = plan;
@@ -318,7 +355,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     for (const item of drag.clips) {
       moved.set(item.clip.clip_id, {
         ...item.clip,
-        placement: placementAt(quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed), item.clip),
+        placement: placementAt(
+          quantize(clipStartSample(item.clip, timebase) + drag.deltaSamples, drag.altPressed),
+          item.clip,
+          timebase,
+        ),
       });
     }
 
@@ -344,13 +385,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         .filter((c) => !activeIds.has(c.clip_id))
         .map((c) => ({
           clip: c,
-          start: c.placement.start,
-          end: c.placement.start + c.extent.len,
+          start: clipStartSample(c, timebase),
+          end: clipEndSample(c, timebase),
         }));
 
       for (const active of trackActiveClips) {
-        const activeStart = active.placement.start;
-        const activeEnd = active.placement.start + active.extent.len;
+        const activeStart = clipStartSample(active, timebase);
+        const activeEnd = clipEndSample(active, timebase);
         const nextIntervals: typeof existingIntervals = [];
 
         for (const existing of existingIntervals) {
@@ -362,24 +403,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             continue;
           }
           if (existing.start < activeStart && existing.end > activeStart && existing.end <= activeEnd) {
-            const newLen = activeStart - existing.start;
             nextIntervals.push({
-              clip: {
-                ...existing.clip,
-                extent: { ...existing.clip.extent, len: newLen },
-              },
+              clip: withExtentSamples(existing.clip, activeStart - existing.start, existing.start, timebase),
               start: existing.start,
               end: activeStart,
             });
             continue;
           }
           if (existing.start >= activeStart && existing.start < activeEnd && existing.end > activeEnd) {
-            const newLen = existing.end - activeEnd;
             nextIntervals.push({
               clip: {
-                ...existing.clip,
-                placement: placementAt(activeEnd, existing.clip),
-                extent: { ...existing.clip.extent, len: newLen },
+                ...withExtentSamples(existing.clip, existing.end - activeEnd, activeEnd, timebase),
+                placement: placementAt(activeEnd, existing.clip, timebase),
               },
               start: activeEnd,
               end: existing.end,
@@ -387,22 +422,16 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             continue;
           }
           if (existing.start < activeStart && existing.end > activeEnd) {
-            const leftLen = activeStart - existing.start;
-            const rightLen = existing.end - activeEnd;
             nextIntervals.push({
-              clip: {
-                ...existing.clip,
-                extent: { ...existing.clip.extent, len: leftLen },
-              },
+              clip: withExtentSamples(existing.clip, activeStart - existing.start, existing.start, timebase),
               start: existing.start,
               end: activeStart,
             });
             nextIntervals.push({
               clip: {
-                ...existing.clip,
+                ...withExtentSamples(existing.clip, existing.end - activeEnd, activeEnd, timebase),
                 clip_id: `${existing.clip.clip_id}-preview-split`,
-                placement: placementAt(activeEnd, existing.clip),
-                extent: { ...existing.clip.extent, len: rightLen },
+                placement: placementAt(activeEnd, existing.clip, timebase),
               },
               start: activeEnd,
               end: existing.end,
@@ -417,7 +446,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         clips: [...existingIntervals.map((item) => item.clip), ...trackActiveClips],
       };
     });
-  }, [tracks, dragVersion, quantize]);
+  }, [tracks, dragVersion, quantize, timebase]);
 
   useEffect(() => {
     const isDraggingLoop = loopDragStart !== null && draggedLoopEnd !== null && Math.abs(loopDragStart - draggedLoopEnd) > 0;
@@ -651,11 +680,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (!drag || (Math.abs(drag.deltaSamples) < 4 && drag.trackDelta === 0)) return;
     if (drag.kind === "move") {
       const activeClips: ClipDetail[] = drag.clips.map((item) => {
-        const start = quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed);
+        const start = quantize(clipStartSample(item.clip, timebase) + drag.deltaSamples, drag.altPressed);
         return {
           ...item.clip,
           clip_id: drag.duplicate ? crypto.randomUUID() : item.clip.clip_id,
-          placement: placementAt(start, item.clip),
+          placement: placementAt(start, item.clip, timebase),
         };
       });
 
@@ -674,10 +703,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         };
       });
 
-      const overlapCmds = resolveOverlaps(virtualTracks, activeClips);
+      const overlapCmds = resolveOverlaps(virtualTracks, activeClips, timebase);
 
       const primaryCmds: Batch["commands"] = drag.clips.map((item, idx) => {
-        const start = quantize(item.clip.placement.start + drag.deltaSamples, drag.altPressed);
         const activeClip = activeClips[idx];
         if (drag.duplicate) return { kind: "add_clip" as const, payload: {
           track: tracks[item.trackIndex + drag.trackDelta].track_id, clip: activeClip.clip_id,
@@ -692,19 +720,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     const clip = drag.primary.clip;
     const delta = drag.deltaSamples;
-    let newLength = clip.extent.len;
+    const clipStart = clipStartSample(clip, timebase);
+    const clipEnd = clipEndSample(clip, timebase);
+    let newLength: number;
+    let anchorSample: number;
     if (drag.kind === "trim-start") {
-      const snappedStart = quantize(clip.placement.start + delta, drag.altPressed);
-      newLength = Math.max(1, clip.placement.start + clip.extent.len - snappedStart);
+      const snappedStart = quantize(clipStart + delta, drag.altPressed);
+      newLength = Math.max(1, clipEnd - snappedStart);
+      anchorSample = snappedStart;
     } else {
-      const snappedEnd = quantize(clip.placement.start + clip.extent.len + delta, drag.altPressed);
-      newLength = Math.max(1, snappedEnd - clip.placement.start);
+      const snappedEnd = quantize(clipEnd + delta, drag.altPressed);
+      newLength = Math.max(1, snappedEnd - clipStart);
+      anchorSample = clipStart;
     }
     onApplyBatch({ label: "Trim clip", commands: [{ kind: "trim_clip", payload: {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
-      new_length: { type: clip.extent.type === "musical" ? "musical" : "samples", value: newLength },
+      new_length: durationFromSamples(newLength, anchorSample, clip, timebase),
     }}] });
-  }, [buildViewport, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, tracks]);
+  }, [buildViewport, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
@@ -718,11 +751,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const paste = useCallback((at = playheadSample) => {
     const clips = clipboardRef.current;
     if (!clips.length) return;
-    const starts = pasteStartSamples(clips.map((item) => item.clip.placement.start), at);
+    const starts = pasteStartSamples(clips.map((item) => clipStartSample(item.clip, timebase)), at);
     const activeClips: ClipDetail[] = clips.map((item, index) => ({
       ...item.clip,
       clip_id: crypto.randomUUID(),
-      placement: placementAt(quantize(starts[index]), item.clip),
+      placement: placementAt(quantize(starts[index]), item.clip, timebase),
     }));
 
     const virtualTracks = tracks.map((track) => {
@@ -733,7 +766,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       };
     });
 
-    const overlapCmds = resolveOverlaps(virtualTracks, activeClips);
+    const overlapCmds = resolveOverlaps(virtualTracks, activeClips, timebase);
 
     const primaryCmds: Batch["commands"] = clips.map((item, index) => ({ kind: "add_clip", payload: {
       track: item.track.track_id, clip: activeClips[index].clip_id,
@@ -742,17 +775,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }}));
 
     onApplyInternalBatch({ label: "Paste clips", commands: [...primaryCmds, ...overlapCmds] });
-  }, [onApplyInternalBatch, playheadSample, quantize, tracks]);
+  }, [onApplyInternalBatch, playheadSample, quantize, timebase, tracks]);
   const duplicate = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
     const commands: Batch["commands"] = clips.map((item) => {
       const new_clip_id = crypto.randomUUID();
-      const length = item.clip.extent.len;
-      const start = item.clip.placement.start + length;
-      const at = item.clip.placement.type === "musical"
-        ? { type: "musical" as const, start: start }
-        : { type: "absolute" as const, start: start };
+      const at = placementAt(clipEndSample(item.clip, timebase), item.clip, timebase);
       return {
         kind: "duplicate_clip",
         payload: {
@@ -764,16 +793,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       };
     });
     onApplyBatch({ label: "Duplicate clips", commands });
-  }, [onApplyBatch, selectedLocated]);
+  }, [onApplyBatch, selectedLocated, timebase]);
   const split = useCallback(() => {
     const item = lastSelectedClipId ? located.get(lastSelectedClipId) : undefined;
     if (!item) return;
-    const at = quantize(playheadSample) - item.clip.placement.start;
-    if (at <= 0 || at >= item.clip.extent.len) return;
+    const clipStart = clipStartSample(item.clip, timebase);
+    const at = quantize(playheadSample) - clipStart;
+    if (at <= 0 || at >= clipLengthSamples(item.clip, timebase)) return;
     onApplyBatch({ label: "Split clip", commands: [{ kind: "split_clip", payload: {
-      clip: item.clip.clip_id, right_clip: crypto.randomUUID(), at: { type: "samples", value: at },
+      clip: item.clip.clip_id, right_clip: crypto.randomUUID(),
+      at: durationFromSamples(at, clipStart, item.clip, timebase),
     }}] });
-  }, [lastSelectedClipId, located, onApplyBatch, playheadSample, quantize]);
+  }, [lastSelectedClipId, located, onApplyBatch, playheadSample, quantize, timebase]);
 
   const renameMarker = useCallback((markerId: string) => {
     const marker = markers.find((m) => m.id === markerId);
@@ -832,15 +863,16 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const [c1, c2] = clips;
     if (c1.track.track_id !== c2.track.track_id) return null;
 
-    const [left, right] = c1.clip.placement.start < c2.clip.placement.start ? [c1, c2] : [c2, c1];
-    const leftEnd = left.clip.placement.start + left.clip.extent.len;
-    const rightStart = right.clip.placement.start;
+    const [left, right] = clipStartSample(c1.clip, timebase) < clipStartSample(c2.clip, timebase)
+      ? [c1, c2] : [c2, c1];
+    const leftEnd = clipEndSample(left.clip, timebase);
+    const rightStart = clipStartSample(right.clip, timebase);
 
     if (leftEnd >= rightStart - 1) {
       return { left: left.clip, right: right.clip };
     }
     return null;
-  }, [selectedClipIds, selectedLocated]);
+  }, [selectedClipIds, selectedLocated, timebase]);
 
   useImperativeHandle(ref, () => ({
     remove,
@@ -981,8 +1013,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       </div>
 
       <div className="timeline-region-layer" aria-hidden="true">{previewTracks.flatMap((track, trackIndex) => track.clips.map((clip) => {
-        const left = (clip.placement.start - view.startSample) / view.samplesPerPixel;
-        const width = clip.extent.len / view.samplesPerPixel;
+        const left = (clipStartSample(clip, timebase) - view.startSample) / view.samplesPerPixel;
+        const width = clipLengthSamples(clip, timebase) / view.samplesPerPixel;
         if (left + width < 0) return null;
         const isClipMuted = clip.muted ?? false;
         const isClipReversed = clip.reversed ?? false;
@@ -1044,7 +1076,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button disabled={!getCrossfadeTarget()} onClick={() => {
               const target = getCrossfadeTarget();
               if (target) {
-                const commands = createCrossfadeCommands(target.left, target.right, sampleRate);
+                const commands = createCrossfadeCommands(target.left, target.right, sampleRate, timebase);
                 onApplyBatch({ label: "Crossfade clips", commands });
               }
               setMenu(null);
@@ -1066,7 +1098,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     <input className="timeline-range" aria-label={t("timeline.scrollAriaLabel")} type="range" min={0} max={Math.max(1, maxScroll)} step={Math.max(1, view.samplesPerPixel)}
       value={Math.min(view.startSample, Math.max(1, maxScroll))} onChange={(event) => setView((current) => ({ ...current, startSample: Number(event.target.value) }))} />
     <div className="sr-only" role="listbox" aria-label={t("timeline.clipsAriaLabel")}>{tracks.flatMap((track) => track.clips.map((clip) =>
-      <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clip.placement.start })}</div>))}</div>
+      <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clipStartSample(clip, timebase) })}</div>))}</div>
   </div>;
 });
 

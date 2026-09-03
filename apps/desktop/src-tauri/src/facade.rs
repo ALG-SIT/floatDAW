@@ -165,6 +165,28 @@ pub struct MasterSpectrumView {
     pub magnitudes_db: Vec<f32>,
 }
 
+/// One `history.jsonl` line recorded before this session opened the project.
+///
+/// v3 §8.1 keeps `history.jsonl` as an audit aid: it stores labels and command
+/// kinds, not the forward commands or inverse diffs that Undo needs. Prior
+/// sessions can therefore be shown but never undone, which is why these entries
+/// are a separate field from the undoable in-session `history`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PriorHistoryEntryView {
+    /// Monotonic history entry id recorded by the session that wrote the line.
+    pub history_entry_id: u64,
+    /// Project revision after that commit.
+    pub revision: u64,
+    /// `"user"` or `"ai"`.
+    pub actor: String,
+    /// Untrusted label stored only as data.
+    pub label: String,
+    /// Stable command kinds committed by the batch.
+    pub command_kinds: Vec<String>,
+    /// Timestamp supplied by the writing session.
+    pub timestamp: i64,
+}
+
 /// Immutable state returned to the single React webview.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopStateView {
@@ -188,8 +210,12 @@ pub struct DesktopStateView {
     pub sends: Vec<float_core::SendRoute>,
     /// Project-level markers.
     pub markers: Vec<float_core::Marker>,
-    /// Newest-first applied User/AI history.
+    /// Newest-first applied User/AI history for this session (undoable).
     pub history: Vec<HistoryEntryView>,
+    /// Newest-first audit entries recorded before this session (not undoable).
+    pub prior_history: Vec<PriorHistoryEntryView>,
+    /// True when the audit log was cut short by a corrupted line.
+    pub prior_history_truncated: bool,
     /// Whether snapshot undo is available.
     pub can_undo: bool,
     /// Whether snapshot redo is available.
@@ -368,6 +394,8 @@ pub struct DesktopFacade {
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
     imports: Arc<ImportManager>,
+    prior_history: Arc<Vec<PriorHistoryEntryView>>,
+    prior_history_truncated: bool,
 }
 
 impl DesktopFacade {
@@ -419,6 +447,25 @@ impl DesktopFacade {
         initial_saved_revision: Option<u64>,
         backend: Arc<Mutex<BackendStatusView>>,
     ) -> Self {
+        // Snapshot the audit log once, at open time: everything appended later
+        // belongs to this session and is already reported through `history`.
+        let audit = float_persist::read_history_log(&project_dir);
+        let prior_history = audit
+            .records
+            .iter()
+            .rev()
+            .map(|record| PriorHistoryEntryView {
+                history_entry_id: record.entry_id,
+                revision: record.revision,
+                actor: match &record.actor {
+                    float_persist::HistoryActorLog::User => "user".to_owned(),
+                    float_persist::HistoryActorLog::Ai { .. } => "ai".to_owned(),
+                },
+                label: record.label.clone(),
+                command_kinds: record.command_kinds.clone(),
+                timestamp: record.timestamp,
+            })
+            .collect::<Vec<_>>();
         Self {
             service,
             tool_api,
@@ -429,7 +476,14 @@ impl DesktopFacade {
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
             imports: Arc::new(ImportManager::new()),
+            prior_history: Arc::new(prior_history),
+            prior_history_truncated: audit.truncated,
         }
+    }
+
+    /// Audit entries recorded before this session opened the project.
+    pub fn prior_history(&self) -> &[PriorHistoryEntryView] {
+        &self.prior_history
     }
 
     /// Returns one immutable UI state snapshot.
@@ -503,6 +557,8 @@ impl DesktopFacade {
             sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
             history,
+            prior_history: self.prior_history.as_ref().clone(),
+            prior_history_truncated: self.prior_history_truncated,
             can_undo: snapshot.can_undo(),
             can_redo: snapshot.can_redo(),
             transport,
