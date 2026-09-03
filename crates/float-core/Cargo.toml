@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+float-dsp = { path = "../float-dsp" }
 schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true

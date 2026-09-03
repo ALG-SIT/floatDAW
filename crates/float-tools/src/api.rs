@@ -738,17 +738,10 @@ impl ToolApi {
         let mut list = parameter_metadata();
         for track in snapshot.project().tracks() {
             for effect in track.chain() {
-                let parameters = match effect.plugin_id().id.as_str() {
-                    "float.eq" => float_dsp::EQ_PARAMETERS,
-                    "float.comp" => float_dsp::COMPRESSOR_PARAMETERS,
-                    "float.synth" => float_dsp::SYNTH_PARAMETERS,
-                    "float.delay" => float_dsp::DELAY_PARAMETERS,
-                    "float.reverb" => float_dsp::REVERB_PARAMETERS,
-                    "float.limiter" => float_dsp::LIMITER_PARAMETERS,
-                    "float.saturator" => float_dsp::SATURATOR_PARAMETERS,
-                    "float.chorus" => float_dsp::CHORUS_PARAMETERS,
-                    "float.gate" => float_dsp::GATE_PARAMETERS,
-                    _ => continue,
+                let Some(parameters) =
+                    float_core::builtin_effect_parameters(&effect.plugin_id().id)
+                else {
+                    continue;
                 };
                 let instance = effect.id().as_uuid();
                 list.extend(parameters.iter().map(|parameter| ParameterMetadata {
