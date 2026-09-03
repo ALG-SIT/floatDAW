@@ -988,7 +988,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const isClipReversed = clip.reversed ?? false;
         const baseColor = clip.color || trackColor(trackIndex);
         const layout = trackLayouts[trackIndex];
-        return <div key={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
+        return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
           style={{ left, top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width), height: LANE_HEIGHT_PX - 10,
             borderColor: baseColor, backgroundColor: `${baseColor}66` }}>
             <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>

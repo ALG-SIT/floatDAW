@@ -143,6 +143,32 @@ describe("automationHooks", () => {
     expect(snap.tracks[0].clips[0].lengthSample).toBe(96000);
     expect(snap.tracks[0].clips[0].selected).toBe(true);
 
+    // Musical placement/extent are canonical ticks (960 000 per beat), not beats.
+    const musicalSource: AutomationStateSource = {
+      ...source,
+      project: {
+        ...mockProject,
+        tracks: [{
+          ...mockTrack,
+          clips: [{
+            ...mockTrack.clips[0],
+            clip_id: "clip-midi",
+            placement: { type: "musical", start: 4 * 960_000 },
+            extent: { type: "musical", len: 8 * 960_000 },
+            content: { type: "midi", value: { local_start: 0, local_len: 8 * 960_000, notes: [], events: [] } },
+          }],
+        }],
+        transport: { ...mockProject.transport, musical: { bar: 3, beat: 2, tick: 480_000 } },
+      },
+      transport: { ...mockProject.transport, musical: { bar: 3, beat: 2, tick: 480_000 } },
+    };
+    const musical = createUiSnapshot(musicalSource);
+    // 120 BPM @ 48 kHz: one beat = 24 000 samples.
+    expect(musical.tracks[0].clips[0].startSample).toBe(4 * 24_000);
+    expect(musical.tracks[0].clips[0].lengthSample).toBe(8 * 24_000);
+    expect(musical.tracks[0].clips[0].name).toBe("MIDI (0 notes)");
+    expect(musical.transport.musicalFormatted).toBe("3:2.480");
+
     expect(snap.selection.selectedClipIds).toEqual(["clip-1"]);
     expect(snap.selection.selectedTrackId).toBe("track-1");
     expect(snap.openPanels.showSettings).toBe(true);

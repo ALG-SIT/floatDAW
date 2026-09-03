@@ -2,6 +2,30 @@ import type { ClipDetail, TempoChange, TrackDetail } from "./types";
 
 export const TICKS_PER_QUARTER = 960_000;
 
+/** Display resolution for musical positions: 960 pulses per quarter note. */
+export const DISPLAY_PPQ = 960;
+
+/** Formats an absolute musical tick position as `bar.beat.pulse` (4/4, 1-based bars and beats). */
+export function formatTickPosition(tick: number, beatsPerBar = 4): string {
+  const safe = Math.max(0, Math.round(tick));
+  const beatIndex = Math.floor(safe / TICKS_PER_QUARTER);
+  const bar = Math.floor(beatIndex / beatsPerBar) + 1;
+  const beat = (beatIndex % beatsPerBar) + 1;
+  return `${bar}.${beat}.${formatMusicalTick(safe - beatIndex * TICKS_PER_QUARTER)}`;
+}
+
+/** Formats a musical tick duration as beats with three decimals (e.g. `8.000 beats`). */
+export function formatTickDuration(tick: number): string {
+  const beats = Math.max(0, tick) / TICKS_PER_QUARTER;
+  return `${beats.toFixed(3)} beats`;
+}
+
+/** Formats a canonical tick offset (0 ≤ tick < TICKS_PER_QUARTER) as a zero-padded 960 PPQ pulse. */
+export function formatMusicalTick(tick: number): string {
+  const pulses = Math.floor(Math.max(0, tick) / (TICKS_PER_QUARTER / DISPLAY_PPQ));
+  return String(Math.min(DISPLAY_PPQ - 1, pulses)).padStart(3, "0");
+}
+
 /** Describes one clip rectangle in timeline coordinates. */
 export interface ClipRect {
   clipId: string;
