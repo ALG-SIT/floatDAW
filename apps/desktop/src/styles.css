@@ -233,8 +233,16 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .track-context-menu button { border:0; border-radius:2px; padding:4px 8px; text-align:left; background:transparent; font-size:9px; white-space:nowrap; }
 .track-context-menu button:hover:not(:disabled) { background:#293543; }
 .track-context-menu .track-delete-item { color:#ff9eaa; }
-.track-header-controls { display:grid; grid-template-columns:repeat(6, max-content); grid-template-rows:28px 18px; column-gap:4px; row-gap:2px; align-items:center; }
-.track-header-controls > button { min-width:22px; min-height:20px; padding:2px 4px; font-size:8px; }
+/* The two knobs keep their intrinsic size; the M/S/A/arm buttons share what is left.
+   `repeat(6, max-content)` sized all six to content, so the row's tracks totalled more
+   than the header's content box (196.3px of track against 183px of box). max-content
+   tracks never shrink, and .track-header is overflow:visible, so the arm button and the
+   full-width input select painted over the region layer next to the lane. */
+.track-header-controls { display:grid; grid-template-columns:auto auto repeat(4, minmax(0, 1fr)); grid-template-rows:28px 18px; column-gap:4px; row-gap:2px; align-items:center; }
+/* Row 1 must be able to shrink to the lane; clipping here is a backstop that cannot
+   affect .track-context-menu, which escapes from .track-header-title instead. */
+.track-header-controls { overflow:hidden; }
+.track-header-controls > button { min-width:0; min-height:20px; padding:2px 4px; font-size:8px; }
 .track-header-controls .track-input-select { grid-column:1 / -1; width:100%; min-width:0; height:18px; padding:1px 4px; overflow:hidden; font-size:9px; text-overflow:ellipsis; white-space:nowrap; }
 /* .peak-meter.horizontal layout is defined below alongside other peak-meter rules */
 .add-track-row { display:flex; gap:4px; height:50px; padding:8px 5px; }.add-track-row button { flex:1; padding:4px; font-size:8px; }
