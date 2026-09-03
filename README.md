@@ -71,6 +71,8 @@ npm run tauri dev
 
 初回のRustビルドには時間がかかります。OSからマイク、オーディオデバイス、MIDIデバイスへのアクセス許可を求められる場合があります。
 
+`npm run tauri dev`は内部で`npm run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動します。起動しない場合は、ポート1420を使っている別のdev serverや、`cargo run`が`could not determine which binary to run`と出力していないか（`apps/desktop/src-tauri/Cargo.toml`の`default-run`）を確認してください。GUIなしで起動・操作する手順は`docs/ai/agent_verification_guide.md`（`floatctl launch`）を参照してください。
+
 フロントエンドだけをブラウザで起動する場合は`apps/desktop`で`npm run dev`を実行します。Tauri IPCを必要とする機能はデスクトップ起動時に確認してください。
 
 ## テスト
