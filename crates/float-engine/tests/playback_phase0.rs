@@ -931,6 +931,107 @@ fn effect_bypass_toggles_without_swapping_the_graph() {
     service.shutdown().unwrap();
 }
 
+/// A structural rebuild must not reset the DSP memory of effects that survive it.
+///
+/// Compiling a new graph used to build brand new processors, so inserting an effect
+/// while a reverb was ringing cut the tail dead (phase 0086, audit finding 3).
+/// The tail is compared against an identical run that makes no edit, because the
+/// graph swap also triggers the master de-click crossfade and the tail decays on
+/// its own; only a control run separates those from a reset processor.
+#[test]
+fn structural_rebuild_preserves_existing_effect_tails() {
+    fn tail_rms_after(edit: bool) -> f32 {
+        let media = media_id(47_400);
+        let mut source = vec![0.0_f32; 64 * 400];
+        for sample in source.iter_mut().take(256) {
+            *sample = 0.5;
+        }
+        let track = audio_track(
+            47_400,
+            vec![audio_clip(47_400, media, 0, 0, source.len() as i64)],
+            TrackMixState::default(),
+        );
+        let reverb = InstanceId::from_uuid(Uuid::from_u128(47_401));
+        let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+        bus.apply_batch(
+            Batch::new(
+                "insert reverb",
+                vec![
+                    Command::InsertEffect(InsertEffect {
+                        track: track_id(47_400),
+                        instance: reverb,
+                        plugin_id: "builtin:float.reverb".to_owned(),
+                        at: 0,
+                    }),
+                    Command::SetEffectParam(SetEffectParam {
+                        instance: reverb,
+                        param_id: "mix".to_owned(),
+                        value: 1.0,
+                    }),
+                ],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+        let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut output = [0.0_f32; 128];
+
+        // Run past the burst so only the reverb tail is left in the output.
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        if edit {
+            service
+                .apply_batch(
+                    Batch::new(
+                        "insert eq after the reverb",
+                        vec![Command::InsertEffect(InsertEffect {
+                            track: track_id(47_400),
+                            instance: InstanceId::from_uuid(Uuid::from_u128(47_402)),
+                            plugin_id: "builtin:float.eq".to_owned(),
+                            at: 1,
+                        })],
+                    ),
+                    ApplyContext::execute(
+                        Actor::User,
+                        Timestamp::new(2),
+                        CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+                    ),
+                )
+                .unwrap();
+            assert!(
+                service.runtime_metrics().graph_swaps >= 1,
+                "inserting an effect must publish a new graph, otherwise this proves nothing"
+            );
+        }
+        // Let the master de-click crossfade finish before measuring.
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        let rms = (output.iter().map(|s| s * s).sum::<f32>() / output.len() as f32).sqrt();
+        drop(rt);
+        service.shutdown().unwrap();
+        rms
+    }
+
+    let control = tail_rms_after(false);
+    let edited = tail_rms_after(true);
+    assert!(
+        control > 1e-4,
+        "the test needs an audible tail to protect, got {control}"
+    );
+    assert!(
+        edited > control * 0.8,
+        "the reverb tail collapsed across the rebuild: control {control}, edited {edited}"
+    );
+}
+
 #[test]
 fn effect_insertion_during_playback_preserves_output_continuity() {
     let media = media_id(47_200);

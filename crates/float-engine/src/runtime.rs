@@ -367,6 +367,11 @@ impl PlaybackRuntime {
         self.graph.update_effect_parameters(updates)
     }
 
+    /// Returns the live graph's built-in processors so the next compile can adopt them.
+    pub fn builtin_processor_pool(&self) -> crate::graph::BuiltinProcessorPool {
+        self.graph.current.get().builtin_processor_pool()
+    }
+
     /// Toggles effect bypass in the live graph without a rebuild or a graph swap.
     ///
     /// Returns false when the live graph cannot bypass one of the targets, so the

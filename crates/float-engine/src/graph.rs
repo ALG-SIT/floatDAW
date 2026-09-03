@@ -193,11 +193,31 @@ impl GraphCompiler {
     }
 
     /// Resolves every clip placement and embeds media `Arc` references into the graph.
+    ///
+    /// Every built-in processor is created from scratch. Use
+    /// [`Self::compile_reusing`] when the result replaces a graph that is
+    /// currently being rendered.
     pub fn compile(
         &self,
         project: &Project,
         media: &PlaybackMedia,
         generation: u64,
+    ) -> Result<CompiledGraph, GraphCompileError> {
+        self.compile_reusing(project, media, generation, &BuiltinProcessorPool::default())
+    }
+
+    /// Compiles a graph that adopts still-matching built-in processors from `pool`.
+    ///
+    /// This is what keeps a reverb tail alive across a structural edit. Only pass a
+    /// pool taken from the graph this compile will replace: the adopted processors
+    /// are the live ones, so applying parameters to them is immediately audible, and
+    /// a proposal that may never commit must not do that.
+    pub fn compile_reusing(
+        &self,
+        project: &Project,
+        media: &PlaybackMedia,
+        generation: u64,
+        pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
         let any_solo = project.tracks().iter().any(|track| {
             matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
@@ -302,6 +322,7 @@ impl GraphCompiler {
                     });
                     hosted_processors.push(CompiledProcessor {
                         instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(0),
                         processor: CompiledProcessorKind::Hosted { chain_index, kind },
@@ -333,6 +354,7 @@ impl GraphCompiler {
                         };
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
+                            plugin_id: effect.plugin_id().id.clone(),
                             bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(
                                 chain.latency_samples(),
@@ -365,6 +387,7 @@ impl GraphCompiler {
                     }
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(
                             effect.latency_samples().saturating_add(
@@ -403,6 +426,7 @@ impl GraphCompiler {
                     };
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(chain.latency_samples()),
                         processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
@@ -426,18 +450,40 @@ impl GraphCompiler {
                 }
                 let processor = match effect.plugin_id().backend {
                     float_core::PluginBackendKind::BuiltIn => match state.as_deref() {
+                        // A persisted state blob is the authority, so never adopt.
                         Some(state) => RtPluginProcessor::builtin_from_state(
                             &effect.plugin_id().id,
                             project.meta().sample_rate(),
                             state,
                             effect.latency_samples(),
-                        ),
-                        None => RtPluginProcessor::builtin(
+                        )
+                        .map(Arc::new),
+                        None => match pool.adopt(
+                            effect.id(),
                             &effect.plugin_id().id,
                             project.meta().sample_rate(),
-                            effect.params(),
-                            effect.latency_samples(),
-                        ),
+                        ) {
+                            Some(existing) => {
+                                // Adoption carries DSP memory, not parameter values:
+                                // the project stays the source of truth, so anything
+                                // it does not name goes back to its default. Without
+                                // this, undoing a preset load would keep the preset's
+                                // values in the adopted processor.
+                                for metadata in existing.parameters() {
+                                    if !effect.params().contains_key(metadata.id) {
+                                        existing.set_parameter_rt(metadata.id, metadata.default);
+                                    }
+                                }
+                                Ok(existing)
+                            }
+                            None => RtPluginProcessor::builtin(
+                                &effect.plugin_id().id,
+                                project.meta().sample_rate(),
+                                effect.params(),
+                                effect.latency_samples(),
+                            )
+                            .map(Arc::new),
+                        },
                     },
                     _ => Err(float_plugin::PluginError::NotFound(
                         effect.plugin_id().id.clone(),
@@ -448,6 +494,7 @@ impl GraphCompiler {
                         let latency_samples = processor.latency_samples();
                         processors.push(CompiledProcessor {
                             instance_id: effect.id(),
+                            plugin_id: effect.plugin_id().id.clone(),
                             bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(latency_samples),
                             processor: CompiledProcessorKind::BuiltIn(processor),
@@ -969,6 +1016,26 @@ impl CompiledGraph {
             self.parameter_revision.fetch_add(1, Ordering::AcqRel);
         }
         true
+    }
+
+    /// Collects this graph's built-in processors so the next compile can adopt them.
+    pub fn builtin_processor_pool(&self) -> BuiltinProcessorPool {
+        let mut entries = HashMap::new();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::BuiltIn(builtin) = &processor.processor {
+                    entries.insert(
+                        processor.instance_id,
+                        PooledProcessor {
+                            plugin_id: processor.plugin_id.clone(),
+                            sample_rate: self.sample_rate,
+                            processor: Arc::clone(builtin),
+                        },
+                    );
+                }
+            }
+        }
+        BuiltinProcessorPool { entries }
     }
 
     /// Returns effects bypassed during degraded compilation.
@@ -2219,8 +2286,54 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
     }
 }
 
+/// Built-in processors carried over from the currently published graph.
+///
+/// A structural edit (inserting an effect, reordering a chain, changing a clip)
+/// compiles a brand new graph, and before phase 0086 that meant brand new
+/// processors: a reverb tail, a delay line, and every detector state died on any
+/// structural change made while the user was listening. Built-in processors use
+/// interior mutability and are only ever rendered by one graph at a time, so the
+/// new graph can adopt the live instance instead of building a fresh one.
+///
+/// Only built-in processors are pooled. Hosted and sandboxed backends own OS
+/// resources with their own lifecycle and are rebuilt as before.
+#[derive(Default)]
+pub struct BuiltinProcessorPool {
+    entries: HashMap<InstanceId, PooledProcessor>,
+}
+
+struct PooledProcessor {
+    plugin_id: String,
+    sample_rate: u32,
+    processor: Arc<RtPluginProcessor>,
+}
+
+impl BuiltinProcessorPool {
+    /// Returns the live processor for one effect instance, if it still matches.
+    ///
+    /// The plug-in id and sample rate must agree: a re-instantiated effect or a
+    /// sample-rate change has to build a processor from scratch.
+    fn adopt(
+        &self,
+        instance: InstanceId,
+        plugin_id: &str,
+        sample_rate: u32,
+    ) -> Option<Arc<RtPluginProcessor>> {
+        let entry = self.entries.get(&instance)?;
+        (entry.plugin_id == plugin_id && entry.sample_rate == sample_rate)
+            .then(|| Arc::clone(&entry.processor))
+    }
+
+    /// Returns true when nothing can be adopted from this pool.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 struct CompiledProcessor {
     instance_id: InstanceId,
+    /// Plug-in identifier, kept for control-side processor reuse. Never read on RT.
+    plugin_id: String,
     latency_samples: std::sync::atomic::AtomicU32,
     /// RT-visible bypass, so `SetEffectEnabled` never has to rebuild the graph.
     ///
@@ -2297,7 +2410,7 @@ fn for_each_controller_chase(
 }
 
 enum CompiledProcessorKind {
-    BuiltIn(RtPluginProcessor),
+    BuiltIn(Arc<RtPluginProcessor>),
     SandboxGain(Box<SandboxGainChain>),
     Hosted {
         chain_index: usize,
