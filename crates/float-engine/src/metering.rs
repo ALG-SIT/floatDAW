@@ -196,7 +196,8 @@ impl MasterMeter {
 
     fn capture_frame(&self, left: f32, right: f32) {
         let sample_sequence = self.sample_write_sequence.load(Ordering::Relaxed);
-        let sample_index = sample_sequence as usize % self.sample_ring.len();
+        debug_assert!(self.sample_ring.len().is_power_of_two());
+        let sample_index = sample_sequence as usize & (self.sample_ring.len() - 1);
         let packed = u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32);
         self.sample_ring[sample_index].store(packed, Ordering::Relaxed);
         self.sample_write_sequence

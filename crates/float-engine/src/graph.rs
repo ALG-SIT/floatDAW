@@ -1182,7 +1182,7 @@ impl CompiledGraph {
     }
 
     pub(crate) fn set_note_chase_enabled(&self, enabled: bool) {
-        self.note_chase_enabled.store(enabled, Ordering::Release);
+        self.note_chase_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn declick_ramp_samples(&self) -> u32 {
@@ -1284,14 +1284,16 @@ impl CompiledGraph {
                 track.render_sample_pre_fader(
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
-                    self.note_chase_enabled.load(Ordering::Acquire),
+                    self.note_chase_enabled.load(Ordering::Relaxed),
                     &mut left,
                     &mut right,
                 );
                 track.apply_mix(timeline_sample, &mut left, &mut right);
             }
-            scratch[sample].store(left.to_bits(), Ordering::Release);
-            scratch[sample + 1].store(right.to_bits(), Ordering::Release);
+            // The worker publishes the whole track buffer through its done sequence after this
+            // loop, so individual samples need atomicity but no per-sample ordering barrier.
+            scratch[sample].store(left.to_bits(), Ordering::Relaxed);
+            scratch[sample + 1].store(right.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -1352,13 +1354,13 @@ impl CompiledGraph {
                         track.render_hosted_input_sample(
                             timeline_sample,
                             frame_offset,
-                            self.note_chase_enabled.load(Ordering::Acquire),
+                            self.note_chase_enabled.load(Ordering::Relaxed),
                         );
                     } else if track.has_sandbox_gain() {
                         track.render_sandbox_input_sample(
                             timeline_sample,
                             frame_offset,
-                            self.note_chase_enabled.load(Ordering::Acquire),
+                            self.note_chase_enabled.load(Ordering::Relaxed),
                         );
                     } else {
                         let mut left = 0.0;
@@ -1366,7 +1368,7 @@ impl CompiledGraph {
                         track.render_sample_pre_fader(
                             timeline_sample,
                             tempo,
-                            self.note_chase_enabled.load(Ordering::Acquire),
+                            self.note_chase_enabled.load(Ordering::Relaxed),
                             &mut left,
                             &mut right,
                         );
@@ -2690,14 +2692,16 @@ struct AtomicStereoSample {
 
 impl AtomicStereoSample {
     fn store(&self, left: f32, right: f32) {
-        self.left.store(left.to_bits(), Ordering::Release);
-        self.right.store(right.to_bits(), Ordering::Release);
+        // This scratch is written and consumed by one render invocation. Atomics make the
+        // shared compiled graph `Sync`; cross-thread worker publication uses a separate buffer.
+        self.left.store(left.to_bits(), Ordering::Relaxed);
+        self.right.store(right.to_bits(), Ordering::Relaxed);
     }
 
     fn load(&self) -> (f32, f32) {
         (
-            f32::from_bits(self.left.load(Ordering::Acquire)),
-            f32::from_bits(self.right.load(Ordering::Acquire)),
+            f32::from_bits(self.left.load(Ordering::Relaxed)),
+            f32::from_bits(self.right.load(Ordering::Relaxed)),
         )
     }
 }

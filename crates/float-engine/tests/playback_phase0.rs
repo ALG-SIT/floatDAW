@@ -2827,6 +2827,31 @@ fn worker_pool_deadline_miss_falls_back_to_previous_complete_buffer_and_counts_x
 }
 
 #[test]
+fn worker_pool_generation_mismatch_is_an_xrun_and_recovers_on_the_next_block() {
+    let (project, media) = worker_pool_project();
+    let mut service = build_service(project, media);
+    service.transport().play();
+    let mut rt = service
+        .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 8, 8, 1_000_000))
+        .unwrap();
+    let mut first = vec![0.0; 16];
+    rt.process(&mut first);
+    assert_eq!(rt.xrun_count(), 0);
+
+    rt.force_next_worker_pool_generation_mismatch_for_test();
+    let mut fallback = vec![0.0; 16];
+    rt.process(&mut fallback);
+    assert_samples_bit_exact(&fallback, &first);
+    assert_eq!(rt.xrun_count(), 1);
+
+    let mut recovered = vec![0.0; 16];
+    rt.process(&mut recovered);
+    assert_eq!(rt.xrun_count(), 1);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn worker_pool_callback_path_is_allocation_free() {
     let (project, media) = worker_pool_project();
     let mut service = build_service(project, media);
@@ -3140,8 +3165,15 @@ fn reverb_rt_block_time_distribution_is_reported() {
     let median = durations[durations.len() / 2];
     let p99 = durations[durations.len() * 99 / 100];
     let max = *durations.last().unwrap();
+    let budget_ns = u64::from(128_u32) * 1_000_000_000 / u64::from(SAMPLE_RATE);
+    let realtime_ratio = median as f64 / budget_ns as f64;
+    let runtime = service.runtime_metrics();
     println!(
-        "phase3_rt effects=reverb block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} allocation_violations={}",
+        "phase3_rt effects=reverb block_frames=128 iterations=10000 median_ns={median} p99_ns={p99} max_ns={max} budget_ns={budget_ns} realtime_ratio={realtime_ratio:.6} callback_median_ns={} callback_p99_ns={} callback_worst_ns={} xruns={} allocation_violations={}",
+        runtime.callback_median_ns,
+        runtime.callback_p99_ns,
+        runtime.callback_worst_ns,
+        runtime.xrun_count,
         assert_no_alloc::violation_count()
     );
     assert_eq!(assert_no_alloc::violation_count(), 0);

@@ -770,6 +770,13 @@ impl RtProcessor {
         }
     }
 
+    #[doc(hidden)]
+    pub fn force_next_worker_pool_generation_mismatch_for_test(&mut self) {
+        if let Some(pool) = &mut self.worker_pool {
+            pool.force_next_generation_mismatch_for_test();
+        }
+    }
+
     /// Converts this processor into the backend-neutral callback type.
     pub fn into_callback(mut self) -> RtCallback {
         Box::new(move |output| self.process(output))
