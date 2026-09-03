@@ -41,6 +41,8 @@ export const ko: Record<MessageKey, string> = {
   "export.completed": "내보내기 완료!",
   "export.error": "오류: {message}",
   "track.delete": "트랙 삭제",
+  "track.rename": "이름 바꾸기",
+  "track.changeColor": "색상 변경",
   "track.defaultInput": "기본 입력",
   "track.gain": "게인",
   "track.pan": "팬",
@@ -347,6 +349,13 @@ export const ko: Record<MessageKey, string> = {
   "history.title": "기록",
   "history.subtitle": "사용자 및 AI",
   "history.changesCount": "{count}개 변경됨",
+  "history.empty": "아직 편집 기록이 없습니다.",
+  "history.priorTitle": "이전 세션",
+  "history.priorSubtitle": "감사 로그 · 실행 취소 불가",
+  "history.priorTruncated": "손상된 줄에서 감사 로그가 끊겨 그보다 오래된 항목은 표시되지 않습니다.",
+  "history.revisionLabel": "리비전 {revision}",
+  "history.actorUser": "사용자",
+  "history.actorAi": "AI",
 
   // Status Bar
   "statusbar.audioReady": "오디오 준비됨",

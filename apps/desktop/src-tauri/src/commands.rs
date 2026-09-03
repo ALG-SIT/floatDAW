@@ -1326,6 +1326,8 @@ mod tests {
             sends: vec![],
             markers: vec![],
             history: vec![],
+            prior_history: vec![],
+            prior_history_truncated: false,
             can_undo: false,
             can_redo: false,
             transport: TransportView {

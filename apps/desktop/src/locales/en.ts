@@ -39,6 +39,8 @@ export const en = {
   "export.completed": "Export Completed!",
   "export.error": "Error: {message}",
   "track.delete": "Delete track",
+  "track.rename": "Rename",
+  "track.changeColor": "Change color",
   "track.defaultInput": "Default input",
   "track.gain": "Gain",
   "track.pan": "Pan",
@@ -345,6 +347,13 @@ export const en = {
   "history.title": "History",
   "history.subtitle": "User and AI",
   "history.changesCount": "{count} changes",
+  "history.empty": "No edits recorded yet.",
+  "history.priorTitle": "Earlier sessions",
+  "history.priorSubtitle": "Audit log · cannot be undone",
+  "history.priorTruncated": "The audit log was cut short by a damaged line; older entries are not shown.",
+  "history.revisionLabel": "Revision {revision}",
+  "history.actorUser": "User",
+  "history.actorAi": "AI",
 
   // Status Bar
   "statusbar.audioReady": "Audio ready",

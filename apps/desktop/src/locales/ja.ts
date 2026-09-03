@@ -41,6 +41,8 @@ export const ja: Record<MessageKey, string> = {
   "export.completed": "書き出し完了!",
   "export.error": "エラー: {message}",
   "track.delete": "トラックを削除",
+  "track.rename": "名前を変更",
+  "track.changeColor": "カラーを変更",
   "track.defaultInput": "デフォルト入力",
   "track.gain": "ゲイン",
   "track.pan": "パン",
@@ -347,6 +349,13 @@ export const ja: Record<MessageKey, string> = {
   "history.title": "履歴",
   "history.subtitle": "ユーザーとAI",
   "history.changesCount": "{count} 件の変更",
+  "history.empty": "まだ編集はありません。",
+  "history.priorTitle": "以前のセッション",
+  "history.priorSubtitle": "監査ログ · Undo はできません",
+  "history.priorTruncated": "監査ログが破損行で途切れているため、それより古い項目は表示されません。",
+  "history.revisionLabel": "リビジョン {revision}",
+  "history.actorUser": "ユーザー",
+  "history.actorAi": "AI",
 
   // Status Bar
   "statusbar.audioReady": "オーディオ準備完了",

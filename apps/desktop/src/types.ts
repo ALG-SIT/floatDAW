@@ -371,12 +371,30 @@ export interface DesktopState {
   sends: SendRoute[];
   markers: MarkerDetail[];
   history: HistoryEntry[];
+  /** Audit entries from `history.jsonl` recorded before this session; not undoable. */
+  prior_history: PriorHistoryEntry[];
+  /** True when the audit log was cut short by a corrupted line. */
+  prior_history_truncated: boolean;
   can_undo: boolean;
   can_redo: boolean;
   transport: TransportView;
   backend: BackendStatus;
   media_issues: MediaIssue[];
   recording: RecordingStatus;
+}
+
+/**
+ * One `history.jsonl` line written before this session opened the project.
+ * The log records labels and command kinds only, so these entries can be shown
+ * but never undone (v3 §8.1: audit aid, not a recovery path).
+ */
+export interface PriorHistoryEntry {
+  history_entry_id: number;
+  revision: number;
+  actor: "user" | "ai";
+  label: string;
+  command_kinds: string[];
+  timestamp: number;
 }
 
 export interface Draft {
