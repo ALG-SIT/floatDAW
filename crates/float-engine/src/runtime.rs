@@ -1,7 +1,8 @@
 //! v3.2 §2 SharedCell graph publication, deferred retirement, and RT processing.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use basedrop::{Collector, Handle, Shared, SharedCell};
 use thiserror::Error;
@@ -9,8 +10,9 @@ use thiserror::Error;
 use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
 use crate::{
-    CompiledGraph, DeadlineWorkerPool, GainReductionSnapshot, MasterMeterSnapshot,
-    MasterSpectrumSnapshot, PluginHealthSnapshot, RtCallback, TransportControl, WorkerPoolConfig,
+    CallbackTimingProbe, CallbackTimingSummary, CompiledGraph, DeadlineWorkerPool,
+    GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot, PluginHealthSnapshot,
+    RtCallback, TransportControl, WorkerPoolConfig,
 };
 use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
 
@@ -25,11 +27,11 @@ pub struct RuntimeMetrics {
     pub processed_blocks: u64,
     /// Service-aggregated callback deadline misses and proxy underruns.
     pub xrun_count: u64,
-    /// Worst callback duration supplied by backend instrumentation, in nanoseconds.
+    /// Worst selected callback timing measurement in nanoseconds.
     pub callback_worst_ns: u64,
-    /// Median backend-native callback interval in nanoseconds.
+    /// Median selected callback timing measurement in nanoseconds.
     pub callback_median_ns: u64,
-    /// 99th percentile backend-native callback interval in nanoseconds.
+    /// 99th percentile selected callback timing measurement in nanoseconds.
     pub callback_p99_ns: u64,
 }
 
@@ -68,6 +70,32 @@ struct GraphRuntime {
     retire_plans: Vec<RetirePlan>,
     graph_swaps: u64,
     graphs_retired: u64,
+}
+
+struct RtMetricsProbe {
+    processed_blocks: AtomicU64,
+    callback_timing: CallbackTimingProbe,
+    worker_xrun_count: AtomicU64,
+    sample_rate: AtomicU64,
+}
+
+impl RtMetricsProbe {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            processed_blocks: AtomicU64::new(0),
+            callback_timing: CallbackTimingProbe::new(),
+            worker_xrun_count: AtomicU64::new(0),
+            sample_rate: AtomicU64::new(u64::from(sample_rate)),
+        }
+    }
+
+    fn summary(&self) -> (u64, CallbackTimingSummary, u64) {
+        (
+            self.processed_blocks.load(Ordering::Acquire),
+            self.callback_timing.summary(),
+            self.worker_xrun_count.load(Ordering::Acquire),
+        )
+    }
 }
 
 impl GraphRuntime {
@@ -210,6 +238,7 @@ pub struct PlaybackRuntime {
     event_receiver: Option<RtEventReceiver>,
     output_tap: crate::OutputTap,
     output_tap_sink: Option<crate::OutputTapSink>,
+    rt_metrics: Arc<RtMetricsProbe>,
 }
 
 impl PlaybackRuntime {
@@ -217,6 +246,7 @@ impl PlaybackRuntime {
     pub fn new(initial: CompiledGraph, event_capacity: usize) -> Self {
         let (transport, rt_transport) = transport_pair();
         let loop_region = initial.loop_region;
+        let sample_rate = initial.sample_rate;
         transport.set_loop(
             loop_region.enabled(),
             loop_region.start(),
@@ -233,6 +263,7 @@ impl PlaybackRuntime {
             event_receiver: Some(event_receiver),
             output_tap,
             output_tap_sink: Some(output_tap_sink),
+            rt_metrics: Arc::new(RtMetricsProbe::new(sample_rate)),
         }
     }
 
@@ -261,6 +292,7 @@ impl PlaybackRuntime {
             events,
             output_tap,
             processed_blocks: 0,
+            rt_metrics: Arc::clone(&self.rt_metrics),
             worker_pool: None,
             active_clicks: [
                 ActiveClick::default(),
@@ -291,6 +323,7 @@ impl PlaybackRuntime {
                 events,
                 output_tap,
                 processed_blocks: 0,
+                rt_metrics: Arc::clone(&self.rt_metrics),
                 worker_pool,
                 active_clicks: [
                     ActiveClick::default(),
@@ -309,6 +342,9 @@ impl PlaybackRuntime {
     /// Publishes a Service-compiled graph and attempts deferred reclamation.
     pub fn publish(&mut self, graph: CompiledGraph) {
         let loop_region = graph.loop_region;
+        self.rt_metrics
+            .sample_rate
+            .store(u64::from(graph.sample_rate), Ordering::Release);
         self.transport.set_loop(
             loop_region.enabled(),
             loop_region.start(),
@@ -341,17 +377,26 @@ impl PlaybackRuntime {
         self.graph.collect();
     }
 
-    /// Returns Service-side graph counters. RT block count is owned by `RtProcessor`.
+    /// Returns Service-side graph counters and an atomic snapshot of RT callback metrics.
     pub fn metrics(&self) -> RuntimeMetrics {
+        let (processed_blocks, callback_timing, worker_xrun_count) = self.rt_metrics.summary();
         RuntimeMetrics {
             graph_swaps: self.graph.graph_swaps,
             graphs_retired: self.graph.graphs_retired,
-            processed_blocks: 0,
-            xrun_count: 0,
-            callback_worst_ns: 0,
-            callback_median_ns: 0,
-            callback_p99_ns: 0,
+            processed_blocks,
+            xrun_count: callback_timing.xrun_count.saturating_add(worker_xrun_count),
+            callback_worst_ns: callback_timing.max_ns,
+            callback_median_ns: callback_timing.median_ns,
+            callback_p99_ns: callback_timing.p99_ns,
         }
+    }
+
+    pub(crate) fn callback_timing(&self) -> CallbackTimingSummary {
+        self.rt_metrics.callback_timing.summary()
+    }
+
+    pub(crate) fn worker_xrun_count(&self) -> u64 {
+        self.rt_metrics.worker_xrun_count.load(Ordering::Acquire)
     }
 
     /// Returns current plug-in health from the published graph.
@@ -395,15 +440,16 @@ impl PlaybackRuntime {
 
     /// Performs v3.2 §2 ordered final retirement after the backend stream is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, RuntimeShutdownError> {
+        let (processed_blocks, callback_timing, worker_xrun_count) = self.rt_metrics.summary();
         let (graph_swaps, graphs_retired) = self.graph.shutdown()?;
         Ok(RuntimeMetrics {
             graph_swaps,
             graphs_retired,
-            processed_blocks: 0,
-            xrun_count: 0,
-            callback_worst_ns: 0,
-            callback_median_ns: 0,
-            callback_p99_ns: 0,
+            processed_blocks,
+            xrun_count: callback_timing.xrun_count.saturating_add(worker_xrun_count),
+            callback_worst_ns: callback_timing.max_ns,
+            callback_median_ns: callback_timing.median_ns,
+            callback_p99_ns: callback_timing.p99_ns,
         })
     }
 }
@@ -433,6 +479,7 @@ pub struct RtProcessor {
     /// Master output tap; `None` only if a runtime detached two processors (impossible).
     output_tap: Option<crate::OutputTapSink>,
     processed_blocks: u64,
+    rt_metrics: Arc<RtMetricsProbe>,
     worker_pool: Option<DeadlineWorkerPool>,
     active_clicks: [ActiveClick; 4],
     loop_ramp_in_remaining: u32,
@@ -447,10 +494,27 @@ impl RtProcessor {
     /// Every exit path, including the silent early returns, feeds the master output tap so
     /// a capture is an exact copy of what the backend received.
     pub fn process(&mut self, output: &mut [f32]) {
+        let started = Instant::now();
         self.process_untapped(output);
         if let Some(tap) = &mut self.output_tap {
             tap.push(output);
         }
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let sample_rate = self.rt_metrics.sample_rate.load(Ordering::Acquire).max(1);
+        let frames = output.len() / 2;
+        let deadline_ns = u64::try_from(frames)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1_000_000_000)
+            / sample_rate;
+        self.rt_metrics
+            .callback_timing
+            .record_measurement(elapsed_ns, deadline_ns);
+        self.rt_metrics.worker_xrun_count.store(
+            self.worker_pool
+                .as_ref()
+                .map_or(0, DeadlineWorkerPool::xrun_count),
+            Ordering::Release,
+        );
     }
 
     fn process_untapped(&mut self, output: &mut [f32]) {
@@ -675,6 +739,9 @@ impl RtProcessor {
 
         self.transport.advance_to(position);
         self.processed_blocks = self.processed_blocks.saturating_add(1);
+        self.rt_metrics
+            .processed_blocks
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns the number of callbacks processed while transport was playing.

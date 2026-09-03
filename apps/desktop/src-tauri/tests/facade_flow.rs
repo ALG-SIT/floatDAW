@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use float_core::{
     AddTrack, Batch, ClipId, Command, Db, DeleteTrack, DurationValue, PermissionLevel, SetClipGain,
@@ -15,12 +15,22 @@ use float_tools::{DraftStore, HttpAuthRegistry, ToolApi, ToolApiBackend, open_pr
 use tempfile::tempdir;
 use uuid::Uuid;
 
+// These integration fixtures each own a Service thread and some tests additionally open HTTP or
+// Unix sockets. Keeping their lifetimes disjoint prevents the test process from exhausting a
+// constrained file-descriptor budget while still allowing unrelated integration binaries to run
+// in parallel.
+static FACADE_FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+
 fn setup() -> (
+    MutexGuard<'static, ()>,
     tempfile::TempDir,
     Arc<float_engine::EngineServiceThread>,
     DesktopFacade,
     DraftStore,
 ) {
+    let fixture_guard = FACADE_FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempdir().unwrap();
     let project_dir = temp.path().join("facade.floatproj");
     let (service, rt, _) = open_project_service(&project_dir, "test").unwrap();
@@ -42,7 +52,7 @@ fn setup() -> (
         Some(0),
         Arc::new(Mutex::new(BackendStatusView::default())),
     );
-    (temp, service, facade, drafts)
+    (fixture_guard, temp, service, facade, drafts)
 }
 
 fn add_track_batch(track: TrackId, label: &str) -> Batch {
@@ -58,7 +68,7 @@ fn add_track_batch(track: TrackId, label: &str) -> Batch {
 
 #[test]
 fn facade_apply_batch_revalidates_untrusted_webview_commands() {
-    let (_temp, _service, facade, _drafts) = setup();
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
     let missing = TrackId::from_uuid(Uuid::new_v4());
     let invalid = Batch::new(
         "Invalid WebView batch",
@@ -79,7 +89,7 @@ fn facade_apply_batch_revalidates_untrusted_webview_commands() {
 
 #[test]
 fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
-    let (_temp, _service, facade, _drafts) = setup();
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
     assert!(!facade.query_state().unwrap().has_unsaved_changes);
 
     let track = TrackId::from_uuid(Uuid::new_v4());
@@ -116,7 +126,7 @@ fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
 
 #[test]
 fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged() {
-    let (_temp, _service, facade, _drafts) = setup();
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
     let track = TrackId::from_uuid(Uuid::new_v4());
     facade
         .apply_batch(add_track_batch(track, "Delete target"))
@@ -140,7 +150,7 @@ fn destructive_batch_requires_internal_confirmation_and_rejection_is_unchanged()
 #[test]
 #[cfg(unix)]
 fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
-    let (temp, service, facade, drafts) = setup();
+    let (_fixture, temp, service, facade, drafts) = setup();
     let project_dir = temp.path().join("facade.floatproj");
     let _bridge = match BridgeServer::start(&project_dir, Arc::clone(&service), drafts, None) {
         Ok(bridge) => bridge,
@@ -176,7 +186,7 @@ fn bridge_proposal_ui_adoption_and_mcp_history_share_one_command_bus() {
 
 #[test]
 fn resident_http_server_revalidates_grants_on_every_request() {
-    let (_temp, service, _facade, drafts) = setup();
+    let (_fixture, _temp, service, _facade, drafts) = setup();
     let api: Arc<dyn ToolApiBackend> = Arc::new(ToolApi::new_with_draft_store(
         service,
         "resident-http-test",
@@ -252,7 +262,7 @@ fn send_http_request(address: SocketAddr, origin: &str, token: &str, body: &str)
 
 #[test]
 fn phase_zero_import_mix_transport_undo_and_save_flow() {
-    let (temp, _service, facade, _drafts) = setup();
+    let (_fixture, temp, _service, facade, _drafts) = setup();
     let wav = temp.path().join("manual-flow.wav");
     let mut writer = hound::WavWriter::create(
         &wav,
@@ -301,7 +311,7 @@ fn phase_zero_import_mix_transport_undo_and_save_flow() {
 
 #[test]
 fn split_clip_round_trips_through_undo_and_redo() {
-    let (temp, _service, facade, _drafts) = setup();
+    let (_fixture, temp, _service, facade, _drafts) = setup();
     let wav = temp.path().join("split-flow.wav");
     let mut writer = hound::WavWriter::create(
         &wav,
@@ -349,7 +359,7 @@ fn split_clip_round_trips_through_undo_and_redo() {
 
 #[test]
 fn consolidate_bakes_clip_state_and_undo_restores_original_waveform() {
-    let (temp, service, facade, _drafts) = setup();
+    let (_fixture, temp, service, facade, _drafts) = setup();
     let wav = temp.path().join("consolidate-flow.wav");
     let mut writer = hound::WavWriter::create(
         &wav,

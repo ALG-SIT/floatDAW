@@ -10,8 +10,8 @@ use float_core::{
     StretchMode, TimeSignature, Timestamp, TrackId, TrackKind, TrimClip,
 };
 use float_engine::{
-    AudioBackendAdapter, CallbackTimingSummary, EngineService, EngineServiceThread, NullBackend,
-    StreamRequest, WorkerPoolConfig,
+    AudioBackendAdapter, AudioOutputStream, CallbackTimingSummary, EngineService,
+    EngineServiceThread, NullBackend, StreamRequest, WorkerPoolConfig,
 };
 use float_media::MediaImportService;
 use tempfile::tempdir;
@@ -523,4 +523,62 @@ fn resident_service_thread_accepts_backend_timing_summaries() {
     assert_eq!(metrics.callback_p99_ns, 2_750_000);
     assert_eq!(metrics.callback_worst_ns, 3_000_000);
     assert_eq!(metrics.xrun_count, 2);
+}
+
+#[test]
+fn null_backend_callbacks_update_live_service_runtime_metrics() {
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(21)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    let (service_thread, rt) = EngineServiceThread::spawn(service).unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(48_000, 256), rt.into_callback())
+        .unwrap();
+    service_thread.transport().play();
+
+    let mut output = [0.0_f32; 512];
+    for _ in 0..3 {
+        stream.process_block(&mut output).unwrap();
+    }
+
+    let live = service_thread.runtime_metrics().unwrap();
+    assert_eq!(live.processed_blocks, 3);
+    assert!(live.callback_median_ns > 0);
+    assert!(live.callback_p99_ns > 0);
+    assert!(live.callback_worst_ns > 0);
+
+    stream.process_block_at(&mut output, 1_000_000).unwrap();
+    stream.process_block_at(&mut output, 8_000_000).unwrap();
+    let timing = stream
+        .poll_events()
+        .into_iter()
+        .find_map(|event| match event {
+            float_engine::BackendEvent::CallbackTiming(timing) => Some(timing),
+            _ => None,
+        })
+        .expect("NullBackend timing event");
+    assert_eq!(timing.xrun_count, 1);
+    service_thread.record_callback_timing(timing).unwrap();
+
+    let live = service_thread.runtime_metrics().unwrap();
+    assert_eq!(live.processed_blocks, 5);
+    assert_eq!(live.xrun_count, 1);
+    assert_eq!(live.callback_worst_ns, 7_000_000);
+
+    drop(stream);
+    let shutdown = service_thread.shutdown().unwrap();
+    assert_eq!(shutdown.processed_blocks, 5);
+    assert_eq!(shutdown.xrun_count, 1);
 }
