@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, it, expect, afterEach } from "vitest";
 import {
   tickToX,
   xToTick,
@@ -14,8 +17,34 @@ import {
   isBlackKey,
   TICKS_PER_QUARTER,
   DEFAULT_NOTE_LEN,
+  PianoRoll,
+  getPianoRollInitialScrollTop,
 } from "./PianoRoll";
-import type { MidiNote } from "./types";
+import { I18nProvider } from "./i18n";
+import type { ClipDetail, MidiNote } from "./types";
+
+afterEach(() => {
+  document.body.innerHTML = "";
+});
+
+function makeMidiClip(notes: MidiNote[], clipId = "clip-1"): ClipDetail {
+  return {
+    clip_id: clipId,
+    placement: { type: "musical", start: 0 },
+    extent: { type: "musical", len: TICKS_PER_QUARTER * 16 },
+    content: {
+      type: "midi",
+      value: {
+        notes,
+        events: [],
+        local_start: 0,
+        local_len: TICKS_PER_QUARTER * 16,
+      },
+    },
+    fades: { fade_in: null, fade_out: null },
+    gain_db: 0,
+  };
+}
 
 describe("PianoRoll Coordinates and Helpers", () => {
   describe("Coordinate conversion", () => {
@@ -107,6 +136,114 @@ describe("PianoRoll Coordinates and Helpers", () => {
 
     it("does not create a note for an empty clip extent", () => {
       expect(createMidiNoteAtGridPosition(0, 0, 100, 20, "1/16", true, DEFAULT_NOTE_LEN, 0)).toBeNull();
+    });
+  });
+
+  describe("Initial vertical scroll", () => {
+    it("centers high-register notes when a clip is opened", () => {
+      const notes: MidiNote[] = [{ start: 0, len: DEFAULT_NOTE_LEN, key: 108, velocity: 96 }];
+      expect(getPianoRollInitialScrollTop(notes, 24, 240, 128 * 24)).toBe(348);
+    });
+
+    it("centers low-register notes when a clip is opened", () => {
+      const notes: MidiNote[] = [{ start: 0, len: DEFAULT_NOTE_LEN, key: 12, velocity: 96 }];
+      expect(getPianoRollInitialScrollTop(notes, 24, 240, 128 * 24)).toBe(2652);
+    });
+
+    it("falls back to C4 when a clip has no notes", () => {
+      expect(getPianoRollInitialScrollTop([], 24, 240, 128 * 24)).toBe(1500);
+    });
+
+    it("auto-scrolls only when the opened clip changes", async () => {
+      const initialClip = makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 96, velocity: 96 }], "clip-high");
+      const nextClip = makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 24, velocity: 96 }], "clip-low");
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      const scrollTops: number[] = [];
+      const originalScrollTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTop");
+      const originalClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+      const originalScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+
+      Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+        configurable: true,
+        get() {
+          return 240;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+        configurable: true,
+        get() {
+          return 128 * 24;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, "scrollTop", {
+        configurable: true,
+        get() {
+          return (this as HTMLElement).dataset.scrollTop ? Number((this as HTMLElement).dataset.scrollTop) : 0;
+        },
+        set(value: number) {
+          (this as HTMLElement).dataset.scrollTop = String(value);
+          if ((this as HTMLElement).classList.contains("piano-roll-workspace")) {
+            scrollTops.push(value);
+          }
+        },
+      });
+
+      try {
+        const render = (clip: ClipDetail) => (
+          <I18nProvider initialLanguage="en">
+            <PianoRoll
+              clip={clip}
+              busy={false}
+              onApplyBatch={() => undefined}
+              playheadSample={0}
+              playing={false}
+              sampleRate={48000}
+              tempoBpm={120}
+              tempoChanges={[]}
+              snapMode="1/16"
+              onSnapModeChange={() => undefined}
+            />
+          </I18nProvider>
+        );
+
+        await act(async () => {
+          root.render(render(initialClip));
+        });
+        const workspace = container.querySelector<HTMLElement>(".piano-roll-workspace");
+        expect(workspace).not.toBeNull();
+        workspace!.scrollTop = 999;
+
+        await act(async () => {
+          root.render(render(initialClip));
+        });
+        expect(workspace!.scrollTop).toBe(999);
+
+        await act(async () => {
+          root.render(render(nextClip));
+        });
+        expect(workspace!.scrollTop).toBe(getPianoRollInitialScrollTop(
+          [{ start: 0, len: DEFAULT_NOTE_LEN, key: 24, velocity: 96 }],
+          24,
+          240,
+          128 * 24,
+        ));
+        expect(scrollTops).toHaveLength(3);
+      } finally {
+        if (originalScrollTop) {
+          Object.defineProperty(HTMLElement.prototype, "scrollTop", originalScrollTop);
+        } else {
+          delete (HTMLElement.prototype as { scrollTop?: number }).scrollTop;
+        }
+        if (originalClientHeight) {
+          Object.defineProperty(HTMLElement.prototype, "clientHeight", originalClientHeight);
+        }
+        if (originalScrollHeight) {
+          Object.defineProperty(HTMLElement.prototype, "scrollHeight", originalScrollHeight);
+        }
+        await act(async () => root.unmount());
+      }
     });
   });
 

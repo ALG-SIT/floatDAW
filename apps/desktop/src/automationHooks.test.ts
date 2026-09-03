@@ -77,6 +77,8 @@ describe("automationHooks", () => {
       sends: [],
       markers: [],
       history: [],
+    prior_history: [],
+    prior_history_truncated: false,
       can_undo: true,
       can_redo: false,
       transport: {
@@ -139,6 +141,7 @@ describe("automationHooks", () => {
     expect(snap.tracks[0].armed).toBe(true);
     expect(snap.tracks[0].clips.length).toBe(1);
     expect(snap.tracks[0].clips[0].id).toBe("clip-1");
+    expect(snap.tracks[0].clips[0].name).toBe("Audio 1");
     expect(snap.tracks[0].clips[0].startSample).toBe(48000);
     expect(snap.tracks[0].clips[0].lengthSample).toBe(96000);
     expect(snap.tracks[0].clips[0].selected).toBe(true);
@@ -166,7 +169,7 @@ describe("automationHooks", () => {
     // 120 BPM @ 48 kHz: one beat = 24 000 samples.
     expect(musical.tracks[0].clips[0].startSample).toBe(4 * 24_000);
     expect(musical.tracks[0].clips[0].lengthSample).toBe(8 * 24_000);
-    expect(musical.tracks[0].clips[0].name).toBe("MIDI (0 notes)");
+    expect(musical.tracks[0].clips[0].noteCount).toBe(0);
     expect(musical.transport.musicalFormatted).toBe("3:2.480");
 
     expect(snap.selection.selectedClipIds).toEqual(["clip-1"]);
@@ -175,6 +178,103 @@ describe("automationHooks", () => {
     expect(snap.openPanels.showProjectStart).toBe(false);
     expect(snap.notices).toContain("Loaded test");
     expect(snap.notices).toContain("Settings saved");
+  });
+
+  it("falls back to tagged media id when the pool asset is missing", () => {
+    const track: TrackDetail = {
+      track_id: "track-1",
+      kind: "audio",
+      name: "Audio 1",
+      gain_db: 0,
+      pan: 0,
+      mute: false,
+      solo: false,
+      effects: [],
+      plugin_health: [],
+      automation: [],
+      clips: [
+        {
+          clip_id: "clip-1",
+          placement: { type: "absolute", start: 0 },
+          extent: { type: "samples", len: 96000 },
+          content: {
+            type: "audio",
+            value: {
+              media_id: "missing-media",
+              source_start: 0,
+              source_len: 96000,
+              stretch: { type: "none" },
+            },
+          },
+          fades: { fade_in: null, fade_out: null },
+          gain_db: 0,
+        },
+      ],
+    };
+
+    const project: DesktopState = {
+      project_path: "/test/project.floatproj",
+      load_notice: null,
+      revision: 1,
+      has_unsaved_changes: false,
+      sample_rate: 48000,
+      tempo_bpm: 120,
+      tempo_changes: [],
+      tracks: [track],
+      sends: [],
+      markers: [],
+      history: [],
+    prior_history: [],
+    prior_history_truncated: false,
+      can_undo: false,
+      can_redo: false,
+      transport: {
+        playing: false,
+        position_sample: 0,
+        musical: { bar: 1, beat: 1, tick: 0 },
+        loop_enabled: false,
+        loop_start: 0,
+        loop_end: 0,
+        metronome_enabled: false,
+        metronome_volume: 0.7,
+      },
+      backend: {
+        state: "ready",
+        detail: "Engine running",
+        events: [],
+        sr_mode: { is_resampled: false, device_sr: 48000, project_sr: 48000 },
+      },
+      media_issues: [],
+      recording: {
+        recording: false,
+        armed_track: null,
+        input_source: null,
+        input_level: 0,
+        received_note: null,
+        preview_frames: 0,
+        dropped_samples: 0,
+        count_in_bars: 0,
+      },
+    };
+
+    const snap = createUiSnapshot({
+      project,
+      transport: project.transport,
+      selectedClipIds: new Set(),
+      lastSelectedClipId: null,
+      showProjectStart: false,
+      showSettings: false,
+      showShortcutsHelp: false,
+      paletteOpen: false,
+      browserOpen: true,
+      contextTab: "inspector",
+      layoutProfile: "compose",
+      settingsNotice: null,
+      settingsError: null,
+      aiError: null,
+    });
+
+    expect(snap.tracks[0].clips[0].mediaId).toBe("missing-media");
   });
 
   it("installs window.__FLOAT_AUTOMATION__ and hooks state source", () => {

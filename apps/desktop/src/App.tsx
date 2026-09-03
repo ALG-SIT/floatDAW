@@ -912,8 +912,8 @@ function ClipInspector({
                 const res = await invoke<{ data: number[] }>("query_peaks_with_coverage", {
                   mediaId: audioVal.media_id,
                   channel: 0,
-                  startFrame: 0,
-                  endFrame: clip.extent.len,
+                  startFrame: audioVal.source_start,
+                  endFrame: audioVal.source_start + audioVal.source_len,
                   bins: 1,
                 });
                 let maxVal = 0.0;
