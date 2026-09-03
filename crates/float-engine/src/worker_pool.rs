@@ -46,7 +46,12 @@ struct WorkerControl {
     frames: AtomicUsize,
     tracks: AtomicUsize,
     completed_workers: AtomicUsize,
-    render_failed: AtomicBool,
+    /// Sequence a worker last reported a graph-generation mismatch for.
+    ///
+    /// Keyed by sequence rather than a bare flag: a worker left behind by a missed
+    /// deadline finishes after the next block has already been published, and a bare
+    /// flag let that straggler condemn a block it never worked on.
+    render_failed_seq: AtomicU64,
     worker_done_seq: Vec<AtomicU64>,
     scratch: Vec<Vec<AtomicU32>>,
     previous: Vec<AtomicU32>,
@@ -101,7 +106,7 @@ impl DeadlineWorkerPool {
             frames: AtomicUsize::new(0),
             tracks: AtomicUsize::new(0),
             completed_workers: AtomicUsize::new(0),
-            render_failed: AtomicBool::new(false),
+            render_failed_seq: AtomicU64::new(0),
             worker_done_seq,
             scratch,
             previous,
@@ -170,7 +175,6 @@ impl DeadlineWorkerPool {
         self.control.frames.store(frames, Ordering::Relaxed);
         self.control.tracks.store(tracks, Ordering::Relaxed);
         self.control.completed_workers.store(0, Ordering::Relaxed);
-        self.control.render_failed.store(false, Ordering::Relaxed);
         for done in &self.control.worker_done_seq {
             done.store(0, Ordering::Relaxed);
         }
@@ -194,7 +198,7 @@ impl DeadlineWorkerPool {
             spins += 1;
             std::hint::spin_loop();
         }
-        if self.control.render_failed.load(Ordering::Relaxed) {
+        if self.control.render_failed_seq.load(Ordering::Relaxed) == seq {
             self.copy_previous(output);
             self.xrun_count = self.xrun_count.saturating_add(1);
             return true;
@@ -310,7 +314,7 @@ fn worker_loop(
                 track_index += control.worker_count;
             }
         } else {
-            control.render_failed.store(true, Ordering::Relaxed);
+            control.render_failed_seq.store(seq, Ordering::Relaxed);
         }
         control.worker_done_seq[worker_index].store(seq, Ordering::Release);
         control.completed_workers.fetch_add(1, Ordering::AcqRel);
