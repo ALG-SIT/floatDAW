@@ -757,6 +757,7 @@ impl ToolApi {
                     unit: parameter.unit.to_owned(),
                     minimum: parameter.min,
                     maximum: parameter.max,
+                    default_value: parameter.default,
                     description: parameter.description.to_owned(),
                 }));
             }
@@ -770,6 +771,7 @@ impl ToolApi {
                     unit: "normalized".to_owned(),
                     minimum: 0.0,
                     maximum: 1.0,
+                    default_value: param.default_value,
                     description: format!(
                         "VST3 parameter {} on effect instance {}. Default is {}.",
                         param.id, instance_str, param.default_value
@@ -3340,6 +3342,13 @@ pub struct ParameterMetadata {
     pub minimum: f64,
     /// Inclusive maximum.
     pub maximum: f64,
+    /// Value the parameter takes while it has never been set explicitly.
+    ///
+    /// A project stores only the parameters a user or agent has actually
+    /// changed, so a freshly inserted effect has an empty parameter map while
+    /// its processor already runs at these defaults. Clients must render this
+    /// value rather than the minimum for an absent parameter.
+    pub default_value: f64,
     /// Controlled plain-language description.
     pub description: String,
 }
@@ -3920,6 +3929,7 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
             unit: "dB".to_owned(),
             minimum: -60.0,
             maximum: 12.0,
+            default_value: 0.0,
             description: "Adjusts the track level before the master sum.".to_owned(),
         },
         ParameterMetadata {
@@ -3928,6 +3938,7 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
             unit: "normalized".to_owned(),
             minimum: -1.0,
             maximum: 1.0,
+            default_value: 0.0,
             description: "Balances the track between left and right channels.".to_owned(),
         },
         ParameterMetadata {
@@ -3936,6 +3947,7 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
             unit: "dB".to_owned(),
             minimum: -60.0,
             maximum: 12.0,
+            default_value: 0.0,
             description: "Adjusts one clip before track gain.".to_owned(),
         },
         ParameterMetadata {
@@ -3944,6 +3956,7 @@ fn parameter_metadata() -> Vec<ParameterMetadata> {
             unit: "samples".to_owned(),
             minimum: 0.0,
             maximum: i32::MAX as f64,
+            default_value: 0.0,
             description: "Sets a sample-accurate fade at one clip edge.".to_owned(),
         },
     ]

@@ -229,6 +229,8 @@ export interface ParameterMetadata {
   unit: string;
   minimum: number;
   maximum: number;
+  /** Value the engine uses while the parameter has never been set explicitly. */
+  default_value: number;
   description: string;
 }
 
