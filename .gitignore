@@ -11,6 +11,7 @@ apps/desktop/src-tauri/icons/StoreLogo.png
 .idea/
 .vscode/
 *.swp
+CLAUDE.local.md
 external/
 test_out.txt
 apps/desktop/src-tauri/target/
