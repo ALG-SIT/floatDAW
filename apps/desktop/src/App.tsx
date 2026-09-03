@@ -1,3 +1,5 @@
+import GainReductionMeter from "./components/GainReductionMeter";
+import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -1266,16 +1268,6 @@ export default function App() {
   }, [bottomTab, windowHeight]);
 
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
-  const [metering, setMetering] = useState<{
-    tracks: Record<string, [number, number]>;
-    master: MasterMeterView | null;
-    gainReduction: Record<string, number>;
-    spectrum: MasterSpectrumView | null;
-  }>({ tracks: {}, master: null, gainReduction: {}, spectrum: null });
-  const meters = metering.tracks;
-  const masterMeter = metering.master;
-  const gainReductionMeters = metering.gainReduction;
-  const masterSpectrum = metering.spectrum;
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -1981,16 +1973,12 @@ export default function App() {
         invoke<MasterSpectrumView>("query_master_spectrum").catch(() => null),
       ]);
       if (!active) return;
-      setMetering((current) => ({
-        tracks: levels
-          ? Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]))
-          : current.tracks,
-        master: master ?? current.master,
-        gainReduction: gainReduction
-          ? Object.fromEntries(gainReduction.map((gr) => [gr.instance_id, gr.gain_reduction_db]))
-          : current.gainReduction,
-        spectrum: spectrum ?? current.spectrum,
-      }));
+      const update: Partial<import("./meteringStore").MeteringData> = {};
+      if (levels) update.tracks = Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]));
+      if (master) update.master = master;
+      if (gainReduction) update.gainReduction = Object.fromEntries(gainReduction.map((gr) => [gr.instance_id, gr.gain_reduction_db]));
+      if (spectrum) update.spectrum = spectrum;
+      updateMetering(update);
     };
     void poll();
     if (!(ui.transport?.playing ?? false)) {
@@ -3059,7 +3047,7 @@ export default function App() {
               )}
               <div className="track-headers">
                 <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
-                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan} meter={meters[track.track_id]}
+                {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
                   isLast={index === tracks.length - 1}
                   armed={ui.project?.recording.armed_track === track.track_id}
                   inputSource={ui.project?.recording.armed_track === track.track_id ? ui.project.recording.input_source : null}
@@ -3210,11 +3198,11 @@ export default function App() {
               <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader">
                 <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
-                <PeakMeter level={meters[track.track_id]} />
+                <PeakMeter trackId={track.track_id} />
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
-                    <MasterMeter data={masterMeter} />
-                    <SpectrumAnalyzer data={masterSpectrum} />
+                    <MasterMeter />
+                    <SpectrumAnalyzer />
                   </div>
                 )}
               </div>
@@ -3364,7 +3352,6 @@ export default function App() {
                   };
                   
                   const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
-                  const grValue = gainReductionMeters[effect.id] ?? 0;
 
                   return (
                     <article className="rack-device" key={effect.id}>
@@ -3385,12 +3372,7 @@ export default function App() {
                       {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}
                       
                       {isDynamics && (
-                        <div className="dynamics-gr-meter">
-                          <span className="gr-label">{t("metering.gr")}: {grValue.toFixed(1)} dB</span>
-                          <div className="gr-bar-container">
-                            <div className="gr-bar-fill" style={{ width: `${Math.max(0, Math.min(100, (Math.abs(grValue) / 24) * 100))}%` }} />
-                          </div>
-                        </div>
+                        <GainReductionMeter instanceId={effect.id} />
                       )}
 
                       {effect.plugin_id.id === "float.synth" ? (

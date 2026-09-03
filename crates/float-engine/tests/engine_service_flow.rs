@@ -582,3 +582,83 @@ fn null_backend_callbacks_update_live_service_runtime_metrics() {
     assert_eq!(shutdown.processed_blocks, 5);
     assert_eq!(shutdown.xrun_count, 1);
 }
+
+/// Committing no longer `fsync`s `history.jsonl` on the Service thread, so the log is
+/// written by a background thread. Every committed line must still reach disk, in
+/// order, by the time an explicit save returns.
+#[test]
+fn background_history_log_retains_every_committed_line_through_an_explicit_save() {
+    const COMMITS: usize = 200;
+
+    let project_dir = tempdir().unwrap();
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(900)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    service.enable_history_log(project_dir.path());
+
+    let track = TrackId::from_uuid(id(901));
+    service
+        .apply_batch(
+            Batch::new(
+                "fixture",
+                vec![Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "meter".into(),
+                })],
+            ),
+            context(1),
+        )
+        .unwrap();
+
+    for step in 0..COMMITS {
+        let gain = -24.0 + (step as f64) * 0.1;
+        service
+            .apply_batch(
+                Batch::new(
+                    "gain",
+                    vec![Command::SetTrackParam(float_core::SetTrackParam {
+                        track,
+                        value: float_core::TrackParam::Volume(Db::new(gain).unwrap()),
+                    })],
+                ),
+                context(1_000 + step as i64),
+            )
+            .unwrap();
+    }
+
+    service.save_project(project_dir.path(), "test").unwrap();
+
+    let log = float_persist::read_history_log(project_dir.path());
+    assert!(
+        !log.truncated,
+        "history log ended on a torn or corrupt line"
+    );
+    assert_eq!(
+        log.records.len(),
+        COMMITS + 1,
+        "every committed batch must survive the background writer"
+    );
+    let revisions = log
+        .records
+        .iter()
+        .map(|record| record.revision)
+        .collect::<Vec<_>>();
+    let mut sorted = revisions.clone();
+    sorted.sort_unstable();
+    assert_eq!(revisions, sorted, "history lines must stay in commit order");
+
+    service.shutdown().unwrap();
+}

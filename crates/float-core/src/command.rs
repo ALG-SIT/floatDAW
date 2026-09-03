@@ -75,6 +75,17 @@ pub enum CommandError {
     /// A referenced effect instance did not exist.
     #[error("effect instance {0:?} was not found")]
     EffectNotFound(InstanceId),
+    /// An effect chain index was past the end of the chain.
+    #[error("effect index {index} is out of bounds (chain length: {length})")]
+    EffectIndexOutOfBounds {
+        /// Requested insertion index.
+        index: usize,
+        /// Current chain length.
+        length: usize,
+    },
+    /// An effect instance identifier was already present.
+    #[error("effect instance {0:?} already exists")]
+    DuplicateEffect(InstanceId),
     /// A referenced creative intent did not exist.
     #[error("creative intent {0:?} was not found")]
     CreativeIntentNotFound(CreativeIntentId),
@@ -2089,17 +2100,14 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             track.clips_mut().remove(index);
         }
         Command::InsertEffect(command) => {
+            let plugin_id = parse_plugin_id(&command.plugin_id)?;
             let track = project
                 .track_mut(command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
+            let slot = next_effect_slot(command.track, track.chain());
             track.chain_mut().insert(
                 command.at,
-                EffectInstance::new(
-                    command.instance,
-                    parse_plugin_id(&command.plugin_id)?,
-                    format!("{}:{}", command.track.as_uuid(), command.at),
-                    0,
-                ),
+                EffectInstance::new(command.instance, plugin_id, slot, 0),
             );
         }
         Command::SetEffectParam(command) => {
@@ -2886,10 +2894,13 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::InsertEffect(command) => {
             let track = require_track(project, command.track)?;
             if command.at > track.chain().len() {
-                return Err(CommandError::InvalidPluginId);
+                return Err(CommandError::EffectIndexOutOfBounds {
+                    index: command.at,
+                    length: track.chain().len(),
+                });
             }
             if find_effect(project, command.instance).is_ok() {
-                return Err(CommandError::EffectNotFound(command.instance));
+                return Err(CommandError::DuplicateEffect(command.instance));
             }
         }
         Command::SetEffectParam(command) => {
@@ -3928,6 +3939,25 @@ fn midi_event_change(project: &Project, after: &Project, clip: ClipId) -> DiffCh
             .map(|midi| DiffValue::MidiEvents(midi.events.clone())),
         quantize_error_samples: None,
     }
+}
+
+/// Allocates the next never-used `track_uuid:ordinal` slot for one effect chain.
+///
+/// v3.2 §: `stable_slot_id` is the chain's *semantic* slot, tracked across replace and
+/// reorder, and is the second key `reconnect_automation_lane` falls back to. Deriving it
+/// from the insert position instead made a mid-chain insert reuse the slot of the effect
+/// it displaced, so an automation lane whose exact instance was gone could reconnect to
+/// the wrong plug-in. Ordinals therefore only ever grow: the slot is assigned once and
+/// travels with the instance.
+fn next_effect_slot(track: TrackId, chain: &[EffectInstance]) -> String {
+    let prefix = format!("{}:", track.as_uuid());
+    let highest = chain
+        .iter()
+        .filter_map(|effect| effect.stable_slot_id().strip_prefix(&prefix))
+        .filter_map(|ordinal| ordinal.parse::<u64>().ok())
+        .max();
+    let next = highest.map_or(0, |ordinal| ordinal.saturating_add(1));
+    format!("{prefix}{next}")
 }
 
 fn parse_plugin_id(value: &str) -> Result<PluginId, CommandError> {

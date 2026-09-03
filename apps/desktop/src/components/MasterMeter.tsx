@@ -2,11 +2,10 @@ import React from "react";
 import { useI18n } from "../i18n";
 import { MasterMeterView } from "../types";
 
-interface MasterMeterProps {
-  data: MasterMeterView | null;
-}
+import { useMeteringStore } from "../meteringStore";
 
-export default function MasterMeter({ data }: MasterMeterProps) {
+export default function MasterMeter() {
+  const data = useMeteringStore().master;
   const { t } = useI18n();
 
   const lufsM = data ? data.lufs_m : -70;

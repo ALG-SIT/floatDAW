@@ -826,6 +826,91 @@ fn phase3_effect_commands_commit_through_the_command_bus() {
     assert_eq!(bus.project().tracks()[0].chain()[0].id(), instance);
 }
 
+/// `stable_slot_id` is the second key `reconnect_automation_lane` falls back to, so two
+/// live effects must never share one. Deriving it from the insert position made a
+/// mid-chain insert collide with the effect it displaced.
+#[test]
+fn inserting_mid_chain_gives_every_effect_its_own_stable_slot() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let mut insert = |instance: u128, at: usize| {
+        bus.apply_batch(
+            Batch::new(
+                "Insert effect",
+                vec![Command::InsertEffect(float_core::InsertEffect {
+                    track: track_id(2),
+                    instance: float_core::InstanceId::from_uuid(Uuid::from_u128(instance)),
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    at,
+                })],
+            ),
+            user_context(instance as i64, permissive_policy(16)),
+        )
+        .unwrap();
+    };
+
+    insert(920, 0);
+    insert(921, 1);
+    // Displace the effect currently sitting at index 1.
+    insert(922, 1);
+
+    let chain = bus.project().tracks()[0].chain();
+    assert_eq!(chain.len(), 3);
+    let slots = chain
+        .iter()
+        .map(|effect| effect.stable_slot_id().to_owned())
+        .collect::<Vec<_>>();
+    let mut unique = slots.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(
+        unique.len(),
+        slots.len(),
+        "two live effects shared a stable slot: {slots:?}"
+    );
+
+    // The displaced effect keeps the slot it was created with rather than being renumbered.
+    let displaced = chain
+        .iter()
+        .find(|effect| effect.id() == float_core::InstanceId::from_uuid(Uuid::from_u128(921)))
+        .unwrap();
+    assert_eq!(displaced.stable_slot_id(), slots[2]);
+}
+
+#[test]
+fn inserting_an_effect_reports_index_and_duplicate_failures_distinctly() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(930));
+    let insert = |at: usize, instance: float_core::InstanceId| {
+        Batch::new(
+            "Insert effect",
+            vec![Command::InsertEffect(float_core::InsertEffect {
+                track: track_id(2),
+                instance,
+                plugin_id: "builtin:float.eq".to_owned(),
+                at,
+            })],
+        )
+    };
+
+    assert!(matches!(
+        bus.apply_batch(insert(1, instance), user_context(1, permissive_policy(16))),
+        Err(float_core::CommandError::EffectIndexOutOfBounds {
+            index: 1,
+            length: 0
+        })
+    ));
+
+    bus.apply_batch(insert(0, instance), user_context(2, permissive_policy(16)))
+        .unwrap();
+
+    assert!(matches!(
+        bus.apply_batch(insert(0, instance), user_context(3, permissive_policy(16))),
+        Err(float_core::CommandError::DuplicateEffect(duplicate)) if duplicate == instance
+    ));
+}
+
 #[test]
 fn automation_reconnect_uses_exact_slot_plugin_then_orphan_priority() {
     let original_instance = float_core::InstanceId::from_uuid(Uuid::from_u128(910));

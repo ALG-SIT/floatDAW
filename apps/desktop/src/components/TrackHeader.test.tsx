@@ -3,6 +3,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import TrackHeader from "./TrackHeader";
 import type { TrackDetail } from "../types";
+import { updateMetering } from "../meteringStore";
 
 const track: TrackDetail = {
   track_id: "audio-1", kind: "audio", name: "Voice", gain_db: 0, pan: 0,
@@ -65,12 +66,12 @@ describe("context menu (B: expanded menu items)", () => {
 
 describe("layout regression (A: overflow fix)", () => {
   it("track-header does not use position:absolute for peak meter (old overflow pattern)", () => {
-    // The component itself does not hardcode absolute positioning for PeakMeter;
-    // layout is CSS-driven. Verify the element is rendered after controls row.
-    const html = renderToString(<TrackHeader {...defaultProps} meter={[0.5, 0.3]} />);
+    updateMetering({ tracks: { "audio-1": [0.5, 0.3] } });
+    const html = renderToString(<TrackHeader {...defaultProps} />);
     const controlsIdx = html.indexOf('track-header-controls');
     const meterIdx = html.indexOf('peak-meter');
     expect(controlsIdx).toBeGreaterThan(-1);
     expect(meterIdx).toBeGreaterThan(controlsIdx);
   });
 });
+

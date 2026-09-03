@@ -1402,16 +1402,20 @@ impl AtomicFloat {
     }
 
     fn load(&self) -> f64 {
-        f64::from_bits(self.bits.load(Ordering::Acquire))
+        // Parameters and DSP state are self-contained scalar values. Graph publication and
+        // callback hand-off provide the surrounding synchronization; these atomics only prevent
+        // torn concurrent control/RT access and therefore require no ordering barrier.
+        f64::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
     fn store(&self, value: f64) {
-        self.bits.store(value.to_bits(), Ordering::Release);
+        self.bits.store(value.to_bits(), Ordering::Relaxed);
     }
 }
 
 fn smooth_atomic(current: &AtomicFloat, target: f64, amount: f64) -> f64 {
-    let next = current.load() + (target - current.load()) * amount;
+    let current_value = current.load();
+    let next = current_value + (target - current_value) * amount;
     current.store(next);
     next
 }
@@ -1444,12 +1448,33 @@ fn atomic_min_f32(target: &AtomicU32, value: f32) {
 
 fn read_interpolated(buffer: &[AtomicU32], position: f64) -> f32 {
     let length = buffer.len();
-    let base = position.floor() as usize % length;
-    let next = (base + 1) % length;
+    let base = position.floor() as usize;
+    // Floating rem_euclid may round a value infinitesimally below zero up to `length`.
+    let base = if base >= length { base - length } else { base };
+    debug_assert!(base < length);
+    let next = if base + 1 == length { 0 } else { base + 1 };
     let fraction = (position - position.floor()) as f32;
     let first = f32::from_bits(buffer[base].load(Ordering::Relaxed));
     let second = f32::from_bits(buffer[next].load(Ordering::Relaxed));
     first + (second - first) * fraction
+}
+
+#[inline]
+fn increment_wrapped(position: usize, length: usize) -> usize {
+    if position + 1 == length {
+        0
+    } else {
+        position + 1
+    }
+}
+
+#[inline]
+fn subtract_wrapped(position: usize, offset: usize, length: usize) -> usize {
+    if position >= offset {
+        position - offset
+    } else {
+        position + length - offset
+    }
 }
 
 /// RT-safe stereo feedback delay with tempo synchronization and ping-pong routing.
@@ -1499,11 +1524,12 @@ impl StereoDelay {
 
     /// Updates the current project tempo without allocation or locking.
     pub fn set_tempo(&self, bpm: f64) {
-        if valid_parameter(bpm, 1.0, 999.0) {
-            self.tempo.store(bpm);
-            if !self.started.load(Ordering::Acquire) {
-                self.current_delay_samples.store(self.delay_samples());
-            }
+        if !valid_parameter(bpm, 1.0, 999.0) || self.tempo.load().to_bits() == bpm.to_bits() {
+            return;
+        }
+        self.tempo.store(bpm);
+        if !self.started.load(Ordering::Relaxed) {
+            self.current_delay_samples.store(self.delay_samples());
         }
     }
 
@@ -1512,20 +1538,20 @@ impl StereoDelay {
         match id {
             "time_ms" if valid_parameter(value, 1.0, 2_000.0) => self.time_ms.store(value),
             "sync" if matches!(value, 0.0 | 1.0) => {
-                self.sync.store(value == 1.0, Ordering::Release)
+                self.sync.store(value == 1.0, Ordering::Relaxed)
             }
             "division" if valid_parameter(value, 0.0, 11.0) && value.fract() == 0.0 => {
-                self.division.store(value as u8, Ordering::Release)
+                self.division.store(value as u8, Ordering::Relaxed)
             }
             "feedback" if valid_parameter(value, 0.0, 0.95) => self.feedback.store(value),
             "ping_pong" if matches!(value, 0.0 | 1.0) => {
-                self.ping_pong.store(value == 1.0, Ordering::Release)
+                self.ping_pong.store(value == 1.0, Ordering::Relaxed)
             }
             "damping_hz" if valid_parameter(value, 500.0, 20_000.0) => self.damping_hz.store(value),
             "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
             _ => return false,
         }
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Relaxed) {
             match id {
                 "time_ms" | "sync" | "division" => {
                     self.current_delay_samples.store(self.delay_samples());
@@ -1542,10 +1568,10 @@ impl StereoDelay {
     pub fn parameter(&self, id: &str) -> Option<f64> {
         match id {
             "time_ms" => Some(self.time_ms.load()),
-            "sync" => Some(f64::from(self.sync.load(Ordering::Acquire))),
-            "division" => Some(f64::from(self.division.load(Ordering::Acquire))),
+            "sync" => Some(f64::from(self.sync.load(Ordering::Relaxed))),
+            "division" => Some(f64::from(self.division.load(Ordering::Relaxed))),
             "feedback" => Some(self.feedback.load()),
-            "ping_pong" => Some(f64::from(self.ping_pong.load(Ordering::Acquire))),
+            "ping_pong" => Some(f64::from(self.ping_pong.load(Ordering::Relaxed))),
             "damping_hz" => Some(self.damping_hz.load()),
             "mix" => Some(self.mix.load()),
             _ => None,
@@ -1553,7 +1579,7 @@ impl StereoDelay {
     }
 
     fn delay_samples(&self) -> f64 {
-        if self.sync.load(Ordering::Acquire) {
+        if self.sync.load(Ordering::Relaxed) {
             const QUARTERS: [f64; 12] = [
                 1.0 / 6.0,
                 0.25,
@@ -1569,7 +1595,7 @@ impl StereoDelay {
                 4.0,
             ];
             let division =
-                usize::from(self.division.load(Ordering::Acquire)).min(QUARTERS.len() - 1);
+                usize::from(self.division.load(Ordering::Relaxed)).min(QUARTERS.len() - 1);
             (self.sample_rate * 60.0 / self.tempo.load() * QUARTERS[division])
                 .clamp(1.0, self.sample_rate * 2.0)
         } else {
@@ -1581,7 +1607,7 @@ impl StereoDelay {
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         let length = self.buffer[0].len();
         let position = self.position.load(Ordering::Relaxed);
-        self.started.store(true, Ordering::Release);
+        self.started.store(true, Ordering::Relaxed);
         let delay_samples = smooth_atomic(&self.current_delay_samples, self.delay_samples(), 0.002);
         let read = (position as f64 - delay_samples).rem_euclid(length as f64);
         let delayed = [
@@ -1599,7 +1625,7 @@ impl StereoDelay {
         }
         let feedback = smooth_atomic(&self.current_feedback, self.feedback.load(), 0.002) as f32;
         let input = [*left, *right];
-        let ping_pong = self.ping_pong.load(Ordering::Acquire);
+        let ping_pong = self.ping_pong.load(Ordering::Relaxed);
         for channel in 0..2 {
             let source = if ping_pong {
                 damped[1 - channel]
@@ -1615,7 +1641,7 @@ impl StereoDelay {
         *left = flush_denormal_f32(input[0] * (1.0 - mix) + delayed[0] * mix);
         *right = flush_denormal_f32(input[1] * (1.0 - mix) + delayed[1] * mix);
         self.position
-            .store((position + 1) % length, Ordering::Relaxed);
+            .store(increment_wrapped(position, length), Ordering::Relaxed);
     }
 
     /// Clears delay and filter history without changing parameters.
@@ -1632,7 +1658,7 @@ impl StereoDelay {
         self.current_delay_samples.store(self.delay_samples());
         self.current_feedback.store(self.feedback.load());
         self.current_mix.store(self.mix.load());
-        self.started.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1681,8 +1707,10 @@ impl ReverbLine {
             flush_denormal_f32(input + filtered * feedback).to_bits(),
             Ordering::Relaxed,
         );
-        self.position
-            .store((position + 1) % self.buffer.len(), Ordering::Relaxed);
+        self.position.store(
+            increment_wrapped(position, self.buffer.len()),
+            Ordering::Relaxed,
+        );
         output
     }
     fn allpass(&self, input: f32) -> f32 {
@@ -1693,8 +1721,10 @@ impl ReverbLine {
             flush_denormal_f32(input + buffered * 0.5).to_bits(),
             Ordering::Relaxed,
         );
-        self.position
-            .store((position + 1) % self.buffer.len(), Ordering::Relaxed);
+        self.position.store(
+            increment_wrapped(position, self.buffer.len()),
+            Ordering::Relaxed,
+        );
         output
     }
     fn reset(&self) {
@@ -1776,7 +1806,7 @@ impl Reverb {
             "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
             _ => return false,
         }
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Relaxed) {
             match id {
                 "predelay_ms" => self.current_predelay_ms.store(value),
                 "room_size" => self.current_room_size.store(value),
@@ -1802,12 +1832,12 @@ impl Reverb {
     /// Processes one stereo frame without allocation or locking.
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         let input = [*left, *right];
-        self.started.store(true, Ordering::Release);
+        self.started.store(true, Ordering::Relaxed);
         let position = self.predelay_position.load(Ordering::Relaxed);
         let predelay_ms = smooth_atomic(&self.current_predelay_ms, self.predelay_ms.load(), 0.002);
         let delay = (predelay_ms * self.sample_rate * 0.001).round() as usize;
-        let read = (position + self.predelay[0].len() - delay.min(self.predelay[0].len() - 1))
-            % self.predelay[0].len();
+        let predelay_len = self.predelay[0].len();
+        let read = subtract_wrapped(position, delay.min(predelay_len - 1), predelay_len);
         let mut wet = [0.0; 2];
         let room_size = smooth_atomic(&self.current_room_size, self.room_size.load(), 0.002);
         let damping = smooth_atomic(&self.current_damping, self.damping.load(), 0.002);
@@ -1825,7 +1855,7 @@ impl Reverb {
             }
         }
         self.predelay_position
-            .store((position + 1) % self.predelay[0].len(), Ordering::Relaxed);
+            .store(increment_wrapped(position, predelay_len), Ordering::Relaxed);
         let width = smooth_atomic(&self.current_width, self.width.load(), 0.002) as f32;
         let spread = [
             wet[0] * (0.5 + 0.5 * width) + wet[1] * (0.5 - 0.5 * width),
@@ -1858,7 +1888,7 @@ impl Reverb {
         self.current_damping.store(self.damping.load());
         self.current_width.store(self.width.load());
         self.current_mix.store(self.mix.load());
-        self.started.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Relaxed);
     }
 }
 
@@ -1943,7 +1973,7 @@ impl Limiter {
         let length = self.audio[0].len();
         let position = self.position.load(Ordering::Relaxed);
         let delay = self.latency_samples() as usize;
-        let read = (position + length - delay.min(length - 1)) % length;
+        let read = subtract_wrapped(position, delay.min(length - 1), length);
         let input = [*left, *right];
         let ceiling = db_to_linear(self.ceiling_db.load());
         let midpoint = [
@@ -1981,7 +2011,7 @@ impl Limiter {
                 .clamp(-ceiling, ceiling),
         );
         self.position
-            .store((position + 1) % length, Ordering::Relaxed);
+            .store(increment_wrapped(position, length), Ordering::Relaxed);
     }
     /// Drains the strongest applied linear gain reduction since the previous call.
     pub fn take_gain_reduction(&self) -> f32 {
@@ -2070,7 +2100,7 @@ impl Saturator {
             "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
             _ => return false,
         }
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Relaxed) {
             match id {
                 "drive_db" => self.current_drive_db.store(value),
                 "output_trim_db" => self.current_trim_db.store(value),
@@ -2091,7 +2121,7 @@ impl Saturator {
     }
     /// Processes one stereo frame using linear upsampling and half-band averaging.
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
-        self.started.store(true, Ordering::Release);
+        self.started.store(true, Ordering::Relaxed);
         let drive_db = smooth_atomic(&self.current_drive_db, self.drive_db.load(), 0.002);
         let amount = (drive_db / 36.0) as f32;
         let drive = db_to_linear(drive_db);
@@ -2129,7 +2159,7 @@ impl Saturator {
         self.current_drive_db.store(self.drive_db.load());
         self.current_trim_db.store(self.output_trim_db.load());
         self.current_mix.store(self.mix.load());
-        self.started.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Relaxed);
     }
 }
 
@@ -2196,12 +2226,12 @@ impl Chorus {
             "rate_hz" if valid_parameter(value, 0.05, 8.0) => self.rate_hz.store(value),
             "depth_ms" if valid_parameter(value, 0.1, 20.0) => self.depth_ms.store(value),
             "voices" if matches!(value, 2.0 | 3.0) => {
-                self.voices.store(value as u8, Ordering::Release)
+                self.voices.store(value as u8, Ordering::Relaxed)
             }
             "mix" if valid_parameter(value, 0.0, 1.0) => self.mix.store(value),
             _ => return false,
         }
-        if !self.started.load(Ordering::Acquire) {
+        if !self.started.load(Ordering::Relaxed) {
             match id {
                 "rate_hz" => self.current_rate_hz.store(value),
                 "depth_ms" => self.current_depth_ms.store(value),
@@ -2216,7 +2246,7 @@ impl Chorus {
         match id {
             "rate_hz" => Some(self.rate_hz.load()),
             "depth_ms" => Some(self.depth_ms.load()),
-            "voices" => Some(f64::from(self.voices.load(Ordering::Acquire))),
+            "voices" => Some(f64::from(self.voices.load(Ordering::Relaxed))),
             "mix" => Some(self.mix.load()),
             _ => None,
         }
@@ -2224,14 +2254,14 @@ impl Chorus {
     /// Processes one stereo frame without allocation or locking.
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         let length = self.buffer[0].len();
-        self.started.store(true, Ordering::Release);
+        self.started.store(true, Ordering::Relaxed);
         let position = self.position.load(Ordering::Relaxed);
         let input = [*left, *right];
         for (channel, sample) in input.iter().copied().enumerate() {
             self.buffer[channel][position].store(sample.to_bits(), Ordering::Relaxed);
         }
         let phase = f64::from_bits(self.phase.load(Ordering::Relaxed));
-        let voice_count = usize::from(self.voices.load(Ordering::Acquire));
+        let voice_count = usize::from(self.voices.load(Ordering::Relaxed));
         let depth = smooth_atomic(&self.current_depth_ms, self.depth_ms.load(), 0.002)
             * self.sample_rate
             * 0.001;
@@ -2259,7 +2289,7 @@ impl Chorus {
             Ordering::Relaxed,
         );
         self.position
-            .store((position + 1) % length, Ordering::Relaxed);
+            .store(increment_wrapped(position, length), Ordering::Relaxed);
     }
     /// Clears delay and LFO history without changing parameters.
     pub fn reset(&self) {
@@ -2273,7 +2303,7 @@ impl Chorus {
         self.current_rate_hz.store(self.rate_hz.load());
         self.current_depth_ms.store(self.depth_ms.load());
         self.current_mix.store(self.mix.load());
-        self.started.store(false, Ordering::Release);
+        self.started.store(false, Ordering::Relaxed);
     }
 }
 

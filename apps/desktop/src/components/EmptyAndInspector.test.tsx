@@ -155,6 +155,37 @@ describe("ContextInspector – track selection state", () => {
     expect(batch.commands).toEqual([{ kind: "set_effect_param", payload: { instance: "eq-1", param_id: "high_gain_db", value: 6 } }]);
   });
 
+  it("lets Space own the reverb mix instead of Width overwriting it", () => {
+    const fresh = buildAbstractTrackBatch(makeTrack(), "width", 1);
+    const widthMix = fresh.commands.find(
+      (command) => command.kind === "set_effect_param" && command.payload.param_id === "mix",
+    );
+    // A reverb created by Width seeds mix from the Space position shown for the track.
+    expect(widthMix).toEqual({
+      kind: "set_effect_param",
+      payload: { instance: expect.any(String), param_id: "mix", value: 0.35 * 0.35 },
+    });
+
+    const withReverb = makeTrack({
+      effects: [{ id: "rv-1", plugin_id: { backend: "built_in", id: "float.reverb" }, stable_slot_id: "rv", params: { room_size: 0.8, width: 0.5, mix: 0.28 }, state_ref: null, latency_samples: 0, enabled: true }],
+    });
+    const again = buildAbstractTrackBatch(withReverb, "width", 0.25);
+    expect(again.commands).toEqual([
+      { kind: "set_effect_param", payload: { instance: "rv-1", param_id: "width", value: 0.25 } },
+    ]);
+  });
+
+  it("keeps Space's room size and mix consistent with what the slider reads back", () => {
+    const batch = buildAbstractTrackBatch(makeTrack(), "space", 0.6);
+    const params = batch.commands
+      .filter((command) => command.kind === "set_effect_param")
+      .map((command) => [command.payload.param_id, command.payload.value]);
+    expect(params).toEqual([
+      ["room_size", 0.6],
+      ["mix", 0.6 * 0.35],
+    ]);
+  });
+
   it("renders track panel with name and gain", () => {
     const track = makeTrack({ name: "ドラム", gain_db: -6, pan: 0.3 });
     const sel: InspectorSelection = { kind: "track", track };

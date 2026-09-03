@@ -1,3 +1,4 @@
+import { updateMetering } from "../meteringStore";
 import { describe, expect, it } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
@@ -6,7 +7,7 @@ import { MasterSpectrumView } from "../types";
 
 describe("SpectrumAnalyzer Component", () => {
   it("renders canvas element with null data", () => {
-    const html = renderToString(<SpectrumAnalyzer data={null} />);
+    const html = renderToString(<SpectrumAnalyzer  />);
     expect(html).toContain("canvas");
   });
 
@@ -17,7 +18,8 @@ describe("SpectrumAnalyzer Component", () => {
       bin_hz: 43.066,
       magnitudes_db: [-40, -45, -50, -55, -60],
     };
-    const html = renderToString(<SpectrumAnalyzer data={data} />);
+    updateMetering({ spectrum: data });
+    const html = renderToString(<SpectrumAnalyzer  />);
     expect(html).toContain("canvas");
   });
 });

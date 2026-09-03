@@ -46,6 +46,12 @@ struct WorkerControl {
     frames: AtomicUsize,
     tracks: AtomicUsize,
     completed_workers: AtomicUsize,
+    /// Sequence a worker last reported a graph-generation mismatch for.
+    ///
+    /// Keyed by sequence rather than a bare flag: a worker left behind by a missed
+    /// deadline finishes after the next block has already been published, and a bare
+    /// flag let that straggler condemn a block it never worked on.
+    render_failed_seq: AtomicU64,
     worker_done_seq: Vec<AtomicU64>,
     scratch: Vec<Vec<AtomicU32>>,
     previous: Vec<AtomicU32>,
@@ -64,6 +70,7 @@ pub struct DeadlineWorkerPool {
     xrun_count: u64,
     deadline_spin_limit: usize,
     force_next_miss_for_test: bool,
+    force_next_generation_mismatch_for_test: bool,
 }
 
 impl DeadlineWorkerPool {
@@ -99,6 +106,7 @@ impl DeadlineWorkerPool {
             frames: AtomicUsize::new(0),
             tracks: AtomicUsize::new(0),
             completed_workers: AtomicUsize::new(0),
+            render_failed_seq: AtomicU64::new(0),
             worker_done_seq,
             scratch,
             previous,
@@ -123,6 +131,7 @@ impl DeadlineWorkerPool {
             xrun_count: 0,
             deadline_spin_limit: config.deadline_spin_limit,
             force_next_miss_for_test: false,
+            force_next_generation_mismatch_for_test: false,
         })
     }
 
@@ -150,18 +159,24 @@ impl DeadlineWorkerPool {
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(2).max(2);
-        self.control.publish_seq.store(seq | 1, Ordering::Release);
+        let graph_generation = if self.force_next_generation_mismatch_for_test {
+            self.force_next_generation_mismatch_for_test = false;
+            graph.generation().wrapping_add(1)
+        } else {
+            graph.generation()
+        };
+        self.control.publish_seq.store(seq | 1, Ordering::Relaxed);
         self.control
             .graph_generation
-            .store(graph.generation(), Ordering::Release);
+            .store(graph_generation, Ordering::Relaxed);
         self.control
             .timeline_start
-            .store(timeline_start, Ordering::Release);
-        self.control.frames.store(frames, Ordering::Release);
-        self.control.tracks.store(tracks, Ordering::Release);
-        self.control.completed_workers.store(0, Ordering::Release);
+            .store(timeline_start, Ordering::Relaxed);
+        self.control.frames.store(frames, Ordering::Relaxed);
+        self.control.tracks.store(tracks, Ordering::Relaxed);
+        self.control.completed_workers.store(0, Ordering::Relaxed);
         for done in &self.control.worker_done_seq {
-            done.store(0, Ordering::Release);
+            done.store(0, Ordering::Relaxed);
         }
         self.control.publish_seq.store(seq, Ordering::Release);
         self.last_published_seq = seq;
@@ -183,6 +198,11 @@ impl DeadlineWorkerPool {
             spins += 1;
             std::hint::spin_loop();
         }
+        if self.control.render_failed_seq.load(Ordering::Relaxed) == seq {
+            self.copy_previous(output);
+            self.xrun_count = self.xrun_count.saturating_add(1);
+            return true;
+        }
         self.mix_scratch_to_output(tracks, frames, output);
         self.store_previous(output);
         true
@@ -203,6 +223,11 @@ impl DeadlineWorkerPool {
         self.force_next_miss_for_test = true;
     }
 
+    #[doc(hidden)]
+    pub fn force_next_generation_mismatch_for_test(&mut self) {
+        self.force_next_generation_mismatch_for_test = true;
+    }
+
     fn is_complete(&self, seq: u64) -> bool {
         self.control.completed_workers.load(Ordering::Acquire) == self.control.worker_count
             && self
@@ -218,9 +243,9 @@ impl DeadlineWorkerPool {
             let mut left = 0.0;
             let mut right = 0.0;
             for track in 0..tracks {
-                left += f32::from_bits(self.control.scratch[track][sample].load(Ordering::Acquire));
+                left += f32::from_bits(self.control.scratch[track][sample].load(Ordering::Relaxed));
                 right +=
-                    f32::from_bits(self.control.scratch[track][sample + 1].load(Ordering::Acquire));
+                    f32::from_bits(self.control.scratch[track][sample + 1].load(Ordering::Relaxed));
             }
             output[sample] = left;
             output[sample + 1] = right;
@@ -229,13 +254,13 @@ impl DeadlineWorkerPool {
 
     fn store_previous(&self, output: &[f32]) {
         for (slot, sample) in self.control.previous.iter().zip(output.iter()) {
-            slot.store(sample.to_bits(), Ordering::Release);
+            slot.store(sample.to_bits(), Ordering::Relaxed);
         }
     }
 
     fn copy_previous(&self, output: &mut [f32]) {
         for (sample, slot) in output.iter_mut().zip(self.control.previous.iter()) {
-            *sample = f32::from_bits(slot.load(Ordering::Acquire));
+            *sample = f32::from_bits(slot.load(Ordering::Relaxed));
         }
     }
 }
@@ -271,10 +296,11 @@ fn worker_loop(
             continue;
         }
         idle_spins = 0;
-        let graph_generation = control.graph_generation.load(Ordering::Acquire);
-        let timeline_start = control.timeline_start.load(Ordering::Acquire);
-        let frames = control.frames.load(Ordering::Acquire);
-        let tracks = control.tracks.load(Ordering::Acquire);
+        // Acquiring the published sequence makes the job fields visible as one block.
+        let graph_generation = control.graph_generation.load(Ordering::Relaxed);
+        let timeline_start = control.timeline_start.load(Ordering::Relaxed);
+        let frames = control.frames.load(Ordering::Relaxed);
+        let tracks = control.tracks.load(Ordering::Relaxed);
         let graph = current.get();
         if graph.generation() == graph_generation {
             let mut track_index = worker_index;
@@ -287,6 +313,8 @@ fn worker_loop(
                 );
                 track_index += control.worker_count;
             }
+        } else {
+            control.render_failed_seq.store(seq, Ordering::Relaxed);
         }
         control.worker_done_seq[worker_index].store(seq, Ordering::Release);
         control.completed_workers.fetch_add(1, Ordering::AcqRel);

@@ -4,13 +4,28 @@
 //! corrupted line invalidates that line and everything after it (v3 §8.1: 行単位CRC・
 //! 破損行以降切り捨て); the valid prefix stays usable.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::SaveError;
+
+/// Longest the background writer leaves appended lines unflushed to stable storage.
+///
+/// `history.jsonl` is an audit aid rather than a recovery path, so trading a bounded
+/// window of durability for a non-blocking append is the intended balance: an
+/// `fsync` costs milliseconds on this platform and used to run on the caller's
+/// thread once per committed command.
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Queue depth before appends are dropped rather than allowed to block a caller.
+const QUEUE_CAPACITY: usize = 4096;
 
 /// Project-root history log file name.
 pub const HISTORY_LOG: &str = "history.jsonl";
@@ -86,6 +101,157 @@ pub fn append_history_record(
         path,
         source,
     })
+}
+
+enum WriterMessage {
+    Append(String),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Non-blocking `history.jsonl` appender backed by one background thread.
+///
+/// Appending from an audio-service or UI thread must not stall on file I/O. This
+/// writer keeps the log file open, moves the write off the caller's thread, and
+/// coalesces `fsync` to at most one per [`SYNC_INTERVAL`] plus one per explicit
+/// [`HistoryLogWriter::flush`] and one at shutdown.
+pub struct HistoryLogWriter {
+    sender: Option<mpsc::SyncSender<WriterMessage>>,
+    join: Option<JoinHandle<()>>,
+    dropped: AtomicU64,
+}
+
+impl HistoryLogWriter {
+    /// Opens the project's log for appending and starts its writer thread.
+    pub fn open(project_dir: impl AsRef<Path>) -> Result<Self, SaveError> {
+        let path = log_path(project_dir.as_ref());
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|source| SaveError::Io {
+                operation: "open history log",
+                path: path.clone(),
+                source,
+            })?;
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let dropped = AtomicU64::new(0);
+        let join = thread::Builder::new()
+            .name("float-history-log".to_owned())
+            .spawn(move || writer_loop(file, path, &receiver))
+            .map_err(|source| SaveError::Io {
+                operation: "spawn history log writer",
+                path: log_path(project_dir.as_ref()),
+                source,
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            join: Some(join),
+            dropped,
+        })
+    }
+
+    /// Queues one record without blocking on file I/O.
+    ///
+    /// Returns `false` when the record could not be serialized or the queue is
+    /// full. A dropped record loses one audit line; it never blocks the caller and
+    /// never affects `project.json`, which remains the state of record.
+    pub fn append(&self, record: &HistoryLogRecord) -> bool {
+        let Ok(json) = serde_json::to_string(record) else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let line = format!("{:08x} {json}\n", crc32(json.as_bytes()));
+        let Some(sender) = &self.sender else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if sender.try_send(WriterMessage::Append(line)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Blocks until every queued record is written and synced to stable storage.
+    ///
+    /// Call this where durability is expected anyway, such as an explicit project
+    /// save or an orderly shutdown.
+    pub fn flush(&self) -> bool {
+        let Some(sender) = &self.sender else {
+            return false;
+        };
+        let (done, wait) = mpsc::sync_channel(1);
+        sender.send(WriterMessage::Flush(done)).is_ok() && wait.recv().is_ok()
+    }
+
+    /// Returns how many records were dropped because the queue was full.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for HistoryLogWriter {
+    fn drop(&mut self) {
+        self.sender = None;
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn writer_loop(mut file: File, path: PathBuf, receiver: &mpsc::Receiver<WriterMessage>) {
+    let mut unsynced = false;
+    let mut last_sync = Instant::now();
+    loop {
+        let message = if unsynced {
+            match receiver.recv_timeout(SYNC_INTERVAL) {
+                Ok(message) => Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match receiver.recv() {
+                Ok(message) => Some(message),
+                Err(_) => break,
+            }
+        };
+        match message {
+            Some(WriterMessage::Append(line)) => {
+                if let Err(error) = file.write_all(line.as_bytes()) {
+                    eprintln!("float-persist: history.jsonl append failed at {path:?}: {error}");
+                    continue;
+                }
+                unsynced = true;
+                if last_sync.elapsed() >= SYNC_INTERVAL {
+                    sync(&file, &path);
+                    unsynced = false;
+                    last_sync = Instant::now();
+                }
+            }
+            Some(WriterMessage::Flush(done)) => {
+                if unsynced {
+                    sync(&file, &path);
+                    unsynced = false;
+                    last_sync = Instant::now();
+                }
+                let _ = done.send(());
+            }
+            None => {
+                sync(&file, &path);
+                unsynced = false;
+                last_sync = Instant::now();
+            }
+        }
+    }
+    if unsynced {
+        sync(&file, &path);
+    }
+}
+
+fn sync(file: &File, path: &Path) {
+    if let Err(error) = file.sync_all() {
+        eprintln!("float-persist: history.jsonl fsync failed at {path:?}: {error}");
+    }
 }
 
 /// Reads the log, stopping at the first CRC mismatch or unparsable line.
@@ -192,11 +358,71 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::crc32;
+    use super::{HistoryActorLog, HistoryLogRecord, HistoryLogWriter, crc32, read_history_log};
 
     #[test]
     fn crc32_matches_known_vector() {
         // IEEE CRC-32 of "123456789" is 0xCBF43926.
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    fn record(entry_id: u64) -> HistoryLogRecord {
+        HistoryLogRecord {
+            entry_id,
+            revision: entry_id + 1,
+            actor: HistoryActorLog::User,
+            label: format!("Space: {entry_id}%"),
+            command_kinds: vec!["set_effect_param".to_owned()],
+            timestamp: entry_id as i64,
+        }
+    }
+
+    #[test]
+    fn writer_appends_every_queued_record_in_order() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        {
+            let writer = HistoryLogWriter::open(dir.path()).expect("open writer");
+            for entry_id in 0..64 {
+                assert!(writer.append(&record(entry_id)));
+            }
+            assert!(writer.flush());
+            assert_eq!(writer.dropped_records(), 0);
+        }
+        let read = read_history_log(dir.path());
+        assert!(!read.truncated);
+        assert_eq!(read.records.len(), 64);
+        assert_eq!(
+            read.records.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
+            (0..64).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn writer_keeps_lines_readable_after_drop_without_an_explicit_flush() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        {
+            let writer = HistoryLogWriter::open(dir.path()).expect("open writer");
+            assert!(writer.append(&record(7)));
+        }
+        let read = read_history_log(dir.path());
+        assert_eq!(read.records.len(), 1);
+        assert_eq!(read.records[0].entry_id, 7);
+        assert!(!read.truncated);
+    }
+
+    #[test]
+    fn writer_appends_after_records_written_by_the_blocking_helper() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        super::append_history_record(dir.path(), &record(1)).expect("blocking append");
+        {
+            let writer = HistoryLogWriter::open(dir.path()).expect("open writer");
+            assert!(writer.append(&record(2)));
+            assert!(writer.flush());
+        }
+        let read = read_history_log(dir.path());
+        assert_eq!(
+            read.records.iter().map(|r| r.entry_id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 }

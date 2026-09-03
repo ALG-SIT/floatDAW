@@ -76,9 +76,21 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
       - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
+      # jsdom has no layout engine, so `npm test` cannot catch a CSS overflow. This
+      # measures the real thing in Chromium; see scripts/ui_layout_check.sh.
+      - name: Install desktop dependencies for the UI layout gate
+        run: npm ci
+        working-directory: apps/desktop
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: apps/desktop
+      - run: scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
       - name: Upload agent acceptance artifacts
         if: always()
         uses: actions/upload-artifact@v4

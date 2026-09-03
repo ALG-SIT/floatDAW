@@ -167,8 +167,23 @@ pub struct EngineService {
     runtime: PlaybackRuntime,
     next_generation: u64,
     history_log_dir: Option<PathBuf>,
+    history_writer: Option<float_persist::HistoryLogWriter>,
     revision_subscribers: Vec<mpsc::Sender<ProjectRevision>>,
     callback_timing: crate::CallbackTimingSummary,
+}
+
+/// Opens the project's background history-log writer, degrading to `None` on failure.
+///
+/// A missing writer only costs audit lines; `project.json` stays the state of record,
+/// so an unwritable log must never prevent the engine from starting.
+fn open_history_writer(project_dir: &Path) -> Option<float_persist::HistoryLogWriter> {
+    match float_persist::HistoryLogWriter::open(project_dir) {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            eprintln!("float-engine: history.jsonl writer unavailable: {error}");
+            None
+        }
+    }
 }
 
 impl EngineService {
@@ -192,6 +207,7 @@ impl EngineService {
             runtime: PlaybackRuntime::new(initial, event_capacity),
             next_generation: 1,
             history_log_dir: None,
+            history_writer: None,
             revision_subscribers: Vec::new(),
             callback_timing: crate::CallbackTimingSummary::default(),
         })
@@ -218,6 +234,7 @@ impl EngineService {
             peaks,
             runtime: PlaybackRuntime::new(initial, event_capacity),
             next_generation: 1,
+            history_writer: open_history_writer(&project_dir),
             history_log_dir: Some(project_dir),
             revision_subscribers: Vec::new(),
             callback_timing: crate::CallbackTimingSummary::default(),
@@ -229,13 +246,25 @@ impl EngineService {
     /// The log is an audit aid, never a required recovery path; append failures are
     /// therefore reported on stderr but do not fail the commit.
     pub fn enable_history_log(&mut self, project_dir: impl Into<PathBuf>) {
-        self.history_log_dir = Some(project_dir.into());
+        let project_dir = project_dir.into();
+        self.history_writer = open_history_writer(&project_dir);
+        self.history_log_dir = Some(project_dir);
+    }
+
+    /// Blocks until every queued history line reached stable storage.
+    ///
+    /// Appends are otherwise synced in the background, so call this wherever the
+    /// caller already expects to pay for durability: an explicit save or shutdown.
+    pub fn flush_history_log(&self) {
+        if let Some(writer) = &self.history_writer {
+            writer.flush();
+        }
     }
 
     fn log_committed_entry(&self, revision: ProjectRevision) {
-        let Some(project_dir) = &self.history_log_dir else {
+        if self.history_log_dir.is_none() {
             return;
-        };
+        }
         let Some(entry) = self.bus.history().last() else {
             return;
         };
@@ -257,7 +286,13 @@ impl EngineService {
                 .collect(),
             timestamp: entry.timestamp().get(),
         };
-        if let Err(error) = float_persist::append_history_record(project_dir, &record) {
+        // Queued rather than written here: an `fsync` per committed command used to
+        // block this thread for milliseconds, stalling every UI query behind it.
+        if let Some(writer) = &self.history_writer {
+            writer.append(&record);
+        } else if let Some(project_dir) = &self.history_log_dir
+            && let Err(error) = float_persist::append_history_record(project_dir, &record)
+        {
             eprintln!("float-engine: history.jsonl append failed: {error}");
         }
     }
@@ -1010,6 +1045,9 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<float_persist::SaveResult, EngineServiceError> {
+        // An explicit save is the point where the caller already expects durability,
+        // so settle the background history log against the same project state.
+        self.flush_history_log();
         Ok(float_persist::save_project(
             project_dir,
             self.bus.project(),
@@ -1141,6 +1179,7 @@ impl EngineService {
 
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
+        self.flush_history_log();
         let timing = if self.callback_timing.sample_count > 0 {
             self.callback_timing
         } else {
