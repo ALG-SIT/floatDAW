@@ -151,6 +151,7 @@ export const de: Record<MessageKey, string> = {
   "sync.retry": "Erneut versuchen",
   "topbar.layoutProfile": "Layout-Profil",
   "transport.tempo": "BPM",
+  "transport.musicalPosition": "Musikalische Position (Takt.Schlag.Puls, 960 PPQ)",
   "transport.undo": "Rückgängig",
   "transport.redo": "Wiederholen",
 

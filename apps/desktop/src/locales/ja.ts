@@ -151,6 +151,7 @@ export const ja: Record<MessageKey, string> = {
   "sync.retry": "再試行",
   "topbar.layoutProfile": "レイアウトプロファイル",
   "transport.tempo": "BPM",
+  "transport.musicalPosition": "音楽的位置（小節.拍.パルス、960 PPQ）",
   "transport.undo": "元に戻す",
   "transport.redo": "やり直し",
 

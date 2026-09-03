@@ -44,6 +44,7 @@ const COLOR_WAVEFORM: RGBA = [0.6, 0.8, 1.0, 0.7];
 const COLOR_LOOP_BOUNDARY: RGBA = [0.85, 0.9, 1.0, 0.28];
 const COLOR_PLAYHEAD: RGBA = [1.0, 0.4, 0.2, 1.0];
 const COLOR_RULER_BG: RGBA = [0.06, 0.06, 0.08, 1];
+const COLOR_MIDI_NOTE: RGBA = [0.86, 0.95, 1.0, 0.85];
 
 const RULER_HEIGHT_PX = 24;
 
@@ -212,6 +213,39 @@ export class WebGL2Renderer implements TimelineRenderer {
             }
           }
         }
+
+        // MIDI note preview: one quad per note inside the clip body so a MIDI clip is
+        // distinguishable from an empty one without opening the piano roll.
+        if (clip.content.type === "midi" && clip.extent.type === "musical" && clip.extent.len > 0) {
+          const notes = clip.content.value.notes;
+          if (notes.length > 0 && px.w > 4) {
+            let minKey = 127;
+            let maxKey = 0;
+            for (const note of notes) {
+              if (note.key < minKey) minKey = note.key;
+              if (note.key > maxKey) maxKey = note.key;
+            }
+            const span = Math.max(12, maxKey - minKey + 1);
+            const lowKey = (minKey + maxKey) / 2 - span / 2;
+            const innerTop = cy + 16 * vp.dpr;
+            const innerH = Math.max(4 * vp.dpr, px.h - 20 * vp.dpr);
+            const rowH = innerH / span;
+            const clipLen = clip.extent.len;
+            const localStart = clip.content.value.local_start;
+            const budget = Math.max(0, MAX_QUADS - this.quadCount - 8);
+            const step = Math.max(1, Math.ceil(notes.length / Math.max(1, budget)));
+            for (let i = 0; i < notes.length; i += step) {
+              const note = notes[i];
+              const nx = px.fullX + ((note.start - localStart) / clipLen) * px.fullW;
+              const nw = Math.max(vp.dpr, (note.len / clipLen) * px.fullW);
+              const x0 = Math.max(px.x, nx);
+              const x1 = Math.min(px.x + px.w, nx + nw);
+              if (x1 <= x0) continue;
+              const ny = innerTop + (lowKey + span - 1 - note.key) * rowH;
+              this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), COLOR_MIDI_NOTE, vp);
+            }
+          }
+        }
       }
     }
 
@@ -323,32 +357,11 @@ export class WebGL2Renderer implements TimelineRenderer {
       const x = sampleToX(change.start_sample, vp);
       ctx.fillStyle = "#f4b942";
       ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), contentY);
-      ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 12 * vp.dpr);
+      // Second ruler row so the tempo label never collides with the bar number above it.
+      ctx.font = `${8 * vp.dpr}px monospace`;
+      ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 14 * vp.dpr);
+      ctx.font = `${10 * vp.dpr}px monospace`;
       ctx.fillStyle = "#aaa";
-    }
-
-    // Clip name labels
-    ctx.font = `${9 * vp.dpr}px monospace`;
-    ctx.fillStyle = "rgba(255,255,255,0.75)";
-    for (let ti = 0; ti < tracks.length; ti++) {
-      const track = tracks[ti];
-      for (const clip of track.clips) {
-        const px = clipToPixels(clip, ti, {
-          ...vp,
-          heightPx: vp.heightPx - contentY,
-        });
-        if (!px || px.w < 20) continue;
-        if (trackLayouts) {
-          px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
-          px.h = vp.laneHeightPx; // clip height is fixed
-        }
-        const cy = contentY + px.y;
-        ctx.save();
-        ctx.rect(px.x + 2, cy + 2, px.w - 4, px.h - 4);
-        ctx.clip();
-        ctx.fillText(track.name, px.x + 3 * vp.dpr, cy + 2 * vp.dpr);
-        ctx.restore();
-      }
     }
 
   }

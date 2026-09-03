@@ -151,6 +151,7 @@ export const ko: Record<MessageKey, string> = {
   "sync.retry": "다시 시도",
   "topbar.layoutProfile": "레이아웃 프로필",
   "transport.tempo": "BPM",
+  "transport.musicalPosition": "음악적 위치 (마디.박.펄스, 960 PPQ)",
   "transport.undo": "실행 취소",
   "transport.redo": "다시 실행",
 
