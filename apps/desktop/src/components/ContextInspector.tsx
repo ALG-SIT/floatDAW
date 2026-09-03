@@ -434,6 +434,23 @@ export function abstractControlLabel(
   return (terminologyMode === "technical" ? technical : friendly)[control];
 }
 
+/// Wet/dry balance Space applies for one normalized room size.
+///
+/// Space is the only owner of the reverb's `mix`, so this is also the seed a reverb
+/// created by another abstract control starts from.
+function reverbMixForSpace(space: number): number {
+  return space * 0.35;
+}
+
+/// Reads the Space position a track's reverb currently represents.
+function spaceValueForTrack(track: TrackDetail): number {
+  const reverb = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
+  return Math.max(0, Math.min(1, reverb?.params.room_size ?? DEFAULT_SPACE));
+}
+
+/// Space position shown for a track that has no reverb yet.
+const DEFAULT_SPACE = 0.35;
+
 function abstractValuesForTrack(track: TrackDetail): Record<AbstractControl, number> {
   const eq = track.effects.find((effect) => effect.plugin_id.id === "float.eq");
   const reverb = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
@@ -442,7 +459,7 @@ function abstractValuesForTrack(track: TrackDetail): Record<AbstractControl, num
     presence: clamp(((eq?.params.mid_gain_db ?? 0) + 4) / 8),
     brightness: clamp(((eq?.params.high_gain_db ?? 0) + 6) / 12),
     width: clamp(reverb?.params.width ?? 0.5),
-    space: clamp(reverb?.params.room_size ?? 0.35),
+    space: clamp(reverb?.params.room_size ?? DEFAULT_SPACE),
   };
 }
 
@@ -488,15 +505,20 @@ export function buildAbstractTrackBatch(
     setParam(compressor, "threshold_db", -8 - value * 20);
     setParam(compressor, "ratio", 1 + value * 3);
   } else if (control === "width") {
+    const existing = track.effects.find((effect) => effect.plugin_id.id === "float.reverb");
     const reverb = ensureEffect("float.reverb");
     setParam(reverb, "width", value);
-    if (!track.effects.some((effect) => effect.plugin_id.id === "float.reverb")) {
-      setParam(reverb, "mix", 0.12);
+    // Width owns width alone. It used to also write `mix` when it created the reverb,
+    // which Space then overwrote from its own room size, so the two sliders silently
+    // fought over one parameter. A reverb created here instead starts at the mix Space
+    // would give for its current position, keeping one owner per parameter.
+    if (!existing) {
+      setParam(reverb, "mix", reverbMixForSpace(spaceValueForTrack(track)));
     }
   } else {
     const reverb = ensureEffect("float.reverb");
     setParam(reverb, "room_size", value);
-    setParam(reverb, "mix", value * 0.35);
+    setParam(reverb, "mix", reverbMixForSpace(value));
   }
 
   return {

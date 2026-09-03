@@ -11,7 +11,6 @@ interface Props {
   selected: boolean;
   gain: number;
   pan: number;
-  meter?: [number, number];
   isLast: boolean;
   armed?: boolean;
   inputSource?: string | null;
@@ -41,7 +40,6 @@ export default function TrackHeader({
   selected,
   gain,
   pan,
-  meter,
   isLast,
   armed,
   inputSource,
@@ -346,7 +344,7 @@ export default function TrackHeader({
           </button>
         </div>
       </div>
-      <PeakMeter level={meter} orientation="horizontal" />
+      <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
         <div className="track-automation-headers" style={{ borderTop: "1px solid #222", padding: "4px 8px 4px 12px", background: "#1a212a" }}>
           {(track.automation ?? []).map((lane) => {

@@ -243,8 +243,21 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .knob { position:relative; width:34px; height:34px; border:2px solid #3c4651; border-radius:50%; padding:0; background:#202831; }
 .knob-control.small .knob { width:25px; height:25px; }.knob i { position:absolute; left:50%; bottom:50%; width:2px; height:40%; background:#87cfba; transform-origin:50% 100%; }
 .peak-meter { display:flex; gap:1px; border:0; border-radius:2px; padding:1px; background:#080b0e; }
-.peak-meter.horizontal { position:relative; width:100%; height:7px; flex-direction:column; margin-top:auto; }.peak-meter.vertical { width:11px; height:132px; align-items:flex-end; }
-.peak-meter i { display:block; background:linear-gradient(90deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }.peak-meter.vertical i { width:4px; align-self:flex-end; background:linear-gradient(0deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }.peak-meter.clipped { box-shadow:inset 0 0 0 1px #f44; }
+.peak-meter.horizontal { position:relative; width:100%; height:7px; flex-direction:column; margin-top:auto; }
+.peak-meter.horizontal i { flex:1; min-height:0; font-size:0; }
+.peak-meter.vertical { width:11px; height:132px; align-items:flex-end; }
+.peak-meter i { display:block; background:linear-gradient(90deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }
+.peak-meter.vertical i { width:4px; align-self:flex-end; background:linear-gradient(0deg,#45ba80 0 80%,#e3b454 92%,#ed6262); }
+/* Held peak marker: keeps the meter readable between the ~10 Hz level updates. */
+.peak-meter-hold { position:absolute; background:#cfe6dc; pointer-events:none; }
+.peak-meter.horizontal .peak-meter-hold { top:1px; bottom:1px; width:1px; transform:translateX(-1px); }
+.peak-meter.vertical .peak-meter-hold { left:1px; right:1px; height:1px; transform:translateY(1px); }
+/* Clip indication reads as a solid cap at the top of the scale rather than an outline
+   drawn around an otherwise empty meter. */
+.peak-meter.clipped::after { content:""; position:absolute; background:#ff4d4d; }
+.peak-meter.horizontal.clipped::after { top:0; right:0; bottom:0; width:4px; }
+.peak-meter.vertical.clipped::after { top:0; right:0; left:0; height:4px; }
+.peak-meter.vertical { position:relative; }
 .bottom-dock {
   display: flex;
   flex-direction: column;

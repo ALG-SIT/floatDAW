@@ -1,13 +1,15 @@
 import React, { useEffect, useRef } from "react";
 import { MasterSpectrumView } from "../types";
 
+import { useMeteringStore } from "../meteringStore";
+
 interface SpectrumAnalyzerProps {
-  data: MasterSpectrumView | null;
   width?: number;
   height?: number;
 }
 
-export default function SpectrumAnalyzer({ data, width = 220, height = 120 }: SpectrumAnalyzerProps) {
+export default function SpectrumAnalyzer({ width = 220, height = 120 }: SpectrumAnalyzerProps) {
+  const data = useMeteringStore().spectrum;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {

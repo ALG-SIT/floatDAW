@@ -1,3 +1,4 @@
+import { updateMetering } from "../meteringStore";
 import { describe, expect, it } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
@@ -6,7 +7,7 @@ import { MasterMeterView } from "../types";
 
 describe("MasterMeter Component", () => {
   it("renders correctly with null data (defaults)", () => {
-    const html = renderToString(<MasterMeter data={null} />);
+    const html = renderToString(<MasterMeter  />);
     expect(html).toContain("master-meter-container");
     expect(html).toContain("-∞");
   });
@@ -18,7 +19,8 @@ describe("MasterMeter Component", () => {
       lufs_i: -15.8,
       true_peak_db: -0.5,
     };
-    const html = renderToString(<MasterMeter data={data} />);
+    updateMetering({ master: data });
+    const html = renderToString(<MasterMeter  />);
     expect(html).toContain("-12.5");
     expect(html).toContain("-14.2");
     expect(html).toContain("-15.8");
