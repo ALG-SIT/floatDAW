@@ -406,6 +406,7 @@ impl EngineService {
                     Command::SetTrackParam(_)
                         | Command::SetClipGain(_)
                         | Command::SetEffectParam(_)
+                        | Command::SetEffectEnabled(_)
                         | Command::RenameTrack(_)
                         | Command::SetCreativeIntent(_)
                         | Command::SetCreativeIntentVector(_)
@@ -418,6 +419,14 @@ impl EngineService {
                 Command::SetEffectParam(update) => {
                     Some((update.instance, update.param_id.clone(), update.value))
                 }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
+        let effect_enabled_updates = batch
+            .commands
+            .iter()
+            .map(|command| match command {
+                Command::SetEffectEnabled(update) => Some((update.instance, update.enabled)),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
@@ -442,6 +451,11 @@ impl EngineService {
             .is_some_and(|updates| self.apply_effect_updates(updates))
         {
             // The exact live plug-in targets were updated without replaying the whole chain.
+        } else if effect_enabled_updates
+            .as_ref()
+            .is_some_and(|updates| self.runtime.set_effect_enabled(updates))
+        {
+            // Bypass is RT state, so toggling it keeps the processors and their tails.
         } else if !self.runtime.update_parameters(self.bus.project()) {
             let graph =
                 self.compiler

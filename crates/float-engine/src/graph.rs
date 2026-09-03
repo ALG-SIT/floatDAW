@@ -222,7 +222,17 @@ impl GraphCompiler {
                 });
             let mut hosted_specs = Vec::new();
             let mut hosted_processors = Vec::new();
-            for effect in track.chain().iter().filter(|effect| effect.enabled()) {
+            for effect in track.chain().iter() {
+                if !effect.enabled()
+                    && (effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
+                        || clap_only)
+                {
+                    // Only built-in processors are cheap enough to keep instantiated
+                    // while bypassed. A hosted or sandboxed backend owns OS resources,
+                    // and a clap-only track replaces `processors` with the hosted chain
+                    // further down, so a bypassed built-in there would be discarded.
+                    continue;
+                }
                 let state = if let Some(state_ref) = effect.state_ref() {
                     let Some(project_dir) = &self.project_dir else {
                         warnings.push(GraphCompileWarning {
@@ -292,6 +302,7 @@ impl GraphCompiler {
                     });
                     hosted_processors.push(CompiledProcessor {
                         instance_id: effect.id(),
+                        bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(0),
                         processor: CompiledProcessorKind::Hosted { chain_index, kind },
                     });
@@ -322,6 +333,7 @@ impl GraphCompiler {
                         };
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
+                            bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(
                                 chain.latency_samples(),
                             ),
@@ -353,6 +365,7 @@ impl GraphCompiler {
                     }
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
+                        bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(
                             effect.latency_samples().saturating_add(
                                 float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
@@ -390,6 +403,7 @@ impl GraphCompiler {
                     };
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
+                        bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(chain.latency_samples()),
                         processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
                     };
@@ -434,6 +448,7 @@ impl GraphCompiler {
                         let latency_samples = processor.latency_samples();
                         processors.push(CompiledProcessor {
                             instance_id: effect.id(),
+                            bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(latency_samples),
                             processor: CompiledProcessorKind::BuiltIn(processor),
                         });
@@ -928,6 +943,34 @@ impl CompiledGraph {
         true
     }
 
+    /// Toggles effect bypass in place, without rebuilding or republishing the graph.
+    ///
+    /// Returns false when any target has no bypassable processor in this graph — a
+    /// hosted CLAP chain, or a backend whose disabled effects are not instantiated —
+    /// so the caller can fall back to a full recompile.
+    pub(crate) fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        for (instance, enabled) in updates {
+            let Some((track, processor)) = self.tracks.iter().find_map(|track| {
+                track
+                    .processors
+                    .iter()
+                    .find(|processor| processor.instance_id == *instance)
+                    .map(|processor| (track, processor))
+            }) else {
+                return false;
+            };
+            if track.hosted_chain.is_some() {
+                return false;
+            }
+            processor.set_bypassed(!enabled);
+        }
+        if !updates.is_empty() {
+            self.resolve_pdc();
+            self.parameter_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
     /// Returns effects bypassed during degraded compilation.
     pub fn warnings(&self) -> &[GraphCompileWarning] {
         &self.warnings
@@ -1000,8 +1043,19 @@ impl CompiledGraph {
                     .iter()
                     .find(|processor| processor.instance_id == effect.id())
                 else {
+                    // An enabled effect with neither a processor nor a degrade warning
+                    // means this graph no longer matches the project shape.
+                    if effect.enabled()
+                        && !self
+                            .warnings
+                            .iter()
+                            .any(|warning| warning.instance_id == effect.id())
+                    {
+                        return false;
+                    }
                     continue;
                 };
+                processor.set_bypassed(!effect.enabled());
                 for (parameter, value) in effect.params() {
                     if !processor.set_parameter_rt(
                         compiled.hosted_chain.as_ref(),
@@ -1117,7 +1171,12 @@ impl CompiledGraph {
             let lat = if let Some(chain) = &track.hosted_chain {
                 chain.latency_samples()
             } else {
-                track.processors.iter().map(|p| p.latency_samples()).sum()
+                track
+                    .processors
+                    .iter()
+                    .filter(|p| !p.is_bypassed())
+                    .map(|p| p.latency_samples())
+                    .sum()
             };
             track.chain_latency.store(lat, Ordering::Release);
         }
@@ -1836,6 +1895,9 @@ impl CompiledTrack {
             }
         }
         for processor in &self.processors {
+            if processor.is_bypassed() {
+                continue;
+            }
             processor.set_tempo(tempo);
             processor.process_frame(&mut track_left, &mut track_right);
         }
@@ -2160,6 +2222,12 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 struct CompiledProcessor {
     instance_id: InstanceId,
     latency_samples: std::sync::atomic::AtomicU32,
+    /// RT-visible bypass, so `SetEffectEnabled` never has to rebuild the graph.
+    ///
+    /// A bypassed processor keeps its instance and its DSP memory; it just stops
+    /// being fed. Compiling the effect away instead would destroy that memory on
+    /// every toggle (phase 0086).
+    bypassed: AtomicBool,
     processor: CompiledProcessorKind,
 }
 
@@ -2415,6 +2483,14 @@ impl CompiledProcessor {
 
     fn latency_samples(&self) -> u32 {
         self.latency_samples.load(Ordering::Acquire)
+    }
+
+    fn is_bypassed(&self) -> bool {
+        self.bypassed.load(Ordering::Acquire)
+    }
+
+    fn set_bypassed(&self, bypassed: bool) {
+        self.bypassed.store(bypassed, Ordering::Release);
     }
 
     fn set_parameter_event_rt(

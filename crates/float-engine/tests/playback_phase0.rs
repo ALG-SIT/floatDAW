@@ -12,9 +12,9 @@ use float_core::{
     Db, DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
     MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent, MidiEventKind, MixerState,
     Note, Pan, PermissionLevel, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta,
-    SampleTime, SendRoute, SetAutomationCurve, SetCrossfade, SetEffectParam, SetLoopRegion,
-    SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
-    TrackParam,
+    SampleTime, SendRoute, SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam,
+    SetLoopRegion, SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind,
+    TrackMixState, TrackParam,
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
@@ -826,6 +826,106 @@ fn effect_parameter_commits_are_declicked_without_graph_swaps() {
         );
     }
     assert_eq!(discontinuities, 0, "max delta was {max_delta}");
+    assert_eq!(service.runtime_metrics().graph_swaps, 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+/// Bypass is graph-shape invariant, so `SetEffectEnabled` must not swap the graph.
+///
+/// Recompiling on every toggle threw away the processor and with it the reverb tail
+/// and every detector state (phase 0086, audit finding 5).
+#[test]
+fn effect_bypass_toggles_without_swapping_the_graph() {
+    let media = media_id(47_300);
+    let source = vec![0.25_f32; 64 * 200];
+    let track = audio_track(
+        47_300,
+        vec![audio_clip(47_300, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let instance = InstanceId::from_uuid(Uuid::from_u128(47_301));
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "insert reverb",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: track_id(47_300),
+                    instance,
+                    plugin_id: "builtin:float.reverb".to_owned(),
+                    at: 0,
+                }),
+                Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "mix".to_owned(),
+                    value: 1.0,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    for _ in 0..8 {
+        rt.process(&mut output);
+    }
+    let wet = output[127];
+    assert!(
+        (wet - 0.25).abs() > 1e-4,
+        "a fully wet reverb must not pass the dry signal through unchanged, got {wet}"
+    );
+
+    let toggle = |service: &mut EngineService, enabled: bool, at: i64| {
+        service
+            .apply_batch(
+                Batch::new(
+                    if enabled {
+                        "enable reverb"
+                    } else {
+                        "bypass reverb"
+                    },
+                    vec![Command::SetEffectEnabled(SetEffectEnabled {
+                        instance,
+                        enabled,
+                    })],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(at),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+                ),
+            )
+            .unwrap();
+    };
+
+    toggle(&mut service, false, 2);
+    for _ in 0..40 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[127] - 0.25).abs() < 1e-4,
+        "a bypassed effect must pass the dry signal through, got {}",
+        output[127]
+    );
+    assert_eq!(service.runtime_metrics().graph_swaps, 0);
+
+    toggle(&mut service, true, 3);
+    for _ in 0..40 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[127] - 0.25).abs() > 1e-4,
+        "re-enabling must put the effect back in the signal path, got {}",
+        output[127]
+    );
     assert_eq!(service.runtime_metrics().graph_swaps, 0);
     drop(rt);
     service.shutdown().unwrap();

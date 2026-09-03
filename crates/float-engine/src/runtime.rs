@@ -134,6 +134,10 @@ impl GraphRuntime {
         self.current.get().update_effect_parameters(updates)
     }
 
+    fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        self.current.get().set_effect_enabled(updates)
+    }
+
     fn collect(&mut self) {
         self.collector
             .as_mut()
@@ -361,6 +365,14 @@ impl PlaybackRuntime {
     /// Updates only parameters explicitly named by one committed effect edit batch.
     pub fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
         self.graph.update_effect_parameters(updates)
+    }
+
+    /// Toggles effect bypass in the live graph without a rebuild or a graph swap.
+    ///
+    /// Returns false when the live graph cannot bypass one of the targets, so the
+    /// caller must recompile instead.
+    pub fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        self.graph.set_effect_enabled(updates)
     }
 
     /// Updates one live track target without publishing a graph.
