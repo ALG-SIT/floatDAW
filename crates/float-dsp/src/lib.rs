@@ -1185,18 +1185,25 @@ fn process_svf(
     cutoff: f64,
     resonance: f64,
 ) -> f64 {
-    let f = (2.0 * (std::f64::consts::PI * cutoff / sample_rate).sin()).min(0.99);
-    let damping = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
-    let mut low = f64::from_bits(voice.filter_low.load(Ordering::Relaxed));
-    let mut band = f64::from_bits(voice.filter_band.load(Ordering::Relaxed));
-    low += f * band;
-    let high = input - low - damping * band;
-    band += f * high;
-    low = flush_denormal(low);
-    band = flush_denormal(band);
-    voice.filter_low.store(low.to_bits(), Ordering::Relaxed);
-    voice.filter_band.store(band.to_bits(), Ordering::Relaxed);
-    low
+    // Trapezoidal-integrated (TPT) state-variable low-pass after Simper (2013).
+    // Unlike the Chamberlin form this is unconditionally stable for every
+    // cutoff below Nyquist, so the documented 8 kHz default and the envelope
+    // modulated cutoff cannot blow up at 44.1/48 kHz.
+    let g = (std::f64::consts::PI * cutoff.clamp(1.0, sample_rate * 0.499) / sample_rate).tan();
+    let k = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
+    let a1 = 1.0 / (1.0 + g * (g + k));
+    let a2 = g * a1;
+    let a3 = g * a2;
+    let mut ic1eq = f64::from_bits(voice.filter_band.load(Ordering::Relaxed));
+    let mut ic2eq = f64::from_bits(voice.filter_low.load(Ordering::Relaxed));
+    let v3 = input - ic2eq;
+    let v1 = a1 * ic1eq + a2 * v3;
+    let v2 = ic2eq + a2 * ic1eq + a3 * v3;
+    ic1eq = flush_denormal(2.0 * v1 - ic1eq);
+    ic2eq = flush_denormal(2.0 * v2 - ic2eq);
+    voice.filter_band.store(ic1eq.to_bits(), Ordering::Relaxed);
+    voice.filter_low.store(ic2eq.to_bits(), Ordering::Relaxed);
+    v2
 }
 
 fn flush_denormal(value: f64) -> f64 {
@@ -3303,6 +3310,65 @@ mod tests {
             difference += (closed_left - open_left).abs();
         }
         assert!(difference > 0.1);
+    }
+
+    #[test]
+    fn synth_default_parameters_stay_bounded_and_finite_at_common_sample_rates() {
+        // Regression: the Chamberlin SVF diverged at the documented 8 kHz default cutoff
+        // (f = 2·sin(π·8000/48000) = 1.0), which turned the whole master mix into NaN.
+        for sample_rate in [44_100, 48_000, 96_000] {
+            let synth = PolySynth::new(sample_rate);
+            for note in [36, 60, 72, 96] {
+                synth.note_on(note, 127);
+            }
+            let mut peak = 0.0_f32;
+            for frame in 0..sample_rate as usize {
+                if frame == sample_rate as usize / 2 {
+                    for note in [36, 60, 72, 96] {
+                        synth.note_off(note);
+                    }
+                }
+                let (mut left, mut right) = (0.0, 0.0);
+                synth.process_frame(&mut left, &mut right);
+                assert!(
+                    left.is_finite() && right.is_finite(),
+                    "non-finite at {sample_rate} Hz frame {frame}"
+                );
+                peak = peak.max(left.abs());
+            }
+            assert!(
+                peak > 0.01,
+                "synth must be audible at {sample_rate} Hz (peak {peak})"
+            );
+            // Four saw voices at velocity 127 legitimately approach full scale; the
+            // failure mode being guarded is divergence (tens/thousands or NaN).
+            assert!(
+                peak <= 2.0,
+                "synth diverged at {sample_rate} Hz (peak {peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn synth_filter_is_stable_across_full_cutoff_and_resonance_range() {
+        let synth = PolySynth::new(48_000);
+        for cutoff in [20.0, 1_000.0, 8_000.0, 12_000.0, 20_000.0] {
+            for resonance in [0.0, 0.5, 1.0] {
+                assert!(synth.set_parameter("filter_cutoff_hz", cutoff));
+                assert!(synth.set_parameter("filter_resonance", resonance));
+                assert!(synth.set_parameter("filter_env_amount", 1.0));
+                synth.reset();
+                synth.note_on(60, 127);
+                for _ in 0..8_192 {
+                    let (mut left, mut right) = (0.0, 0.0);
+                    synth.process_frame(&mut left, &mut right);
+                    assert!(
+                        left.is_finite() && left.abs() <= 4.0,
+                        "cutoff {cutoff} res {resonance} -> {left}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
