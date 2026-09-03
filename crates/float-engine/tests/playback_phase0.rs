@@ -1380,6 +1380,95 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     service.shutdown().unwrap();
 }
 
+/// One rejected parameter must not remove the whole effect from the graph.
+///
+/// A project written before a parameter was renamed, or restored from older
+/// schema, used to lose the entire effect on the next compile (phase 0086).
+#[test]
+fn a_rejected_parameter_keeps_the_effect_in_the_graph() {
+    let media = media_id(47_500);
+    let source = vec![0.25_f32; 512];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(47_501));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.comp".to_owned(),
+        },
+        "comp-slot",
+        0,
+    );
+    effect.set_param("makeup_gain_db".to_owned(), 6.0);
+    // Not in the compressor's catalog; the graph must ignore it, not drop the effect.
+    effect.set_param("not_a_compressor_parameter".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(47_500),
+        TrackKind::Audio,
+        "Legacy parameter",
+        vec![audio_clip(47_500, media, 0, 0, source.len() as i64)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let graph = GraphCompiler::new()
+        .compile(
+            &build_project(vec![track], &[media]),
+            &media_map(&[(media, 1, &source)]),
+            0,
+        )
+        .unwrap();
+    assert!(
+        graph
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_parameter_invalid"),
+        "the rejected parameter must still be reported"
+    );
+    assert!(
+        graph
+            .plugin_health()
+            .iter()
+            .all(|health| health.instance_id != instance),
+        "a rejected parameter is not a plug-in health problem"
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(
+            vec![Track::from_parts(
+                track_id(47_500),
+                TrackKind::Audio,
+                "Legacy parameter",
+                vec![audio_clip(47_500, media, 0, 0, source.len() as i64)],
+                vec![{
+                    let mut effect = EffectInstance::new(
+                        instance,
+                        PluginId {
+                            backend: PluginBackendKind::BuiltIn,
+                            id: "float.comp".to_owned(),
+                        },
+                        "comp-slot",
+                        0,
+                    );
+                    effect.set_param("makeup_gain_db".to_owned(), 6.0);
+                    effect.set_param("not_a_compressor_parameter".to_owned(), 1.0);
+                    effect
+                }],
+                Vec::new(),
+                TrackMixState::default(),
+            )],
+            &[media],
+        )),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 128).unwrap();
+    assert!(
+        rendered.samples.iter().any(|sample| *sample > 0.25),
+        "the compressor's valid makeup gain must still be applied"
+    );
+    service.shutdown().unwrap();
+}
+
 /// Pins what mute means for a sandboxed backend: silence at the mix point, and
 /// audio that is still on the timeline when the track comes back.
 ///

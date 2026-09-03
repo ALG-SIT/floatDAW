@@ -1,6 +1,6 @@
 //! v3 §5 Phase 0 Track(ClipPlayer→Gain/Pan→Mute/Solo)→Master graph compiler.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -476,10 +476,13 @@ impl GraphCompiler {
                                 }
                                 Ok(existing)
                             }
+                            // Built with no parameters on purpose: they are applied
+                            // leniently below, so one unknown id cannot fail
+                            // instantiation and cost the whole effect.
                             None => RtPluginProcessor::builtin(
                                 &effect.plugin_id().id,
                                 project.meta().sample_rate(),
-                                effect.params(),
+                                &BTreeMap::new(),
                                 effect.latency_samples(),
                             )
                             .map(Arc::new),
@@ -516,15 +519,22 @@ impl GraphCompiler {
                     }
                 }
                 if let Some(processor) = processors.last() {
+                    // One rejected parameter must not cost the whole effect. Dropping
+                    // the processor here turned a single bad value — a legacy project,
+                    // a renamed parameter — into a silently bypassed effect. The
+                    // parameter keeps its built-in default and the warning still
+                    // surfaces (phase 0086).
+                    let mut rejected = false;
                     for (parameter, value) in effect.params() {
                         if !processor.set_parameter_rt(None, parameter, *value, 0) {
-                            processors.pop();
-                            warnings.push(GraphCompileWarning {
-                                code: "plugin_parameter_invalid",
-                                instance_id: effect.id(),
-                            });
-                            break;
+                            rejected = true;
                         }
+                    }
+                    if rejected {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_parameter_invalid",
+                            instance_id: effect.id(),
+                        });
                     }
                 }
             }
