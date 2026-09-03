@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n } from "../i18n";
 import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
 
@@ -248,7 +249,7 @@ function ClipPanel({
   const startSamples =
     clip.placement.type === "absolute"
       ? clip.placement.start
-      : clip.placement.start; // musical ticks — show raw for now
+      : clip.placement.start; // canonical musical ticks
 
   const durationSamples = clip.extent.len ?? 0;
 
@@ -288,18 +289,14 @@ function ClipPanel({
         <dd data-testid="ci-clip-start">
           {clip.placement.type === "absolute"
             ? formatSampleTime(startSamples, sampleRate)
-            : t("contextInspector.clip.ticks", {
-                ticks: startSamples,
-              })}
+            : formatTickPosition(startSamples)}
         </dd>
 
         <dt>{t("contextInspector.clip.durationLabel")}</dt>
         <dd data-testid="ci-clip-duration">
           {clip.extent.type === "samples"
             ? formatSampleTime(durationSamples, sampleRate)
-            : t("contextInspector.clip.ticks", {
-                ticks: durationSamples,
-              })}
+            : formatTickDuration(durationSamples)}
         </dd>
       </dl>
 

@@ -293,7 +293,7 @@ export function PianoRoll({
     return kind.value;
   }, []);
 
-  const ccLaneHeight = 80;
+  const ccLaneHeight = 52;
 
   const eventToY = useCallback((value: number): number => {
     return midiValueToY(value, laneType, ccLaneHeight);

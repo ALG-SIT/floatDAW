@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# `cargo run` (used by `tauri dev`) must pick the GUI app, not the floatctl CLI.
+default-run = "float-desktop"
 
 # Mirrors the workspace lints, except unsafe_code is "deny" instead of "forbid":
 # webview_tuning.rs needs one scoped objc2 unsafe block for WKWebView scheduling

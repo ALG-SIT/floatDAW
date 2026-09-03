@@ -81,6 +81,7 @@ import type {
   MasterSpectrumView,
   LoopEntry,
 } from "./types";
+import { formatMusicalTick } from "./renderer";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -166,6 +167,9 @@ export function calculateContextWidth(
   const desiredWidth = windowWidth - clientX;
   return Math.max(200, Math.min(600, maxAllowed, desiredWidth));
 }
+
+/** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
+export const PIANO_ROLL_MIN_DOCK_HEIGHT = 420;
 
 export function clampBottomHeight(
   value: unknown,
@@ -1249,6 +1253,17 @@ export default function App() {
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
+
+  // The piano roll needs vertical room for keys, velocity and controller lanes; grow the dock
+  // once when it is opened at the compact mixer height so notes are not squeezed into ~4 rows.
+  useEffect(() => {
+    if (bottomTab !== "piano") return;
+    const editorPane = document.querySelector(".editor-pane");
+    const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
+    const target = clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight);
+    setBottomHeight((current) => (current < target ? target : current));
+  }, [bottomTab, windowHeight]);
+
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
   const [metering, setMetering] = useState<{
     tracks: Record<string, [number, number]>;
@@ -1616,6 +1631,21 @@ export default function App() {
     });
   }, [applyBatch, run, tracks.length, ui.project?.recording.count_in_bars]);
 
+  // A layout profile is a workspace preset, not just a CSS width: switching to Mix brings the
+  // mixer forward, Partner brings the AI dock forward, Compose restores the browser.
+  const applyLayoutProfile = useCallback((profile: "compose" | "mix" | "partner") => {
+    setLayoutProfile(profile);
+    if (profile === "mix") {
+      setBrowserOpen(false);
+      setBottomTab("mixer");
+    } else if (profile === "partner") {
+      setBrowserOpen(false);
+      revealContextPanel("partner");
+    } else {
+      setBrowserOpen(true);
+    }
+  }, [revealContextPanel]);
+
   const addMidiTrack = useCallback(async () => {
     const id = crypto.randomUUID();
     if (await applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID()))) {
@@ -1977,6 +2007,7 @@ export default function App() {
         if (event.key === "Escape") {
           setPaletteOpen(false);
           setShowShortcutsHelp(false);
+          if (!isExporting) setShowExportDialog(false);
         }
         return;
       }
@@ -2082,11 +2113,12 @@ export default function App() {
       if (event.key === "Escape") {
         setPaletteOpen(false);
         setShowShortcutsHelp(false);
+        if (!isExporting) setShowExportDialog(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -2694,20 +2726,21 @@ export default function App() {
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
-            <div className="snap-control-topbar" style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+            <div className="snap-control-topbar">
               <button
-                className={`snap-toggle-btn ${snapMode !== "off" ? "active" : ""}`}
-                style={{ padding: "4px 8px", fontSize: "14px" }}
+                className={`snap-toggle-btn${snapMode !== "off" ? " active" : ""}`}
                 onClick={() => setSnapMode(prev => prev === "off" ? "1/4" : "off")}
                 title={t("timeline.snap")}
+                aria-pressed={snapMode !== "off"}
               >
-                🧲 {snapMode !== "off" ? "ON" : "OFF"}
+                <span aria-hidden="true">🧲</span> {t("timeline.snap")} {snapMode !== "off" ? "ON" : "OFF"}
               </button>
               {snapMode !== "off" && (
                 <select
+                  className="snap-select-topbar"
                   value={snapMode}
-                  onChange={(e) => setSnapMode(e.target.value as any)}
-                  style={{ padding: "4px", fontSize: "12px" }}
+                  onChange={(e) => setSnapMode(e.target.value as SnapMode)}
+                  aria-label={t("timeline.snap")}
                 >
                   <option value="bar">{t("timeline.snapBar")}</option>
                   <option value="1/2">1/2</option>
@@ -2724,7 +2757,7 @@ export default function App() {
               )}
             </div>
             <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
-              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} onClick={() => setLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
+              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} aria-pressed={layoutProfile === profile} onClick={() => applyLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
             </div>
             <span className={`backend backend-${backend?.state}`}>
               {backend?.state ?? "unknown"}
@@ -2826,62 +2859,62 @@ export default function App() {
         />
 
         <nav className="transport">
-          <button className={ui.project.recording.recording ? "recording active" : "recording"} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
-          <button
-            className={transport?.playing ? "active" : ""}
-            title={t("transport.play")}
-            onClick={() =>
-              void controlTransport("play")
-            }
-          >
-            <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
-          </button>
-          <button
-            title={t("transport.stop")}
-            onClick={() =>
-              void controlTransport("stop")
-            }
-          >
-            <span aria-hidden="true">■</span><span className="sr-only">{t("transport.stop")}</span>
-          </button>
-          <button
-            className={transport?.loop_enabled ? "active" : ""}
-            onClick={() => void toggleLoop()}
-            title={t("transport.loop")}
-          >
-            <span aria-hidden="true">🔁</span><span className="sr-only">{t("transport.loop")}</span>
-          </button>
-          <button
-            className={transport?.metronome_enabled ? "active" : ""}
-            onClick={() => void toggleMetronome()}
-            title={t("transport.metronome")}
-          >
-            <span aria-hidden="true">⏱️</span><span className="sr-only">{t("transport.metronome")}</span>
-          </button>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.01"
-            value={transport?.metronome_volume ?? 1.0}
-            onChange={(e) => void updateMetronomeVolume(parseFloat(e.target.value))}
-            title={t("transport.metronomeVolume")}
-            style={{ width: "60px", marginLeft: "4px" }}
-          />
+          <div className="transport-group transport-main">
+            <button
+              className={`transport-play${transport?.playing ? " active" : ""}`}
+              title={t("transport.play")}
+              onClick={() =>
+                void controlTransport("play")
+              }
+            >
+              <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
+            </button>
+            <button
+              className="transport-stop"
+              title={t("transport.stop")}
+              onClick={() =>
+                void controlTransport("stop")
+              }
+            >
+              <span aria-hidden="true">■</span><span className="sr-only">{t("transport.stop")}</span>
+            </button>
+            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
+          </div>
+          <div className="transport-group transport-position">
+            <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
+            <span title={t("transport.musicalPosition")}>
+              {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
+            </span>
+          </div>
+          <div className="transport-group transport-options">
+            <button
+              className={transport?.loop_enabled ? "active" : ""}
+              onClick={() => void toggleLoop()}
+              title={t("transport.loop")}
+            >
+              <span aria-hidden="true">🔁</span><span className="sr-only">{t("transport.loop")}</span>
+            </button>
+            <button
+              className={transport?.metronome_enabled ? "active" : ""}
+              onClick={() => void toggleMetronome()}
+              title={t("transport.metronome")}
+            >
+              <span aria-hidden="true">⏱️</span><span className="sr-only">{t("transport.metronome")}</span>
+            </button>
+            <input
+              className="metronome-volume"
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={transport?.metronome_volume ?? 1.0}
+              onChange={(e) => void updateMetronomeVolume(parseFloat(e.target.value))}
+              title={t("transport.metronomeVolume")}
+            />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
           {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
           {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
-          <button
-            onClick={() => setShowExportDialog(true)}
-            title={t("export.title")}
-          >
-            {t("transport.exportWav")}
-          </button>
-          <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
-          <span>
-            {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.
-            {transport?.musical.tick ?? 0}
-          </span>
+          </div>
           <label className="tempo-control">
             <input
               key={`tempo-${ui.project.tempo_bpm}`}
@@ -2907,18 +2940,30 @@ export default function App() {
             {t("transport.tempo")}
           </label>
           <span className="spacer" />
-          <button
-            disabled={!ui.project.can_undo || ui.busy}
-            onClick={() => void run(() => invoke("undo"))}
-          >
-            {t("transport.undo")}
-          </button>
-          <button
-            disabled={!ui.project.can_redo || ui.busy}
-            onClick={() => void run(() => invoke("redo"))}
-          >
-            {t("transport.redo")}
-          </button>
+          <div className="transport-group transport-actions">
+            <button
+              onClick={() => setShowExportDialog(true)}
+              title={t("export.title")}
+            >
+              {t("transport.exportWav")}
+            </button>
+            <button
+              className="transport-icon-button"
+              disabled={!ui.project.can_undo || ui.busy}
+              title={t("transport.undo")}
+              onClick={() => void run(() => invoke("undo"))}
+            >
+              <span aria-hidden="true">↶</span><span className="sr-only">{t("transport.undo")}</span>
+            </button>
+            <button
+              className="transport-icon-button"
+              disabled={!ui.project.can_redo || ui.busy}
+              title={t("transport.redo")}
+              onClick={() => void run(() => invoke("redo"))}
+            >
+              <span aria-hidden="true">↷</span><span className="sr-only">{t("transport.redo")}</span>
+            </button>
+          </div>
         </nav>
 
         <details className="tempo-map-editor">

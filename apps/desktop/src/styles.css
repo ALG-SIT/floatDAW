@@ -184,9 +184,6 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .topbar-actions > button { padding: 5px 9px; font-size: 10px; }
 
 .transport { justify-content: center; min-height: 47px; padding: 7px 16px; background: #11161e; }
-.transport > button:first-child,
-.transport > button:nth-child(2) { display: grid; width: 30px; height: 30px; place-items: center; padding: 0; border-radius: 50%; }
-.transport > button:first-child { color: #08100e; background: var(--mint); border-color: var(--mint); }
 .record-arm.active,.transport .recording.active { color:#fff; background:#b32635; border-color:#ef5262; box-shadow:0 0 9px #b32635; }
 .recording-preview,.recording-drop { color:#ff6977; font-weight:700; }
 .transport strong { font-size: 11px; }.transport span { font-size: 10px; }
@@ -247,8 +244,8 @@ kbd { border: 1px solid #333b48; border-radius: 3px; padding: 1px 4px; color: #7
 .bottom-dock {
   display: flex;
   flex-direction: column;
-  flex: 0 0 clamp(330px, 48vh, 440px);
-  min-height: 330px;
+  flex: 0 0 clamp(200px, 40vh, 440px);
+  min-height: 200px;
   margin: 6px;
   overflow: hidden;
   border: 1px solid #2c3339;
@@ -381,11 +378,6 @@ body { min-width: 1180px; background: #090c10; }
 .topbar-actions > button.settings-button { display:inline-block; }
 .profile-switch button { font-size: 8px; }
 .transport { min-height: 44px; height:44px; padding: 4px 12px; border-top:1px solid #20262b; background:#11161a; }
-.transport > button:first-child,.transport > button:nth-child(2) { border-radius:3px; }
-.transport > button:first-child { order:2; width:44px; background:linear-gradient(#397e50,#235437); box-shadow:0 0 13px #2f784d; }
-.transport > button:nth-child(2) { order:1; }.transport strong { order:3; margin-left:14px; font-size:16px; }
-.transport > span:not(.spacer) { order:4; }.transport .tempo-control { order:5; border-left:1px solid #30363b; padding-left:14px; }
-.transport .spacer { order:6 }.transport > button:nth-last-child(2),.transport > button:last-child { order:7; font-size:9px; padding:5px 8px; }
 .intent-strip { min-height: 38px; height:38px; padding:4px 12px; background:#12161b; }
 .intent-strip .eyebrow { display:none }.intent-strip strong { font-size:10px; }
 .scope-chip { padding:4px 7px; }.draft-count { color:#b899e9; }
@@ -2488,3 +2480,46 @@ p {
   margin-bottom: 12px;
   font-size: 13px;
 }
+
+/* Phase 0083: shell layout fixes (topbar overflow, transport order, browser tiles) --- */
+.topbar > div:first-child { flex: 1 1 auto; min-width: 0; }
+.topbar p { max-width: 100%; }
+.topbar-actions { flex: 0 0 auto; flex-wrap: nowrap; }
+.snap-control-topbar { display: flex; align-items: center; gap: 4px; }
+.snap-toggle-btn { padding: 5px 9px; font-size: 10px; white-space: nowrap; }
+.snap-toggle-btn.active { color: #b9ffe7; border-color: #4d8875; background: #23453b; }
+.snap-select-topbar { padding: 3px 4px; font-size: 10px; }
+
+.transport { display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap; gap: 6px 8px; min-height: 46px; height: auto; padding: 4px 12px; overflow: hidden; }
+.transport-group { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.transport-main { padding-right: 10px; border-right: 1px solid #30363b; }
+.transport-main > button { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border-radius: 4px; font-size: 12px; }
+.transport-play { width: 44px; color: #08100e; background: linear-gradient(#397e50, #235437); border-color: #2f784d; }
+.transport-play.active { color: #fff; background: linear-gradient(#4eaa6c, #2f7a4a); box-shadow: 0 0 13px #2f784d; }
+.transport-record.active { color: #fff; background: #b32635; border-color: #ef5262; box-shadow: 0 0 9px #b32635; }
+.transport-position { gap: 6px; padding-right: 8px; border-right: 1px solid #30363b; }
+.transport-position strong { min-width: 88px; margin: 0; text-align: right; font-size: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.transport-position span { min-width: 72px; color: #a8b3c4; font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.transport-options > button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: 12px; }
+.transport-options > button.active { color: #b9ffe7; border-color: #4d8875; background: #23453b; }
+.metronome-volume { width: 48px; margin-left: 2px; }
+.count-in-control { display: inline-flex; align-items: center; gap: 4px; color: #8e98a5; font-size: 10px; white-space: nowrap; }
+.count-in-control select { padding: 2px 4px; font-size: 10px; }
+.transport .tempo-control { border-left: 1px solid #30363b; padding-left: 10px; font-size: 10px; white-space: nowrap; }
+.transport .tempo-control input { width: 56px; font-size: 11px; }
+.transport-actions > button { padding: 5px 9px; font-size: 10px; white-space: nowrap; }
+.transport-actions > .transport-icon-button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: 14px; line-height: 1; }
+
+.add-surface button { padding: 8px 6px; }
+.add-surface button strong { min-width: 0; overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.empty-timeline-inner { max-height: calc(100% - 24px); overflow-y: auto; padding: 24px 32px; gap: 12px; }
+
+/* Phase 0083: piano roll fits the bottom dock (compact toolbar, shorter lanes) ----- */
+.piano-roll-toolbar { padding: 6px 12px; gap: 12px; }
+.piano-roll-toolbar .toolbar-left { flex: 0 0 auto; gap: 8px; }
+.piano-roll-toolbar h2 { font-size: 13px; white-space: nowrap; }
+.piano-roll-toolbar .notes-counter { white-space: nowrap; }
+.piano-roll-toolbar .zoom-label { white-space: nowrap; }
+.piano-velocity-lane { flex: 0 0 56px; height: 56px; }
+.piano-roll-toolbar .toolbar-middle { gap: 8px; }
+.piano-roll-toolbar .tool-btn { flex-direction: row; gap: 4px; padding: 4px 8px; font-size: 11px; white-space: nowrap; }

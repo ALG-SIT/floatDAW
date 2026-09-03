@@ -2130,6 +2130,14 @@ impl CompiledTrack {
         let right_pan = if pan < 0.0 { 1.0 + pan } else { 1.0 };
         *left = apply_gain(*left, gain * left_pan);
         *right = apply_gain(*right, gain * right_pan);
+        // A processor that diverges (NaN/±inf) must not poison the whole master sum:
+        // NaN + x = NaN would otherwise silence every other track. Branch-only, RT-safe.
+        if !left.is_finite() {
+            *left = 0.0;
+        }
+        if !right.is_finite() {
+            *right = 0.0;
+        }
         atomic_max_f32(&self.peak_left_bits, left.abs());
         atomic_max_f32(&self.peak_right_bits, right.abs());
     }

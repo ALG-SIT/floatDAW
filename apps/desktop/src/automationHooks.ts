@@ -14,6 +14,7 @@ import type {
 } from "./automationTypes";
 import { isRemoteBackendEnabled } from "./remoteBackend";
 import { testHooksEnabled } from "./testHooks";
+import { TICKS_PER_QUARTER, formatMusicalTick } from "./renderer";
 
 export interface AutomationStateSource {
   project: DesktopState | null;
@@ -106,7 +107,7 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
     loopStart = transport.loop_start;
     loopEnd = transport.loop_end;
     if (transport.musical) {
-      musicalFormatted = `${transport.musical.bar}:${transport.musical.beat}.${String(transport.musical.tick).padStart(3, "0")}`;
+      musicalFormatted = `${transport.musical.bar}:${transport.musical.beat}.${formatMusicalTick(transport.musical.tick)}`;
     }
   }
 
@@ -128,14 +129,15 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
       if (c.placement.type === "absolute") {
         clipStart = c.placement.start;
       } else {
-        clipStart = Math.round((c.placement.start * sampleRate * 60) / tempoBpm);
+        // Musical placement is expressed in canonical ticks (TICKS_PER_QUARTER per beat), not beats.
+        clipStart = Math.round((c.placement.start / TICKS_PER_QUARTER) * sampleRate * 60 / tempoBpm);
       }
 
       let clipLen = 0;
       if (c.extent.type === "samples") {
         clipLen = c.extent.len;
       } else {
-        clipLen = Math.round((c.extent.len * sampleRate * 60) / tempoBpm);
+        clipLen = Math.round((c.extent.len / TICKS_PER_QUARTER) * sampleRate * 60 / tempoBpm);
       }
 
       let clipName = c.clip_id;

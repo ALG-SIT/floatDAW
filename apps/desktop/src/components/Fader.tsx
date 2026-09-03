@@ -13,7 +13,7 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
     onChange(snapDb(next, fine ? .15 : .7));
   };
   return <div className="fader-control">
-    <div className="fader-scale">{[6,0,-6,-12,-24,-48].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db}</i>)}</div>
+    <div className="fader-scale">{[6, 0, -24, -48, FADER_MIN_DB].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db <= FADER_MIN_DB ? "−∞" : db}</i>)}</div>
     <div className="fader-travel" role="slider" aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB} aria-valuenow={value}
       onDoubleClick={() => { onChange(0); queueMicrotask(onCommit); }}
       onWheel={(event) => { event.preventDefault(); onChange(snapDb(Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, value + (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? .1 : .5))), .12)); queueMicrotask(onCommit); }}
