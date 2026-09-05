@@ -15,6 +15,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Browser } from "webdriverio";
+import { dismissProjectStartModal } from "./startupHelper";
 
 declare const browser: Browser;
 
@@ -67,6 +68,7 @@ const health = () =>
   });
 
 async function addTrack(): Promise<void> {
+  await dismissProjectStartModal();
   const btn = await browser.$("[data-testid=add-audio-track]");
   await btn.waitForClickable({ timeout: 15_000 });
   await btn.click();
@@ -146,6 +148,7 @@ describe("Event loss then resync: frontend converges to the authoritative backen
           timeoutMsg: "app shell did not render",
         },
       );
+      await dismissProjectStartModal();
     } catch (error) {
       await saveFailure("app-shell-startup");
       throw error;

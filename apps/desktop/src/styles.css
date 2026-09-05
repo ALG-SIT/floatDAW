@@ -945,6 +945,14 @@ p {
   accent-color: #4d90c8;
 }
 
+.real-device-chain .rack-device {
+  flex: 0 0 190px;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
 .synth-editor {
   display: grid;
   gap: 12px;

@@ -99,3 +99,4 @@ jobs:
           path: |
             ${{ runner.temp }}/float-agent-accept/capture.wav
             ${{ runner.temp }}/float-agent-accept/analyze.json
+            ${{ runner.temp }}/float-ui-layout/*.png

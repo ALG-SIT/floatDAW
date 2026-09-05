@@ -4431,3 +4431,142 @@ fn output_tap_capture_is_bit_exact_and_rt_callback_does_not_allocate() {
     drop(rt);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn midi_note_rendering_is_bit_exact_with_legacy_formula_across_all_keys_and_sample_rates() {
+    // Exact legacy formula used prior to optimization
+    const MIDI_SYNTH_GAIN: f32 = 0.12;
+    fn legacy_render_midi_sample(
+        key: u8,
+        velocity: u8,
+        start_sample: i64,
+        end_sample: i64,
+        timeline_sample: i64,
+        sample_rate: u32,
+    ) -> (f32, f32) {
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
+        if timeline_sample < start_sample || timeline_sample >= end_sample {
+            return (left, right);
+        }
+        let relative = timeline_sample.saturating_sub(start_sample);
+        let duration = end_sample.saturating_sub(start_sample).max(1);
+        let frequency = 440.0_f64 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+        let phase = std::f64::consts::TAU * frequency * (relative as f64 / f64::from(sample_rate));
+        let attack = (relative as f32 / 64.0).clamp(0.0, 1.0);
+        let release = ((duration - relative) as f32 / 64.0).clamp(0.0, 1.0);
+        let envelope = attack.min(release);
+        let amplitude = (f32::from(velocity) / 127.0) * MIDI_SYNTH_GAIN * envelope;
+        let sample = (phase.sin() as f32) * amplitude;
+        left += sample;
+        right += sample;
+        (left, right)
+    }
+
+    let sample_rates = [44_100, 48_000, 96_000];
+    for &sr in &sample_rates {
+        let tempo_map = float_core::TempoMap::constant(sr, 120.0).unwrap();
+        // 480_000 ticks @ 120BPM = 0.25s = sr / 4 samples
+        let start_tick = BeatTick::new(480_000).unwrap();
+        // 960_000 ticks @ 120BPM = 0.5s = sr / 2 samples
+        let len_tick = BeatTick::new(960_000).unwrap();
+
+        let start_sample = tempo_map.beat_to_sample(start_tick).get();
+        let end_sample = tempo_map
+            .beat_to_sample(start_tick.checked_add(len_tick.get()).unwrap())
+            .get();
+
+        for key in 0..=127 {
+            let clip = Clip::new(
+                clip_id(1),
+                ClipPlacement::Musical { start: start_tick },
+                ClipExtent::Musical { len: len_tick },
+                ClipContent::Midi(MidiClipContent {
+                    notes: vec![Note {
+                        start: BeatTick::ZERO,
+                        len: len_tick,
+                        key,
+                        velocity: 100,
+                    }],
+                    events: Vec::new(),
+                    local_start: BeatTick::ZERO,
+                    local_len: len_tick,
+                }),
+                ClipFades::default(),
+                Db::UNITY,
+            )
+            .unwrap();
+
+            let track = Track::from_parts(
+                track_id(1),
+                TrackKind::Midi,
+                "Test Note Track".to_owned(),
+                vec![clip],
+                Vec::new(),
+                Vec::new(),
+                TrackMixState::default(),
+            );
+
+            let meta = ProjectMeta::new(
+                1,
+                project_id(1),
+                sr,
+                tempo_map.clone(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap();
+
+            let project =
+                Project::new(meta, vec![track], MixerState::default(), Vec::new()).unwrap();
+            let graph = GraphCompiler::new()
+                .compile(&project, &HashMap::new(), 0)
+                .unwrap();
+
+            // Test boundaries, attack, sustain, release, and seek points
+            let test_samples = [
+                0,
+                start_sample.saturating_sub(10),
+                start_sample.saturating_sub(1),
+                start_sample,
+                start_sample + 1,
+                start_sample + 16,
+                start_sample + 32,
+                start_sample + 63,
+                start_sample + 64,
+                start_sample + 100,
+                start_sample + 500,
+                (start_sample + end_sample) / 2,
+                end_sample - 64,
+                end_sample - 63,
+                end_sample - 32,
+                end_sample - 1,
+                end_sample,
+                end_sample + 1,
+                end_sample + 100,
+            ];
+
+            for &t_sample in &test_samples {
+                let mut block = [0.0_f32; 2];
+                graph.render_offline_block(t_sample as u64, &mut block);
+
+                let (exp_l, exp_r) =
+                    legacy_render_midi_sample(key, 100, start_sample, end_sample, t_sample, sr);
+
+                assert_eq!(
+                    block[0].to_bits(),
+                    exp_l.to_bits(),
+                    "f32 bit mismatch for key={key}, sr={sr}, sample={t_sample}: left actual={}, expected={}",
+                    block[0],
+                    exp_l
+                );
+                assert_eq!(
+                    block[1].to_bits(),
+                    exp_r.to_bits(),
+                    "f32 bit mismatch for key={key}, sr={sr}, sample={t_sample}: right actual={}, expected={}",
+                    block[1],
+                    exp_r
+                );
+            }
+        }
+    }
+}
