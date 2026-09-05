@@ -826,6 +826,197 @@ fn phase3_effect_commands_commit_through_the_command_bus() {
     assert_eq!(bus.project().tracks()[0].chain()[0].id(), instance);
 }
 
+#[test]
+fn builtin_effect_parameter_validation_rejects_invalid_values() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(901));
+    bus.apply_batch(
+        Batch::new(
+            "Insert reverb",
+            vec![Command::InsertEffect(float_core::InsertEffect {
+                track: track_id(2),
+                instance,
+                plugin_id: "builtin:float.reverb".to_owned(),
+                at: 0,
+            })],
+        ),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+
+    let before = bus.project().clone();
+    let out_of_range = bus.apply_batch(
+        Batch::new(
+            "Invalid reverb mix",
+            vec![Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: "mix".to_owned(),
+                value: 2.0,
+            })],
+        ),
+        user_context(2, permissive_policy(16)),
+    );
+    assert!(matches!(
+        out_of_range,
+        Err(CommandError::EffectParameterOutOfRange {
+            ref plugin_id,
+            ref param_id,
+            value: 2.0,
+            min: 0.0,
+            max: 1.0,
+        }) if plugin_id.backend == float_core::PluginBackendKind::BuiltIn
+            && plugin_id.id == "float.reverb"
+            && param_id == "mix"
+    ));
+    assert_eq!(bus.project(), &before);
+
+    let unknown = bus.apply_batch(
+        Batch::new(
+            "Unknown reverb parameter",
+            vec![Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: "mid_freq_hz".to_owned(),
+                value: 0.3,
+            })],
+        ),
+        user_context(3, permissive_policy(16)),
+    );
+    assert!(matches!(
+        unknown,
+        Err(CommandError::UnknownEffectParameter {
+            ref plugin_id,
+            ref param_id,
+        }) if plugin_id.backend == float_core::PluginBackendKind::BuiltIn
+            && plugin_id.id == "float.reverb"
+            && param_id == "mid_freq_hz"
+    ));
+    assert_eq!(bus.project(), &before);
+
+    bus.apply_batch(
+        Batch::new(
+            "Valid reverb mix",
+            vec![Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: "mix".to_owned(),
+                value: 0.3,
+            })],
+        ),
+        user_context(4, permissive_policy(16)),
+    )
+    .unwrap();
+    assert_eq!(bus.project().tracks()[0].chain()[0].params()["mix"], 0.3);
+}
+
+#[test]
+fn external_and_unknown_builtin_effect_parameters_keep_accepting_finite_values() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let external_instance = float_core::InstanceId::from_uuid(Uuid::from_u128(902));
+    let unknown_builtin_instance = float_core::InstanceId::from_uuid(Uuid::from_u128(904));
+    bus.apply_batch(
+        Batch::new(
+            "Insert effects without core metadata",
+            vec![
+                Command::InsertEffect(float_core::InsertEffect {
+                    track: track_id(2),
+                    instance: external_instance,
+                    plugin_id: "vst3:com.example.effect".to_owned(),
+                    at: 0,
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track: track_id(2),
+                    instance: unknown_builtin_instance,
+                    plugin_id: "builtin:third-party.effect".to_owned(),
+                    at: 1,
+                }),
+            ],
+        ),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+
+    bus.apply_batch(
+        Batch::new(
+            "Set parameters without core metadata",
+            vec![
+                Command::SetEffectParam(float_core::SetEffectParam {
+                    instance: external_instance,
+                    param_id: "provider-defined-param".to_owned(),
+                    value: 12_345.0,
+                }),
+                Command::SetEffectParam(float_core::SetEffectParam {
+                    instance: unknown_builtin_instance,
+                    param_id: "unknown-built-in-param".to_owned(),
+                    value: -12_345.0,
+                }),
+            ],
+        ),
+        user_context(2, permissive_policy(16)),
+    )
+    .unwrap();
+
+    assert_eq!(
+        bus.project().tracks()[0].chain()[0].params()["provider-defined-param"],
+        12_345.0
+    );
+    assert_eq!(
+        bus.project().tracks()[0].chain()[1].params()["unknown-built-in-param"],
+        -12_345.0
+    );
+}
+
+#[test]
+fn invalid_builtin_effect_parameter_keeps_batch_atomic() {
+    let track = audio_track(2, vec![]);
+    let mut bus = CommandBus::new(project(vec![track]));
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(903));
+    bus.apply_batch(
+        Batch::new(
+            "Insert reverb",
+            vec![Command::InsertEffect(float_core::InsertEffect {
+                track: track_id(2),
+                instance,
+                plugin_id: "builtin:float.reverb".to_owned(),
+                at: 0,
+            })],
+        ),
+        user_context(1, permissive_policy(16)),
+    )
+    .unwrap();
+
+    let before = bus.project().clone();
+    let revision = bus.revision();
+    let history_len = bus.history().len();
+    let history_cursor = bus.history_cursor();
+    let result = bus.apply_batch(
+        Batch::new(
+            "Rename and set invalid parameter",
+            vec![
+                Command::RenameTrack(RenameTrack {
+                    track: track_id(2),
+                    name: "Must not commit".to_owned(),
+                }),
+                Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id: "mix".to_owned(),
+                    value: 2.0,
+                }),
+            ],
+        ),
+        user_context(2, permissive_policy(16)),
+    );
+
+    assert!(matches!(
+        result,
+        Err(CommandError::EffectParameterOutOfRange { .. })
+    ));
+    assert_eq!(bus.project(), &before);
+    assert_eq!(bus.revision(), revision);
+    assert_eq!(bus.history().len(), history_len);
+    assert_eq!(bus.history_cursor(), history_cursor);
+}
+
 /// `stable_slot_id` is the second key `reconnect_automation_lane` falls back to, so two
 /// live effects must never share one. Deriving it from the insert position made a
 /// mid-chain insert collide with the effect it displaced.

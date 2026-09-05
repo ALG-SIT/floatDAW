@@ -75,13 +75,33 @@ TRACK=$(FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" state \
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
   "{\"batch\":{\"label\":\"layout\",\"commands\":[{\"kind\":\"set_track_param\",\"payload\":{\"track\":\"$TRACK\",\"value\":{\"type\":\"volume\",\"value\":-12.3}}}]}}" >/dev/null
 
+# Phase 0086: the device chain rack is a fixed 190px column, so its parameter
+# controls are the easiest place in the app to paint outside the card.
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
+  "{\"batch\":{\"label\":\"layout effects\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"11111111-1111-4111-8111-111111111111\",\"plugin_id\":\"builtin:float.eq\",\"at\":0}},{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"22222222-2222-4222-8222-222222222222\",\"plugin_id\":\"builtin:float.comp\",\"at\":1}}]}}" >/dev/null
+
 floatui open >/dev/null
 OPENED=1
 
+# Select the track and bring the Device Chain tab into view before probing it.
+DEVICE_TAB=$(floatui eval '(() => {
+  const header = document.querySelector(".track-header");
+  if (!header) return "no-track-header";
+  header.click();
+  const tab = Array.from(document.querySelectorAll("button"))
+    .find(b => /device chain|デバイス/i.test(b.textContent || ""));
+  if (!tab) return "no-device-tab";
+  tab.click();
+  return "clicked";
+})()')
+grep -q clicked <<<"$DEVICE_TAB" || fail "could not open the device chain tab: $DEVICE_TAB"
+
 REPORT=$(floatui eval '(() => {
-  const panels = ["track-header", "channel-strip", "ci-panel"];
+  const panels = ["track-header", "channel-strip", "ci-panel", "rack-device"];
   const bad = [];
+  const seen = {};
   for (const cls of panels) {
+    seen[cls] = document.querySelectorAll("." + cls).length;
     for (const box of document.querySelectorAll("." + cls)) {
       const b = box.getBoundingClientRect();
       if (box.scrollWidth > box.clientWidth) {
@@ -101,7 +121,7 @@ REPORT=$(floatui eval '(() => {
       }
     }
   }
-  return { violations: bad.slice(0, 12), count: bad.length };
+  return { violations: bad.slice(0, 12), count: bad.length, seen };
 })()')
 
 echo "$REPORT"
@@ -109,8 +129,12 @@ COUNT=$(sed -n 's/.*"count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<<"
 [[ -n "$COUNT" ]] || fail "layout probe returned no count: $REPORT"
 [[ "$COUNT" == 0 ]] || fail "$COUNT element(s) paint outside their panel (see report above)"
 
+# A probe that matched nothing would pass vacuously.
+RACKS=$(sed -n 's/.*"rack-device"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' <<<"$REPORT" | head -n 1)
+[[ -n "$RACKS" && "$RACKS" != 0 ]] || fail "the device chain rendered no .rack-device cards, so the probe proved nothing"
+
 SNAPSHOT=$(floatui snapshot)
 ERRORS=$(sed -n 's/.*"errors"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' <<<"$SNAPSHOT" | head -n 1)
 [[ -z "${ERRORS// /}" ]] || fail "snapshot reported UI errors: $ERRORS"
 
-echo "ui layout check passed: no element paints outside track-header / channel-strip / ci-panel"
+echo "ui layout check passed: no element paints outside track-header / channel-strip / ci-panel / rack-device"

@@ -1331,6 +1331,7 @@ dependencies = [
 name = "float-core"
 version = "0.1.0"
 dependencies = [
+ "float-dsp",
  "proptest",
  "schemars 1.2.1",
  "serde",

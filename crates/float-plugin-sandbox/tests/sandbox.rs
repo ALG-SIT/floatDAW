@@ -163,6 +163,54 @@ fn sigkill_child_falls_back_without_blocking_host() {
     assert_eq!(chain.poll_health(), PluginHealth::Crashed);
 }
 
+/// A child whose supervisor died must stop by itself.
+///
+/// The child's only exit signal used to be `health`, which the supervisor clears
+/// on a clean shutdown. A crashed or killed supervisor never clears it, so the
+/// child was reparented to init and spun a core forever: a single session left
+/// fourteen of them behind, the oldest an hour old at 83% CPU each.
+#[test]
+fn an_orphaned_child_exits_on_its_own() {
+    let (pid, transport) = float_plugin_sandbox::spawn_orphaned_child_for_test(
+        host_binary(),
+        "builtin-test:dev.floatdaw.sandbox-gain",
+    )
+    .unwrap();
+    let alive = || {
+        std::process::Command::new("/bin/ps")
+            .arg("-p")
+            .arg(pid.to_string())
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    };
+    // Proof that it really ran: a child that cannot open the transport exits
+    // before printing anything, and the test would pass without proving a thing.
+    let ready = std::path::PathBuf::from(format!("{}.ready", transport.display()));
+    assert_eq!(
+        std::fs::read_to_string(&ready).unwrap_or_default().trim(),
+        "ready",
+        "the orphan never reached its block loop"
+    );
+
+    let started = std::time::Instant::now();
+    while alive() && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let still_alive = alive();
+    let _ = std::fs::remove_file(&transport);
+    let _ = std::fs::remove_file(&ready);
+    if still_alive {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status();
+    }
+    assert!(
+        !still_alive,
+        "an orphaned sandbox child must exit once it is reparented"
+    );
+}
+
 #[test]
 fn heartbeat_deadline_detects_hung_child_as_crashed() {
     let chain =

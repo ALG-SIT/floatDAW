@@ -249,6 +249,7 @@ describe("VST3 parameter editor helpers", () => {
         unit: "dB",
         minimum: -12,
         maximum: 12,
+        default_value: 0,
         description: "gain",
       },
       {
@@ -257,6 +258,7 @@ describe("VST3 parameter editor helpers", () => {
         unit: "",
         minimum: 0,
         maximum: 1,
+        default_value: 0,
         description: "",
       },
     ];
@@ -267,6 +269,24 @@ describe("VST3 parameter editor helpers", () => {
     expect(parameters[0].paramId).toBe("vst3:0");
     expect(parameters[0].value).toBe(0.25);
     expect(parameters[0].metadata.name).toBe("Gain");
+  });
+
+  it("shows an unset parameter at the engine default, not at the range floor", () => {
+    const metadata: ParameterMetadata[] = [
+      {
+        id: `${effect.id}:vst3:9`,
+        name: "Mix",
+        unit: "normalized",
+        minimum: 0,
+        maximum: 1,
+        default_value: 0.35,
+        description: "mix",
+      },
+    ];
+
+    const unset = metadataForEffect(effect, metadata).find((item) => item.paramId === "vst3:9");
+
+    expect(unset?.value).toBe(0.35);
   });
 
   it("creates set_effect_param batches for the existing Core command", () => {

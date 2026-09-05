@@ -309,6 +309,24 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Returns this processor's static parameter catalog.
+    ///
+    /// Exposes the built-in display-domain ranges and defaults for parameter metadata.
+    pub fn parameters(&self) -> &'static [ParameterMetadata] {
+        match self {
+            Self::Eq(_) => EQ_PARAMETERS,
+            Self::Compressor(_) => COMPRESSOR_PARAMETERS,
+            Self::Synth(_) => SYNTH_PARAMETERS,
+            Self::StereoDelay(_) => DELAY_PARAMETERS,
+            Self::Reverb(_) => REVERB_PARAMETERS,
+            Self::Limiter(_) => LIMITER_PARAMETERS,
+            Self::Saturator(_) => SATURATOR_PARAMETERS,
+            Self::Chorus(_) => CHORUS_PARAMETERS,
+            Self::NoiseGate(_) => GATE_PARAMETERS,
+            Self::Delay(_) => &[],
+        }
+    }
+
     /// Returns whether this processor de-zippers the parameter inside its DSP path.
     pub fn parameter_is_smoothed(&self, id: &str) -> bool {
         matches!(

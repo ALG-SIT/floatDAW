@@ -7,18 +7,20 @@ use std::thread;
 use std::time::Instant;
 
 use float_core::{
-    Actor, AddAutomationPoint, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
-    ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, CurveShape,
-    Db, DurationValue, EffectInstance, Fade, FadeCurve, InsertEffect, InstanceId, LoadPluginPreset,
-    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent, MidiEventKind, MixerState,
-    Note, Pan, PermissionLevel, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta,
-    SampleTime, SendRoute, SetAutomationCurve, SetCrossfade, SetEffectParam, SetLoopRegion,
+    Actor, AddAutomationPoint, AddClip, ApplyContext, AudioClipContent, Batch, BeatTick, Clip,
+    ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandError,
+    CommandKind, CommandPolicy, CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve,
+    InsertEffect, InstanceId, LoadPluginPreset, MediaAsset, MediaId, MediaStorageMode,
+    MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PermissionLevel,
+    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
+    SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam, SetLoopRegion,
     SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
     TrackParam,
 };
 use float_engine::{
-    AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, GraphCompiler, NullBackend,
-    PlaybackMedia, RtEvent, RtPluginParameter, RtTrackParameter, StreamRequest, WorkerPoolConfig,
+    AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, EngineServiceError,
+    GraphCompileError, GraphCompiler, NullBackend, PlaybackMedia, RtEvent, RtPluginParameter,
+    RtTrackParameter, StreamRequest, WorkerPoolConfig,
 };
 use float_media::MediaBuffer;
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend as _, PluginId as RuntimePluginId};
@@ -831,6 +833,386 @@ fn effect_parameter_commits_are_declicked_without_graph_swaps() {
     service.shutdown().unwrap();
 }
 
+/// Bypass is graph-shape invariant, so `SetEffectEnabled` must not swap the graph.
+///
+/// Recompiling on every toggle threw away the processor and with it the reverb tail
+/// and every detector state (phase 0086, audit finding 5).
+#[test]
+fn effect_bypass_toggles_without_swapping_the_graph() {
+    let media = media_id(47_300);
+    let source = vec![0.25_f32; 64 * 200];
+    let track = audio_track(
+        47_300,
+        vec![audio_clip(47_300, media, 0, 0, source.len() as i64)],
+        TrackMixState::default(),
+    );
+    let instance = InstanceId::from_uuid(Uuid::from_u128(47_301));
+    let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+    bus.apply_batch(
+        Batch::new(
+            "insert reverb",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: track_id(47_300),
+                    instance,
+                    plugin_id: "builtin:float.reverb".to_owned(),
+                    at: 0,
+                }),
+                Command::SetEffectParam(SetEffectParam {
+                    instance,
+                    param_id: "mix".to_owned(),
+                    value: 1.0,
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+        ),
+    )
+    .unwrap();
+    let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+    service.transport().play();
+    let mut rt = service.take_rt_processor().unwrap();
+    let mut output = [0.0_f32; 128];
+    for _ in 0..8 {
+        rt.process(&mut output);
+    }
+    let wet = output[127];
+    assert!(
+        (wet - 0.25).abs() > 1e-4,
+        "a fully wet reverb must not pass the dry signal through unchanged, got {wet}"
+    );
+
+    let toggle = |service: &mut EngineService, enabled: bool, at: i64| {
+        service
+            .apply_batch(
+                Batch::new(
+                    if enabled {
+                        "enable reverb"
+                    } else {
+                        "bypass reverb"
+                    },
+                    vec![Command::SetEffectEnabled(SetEffectEnabled {
+                        instance,
+                        enabled,
+                    })],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(at),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+                ),
+            )
+            .unwrap();
+    };
+
+    toggle(&mut service, false, 2);
+    for _ in 0..40 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[127] - 0.25).abs() < 1e-4,
+        "a bypassed effect must pass the dry signal through, got {}",
+        output[127]
+    );
+    assert_eq!(service.runtime_metrics().graph_swaps, 0);
+
+    toggle(&mut service, true, 3);
+    for _ in 0..40 {
+        rt.process(&mut output);
+    }
+    assert!(
+        (output[127] - 0.25).abs() > 1e-4,
+        "re-enabling must put the effect back in the signal path, got {}",
+        output[127]
+    );
+    assert_eq!(service.runtime_metrics().graph_swaps, 0);
+    drop(rt);
+    service.shutdown().unwrap();
+}
+
+/// A structural rebuild must not reset the DSP memory of effects that survive it.
+///
+/// Compiling a new graph used to build brand new processors, so inserting an effect
+/// while a reverb was ringing cut the tail dead (phase 0086, audit finding 3).
+/// The tail is compared against an identical run that makes no edit, because the
+/// graph swap also triggers the master de-click crossfade and the tail decays on
+/// its own; only a control run separates those from a reset processor.
+#[test]
+fn structural_rebuild_preserves_existing_effect_tails() {
+    fn tail_rms_after(edit: bool) -> f32 {
+        let media = media_id(47_400);
+        let mut source = vec![0.0_f32; 64 * 400];
+        for sample in source.iter_mut().take(256) {
+            *sample = 0.5;
+        }
+        let track = audio_track(
+            47_400,
+            vec![audio_clip(47_400, media, 0, 0, source.len() as i64)],
+            TrackMixState::default(),
+        );
+        let reverb = InstanceId::from_uuid(Uuid::from_u128(47_401));
+        let mut bus = CommandBus::new(build_project(vec![track], &[media]));
+        bus.apply_batch(
+            Batch::new(
+                "insert reverb",
+                vec![
+                    Command::InsertEffect(InsertEffect {
+                        track: track_id(47_400),
+                        instance: reverb,
+                        plugin_id: "builtin:float.reverb".to_owned(),
+                        at: 0,
+                    }),
+                    Command::SetEffectParam(SetEffectParam {
+                        instance: reverb,
+                        param_id: "mix".to_owned(),
+                        value: 1.0,
+                    }),
+                ],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+        let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut output = [0.0_f32; 128];
+
+        // Run past the burst so only the reverb tail is left in the output.
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        if edit {
+            service
+                .apply_batch(
+                    Batch::new(
+                        "insert eq after the reverb",
+                        vec![Command::InsertEffect(InsertEffect {
+                            track: track_id(47_400),
+                            instance: InstanceId::from_uuid(Uuid::from_u128(47_402)),
+                            plugin_id: "builtin:float.eq".to_owned(),
+                            at: 1,
+                        })],
+                    ),
+                    ApplyContext::execute(
+                        Actor::User,
+                        Timestamp::new(2),
+                        CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+                    ),
+                )
+                .unwrap();
+            assert!(
+                service.runtime_metrics().graph_swaps >= 1,
+                "inserting an effect must publish a new graph, otherwise this proves nothing"
+            );
+        }
+        // Let the master de-click crossfade finish before measuring.
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        let rms = (output.iter().map(|s| s * s).sum::<f32>() / output.len() as f32).sqrt();
+        drop(rt);
+        service.shutdown().unwrap();
+        rms
+    }
+
+    let control = tail_rms_after(false);
+    let edited = tail_rms_after(true);
+    assert!(
+        control > 1e-4,
+        "the test needs an audible tail to protect, got {control}"
+    );
+    assert!(
+        edited > control * 0.8,
+        "the reverb tail collapsed across the rebuild: control {control}, edited {edited}"
+    );
+}
+
+/// A batch the engine rejects must not be audible.
+///
+/// `EngineService::apply_batch` compiles the draft graph before `commit_draft`
+/// runs the execute-mode permission check, and that compile adopts the live
+/// built-in processors. A mixed batch — one structural command plus one
+/// parameter change — therefore wrote the uncommitted parameter straight into
+/// the effect the callback was rendering, and neither a refused confirmation nor
+/// a failed compile took it back (phase 0086 pre-commit review).
+#[test]
+fn a_rejected_batch_does_not_reach_the_live_effect() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Attempt {
+        None,
+        Unconfirmed,
+        Uncompilable,
+    }
+
+    fn tail_after(attempt: Attempt) -> Vec<f32> {
+        let media = media_id(47_500);
+        // Registered in the project but deliberately absent from the playable
+        // media, so a clip that uses it fails to compile.
+        let unplayable = media_id(47_503);
+        let mut source = vec![0.0_f32; 64 * 400];
+        for sample in source.iter_mut().take(256) {
+            *sample = 0.5;
+        }
+        let track = audio_track(
+            47_500,
+            vec![audio_clip(47_500, media, 0, 0, source.len() as i64)],
+            TrackMixState::default(),
+        );
+        let reverb = InstanceId::from_uuid(Uuid::from_u128(47_501));
+        let mut bus = CommandBus::new(build_project(vec![track], &[media, unplayable]));
+        bus.apply_batch(
+            Batch::new(
+                "insert reverb",
+                vec![
+                    Command::InsertEffect(InsertEffect {
+                        track: track_id(47_500),
+                        instance: reverb,
+                        plugin_id: "builtin:float.reverb".to_owned(),
+                        at: 0,
+                    }),
+                    Command::SetEffectParam(SetEffectParam {
+                        instance: reverb,
+                        param_id: "mix".to_owned(),
+                        value: 1.0,
+                    }),
+                ],
+            ),
+            ApplyContext::execute(
+                Actor::User,
+                Timestamp::new(1),
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 4),
+            ),
+        )
+        .unwrap();
+        let mut service = EngineService::new(bus, media_map(&[(media, 1, &source)]), 64).unwrap();
+        service.transport().play();
+        let mut rt = service.take_rt_processor().unwrap();
+        let mut output = [0.0_f32; 128];
+
+        // Run past the burst so only the reverb tail is left in the output.
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        if attempt != Attempt::None {
+            // Both batches dry the reverb out, and both must be rejected: the
+            // first for want of confirmation, the second because its clip has no
+            // playable media.
+            let structural = match attempt {
+                Attempt::Uncompilable => Command::AddClip(AddClip {
+                    track: track_id(47_500),
+                    clip: clip_id(47_504),
+                    placement: ClipPlacement::Absolute {
+                        start: SampleTime::new(0).unwrap(),
+                    },
+                    extent: ClipExtent::samples(4_096).unwrap(),
+                    content: ClipContent::Audio(
+                        AudioClipContent::new(
+                            unplayable,
+                            SampleTime::new(0).unwrap(),
+                            4_096,
+                            StretchMode::None,
+                        )
+                        .unwrap(),
+                    ),
+                }),
+                _ => Command::InsertEffect(InsertEffect {
+                    track: track_id(47_500),
+                    instance: InstanceId::from_uuid(Uuid::from_u128(47_502)),
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    at: 1,
+                }),
+            };
+            let confirmation_required = match attempt {
+                Attempt::Unconfirmed => vec![CommandKind::InsertEffect],
+                _ => Vec::new(),
+            };
+            let revision = service.snapshot().revision();
+            let error = service
+                .apply_batch(
+                    Batch::new(
+                        "dry out the reverb and edit the track",
+                        vec![
+                            Command::SetEffectParam(SetEffectParam {
+                                instance: reverb,
+                                param_id: "mix".to_owned(),
+                                value: 0.0,
+                            }),
+                            structural,
+                        ],
+                    ),
+                    ApplyContext::execute(
+                        Actor::User,
+                        Timestamp::new(2),
+                        CommandPolicy::new(
+                            PermissionLevel::ExecuteSafe,
+                            true,
+                            true,
+                            confirmation_required,
+                            4,
+                        ),
+                    ),
+                )
+                .unwrap_err();
+            match attempt {
+                Attempt::Unconfirmed => assert!(
+                    matches!(
+                        error,
+                        EngineServiceError::Command(CommandError::ConfirmationRequired { .. })
+                    ),
+                    "the batch must be refused for want of confirmation, got {error:?}"
+                ),
+                _ => assert!(
+                    matches!(
+                        error,
+                        EngineServiceError::Graph(GraphCompileError::MissingMedia(_))
+                    ),
+                    "the batch must fail to compile, got {error:?}"
+                ),
+            }
+            assert_eq!(
+                service.snapshot().revision(),
+                revision,
+                "a rejected batch must not commit"
+            );
+            assert_eq!(
+                service.runtime_metrics().graph_swaps,
+                0,
+                "a rejected batch must not publish a graph"
+            );
+        }
+        for _ in 0..40 {
+            rt.process(&mut output);
+        }
+        drop(rt);
+        service.shutdown().unwrap();
+        output.to_vec()
+    }
+
+    let control = tail_after(Attempt::None);
+    let energy = (control.iter().map(|s| s * s).sum::<f32>() / control.len() as f32).sqrt();
+    assert!(
+        energy > 1e-4,
+        "the test needs an audible tail to observe, got {energy}"
+    );
+    assert_eq!(
+        tail_after(Attempt::Unconfirmed),
+        control,
+        "the unconfirmed parameter reached the live processor"
+    );
+    assert_eq!(
+        tail_after(Attempt::Uncompilable),
+        control,
+        "the uncompilable batch's parameter reached the live processor"
+    );
+}
+
 #[test]
 fn effect_insertion_during_playback_preserves_output_continuity() {
     let media = media_id(47_200);
@@ -1176,6 +1558,190 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
     let (rt, service) = render_sandbox(service, 0, 2, 128);
     assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+/// One rejected parameter must not remove the whole effect from the graph.
+///
+/// A project written before a parameter was renamed, or restored from older
+/// schema, used to lose the entire effect on the next compile (phase 0086).
+#[test]
+fn a_rejected_parameter_keeps_the_effect_in_the_graph() {
+    let media = media_id(47_500);
+    let source = vec![0.25_f32; 512];
+    let instance = InstanceId::from_uuid(Uuid::from_u128(47_501));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.comp".to_owned(),
+        },
+        "comp-slot",
+        0,
+    );
+    effect.set_param("makeup_gain_db".to_owned(), 6.0);
+    // Not in the compressor's catalog; the graph must ignore it, not drop the effect.
+    effect.set_param("not_a_compressor_parameter".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(47_500),
+        TrackKind::Audio,
+        "Legacy parameter",
+        vec![audio_clip(47_500, media, 0, 0, source.len() as i64)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let graph = GraphCompiler::new()
+        .compile(
+            &build_project(vec![track], &[media]),
+            &media_map(&[(media, 1, &source)]),
+            0,
+        )
+        .unwrap();
+    assert!(
+        graph
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_parameter_invalid"),
+        "the rejected parameter must still be reported"
+    );
+    assert!(
+        graph
+            .plugin_health()
+            .iter()
+            .all(|health| health.instance_id != instance),
+        "a rejected parameter is not a plug-in health problem"
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(
+            vec![Track::from_parts(
+                track_id(47_500),
+                TrackKind::Audio,
+                "Legacy parameter",
+                vec![audio_clip(47_500, media, 0, 0, source.len() as i64)],
+                vec![{
+                    let mut effect = EffectInstance::new(
+                        instance,
+                        PluginId {
+                            backend: PluginBackendKind::BuiltIn,
+                            id: "float.comp".to_owned(),
+                        },
+                        "comp-slot",
+                        0,
+                    );
+                    effect.set_param("makeup_gain_db".to_owned(), 6.0);
+                    effect.set_param("not_a_compressor_parameter".to_owned(), 1.0);
+                    effect
+                }],
+                Vec::new(),
+                TrackMixState::default(),
+            )],
+            &[media],
+        )),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 128).unwrap();
+    assert!(
+        rendered.samples.iter().any(|sample| *sample > 0.25),
+        "the compressor's valid makeup gain must still be applied"
+    );
+    service.shutdown().unwrap();
+}
+
+/// Pins what mute means for a sandboxed backend: silence at the mix point, and
+/// audio that is still on the timeline when the track comes back.
+///
+/// This locks the contract; it is not a regression test for the asymmetry that
+/// phase 0086 removed from `render_sandbox_input_sample`. The only sandbox
+/// plug-in available here is a stateless gain, and its output is byte-identical
+/// with and without that early return, so no test using it can tell the two
+/// apart. Demonstrating the difference needs a stateful sandboxed plug-in.
+///
+/// Mute is toggled through `preview_track_param` on purpose: the committed command
+/// path also raises the parameter revision, and the resulting master de-click
+/// crossfade would hide exactly the samples this test measures.
+#[test]
+fn muted_sandbox_track_keeps_its_chain_on_the_timeline() {
+    let _guard = sandbox_child_test_guard();
+    const BLOCK: usize = 128;
+    let media = media_id(7_040);
+    // A ramp makes every rendered sample identify its own timeline position.
+    let source: Vec<f32> = (0..BLOCK * 20).map(|index| index as f32 / 4096.0).collect();
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_041));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+        },
+        "sandbox-vst3-gain",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(7_040),
+        TrackKind::Audio,
+        "Muted sandbox track",
+        vec![audio_clip(7_040, media, 0, 0, source.len() as i64)],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[media])),
+        media_map(&[(media, 1, &source)]),
+        64,
+    )
+    .unwrap();
+    let track = track_id(7_040);
+    let transport = service.transport();
+    transport.seek(0);
+    transport.play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(
+            StreamRequest::stereo(SAMPLE_RATE, BLOCK as u32),
+            rt.into_callback(),
+        )
+        .unwrap();
+    let mut block = vec![0.0_f32; BLOCK * 2];
+    macro_rules! render_block {
+        () => {{
+            stream.process_block(&mut block).unwrap();
+            // A real backend leaves one callback period for the sandbox child to
+            // publish the preceding fixed-latency block.
+            thread::sleep(std::time::Duration::from_millis(20));
+        }};
+    }
+
+    // Fill the child's fixed-latency pipeline while the track is audible.
+    for _ in 0..6 {
+        render_block!();
+    }
+    assert!(service.preview_track_param(track, &TrackParam::Mute(true)));
+    for _ in 0..4 {
+        render_block!();
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "a muted track must be silent at the mix point"
+        );
+    }
+    assert!(service.preview_track_param(track, &TrackParam::Mute(false)));
+    render_block!();
+
+    // Eleven blocks have been rendered and the sandbox transport latency is one of
+    // them, so the block that just came out is the source one block behind.
+    let expected = &source[9 * BLOCK..10 * BLOCK];
+    for (index, expected) in expected.iter().enumerate() {
+        assert!(
+            (block[index * 2] - expected).abs() < 1e-6,
+            "unmuting must resume with current audio: frame {index} was {}, expected {expected}",
+            block[index * 2]
+        );
+    }
+    drop(stream);
     service.shutdown().unwrap();
 }
 

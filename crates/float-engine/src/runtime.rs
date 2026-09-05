@@ -14,7 +14,7 @@ use crate::{
     GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot, PluginHealthSnapshot,
     RtCallback, TransportControl, WorkerPoolConfig,
 };
-use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
+use float_core::{BeatTick, InstanceId, Project, SampleTime, TrackId};
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -132,6 +132,10 @@ impl GraphRuntime {
 
     fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
         self.current.get().update_effect_parameters(updates)
+    }
+
+    fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        self.current.get().set_effect_enabled(updates)
     }
 
     fn collect(&mut self) {
@@ -361,6 +365,27 @@ impl PlaybackRuntime {
     /// Updates only parameters explicitly named by one committed effect edit batch.
     pub fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
         self.graph.update_effect_parameters(updates)
+    }
+
+    /// Returns the live graph's built-in processors so the next compile can adopt them.
+    ///
+    /// `live_project` is the committed project the live graph was compiled from.
+    pub fn builtin_processor_pool(
+        &self,
+        live_project: &Project,
+    ) -> crate::graph::BuiltinProcessorPool {
+        self.graph
+            .current
+            .get()
+            .builtin_processor_pool(live_project)
+    }
+
+    /// Toggles effect bypass in the live graph without a rebuild or a graph swap.
+    ///
+    /// Returns false when the live graph cannot bypass one of the targets, so the
+    /// caller must recompile instead.
+    pub fn set_effect_enabled(&self, updates: &[(InstanceId, bool)]) -> bool {
+        self.graph.set_effect_enabled(updates)
     }
 
     /// Updates one live track target without publishing a graph.

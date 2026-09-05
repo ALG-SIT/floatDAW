@@ -419,6 +419,7 @@ export function metadataForEffect(
         unit: "plain",
         minimum: Math.min(0, value),
         maximum: Math.max(1, value),
+        default_value: value,
         description: "",
       });
     }
@@ -426,7 +427,9 @@ export function metadataForEffect(
   return Array.from(byParam.entries()).map(([paramId, item]) => ({
     paramId,
     metadata: item,
-    value: effect.params[paramId] ?? item.minimum,
+    // A project stores only the parameters that were actually changed, so an
+    // unset one must read as the engine's default and not as the range floor.
+    value: effect.params[paramId] ?? item.default_value,
   }));
 }
 
