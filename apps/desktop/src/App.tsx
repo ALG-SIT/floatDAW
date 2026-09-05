@@ -1,4 +1,6 @@
 import GainReductionMeter from "./components/GainReductionMeter";
+import EffectParamSlider from "./components/EffectParamSlider";
+import { startAsyncPoll } from "./asyncPoll";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -1964,28 +1966,30 @@ export default function App() {
   }, [refreshExpensiveMetadata, ui.project]);
 
   useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      const [levels, master, gainReduction, spectrum] = await Promise.all([
-        invoke<TrackMeterLevel[]>("query_track_meters").catch(() => null),
-        invoke<MasterMeterView>("query_master_meter").catch(() => null),
-        invoke<GainReductionView[]>("query_gain_reduction_meters").catch(() => null),
-        invoke<MasterSpectrumView>("query_master_spectrum").catch(() => null),
-      ]);
-      if (!active) return;
-      const update: Partial<import("./meteringStore").MeteringData> = {};
-      if (levels) update.tracks = Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]));
-      if (master) update.master = master;
-      if (gainReduction) update.gainReduction = Object.fromEntries(gainReduction.map((gr) => [gr.instance_id, gr.gain_reduction_db]));
-      if (spectrum) update.spectrum = spectrum;
-      updateMetering(update);
-    };
-    void poll();
-    if (!(ui.transport?.playing ?? false)) {
-      return () => { active = false; };
-    }
-    const timer = window.setInterval(() => void poll(), 100);
-    return () => { active = false; window.clearInterval(timer); };
+    const handle = startAsyncPoll(
+      async () => {
+        const [levels, master, gainReduction, spectrum] = await Promise.all([
+          invoke<TrackMeterLevel[]>("query_track_meters").catch(() => null),
+          invoke<MasterMeterView>("query_master_meter").catch(() => null),
+          invoke<GainReductionView[]>("query_gain_reduction_meters").catch(() => null),
+          invoke<MasterSpectrumView>("query_master_spectrum").catch(() => null),
+        ]);
+        return { levels, master, gainReduction, spectrum };
+      },
+      {
+        intervalMs: 100,
+        enabled: ui.transport?.playing ?? false,
+        onSuccess: ({ levels, master, gainReduction, spectrum }) => {
+          const update: Partial<import("./meteringStore").MeteringData> = {};
+          if (levels) update.tracks = Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]));
+          if (master) update.master = master;
+          if (gainReduction) update.gainReduction = Object.fromEntries(gainReduction.map((gr) => [gr.instance_id, gr.gain_reduction_db]));
+          if (spectrum) update.spectrum = spectrum;
+          updateMetering(update);
+        },
+      }
+    );
+    return () => handle.stop();
   }, [ui.transport?.playing]);
 
   useEffect(() => {
@@ -2456,8 +2460,8 @@ export default function App() {
     effect: TrackDetail["effects"][number],
     paramId: string,
     value: number,
-  ) => {
-    void applyBatch(makeSetEffectParamCommand(effect, paramId, value));
+  ): Promise<boolean> => {
+    return applyBatch(makeSetEffectParamCommand(effect, paramId, value));
   };
 
   if (!ui.project) {
@@ -3380,17 +3384,16 @@ export default function App() {
                       ) : (
                         <div className="effect-param-grid">
                           {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (
-                            <label key={paramId}>
-                              {metadata.name}
-                              <input
-                                type="range"
-                                min={metadata.minimum}
-                                max={metadata.maximum}
-                                step="0.01"
-                                defaultValue={value}
-                                onPointerUp={event => commitEffectParam(effect, paramId, Number(event.currentTarget.value))}
-                              />
-                            </label>
+                            <EffectParamSlider
+                              key={paramId}
+                              name={metadata.name}
+                              paramId={paramId}
+                              minimum={metadata.minimum}
+                              maximum={metadata.maximum}
+                              step="0.01"
+                              value={value}
+                              onCommit={(id, val) => commitEffectParam(effect, id, val)}
+                            />
                           ))}
                         </div>
                       )}

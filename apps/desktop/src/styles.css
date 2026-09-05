@@ -911,6 +911,33 @@ p {
   gap: 10px;
 }
 
+.real-device-chain .rack-device {
+  flex: 0 0 190px;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+
+.rack-device .effect-param-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.rack-device .effect-param-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.rack-device .effect-param-grid input[type="range"] {
+  width: 100%;
+  min-width: 0;
+}
+
 .synth-editor {
   display: grid;
   gap: 12px;
