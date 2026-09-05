@@ -42,6 +42,14 @@ export default function EffectParamSlider({
   const [localValue, setLocalValue] = useState(value);
   const [committing, setCommitting] = useState(false);
   const lastCommittedRef = useRef(value);
+  // 権威的な外部prop更新の世代カウンタ
+  const propGenRef = useRef(0);
+  const prevPropValueRef = useRef(value);
+
+  if (prevPropValueRef.current !== value) {
+    prevPropValueRef.current = value;
+    propGenRef.current += 1;
+  }
 
   // Synchronize with external prop updates (e.g. Undo/Redo or project changes)
   useEffect(() => {
@@ -60,21 +68,28 @@ export default function EffectParamSlider({
       return;
     }
 
+    const commitGen = propGenRef.current;
     setCommitting(true);
     setLocalValue(nextValue);
 
     try {
       const result = await onCommit(paramId, nextValue);
       if (result !== false) {
-        // Successful commit: update internal committed anchor
-        lastCommittedRef.current = nextValue;
+        // コミット中に外部prop更新が発生していなければ確定アンカーを更新
+        if (propGenRef.current === commitGen) {
+          lastCommittedRef.current = nextValue;
+        }
       } else {
-        // Command rejected by engine: revert to previous committed value
-        setLocalValue(lastCommittedRef.current);
+        // エンジン拒否時: コミット中に外部更新が挟まっていなければ以前の確定値へ戻す
+        if (propGenRef.current === commitGen) {
+          setLocalValue(lastCommittedRef.current);
+        }
       }
     } catch {
-      // Synchronous throw or async reject: revert to previous committed value
-      setLocalValue(lastCommittedRef.current);
+      // 同期例外/非同期reject時: コミット中に外部更新が挟まっていなければ以前の確定値へ戻す
+      if (propGenRef.current === commitGen) {
+        setLocalValue(lastCommittedRef.current);
+      }
     } finally {
       setCommitting(false);
     }

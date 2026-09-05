@@ -59,6 +59,12 @@ describe("EffectParamSlider", () => {
     expect(onCommit).toHaveBeenCalledWith("freq", 5000);
     expect(input.value).toBe("5000");
     expect(input.disabled).toBe(false);
+
+    // Re-operating with the newly committed value is suppressed
+    await act(async () => {
+      input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
   });
 
   it("reverts local display value when onCommit returns false (command rejected)", async () => {
@@ -370,5 +376,125 @@ describe("EffectParamSlider", () => {
       input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
     });
     expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("does not overwrite external prop updates when an in-flight commit resolves successfully", async () => {
+    let resolveCommit!: (val: boolean) => void;
+    const pendingCommit = new Promise<boolean>((resolve) => {
+      resolveCommit = resolve;
+    });
+    const onCommit = vi.fn().mockReturnValue(pendingCommit);
+
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Frequency"
+          paramId="freq"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={1000}
+          onCommit={onCommit}
+        />
+      );
+    });
+
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+    expect(input.value).toBe("1000");
+
+    // 1. User commits 5000 (in flight)
+    await act(async () => {
+      setNativeInputValue(input, "5000");
+      input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenLastCalledWith("freq", 5000);
+
+    // 2. While in flight, an external authoritative update changes value to 3000
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Frequency"
+          paramId="freq"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={3000}
+          onCommit={onCommit}
+        />
+      );
+    });
+    expect(input.value).toBe("3000");
+
+    // 3. The in-flight commit for 5000 now resolves successfully
+    await act(async () => {
+      resolveCommit(true);
+    });
+
+    // 4. Input should reflect the authoritative external value 3000
+    // and if the user drags to 5000 again, it MUST NOT be silently dropped!
+    await act(async () => {
+      setNativeInputValue(input, "5000");
+      input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    expect(onCommit).toHaveBeenLastCalledWith("freq", 5000);
+  });
+
+  it("does not overwrite external prop updates when an in-flight commit is rejected", async () => {
+    let resolveCommit!: (val: boolean) => void;
+    const pendingCommit = new Promise<boolean>((resolve) => {
+      resolveCommit = resolve;
+    });
+    const onCommit = vi.fn().mockReturnValue(pendingCommit);
+
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Frequency"
+          paramId="freq"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={1000}
+          onCommit={onCommit}
+        />
+      );
+    });
+
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+    expect(input.value).toBe("1000");
+
+    // 1. User commits 5000 (in flight)
+    await act(async () => {
+      setNativeInputValue(input, "5000");
+      input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+
+    // 2. While in flight, external update changes value to 3000
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Frequency"
+          paramId="freq"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={3000}
+          onCommit={onCommit}
+        />
+      );
+    });
+    expect(input.value).toBe("3000");
+
+    // 3. The in-flight commit for 5000 is rejected by engine
+    await act(async () => {
+      resolveCommit(false);
+    });
+
+    // 4. Input should retain the authoritative external value 3000 and not revert to 1000
+    expect(input.value).toBe("3000");
   });
 });

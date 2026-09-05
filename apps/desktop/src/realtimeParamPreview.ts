@@ -67,13 +67,16 @@ export function createTrailingPreview<T>(
           clearTimeout(timer);
           timer = null;
         }
-        while (inFlight !== null) {
-          await inFlight;
-        }
-        if (pending !== null) {
-          const next = pending.value;
-          pending = null;
-          await dispatch(next);
+        // Input can arrive while the trailing request is awaiting its reply.
+        // Keep draining until both the active request and latest value settle.
+        while (inFlight !== null || pending !== null) {
+          if (inFlight !== null) {
+            await inFlight;
+          } else if (pending !== null) {
+            const next = pending.value;
+            pending = null;
+            await dispatch(next);
+          }
         }
       } finally {
         isFlushing = false;

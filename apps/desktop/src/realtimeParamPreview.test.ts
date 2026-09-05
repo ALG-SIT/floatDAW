@@ -243,3 +243,25 @@ describe("RealtimeParamPreview", () => {
     expect(sent).toEqual([1, 0, 20]);
   });
 });
+
+
+describe("preview flush under continued input", () => {
+  it("flushes the latest value arriving while the trailing request is pending", async () => {
+    vi.useFakeTimers();
+    let releaseTrailing!: () => void;
+    const order: (number | string)[] = [];
+    const preview = new RealtimeParamPreview<number>(async value => {
+      order.push(value);
+      if (value === 2) await new Promise<void>(resolve => { releaseTrailing = resolve; });
+    });
+    preview.push(1);
+    await vi.advanceTimersByTimeAsync(0);
+    preview.push(2);
+    const commit = preview.commit(async () => { order.push("commit"); });
+    await vi.advanceTimersByTimeAsync(0);
+    preview.push(3);
+    releaseTrailing();
+    await commit;
+    expect(order).toEqual([1, 2, 3, "commit"]);
+  });
+});
