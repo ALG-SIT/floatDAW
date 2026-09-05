@@ -2729,6 +2729,7 @@ struct CompiledMidiNote {
     end_sample: i64,
     key: u8,
     velocity: u8,
+    frequency_hz: f64,
     muted: std::sync::atomic::AtomicBool,
 }
 
@@ -2753,6 +2754,7 @@ impl Clone for CompiledMidiNote {
             end_sample: self.end_sample,
             key: self.key,
             velocity: self.velocity,
+            frequency_hz: self.frequency_hz,
             muted: std::sync::atomic::AtomicBool::new(self.muted.load(Ordering::Acquire)),
         }
     }
@@ -2788,7 +2790,7 @@ impl CompiledMidiNote {
         }
         let relative = timeline_sample.saturating_sub(self.start_sample);
         let duration = self.end_sample.saturating_sub(self.start_sample).max(1);
-        let frequency = 440.0_f64 * 2.0_f64.powf((f64::from(self.key) - 69.0) / 12.0);
+        let frequency = self.frequency_hz;
         let phase = std::f64::consts::TAU * frequency * (relative as f64 / f64::from(sample_rate));
         let attack = (relative as f32 / 64.0).clamp(0.0, 1.0);
         let release = ((duration - relative) as f32 / 64.0).clamp(0.0, 1.0);
@@ -2959,6 +2961,7 @@ fn compile_midi_notes(
                 end_sample,
                 key: note.key,
                 velocity: note.velocity,
+                frequency_hz: 440.0_f64 * 2.0_f64.powf((f64::from(note.key) - 69.0) / 12.0),
                 muted: std::sync::atomic::AtomicBool::new(muted),
             });
         }
