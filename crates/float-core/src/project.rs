@@ -843,6 +843,27 @@ pub struct PluginId {
     pub id: String,
 }
 
+/// Returns the canonical parameter catalog for a known Float built-in plug-in id.
+///
+/// The id is the provider-defined portion without the `builtin:` backend prefix. Callers retain
+/// responsibility for checking the backend; unknown built-in ids return `None`.
+pub fn builtin_effect_parameters(
+    plugin_id: &str,
+) -> Option<&'static [float_dsp::ParameterMetadata]> {
+    match plugin_id {
+        "float.eq" => Some(float_dsp::EQ_PARAMETERS),
+        "float.comp" => Some(float_dsp::COMPRESSOR_PARAMETERS),
+        "float.synth" => Some(float_dsp::SYNTH_PARAMETERS),
+        "float.delay" => Some(float_dsp::DELAY_PARAMETERS),
+        "float.reverb" => Some(float_dsp::REVERB_PARAMETERS),
+        "float.limiter" => Some(float_dsp::LIMITER_PARAMETERS),
+        "float.saturator" => Some(float_dsp::SATURATOR_PARAMETERS),
+        "float.chorus" => Some(float_dsp::CHORUS_PARAMETERS),
+        "float.gate" => Some(float_dsp::GATE_PARAMETERS),
+        _ => None,
+    }
+}
+
 impl Default for PluginId {
     fn default() -> Self {
         Self {

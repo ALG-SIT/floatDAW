@@ -406,6 +406,7 @@ impl EngineService {
                     Command::SetTrackParam(_)
                         | Command::SetClipGain(_)
                         | Command::SetEffectParam(_)
+                        | Command::SetEffectEnabled(_)
                         | Command::RenameTrack(_)
                         | Command::SetCreativeIntent(_)
                         | Command::SetCreativeIntentVector(_)
@@ -421,6 +422,14 @@ impl EngineService {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>();
+        let effect_enabled_updates = batch
+            .commands
+            .iter()
+            .map(|command| match command {
+                Command::SetEffectEnabled(update) => Some((update.instance, update.enabled)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>();
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, proposal_context)?
         else {
             unreachable!("propose context must return a draft");
@@ -428,10 +437,12 @@ impl EngineService {
         let graph = if parameter_only {
             None
         } else {
-            Some(
-                self.compiler
-                    .compile(draft.project(), &self.media, self.next_generation)?,
-            )
+            Some(self.compiler.compile_reusing(
+                draft.project(),
+                &self.media,
+                self.next_generation,
+                &self.runtime.builtin_processor_pool(),
+            )?)
         };
         let result = self.bus.commit_draft(draft, context)?;
         if let Some(graph) = graph {
@@ -442,10 +453,18 @@ impl EngineService {
             .is_some_and(|updates| self.apply_effect_updates(updates))
         {
             // The exact live plug-in targets were updated without replaying the whole chain.
+        } else if effect_enabled_updates
+            .as_ref()
+            .is_some_and(|updates| self.runtime.set_effect_enabled(updates))
+        {
+            // Bypass is RT state, so toggling it keeps the processors and their tails.
         } else if !self.runtime.update_parameters(self.bus.project()) {
-            let graph =
-                self.compiler
-                    .compile(self.bus.project(), &self.media, self.next_generation)?;
+            let graph = self.compiler.compile_reusing(
+                self.bus.project(),
+                &self.media,
+                self.next_generation,
+                &self.runtime.builtin_processor_pool(),
+            )?;
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
         }
@@ -519,6 +538,9 @@ impl EngineService {
     }
 
     /// Recompiles and republishes the current project without changing committed state.
+    ///
+    /// Deliberately does not adopt live processors: this is the retry path, so every
+    /// processor must be built from scratch.
     pub fn reinstantiate_plugins(&mut self) -> Result<ProjectRevision, EngineServiceError> {
         let graph = self
             .compiler
@@ -938,9 +960,12 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         let mut candidate = self.bus.clone();
         let result = candidate.undo(policy, confirmed)?;
-        let graph =
-            self.compiler
-                .compile(candidate.project(), &self.media, self.next_generation)?;
+        let graph = self.compiler.compile_reusing(
+            candidate.project(),
+            &self.media,
+            self.next_generation,
+            &self.runtime.builtin_processor_pool(),
+        )?;
         self.bus = candidate;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
@@ -956,9 +981,12 @@ impl EngineService {
     ) -> Result<HistoryMoveResult, EngineServiceError> {
         let mut candidate = self.bus.clone();
         let result = candidate.redo(policy, confirmed)?;
-        let graph =
-            self.compiler
-                .compile(candidate.project(), &self.media, self.next_generation)?;
+        let graph = self.compiler.compile_reusing(
+            candidate.project(),
+            &self.media,
+            self.next_generation,
+            &self.runtime.builtin_processor_pool(),
+        )?;
         self.bus = candidate;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);

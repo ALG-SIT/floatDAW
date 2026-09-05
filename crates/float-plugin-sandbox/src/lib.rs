@@ -1135,6 +1135,83 @@ impl Drop for SandboxGainChain {
     }
 }
 
+/// Idle pacing for a sandbox child's block loop.
+///
+/// The child has one callback period to pick up a new block, so it spins briefly
+/// after the last one. Spinning unconditionally costs a full core per hosted
+/// plug-in even in silence, which is what made a stray child so expensive: a
+/// child whose supervisor died kept a core busy until it was killed by hand.
+struct IdleBackoff {
+    spins: u32,
+}
+
+impl IdleBackoff {
+    /// Roughly half a millisecond of spinning, well inside one callback period.
+    const SPIN_BUDGET: u32 = 512;
+    /// Idle poll interval once the spin budget is spent.
+    const IDLE_SLEEP: Duration = Duration::from_micros(200);
+
+    const fn new() -> Self {
+        Self { spins: 0 }
+    }
+
+    /// Records that a block arrived, so the next gap gets the full spin budget.
+    fn woke(&mut self) {
+        self.spins = 0;
+    }
+
+    /// Waits a little for the next block without burning a core on silence.
+    fn idle(&mut self) {
+        if self.spins < Self::SPIN_BUDGET {
+            self.spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Self::IDLE_SLEEP);
+        }
+    }
+}
+
+/// Notices that the supervisor has gone away.
+///
+/// A child normally exits when the supervisor clears `health`. If the supervisor
+/// dies without doing that — a crash, a killed test binary, an interrupted CLI —
+/// nothing else ever tells the child to stop: it is reparented to init and runs
+/// forever. Comparing the parent id against the one recorded at startup catches
+/// exactly that, and is cheap enough to poll a few times a second.
+struct ParentWatch {
+    #[cfg(unix)]
+    parent: u32,
+    last_check: Instant,
+}
+
+impl ParentWatch {
+    const CHECK_PERIOD: Duration = Duration::from_millis(250);
+
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            parent: std::os::unix::process::parent_id(),
+            last_check: Instant::now(),
+        }
+    }
+
+    /// Returns true once the process has been reparented, at most every 250 ms.
+    fn parent_is_gone(&mut self) -> bool {
+        if self.last_check.elapsed() < Self::CHECK_PERIOD {
+            return false;
+        }
+        self.last_check = Instant::now();
+        #[cfg(unix)]
+        {
+            std::os::unix::process::parent_id() != self.parent
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 /// Runs the deterministic audio child loop.
 pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
@@ -1142,6 +1219,8 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     std::io::stdout().flush()?;
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
     let mut delay = FixedDelay::new(
         transport
             .child_delay_samples()
@@ -1149,6 +1228,9 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
     );
     while transport.health().load(Ordering::Acquire) == 1 {
+        if parent.parent_is_gone() {
+            break;
+        }
         if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
             transport
                 .heartbeat_sequence()
@@ -1157,9 +1239,10 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            std::thread::yield_now();
+            idle.idle();
             continue;
         }
+        idle.woke();
         let frames = transport.input_frames().load(Ordering::Acquire) as usize;
         let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire)) as f32;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
@@ -1186,12 +1269,56 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     Ok(())
 }
 
+/// Spawns an audio child that is orphaned on purpose and returns its pid.
+///
+/// Test-only. The child is started through a shell that exits immediately, so it
+/// is reparented while its shared-memory `health` still says "run". That is the
+/// state a crashed or killed supervisor leaves behind, and the child has to
+/// notice it and stop by itself.
+#[doc(hidden)]
+pub fn spawn_orphaned_child_for_test(
+    executable: impl AsRef<Path>,
+    tenant: &str,
+) -> Result<(u32, PathBuf), SandboxError> {
+    let transport = SandboxTransport::create(0)?;
+    let path = transport.path().to_path_buf();
+    // The transport must outlive this call: dropping it deletes the backing file,
+    // and the child would then fail to open it and exit for the wrong reason,
+    // which would make the caller's test pass without proving anything. The
+    // child's "ready" line is written to `<path>.ready` so the caller can tell
+    // the two apart. The caller removes both files once the child is gone.
+    std::mem::forget(transport);
+    let output = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            // The shell outlives the spawn so the child records it as its parent,
+            // then exits: that is what a supervisor crash looks like from the
+            // child's side. A shell that exited first would already have handed
+            // the child to init before it ever looked.
+            "{} --tenant {} --audio-shm {} >{}.ready 2>&1 & echo $!; sleep 0.5",
+            executable.as_ref().display(),
+            tenant,
+            path.display(),
+            path.display(),
+        ))
+        .output()?;
+    let pid = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| SandboxError::Unhealthy)?;
+    Ok((pid, path))
+}
+
 /// Runs a test child that stays alive but never heartbeats or processes audio.
 pub fn run_hung_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
     println!("ready");
     std::io::stdout().flush()?;
+    let mut parent = ParentWatch::new();
     while transport.health().load(Ordering::Acquire) == 1 {
+        if parent.parent_is_gone() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
@@ -1274,7 +1401,12 @@ pub fn run_vst3_audio_child(
     let mut left_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
     let mut right_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
     let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
     while transport.health().load(Ordering::Acquire) == 1 {
+        if parent.parent_is_gone() {
+            break;
+        }
         // Process non-RT view or state commands
         while let Ok(cmd) = cmd_rx.try_recv() {
             let cmd = cmd.trim();
@@ -1409,9 +1541,10 @@ pub fn run_vst3_audio_child(
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            std::thread::yield_now();
+            idle.idle();
             continue;
         }
+        idle.woke();
 
         // Check for latency change flag from restartComponent
         let flags = transport.restart_component_flags().load(Ordering::Acquire);
@@ -1574,7 +1707,12 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
     let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
     let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
     while transport.health().load(Ordering::Acquire) == 1 {
+        if parent.parent_is_gone() {
+            break;
+        }
         while let Ok(cmd) = cmd_rx.try_recv() {
             if cmd.trim() == "quit" {
                 transport
@@ -1594,9 +1732,10 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
         }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
-            std::thread::yield_now();
+            idle.idle();
             continue;
         }
+        idle.woke();
         let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;

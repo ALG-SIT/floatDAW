@@ -907,8 +907,42 @@ p {
 
 .effect-param-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+  /* The rack device is a fixed 190px column, so the parameter tracks must be
+     allowed to shrink below their content width or every slider paints outside
+     the card (phase 0086). */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.effect-param-grid > label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  color: #9aa5af;
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+/* Rack device internals: everything is scoped to the 190px card so no control
+   paints outside it (phase 0086). */
+.rack-device { min-width: 0; box-sizing: border-box; }
+.rack-device > * { max-width: 100%; }
+.rack-device .plugin-health { display: block; margin: 4px 0; font-size: 9px; line-height: 1.35; overflow-wrap: anywhere; }
+.rack-device > button { width: 100%; padding: 4px 6px; font-size: 9px; }
+.rack-device .dynamics-gr-meter { margin: 6px 0; padding: 5px; }
+.rack-device .gr-label { font-size: 9px; }
+
+.effect-param-grid input[type="range"] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 12px;
+  margin: 0;
+  accent-color: #4d90c8;
 }
 
 .real-device-chain .rack-device {
