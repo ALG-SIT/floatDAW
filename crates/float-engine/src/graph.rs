@@ -164,6 +164,17 @@ impl DisabledPluginBackends {
     }
 }
 
+/// Whether an active lane drives a parameter of one effect on `track`.
+fn has_active_plugin_automation(track: &float_core::Track, instance: InstanceId) -> bool {
+    track.automation().iter().any(|lane| {
+        lane.state() == &AutomationLaneState::Active
+            && matches!(
+                lane.target(),
+                AutomationTarget::Plugin { instance_id, .. } if *instance_id == instance
+            )
+    })
+}
+
 impl GraphCompiler {
     /// Creates a stateless Phase 0 compiler honouring [`DISABLED_PLUGIN_BACKENDS_ENV`].
     pub fn new() -> Self {
@@ -458,24 +469,25 @@ impl GraphCompiler {
                             effect.latency_samples(),
                         )
                         .map(Arc::new),
-                        None => match pool.adopt(
-                            effect.id(),
-                            &effect.plugin_id().id,
-                            project.meta().sample_rate(),
-                        ) {
-                            Some(existing) => {
-                                // Adoption carries DSP memory, not parameter values:
-                                // the project stays the source of truth, so anything
-                                // it does not name goes back to its default. Without
-                                // this, undoing a preset load would keep the preset's
-                                // values in the adopted processor.
-                                for metadata in existing.parameters() {
-                                    if !effect.params().contains_key(metadata.id) {
-                                        existing.set_parameter_rt(metadata.id, metadata.default);
-                                    }
-                                }
-                                Ok(existing)
-                            }
+                        // An automated parameter is written from the lane below, and
+                        // that write would be audible on an adopted processor before
+                        // this graph is published, so those effects are never adopted.
+                        None => match (!has_active_plugin_automation(track, effect.id()))
+                            .then(|| {
+                                pool.adopt(
+                                    effect.id(),
+                                    &effect.plugin_id().id,
+                                    project.meta().sample_rate(),
+                                    effect.params(),
+                                )
+                            })
+                            .flatten()
+                        {
+                            // Adoption carries DSP memory only. Parameters need no
+                            // work: the pool proved they already match, and every
+                            // parameter the project does not name is still at the
+                            // default the processor was built with.
+                            Some(existing) => Ok(existing),
                             // Built with no parameters on purpose: they are applied
                             // leniently below, so one unknown id cannot fail
                             // instantiation and cost the whole effect.
@@ -1029,7 +1041,23 @@ impl CompiledGraph {
     }
 
     /// Collects this graph's built-in processors so the next compile can adopt them.
-    pub fn builtin_processor_pool(&self) -> BuiltinProcessorPool {
+    ///
+    /// `live_project` must be the committed project these processors are rendering.
+    /// Its parameters are what they currently hold, so the pool can offer each
+    /// processor only to a compile that would write those same values back — see
+    /// [`BuiltinProcessorPool`].
+    pub fn builtin_processor_pool(&self, live_project: &Project) -> BuiltinProcessorPool {
+        let mut live_params = HashMap::new();
+        for track in live_project.tracks() {
+            for effect in track.chain().iter() {
+                // A state blob and an automation lane both drive parameters that the
+                // project's map does not describe, so what the processor holds cannot
+                // be predicted from it.
+                let predictable = effect.state_ref().is_none()
+                    && !has_active_plugin_automation(track, effect.id());
+                live_params.insert(effect.id(), predictable.then(|| effect.params().clone()));
+            }
+        }
         let mut entries = HashMap::new();
         for track in &self.tracks {
             for processor in &track.processors {
@@ -1039,6 +1067,9 @@ impl CompiledGraph {
                         PooledProcessor {
                             plugin_id: processor.plugin_id.clone(),
                             sample_rate: self.sample_rate,
+                            live_params: live_params
+                                .remove(&processor.instance_id)
+                                .unwrap_or_default(),
                             processor: Arc::clone(builtin),
                         },
                     );
@@ -2311,6 +2342,13 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 ///
 /// Only built-in processors are pooled. Hosted and sandboxed backends own OS
 /// resources with their own lifecycle and are rebuilt as before.
+///
+/// An adopted processor is the one the callback is rendering right now, and a
+/// compile may be building a graph that is never published — a proposal, a batch
+/// the CommandBus goes on to refuse, a compile that fails further down. Adoption
+/// is therefore only offered when every parameter the compile would write already
+/// holds that value, so compiling can never be audible; publishing is (phase 0086
+/// pre-commit review).
 #[derive(Default)]
 pub struct BuiltinProcessorPool {
     entries: HashMap<InstanceId, PooledProcessor>,
@@ -2319,6 +2357,8 @@ pub struct BuiltinProcessorPool {
 struct PooledProcessor {
     plugin_id: String,
     sample_rate: u32,
+    /// Parameters the processor holds, or `None` when they cannot be predicted.
+    live_params: Option<BTreeMap<String, f64>>,
     processor: Arc<RtPluginProcessor>,
 }
 
@@ -2326,16 +2366,22 @@ impl BuiltinProcessorPool {
     /// Returns the live processor for one effect instance, if it still matches.
     ///
     /// The plug-in id and sample rate must agree: a re-instantiated effect or a
-    /// sample-rate change has to build a processor from scratch.
+    /// sample-rate change has to build a processor from scratch. The parameters
+    /// must agree too, so that adopting writes nothing: an effect whose values
+    /// this compile changes is rebuilt instead, and only the publish of the new
+    /// graph makes that change audible.
     fn adopt(
         &self,
         instance: InstanceId,
         plugin_id: &str,
         sample_rate: u32,
+        params: &BTreeMap<String, f64>,
     ) -> Option<Arc<RtPluginProcessor>> {
         let entry = self.entries.get(&instance)?;
-        (entry.plugin_id == plugin_id && entry.sample_rate == sample_rate)
-            .then(|| Arc::clone(&entry.processor))
+        (entry.plugin_id == plugin_id
+            && entry.sample_rate == sample_rate
+            && entry.live_params.as_ref() == Some(params))
+        .then(|| Arc::clone(&entry.processor))
     }
 
     /// Returns true when nothing can be adopted from this pool.

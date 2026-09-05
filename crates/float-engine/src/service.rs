@@ -441,7 +441,7 @@ impl EngineService {
                 draft.project(),
                 &self.media,
                 self.next_generation,
-                &self.runtime.builtin_processor_pool(),
+                &self.runtime.builtin_processor_pool(self.bus.project()),
             )?)
         };
         let result = self.bus.commit_draft(draft, context)?;
@@ -459,11 +459,13 @@ impl EngineService {
         {
             // Bypass is RT state, so toggling it keeps the processors and their tails.
         } else if !self.runtime.update_parameters(self.bus.project()) {
+            // Past the commit, so the committed project is both what the live
+            // processors must reach and what they are allowed to be written to.
             let graph = self.compiler.compile_reusing(
                 self.bus.project(),
                 &self.media,
                 self.next_generation,
-                &self.runtime.builtin_processor_pool(),
+                &self.runtime.builtin_processor_pool(self.bus.project()),
             )?;
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
@@ -964,7 +966,7 @@ impl EngineService {
             candidate.project(),
             &self.media,
             self.next_generation,
-            &self.runtime.builtin_processor_pool(),
+            &self.runtime.builtin_processor_pool(self.bus.project()),
         )?;
         self.bus = candidate;
         self.runtime.publish(graph);
@@ -985,7 +987,7 @@ impl EngineService {
             candidate.project(),
             &self.media,
             self.next_generation,
-            &self.runtime.builtin_processor_pool(),
+            &self.runtime.builtin_processor_pool(self.bus.project()),
         )?;
         self.bus = candidate;
         self.runtime.publish(graph);
