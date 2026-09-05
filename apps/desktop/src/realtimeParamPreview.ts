@@ -10,77 +10,138 @@ export function createTrailingPreview<T>(
   intervalMs = 25,
 ): TrailingPreview<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let pending: T | undefined;
-  let inFlight = Promise.resolve();
+  let pending: { value: T } | null = null;
+  let inFlight: Promise<void> | null = null;
   let lastSentAt = Number.NEGATIVE_INFINITY;
+  let isFlushing = false;
 
-  const dispatch = (value: T) => {
+  const dispatch = (value: T): Promise<void> => {
     lastSentAt = Date.now();
-    inFlight = inFlight
-      .catch(() => undefined)
+    const currentPromise = Promise.resolve()
       .then(() => send(value))
-      .then(() => undefined, () => undefined);
-    return inFlight;
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (inFlight === currentPromise) {
+          inFlight = null;
+        }
+        checkPending();
+      });
+
+    inFlight = currentPromise;
+    return currentPromise;
   };
-  const dispatchPending = () => {
-    timer = null;
-    if (pending !== undefined) {
-      const value = pending;
-      pending = undefined;
-      void dispatch(value);
+
+  const checkPending = () => {
+    if (isFlushing) {
+      return;
+    }
+    if (timer !== null || pending === null || inFlight !== null) {
+      return;
+    }
+    const elapsed = Date.now() - lastSentAt;
+    if (elapsed >= intervalMs) {
+      const next = pending.value;
+      pending = null;
+      void dispatch(next);
+    } else {
+      const wait = Math.max(0, intervalMs - elapsed);
+      timer = setTimeout(() => {
+        timer = null;
+        checkPending();
+      }, wait);
     }
   };
 
   return {
-    push(value) {
-      const elapsed = Date.now() - lastSentAt;
-      if (timer === null && elapsed >= intervalMs) {
-        void dispatch(value);
-        return;
-      }
-      pending = value;
-      if (timer === null) {
-        timer = setTimeout(dispatchPending, Math.max(0, intervalMs - elapsed));
-      }
+    push(value: T) {
+      pending = { value };
+      checkPending();
     },
     async flush() {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-      if (pending !== undefined) {
-        const value = pending;
-        pending = undefined;
-        await dispatch(value);
-      } else {
-        await inFlight;
+      isFlushing = true;
+      try {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        while (inFlight !== null) {
+          await inFlight;
+        }
+        if (pending !== null) {
+          const next = pending.value;
+          pending = null;
+          await dispatch(next);
+        }
+      } finally {
+        isFlushing = false;
       }
     },
     cancel() {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-      pending = undefined;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pending = null;
     },
   };
 }
 
 export class RealtimeParamPreview<T> {
   private readonly throttled: TrailingPreview<T>;
+  private cancelPromise: Promise<void> | null = null;
+  private nextGesturePending: { value: T } | null = null;
 
   constructor(send: (value: T) => Promise<unknown>, intervalMs = 25) {
     this.throttled = createTrailingPreview(send, intervalMs);
   }
 
   push(value: T) {
+    if (this.cancelPromise !== null) {
+      this.nextGesturePending = { value };
+      return;
+    }
     this.throttled.push(value);
   }
 
   async commit(commit: () => Promise<unknown>) {
+    if (this.cancelPromise !== null) {
+      await this.cancelPromise;
+    }
     await this.throttled.flush();
     await commit();
     this.throttled.cancel();
   }
 
   async cancel(revert: T, send: (value: T) => Promise<unknown>) {
+    this.nextGesturePending = null;
     this.throttled.cancel();
-    await send(revert);
+
+    while (this.cancelPromise !== null) {
+      await this.cancelPromise;
+    }
+
+    const runCancel = async () => {
+      await this.throttled.flush();
+      await Promise.resolve()
+        .then(() => send(revert))
+        .catch(() => undefined);
+    };
+
+    const currentPromise = runCancel().finally(() => {
+      if (this.cancelPromise === currentPromise) {
+        this.cancelPromise = null;
+        if (this.nextGesturePending !== null) {
+          const next = this.nextGesturePending.value;
+          this.nextGesturePending = null;
+          this.throttled.push(next);
+        }
+      }
+    });
+
+    this.cancelPromise = currentPromise;
+    await currentPromise;
   }
 }
