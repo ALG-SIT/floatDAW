@@ -311,8 +311,7 @@ impl RtPluginProcessor {
 
     /// Returns this processor's static parameter catalog.
     ///
-    /// Used to restore parameters a project does not name back to their defaults
-    /// when a rebuilt graph adopts a live processor.
+    /// Exposes the built-in display-domain ranges and defaults for parameter metadata.
     pub fn parameters(&self) -> &'static [ParameterMetadata] {
         match self {
             Self::Eq(_) => EQ_PARAMETERS,

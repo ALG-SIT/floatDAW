@@ -14,7 +14,7 @@ use crate::{
     GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot, PluginHealthSnapshot,
     RtCallback, TransportControl, WorkerPoolConfig,
 };
-use float_core::{BeatTick, InstanceId, SampleTime, TrackId};
+use float_core::{BeatTick, InstanceId, Project, SampleTime, TrackId};
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -368,8 +368,16 @@ impl PlaybackRuntime {
     }
 
     /// Returns the live graph's built-in processors so the next compile can adopt them.
-    pub fn builtin_processor_pool(&self) -> crate::graph::BuiltinProcessorPool {
-        self.graph.current.get().builtin_processor_pool()
+    ///
+    /// `live_project` is the committed project the live graph was compiled from.
+    pub fn builtin_processor_pool(
+        &self,
+        live_project: &Project,
+    ) -> crate::graph::BuiltinProcessorPool {
+        self.graph
+            .current
+            .get()
+            .builtin_processor_pool(live_project)
     }
 
     /// Toggles effect bypass in the live graph without a rebuild or a graph swap.
