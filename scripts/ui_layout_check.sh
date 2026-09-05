@@ -81,7 +81,7 @@ OPENED=1
 
 # 1. Inspect initial Mixer view (track-header, channel-strip, ci-panel)
 REPORT_MIXER=$(floatui eval '(() => {
-  const requiredPanels = ["track-header", "channel-strip"];
+  const requiredPanels = ["track-header", "channel-strip", "ci-panel"];
   const bad = [];
   for (const cls of requiredPanels) {
     const els = document.querySelectorAll("." + cls);
@@ -135,7 +135,7 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
 
 # 4. Open Device Chain dock tab
 floatui eval '(() => {
-  const tabs = Array.from(document.querySelectorAll("button[role=\"tab\"]"));
+  const tabs = Array.from(document.querySelectorAll(".deck-tabs button[role=\"tab\"]"));
   const deviceTab = tabs.find(b => b.textContent && (b.textContent.toLowerCase().includes("device") || b.textContent.includes("デバイス"))) || tabs[1];
   if (deviceTab) deviceTab.click();
 })()' >/dev/null

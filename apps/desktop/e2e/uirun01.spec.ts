@@ -18,6 +18,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Browser } from "webdriverio";
+import { dismissProjectStartModal } from "./startupHelper";
 
 declare const browser: Browser;
 
@@ -131,6 +132,7 @@ describe("UIRUN-01: backend state and rendered UI stay in sync", () => {
           browser.execute(() => Boolean(document.querySelector(".app-shell"))),
         { timeout: 30_000, timeoutMsg: "app shell did not render" },
       );
+      await dismissProjectStartModal();
     } catch (error) {
       await saveFailureArtifacts("app-shell-startup");
       throw error;
@@ -154,6 +156,7 @@ describe("UIRUN-01: backend state and rendered UI stay in sync", () => {
     const before = await bridgeOverview();
     expect(before.tracks.length).toBe(0);
 
+    await dismissProjectStartModal();
     const button = await browser.$("[data-testid=add-audio-track]");
     await button.waitForClickable({ timeout: 15_000 });
     await button.click();
