@@ -245,6 +245,72 @@ pub fn anonymize_intent(val: CreativeIntentId, policy: Anonymization) -> Option<
     anonymize_uuid(val.as_uuid(), policy)
 }
 
+/// Recursively anonymizes identifiers, user-visible text, and media references in a batch.
+///
+/// Required UUID relationships are replaced deterministically in both `Hash` and `Drop`
+/// modes so the exported command remains structurally useful without exposing source IDs.
+pub fn anonymize_batch(batch: &Batch, policy: Anonymization) -> Batch {
+    if policy == Anonymization::None {
+        return batch.clone();
+    }
+    let mut value = serde_json::to_value(batch).expect("Batch serialization is infallible");
+    redact_value(&mut value, None, policy);
+    serde_json::from_value(value).expect("anonymized Batch preserves its schema")
+}
+
+fn redact_value(value: &mut serde_json::Value, key: Option<&str>, policy: Anonymization) {
+    match value {
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_value(value, key, policy);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for (key, value) in values {
+                redact_value(value, Some(key), policy);
+            }
+        }
+        serde_json::Value::String(text) => {
+            if let Ok(uuid) = Uuid::parse_str(text) {
+                *text = pseudonymous_uuid(uuid);
+            } else if key.is_some_and(is_sensitive_command_field) || looks_like_path(text) {
+                *text = match policy {
+                    Anonymization::None => unreachable!(),
+                    Anonymization::Hash => blake3::hash(text.as_bytes()).to_hex().to_string(),
+                    Anonymization::Drop => "[redacted]".to_owned(),
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pseudonymous_uuid(uuid: Uuid) -> String {
+    let digest = blake3::hash(uuid.as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    Uuid::from_bytes(bytes).to_string()
+}
+
+fn is_sensitive_command_field(key: &str) -> bool {
+    matches!(
+        key,
+        "label"
+            | "name"
+            | "original_ref"
+            | "proxy_ref"
+            | "stable_slot_id"
+            | "statement"
+            | "description"
+            | "session_id"
+            | "hash"
+    )
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.contains('/') || value.contains('\\')
+}
+
 /// Exports local refine journal records to shared features, subject to the export policy.
 /// Returns an empty Vec if `policy.opt_in` is false (Local-First gate).
 pub fn export_journal_records(
@@ -289,7 +355,7 @@ pub fn export_journal_records(
             let command_batch = match policy.granularity {
                 Granularity::MeasurementsOnly => None,
                 Granularity::MeasurementsPlusBatch | Granularity::FullTrajectory => {
-                    Some(rec.batch.clone())
+                    Some(anonymize_batch(&rec.batch, policy.anonymize))
                 }
             };
 

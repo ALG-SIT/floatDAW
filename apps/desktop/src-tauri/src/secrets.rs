@@ -159,11 +159,13 @@ impl AiSecretManager {
     ) -> Result<(), String> {
         let key = self.provider_key(provider);
         if session_only {
+            // Do not report a session-only transition while a durable credential
+            // remains in the OS store.
+            self.keychain_store.delete_secret(key)?;
             self.session_store.save_secret(key, secret)?;
-            let _ = self.keychain_store.delete_secret(key);
         } else {
             self.keychain_store.save_secret(key, secret)?;
-            let _ = self.session_store.delete_secret(key);
+            self.session_store.delete_secret(key)?;
         }
         Ok(())
     }
@@ -186,8 +188,8 @@ impl AiSecretManager {
         provider: &crate::ai_provider::AiProviderKind,
     ) -> Result<(), String> {
         let key = self.provider_key(provider);
+        self.keychain_store.delete_secret(key)?;
         self.session_store.delete_secret(key)?;
-        let _ = self.keychain_store.delete_secret(key);
         Ok(())
     }
 

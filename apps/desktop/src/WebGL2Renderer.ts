@@ -8,6 +8,7 @@ import {
   clipStartTick,
   clipToPixels,
   beatTickToSample,
+  meterPosition,
   sampleToBeatTick,
   TICKS_PER_QUARTER,
   sampleToX,
@@ -356,9 +357,10 @@ export class WebGL2Renderer implements TimelineRenderer {
       const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
       const x = sampleToX(s, vp);
       ctx.fillRect(x, contentY - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
-      const label = beatStride === 1 && beatIndex % 4 !== 0
-        ? `${Math.floor(beatIndex / 4) + 1}.${beatIndex % 4 + 1}`
-        : `${Math.floor(beatIndex / 4) + 1}`;
+      const position = meterPosition(beatIndex * TICKS_PER_QUARTER, vp.meterSegments);
+      const label = beatStride === 1 && !position.isBar
+        ? `${position.bar}.${position.beat}`
+        : `${position.bar}`;
       ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
     }
 

@@ -41,6 +41,10 @@ pub fn write_autosave(
     create_dir(&autosave_dir)?;
 
     let bytes = serialize_project_json(project, revision, app_version)?;
+    // Callers keep an in-memory counter, which restarts with the process. Advance it
+    // from durable generations so a restart can never make the newest snapshot sort
+    // behind (and be pruned before) an older session's files.
+    let sequence = next_sequence(&autosave_dir, sequence);
     let file_name = format!("autosave-{sequence:020}-r{:020}.json", revision.get());
     let tmp = autosave_dir.join(format!("{file_name}.tmp"));
     let path = autosave_dir.join(file_name);
@@ -49,6 +53,24 @@ pub fn write_autosave(
 
     prune(&autosave_dir, max_generations)?;
     Ok(path)
+}
+
+fn next_sequence(autosave_dir: &Path, requested: u64) -> u64 {
+    let durable_next = fs::read_dir(autosave_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("autosave-"))
+                .and_then(|rest| rest.split_once("-r"))
+                .and_then(|(sequence, _)| sequence.parse::<u64>().ok())
+        })
+        .max()
+        .map_or(0, |sequence| sequence.saturating_add(1));
+    requested.max(durable_next)
 }
 
 /// Lists autosave files newest-first without validating their contents.

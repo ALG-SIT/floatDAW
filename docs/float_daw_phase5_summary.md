@@ -1,5 +1,8 @@
 # Float DAW Phase 5 実装まとめ
 
+> This report's “software complete” status does not imply model-quality or release verification.
+> Current definitions and quantitative model gates: `docs/current_implementation_status.md`.
+
 作成日: 2026-07-09
 対象タスク: 0035〜0039(実装報告 `docs/reports/0035_*.md` 〜 `docs/reports/0039_*.md`)
 位置づけ: Phase 5「データエンジン / 自己訓練」— 設計書 `float_daw_ai_partner_interaction_design.md` §8(データエンジンとしての Float)・§3.3(選好からの意図推定)・§9.1「その先(研究的新規性の核)」・§9.3(退路の昇格)の実装。Float 自身が生む二系統のデータ(系統A 合成ペア / 系統B 実軌跡 refine journal)を訓練データ化し、audio-to-parameter モデルと意図ベクトル推定を回す自己訓練ループの基盤を固定する。

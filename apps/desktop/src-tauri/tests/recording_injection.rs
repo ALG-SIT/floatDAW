@@ -98,6 +98,41 @@ fn file_input_records_an_audible_clip_without_hardware() {
 }
 
 #[test]
+fn finalized_audio_take_survives_a_failed_track_commit_and_can_be_retried() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("retry-sine.wav");
+    sine(&input);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(&directory.path().join("retry.floatproj"), directory.path());
+    let track = add_track(&facade, TrackKind::Audio);
+    facade
+        .arm_recording(Some(track), Some(format!("file:{}", input.display())), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    facade.undo(true).unwrap();
+
+    assert!(facade.stop_recording().is_err());
+    assert!(!facade.query_state().unwrap().recording.recording);
+    facade.redo(true).unwrap();
+    facade.stop_recording().unwrap();
+
+    let state = facade.query_state().unwrap();
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .find(|item| item.track_id == track)
+            .unwrap()
+            .clips
+            .len(),
+        1
+    );
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn midi_injection_records_notes_without_hardware() {
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {

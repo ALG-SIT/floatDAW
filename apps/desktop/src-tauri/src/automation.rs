@@ -2,9 +2,9 @@
 //!
 //! Design: `docs/design/0081_agent_autonomous_verification.md` (layer 2).
 //!
-//! * Transport: Unix domain socket, newline-delimited JSON, one connection per client, many
-//!   concurrent clients. Discovery file `<automation_dir>/automation.json` (mode 0600) holds the
-//!   socket path, per-launch bearer token, pid, and the optional loopback HTTP URL.
+//! * Transport: Unix domain socket on Unix and authenticated loopback HTTP on Windows.
+//!   Discovery file `<automation_dir>/automation.json` (mode 0600 on Unix) holds the available
+//!   endpoint, per-launch bearer token, pid, and project path.
 //! * Method names are identical to the Tauri command names in `commands.rs`; params use the
 //!   same snake_case field names the command functions declare. `automation_contract.rs`
 //!   asserts every Tauri command has a dispatch arm here.
@@ -16,11 +16,17 @@
 //! Response `{"id": <any>, "result": …}` | `{"id": <any>, "error": {"message": "…"}}`
 //! Events   `{"event": "<name>", "payload": …}` after `{"method": "subscribe"}` on that connection.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,13 +49,17 @@ use crate::events::{BroadcastEvent, DynEventSink, EventBroadcaster, FanOutSink};
 use crate::facade::{DesktopFacade, MediaResolutionAction, TransportAction};
 use crate::launch::LaunchArgs;
 
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SOCKET_CLIENTS: usize = 32;
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Discovery file name inside the automation directory.
 pub const DISCOVERY_FILE: &str = "automation.json";
 
 /// On-disk discovery data for one running automation server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationDiscovery {
-    /// Absolute Unix socket path.
+    /// Absolute Unix socket path, empty when the platform uses HTTP only.
     pub socket_path: PathBuf,
     /// Per-launch bearer token required on every request.
     pub token: String,
@@ -254,6 +264,7 @@ pub const METHODS: &[&str] = &[
     "revoke_http_grant",
     "set_metronome",
     "export_audio",
+    "cancel_export",
     "consolidate_clips",
     "recording_inputs",
     "arm_recording",
@@ -313,7 +324,7 @@ fn method_params() -> Value {
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
         "import_media":["path"], "import_media_to_track":["path","track_id","start_sample","job_id"],
-        "import_media_new_track":["path","start_sample","job_id"], "export_audio":["config"],
+        "import_media_new_track":["path","start_sample","job_id"], "export_audio":["config"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"]
@@ -603,6 +614,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             facade.export_audio(ctx.progress_sink(), param(params, "config")?)?;
             ok(Value::Null)
         }
+        "cancel_export" => ok(facade.cancel_export()?),
         "consolidate_clips" => ok(facade.consolidate_clips(param(params, "clip_ids")?)?),
         "recording_inputs" => ok(facade.recording_inputs()?),
         "arm_recording" => ok(facade.arm_recording(
@@ -632,7 +644,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "set_app_settings" => {
             let settings: crate::settings::AppSettings = param(params, "settings")?;
             let apply_audio: bool = param_opt(params, "apply_audio")?.unwrap_or(false);
-            crate::settings::save_settings(&ctx.settings_path(), &settings)?;
             if apply_audio {
                 if let Some(audio_host) = ctx
                     .runtime
@@ -653,6 +664,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     .unwrap_or(false);
                 facade.set_metronome(metronome_enabled, settings.audio.metronome_volume)?;
             }
+            crate::settings::save_settings(&ctx.settings_path(), &settings)?;
             ok(Value::Null)
         }
         "list_loop_library" => {
@@ -832,6 +844,7 @@ pub struct AutomationServer {
     discovery: AutomationDiscovery,
     discovery_path: PathBuf,
     stop: Arc<AtomicBool>,
+    #[cfg(unix)]
     accept_thread: Option<JoinHandle<()>>,
     _http: Option<AutomationHttpServer>,
 }
@@ -856,6 +869,7 @@ impl Drop for AutomationHttpServer {
 
 impl AutomationServer {
     /// Binds the socket, publishes discovery, and starts accepting clients.
+    #[cfg(unix)]
     pub fn start(
         runtime: Arc<DesktopRuntime>,
         events: EventBroadcaster,
@@ -938,6 +952,63 @@ impl AutomationServer {
         })
     }
 
+    /// Starts the loopback HTTP transport on Windows, where Unix sockets are unavailable.
+    #[cfg(windows)]
+    pub fn start(
+        runtime: Arc<DesktopRuntime>,
+        events: EventBroadcaster,
+        config: AutomationConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(&config.dir)?;
+        let ctx = Arc::new(AutomationContext {
+            runtime,
+            events,
+            capture: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            started: Instant::now(),
+            config_dir: config.config_dir.clone(),
+            secrets: crate::secrets::AiSecretManager::new(),
+            mirror_sink: config.mirror_sink.clone(),
+            ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
+            ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+        });
+        let http = AutomationHttpServer::start(
+            Arc::clone(&ctx),
+            String::new(),
+            config.http_port.unwrap_or(0),
+        )?;
+        let discovery = AutomationDiscovery {
+            socket_path: PathBuf::new(),
+            token: Uuid::new_v4().to_string(),
+            pid: std::process::id(),
+            http_url: Some(http.url()),
+            project_dir: config.project_dir,
+        };
+        http.set_token(discovery.token.clone());
+        let discovery_path = config.dir.join(DISCOVERY_FILE);
+        let tmp = config
+            .dir
+            .join(format!("automation-{}.tmp", Uuid::new_v4()));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            serde_json::to_writer_pretty(&mut file, &discovery)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &discovery_path)?;
+        Ok(Self {
+            ctx,
+            discovery,
+            discovery_path,
+            stop: Arc::new(AtomicBool::new(false)),
+            _http: Some(http),
+        })
+    }
+
     /// Discovery data published for clients.
     pub fn discovery(&self) -> &AutomationDiscovery {
         &self.discovery
@@ -987,6 +1058,7 @@ impl AutomationHttpServer {
                     post(http_invoke).options(http_preflight),
                 )
                 .route("/events", get(http_events).options(http_preflight))
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_RPC_LINE_BYTES))
                 .with_state(state);
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(cancellation_for_server.cancelled_owned())
@@ -1031,9 +1103,12 @@ async fn http_invoke(
         )
             .into_response();
     }
-    let body = match dispatch(&state.ctx, &method, &params) {
-        Ok(result) => json!({"result":result}),
-        Err(error) => json!({"error":error}),
+    let context = Arc::clone(&state.ctx);
+    let body = match tokio::task::spawn_blocking(move || dispatch(&context, &method, &params)).await
+    {
+        Ok(Ok(result)) => json!({"result":result}),
+        Ok(Err(error)) => json!({"error":error}),
+        Err(error) => json!({"error":{"message":format!("request worker failed: {error}")}}),
     };
     with_cors(Json(body).into_response())
 }
@@ -1130,16 +1205,20 @@ fn with_cors(mut response: Response) -> Response {
 impl Drop for AutomationServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.accept_thread.take() {
-            let _ = thread.join();
+        #[cfg(unix)]
+        {
+            if let Some(thread) = self.accept_thread.take() {
+                let _ = thread.join();
+            }
+            let _ = std::fs::remove_file(&self.discovery.socket_path);
         }
         let _ = std::fs::remove_file(&self.discovery_path);
-        let _ = std::fs::remove_file(&self.discovery.socket_path);
     }
 }
 
 /// Unix socket paths are limited to ~104 bytes on macOS; `temp_dir()` there is already long,
 /// so fall back to `/tmp` with a short random name when needed.
+#[cfg(unix)]
 fn short_socket_path() -> PathBuf {
     let name = format!("fa-{}.sock", &Uuid::new_v4().simple().to_string()[..12]);
     let candidate = std::env::temp_dir().join(&name);
@@ -1150,12 +1229,14 @@ fn short_socket_path() -> PathBuf {
     }
 }
 
+#[cfg(unix)]
 fn accept_loop(
     listener: UnixListener,
     stop: Arc<AtomicBool>,
     token: String,
     ctx: Arc<AutomationContext>,
 ) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1164,12 +1245,26 @@ fn accept_loop(
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                if stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT)).is_err() {
+                    continue;
+                }
+                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_SOCKET_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 let ctx = Arc::clone(&ctx);
                 let token = token.clone();
                 let stop = Arc::clone(&stop);
-                let _ = std::thread::Builder::new()
+                let clients = Arc::clone(&active_clients);
+                let spawn = std::thread::Builder::new()
                     .name("float-automation-client".to_owned())
-                    .spawn(move || handle_client(stream, &token, ctx, stop));
+                    .spawn(move || {
+                        handle_client(stream, &token, ctx, stop);
+                        clients.fetch_sub(1, Ordering::AcqRel);
+                    });
+                if spawn.is_err() {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1180,6 +1275,7 @@ fn accept_loop(
     }
 }
 
+#[cfg(unix)]
 fn write_line(stream: &Mutex<UnixStream>, value: &Value) -> bool {
     let Ok(mut stream) = stream.lock() else {
         return false;
@@ -1187,6 +1283,7 @@ fn write_line(stream: &Mutex<UnixStream>, value: &Value) -> bool {
     serde_json::to_writer(&mut *stream, value).is_ok() && stream.write_all(b"\n").is_ok()
 }
 
+#[cfg(unix)]
 fn handle_client(
     stream: UnixStream,
     token: &str,
@@ -1198,8 +1295,23 @@ fn handle_client(
     };
     let writer = Arc::new(Mutex::new(stream));
     let mut subscribed = false;
-    for line in BufReader::new(reader).lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(reader);
+    loop {
+        let mut line = String::new();
+        let read = (&mut reader)
+            .take((MAX_RPC_LINE_BYTES + 1) as u64)
+            .read_line(&mut line);
+        let Ok(read) = read else { break };
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
+            let _ = write_line(
+                &writer,
+                &json!({ "id": Value::Null, "error": RpcError::new("request line exceeds the limit or timed out") }),
+            );
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }

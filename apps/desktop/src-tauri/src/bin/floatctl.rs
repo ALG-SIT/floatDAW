@@ -4,11 +4,16 @@
 //! convenience subcommands cover the common agent loop (launch → edit → play → capture →
 //! analyze → shutdown). See `docs/tasks/0081_automation_rpc.md`.
 
-use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,6 +53,9 @@ Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
 struct Discovery {
     socket_path: PathBuf,
     token: String,
+    #[serde(default)]
+    #[cfg(windows)]
+    http_url: Option<String>,
 }
 
 fn usage() -> ! {
@@ -88,19 +96,29 @@ fn discovery(args: &mut Vec<String>) -> Discovery {
             args.remove(0);
             let token = args.remove(1);
             args.remove(0);
-            Discovery { socket_path, token }
+            Discovery {
+                socket_path,
+                token,
+                #[cfg(windows)]
+                http_url: None,
+            }
         }
         _ => usage(),
     }
 }
 
 struct Connection {
+    #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(unix)]
     reader: BufReader<UnixStream>,
+    #[cfg(windows)]
+    http_url: String,
     token: String,
 }
 
 impl Connection {
+    #[cfg(unix)]
     fn open(discovery: &Discovery) -> Self {
         let stream = UnixStream::connect(&discovery.socket_path).unwrap_or_else(|error| {
             fail(format!(
@@ -116,6 +134,18 @@ impl Connection {
         }
     }
 
+    #[cfg(windows)]
+    fn open(discovery: &Discovery) -> Self {
+        Self {
+            http_url: discovery
+                .http_url
+                .clone()
+                .unwrap_or_else(|| fail("discovery does not contain a Windows HTTP endpoint")),
+            token: discovery.token.clone(),
+        }
+    }
+
+    #[cfg(unix)]
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = Uuid::new_v4().to_string();
         let request = json!({"id": id, "token": self.token, "method": method, "params": params});
@@ -147,6 +177,31 @@ impl Connection {
             }
             return Ok(response.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    #[cfg(windows)]
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+        let url = format!("{}/invoke/{method}", self.http_url.trim_end_matches('/'));
+        let token = self.token.clone();
+        runtime.block_on(async move {
+            let response = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(token)
+                .json(&params)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let body: Value = response.json().await.map_err(|error| error.to_string())?;
+            if let Some(error) = body.get("error") {
+                return Err(error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .to_owned());
+            }
+            Ok(body.get("result").cloned().unwrap_or(Value::Null))
+        })
     }
 
     fn must(&mut self, method: &str, params: Value) -> Value {
@@ -318,42 +373,47 @@ fn main() {
             connection.must("capture_stop", json!({}))
         }
         "events" => {
-            let count: Option<usize> = flag_value(&args, "--count");
-            let seconds: Option<f64> = flag_value(&args, "--seconds");
-            connection.must("subscribe", json!({}));
-            let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
-            let mut seen = 0usize;
-            loop {
-                if count.is_some_and(|max| seen >= max)
-                    || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    break;
-                }
-                if let Some(deadline) = deadline {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    let _ = connection
-                        .stream
-                        .set_read_timeout(Some(remaining.max(Duration::from_millis(10))));
-                }
-                let mut line = String::new();
-                match connection.reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if line.contains("\"event\"") {
-                            print!("{line}");
-                            seen += 1;
-                        }
-                    }
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            || error.kind() == std::io::ErrorKind::TimedOut =>
+            #[cfg(windows)]
+            fail("events streaming is not yet available in the Windows floatctl client");
+            #[cfg(unix)]
+            {
+                let count: Option<usize> = flag_value(&args, "--count");
+                let seconds: Option<f64> = flag_value(&args, "--seconds");
+                connection.must("subscribe", json!({}));
+                let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
+                let mut seen = 0usize;
+                loop {
+                    if count.is_some_and(|max| seen >= max)
+                        || deadline.is_some_and(|deadline| Instant::now() >= deadline)
                     {
                         break;
                     }
-                    Err(error) => fail(format!("events: {error}")),
+                    if let Some(deadline) = deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let _ = connection
+                            .stream
+                            .set_read_timeout(Some(remaining.max(Duration::from_millis(10))));
+                    }
+                    let mut line = String::new();
+                    match connection.reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if line.contains("\"event\"") {
+                                print!("{line}");
+                                seen += 1;
+                            }
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                || error.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            break;
+                        }
+                        Err(error) => fail(format!("events: {error}")),
+                    }
                 }
+                return;
             }
-            return;
         }
         "script" => {
             let file = args.first().unwrap_or_else(|| usage());

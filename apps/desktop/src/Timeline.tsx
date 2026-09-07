@@ -22,12 +22,13 @@ import {
   clipStartSample,
   clipToPixels,
   durationFromSamples,
+  nearestBarTick,
   sampleToBeatTick,
   xToSample,
   type PeakData,
   type Viewport,
 } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane } from "./types";
+import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane } from "./types";
 import { WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
@@ -65,6 +66,7 @@ interface Props {
   sampleRate: number;
   tempoBpm: number;
   tempoChanges?: TempoChange[];
+  meterSegments?: MeterSegment[];
   revision: number;
   playheadSample: number;
   playing: boolean;
@@ -118,6 +120,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     sampleRate,
     tempoBpm,
     tempoChanges = [],
+    meterSegments = [],
     revision,
     playheadSample,
     playing,
@@ -172,7 +175,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<WebGL2Renderer | null>(null);
   const peaksRef = useRef<Map<string, PeakData>>(new Map());
-  const pendingPeaksRef = useRef<Set<string>>(new Set());
+  const pendingPeaksRef = useRef<Map<string, string>>(new Map());
+  const tracksRef = useRef(tracks);
   const clipboardRef = useRef<LocatedClip[]>([]);
   const dragRef = useRef<DragState | null>(null);
   const seekingRef = useRef(false);
@@ -185,8 +189,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
   const [markerDragDelta, setMarkerDragDelta] = useState<number>(0);
   const [peakVersion, setPeakVersion] = useState(0);
+  const [peakError, setPeakError] = useState<string | null>(null);
   const [surfaceVersion, setSurfaceVersion] = useState(0);
   const located = useMemo(() => locateClips(tracks), [tracks]);
+  tracksRef.current = tracks;
 
   // Tempo-map-only viewport for clip timebase conversion. The tick<->sample
   // helpers ignore the pixel geometry, so this stays valid before the canvas is
@@ -242,9 +248,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       sampleRate,
       tempoBpm,
       tempoChanges,
+      meterSegments,
       dpr,
     };
-  }, [sampleRate, tempoBpm, tempoChanges, tracks.length, view]);
+  }, [sampleRate, tempoBpm, tempoChanges, meterSegments, tracks.length, view]);
 
   const quantize = useCallback((sample: number, forceOff = false) => {
     if (snapMode === "off" || forceOff) {
@@ -255,7 +262,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
     let tickInterval = 960_000; // default 1/4 (beat)
     if (snapMode === "bar") {
-      tickInterval = 960_000 * 4;
+      const currentTick = sampleToBeatTick(sample, vp);
+      return beatTickToSample(nearestBarTick(currentTick, meterSegments), vp);
     } else if (snapMode === "1/2") {
       tickInterval = 960_000 * 2;
     } else if (snapMode === "1/4" || snapMode === "beat") {
@@ -289,7 +297,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const currentTick = sampleToBeatTick(sample, vp);
     const snappedTick = Math.max(0, Math.round(currentTick / tickInterval) * tickInterval);
     return beatTickToSample(snappedTick, vp);
-  }, [snapMode, sampleRate, tempoBpm, view.samplesPerPixel, buildViewport]);
+  }, [snapMode, sampleRate, tempoBpm, meterSegments, view.samplesPerPixel, buildViewport]);
 
   useLayoutEffect(() => {
     if (!glRef.current || !overlayRef.current) return;
@@ -323,14 +331,27 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         if (!plan) continue;
         const { startFrame: sourceStart, endFrame: sourceEnd, bins } = plan;
         if (!needsPeakRequest(peaksRef.current, {
-          clipId: clip.clip_id, startFrame: sourceStart, endFrame: sourceEnd, bins,
-        })) continue;
-        pendingPeaksRef.current.add(clip.clip_id);
-        void invoke<PeakQueryResponse>("query_peaks_with_coverage", {
-          mediaId: clip.content.value.media_id, channel: 0,
+          clipId: clip.clip_id, mediaId: clip.content.value.media_id,
           startFrame: sourceStart, endFrame: sourceEnd, bins,
-        }).then((response) => {
+        })) continue;
+        const mediaId = clip.content.value.media_id;
+        const requestToken = `${mediaId}:${sourceStart}:${sourceEnd}:${bins}:${crypto.randomUUID()}`;
+        pendingPeaksRef.current.set(clip.clip_id, requestToken);
+        const queryChannel = (channel: number) => invoke<PeakQueryResponse>("query_peaks_with_coverage", {
+          mediaId, channel, startFrame: sourceStart, endFrame: sourceEnd, bins,
+        });
+        void Promise.all([queryChannel(0), queryChannel(1).catch(() => null)]).then(([response, right]) => {
+          const liveClip = tracksRef.current.flatMap((track) => track.clips)
+            .find((candidate) => candidate.clip_id === clip.clip_id);
+          if (pendingPeaksRef.current.get(clip.clip_id) !== requestToken
+            || liveClip?.content.type !== "audio" || liveClip.content.value.media_id !== mediaId) return;
           const data = Float32Array.from(response.data);
+          if (right && right.data.length === response.data.length) {
+            for (let index = 0; index < data.length; index += 2) {
+              data[index] = Math.min(data[index], right.data[index]);
+              data[index + 1] = Math.max(data[index + 1], right.data[index + 1]);
+            }
+          }
           if (data.length !== bins * 2) {
             console.warn("query_peaks returned an unexpected bin count", { requested: bins, returned: data.length / 2, sourceStart, sourceEnd });
             return;
@@ -338,15 +359,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           if (response.clamped) console.warn("query_peaks range was clamped", {
             requested: [sourceStart, sourceEnd], covered: [response.start_frame, response.end_frame],
           });
-          const peak: PeakData = { data, bins: data.length / 2,
+          const peak: PeakData = { data, bins: data.length / 2, mediaId,
             startFrame: response.start_frame, endFrame: response.end_frame };
           peaksRef.current.set(clip.clip_id, peak);
           rendererRef.current?.updatePeaks(clip.clip_id, peak);
+          setPeakError(null);
           setPeakVersion((version) => version + 1);
-        }).finally(() => pendingPeaksRef.current.delete(clip.clip_id));
+        }).catch((error) => {
+          if (pendingPeaksRef.current.get(clip.clip_id) === requestToken) {
+            setPeakError(error instanceof Error ? error.message : String(error));
+          }
+        }).finally(() => {
+          if (pendingPeaksRef.current.get(clip.clip_id) === requestToken) {
+            pendingPeaksRef.current.delete(clip.clip_id);
+          }
+        });
       }
     }
-  }, [tracks, view.samplesPerPixel]);
+  }, [tracks, view.samplesPerPixel, peakVersion]);
 
   const previewTracks = useMemo(() => {
     const drag = dragRef.current;
@@ -935,6 +965,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null, trackId: layout?.trackId ?? null, sample });
       }}>
       <canvas ref={glRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+      {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
+        {t("timeline.waveformUnavailableRetry")}
+      </button>}
       {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{dropTarget.trackId ? t("timeline.dropOnTrack") : t("timeline.dropNewTrack")}</strong></div>}
 
       {/* Marker Lane */}

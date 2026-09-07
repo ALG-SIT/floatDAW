@@ -1,5 +1,6 @@
 //! Lock-free RT capture and Service-side master-meter analysis.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -13,6 +14,11 @@ pub const MASTER_SPECTRUM_FFT_SIZE: usize = 2_048;
 const ENERGY_RING_CAPACITY: usize = 1_024;
 const LUFS_FLOOR: f64 = -120.0;
 const TRUE_PEAK_RADIUS: isize = 16;
+const INTEGRATED_BIN_MIN_LUFS: f64 = -70.0;
+const INTEGRATED_BIN_MAX_LUFS: f64 = 20.0;
+const INTEGRATED_BIN_WIDTH_LU: f64 = 0.05;
+const INTEGRATED_BIN_COUNT: usize =
+    ((INTEGRATED_BIN_MAX_LUFS - INTEGRATED_BIN_MIN_LUFS) / INTEGRATED_BIN_WIDTH_LU) as usize + 1;
 
 /// Master loudness and true-peak values calculated outside the RT callback.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,7 +130,7 @@ struct EnergySlot {
 
 struct MeterAnalyzer {
     energy_read_sequence: u64,
-    energies_100ms: Vec<f64>,
+    energies_100ms: VecDeque<f64>,
     fft: std::sync::Arc<dyn RealToComplex<f32>>,
     fft_input: Vec<f32>,
     fft_output: Vec<realfft::num_complex::Complex32>,
@@ -140,7 +146,7 @@ impl MeterAnalyzer {
         let fft_scratch = fft.make_scratch_vec();
         Self {
             energy_read_sequence: 0,
-            energies_100ms: Vec::new(),
+            energies_100ms: VecDeque::with_capacity(30),
             fft,
             fft_input,
             fft_output,
@@ -158,8 +164,14 @@ pub(crate) struct MasterMeter {
     energy_frames: AtomicU32,
     energy_write_sequence: AtomicU64,
     energy_ring: Box<[EnergySlot]>,
+    integrated_recent: [AtomicU64; 4],
+    integrated_epoch: AtomicU64,
+    integrated_counts: Box<[AtomicU64]>,
+    integrated_sums: Box<[AtomicU64]>,
     sample_write_sequence: AtomicU64,
     sample_ring: Box<[AtomicU64]>,
+    true_peak_weights: [[f64; TRUE_PEAK_RADIUS as usize * 2]; 3],
+    true_peak_hold_bits: AtomicU32,
     analyzer: Mutex<MeterAnalyzer>,
 }
 
@@ -179,10 +191,20 @@ impl MasterMeter {
                     energy: AtomicU64::new(0.0_f64.to_bits()),
                 })
                 .collect(),
+            integrated_recent: std::array::from_fn(|_| AtomicU64::new(0.0_f64.to_bits())),
+            integrated_epoch: AtomicU64::new(0),
+            integrated_counts: (0..INTEGRATED_BIN_COUNT)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            integrated_sums: (0..INTEGRATED_BIN_COUNT)
+                .map(|_| AtomicU64::new(0.0_f64.to_bits()))
+                .collect(),
             sample_write_sequence: AtomicU64::new(0),
             sample_ring: (0..MASTER_SPECTRUM_FFT_SIZE)
                 .map(|_| AtomicU64::new(0))
                 .collect(),
+            true_peak_weights: true_peak_weights(),
+            true_peak_hold_bits: AtomicU32::new(0),
             analyzer: Mutex::new(MeterAnalyzer::new()),
         }
     }
@@ -200,6 +222,7 @@ impl MasterMeter {
         let sample_index = sample_sequence as usize & (self.sample_ring.len() - 1);
         let packed = u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32);
         self.sample_ring[sample_index].store(packed, Ordering::Relaxed);
+        self.capture_true_peak(sample_sequence, left, right);
         self.sample_write_sequence
             .store(sample_sequence.wrapping_add(1), Ordering::Release);
 
@@ -218,12 +241,13 @@ impl MasterMeter {
         self.energy_frames.store(0, Ordering::Relaxed);
         let sequence = self.energy_write_sequence.load(Ordering::Relaxed);
         let slot = &self.energy_ring[sequence as usize % self.energy_ring.len()];
-        slot.energy
-            .store((sum / f64::from(frames)).to_bits(), Ordering::Relaxed);
+        let block_energy = sum / f64::from(frames);
+        slot.energy.store(block_energy.to_bits(), Ordering::Relaxed);
         slot.sequence
             .store(sequence.wrapping_add(1), Ordering::Release);
         self.energy_write_sequence
             .store(sequence.wrapping_add(1), Ordering::Release);
+        self.capture_integrated_block(sequence, block_energy);
     }
 
     pub(crate) fn snapshot(&self) -> MasterMeterSnapshot {
@@ -232,12 +256,13 @@ impl MasterMeter {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.refresh_energies(&mut analyzer);
-        let samples = self.latest_samples();
         MasterMeterSnapshot {
-            lufs_m: window_loudness(&analyzer.energies_100ms, 4) as f32,
-            lufs_s: window_loudness(&analyzer.energies_100ms, 30) as f32,
-            lufs_i: integrated_loudness(&analyzer.energies_100ms) as f32,
-            true_peak_db: true_peak_db(&samples) as f32,
+            lufs_m: window_loudness(analyzer.energies_100ms.make_contiguous(), 4) as f32,
+            lufs_s: window_loudness(analyzer.energies_100ms.make_contiguous(), 30) as f32,
+            lufs_i: self.integrated_loudness() as f32,
+            true_peak_db: amplitude_to_db(f64::from(f32::from_bits(
+                self.true_peak_hold_bits.swap(0, Ordering::AcqRel),
+            ))) as f32,
         }
     }
 
@@ -295,13 +320,110 @@ impl MasterMeter {
         while sequence < end {
             let slot = &self.energy_ring[sequence as usize % self.energy_ring.len()];
             if slot.sequence.load(Ordering::Acquire) == sequence.wrapping_add(1) {
+                if analyzer.energies_100ms.len() == 30 {
+                    analyzer.energies_100ms.pop_front();
+                }
                 analyzer
                     .energies_100ms
-                    .push(f64::from_bits(slot.energy.load(Ordering::Relaxed)));
+                    .push_back(f64::from_bits(slot.energy.load(Ordering::Relaxed)));
             }
             sequence = sequence.wrapping_add(1);
         }
         analyzer.energy_read_sequence = end;
+    }
+
+    fn capture_integrated_block(&self, sequence: u64, energy: f64) {
+        self.integrated_recent[sequence as usize % 4].store(energy.to_bits(), Ordering::Relaxed);
+        if sequence < 3 {
+            return;
+        }
+        let block_energy = self
+            .integrated_recent
+            .iter()
+            .map(|slot| f64::from_bits(slot.load(Ordering::Relaxed)))
+            .sum::<f64>()
+            / 4.0;
+        let lufs = energy_to_lufs(block_energy);
+        if lufs < INTEGRATED_BIN_MIN_LUFS {
+            return;
+        }
+        let bin = (((lufs.min(INTEGRATED_BIN_MAX_LUFS) - INTEGRATED_BIN_MIN_LUFS)
+            / INTEGRATED_BIN_WIDTH_LU)
+            .floor() as usize)
+            .min(INTEGRATED_BIN_COUNT - 1);
+        self.integrated_epoch.fetch_add(1, Ordering::AcqRel);
+        let sum = f64::from_bits(self.integrated_sums[bin].load(Ordering::Relaxed));
+        self.integrated_sums[bin].store((sum + block_energy).to_bits(), Ordering::Relaxed);
+        self.integrated_counts[bin].fetch_add(1, Ordering::Relaxed);
+        self.integrated_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn integrated_loudness(&self) -> f64 {
+        for _ in 0..3 {
+            let before = self.integrated_epoch.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                continue;
+            }
+            let mut absolute_sum = 0.0;
+            let mut absolute_count = 0_u64;
+            for index in 0..INTEGRATED_BIN_COUNT {
+                absolute_sum += f64::from_bits(self.integrated_sums[index].load(Ordering::Relaxed));
+                absolute_count = absolute_count
+                    .saturating_add(self.integrated_counts[index].load(Ordering::Relaxed));
+            }
+            if self.integrated_epoch.load(Ordering::Acquire) != before {
+                continue;
+            }
+            if absolute_count == 0 {
+                return LUFS_FLOOR;
+            }
+            let relative_gate_lufs = energy_to_lufs(absolute_sum / absolute_count as f64) - 10.0;
+            let first_bin = (((relative_gate_lufs.max(INTEGRATED_BIN_MIN_LUFS)
+                - INTEGRATED_BIN_MIN_LUFS)
+                / INTEGRATED_BIN_WIDTH_LU)
+                .ceil() as usize)
+                .min(INTEGRATED_BIN_COUNT - 1);
+            let mut gated_sum = 0.0;
+            let mut gated_count = 0_u64;
+            for index in first_bin..INTEGRATED_BIN_COUNT {
+                gated_sum += f64::from_bits(self.integrated_sums[index].load(Ordering::Relaxed));
+                gated_count = gated_count
+                    .saturating_add(self.integrated_counts[index].load(Ordering::Relaxed));
+            }
+            if self.integrated_epoch.load(Ordering::Acquire) != before {
+                continue;
+            }
+            return if gated_count == 0 {
+                LUFS_FLOOR
+            } else {
+                energy_to_lufs(gated_sum / gated_count as f64)
+            };
+        }
+        LUFS_FLOOR
+    }
+
+    fn capture_true_peak(&self, sequence: u64, left: f32, right: f32) {
+        let mut peak = left.abs().max(right.abs());
+        if sequence >= (TRUE_PEAK_RADIUS as u64 * 2 - 1) {
+            let start = sequence + 1 - TRUE_PEAK_RADIUS as u64 * 2;
+            for weights in &self.true_peak_weights {
+                let mut values = [0.0_f64; 2];
+                let mut weight_sum = 0.0;
+                for (offset, weight) in weights.iter().enumerate() {
+                    let packed = self.sample_ring
+                        [(start as usize + offset) % self.sample_ring.len()]
+                    .load(Ordering::Relaxed);
+                    values[0] += f64::from(f32::from_bits(packed as u32)) * weight;
+                    values[1] += f64::from(f32::from_bits((packed >> 32) as u32)) * weight;
+                    weight_sum += weight;
+                }
+                if weight_sum.abs() > f64::EPSILON {
+                    peak = peak.max((values[0] / weight_sum).abs() as f32);
+                    peak = peak.max((values[1] / weight_sum).abs() as f32);
+                }
+            }
+        }
+        atomic_max_f32(&self.true_peak_hold_bits, peak);
     }
 
     fn latest_samples(&self) -> Vec<(f32, f32)> {
@@ -333,71 +455,32 @@ fn window_loudness(energies: &[f64], blocks: usize) -> f64 {
     energy_to_lufs(mean(&energies[energies.len() - blocks..]))
 }
 
-fn integrated_loudness(energies: &[f64]) -> f64 {
-    if energies.len() < 4 {
-        return LUFS_FLOOR;
-    }
-    let mut blocks_400ms = Vec::with_capacity(energies.len() - 3);
-    for window in energies.windows(4) {
-        blocks_400ms.push(mean(window));
-    }
-    let absolute_energy = lufs_to_energy(-70.0);
-    let absolute_gated: Vec<f64> = blocks_400ms
-        .iter()
-        .copied()
-        .filter(|energy| *energy >= absolute_energy)
-        .collect();
-    if absolute_gated.is_empty() {
-        return LUFS_FLOOR;
-    }
-    let relative_gate = mean(&absolute_gated) * 0.1;
-    let mut gated_sum = 0.0;
-    let mut gated_count = 0usize;
-    for energy in absolute_gated {
-        if energy >= relative_gate {
-            gated_sum += energy;
-            gated_count += 1;
-        }
-    }
-    if gated_count == 0 {
-        LUFS_FLOOR
-    } else {
-        energy_to_lufs(gated_sum / gated_count as f64)
-    }
+fn true_peak_weights() -> [[f64; TRUE_PEAK_RADIUS as usize * 2]; 3] {
+    let radius = TRUE_PEAK_RADIUS;
+    std::array::from_fn(|phase_index| {
+        let phase = phase_index + 1;
+        std::array::from_fn(|offset| {
+            let index = -radius + 1 + offset as isize;
+            let distance = f64::from(phase as u32) * 0.25 - index as f64;
+            let window = 0.5 + 0.5 * (std::f64::consts::PI * distance / radius as f64).cos();
+            sinc(distance) * window
+        })
+    })
 }
 
-fn true_peak_db(samples: &[(f32, f32)]) -> f64 {
-    if samples.is_empty() {
-        return LUFS_FLOOR;
-    }
-    let mut peak = samples.iter().fold(0.0_f64, |peak, &(left, right)| {
-        peak.max(f64::from(left.abs().max(right.abs())))
-    });
-    let radius = TRUE_PEAK_RADIUS;
-    if samples.len() > (radius as usize * 2 + 1) {
-        for center in radius..samples.len() as isize - radius - 1 {
-            for phase in 1..4 {
-                let position = center as f64 + f64::from(phase) * 0.25;
-                let mut values = [0.0_f64; 2];
-                let mut weight_sum = 0.0;
-                for index in center - radius + 1..=center + radius {
-                    let distance = position - index as f64;
-                    let window =
-                        0.5 + 0.5 * (std::f64::consts::PI * distance / radius as f64).cos();
-                    let weight = sinc(distance) * window;
-                    let sample = samples[index as usize];
-                    values[0] += f64::from(sample.0) * weight;
-                    values[1] += f64::from(sample.1) * weight;
-                    weight_sum += weight;
-                }
-                if weight_sum.abs() > f64::EPSILON {
-                    peak = peak.max((values[0] / weight_sum).abs());
-                    peak = peak.max((values[1] / weight_sum).abs());
-                }
-            }
+fn atomic_max_f32(target: &AtomicU32, value: f32) {
+    let mut current = target.load(Ordering::Relaxed);
+    while value.to_bits() > current {
+        match target.compare_exchange_weak(
+            current,
+            value.to_bits(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
         }
     }
-    amplitude_to_db(peak)
 }
 
 fn sinc(value: f64) -> f64 {
@@ -419,10 +502,6 @@ fn energy_to_lufs(energy: f64) -> f64 {
     } else {
         (-0.691 + 10.0 * energy.log10()).max(LUFS_FLOOR)
     }
-}
-
-fn lufs_to_energy(lufs: f64) -> f64 {
-    10.0_f64.powf((lufs + 0.691) / 10.0)
 }
 
 fn amplitude_to_db(amplitude: f64) -> f64 {
@@ -479,5 +558,32 @@ fn normalize_biquad(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Biq
         b2: b2 / a0,
         a1: a1 / a0,
         a2: a2 / a0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn true_peak_is_held_until_the_next_snapshot() {
+        let meter = MasterMeter::new(48_000);
+        meter.capture(&[1.25, 0.0]);
+        for _ in 0..MASTER_SPECTRUM_FFT_SIZE {
+            meter.capture(&[0.0, 0.0]);
+        }
+        assert!(meter.snapshot().true_peak_db > 1.8);
+        assert_eq!(meter.snapshot().true_peak_db, LUFS_FLOOR as f32);
+    }
+
+    #[test]
+    fn integrated_loudness_does_not_depend_on_energy_ring_polling() {
+        let meter = MasterMeter::new(48_000);
+        let energy = 0.01;
+        for sequence in 0..(ENERGY_RING_CAPACITY as u64 * 3) {
+            meter.capture_integrated_block(sequence, energy);
+        }
+        let expected = energy_to_lufs(energy);
+        assert!((meter.integrated_loudness() - expected).abs() < 0.001);
     }
 }

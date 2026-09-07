@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use float_core::{
     Actor, AddClip, AddTrack, ApplyContext, AudioClipContent, Batch, ClipContent, ClipExtent,
     ClipId, ClipPlacement, Command, CommandBus, CommandPolicy, Db, DeleteClip, DurationValue, Edge,
-    Fade, FadeCurve, MediaId, MixerState, MoveClip, PermissionLevel, Project, ProjectId,
-    ProjectMeta, SampleTime, SetClipGain, SetClipMuted, SetClipReversed, SetFade, SplitClip,
-    StretchMode, TimeSignature, Timestamp, TrackId, TrackKind, TrimClip,
+    EffectInstance, Fade, FadeCurve, InstanceId, MediaId, MixerState, MoveClip, PermissionLevel,
+    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SetClipGain,
+    SetClipMuted, SetClipReversed, SetFade, SplitClip, StretchMode, TimeSignature, Timestamp,
+    Track, TrackId, TrackKind, TrackMixState, TrimClip,
 };
 use float_engine::{
     AudioBackendAdapter, AudioOutputStream, CallbackTimingSummary, EngineService,
@@ -232,6 +233,85 @@ fn context(timestamp: i64) -> ApplyContext {
         Timestamp::new(timestamp),
         CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
     )
+}
+
+#[test]
+fn save_captures_live_opaque_plugin_state_once_and_reload_accepts_the_blob() {
+    let project_dir = tempdir().unwrap();
+    let instance = InstanceId::from_uuid(id(9_001));
+    let mut effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+        },
+        "opaque-state",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 0.25);
+    let track = Track::from_parts(
+        TrackId::from_uuid(id(9_002)),
+        TrackKind::Audio,
+        "stateful",
+        Vec::new(),
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(9_003)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![track],
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new_with_project_dir(
+        CommandBus::new(project),
+        HashMap::new(),
+        16,
+        project_dir.path(),
+    )
+    .unwrap();
+
+    let first = service
+        .save_project(project_dir.path(), env!("CARGO_PKG_VERSION"))
+        .unwrap();
+    let first_revision = first.manifest().project_revision();
+    let state_ref = service.project().tracks()[0].chain()[0]
+        .state_ref()
+        .cloned()
+        .expect("save must attach the captured state through CommandBus");
+    assert!(
+        !float_persist::load_plugin_state(project_dir.path(), &state_ref)
+            .unwrap()
+            .is_empty()
+    );
+
+    let second = service
+        .save_project(project_dir.path(), env!("CARGO_PKG_VERSION"))
+        .unwrap();
+    assert_eq!(second.manifest().project_revision(), first_revision);
+    service.shutdown().unwrap();
+
+    let loaded = float_persist::load_project(project_dir.path())
+        .into_loaded()
+        .unwrap();
+    let reloaded = EngineService::new_with_project_dir(
+        CommandBus::with_revision(loaded.into_project(), first_revision),
+        HashMap::new(),
+        16,
+        project_dir.path(),
+    )
+    .unwrap();
+    assert!(reloaded.render_current(0, 1).unwrap().warnings.is_empty());
+    reloaded.shutdown().unwrap();
 }
 
 #[test]
@@ -661,4 +741,64 @@ fn background_history_log_retains_every_committed_line_through_an_explicit_save(
     assert_eq!(revisions, sorted, "history lines must stay in commit order");
 
     service.shutdown().unwrap();
+}
+
+#[test]
+fn sample_rate_change_prepares_media_and_graph_before_atomic_publish() {
+    let project_dir = tempdir().unwrap();
+    let source_path = project_dir.path().join("rate.wav");
+    let mut writer = hound::WavWriter::create(
+        &source_path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for frame in 0..4_800 {
+        writer
+            .write_sample((frame as f32 / 20.0).sin() * 0.25)
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(950)),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    service.enable_history_log(project_dir.path());
+    service
+        .import_wav(
+            &MediaImportService::new(project_dir.path(), 48_000),
+            &source_path,
+            MediaId::from_uuid(id(951)),
+            context(1),
+        )
+        .unwrap();
+    let before = service.snapshot();
+    assert!(service.update_sample_rate(0).is_err());
+    assert_eq!(service.revision(), before.revision());
+    assert_eq!(service.project().meta().sample_rate(), 48_000);
+
+    let revision = service.update_sample_rate(44_100).unwrap();
+    assert_eq!(service.project().meta().sample_rate(), 44_100);
+    assert_eq!(revision.get(), before.revision().get() + 1);
+    assert!(service.snapshot().history().is_empty());
+    let asset = &service.project().pool()[0];
+    assert!(asset.proxy_ref().ends_with("-44100.wav"));
+    assert!(project_dir.path().join(asset.proxy_ref()).exists());
+    service.render_current(0, 100).unwrap();
 }

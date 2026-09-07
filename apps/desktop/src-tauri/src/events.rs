@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use serde::Serialize;
 
+const SUBSCRIBER_QUEUE_CAPACITY: usize = 256;
+
 /// Destination for named JSON events (`float://event`, `float://import-progress`, ...).
 pub trait EventSink: Clone + Send + Sync + 'static {
     /// Delivers one already-serialized event payload. Delivery failures are best-effort.
@@ -80,13 +82,13 @@ pub struct BroadcastEvent {
 /// Subscribers whose receiver has been dropped are pruned on the next emit.
 #[derive(Clone, Default)]
 pub struct EventBroadcaster {
-    subscribers: Arc<Mutex<Vec<mpsc::Sender<BroadcastEvent>>>>,
+    subscribers: Arc<Mutex<Vec<mpsc::SyncSender<BroadcastEvent>>>>,
 }
 
 impl EventBroadcaster {
     /// Registers a new subscriber and returns its receiver.
     pub fn subscribe(&self) -> mpsc::Receiver<BroadcastEvent> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_QUEUE_CAPACITY);
         if let Ok(mut subscribers) = self.subscribers.lock() {
             subscribers.push(sender);
         }
@@ -105,12 +107,18 @@ impl EventSink for EventBroadcaster {
             return;
         };
         subscribers.retain(|subscriber| {
-            subscriber
-                .send(BroadcastEvent {
-                    event: name.to_owned(),
-                    payload: payload.clone(),
-                })
-                .is_ok()
+            match subscriber.try_send(BroadcastEvent {
+                event: name.to_owned(),
+                payload: payload.clone(),
+            }) {
+                Ok(()) => true,
+                // A slow subscriber is disconnected at the bounded queue limit.
+                // Socket/SSE clients treat disconnect as event loss and reconnect by
+                // querying a fresh project projection before subscribing again.
+                Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                    false
+                }
+            }
         });
     }
 }
@@ -148,5 +156,16 @@ mod tests {
         broadcaster.emit_json("float://event", serde_json::Value::Null);
         assert_eq!(broadcaster.subscriber_count(), 1);
         assert_eq!(b.recv().unwrap().payload, serde_json::Value::Null);
+    }
+
+    #[test]
+    fn slow_subscriber_is_disconnected_at_bounded_capacity() {
+        let broadcaster = EventBroadcaster::default();
+        let receiver = broadcaster.subscribe();
+        for sequence in 0..=SUBSCRIBER_QUEUE_CAPACITY {
+            broadcaster.emit_event("float://event", serde_json::json!({"sequence": sequence}));
+        }
+        assert_eq!(broadcaster.subscriber_count(), 0);
+        assert_eq!(receiver.into_iter().count(), SUBSCRIBER_QUEUE_CAPACITY);
     }
 }

@@ -1,4 +1,4 @@
-import type { ClipDetail, ClipPlacement, DurationValue, TempoChange, TrackDetail } from "./types";
+import type { ClipDetail, ClipPlacement, DurationValue, MeterSegment, TempoChange, TrackDetail } from "./types";
 
 export const TICKS_PER_QUARTER = 960_000;
 
@@ -67,8 +67,62 @@ export interface Viewport {
   tempoBpm: number;
   /** Canonical piecewise-constant tempo map. */
   tempoChanges?: TempoChange[];
+  /** Canonical meter projection supplied by Core. */
+  meterSegments?: MeterSegment[];
   /** Ratio between physical canvas pixels and CSS pixels. */
   dpr: number;
+}
+
+function normalizedMeterSegments(segments?: MeterSegment[]): MeterSegment[] {
+  return segments?.length ? segments : [{
+    id: "default", start_beat: 0, time_signature: { numerator: 4, denominator: 4 },
+  }];
+}
+
+function meterSegmentIndexAt(tick: number, map: MeterSegment[]): number {
+  let index = 0;
+  for (let candidate = 1; candidate < map.length; candidate++) {
+    if (map[candidate].start_beat > tick) break;
+    index = candidate;
+  }
+  return index;
+}
+
+/** Returns the closest canonical bar boundary; every meter change starts a new bar. */
+export function nearestBarTick(tick: number, segments?: MeterSegment[]): number {
+  const map = normalizedMeterSegments(segments);
+  const index = meterSegmentIndexAt(tick, map);
+  const segment = map[index];
+  const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
+  const barTicks = beatTicks * segment.time_signature.numerator;
+  const local = Math.round((tick - segment.start_beat) / barTicks);
+  const candidate = Math.max(segment.start_beat, segment.start_beat + local * barTicks);
+  const next = map[index + 1]?.start_beat;
+  if (next !== undefined && candidate > next) return next;
+  return Math.max(0, candidate);
+}
+
+/** Formats a project tick using the meter section active at that tick. */
+export function meterPosition(tick: number, segments?: MeterSegment[]): { bar: number; beat: number; isBar: boolean } {
+  const map = normalizedMeterSegments(segments);
+  const index = meterSegmentIndexAt(tick, map);
+  let precedingBars = 0;
+  for (let candidate = 0; candidate < index; candidate++) {
+    const segment = map[candidate];
+    const next = map[candidate + 1];
+    const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
+    const barTicks = beatTicks * segment.time_signature.numerator;
+    precedingBars += Math.ceil((next.start_beat - segment.start_beat) / barTicks);
+  }
+  const segment = map[index];
+  const beatTicks = TICKS_PER_QUARTER * 4 / segment.time_signature.denominator;
+  const barTicks = beatTicks * segment.time_signature.numerator;
+  const local = Math.max(0, tick - segment.start_beat);
+  return {
+    bar: precedingBars + Math.floor(local / barTicks) + 1,
+    beat: Math.floor((local % barTicks) / beatTicks) + 1,
+    isBar: local % barTicks === 0,
+  };
 }
 
 export interface PeakData {
@@ -78,6 +132,8 @@ export interface PeakData {
   /** Source-frame range represented by this data. */
   startFrame: number;
   endFrame: number;
+  /** Media identity prevents a relink/replacement from reusing stale samples. */
+  mediaId: string;
 }
 
 export interface TimelineRenderer {

@@ -7,7 +7,7 @@ use float_core::{Batch, CreativeIntentId, PreferenceAction, RefineRouting};
 use float_dsp::AnalysisSummary;
 use float_persist::{
     Anonymization, ExportPolicy, Granularity, JournalRecord, SharedAnalysisDelta, SharedMetadata,
-    SharedOutputFeatures, SharedRecord, export, read_journal_log,
+    SharedOutputFeatures, SharedRecord, anonymize_batch, export, read_journal_log,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -363,7 +363,7 @@ pub fn export_training_examples(
             let command_batch = match policy.granularity {
                 Granularity::MeasurementsOnly => None,
                 Granularity::MeasurementsPlusBatch | Granularity::FullTrajectory => {
-                    Some(example.command_batch.clone())
+                    Some(anonymize_batch(&example.command_batch, policy.anonymize))
                 }
             };
 

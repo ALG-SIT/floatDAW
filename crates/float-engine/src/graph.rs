@@ -66,6 +66,14 @@ pub enum GraphCompileError {
         /// Persistence or state-decoding failure.
         message: String,
     },
+    /// A live external plug-in could not provide its opaque state for persistence.
+    #[error("live plug-in {instance:?} state capture failed: {message}")]
+    PluginStateCapture {
+        /// Runtime effect instance whose state could not be captured.
+        instance: InstanceId,
+        /// Sanitized backend failure.
+        message: String,
+    },
     /// Persisted bus sends contained a cycle that command validation should reject.
     #[error("bus send routing contains a cycle")]
     RoutingCycle,
@@ -363,6 +371,15 @@ impl GraphCompiler {
                             });
                             continue;
                         };
+                        if let Some(state) = state.as_deref()
+                            && chain.load_state(state).is_err()
+                        {
+                            warnings.push(GraphCompileWarning {
+                                code: "plugin_state_load_failed",
+                                instance_id: effect.id(),
+                            });
+                            continue;
+                        }
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
@@ -396,6 +413,16 @@ impl GraphCompiler {
                         });
                         continue;
                     }
+                    let chain = SandboxGainChain::new(effect.latency_samples());
+                    if let Some(state) = state.as_deref()
+                        && chain.load_state(state).is_err()
+                    {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_state_load_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
@@ -406,9 +433,7 @@ impl GraphCompiler {
                                     * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
                             ),
                         ),
-                        processor: CompiledProcessorKind::SandboxGain(Box::new(
-                            SandboxGainChain::new(effect.latency_samples()),
-                        )),
+                        processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
                     };
                     let mut valid = true;
                     for (parameter, value) in effect.params() {
@@ -435,6 +460,15 @@ impl GraphCompiler {
                         });
                         continue;
                     };
+                    if let Some(state) = state.as_deref()
+                        && chain.load_state(state).is_err()
+                    {
+                        warnings.push(GraphCompileWarning {
+                            code: "plugin_state_load_failed",
+                            instance_id: effect.id(),
+                        });
+                        continue;
+                    }
                     let processor = CompiledProcessor {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
@@ -888,7 +922,7 @@ impl GraphCompiler {
             sends,
             bus_order,
             master,
-            master_meter: crate::metering::MasterMeter::new(sample_rate),
+            master_meter: Arc::new(crate::metering::MasterMeter::new(sample_rate)),
             track_output_scratch,
             track_pre_fader_scratch,
             warnings,
@@ -962,7 +996,7 @@ pub struct CompiledGraph {
     sends: Vec<CompiledSend>,
     bus_order: Vec<usize>,
     master: Option<usize>,
-    master_meter: crate::metering::MasterMeter,
+    master_meter: Arc<crate::metering::MasterMeter>,
     track_output_scratch: Vec<Vec<AtomicStereoSample>>,
     track_pre_fader_scratch: Vec<Vec<AtomicStereoSample>>,
     warnings: Vec<GraphCompileWarning>,
@@ -977,6 +1011,12 @@ pub struct CompiledGraph {
 }
 
 impl CompiledGraph {
+    pub(crate) fn inherit_master_meter(&mut self, previous: &Self) {
+        if self.sample_rate == previous.sample_rate {
+            self.master_meter = Arc::clone(&previous.master_meter);
+        }
+    }
+
     /// Returns the monotonically increasing Service compilation generation.
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -1316,6 +1356,42 @@ impl CompiledGraph {
             }
         }
         map
+    }
+
+    /// Captures every live external processor's opaque state outside the RT path.
+    pub(crate) fn capture_external_plugin_states(
+        &self,
+    ) -> Result<Vec<(InstanceId, Vec<u8>)>, GraphCompileError> {
+        let mut states = Vec::new();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                let state = match &processor.processor {
+                    CompiledProcessorKind::BuiltIn(_) => continue,
+                    CompiledProcessorKind::SandboxGain(chain) => {
+                        chain.save_state().map_err(|error| {
+                            GraphCompileError::PluginStateCapture {
+                                instance: processor.instance_id,
+                                message: error.to_string(),
+                            }
+                        })?
+                    }
+                    CompiledProcessorKind::Hosted { chain_index, .. } => track
+                        .hosted_chain
+                        .as_ref()
+                        .ok_or_else(|| GraphCompileError::PluginStateCapture {
+                            instance: processor.instance_id,
+                            message: "hosted CLAP chain is unavailable".to_owned(),
+                        })?
+                        .save_state(*chain_index)
+                        .map_err(|error| GraphCompileError::PluginStateCapture {
+                            instance: processor.instance_id,
+                            message: error.to_string(),
+                        })?,
+                };
+                states.push((processor.instance_id, state));
+            }
+        }
+        Ok(states)
     }
 
     pub(crate) fn drop_audit(&self) -> Arc<AtomicBool> {
@@ -3147,7 +3223,7 @@ impl CompiledFade {
     }
 }
 
-fn resolve_extent_samples(
+pub(crate) fn resolve_extent_samples(
     placement: ClipPlacement,
     extent: ClipExtent,
     tempo_map: &float_core::TempoMap,

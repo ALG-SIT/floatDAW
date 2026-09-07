@@ -1,5 +1,8 @@
 # Float DAW UI/UX 実装監査
 
+> “完了” below means implemented for this audit's UI scope. Native verification, model quality,
+> and release readiness are separate states defined in `docs/current_implementation_status.md`.
+
 **監査日:** 2026-07-18  
 **参照ガイド:** `/Users/maluyuu/Downloads/float-daw-ui-ux-integration-guide.md`
 

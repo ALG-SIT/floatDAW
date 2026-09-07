@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use float_core::{
     Actor, ApplyContext, BeatTick, ClipContent, ClipExtent, ClipPlacement, CommandBus,
-    CommandPolicy, MixerState, PermissionLevel, Project, ProjectId, ProjectMeta, TimeSignature,
-    Timestamp, Track, TrackId, TrackKind,
+    CommandPolicy, MidiEventKind, MixerState, PermissionLevel, Project, ProjectId, ProjectMeta,
+    TimeSignature, Timestamp, Track, TrackId, TrackKind,
 };
 use float_engine::{
     AudioInputAdapter, AudioRecordingCommit, AudioRecordingWriter, BackendEvent, EngineService,
@@ -141,6 +141,23 @@ fn audio_input_callback_allocates_nothing_and_reports_overflow() {
 }
 
 #[test]
+fn stereo_overflow_preserves_frame_alignment_and_timeline_with_silence() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("stereo-overflow.wav");
+    let (mut sink, writer) = AudioRecordingWriter::create(&path, RATE, 2, 4).unwrap();
+    sink.push(&[1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]);
+    let recorded = writer.finish().unwrap();
+    assert_eq!(recorded.frames, 4);
+    assert_eq!(recorded.dropped_samples, 4);
+    let samples: Vec<f32> = hound::WavReader::open(recorded.path)
+        .unwrap()
+        .samples::<f32>()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(samples, [1.0, -1.0, 2.0, -2.0, 0.0, 0.0, 0.0, 0.0]);
+}
+
+#[test]
 fn audio_count_in_gate_discards_an_exact_sample_prefix() {
     let directory = tempdir().unwrap();
     let (sink, mut writer) =
@@ -222,6 +239,82 @@ fn midi_timestamps_create_exact_notes_and_one_undoable_clip() {
         .unwrap();
     assert!(service.snapshot().project().tracks()[1].clips().is_empty());
     service.shutdown().unwrap();
+}
+
+#[test]
+fn midi_recording_keeps_controllers_expression_and_overlapping_same_key_notes() {
+    let events = [
+        MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 100,
+        },
+        MidiInputEvent {
+            sample_offset: 100,
+            status: 0x90,
+            data1: 60,
+            data2: 90,
+        },
+        MidiInputEvent {
+            sample_offset: 200,
+            status: 0xb0,
+            data1: 64,
+            data2: 127,
+        },
+        MidiInputEvent {
+            sample_offset: 300,
+            status: 0xe0,
+            data1: 0,
+            data2: 64,
+        },
+        MidiInputEvent {
+            sample_offset: 400,
+            status: 0xd0,
+            data1: 80,
+            data2: 0,
+        },
+        MidiInputEvent {
+            sample_offset: 500,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        },
+        MidiInputEvent {
+            sample_offset: 600,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        },
+    ];
+    let (_, content) =
+        recorded_midi_content(&events, 0, 700, project().meta().tempo_map()).unwrap();
+    assert_eq!(content.notes.len(), 2);
+    assert!(content.notes[0].start < content.notes[1].start);
+    assert_eq!(content.events.len(), 3);
+    assert!(matches!(
+        content.events[0].kind,
+        MidiEventKind::ControlChange {
+            controller: 64,
+            value: 127
+        }
+    ));
+    assert!(matches!(
+        content.events[1].kind,
+        MidiEventKind::PitchBend { value: 8_192 }
+    ));
+    assert!(matches!(
+        content.events[2].kind,
+        MidiEventKind::ChannelPressure { value: 80 }
+    ));
+
+    let wrong_channel = [MidiInputEvent {
+        sample_offset: 0,
+        status: 0x91,
+        data1: 60,
+        data2: 100,
+    }];
+    assert!(recorded_midi_content(&wrong_channel, 0, 1, project().meta().tempo_map()).is_err());
 }
 
 #[test]

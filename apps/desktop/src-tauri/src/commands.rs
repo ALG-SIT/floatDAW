@@ -144,7 +144,12 @@ pub async fn import_media(
     let selected = app
         .dialog()
         .file()
-        .add_filter("WAV audio", &["wav", "wave"])
+        .add_filter(
+            "Audio",
+            &[
+                "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+            ],
+        )
         .blocking_pick_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -162,7 +167,12 @@ pub async fn pick_audio_file(app: tauri::AppHandle) -> Result<Option<String>, St
     let selected = app
         .dialog()
         .file()
-        .add_filter("WAV audio", &["wav", "wave"])
+        .add_filter(
+            "Audio",
+            &[
+                "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+            ],
+        )
         .blocking_pick_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -253,7 +263,12 @@ pub async fn relink_missing_media(
     let selected = app
         .dialog()
         .file()
-        .add_filter("WAV audio", &["wav", "wave"])
+        .add_filter(
+            "Audio",
+            &[
+                "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+            ],
+        )
         .blocking_pick_file();
     let Some(selected) = selected else {
         return Ok(None);
@@ -586,6 +601,11 @@ pub async fn export_audio(
 }
 
 #[tauri::command]
+pub async fn cancel_export(state: State<'_, Arc<DesktopRuntime>>) -> Result<bool, String> {
+    state.facade.cancel_export().map_err(error_string)
+}
+
+#[tauri::command]
 pub async fn consolidate_clips(
     state: State<'_, Arc<DesktopRuntime>>,
     clip_ids: Vec<ClipId>,
@@ -661,10 +681,9 @@ pub async fn set_app_settings(
 ) -> Result<(), String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let path = config_dir.join("settings.json");
-    crate::settings::save_settings(&path, &settings)?;
 
     if !apply_audio {
-        return Ok(());
+        return crate::settings::save_settings(&path, &settings);
     }
 
     if let Some(audio_host) = state.audio.lock().map_err(|e| e.to_string())?.as_ref() {
@@ -685,7 +704,7 @@ pub async fn set_app_settings(
         .set_metronome(metronome_enabled, settings.audio.metronome_volume)
         .map_err(|e| e.to_string())?;
 
-    Ok(())
+    crate::settings::save_settings(&path, &settings)
 }
 
 #[tauri::command]
@@ -871,11 +890,12 @@ pub struct ChatAiResult {
 struct UnregisterGuard<'a> {
     registry: &'a crate::ai_provider::AiRequestRegistry,
     request_id: &'a str,
+    generation: u64,
 }
 
 impl Drop for UnregisterGuard<'_> {
     fn drop(&mut self) {
-        self.registry.unregister(self.request_id);
+        self.registry.unregister(self.request_id, self.generation);
     }
 }
 
@@ -1065,10 +1085,11 @@ pub(crate) async fn chat_ai_core(
 
     let schema = serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap();
 
-    let cancellation_token = registry.register(request_id.clone());
+    let (generation, cancellation_token) = registry.register(request_id.clone());
     let _guard = UnregisterGuard {
         registry,
         request_id: &request_id,
+        generation,
     };
 
     let provider_fut = provider_boundary.chat(
@@ -1292,6 +1313,7 @@ mod tests {
             sample_rate: 44100,
             tempo_bpm: 120.0,
             tempo_changes: vec![],
+            meter_segments: vec![],
             tracks: vec![float_tools::TrackDetail {
                 track_id: TrackId::from_uuid(track_uuid),
                 name: "Test Track".to_string(),

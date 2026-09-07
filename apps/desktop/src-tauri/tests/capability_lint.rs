@@ -48,6 +48,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "refine_draft",
     "set_metronome",
     "export_audio",
+    "cancel_export",
     "consolidate_clips",
     "recording_inputs",
     "arm_recording",

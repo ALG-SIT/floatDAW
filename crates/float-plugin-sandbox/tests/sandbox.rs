@@ -102,6 +102,28 @@ fn cross_process_shared_memory_gain_returns_fixed_latency_output() {
 }
 
 #[test]
+fn deterministic_child_roundtrips_opaque_state_without_blocking() {
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 0,
+        value: 0.25,
+    }));
+    let quarter = chain.save_state().unwrap();
+    assert!(!quarter.is_empty());
+
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 0,
+        value: 0.75,
+    }));
+    assert_ne!(chain.save_state().unwrap(), quarter);
+
+    chain.load_state(&quarter).unwrap();
+    assert_eq!(chain.save_state().unwrap(), quarter);
+}
+
+#[test]
 fn offline_processing_does_not_skip_a_block_when_host_outpaces_child() {
     let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
     assert!(chain.push_parameter_event(SandboxParameterEvent {

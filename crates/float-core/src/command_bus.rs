@@ -413,6 +413,11 @@ impl CommandBus {
     pub fn resample(&mut self, new_sample_rate: u32) -> Result<(), crate::ProjectError> {
         self.project = self.project.resample(new_sample_rate)?;
         self.revision = self.revision.next().unwrap();
+        // A sample-rate transition is a persistence/runtime transaction boundary.
+        // Prior snapshots use another sample domain and cannot safely participate in
+        // later Undo/Redo, so make the boundary explicit instead of retaining stale state.
+        self.history.clear();
+        self.history_cursor = 0;
         Ok(())
     }
 
@@ -422,7 +427,7 @@ impl CommandBus {
         intent_id: crate::CreativeIntentId,
         action: crate::PreferenceAction,
         timestamp_ms: i64,
-    ) {
+    ) -> bool {
         if let Some(intent) = self.project.creative_intent_mut(intent_id) {
             let mut log = intent.preference_log().to_vec();
             log.push(crate::PreferenceEvent {
@@ -431,6 +436,10 @@ impl CommandBus {
                 note: None,
             });
             intent.set_preference_log(log);
+            self.revision = self.revision.next().expect("preference revision overflow");
+            true
+        } else {
+            false
         }
     }
 

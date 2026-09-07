@@ -130,12 +130,12 @@ def _command_variant(command: Any) -> tuple[str, Any]:
     if isinstance(command, dict):
         if len(command) == 1:
             key = next(iter(command))
-            if isinstance(key, str):
+            if isinstance(key, str) and key[:1].isupper():
                 return key, command[key]
         tag = command.get("type") or command.get("kind")
         if isinstance(tag, str):
-            return _pascal_case(tag), command
-    return "", {}
+            return _pascal_case(tag), command.get("payload", command)
+    raise ValueError("command must use the Rust kind/payload or supported external-tag schema")
 
 
 def _track_param_variant(value: Any) -> tuple[str, Any]:
@@ -173,4 +173,3 @@ def _finite_or_default(value: Any, default: Any) -> float:
 
 def _pascal_case(value: str) -> str:
     return "".join(part.capitalize() for part in value.replace("-", "_").split("_"))
-

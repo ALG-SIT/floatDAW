@@ -26,6 +26,10 @@ use float_dsp::AnalysisKind;
 
 const BRIDGE_DIR: &str = ".floatdaw";
 const DISCOVERY_FILE: &str = "bridge.json";
+#[cfg(unix)]
+const MAX_BRIDGE_LINE_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+const MAX_BRIDGE_CLIENTS: usize = 32;
 
 /// On-disk discovery data for one running desktop project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -570,21 +574,37 @@ fn bridge_accept_loop(
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
 ) {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .is_err()
+                {
+                    continue;
+                }
+                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_CLIENTS {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
                 let service = Arc::clone(&service);
                 let drafts = drafts.clone();
                 let persistence = persistence.clone();
                 let token = token.clone();
-                let _ = std::thread::Builder::new()
+                let clients = Arc::clone(&active_clients);
+                let spawn = std::thread::Builder::new()
                     .name("float-mcp-bridge-client".to_owned())
                     .spawn(move || {
                         handle_bridge_stream(stream, &token, service, drafts, persistence);
+                        clients.fetch_sub(1, Ordering::AcqRel);
                     });
+                if spawn.is_err() {
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -615,7 +635,7 @@ fn handle_bridge_stream(
     drafts: DraftStore,
     persistence: Option<ProjectPersistence>,
 ) {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
 
     if !peer_is_same_user(&stream) {
         let reply = BridgeReply::error(ToolError::new(
@@ -632,9 +652,16 @@ fn handle_bridge_stream(
     let read = stream
         .try_clone()
         .map(BufReader::new)
-        .and_then(|mut reader| reader.read_line(&mut line));
+        .and_then(|mut reader| {
+            (&mut reader)
+                .take((MAX_BRIDGE_LINE_BYTES + 1) as u64)
+                .read_line(&mut line)
+        });
     let reply = match read {
         Ok(0) => return,
+        Ok(bytes) if bytes > MAX_BRIDGE_LINE_BYTES || !line.ends_with('\n') => BridgeReply::error(
+            protocol_tool_error("bridge request exceeds the line limit or timed out".to_owned()),
+        ),
         Ok(_) => match serde_json::from_str::<BridgeEnvelope>(&line) {
             Ok(envelope) if envelope.token == token => {
                 let api = ToolApi::new_with_draft_store(

@@ -22,6 +22,31 @@ fn write_test_wave(path: &std::path::Path, sample_rate: u32, samples: &[f32]) {
     writer.finalize().unwrap();
 }
 
+fn write_test_aiff(path: &std::path::Path) {
+    // One-channel, four-frame, 16-bit PCM AIFF at 48 kHz. The 80-bit extended
+    // sample-rate bytes are the canonical representation of 48000.
+    let samples = [0_i16, 8_192, -8_192, 16_384];
+    let data_len = (samples.len() * 2) as u32;
+    let form_size = 4 + (8 + 18) + (8 + 8 + data_len);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"FORM");
+    bytes.extend_from_slice(&form_size.to_be_bytes());
+    bytes.extend_from_slice(b"AIFFCOMM");
+    bytes.extend_from_slice(&18_u32.to_be_bytes());
+    bytes.extend_from_slice(&1_u16.to_be_bytes());
+    bytes.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&16_u16.to_be_bytes());
+    bytes.extend_from_slice(&[0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(b"SSND");
+    bytes.extend_from_slice(&(8 + data_len).to_be_bytes());
+    bytes.extend_from_slice(&0_u32.to_be_bytes());
+    bytes.extend_from_slice(&0_u32.to_be_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_be_bytes());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
 #[test]
 fn import_copies_hashes_and_writes_project_rate_f32_proxy() {
     let source_dir = tempdir().unwrap();
@@ -76,6 +101,33 @@ fn matching_sample_rate_preserves_decoded_samples_exactly() {
         .unwrap();
 
     assert_eq!(imported.buffer().samples(), input);
+}
+
+#[test]
+fn aiff_pcm_decodes_to_the_same_project_proxy_path_as_wav() {
+    let source_dir = tempdir().unwrap();
+    let project_dir = tempdir().unwrap();
+    let source = source_dir.path().join("source.aiff");
+    write_test_aiff(&source);
+
+    let imported = MediaImportService::new(project_dir.path(), 48_000)
+        .import_wav(&source, MediaId::from_uuid(Uuid::from_u128(4)))
+        .unwrap();
+
+    assert_eq!(imported.source_sample_rate(), 48_000);
+    assert_eq!(imported.buffer().frames(), 4);
+    assert!(
+        imported
+            .proxy_path()
+            .extension()
+            .is_some_and(|ext| ext == "wav")
+    );
+    assert!(
+        imported
+            .original_path()
+            .extension()
+            .is_some_and(|ext| ext == "aiff")
+    );
 }
 
 #[test]

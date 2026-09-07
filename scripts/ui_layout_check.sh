@@ -48,10 +48,18 @@ floatui() { (cd "$DESKTOP_DIR" && npm run -s floatui -- --project "$PROJECT" "$@
 cleanup() {
   ((OPENED)) && floatui close >/dev/null 2>&1 || true
   if ((LAUNCHED)); then
-    FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null 2>&1 || true
+    PID=""
     if [[ -f "$DISCOVERY" ]]; then
-      PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DISCOVERY" | head -n 1)
-      [[ -n "${PID:-}" ]] && kill "$PID" 2>/dev/null || true
+      PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DISCOVERY" 2>/dev/null | head -n 1 || true)
+    fi
+    FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null 2>&1 || true
+    for _ in {1..50}; do
+      [[ ! -f "$DISCOVERY" ]] && { [[ -z "${PID:-}" ]] || ! kill -0 "$PID" 2>/dev/null; } && break
+      sleep 0.1
+    done
+    if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
+      echo "ui_layout_check.sh: graceful shutdown timed out; terminating pid $PID" >&2
+      kill "$PID" 2>/dev/null || true
     fi
   fi
   ((CREATED_WORK)) && ((KEEP == 0)) && rm -rf "$WORK_DIR"

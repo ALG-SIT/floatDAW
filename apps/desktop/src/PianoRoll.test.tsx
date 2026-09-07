@@ -19,6 +19,7 @@ import {
   DEFAULT_NOTE_LEN,
   PianoRoll,
   getPianoRollInitialScrollTop,
+  clipRelativePlayheadTick,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
 import type { ClipDetail, MidiNote } from "./types";
@@ -48,6 +49,16 @@ function makeMidiClip(notes: MidiNote[], clipId = "clip-1"): ClipDetail {
 
 describe("PianoRoll Coordinates and Helpers", () => {
   describe("Coordinate conversion", () => {
+    it("subtracts an absolute clip start from the project playhead", () => {
+      const viewport = {
+        startSample: 0, endSample: 96_000, widthPx: 100, heightPx: 100,
+        laneHeightPx: 80, trackCount: 1, dpr: 1, sampleRate: 48_000, tempoBpm: 120,
+      };
+      const absolute = { placement: { type: "absolute" as const, start: 48_000 } };
+      expect(clipRelativePlayheadTick(48_000, absolute, viewport)).toBe(0);
+      expect(clipRelativePlayheadTick(72_000, absolute, viewport)).toBe(TICKS_PER_QUARTER);
+    });
+
     it("converts ticks to X coordinates and vice-versa", () => {
       const zoomX = 100; // 100 pixels per beat (960,000 ticks)
       const tick = 960_000;

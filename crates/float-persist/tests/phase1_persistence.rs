@@ -206,6 +206,26 @@ fn autosave_then_kill_then_recovery_succeeds() {
     assert_eq!(inspect_session(dir.path()), SessionState::Clean);
 }
 
+#[test]
+fn live_session_owner_cannot_be_replaced_and_only_owner_marks_clean() {
+    let dir = TempDir::new().unwrap();
+    let (guard, state) = SessionGuard::acquire(dir.path(), 100).unwrap();
+    assert_eq!(state, SessionState::Clean);
+
+    let second = SessionGuard::acquire(dir.path(), 200);
+    assert!(
+        second.is_err(),
+        "a live lock owner must reject a second open"
+    );
+    assert_eq!(inspect_session(dir.path()), SessionState::PreviousUnclean);
+
+    guard.close().unwrap();
+    assert_eq!(inspect_session(dir.path()), SessionState::Clean);
+    let (next, state) = SessionGuard::acquire(dir.path(), 300).unwrap();
+    assert_eq!(state, SessionState::Clean);
+    next.close().unwrap();
+}
+
 /// v3 §8.1: history.jsonl 行単位CRC、破損行以降切り捨て。
 #[test]
 fn history_log_crc_detects_corruption_and_truncates_suffix() {
@@ -361,22 +381,13 @@ fn gc_is_delayed_and_respects_grace_and_autosave_references() {
     for autosave in float_persist::list_autosaves(dir.path()) {
         fs::remove_file(autosave).unwrap();
     }
-    // Re-record retirement (previous run dropped the live entry from the ledger).
-    save_project(dir.path(), &with_old, ProjectRevision::new(3), "test").unwrap();
-    float_persist::save_project_with_observer(
-        dir.path(),
-        &with_new,
-        ProjectRevision::new(4),
-        "test",
-        2_000,
-        &mut |_| SaveControl::Continue,
-    )
-    .unwrap();
+    // Rotate the backup away from the old media while preserving its retirement.
+    save_project(dir.path(), &with_new, ProjectRevision::new(3), "test").unwrap();
     let report = run_gc(dir.path(), 1_000_000, 2_500).unwrap();
     assert_eq!(report.kept_in_grace, vec![old_proxy.to_owned()]);
     assert!(dir.path().join(old_proxy).exists());
 
-    // Out of grace and not referenced anywhere: deleted.
+    // Out of grace and after a later successful save: deleted.
     let report = run_gc(dir.path(), 1_000, 1_000_000).unwrap();
     assert_eq!(report.deleted, vec![old_proxy.to_owned()]);
     assert!(!dir.path().join(old_proxy).exists());
@@ -405,4 +416,116 @@ fn autosave_rotation_prunes_old_generations() {
     assert_eq!(files.len(), 10);
     let newest = latest_valid_autosave(dir.path()).unwrap();
     assert_eq!(newest.revision.get(), 14);
+}
+
+#[test]
+fn autosave_sequence_continues_across_process_restart() {
+    let dir = TempDir::new().unwrap();
+    let proxy_ref = "media/proxy/a.wav";
+    write_media_files(dir.path(), proxy_ref);
+    let project = project_with_media("restart", proxy_ref);
+    for sequence in 10..20 {
+        write_autosave(
+            dir.path(),
+            &project,
+            ProjectRevision::new(sequence),
+            "test",
+            sequence,
+            10,
+        )
+        .unwrap();
+    }
+
+    write_autosave(
+        dir.path(),
+        &project,
+        ProjectRevision::new(20),
+        "test",
+        1,
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        latest_valid_autosave(dir.path()).unwrap().revision.get(),
+        20
+    );
+    assert_eq!(float_persist::list_autosaves(dir.path()).len(), 10);
+}
+
+#[test]
+fn gc_fails_closed_on_corrupt_manifest_and_escaping_reference() {
+    let dir = TempDir::new().unwrap();
+    let proxy_ref = "media/proxy/live.wav";
+    write_media_files(dir.path(), proxy_ref);
+    let project = project_with_media("gc", proxy_ref);
+    save_project(dir.path(), &project, ProjectRevision::new(2), "test").unwrap();
+
+    let ledger = dir.path().join(float_persist::GC_LEDGER);
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(
+        &ledger,
+        r#"{"reference":"media/proxy/retired.wav","retired_revision":1,"retired_at":0}
+"#,
+    )
+    .unwrap();
+    let retired = dir.path().join("media/proxy/retired.wav");
+    fs::write(&retired, b"retired").unwrap();
+    fs::write(dir.path().join("manifests/current.json"), b"not json").unwrap();
+    assert!(run_gc(dir.path(), 0, 100).is_err());
+    assert!(retired.exists());
+
+    save_project(dir.path(), &project, ProjectRevision::new(3), "test").unwrap();
+    fs::write(
+        &ledger,
+        r#"{"reference":"media/proxy/retired.wav","retired_revision":999,"retired_at":0}
+"#,
+    )
+    .unwrap();
+    let report = run_gc(dir.path(), 0, 100).unwrap();
+    assert_eq!(
+        report.kept_pending_save,
+        vec!["media/proxy/retired.wav".to_owned()]
+    );
+    assert!(retired.exists());
+
+    let sentinel = dir
+        .path()
+        .parent()
+        .unwrap()
+        .join(format!("float-gc-sentinel-{}", Uuid::new_v4()));
+    fs::write(&sentinel, b"outside").unwrap();
+    let reference = format!("../{}", sentinel.file_name().unwrap().to_string_lossy());
+    fs::write(
+        &ledger,
+        serde_json::to_vec(&float_persist::GcEntry {
+            reference,
+            retired_revision: 2,
+            retired_at: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(run_gc(dir.path(), 0, 100).is_err());
+    assert!(sentinel.exists());
+    fs::remove_file(sentinel).unwrap();
+}
+
+#[test]
+fn gc_refuses_to_run_while_undo_owning_session_is_live() {
+    let dir = TempDir::new().unwrap();
+    let (guard, _) = SessionGuard::acquire(dir.path(), 1).unwrap();
+    let ledger = dir.path().join(float_persist::GC_LEDGER);
+    fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    fs::write(
+        ledger,
+        serde_json::to_vec(&float_persist::GcEntry {
+            reference: "media/proxy/retired.wav".to_owned(),
+            retired_revision: 1,
+            retired_at: 0,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(run_gc(dir.path(), 0, 100).is_err());
+    guard.close().unwrap();
 }

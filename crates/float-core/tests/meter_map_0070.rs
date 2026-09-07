@@ -97,6 +97,28 @@ fn denominator_switches_beat_grid_and_change_always_starts_a_bar() {
 }
 
 #[test]
+fn checked_in_ui_projection_fixture_matches_core_meter_grid() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../apps/desktop/src/fixtures/time_projection_contract.json"
+    ))
+    .unwrap();
+    let map = MeterMap::constant(TimeSignature::new(3, 4).unwrap())
+        .unwrap()
+        .add_change(
+            meter_id(743),
+            BeatTick::new(5_760_000).unwrap(),
+            TimeSignature::new(6, 8).unwrap(),
+        )
+        .unwrap();
+    for case in fixture["meter_cases"].as_array().unwrap() {
+        let tick = BeatTick::new(case["tick"].as_i64().unwrap()).unwrap();
+        let line = map.grid_line_at_or_after(tick);
+        assert_eq!(line.position(), tick);
+        assert_eq!(line.is_bar(), case["is_bar"].as_bool().unwrap());
+    }
+}
+
+#[test]
 fn every_meter_command_undoes_and_redoes_exactly() {
     let id = meter_id(702);
     let commands = [

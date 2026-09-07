@@ -1280,6 +1280,7 @@ export default function App() {
     bits_per_sample: 24,
     range_kind: "all",
     is_stem: false,
+    tail_seconds: 2,
   });
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -1734,6 +1735,8 @@ export default function App() {
         current_track: null,
         error: null,
         done: false,
+        warnings: [],
+        degraded: false,
       });
 
       const unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
@@ -1754,6 +1757,8 @@ export default function App() {
         current_track: null,
         error: errorMessage(error),
         done: true,
+        warnings: [],
+        degraded: false,
       });
     }
   }, [exportConfig]);
@@ -3130,6 +3135,7 @@ export default function App() {
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes}
+              meterSegments={ui.project.meter_segments}
               revision={ui.project.revision}
               expandedTrackIds={expandedTrackIds}
               parameterMetadata={parameterMetadata}
@@ -3529,6 +3535,7 @@ export default function App() {
               sampleRate={ui.project.sample_rate}
               tempoBpm={ui.project.tempo_bpm}
               tempoChanges={ui.project.tempo_changes || []}
+              meterSegments={ui.project.meter_segments || []}
               snapMode={snapMode}
               onSnapModeChange={setSnapMode}
             />
@@ -4211,6 +4218,19 @@ export default function App() {
               <label htmlFor="export-is-stem">{t("export.stems")}</label>
             </div>
 
+            <div className="export-field">
+              <label>{t("export.tailSeconds")}</label>
+              <input
+                type="number"
+                min={0}
+                max={120}
+                step={0.1}
+                value={exportConfig.tail_seconds}
+                onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: Number(e.target.value) })}
+                disabled={isExporting}
+              />
+            </div>
+
             {exportProgress && (
               <div className="export-progress-container">
                 <div className="progress-bar-bg">
@@ -4221,7 +4241,11 @@ export default function App() {
                     exportProgress.error ? (
                       <span className="export-error">{t("export.error", { message: exportProgress.error })}</span>
                     ) : (
-                      <span className="export-success">{t("export.completed")}</span>
+                      <span className={exportProgress.degraded ? "export-error" : "export-success"}>
+                        {exportProgress.degraded
+                          ? t("export.completedDegraded", { warnings: exportProgress.warnings.join(", ") })
+                          : t("export.completed")}
+                      </span>
                     )
                   ) : (
                     <span>
@@ -4234,6 +4258,11 @@ export default function App() {
             )}
 
             <div className="export-actions">
+              {isExporting && (
+                <button className="btn-cancel" onClick={() => void invoke("cancel_export")}>
+                  {t("export.cancel")}
+                </button>
+              )}
               {!isExporting && (
                 <button className="btn-cancel" onClick={() => {
                   setShowExportDialog(false);
