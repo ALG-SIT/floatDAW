@@ -191,6 +191,13 @@ fn builtin_chain_has_full_preview_fidelity() {
         })
         .unwrap();
     assert_eq!(preview.fidelity, PreviewFidelity::Full);
+    let error = api
+        .render_preview(SampleRange {
+            start_sample: 0,
+            end_sample: float_tools::MAX_TOOL_RENDER_FRAMES + 1,
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), ToolErrorCode::Validation);
 }
 
 fn add_track_batch(track: TrackId, label: &str) -> Batch {

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use float_core::{
     AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
     Db, MediaAsset, MediaId, MediaStorageMode, MeterChangeId, MeterMap, Project, ProjectId,
-    ProjectMeta, SampleTime, StretchMode, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    ProjectMeta, SampleTime, StretchMode, TempoChangeId, TimeSignature, Track, TrackId, TrackKind,
+    TrackMixState,
 };
 use float_engine::{EngineService, ExportConfig, PlaybackMedia};
 use float_media::MediaBuffer;
@@ -176,6 +177,7 @@ fn test_audio_export_mixdown_and_stems() {
         bits_per_sample: 16,
         range_kind: "all".to_string(),
         is_stem: false,
+        tail_seconds: 0.0,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -236,6 +238,7 @@ fn test_audio_export_mixdown_and_stems() {
         bits_per_sample: 24,
         range_kind: "all".to_string(),
         is_stem: true,
+        tail_seconds: 0.0,
     };
 
     let (tx2, rx2) = std::sync::mpsc::channel();
@@ -272,6 +275,118 @@ fn test_audio_export_mixdown_and_stems() {
     assert_eq!(reader1.spec().bits_per_sample, 24);
     let wav_samples1: Vec<i32> = reader1.samples::<i32>().map(Result::unwrap).collect();
     assert_eq!(wav_samples1.len(), 96000);
+}
+
+#[test]
+fn export_end_resolves_musical_extent_from_the_clip_start_tempo() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("tempo-tail.wav");
+    let tempo = float_core::TempoMap::constant(SAMPLE_RATE, 120.0)
+        .unwrap()
+        .add_change(
+            TempoChangeId::from_uuid(Uuid::from_u128(99)),
+            BeatTick::new(4 * 960_000).unwrap(),
+            60.0,
+        )
+        .unwrap();
+    let meta = ProjectMeta::new(
+        1,
+        project_id(200),
+        SAMPLE_RATE,
+        tempo,
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let clip = Clip::new(
+        clip_id(200),
+        ClipPlacement::Musical {
+            start: BeatTick::new(4 * 960_000).unwrap(),
+        },
+        ClipExtent::Musical {
+            len: BeatTick::new(4 * 960_000).unwrap(),
+        },
+        ClipContent::Audio(
+            AudioClipContent::new(media_id(200), SampleTime::ZERO, 192_000, StretchMode::None)
+                .unwrap(),
+        ),
+        ClipFades::default(),
+        Db::UNITY,
+    )
+    .unwrap();
+    let track = Track::from_parts(
+        track_id(200),
+        TrackKind::Audio,
+        "tempo",
+        vec![clip],
+        Vec::new(),
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = Project::new(
+        meta,
+        vec![track],
+        float_core::MixerState::default(),
+        vec![media_asset(media_id(200))],
+    )
+    .unwrap();
+    let media = HashMap::from([(
+        media_id(200),
+        MediaBuffer::new(vec![0.0; 192_000 * 2], 2, SAMPLE_RATE).unwrap(),
+    )]);
+    let mut service = EngineService::new(float_core::CommandBus::new(project), media, 128).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            ExportConfig {
+                output_path: output.clone(),
+                target_hz: SAMPLE_RATE,
+                bits_per_sample: 24,
+                range_kind: "all".to_owned(),
+                is_stem: false,
+                tail_seconds: 0.0,
+            },
+            Box::new(move |progress| {
+                let _ = sender.send(progress);
+            }),
+        )
+        .unwrap();
+    while !receiver.recv().unwrap().done {}
+    assert_eq!(hound::WavReader::open(output).unwrap().duration(), 288_000);
+}
+
+#[test]
+fn active_streaming_export_can_be_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = EngineService::new(
+        float_core::CommandBus::new(create_test_project()),
+        create_media(),
+        128,
+    )
+    .unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            ExportConfig {
+                output_path: temp.path().join("cancelled.wav"),
+                target_hz: SAMPLE_RATE,
+                bits_per_sample: 24,
+                range_kind: "all".to_owned(),
+                is_stem: false,
+                tail_seconds: 120.0,
+            },
+            Box::new(move |progress| {
+                let _ = sender.send(progress);
+            }),
+        )
+        .unwrap();
+    assert!(service.cancel_export());
+    let final_event = loop {
+        let event = receiver.recv().unwrap();
+        if event.done {
+            break event;
+        }
+    };
+    assert!(final_event.error.unwrap().contains("cancelled"));
 }
 
 #[test]

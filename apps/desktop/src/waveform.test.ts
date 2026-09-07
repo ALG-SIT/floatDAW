@@ -4,7 +4,7 @@ import { peakQueryPlan, visibleWaveformColumns } from "./waveform";
 function peaks(bins: number, startFrame = 0, endFrame = 1_440_000) {
   const data = new Float32Array(bins * 2);
   for (let i = 0; i < bins; i++) { data[i * 2] = -0.5; data[i * 2 + 1] = 0.5; }
-  return { data, bins, startFrame, endFrame };
+  return { data, bins, startFrame, endFrame, mediaId: "media" };
 }
 
 describe("waveform range and screen mapping", () => {

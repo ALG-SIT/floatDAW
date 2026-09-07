@@ -1,7 +1,8 @@
 //! Integration tests for float-datafactory.
 
 use float_core::{
-    Batch, ClipId, CreativeIntentId, InstanceId, PreferenceAction, RefineRouting, TrackId,
+    AddTrack, Batch, ClipId, Command, CreativeIntentId, Db, InstanceId, PreferenceAction,
+    RefineRouting, SetClipGain, TrackId, TrackKind,
 };
 use float_datafactory::dataset::{
     Provenance, TRAINING_EXAMPLE_SCHEMA_VERSION, TrainingExample, export_training_examples,
@@ -24,6 +25,19 @@ use float_persist::{
 use std::io::{Cursor, Write};
 use tempfile::tempdir;
 use uuid::Uuid;
+
+#[test]
+fn checked_in_training_command_fixture_is_exact_rust_serialization() {
+    let command = Command::SetClipGain(SetClipGain {
+        clip: ClipId::from_uuid(Uuid::from_u128(1)),
+        gain: Db::new(-6.0).unwrap(),
+    });
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../training/fixtures/rust_set_clip_gain.json"
+    ))
+    .unwrap();
+    assert_eq!(serde_json::to_value(command).unwrap(), fixture);
+}
 
 #[test]
 fn test_batch_sampling_validity() {
@@ -541,4 +555,39 @@ fn test_anonymization_modes() {
     assert!(meta_drop.intent_ref.is_none());
     assert!(meta_drop.session_id.is_none());
     assert!(meta_drop.timestamp_ms.is_none());
+}
+
+#[test]
+fn command_batch_anonymization_removes_names_paths_and_source_ids() {
+    let source_id = uuid_from(42);
+    let private_name = "Alice Lead /Users/alice/song.wav";
+    let rec = JournalRecord {
+        schema_version: REFINE_JOURNAL_SCHEMA_VERSION,
+        draft_id: uuid_from(1),
+        parent_draft_id: None,
+        routing: None,
+        batch: Batch::new(
+            private_name,
+            vec![Command::AddTrack(AddTrack {
+                id: TrackId::from_uuid(source_id),
+                kind: TrackKind::Audio,
+                name: private_name.to_owned(),
+            })],
+        ),
+        analysis_before: None,
+        analysis_after: None,
+        preference: PreferenceAction::Adopted,
+        intent_ref: None,
+        session_id: "private-session".to_owned(),
+        timestamp_ms: 1,
+    };
+    let policy = ExportPolicy {
+        opt_in: true,
+        granularity: Granularity::MeasurementsPlusBatch,
+        anonymize: Anonymization::Hash,
+    };
+    let json = serde_json::to_string(&export_journal_records(&[rec], &policy)).unwrap();
+    assert!(!json.contains(private_name));
+    assert!(!json.contains(&source_id.to_string()));
+    assert!(!json.contains("/Users/alice"));
 }

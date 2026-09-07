@@ -79,6 +79,22 @@ fn tempo_change_boundary_is_sample_exact() {
     );
 }
 
+#[test]
+fn checked_in_ui_projection_fixture_matches_core_tempo_conversions() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../apps/desktop/src/fixtures/time_projection_contract.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture["ticks_per_quarter"].as_i64().unwrap(), QUARTER);
+    let map = mapped(48_000, 120.0, 60.0, 4 * QUARTER);
+    for case in fixture["tempo_cases"].as_array().unwrap() {
+        let tick = BeatTick::new(case["tick"].as_i64().unwrap()).unwrap();
+        let sample = SampleTime::new(case["sample"].as_i64().unwrap()).unwrap();
+        assert_eq!(map.beat_to_sample(tick), sample);
+        assert_eq!(map.sample_to_beat(sample), tick);
+    }
+}
+
 fn project() -> Project {
     Project::new(
         ProjectMeta::new(

@@ -1,0 +1,22 @@
+{
+  "ticks_per_quarter": 960000,
+  "sample_rate": 48000,
+  "tempo_changes": [
+    { "start_beat": 0, "start_sample": 0, "bpm": 120 },
+    { "start_beat": 3840000, "start_sample": 96000, "bpm": 60 }
+  ],
+  "tempo_cases": [
+    { "tick": 0, "sample": 0 },
+    { "tick": 3840000, "sample": 96000 },
+    { "tick": 4800000, "sample": 144000 }
+  ],
+  "meter_segments": [
+    { "start_beat": 0, "numerator": 3, "denominator": 4 },
+    { "start_beat": 5760000, "numerator": 6, "denominator": 8 }
+  ],
+  "meter_cases": [
+    { "tick": 2880000, "bar": 2, "beat": 1, "is_bar": true },
+    { "tick": 5760000, "bar": 3, "beat": 1, "is_bar": true },
+    { "tick": 6240000, "bar": 3, "beat": 2, "is_bar": false }
+  ]
+}

@@ -461,7 +461,7 @@ async fn test_cancellation_prevents_late_proposal() {
     let registry = AiRequestRegistry::new();
     let req_id = "req-cancellation-test".to_string();
 
-    let cancellation_token = registry.register(req_id.clone());
+    let (generation, cancellation_token) = registry.register(req_id.clone());
 
     // Spawn a delayed response server
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -492,17 +492,32 @@ async fn test_cancellation_prevents_late_proposal() {
 
     let chat_res = tokio::select! {
         res = provider_fut => {
-            registry.unregister(&req_id);
+            registry.unregister(&req_id, generation);
             res
         }
         _ = cancellation_token.cancelled() => {
-            registry.unregister(&req_id);
+            registry.unregister(&req_id, generation);
             Err("Cancelled".to_string())
         }
     };
 
     assert!(chat_res.is_err());
     assert_eq!(chat_res.err().unwrap(), "Cancelled");
+}
+
+#[test]
+fn stale_ai_request_completion_does_not_unregister_reused_id() {
+    let registry = AiRequestRegistry::new();
+    let request_id = "reused-request".to_owned();
+    let (old_generation, old_token) = registry.register(request_id.clone());
+    let (new_generation, new_token) = registry.register(request_id.clone());
+    assert!(old_token.is_cancelled());
+    assert!(!new_token.is_cancelled());
+
+    registry.unregister(&request_id, old_generation);
+    registry.cancel(&request_id);
+    assert!(new_token.is_cancelled());
+    registry.unregister(&request_id, new_generation);
 }
 
 #[tokio::test]
