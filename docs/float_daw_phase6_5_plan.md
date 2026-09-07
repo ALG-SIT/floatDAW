@@ -1,5 +1,8 @@
 # Float DAW Phase 6.5 計画 — 「編集語彙とUIの完成」バッチ (2026-07-14)
 
+> Historical baseline (`fbe2e93`). Current implementation and remaining gates are tracked in
+> `docs/current_implementation_status.md`; this plan is not a current missing-feature list.
+
 作成: Claude (主任開発者)。前提: `docs/float_daw_gap_analysis_2026_07.md`, `docs/reports/0062_0066_phase6_batch_summary.md`
 
 ## 目的

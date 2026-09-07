@@ -1,5 +1,8 @@
 # Float DAW ギャップ分析 — 既存DAW比較による課題洗い出し (2026-07-14)
 
+> Historical baseline (`f1862e6`). Several items below were implemented later. Use
+> `docs/current_implementation_status.md` for current support and evidence.
+
 作成: Claude (主任開発者として、0061完了時点の main = f1862e6 を対象)
 
 比較対象: Logic Pro 11 / Ableton Live 12.3 / Bitwig Studio 6 / Cubase 15 / REAPER / FL Studio 2026 /
