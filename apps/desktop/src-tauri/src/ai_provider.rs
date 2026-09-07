@@ -646,8 +646,11 @@ impl AiProvider for RealAiProvider {
 #[derive(Clone, Default)]
 pub struct AiRequestRegistry {
     requests: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, (u64, tokio_util::sync::CancellationToken)>,
+        >,
     >,
+    next_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl AiRequestRegistry {
@@ -657,27 +660,36 @@ impl AiRequestRegistry {
     }
 
     /// Registers a new request with a client-supplied ID, returning a cancellation token.
-    pub fn register(&self, request_id: String) -> tokio_util::sync::CancellationToken {
+    pub fn register(&self, request_id: String) -> (u64, tokio_util::sync::CancellationToken) {
+        let generation = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let token = tokio_util::sync::CancellationToken::new();
         let old = self
             .requests
             .lock()
             .unwrap()
-            .insert(request_id, token.clone());
-        if let Some(old_token) = old {
+            .insert(request_id, (generation, token.clone()));
+        if let Some((_, old_token)) = old {
             old_token.cancel();
         }
-        token
+        (generation, token)
     }
 
-    /// Unregisters an active request.
-    pub fn unregister(&self, request_id: &str) {
-        self.requests.lock().unwrap().remove(request_id);
+    /// Unregisters an active request only when its generation still owns the ID.
+    pub fn unregister(&self, request_id: &str, generation: u64) {
+        let mut requests = self.requests.lock().unwrap();
+        if requests
+            .get(request_id)
+            .is_some_and(|(active_generation, _)| *active_generation == generation)
+        {
+            requests.remove(request_id);
+        }
     }
 
     /// Triggers cancellation on the request token associated with the given ID.
     pub fn cancel(&self, request_id: &str) {
-        if let Some(token) = self.requests.lock().unwrap().remove(request_id) {
+        if let Some((_, token)) = self.requests.lock().unwrap().remove(request_id) {
             token.cancel();
         }
     }
@@ -685,7 +697,7 @@ impl AiRequestRegistry {
     /// Cancels all active requests.
     pub fn cancel_all(&self) {
         let mut reqs = self.requests.lock().unwrap();
-        for (_, token) in reqs.drain() {
+        for (_, (_, token)) in reqs.drain() {
             token.cancel();
         }
     }

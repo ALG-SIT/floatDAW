@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -95,6 +96,30 @@ struct AudioHostControl {
     service: Arc<EngineServiceThread>,
 }
 
+/// Moves the sole RT processor into one device callback and returns it when the
+/// stopped stream drops its callback on the non-RT audio-host thread.
+struct ProcessorLease {
+    processor: Option<RtProcessor>,
+    return_sender: mpsc::SyncSender<RtProcessor>,
+}
+
+impl ProcessorLease {
+    fn process(&mut self, output: &mut [f32]) {
+        self.processor
+            .as_mut()
+            .expect("processor lease is live")
+            .process(output);
+    }
+}
+
+impl Drop for ProcessorLease {
+    fn drop(&mut self) {
+        if let Some(processor) = self.processor.take() {
+            let _ = self.return_sender.send(processor);
+        }
+    }
+}
+
 impl AudioHost {
     pub fn start(
         rt: RtProcessor,
@@ -168,7 +193,7 @@ fn run_audio_host(
     let mut backend = CpalBackend::new();
     let control = AudioHostControl { status, service };
 
-    let rt_shared = Arc::new(Mutex::new(rt));
+    let mut rt_slot = Some(rt);
 
     let mut current_device_id = initial_device_id;
     let mut current_sample_rate = initial_sample_rate;
@@ -185,13 +210,13 @@ fn run_audio_host(
         &current_device_id,
         current_sample_rate,
         current_buffer_size,
-        &rt_shared,
+        &mut rt_slot,
         &mut project_sr,
         &control,
     );
 
-    let mut stream = match open_res {
-        Ok(s) => s,
+    let (mut stream, mut processor_return) = match open_res {
+        Ok(opened) => opened,
         Err(e) => {
             update_status(
                 &control.status,
@@ -217,20 +242,26 @@ fn run_audio_host(
                 control.service.transport().stop();
                 let _ = stream.stop();
                 drop(stream);
+                rt_slot = processor_return.recv().ok();
+                if rt_slot.is_none() {
+                    let _ = response.send(Err("audio processor handoff failed".to_owned()));
+                    break;
+                }
 
                 let open_res = open_stream(
                     &mut backend,
                     &device_id,
                     sample_rate,
                     buffer_size,
-                    &rt_shared,
+                    &mut rt_slot,
                     &mut project_sr,
                     &control,
                 );
 
                 match open_res {
-                    Ok(new_stream) => {
+                    Ok((new_stream, new_return)) => {
                         stream = new_stream;
+                        processor_return = new_return;
 
                         current_device_id = device_id.clone();
                         current_sample_rate = sample_rate;
@@ -254,14 +285,15 @@ fn run_audio_host(
                             &prev_device_id,
                             prev_sr,
                             prev_buffer_size,
-                            &rt_shared,
+                            &mut rt_slot,
                             &mut project_sr,
                             &control,
                         );
 
                         match rollback_res {
-                            Ok(fallback_stream) => {
+                            Ok((fallback_stream, fallback_return)) => {
                                 stream = fallback_stream;
+                                processor_return = fallback_return;
                                 current_device_id = prev_device_id.clone();
                                 current_sample_rate = prev_sr;
                                 current_buffer_size = prev_buffer_size;
@@ -408,10 +440,10 @@ fn open_stream(
     device_id: &Option<String>,
     sample_rate: u32,
     buffer_size: u32,
-    rt_shared: &Arc<Mutex<RtProcessor>>,
+    rt_slot: &mut Option<RtProcessor>,
     project_sr: &mut u32,
     control: &AudioHostControl,
-) -> Result<CpalOutputStream, String> {
+) -> Result<(CpalOutputStream, mpsc::Receiver<RtProcessor>), String> {
     let resolved_device_id = if let Some(id) = device_id {
         let exists = backend
             .enumerate_devices()
@@ -434,23 +466,24 @@ fn open_stream(
         None
     };
 
-    if sample_rate != *project_sr {
-        control
-            .service
-            .update_sample_rate(sample_rate)
-            .map_err(|e| format!("Graph recompilation failed: {e}"))?;
-        *project_sr = sample_rate;
-    }
-
     let device_caps = backend
         .query_capabilities(resolved_device_id.as_deref())
         .map_err(|e| e.to_string())?;
     let device_sr = device_caps.default_sample_rate.unwrap_or(sample_rate);
 
-    let rt_shared_inner = Arc::clone(rt_shared);
+    let processor = rt_slot
+        .take()
+        .ok_or_else(|| "audio processor is unavailable during stream handoff".to_owned())?;
+    let (return_sender, return_receiver) = mpsc::sync_channel(1);
+    let mut lease = ProcessorLease {
+        processor: Some(processor),
+        return_sender,
+    };
+    let activated = Arc::new(AtomicBool::new(false));
+    let callback_activated = Arc::clone(&activated);
     let rt_inner_cb: RtCallback = Box::new(move |output: &mut [f32]| {
-        if let Ok(mut rt) = rt_shared_inner.try_lock() {
-            rt.process(output);
+        if callback_activated.load(Ordering::Acquire) {
+            lease.process(output);
         } else {
             output.fill(0.0);
         }
@@ -474,10 +507,29 @@ fn open_stream(
             .max(MIN_CALLBACK_CAPACITY_FRAMES),
     };
 
-    let stream = backend
-        .open_output(req, callback)
-        .map_err(|e| e.to_string())?;
-    stream.start().map_err(|e| e.to_string())?;
+    let stream = match backend.open_output(req, callback) {
+        Ok(stream) => stream,
+        Err(error) => {
+            *rt_slot = return_receiver.recv().ok();
+            return Err(error.to_string());
+        }
+    };
+    if let Err(error) = stream.start() {
+        drop(stream);
+        *rt_slot = return_receiver.recv().ok();
+        return Err(error.to_string());
+    }
+
+    if sample_rate != *project_sr {
+        if let Err(error) = control.service.update_sample_rate(sample_rate) {
+            let _ = stream.stop();
+            drop(stream);
+            *rt_slot = return_receiver.recv().ok();
+            return Err(format!("Graph recompilation failed: {error}"));
+        }
+        *project_sr = sample_rate;
+    }
+    activated.store(true, Ordering::Release);
 
     let detail = if device_sr != sample_rate {
         format!("Resampled {sample_rate} Hz → {device_sr} Hz output active")
@@ -498,7 +550,7 @@ fn open_stream(
         Some(buffer_size),
     );
 
-    Ok(stream)
+    Ok((stream, return_receiver))
 }
 
 fn build_resampled_callback(

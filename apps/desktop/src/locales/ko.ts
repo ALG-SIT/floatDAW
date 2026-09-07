@@ -35,10 +35,13 @@ export const ko: Record<MessageKey, string> = {
   "export.rangeAll": "전체 타임라인",
   "export.rangeLoop": "루프 범위",
   "export.stems": "개별 트랙 내보내기 (Stems)",
+  "export.tailSeconds": "이펙트 테일(초):",
   "export.close": "닫기",
+  "export.cancel": "내보내기 취소",
   "export.start": "내보내기 시작",
   "export.exporting": "내보내는 중...",
   "export.completed": "내보내기 완료!",
+  "export.completedDegraded": "일부 이펙트를 우회하여 내보냈습니다: {warnings}",
   "export.error": "오류: {message}",
   "track.delete": "트랙 삭제",
   "track.rename": "이름 바꾸기",
@@ -107,6 +110,7 @@ export const ko: Record<MessageKey, string> = {
   "timeline.promptColor": "색상 코드(#RRGGBB)를 입력하거나 비워두어 지우십시오:",
   "timeline.scrollAriaLabel": "가로 타임라인 스크롤",
   "timeline.clipsAriaLabel": "타임라인 클립",
+  "timeline.waveformUnavailableRetry": "파형을 불러올 수 없음 — 다시 시도",
   "timeline.clipAriaOption": "{trackName}, 시작 샘플 {start}",
 
   // Browser

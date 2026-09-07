@@ -1,15 +1,17 @@
 //! v3 §2 Engine Service: CommandBus commit, compile, publish, import, and save.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use float_core::{
-    Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch, Command, CommandBus,
-    CommandError, CommandImpl, CommandPolicy, CommitResult, Draft, HistoryEntry, HistoryMoveResult,
-    InstanceId, MediaId, PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp,
-    TrackId, TrackParam,
+    ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch,
+    Command, CommandBus, CommandError, CommandImpl, CommandPolicy, CommitResult, Draft,
+    HistoryEntry, HistoryMoveResult, InstanceId, LoadPluginPreset, MediaId, PermissionLevel,
+    PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -46,6 +48,13 @@ pub struct ExportConfig {
     pub range_kind: String,
     /// Whether to export each track as an individual stem.
     pub is_stem: bool,
+    /// Additional effect-tail duration after the selected timeline range.
+    #[serde(default = "default_export_tail_seconds")]
+    pub tail_seconds: f32,
+}
+
+fn default_export_tail_seconds() -> f32 {
+    2.0
 }
 
 /// Progress event emitted to UI subscribers during export.
@@ -59,6 +68,76 @@ pub struct ExportProgress {
     pub error: Option<String>,
     /// Whether the export job is finished (success or failure).
     pub done: bool,
+    /// Machine-readable compile warnings for effects bypassed in the exported graph.
+    pub warnings: Vec<String>,
+    /// True when the file was produced with one or more unavailable effects bypassed.
+    pub degraded: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_export_graph(
+    compiler: &GraphCompiler,
+    project: &Project,
+    media: &PlaybackMedia,
+    generation: u64,
+    start_sample: u64,
+    end_sample: u64,
+    config: &ExportConfig,
+    output_path: &Path,
+    progress_base: f32,
+    progress_span: f32,
+    current_track: Option<&str>,
+    progress_callback: &dyn Fn(ExportProgress),
+    cancelled: &AtomicBool,
+) -> Result<Vec<String>, EngineServiceError> {
+    let graph = compiler.compile(project, media, generation)?;
+    let warnings = graph
+        .warnings()
+        .iter()
+        .map(|warning| format!("{}:{}", warning.code, warning.instance_id.as_uuid()))
+        .collect::<Vec<_>>();
+    let total_frames = end_sample.saturating_sub(start_sample);
+    let total_blocks = total_frames.div_ceil(128).max(1);
+    let progress_stride = total_blocks.div_ceil(200).max(1);
+    let mut writer = float_media::StreamingAudioExporter::create(
+        output_path,
+        2,
+        project.meta().sample_rate(),
+        config.target_hz,
+        config.bits_per_sample,
+    )?;
+    let mut block = [0.0_f32; 128 * 2];
+    graph.start_processing();
+    let render_result = (|| {
+        for block_index in 0..total_blocks {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            let block_start = start_sample.saturating_add(block_index * 128);
+            let block_frames = (total_frames - block_index * 128).min(128) as usize;
+            graph.render_offline_block(block_start, &mut block[..block_frames * 2]);
+            writer.write_interleaved(&block[..block_frames * 2])?;
+            if block_index % progress_stride == 0 || block_index + 1 == total_blocks {
+                progress_callback(ExportProgress {
+                    progress: progress_base
+                        + progress_span * ((block_index + 1) as f32 / total_blocks as f32),
+                    current_track: current_track.map(str::to_owned),
+                    error: None,
+                    done: false,
+                    warnings: warnings.clone(),
+                    degraded: !warnings.is_empty(),
+                });
+            }
+        }
+        writer.finalize()?;
+        Ok(())
+    })();
+    graph.stop_processing();
+    if let Err(error) = render_result {
+        let _ = std::fs::remove_file(output_path);
+        return Err(error);
+    }
+    Ok(warnings)
 }
 
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
@@ -101,6 +180,12 @@ pub enum EngineServiceError {
     /// Event validation or queueing failed.
     #[error(transparent)]
     Event(#[from] EventQueueError),
+    /// Another export already owns the bounded streaming encoder.
+    #[error("an audio export is already active")]
+    ExportAlreadyActive,
+    /// The caller cancelled the active export between render blocks.
+    #[error("audio export cancelled")]
+    ExportCancelled,
 }
 
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
@@ -170,6 +255,8 @@ pub struct EngineService {
     history_writer: Option<float_persist::HistoryLogWriter>,
     revision_subscribers: Vec<mpsc::Sender<ProjectRevision>>,
     callback_timing: crate::CallbackTimingSummary,
+    export_active: Arc<AtomicBool>,
+    export_cancel: Arc<AtomicBool>,
 }
 
 /// Opens the project's background history-log writer, degrading to `None` on failure.
@@ -210,6 +297,8 @@ impl EngineService {
             history_writer: None,
             revision_subscribers: Vec::new(),
             callback_timing: crate::CallbackTimingSummary::default(),
+            export_active: Arc::new(AtomicBool::new(false)),
+            export_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -238,6 +327,8 @@ impl EngineService {
             history_log_dir: Some(project_dir),
             revision_subscribers: Vec::new(),
             callback_timing: crate::CallbackTimingSummary::default(),
+            export_active: Arc::new(AtomicBool::new(false)),
+            export_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -332,7 +423,12 @@ impl EngineService {
         action: float_core::PreferenceAction,
         timestamp_ms: i64,
     ) {
-        self.bus.record_preference(intent_id, action, timestamp_ms);
+        if self.bus.record_preference(intent_id, action, timestamp_ms) {
+            let revision = self.bus.revision();
+            for subscriber in &self.revision_subscribers {
+                let _ = subscriber.send(revision);
+            }
+        }
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.
@@ -557,10 +653,46 @@ impl EngineService {
         &mut self,
         sample_rate: u32,
     ) -> Result<ProjectRevision, EngineServiceError> {
-        self.bus.resample(sample_rate)?;
+        let draft_project = self.bus.project().resample(sample_rate)?;
+        let mut draft_media = PlaybackMedia::with_capacity(self.media.len());
+        for (media_id, buffer) in &self.media {
+            let samples = if buffer.sample_rate() == sample_rate {
+                buffer.samples().to_vec()
+            } else {
+                float_media::resample_interleaved(
+                    buffer.samples(),
+                    buffer.channels(),
+                    buffer.sample_rate(),
+                    sample_rate,
+                )?
+            };
+            let buffer = float_media::MediaBuffer::new(
+                std::sync::Arc::<[f32]>::from(samples),
+                buffer.channels(),
+                sample_rate,
+            )?;
+            if let Some(project_dir) = &self.history_log_dir
+                && let Some(asset) = draft_project.media_asset(*media_id)
+            {
+                float_media::write_f32_wave(
+                    &project_dir.join(asset.proxy_ref()),
+                    buffer.samples(),
+                    buffer.channels(),
+                    sample_rate,
+                )?;
+            }
+            draft_media.insert(*media_id, buffer);
+        }
         let graph = self
             .compiler
-            .compile(self.bus.project(), &self.media, self.next_generation)?;
+            .compile(&draft_project, &draft_media, self.next_generation)?;
+        self.bus.resample(sample_rate)?;
+        self.media = draft_media;
+        self.peaks = self
+            .media
+            .iter()
+            .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
+            .collect();
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
         let revision = self.bus.revision();
@@ -619,9 +751,11 @@ impl EngineService {
         let media = self.media.clone();
         let compiler = self.compiler.clone();
         let next_generation = self.next_generation;
+        let export_active = Arc::clone(&self.export_active);
+        let export_cancel = Arc::clone(&self.export_cancel);
 
         let start_sample;
-        let end_sample;
+        let mut end_sample;
 
         if config.range_kind == "loop" {
             start_sample = self.runtime.transport().loop_start();
@@ -637,12 +771,11 @@ impl EngineService {
                         .placement
                         .resolve_to_sample(project.meta().tempo_map())
                         .get();
-                    let len = match clip.extent {
-                        float_core::ClipExtent::Samples { len } => len,
-                        float_core::ClipExtent::Musical { len } => {
-                            project.meta().tempo_map().beat_to_sample(len).get()
-                        }
-                    };
+                    let len = crate::graph::resolve_extent_samples(
+                        clip.placement,
+                        clip.extent,
+                        project.meta().tempo_map(),
+                    )? as i64;
                     let end = start.saturating_add(len);
                     if end > max_end_sample {
                         max_end_sample = end;
@@ -656,6 +789,10 @@ impl EngineService {
                 480_000
             };
         }
+        let tail_frames = (f64::from(config.tail_seconds.clamp(0.0, 120.0))
+            * f64::from(project.meta().sample_rate()))
+        .round() as u64;
+        end_sample = end_sample.saturating_add(tail_frames);
 
         let history_log_dir = self.history_log_dir.clone();
         let revision = self.bus.revision();
@@ -666,8 +803,14 @@ impl EngineService {
             .map(|e| e.id().get() + 1)
             .unwrap_or(0);
 
+        self.export_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| EngineServiceError::ExportAlreadyActive)?;
+        self.export_cancel.store(false, Ordering::Release);
+
         thread::spawn(move || {
             let result = (|| -> Result<(), EngineServiceError> {
+                let mut export_warnings = Vec::new();
                 if config.is_stem {
                     let tracks_to_export = project
                         .tracks()
@@ -683,10 +826,6 @@ impl EngineService {
                         .collect::<Vec<_>>();
 
                     let total_tracks = tracks_to_export.len();
-                    if total_tracks == 0 {
-                        return Ok(());
-                    }
-
                     for (track_idx, track) in tracks_to_export.iter().enumerate() {
                         let track_name = track.name();
                         let track_id = track.id();
@@ -695,31 +834,6 @@ impl EngineService {
                         for t in solo_project.tracks_mut() {
                             t.set_solo(t.id() == track_id);
                         }
-
-                        let total_frames = end_sample.saturating_sub(start_sample);
-                        let total_blocks = total_frames.div_ceil(128);
-                        let mut samples = vec![0.0; (total_blocks * 128 * 2) as usize];
-
-                        let graph = compiler.compile(&solo_project, &media, next_generation)?;
-                        graph.start_processing();
-                        for block_index in 0..total_blocks {
-                            let block_start = start_sample.saturating_add(block_index * 128);
-                            let slice_start = (block_index * 128 * 2) as usize;
-                            let slice_end = slice_start + 256;
-                            let block = &mut samples[slice_start..slice_end];
-                            graph.render_offline_block(block_start, block);
-
-                            let progress = (track_idx as f32
-                                + (block_index as f32 / total_blocks as f32))
-                                / total_tracks as f32;
-                            progress_callback(ExportProgress {
-                                progress,
-                                current_track: Some(track_name.to_owned()),
-                                error: None,
-                                done: false,
-                            });
-                        }
-                        graph.stop_processing();
 
                         let sanitized_track = track_name
                             .chars()
@@ -743,47 +857,38 @@ impl EngineService {
                             format!("{}_{}_{}.wav", project_name, sanitized_track, track_idx);
                         let track_output_path = config.output_path.with_file_name(filename);
 
-                        float_media::export_audio_to_wav(
+                        export_warnings.extend(render_export_graph(
+                            &compiler,
+                            &solo_project,
+                            &media,
+                            next_generation,
+                            start_sample,
+                            end_sample,
+                            &config,
                             &track_output_path,
-                            &samples[..(total_frames * 2) as usize],
-                            2,
-                            project.meta().sample_rate(),
-                            config.target_hz,
-                            config.bits_per_sample,
-                        )?;
+                            track_idx as f32 / total_tracks as f32,
+                            1.0 / total_tracks as f32,
+                            Some(track_name),
+                            &*progress_callback,
+                            &export_cancel,
+                        )?);
                     }
                 } else {
-                    let total_frames = end_sample.saturating_sub(start_sample);
-                    let total_blocks = total_frames.div_ceil(128);
-                    let mut samples = vec![0.0; (total_blocks * 128 * 2) as usize];
-
-                    let graph = compiler.compile(&project, &media, next_generation)?;
-                    graph.start_processing();
-                    for block_index in 0..total_blocks {
-                        let block_start = start_sample.saturating_add(block_index * 128);
-                        let slice_start = (block_index * 128 * 2) as usize;
-                        let slice_end = slice_start + 256;
-                        let block = &mut samples[slice_start..slice_end];
-                        graph.render_offline_block(block_start, block);
-
-                        let progress = block_index as f32 / total_blocks as f32;
-                        progress_callback(ExportProgress {
-                            progress,
-                            current_track: None,
-                            error: None,
-                            done: false,
-                        });
-                    }
-                    graph.stop_processing();
-
-                    float_media::export_audio_to_wav(
+                    export_warnings.extend(render_export_graph(
+                        &compiler,
+                        &project,
+                        &media,
+                        next_generation,
+                        start_sample,
+                        end_sample,
+                        &config,
                         &config.output_path,
-                        &samples[..(total_frames * 2) as usize],
-                        2,
-                        project.meta().sample_rate(),
-                        config.target_hz,
-                        config.bits_per_sample,
-                    )?;
+                        0.0,
+                        1.0,
+                        None,
+                        &*progress_callback,
+                        &export_cancel,
+                    )?);
                 }
 
                 if let Some(project_dir) = &history_log_dir {
@@ -812,30 +917,45 @@ impl EngineService {
                     }
                 }
 
+                export_warnings.sort();
+                export_warnings.dedup();
+                progress_callback(ExportProgress {
+                    progress: 1.0,
+                    current_track: None,
+                    error: None,
+                    done: true,
+                    degraded: !export_warnings.is_empty(),
+                    warnings: export_warnings,
+                });
                 Ok(())
             })();
 
             match result {
-                Ok(_) => {
-                    progress_callback(ExportProgress {
-                        progress: 1.0,
-                        current_track: None,
-                        error: None,
-                        done: true,
-                    });
-                }
+                Ok(_) => {}
                 Err(error) => {
                     progress_callback(ExportProgress {
                         progress: 1.0,
                         current_track: None,
                         error: Some(error.to_string()),
                         done: true,
+                        warnings: Vec::new(),
+                        degraded: false,
                     });
                 }
             }
+            export_active.store(false, Ordering::Release);
         });
 
         Ok(())
+    }
+
+    /// Requests cancellation of the single active streaming export.
+    pub fn cancel_export(&self) -> bool {
+        if !self.export_active.load(Ordering::Acquire) {
+            return false;
+        }
+        self.export_cancel.store(true, Ordering::Release);
+        true
     }
 
     /// Dry-runs a batch and renders its immutable draft without committing it.
@@ -1071,10 +1191,11 @@ impl EngineService {
 
     /// Saves the current CommandBus snapshot and revision through float-persist.
     pub fn save_project(
-        &self,
+        &mut self,
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<float_persist::SaveResult, EngineServiceError> {
+        self.persist_live_plugin_states(project_dir.as_ref())?;
         // An explicit save is the point where the caller already expects durability,
         // so settle the background history log against the same project state.
         self.flush_history_log();
@@ -1088,12 +1209,13 @@ impl EngineService {
 
     /// v3 §8 Phase 1: writes one rotating autosave generation (never the commit point).
     pub fn autosave_project(
-        &self,
+        &mut self,
         project_dir: impl AsRef<Path>,
         app_version: &str,
         sequence: u64,
         max_generations: usize,
     ) -> Result<PathBuf, EngineServiceError> {
+        self.persist_live_plugin_states(project_dir.as_ref())?;
         Ok(float_persist::write_autosave(
             project_dir,
             self.bus.project(),
@@ -1102,6 +1224,52 @@ impl EngineService {
             sequence,
             max_generations,
         )?)
+    }
+
+    fn persist_live_plugin_states(&mut self, project_dir: &Path) -> Result<(), EngineServiceError> {
+        let was_playing = self.runtime.transport().is_playing();
+        self.runtime.transport().stop();
+        let result = (|| {
+            let captured = self.runtime.capture_external_plugin_states()?;
+            let mut commands = Vec::new();
+            for (instance, bytes) in captured {
+                let state_ref = float_persist::store_plugin_state(project_dir, &bytes)?;
+                let current_hash = self
+                    .bus
+                    .project()
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| effect.id() == instance)
+                    .and_then(|effect| effect.state_ref())
+                    .map(|state_ref| state_ref.hash.as_str());
+                if current_hash == Some(state_ref.hash.as_str()) {
+                    continue;
+                }
+                commands.push(Command::LoadPluginPreset(LoadPluginPreset {
+                    instance,
+                    preset_ref: state_ref.hash,
+                }));
+            }
+            if commands.is_empty() {
+                return Ok(());
+            }
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+            let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+                .with_source(ActionSource::Ui)
+                .with_action_id(ActionId::new("persistence.capture_plugin_state"));
+            self.apply_batch(Batch::new("Capture live plug-in state", commands), context)?;
+            Ok(())
+        })();
+        if was_playing {
+            self.runtime.transport().play();
+        }
+        result
     }
 
     /// Returns decimated min/max peak pairs as raw f32 bytes for the given media and range.
@@ -1414,6 +1582,9 @@ enum ServiceRequest {
         progress_callback: Box<dyn Fn(ExportProgress) + Send + 'static>,
         response: mpsc::SyncSender<Result<(), EngineServiceError>>,
     },
+    CancelExport {
+        response: mpsc::SyncSender<bool>,
+    },
 }
 
 /// Dedicated v3 §2 Audio Service thread façade.
@@ -1507,6 +1678,17 @@ impl EngineServiceThread {
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         Ok(inner?)
+    }
+
+    /// Cancels the active export at the next fixed render-block boundary.
+    pub fn cancel_export(&self) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::CancelExport { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
     /// Phase 3.5: directly records a preference event to an intent's log on the Service thread.
@@ -2243,6 +2425,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.export_audio(config, progress_callback));
+            }
+            ServiceRequest::CancelExport { response } => {
+                let _ = response.send(service.cancel_export());
             }
         }
     }

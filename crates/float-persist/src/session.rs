@@ -1,6 +1,7 @@
 //! v3 §8: session lock and clean-shutdown marker driving recovery proposals.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,8 @@ const SESSION_LOCK: &str = "session.lock";
 struct SessionLock {
     pid: u32,
     opened_at: i64,
+    #[serde(default)]
+    clean: bool,
 }
 
 /// Pre-open inspection result.
@@ -29,11 +32,13 @@ pub enum SessionState {
 
 /// Checks for a leftover lock without modifying anything.
 pub fn inspect_session(project_dir: impl AsRef<Path>) -> SessionState {
-    if lock_path(project_dir.as_ref()).exists() {
-        SessionState::PreviousUnclean
-    } else {
-        SessionState::Clean
-    }
+    let Ok(bytes) = fs::read(lock_path(project_dir.as_ref())) else {
+        return SessionState::Clean;
+    };
+    serde_json::from_slice::<SessionLock>(&bytes)
+        .ok()
+        .filter(|lock| lock.clean)
+        .map_or(SessionState::PreviousUnclean, |_| SessionState::Clean)
 }
 
 /// Holds the session lock; dropping without [`SessionGuard::close`] leaves the lock
@@ -41,48 +46,89 @@ pub fn inspect_session(project_dir: impl AsRef<Path>) -> SessionState {
 #[derive(Debug)]
 pub struct SessionGuard {
     path: PathBuf,
+    file: Option<File>,
     closed: bool,
 }
 
 impl SessionGuard {
-    /// Writes the lock (taking over any stale one) and returns the guard plus the
-    /// pre-existing state so the caller can route to recovery UI.
+    /// Takes an OS-backed exclusive lock and returns the guard plus the previous
+    /// clean-shutdown state. A live owner is never overwritten.
     pub fn acquire(
         project_dir: impl AsRef<Path>,
         opened_at: i64,
     ) -> Result<(Self, SessionState), SaveError> {
         let project_dir = project_dir.as_ref();
-        let state = inspect_session(project_dir);
         let dir = project_dir.join(RECOVERY_DIR);
         crate::create_dir(&dir)?;
         let path = lock_path(project_dir);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|source| SaveError::Io {
+                operation: "open session lock",
+                path: path.clone(),
+                source,
+            })?;
+        file.try_lock().map_err(|source| SaveError::Io {
+            operation: "acquire session lock",
+            path: path.clone(),
+            source: source.into(),
+        })?;
+
+        let mut previous = Vec::new();
+        file.read_to_end(&mut previous)
+            .map_err(|source| SaveError::Io {
+                operation: "read session lock",
+                path: path.clone(),
+                source,
+            })?;
+        let state = serde_json::from_slice::<SessionLock>(&previous)
+            .ok()
+            .filter(|lock| lock.clean)
+            .map_or(SessionState::PreviousUnclean, |_| SessionState::Clean);
+        let state = if previous.is_empty() {
+            SessionState::Clean
+        } else {
+            state
+        };
         let lock = SessionLock {
             pid: std::process::id(),
             opened_at,
+            clean: false,
         };
         let bytes = serde_json::to_vec_pretty(&lock).map_err(crate::SchemaError::from)?;
-        crate::write_and_sync(&path, &bytes)?;
+        write_lock(&mut file, &path, &bytes)?;
         Ok((
             Self {
                 path,
+                file: Some(file),
                 closed: false,
             },
             state,
         ))
     }
 
-    /// Clean shutdown: removes the lock so the next open skips recovery.
+    /// Clean shutdown: marks the owned lock clean before releasing it.
     pub fn close(mut self) -> Result<(), SaveError> {
+        let lock = SessionLock {
+            pid: std::process::id(),
+            opened_at: 0,
+            clean: true,
+        };
+        let bytes = serde_json::to_vec_pretty(&lock).map_err(crate::SchemaError::from)?;
+        let file = self.file.as_mut().expect("open session lock");
+        write_lock(file, &self.path, &bytes)?;
         self.closed = true;
-        match fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(SaveError::Io {
-                operation: "remove session lock",
-                path: self.path.clone(),
-                source,
-            }),
-        }
+        File::unlock(file).map_err(|source| SaveError::Io {
+            operation: "release session lock",
+            path: self.path.clone(),
+            source,
+        })?;
+        self.file.take();
+        Ok(())
     }
 }
 
@@ -92,6 +138,18 @@ impl Drop for SessionGuard {
         // must be observable by the next open.
         let _ = self.closed;
     }
+}
+
+fn write_lock(file: &mut File, path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.set_len(0))
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|_| file.sync_all())
+        .map_err(|source| SaveError::Io {
+            operation: "write session lock",
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn lock_path(project_dir: &Path) -> PathBuf {

@@ -361,6 +361,12 @@ export interface TempoChange {
   curve: "constant";
 }
 
+export interface MeterSegment {
+  id: string;
+  start_beat: number;
+  time_signature: { numerator: number; denominator: number };
+}
+
 export interface DesktopState {
   project_path: string;
   load_notice: string | null;
@@ -369,6 +375,7 @@ export interface DesktopState {
   sample_rate: number;
   tempo_bpm: number;
   tempo_changes: TempoChange[];
+  meter_segments: MeterSegment[];
   tracks: TrackDetail[];
   sends: SendRoute[];
   markers: MarkerDetail[];
@@ -772,6 +779,7 @@ export interface ExportConfig {
   bits_per_sample: number;
   range_kind: "all" | "loop";
   is_stem: boolean;
+  tail_seconds: number;
 }
 
 export interface ExportProgress {
@@ -779,4 +787,6 @@ export interface ExportProgress {
   current_track: string | null;
   error: string | null;
   done: boolean;
+  warnings: string[];
+  degraded: boolean;
 }

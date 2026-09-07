@@ -74,6 +74,7 @@ struct GraphRuntime {
 
 struct RtMetricsProbe {
     processed_blocks: AtomicU64,
+    callback_active: AtomicBool,
     callback_timing: CallbackTimingProbe,
     worker_xrun_count: AtomicU64,
     sample_rate: AtomicU64,
@@ -83,6 +84,7 @@ impl RtMetricsProbe {
     fn new(sample_rate: u32) -> Self {
         Self {
             processed_blocks: AtomicU64::new(0),
+            callback_active: AtomicBool::new(false),
             callback_timing: CallbackTimingProbe::new(),
             worker_xrun_count: AtomicU64::new(0),
             sample_rate: AtomicU64::new(u64::from(sample_rate)),
@@ -344,7 +346,8 @@ impl PlaybackRuntime {
     }
 
     /// Publishes a Service-compiled graph and attempts deferred reclamation.
-    pub fn publish(&mut self, graph: CompiledGraph) {
+    pub fn publish(&mut self, mut graph: CompiledGraph) {
+        graph.inherit_master_meter(&self.graph.current.get());
         let loop_region = graph.loop_region;
         self.rt_metrics
             .sample_rate
@@ -437,6 +440,23 @@ impl PlaybackRuntime {
         self.graph.plugin_parameters()
     }
 
+    /// Stops transport, waits for the one RT callback to leave the graph, and
+    /// captures live external plug-in states on the Service thread.
+    pub(crate) fn capture_external_plugin_states(
+        &self,
+    ) -> Result<Vec<(InstanceId, Vec<u8>)>, crate::GraphCompileError> {
+        let was_playing = self.transport.is_playing();
+        self.transport.stop();
+        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let result = self.graph.current.get().capture_external_plugin_states();
+        if was_playing {
+            self.transport.play();
+        }
+        result
+    }
+
     /// Drains lock-free post-fader peaks accumulated by the RT graph.
     pub fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
         self.graph.take_track_meters()
@@ -519,6 +539,17 @@ impl RtProcessor {
     /// Every exit path, including the silent early returns, feeds the master output tap so
     /// a capture is an exact copy of what the backend received.
     pub fn process(&mut self, output: &mut [f32]) {
+        let callback_metrics = Arc::clone(&self.rt_metrics);
+        callback_metrics
+            .callback_active
+            .store(true, Ordering::Release);
+        struct CallbackGuard<'a>(&'a AtomicBool);
+        impl Drop for CallbackGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _callback_guard = CallbackGuard(&callback_metrics.callback_active);
         let started = Instant::now();
         self.process_untapped(output);
         if let Some(tap) = &mut self.output_tap {

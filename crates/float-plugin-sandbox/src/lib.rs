@@ -1217,6 +1217,15 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
     println!("ready");
     std::io::stdout().flush()?;
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut last_sequence = 0_u64;
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
@@ -1230,6 +1239,45 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     while transport.health().load(Ordering::Acquire) == 1 {
         if parent.parent_is_gone() {
             break;
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            let mut parts = cmd.trim().splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("");
+            let response = match action {
+                "quit" => {
+                    transport
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    "ok".to_owned()
+                }
+                "save" => {
+                    let mut state = Vec::with_capacity(12);
+                    state.extend_from_slice(b"FDGS");
+                    state.extend_from_slice(
+                        &transport.gain_bits().load(Ordering::Acquire).to_le_bytes(),
+                    );
+                    match std::fs::write(arg, state) {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    }
+                }
+                "load" => match std::fs::read(arg) {
+                    Ok(state) if state.len() == 12 && &state[..4] == b"FDGS" => {
+                        let mut gain = [0_u8; 8];
+                        gain.copy_from_slice(&state[4..]);
+                        transport
+                            .gain_bits()
+                            .store(u64::from_le_bytes(gain), Ordering::Release);
+                        "ok".to_owned()
+                    }
+                    Ok(_) => "error invalid_state".to_owned(),
+                    Err(error) => format!("error {error}"),
+                },
+                _ => "error unsupported_command".to_owned(),
+            };
+            println!("{response}");
+            std::io::stdout().flush()?;
         }
         if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
             transport

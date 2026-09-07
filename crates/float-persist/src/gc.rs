@@ -3,9 +3,9 @@
 //! current manifest and every autosave generation.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,8 @@ pub struct GcReport {
     pub kept_in_grace: Vec<String>,
     /// Entries kept because a manifest or autosave still references them.
     pub kept_live: Vec<String>,
+    /// Entries kept until a later committed manifest proves a post-retirement save.
+    pub kept_pending_save: Vec<String>,
 }
 
 pub(crate) fn record_retired_refs(
@@ -64,7 +66,7 @@ pub(crate) fn record_retired_refs(
     for blob in previous.required_blobs() {
         if !live.contains(blob.as_str()) {
             retired.push(GcEntry {
-                reference: blob.clone(),
+                reference: plugin_blob_reference(blob),
                 retired_revision: current.project_revision().get(),
                 retired_at,
             });
@@ -104,7 +106,8 @@ pub(crate) fn record_retired_refs(
     })
 }
 
-/// Reads all parsable ledger entries (unparsable lines are skipped, never deleted on).
+/// Reads all parsable ledger entries. This inspection helper omits corrupt lines;
+/// [`run_gc`] is stricter and fails closed when any line is corrupt.
 pub fn read_gc_ledger(project_dir: impl AsRef<Path>) -> Vec<GcEntry> {
     let path = ledger_path(project_dir.as_ref());
     let Ok(text) = fs::read_to_string(&path) else {
@@ -123,18 +126,24 @@ pub fn run_gc(
     now: i64,
 ) -> Result<GcReport, SaveError> {
     let project_dir = project_dir.as_ref();
-    let entries = read_gc_ledger(project_dir);
+    ensure_no_live_session(project_dir)?;
+    let entries = read_gc_ledger_strict(project_dir)?;
     if entries.is_empty() {
         return Ok(GcReport::default());
     }
 
-    let live = live_references(project_dir);
+    let (current_live, recovery_live, committed_revision) = live_references(project_dir)?;
     let mut report = GcReport::default();
     let mut survivors = Vec::new();
     for entry in entries {
-        if live.contains(entry.reference.as_str()) {
+        if current_live.contains(entry.reference.as_str()) {
             report.kept_live.push(entry.reference.clone());
             // A ref that became live again leaves the ledger.
+            continue;
+        }
+        if recovery_live.contains(entry.reference.as_str()) {
+            report.kept_live.push(entry.reference.clone());
+            survivors.push(entry);
             continue;
         }
         if now.saturating_sub(entry.retired_at) < grace_seconds {
@@ -142,7 +151,12 @@ pub fn run_gc(
             survivors.push(entry);
             continue;
         }
-        let target = project_dir.join(&entry.reference);
+        if committed_revision <= entry.retired_revision {
+            report.kept_pending_save.push(entry.reference.clone());
+            survivors.push(entry);
+            continue;
+        }
+        let target = validated_gc_target(project_dir, &entry.reference)?;
         match fs::remove_file(&target) {
             Ok(()) => report.deleted.push(entry.reference.clone()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -162,18 +176,53 @@ pub fn run_gc(
     Ok(report)
 }
 
-fn live_references(project_dir: &Path) -> HashSet<String> {
-    let mut live = HashSet::new();
+fn ensure_no_live_session(project_dir: &Path) -> Result<(), SaveError> {
+    let path = project_dir.join("recovery/session.lock");
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(SaveError::Io {
+                operation: "open session lock for gc",
+                path,
+                source,
+            });
+        }
+    };
+    file.try_lock_shared().map_err(|source| SaveError::Io {
+        operation: "refuse gc while project session is active",
+        path: path.clone(),
+        source: source.into(),
+    })?;
+    File::unlock(&file).map_err(|source| SaveError::Io {
+        operation: "release gc session check",
+        path,
+        source,
+    })
+}
+
+fn live_references(
+    project_dir: &Path,
+) -> Result<(HashSet<String>, HashSet<String>, u64), SaveError> {
+    let mut current_live = HashSet::new();
+    let mut recovery_live = HashSet::new();
     let manifest_path = project_dir.join(crate::MANIFESTS_DIR).join("current.json");
-    if let Ok(bytes) = fs::read(&manifest_path)
-        && let Ok(manifest) = serde_json::from_slice::<CurrentManifest>(&bytes)
-    {
-        for requirement in manifest.required_media() {
-            live.insert(requirement.proxy_ref.clone());
-        }
-        for blob in manifest.required_blobs() {
-            live.insert(blob.clone());
-        }
+    let bytes = fs::read(&manifest_path).map_err(|source| SaveError::Io {
+        operation: "read current manifest for gc",
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let manifest =
+        serde_json::from_slice::<CurrentManifest>(&bytes).map_err(|source| SaveError::Io {
+            operation: "parse current manifest for gc",
+            path: manifest_path,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
+        })?;
+    for requirement in manifest.required_media() {
+        current_live.insert(requirement.proxy_ref.clone());
+    }
+    for blob in manifest.required_blobs() {
+        current_live.insert(plugin_blob_reference(blob));
     }
     // v3.1 §F.3: autosave generations keep their referenced media alive.
     for autosave in list_autosaves(project_dir) {
@@ -181,11 +230,115 @@ fn live_references(project_dir: &Path) -> HashSet<String> {
             && let Ok(loaded) = deserialize_project_json(&bytes)
         {
             for asset in loaded.project().pool() {
-                live.insert(asset.proxy_ref().to_owned());
+                recovery_live.insert(asset.proxy_ref().to_owned());
             }
+            add_project_plugin_refs(&mut recovery_live, loaded.project());
         }
     }
-    live
+    // A validated one-generation backup is an advertised recovery source and must
+    // retain every asset it needs.
+    let backup = project_dir.join(crate::PROJECT_JSON_BAK);
+    if let Ok(bytes) = fs::read(backup)
+        && let Ok(loaded) = deserialize_project_json(&bytes)
+    {
+        for asset in loaded.project().pool() {
+            recovery_live.insert(asset.proxy_ref().to_owned());
+        }
+        add_project_plugin_refs(&mut recovery_live, loaded.project());
+    }
+    Ok((
+        current_live,
+        recovery_live,
+        manifest.project_revision().get(),
+    ))
+}
+
+fn add_project_plugin_refs(live: &mut HashSet<String>, project: &float_core::Project) {
+    live.extend(
+        project
+            .tracks()
+            .iter()
+            .flat_map(float_core::Track::chain)
+            .filter_map(|effect| effect.state_ref())
+            .map(|state| plugin_blob_reference(&state.hash)),
+    );
+}
+
+fn plugin_blob_reference(hash: &str) -> String {
+    format!("{}/{hash}", crate::PLUGIN_STATE_DIR)
+}
+
+fn read_gc_ledger_strict(project_dir: &Path) -> Result<Vec<GcEntry>, SaveError> {
+    let path = ledger_path(project_dir);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(SaveError::Io {
+                operation: "read gc ledger",
+                path,
+                source,
+            });
+        }
+    };
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            serde_json::from_str(line).map_err(|source| SaveError::Io {
+                operation: "parse gc ledger",
+                path: path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("line {}: {source}", index + 1),
+                ),
+            })
+        })
+        .collect()
+}
+
+fn validated_gc_target(project_dir: &Path, reference: &str) -> Result<PathBuf, SaveError> {
+    let relative = Path::new(reference);
+    let mut components = relative.components();
+    let allowed = matches!(
+        components.next(),
+        Some(Component::Normal(root)) if root == "media" || root == "blobs"
+    );
+    if !allowed
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(invalid_gc_reference(project_dir, reference));
+    }
+    if reference.starts_with("blobs/") && !reference.starts_with("blobs/plugin_state/") {
+        return Err(invalid_gc_reference(project_dir, reference));
+    }
+
+    let mut cursor = project_dir.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err(invalid_gc_reference(project_dir, reference));
+        };
+        cursor.push(part);
+        if let Ok(metadata) = fs::symlink_metadata(&cursor)
+            && metadata.file_type().is_symlink()
+        {
+            return Err(invalid_gc_reference(project_dir, reference));
+        }
+    }
+    Ok(project_dir.join(relative))
+}
+
+fn invalid_gc_reference(project_dir: &Path, reference: &str) -> SaveError {
+    SaveError::Io {
+        operation: "validate gc reference",
+        path: project_dir.join(reference),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reference escapes the managed media/blob roots",
+        ),
+    }
 }
 
 fn rewrite_ledger(project_dir: &Path, survivors: &[GcEntry]) -> Result<(), SaveError> {

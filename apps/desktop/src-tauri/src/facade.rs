@@ -204,6 +204,8 @@ pub struct DesktopStateView {
     pub tempo_bpm: f64,
     /// Ordered editable tempo changes with canonical sample anchors.
     pub tempo_changes: Vec<float_core::TempoSegment>,
+    /// Ordered meter sections used by timeline and piano-roll grid projection.
+    pub meter_segments: Vec<float_core::MeterSegment>,
     /// Complete Phase 0 track views.
     pub tracks: Vec<TrackDetail>,
     /// Mixer send routes, including pre/post-fader tap selection.
@@ -361,6 +363,7 @@ enum ActiveRecording {
         stream: Box<dyn AudioInputStream + Send>,
         stop: Arc<AtomicBool>,
         writer: JoinHandle<Result<RecordedAudio, RecordingError>>,
+        temporary_path: PathBuf,
         monitor: AudioCaptureMonitor,
         start_sample: u64,
         track: TrackId,
@@ -375,10 +378,30 @@ enum ActiveRecording {
     },
 }
 
+#[derive(Clone)]
+enum PendingRecordingTake {
+    RawAudio {
+        temporary_path: PathBuf,
+        start_sample: u64,
+        track: TrackId,
+        take: u32,
+    },
+    Audio {
+        imported: Box<float_media::ImportedMedia>,
+        batch: Batch,
+        temporary_path: PathBuf,
+    },
+    Midi {
+        batch: Batch,
+        dropped: u64,
+    },
+}
+
 #[derive(Default)]
 struct RecordingController {
     status: RecordingStatus,
     active: Option<ActiveRecording>,
+    pending: Option<PendingRecordingTake>,
     take_number: u32,
 }
 
@@ -553,6 +576,7 @@ impl DesktopFacade {
             sample_rate: overview.sample_rate,
             tempo_bpm,
             tempo_changes: overview.tempo_segments,
+            meter_segments: overview.meter_segments,
             tracks,
             sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
@@ -680,13 +704,12 @@ impl DesktopFacade {
                 "armed track does not exist",
             ))?;
         let start_sample = self.service.transport().position();
-        let signature = snapshot.project().meta().time_signature();
-        let count_in = float_engine::count_in_samples(
+        let count_in = float_engine::count_in_samples_at(
             snapshot.project().meta().tempo_map(),
-            signature.numerator(),
-            signature.denominator(),
+            snapshot.project().meta().meter_map(),
+            start_sample,
             controller.status.count_in_bars,
-        );
+        )?;
         if count_in != 0 {
             let transport = self.service.transport();
             transport.set_metronome_enabled(true);
@@ -756,6 +779,7 @@ impl DesktopFacade {
                     stream,
                     stop,
                     writer: worker,
+                    temporary_path: path,
                     monitor,
                     start_sample,
                     track,
@@ -825,7 +849,19 @@ impl DesktopFacade {
 
     /// Stops capture and commits the resulting clip as one undoable Command batch.
     pub fn stop_recording(&self) -> Result<RecordingStatus, DesktopError> {
-        let active = {
+        if self
+            .recording
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .pending
+            .is_some()
+        {
+            return self.commit_pending_recording_take();
+        }
+        // Obtain the immutable project before removing the only recoverable capture
+        // owner. A failed Service query must leave the recording active.
+        let snapshot = self.service.snapshot()?;
+        let mut active = {
             let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
             controller
                 .active
@@ -834,7 +870,17 @@ impl DesktopFacade {
                     "recording is not active",
                 ))?
         };
-        let snapshot = self.service.snapshot()?;
+        // A backend stop failure may mean capture is still live. Restore the complete
+        // owner so the caller can retry instead of stranding the stream and writer.
+        if let ActiveRecording::Audio { stream, .. } = &mut active
+            && let Err(error) = stream.stop()
+        {
+            self.recording
+                .lock()
+                .map_err(|_| DesktopError::StateLock)?
+                .active = Some(active);
+            return Err(RecordingError::from(error).into());
+        }
         let take = {
             let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
             controller.take_number = controller.take_number.saturating_add(1);
@@ -845,11 +891,11 @@ impl DesktopFacade {
                 mut stream,
                 stop,
                 writer,
+                temporary_path,
                 monitor: _,
                 start_sample,
                 track,
             } => {
-                stream.stop().map_err(RecordingError::from)?;
                 for event in stream.poll_events() {
                     if let float_engine::BackendEvent::InputOverflow { dropped_samples } = event {
                         self.recording
@@ -860,51 +906,26 @@ impl DesktopFacade {
                     }
                 }
                 stop.store(true, Ordering::Release);
-                let recorded = writer
-                    .join()
-                    .map_err(|_| RecordingError::InvalidConfiguration("disk writer panicked"))??;
-                let importer = MediaImportService::new(
-                    &self.project_dir,
-                    snapshot.project().meta().sample_rate(),
-                );
-                let media_id = MediaId::from_uuid(Uuid::new_v4());
-                let clip_id = ClipId::from_uuid(Uuid::new_v4());
-                let imported = importer.import_wav(&recorded.path, media_id)?;
-                let len = i64::try_from(recorded.frames)
-                    .map_err(|_| RecordingError::InvalidConfiguration("recording is too long"))?;
-                let batch = Batch::new(
-                    format!("Record Audio {take}"),
-                    vec![
-                        Command::AddMediaAsset(AddMediaAsset {
-                            asset: imported.asset().clone(),
-                        }),
-                        Command::AddClip(AddClip {
-                            track,
-                            clip: clip_id,
-                            placement: ClipPlacement::Absolute {
-                                start: SampleTime::new(i64::try_from(start_sample).map_err(
-                                    |_| RecordingError::InvalidConfiguration("start is too large"),
-                                )?)
-                                .map_err(|_| {
-                                    RecordingError::InvalidConfiguration("invalid start")
-                                })?,
-                            },
-                            extent: ClipExtent::Samples { len },
-                            content: ClipContent::Audio(AudioClipContent::new(
-                                media_id,
-                                SampleTime::ZERO,
-                                len,
-                                StretchMode::None,
-                            )?),
-                        }),
-                    ],
-                );
-                self.service.apply_imported_media(
-                    imported,
-                    batch,
-                    user_context(PermissionLevel::ExecuteSafe, false),
-                )?;
-                let _ = std::fs::remove_file(recorded.path);
+                let writer_result = writer.join();
+                let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                controller.status.recording = false;
+                controller.pending = Some(PendingRecordingTake::RawAudio {
+                    temporary_path: temporary_path.clone(),
+                    start_sample,
+                    track,
+                    take,
+                });
+                drop(controller);
+                match writer_result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => return Err(error.into()),
+                    Err(_) => {
+                        return Err(RecordingError::InvalidConfiguration(
+                            "disk writer panicked; the temporary take was preserved",
+                        )
+                        .into());
+                    }
+                }
             }
             ActiveRecording::Midi {
                 _stream: _,
@@ -943,20 +964,112 @@ impl DesktopFacade {
                         content: ClipContent::Midi(content),
                     })],
                 );
+                self.recording
+                    .lock()
+                    .map_err(|_| DesktopError::StateLock)?
+                    .pending = Some(PendingRecordingTake::Midi { batch, dropped });
+            }
+        }
+        self.recording
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .status
+            .recording = false;
+        self.commit_pending_recording_take()
+    }
+
+    fn commit_pending_recording_take(&self) -> Result<RecordingStatus, DesktopError> {
+        let mut pending = self
+            .recording
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .pending
+            .clone()
+            .ok_or(RecordingError::InvalidConfiguration(
+                "there is no finalized recording take to retry",
+            ))?;
+        if let PendingRecordingTake::RawAudio {
+            temporary_path,
+            start_sample,
+            track,
+            take,
+        } = &pending
+        {
+            let snapshot = self.service.snapshot()?;
+            let importer =
+                MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
+            let media_id = MediaId::from_uuid(Uuid::new_v4());
+            let imported = importer.import_wav(temporary_path, media_id)?;
+            let len = i64::try_from(imported.buffer().frames())
+                .map_err(|_| RecordingError::InvalidConfiguration("recording is too long"))?;
+            let batch = Batch::new(
+                format!("Record Audio {take}"),
+                vec![
+                    Command::AddMediaAsset(AddMediaAsset {
+                        asset: imported.asset().clone(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track: *track,
+                        clip: ClipId::from_uuid(Uuid::new_v4()),
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(i64::try_from(*start_sample).map_err(|_| {
+                                RecordingError::InvalidConfiguration("start is too large")
+                            })?)
+                            .map_err(|_| RecordingError::InvalidConfiguration("invalid start"))?,
+                        },
+                        extent: ClipExtent::Samples { len },
+                        content: ClipContent::Audio(AudioClipContent::new(
+                            media_id,
+                            SampleTime::ZERO,
+                            len,
+                            StretchMode::None,
+                        )?),
+                    }),
+                ],
+            );
+            pending = PendingRecordingTake::Audio {
+                imported: Box::new(imported),
+                batch,
+                temporary_path: temporary_path.clone(),
+            };
+            self.recording
+                .lock()
+                .map_err(|_| DesktopError::StateLock)?
+                .pending = Some(pending.clone());
+        }
+        match &pending {
+            PendingRecordingTake::RawAudio { .. } => unreachable!("raw take was finalized above"),
+            PendingRecordingTake::Audio {
+                imported, batch, ..
+            } => {
+                self.service.apply_imported_media(
+                    imported.as_ref().clone(),
+                    batch.clone(),
+                    user_context(PermissionLevel::ExecuteSafe, false),
+                )?;
+            }
+            PendingRecordingTake::Midi { batch, .. } => {
                 self.service.apply_batch(
-                    batch,
+                    batch.clone(),
                     user_context(PermissionLevel::ExecuteSafe, false)
                         .with_source(ActionSource::Midi)
                         .with_action_id("recording.midi_take"),
                 )?;
-                self.recording
-                    .lock()
-                    .map_err(|_| DesktopError::StateLock)?
-                    .status
-                    .dropped_samples += dropped;
             }
         }
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+        if let PendingRecordingTake::Audio { temporary_path, .. } = &pending
+            && let Err(error) = std::fs::remove_file(temporary_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            // The project commit already succeeded. Retain the path in diagnostics via
+            // stderr, but never report the recording as uncommitted and invite duplication.
+            eprintln!("float-desktop: could not remove committed temporary take: {error}");
+        }
+        if let PendingRecordingTake::Midi { dropped, .. } = pending {
+            controller.status.dropped_samples += dropped;
+        }
+        controller.pending = None;
         controller.status.recording = false;
         Ok(controller.status.clone())
     }
@@ -1936,6 +2049,11 @@ impl DesktopFacade {
         });
         self.service.export_audio(config, progress_callback)?;
         Ok(())
+    }
+
+    /// Cancels the active bounded streaming export, if any.
+    pub fn cancel_export(&self) -> Result<bool, DesktopError> {
+        Ok(self.service.cancel_export()?)
     }
 }
 

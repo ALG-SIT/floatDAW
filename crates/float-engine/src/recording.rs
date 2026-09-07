@@ -1,6 +1,6 @@
 //! Real-time-safe audio and MIDI input capture plus Service-side recording finalization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use float_core::{
     AddClip, AddMediaAsset, ApplyContext, AudioClipContent, Batch, BeatTick, ClipContent,
-    ClipExtent, ClipId, ClipPlacement, Command, CommitResult, MediaId, MidiClipContent, Note,
-    SampleTime, StretchMode, TempoMap, TrackId,
+    ClipExtent, ClipId, ClipPlacement, Command, CommitResult, MediaId, MidiClipContent, MidiEvent,
+    MidiEventKind, Note, SampleTime, StretchMode, TempoMap, TrackId,
 };
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -42,6 +42,9 @@ pub enum RecordingError {
     /// Captured MIDI could not be represented in the Core time domain.
     #[error("captured MIDI time is outside the Core domain")]
     MidiTime,
+    /// The current clip schema is deliberately single-channel.
+    #[error("MIDI recording currently accepts channel 1 only (received channel {0})")]
+    UnsupportedMidiChannel(u8),
 }
 
 /// Runtime capture status exposed to the UI.
@@ -67,10 +70,19 @@ pub struct RecordingStatus {
 
 /// Lock-free producer owned exclusively by the audio input callback.
 pub struct AudioInputSink {
-    producer: Producer<f32>,
+    producer: Producer<CapturedAudioFrame>,
+    channels: usize,
+    next_frame: u64,
     dropped: Arc<AtomicU64>,
     peak_bits: Arc<AtomicU32>,
     captured_samples: Arc<AtomicU64>,
+    total_frames: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy)]
+struct CapturedAudioFrame {
+    index: u64,
+    samples: [f32; 2],
 }
 
 /// Shared lock-free observation handle for live input UI.
@@ -101,14 +113,25 @@ impl AudioInputSink {
     pub fn push(&mut self, input: &[f32]) {
         let mut peak = 0.0_f32;
         let mut dropped = 0_u64;
-        for &sample in input {
-            peak = peak.max(sample.abs());
-            if self.producer.push(sample).is_err() {
-                dropped = dropped.saturating_add(1);
+        for frame in input.chunks_exact(self.channels) {
+            let mut samples = [0.0; 2];
+            for (channel, &sample) in frame.iter().enumerate() {
+                samples[channel] = sample;
+                peak = peak.max(sample.abs());
+            }
+            let captured = CapturedAudioFrame {
+                index: self.next_frame,
+                samples,
+            };
+            self.next_frame = self.next_frame.saturating_add(1);
+            if self.producer.push(captured).is_err() {
+                dropped = dropped.saturating_add(self.channels as u64);
             } else {
-                self.captured_samples.fetch_add(1, Ordering::Relaxed);
+                self.captured_samples
+                    .fetch_add(self.channels as u64, Ordering::Relaxed);
             }
         }
+        self.total_frames.store(self.next_frame, Ordering::Release);
         self.peak_bits.store(peak.to_bits(), Ordering::Release);
         if dropped != 0 {
             self.dropped.fetch_add(dropped, Ordering::Relaxed);
@@ -131,6 +154,7 @@ impl AudioInputSink {
 
     /// Converts this producer into a callback that discards an exact count-in prefix.
     pub fn into_gated_callback(mut self, mut samples_to_skip: u64) -> crate::RtInputCallback {
+        samples_to_skip = samples_to_skip.saturating_mul(self.channels as u64);
         Box::new(move |input| {
             let skipped =
                 usize::try_from(samples_to_skip.min(input.len() as u64)).unwrap_or(input.len());
@@ -142,13 +166,15 @@ impl AudioInputSink {
 
 /// Service-side disk writer draining the audio capture ring.
 pub struct AudioRecordingWriter {
-    consumer: Consumer<f32>,
+    consumer: Consumer<CapturedAudioFrame>,
     writer: hound::WavWriter<BufWriter<File>>,
     channels: u16,
     samples_written: u64,
     dropped: Arc<AtomicU64>,
     reported_drops: u64,
     peak_bits: Arc<AtomicU32>,
+    total_frames: Arc<AtomicU64>,
+    next_frame: u64,
     path: PathBuf,
 }
 
@@ -160,15 +186,22 @@ impl AudioRecordingWriter {
         channels: u16,
         ring_samples: usize,
     ) -> Result<(AudioInputSink, Self), RecordingError> {
-        if sample_rate == 0 || channels == 0 || ring_samples == 0 {
+        if sample_rate == 0 || channels == 0 || channels > 2 || ring_samples == 0 {
             return Err(RecordingError::InvalidConfiguration(
-                "sample rate, channels, and ring capacity must be non-zero",
+                "sample rate/ring capacity must be non-zero and channels must be mono or stereo",
             ));
         }
-        let (producer, consumer) = RingBuffer::new(ring_samples);
+        let ring_frames = ring_samples / usize::from(channels);
+        if ring_frames == 0 {
+            return Err(RecordingError::InvalidConfiguration(
+                "ring capacity must hold at least one complete frame",
+            ));
+        }
+        let (producer, consumer) = RingBuffer::new(ring_frames);
         let dropped = Arc::new(AtomicU64::new(0));
         let peak_bits = Arc::new(AtomicU32::new(0));
         let captured_samples = Arc::new(AtomicU64::new(0));
+        let total_frames = Arc::new(AtomicU64::new(0));
         let path = path.as_ref().to_path_buf();
         let writer = hound::WavWriter::create(
             &path,
@@ -182,9 +215,12 @@ impl AudioRecordingWriter {
         Ok((
             AudioInputSink {
                 producer,
+                channels: usize::from(channels),
+                next_frame: 0,
                 dropped: Arc::clone(&dropped),
                 peak_bits: Arc::clone(&peak_bits),
                 captured_samples,
+                total_frames: Arc::clone(&total_frames),
             },
             Self {
                 consumer,
@@ -194,6 +230,8 @@ impl AudioRecordingWriter {
                 dropped,
                 reported_drops: 0,
                 peak_bits,
+                total_frames,
+                next_frame: 0,
                 path,
             },
         ))
@@ -202,9 +240,19 @@ impl AudioRecordingWriter {
     /// Drains all currently available samples to disk on the Service thread.
     pub fn drain(&mut self) -> Result<usize, RecordingError> {
         let mut count = 0;
-        while let Ok(sample) = self.consumer.pop() {
-            self.writer.write_sample(sample)?;
-            count += 1;
+        while let Ok(frame) = self.consumer.pop() {
+            while self.next_frame < frame.index {
+                for _ in 0..self.channels {
+                    self.writer.write_sample(0.0_f32)?;
+                    count += 1;
+                }
+                self.next_frame += 1;
+            }
+            for sample in &frame.samples[..usize::from(self.channels)] {
+                self.writer.write_sample(*sample)?;
+                count += 1;
+            }
+            self.next_frame = frame.index.saturating_add(1);
         }
         self.samples_written = self.samples_written.saturating_add(count as u64);
         Ok(count)
@@ -231,6 +279,14 @@ impl AudioRecordingWriter {
     /// Finalizes the temporary WAV and returns exact captured frame count and path.
     pub fn finish(mut self) -> Result<RecordedAudio, RecordingError> {
         self.drain()?;
+        let total_frames = self.total_frames.load(Ordering::Acquire);
+        while self.next_frame < total_frames {
+            for _ in 0..self.channels {
+                self.writer.write_sample(0.0_f32)?;
+                self.samples_written = self.samples_written.saturating_add(1);
+            }
+            self.next_frame += 1;
+        }
         self.writer.finalize()?;
         Ok(RecordedAudio {
             path: self.path,
@@ -422,13 +478,15 @@ pub fn open_midi_input(
             port,
             "float-record",
             move |timestamp_us, message, _| {
-                if message.len() >= 3 {
+                let status = message.first().copied().unwrap_or_default();
+                let required = if status & 0xf0 == 0xd0 { 2 } else { 3 };
+                if message.len() >= required {
                     sink.push(MidiInputEvent {
                         sample_offset: timestamp_us.saturating_mul(u64::from(sample_rate))
                             / 1_000_000,
-                        status: message[0],
+                        status,
                         data1: message[1],
-                        data2: message[2],
+                        data2: message.get(2).copied().unwrap_or_default(),
                     });
                 }
             },
@@ -451,16 +509,29 @@ pub fn recorded_midi_content(
         SampleTime::new(i64::try_from(record_start_sample).map_err(|_| RecordingError::MidiTime)?)
             .map_err(|_| RecordingError::MidiTime)?;
     let placement = tempo_map.sample_to_beat(start_sample);
-    let mut active: HashMap<(u8, u8), (u64, u8)> = HashMap::new();
+    let mut active: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
     let mut notes = Vec::new();
+    let mut controller_events = Vec::new();
     for event in events {
         let channel = event.status & 0x0f;
-        match event.status & 0xf0 {
+        let message = event.status & 0xf0;
+        if (0x80..=0xe0).contains(&message) && channel != 0 {
+            return Err(RecordingError::UnsupportedMidiChannel(channel + 1));
+        }
+        match message {
             0x90 if event.data2 != 0 => {
-                active.insert((channel, event.data1), (event.sample_offset, event.data2));
+                active
+                    .entry((channel, event.data1))
+                    .or_default()
+                    .push_back((event.sample_offset, event.data2));
             }
             0x80 | 0x90 => {
-                if let Some((on, velocity)) = active.remove(&(channel, event.data1)) {
+                let key = (channel, event.data1);
+                let pair = active.get_mut(&key).and_then(VecDeque::pop_front);
+                if active.get(&key).is_some_and(VecDeque::is_empty) {
+                    active.remove(&key);
+                }
+                if let Some((on, velocity)) = pair {
                     notes.push(note_from_samples(
                         on,
                         event.sample_offset.max(on + 1),
@@ -471,20 +542,48 @@ pub fn recorded_midi_content(
                     )?);
                 }
             }
+            0xb0 => controller_events.push(midi_event_from_samples(
+                event.sample_offset,
+                record_start_sample,
+                tempo_map,
+                MidiEventKind::ControlChange {
+                    controller: event.data1.min(127),
+                    value: event.data2.min(127),
+                },
+            )?),
+            0xe0 => controller_events.push(midi_event_from_samples(
+                event.sample_offset,
+                record_start_sample,
+                tempo_map,
+                MidiEventKind::PitchBend {
+                    value: u16::from(event.data1.min(127)) | (u16::from(event.data2.min(127)) << 7),
+                },
+            )?),
+            0xd0 => controller_events.push(midi_event_from_samples(
+                event.sample_offset,
+                record_start_sample,
+                tempo_map,
+                MidiEventKind::ChannelPressure {
+                    value: event.data1.min(127),
+                },
+            )?),
             _ => {}
         }
     }
-    for ((_, key), (on, velocity)) in active {
-        notes.push(note_from_samples(
-            on,
-            stop_sample_offset.max(on + 1),
-            record_start_sample,
-            tempo_map,
-            key,
-            velocity,
-        )?);
+    for ((_, key), queue) in active {
+        for (on, velocity) in queue {
+            notes.push(note_from_samples(
+                on,
+                stop_sample_offset.max(on + 1),
+                record_start_sample,
+                tempo_map,
+                key,
+                velocity,
+            )?);
+        }
     }
     notes.sort_by_key(|note| (note.start, note.key));
+    controller_events.sort_by_key(|event| event.at);
     let stop_absolute = record_start_sample.saturating_add(stop_sample_offset);
     let stop = tempo_map.sample_to_beat(
         SampleTime::new(i64::try_from(stop_absolute).map_err(|_| RecordingError::MidiTime)?)
@@ -496,11 +595,36 @@ pub fn recorded_midi_content(
         placement,
         MidiClipContent {
             notes,
-            events: Vec::new(),
+            events: controller_events,
             local_start: BeatTick::ZERO,
             local_len: len,
         },
     ))
+}
+
+fn midi_event_from_samples(
+    offset: u64,
+    start: u64,
+    tempo_map: &TempoMap,
+    kind: MidiEventKind,
+) -> Result<MidiEvent, RecordingError> {
+    let origin = sample_offset_to_tick(0, start, tempo_map)?;
+    let at = sample_offset_to_tick(offset, start, tempo_map)?.saturating_sub(origin);
+    Ok(MidiEvent {
+        at: BeatTick::new(at).map_err(|_| RecordingError::MidiTime)?,
+        kind,
+    })
+}
+
+fn sample_offset_to_tick(
+    offset: u64,
+    start: u64,
+    tempo_map: &TempoMap,
+) -> Result<i64, RecordingError> {
+    let absolute = start.saturating_add(offset);
+    let sample = SampleTime::new(i64::try_from(absolute).map_err(|_| RecordingError::MidiTime)?)
+        .map_err(|_| RecordingError::MidiTime)?;
+    Ok(tempo_map.sample_to_beat(sample).get())
 }
 
 fn note_from_samples(
@@ -511,16 +635,9 @@ fn note_from_samples(
     key: u8,
     velocity: u8,
 ) -> Result<Note, RecordingError> {
-    let to_tick = |offset: u64| -> Result<i64, RecordingError> {
-        let absolute = start.saturating_add(offset);
-        let sample =
-            SampleTime::new(i64::try_from(absolute).map_err(|_| RecordingError::MidiTime)?)
-                .map_err(|_| RecordingError::MidiTime)?;
-        Ok(tempo_map.sample_to_beat(sample).get())
-    };
-    let origin = to_tick(0)?;
-    let on_tick = to_tick(on)?.saturating_sub(origin);
-    let off_tick = to_tick(off)?.saturating_sub(origin);
+    let origin = sample_offset_to_tick(0, start, tempo_map)?;
+    let on_tick = sample_offset_to_tick(on, start, tempo_map)?.saturating_sub(origin);
+    let off_tick = sample_offset_to_tick(off, start, tempo_map)?.saturating_sub(origin);
     Ok(Note {
         start: BeatTick::new(on_tick).map_err(|_| RecordingError::MidiTime)?,
         len: BeatTick::new(off_tick.saturating_sub(on_tick).max(1))
@@ -543,6 +660,35 @@ pub fn count_in_samples(tempo_map: &TempoMap, numerator: u8, denominator: u8, ba
     tempo_map
         .beat_to_sample(BeatTick::new(ticks).unwrap_or(BeatTick::ZERO))
         .get() as u64
+}
+
+/// Computes available count-in frames immediately before a transport position.
+///
+/// Tempo is integrated over the actual pre-roll span and the meter active at the
+/// requested start determines the requested bar length. Near project origin the
+/// result is clamped to the available pre-roll, so the input gate stays aligned.
+pub fn count_in_samples_at(
+    tempo_map: &TempoMap,
+    meter_map: &float_core::MeterMap,
+    start_sample: u64,
+    bars: u8,
+) -> Result<u64, RecordingError> {
+    if bars == 0 {
+        return Ok(0);
+    }
+    let start = SampleTime::new(i64::try_from(start_sample).map_err(|_| RecordingError::MidiTime)?)
+        .map_err(|_| RecordingError::MidiTime)?;
+    let start_beat = tempo_map.sample_to_beat(start);
+    let signature = meter_map.time_signature_at(start_beat);
+    let ticks = i64::from(bars)
+        .saturating_mul(i64::from(signature.numerator()))
+        .saturating_mul(float_core::TICKS_PER_QUARTER)
+        .saturating_mul(4)
+        / i64::from(signature.denominator());
+    let pre_roll_beat = BeatTick::new(start_beat.get().saturating_sub(ticks).max(0))
+        .map_err(|_| RecordingError::MidiTime)?;
+    let pre_roll_sample = tempo_map.beat_to_sample(pre_roll_beat).get().max(0) as u64;
+    Ok(start_sample.saturating_sub(pre_roll_sample))
 }
 
 impl EngineService {

@@ -35,10 +35,13 @@ export const de: Record<MessageKey, string> = {
   "export.rangeAll": "Gesamte Timeline",
   "export.rangeLoop": "Loop-Bereich",
   "export.stems": "Stems exportieren (Einzelspuren)",
+  "export.tailSeconds": "Effekt-Ausklang (Sekunden):",
   "export.close": "Schließen",
+  "export.cancel": "Export abbrechen",
   "export.start": "Export starten",
   "export.exporting": "Exportieren...",
   "export.completed": "Export abgeschlossen!",
+  "export.completedDegraded": "Export mit umgangenen Effekten abgeschlossen: {warnings}",
   "export.error": "Fehler: {message}",
   "track.delete": "Spur löschen",
   "track.rename": "Umbenennen",
@@ -107,6 +110,7 @@ export const de: Record<MessageKey, string> = {
   "timeline.promptColor": "Farbcode (#RRGGBB) eingeben oder leer lassen zum Löschen:",
   "timeline.scrollAriaLabel": "Horizontales Timeline-Scrollen",
   "timeline.clipsAriaLabel": "Timeline-Clips",
+  "timeline.waveformUnavailableRetry": "Wellenform nicht verfügbar — erneut versuchen",
   "timeline.clipAriaOption": "{trackName}, beginnt bei Sample {start}",
 
   // Browser

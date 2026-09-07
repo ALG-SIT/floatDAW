@@ -211,6 +211,11 @@ description = "Allows the main editor to export mixed-down or stemmed audio."
 commands.allow = ["export_audio"]
 
 [[permission]]
+identifier = "allow-cancel-export"
+description = "Allows the main editor to cancel its active audio export."
+commands.allow = ["cancel_export"]
+
+[[permission]]
 identifier = "allow-recording-inputs"
 description = "Allows the editor to enumerate audio and MIDI recording inputs."
 commands.allow = ["recording_inputs"]

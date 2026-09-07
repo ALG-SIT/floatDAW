@@ -33,10 +33,13 @@ export const en = {
   "export.rangeAll": "Entire Timeline",
   "export.rangeLoop": "Loop Range",
   "export.stems": "Export Stems (Individual Tracks)",
+  "export.tailSeconds": "Effect tail (seconds):",
   "export.close": "Close",
+  "export.cancel": "Cancel export",
   "export.start": "Start Export",
   "export.exporting": "Exporting...",
   "export.completed": "Export Completed!",
+  "export.completedDegraded": "Export completed with bypassed effects: {warnings}",
   "export.error": "Error: {message}",
   "track.delete": "Delete track",
   "track.rename": "Rename",
@@ -105,6 +108,7 @@ export const en = {
   "timeline.promptColor": "Enter color (#RRGGBB) or leave empty to clear:",
   "timeline.scrollAriaLabel": "Horizontal timeline scroll",
   "timeline.clipsAriaLabel": "Timeline clips",
+  "timeline.waveformUnavailableRetry": "Waveform unavailable — retry",
   "timeline.clipAriaOption": "{trackName}, starts at sample {start}",
 
   // Browser

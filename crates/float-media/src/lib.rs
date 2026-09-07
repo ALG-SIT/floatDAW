@@ -41,11 +41,11 @@ const RESAMPLE_CHUNK_FRAMES: usize = 1024;
 /// Errors from the v3 §10 Phase 0 media Service.
 #[derive(Debug, Error)]
 pub enum MediaError {
-    /// The input was not a RIFF/RF64 WAVE file.
-    #[error("Phase 0 import supports WAV only: {0}")]
+    /// The input extension is not one of the supported audio containers.
+    #[error("unsupported audio format: {0}")]
     UnsupportedFormat(PathBuf),
     /// The decoded stream did not contain a usable audio track.
-    #[error("WAV contains no decodable audio track")]
+    #[error("audio file contains no decodable audio track")]
     MissingAudioTrack,
     /// The decoded stream had no samples or invalid channel metadata.
     #[error("decoded WAV has invalid audio layout")]
@@ -241,8 +241,7 @@ impl MediaBuffer {
     }
 }
 
-/// Result of one v3 §10 WAV import.
-/// Result of one v3 §10 WAV import.
+/// Result of one v3 §10 audio import.
 #[derive(Clone, Debug)]
 pub struct ImportedMedia {
     asset: MediaAsset,
@@ -422,7 +421,7 @@ impl MediaImportService {
         self.import_wav_observed(source, media_id, ownership, &NoopImportObserver)
     }
 
-    /// Imports one WAV, polling `observer` for cancellation and reporting stage progress.
+    /// Imports one supported audio file, polling `observer` for cancellation and progress.
     ///
     /// Cancellation is checked at decode-packet and resample-chunk boundaries, so a long
     /// decode aborts promptly instead of running to completion. Every abort happens before any
@@ -435,13 +434,33 @@ impl MediaImportService {
         observer: &dyn ImportObserver,
     ) -> Result<ImportedMedia, MediaError> {
         let source = source.as_ref();
-        let original_bytes = read(source)?;
-        if !is_wave_file(&original_bytes) {
+        let original_bytes = Arc::<[u8]>::from(read(source)?);
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|value| {
+                matches!(
+                    value.as_str(),
+                    "wav"
+                        | "wave"
+                        | "aif"
+                        | "aiff"
+                        | "flac"
+                        | "mp3"
+                        | "m4a"
+                        | "mp4"
+                        | "aac"
+                        | "alac"
+                )
+            })
+            .ok_or_else(|| MediaError::UnsupportedFormat(source.to_path_buf()))?;
+        if original_bytes.is_empty() {
             return Err(MediaError::UnsupportedFormat(source.to_path_buf()));
         }
 
         let hash = blake3::hash(&original_bytes).to_hex().to_string();
-        let original_relative = PathBuf::from(ORIGINAL_DIR).join(format!("{hash}.wav"));
+        let original_relative = PathBuf::from(ORIGINAL_DIR).join(format!("{hash}.{extension}"));
         let proxy_relative =
             PathBuf::from(PROXY_DIR).join(format!("{hash}-{}.wav", self.project_sample_rate));
         let proxy_path = self.project_dir.join(&proxy_relative);
@@ -508,23 +527,9 @@ impl MediaImportService {
             return Err(MediaError::Cancelled);
         }
 
-        create_parent(&proxy_path)?;
-        // The original is content-addressed, so an existing file is byte-identical to what we
-        // would write. Skipping the rewrite keeps `created_original` honest: rollback may only
-        // delete an original this import actually introduced.
-        let mut created_original = false;
-        if let ImportOwnership::CopyOriginal = ownership {
-            let original_path = self.project_dir.join(&original_relative);
-            if !original_path.exists() {
-                create_parent(&original_path)?;
-                let temp = temp_sibling_path(&original_path);
-                write(&temp, &original_bytes)?;
-                publish_atomically(&temp, &original_path)?;
-                created_original = true;
-            }
-        }
-
-        let decoded = decode_wav(original_bytes, observer)?;
+        // Validate and decode before publishing the copied original. A corrupt supported-
+        // extension file must fail without leaving durable project artifacts.
+        let decoded = decode_audio(Arc::clone(&original_bytes), &extension, observer)?;
         let source_sample_rate = decoded.sample_rate;
         let samples = if source_sample_rate == self.project_sample_rate {
             decoded.samples
@@ -540,6 +545,22 @@ impl MediaImportService {
 
         if observer.is_cancelled() {
             return Err(MediaError::Cancelled);
+        }
+
+        create_parent(&proxy_path)?;
+        // The original is content-addressed, so an existing file is byte-identical to what we
+        // would write. Skipping the rewrite keeps `created_original` honest: rollback may only
+        // delete an original this import actually introduced.
+        let mut created_original = false;
+        if let ImportOwnership::CopyOriginal = ownership {
+            let original_path = self.project_dir.join(&original_relative);
+            if !original_path.exists() {
+                create_parent(&original_path)?;
+                let temp = temp_sibling_path(&original_path);
+                write(&temp, &original_bytes)?;
+                publish_atomically(&temp, &original_path)?;
+                created_original = true;
+            }
         }
 
         // Encode to a unique temp file, then publish with a single rename. A reader that opens
@@ -603,17 +624,22 @@ struct DecodedAudio {
     sample_rate: u32,
 }
 
-fn decode_wav(bytes: Vec<u8>, observer: &dyn ImportObserver) -> Result<DecodedAudio, MediaError> {
+fn decode_audio(
+    bytes: Arc<[u8]>,
+    extension: &str,
+    observer: &dyn ImportObserver,
+) -> Result<DecodedAudio, MediaError> {
     // Read the declared frame count from the header first so decode progress is a real
     // fraction rather than a fabricated one. If the header cannot be parsed the decode still
     // runs; it just reports no intermediate progress.
-    let expected_frames = hound::WavReader::new(Cursor::new(bytes.as_slice()))
-        .ok()
+    let expected_frames = matches!(extension, "wav" | "wave")
+        .then(|| hound::WavReader::new(Cursor::new(bytes.as_ref())).ok())
+        .flatten()
         .map(|reader| u64::from(reader.duration()))
         .filter(|frames| *frames > 0);
     let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
-    hint.with_extension("wav");
+    hint.with_extension(extension);
     let mut format = symphonia::default::get_probe()
         .probe(
             &hint,
@@ -819,6 +845,225 @@ pub fn write_f32_wave(
         .map_err(|error| MediaError::ProxyEncode(error.to_string()))
 }
 
+/// Bounded-memory WAV encoder for long offline renders.
+///
+/// Input arrives at the project sample rate in arbitrary interleaved blocks. When the target
+/// rate differs, the encoder retains only one resampler window and writes converted frames as
+/// soon as they are available.
+pub struct StreamingAudioExporter {
+    writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
+    channels: usize,
+    source_rate: u32,
+    target_rate: u32,
+    bits_per_sample: u16,
+    resampler: Option<FftFixedIn<f32>>,
+    pending: Vec<Vec<f32>>,
+    work: Vec<Vec<f32>>,
+    output_delay: usize,
+    output_skipped: usize,
+    input_frames: usize,
+    output_frames: usize,
+    dither: DitherGenerator,
+}
+
+impl StreamingAudioExporter {
+    /// Creates an encoder and its output file without allocating for the full render duration.
+    pub fn create(
+        path: &Path,
+        channels: u16,
+        source_rate: u32,
+        target_rate: u32,
+        bits_per_sample: u16,
+    ) -> Result<Self, MediaError> {
+        if channels == 0 || source_rate == 0 || target_rate == 0 {
+            return Err(MediaError::InvalidAudioLayout);
+        }
+        if !matches!(bits_per_sample, 16 | 24 | 32) {
+            return Err(MediaError::ProxyEncode(format!(
+                "Unsupported bits per sample: {bits_per_sample}"
+            )));
+        }
+        create_parent(path)?;
+        let writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels,
+                sample_rate: target_rate,
+                bits_per_sample,
+                sample_format: if bits_per_sample == 32 {
+                    hound::SampleFormat::Float
+                } else {
+                    hound::SampleFormat::Int
+                },
+            },
+        )
+        .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
+        let channel_count = usize::from(channels);
+        let resampler = (source_rate != target_rate)
+            .then(|| {
+                FftFixedIn::<f32>::new(
+                    source_rate as usize,
+                    target_rate as usize,
+                    RESAMPLE_CHUNK_FRAMES,
+                    2,
+                    channel_count,
+                )
+            })
+            .transpose()
+            .map_err(|error| MediaError::Resample(error.to_string()))?;
+        let output_delay = resampler.as_ref().map_or(0, Resampler::output_delay);
+        let work = resampler.as_ref().map_or_else(
+            || vec![Vec::new(); channel_count],
+            |resampler| resampler.output_buffer_allocate(true),
+        );
+        Ok(Self {
+            writer: Some(writer),
+            channels: channel_count,
+            source_rate,
+            target_rate,
+            bits_per_sample,
+            resampler,
+            pending: vec![Vec::with_capacity(RESAMPLE_CHUNK_FRAMES * 2); channel_count],
+            work,
+            output_delay,
+            output_skipped: 0,
+            input_frames: 0,
+            output_frames: 0,
+            dither: DitherGenerator::new(12345),
+        })
+    }
+
+    /// Converts and writes one interleaved project-rate block.
+    pub fn write_interleaved(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+        if !samples.len().is_multiple_of(self.channels) {
+            return Err(MediaError::InvalidAudioLayout);
+        }
+        let frames = samples.len() / self.channels;
+        self.input_frames = self.input_frames.saturating_add(frames);
+        if self.resampler.is_none() {
+            self.write_samples(samples)?;
+            self.output_frames = self.output_frames.saturating_add(frames);
+            return Ok(());
+        }
+        for frame in samples.chunks_exact(self.channels) {
+            for (channel, sample) in self.pending.iter_mut().zip(frame) {
+                channel.push(*sample);
+            }
+        }
+        self.process_full_windows()
+    }
+
+    /// Flushes the final partial resampler window and commits the WAV header.
+    pub fn finalize(mut self) -> Result<(), MediaError> {
+        if self.resampler.is_some() {
+            if !self.pending[0].is_empty() {
+                let input = self.pending.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let (_, produced) = self
+                    .resampler
+                    .as_mut()
+                    .expect("resampler checked")
+                    .process_partial_into_buffer(Some(&input), &mut self.work, None)
+                    .map_err(|error| MediaError::Resample(error.to_string()))?;
+                self.write_resampled(produced)?;
+                for channel in &mut self.pending {
+                    channel.clear();
+                }
+            }
+            let expected = ((self.input_frames as u128 * u128::from(self.target_rate))
+                / u128::from(self.source_rate)) as usize;
+            while self.output_frames < expected {
+                let (_, produced) = self
+                    .resampler
+                    .as_mut()
+                    .expect("resampler checked")
+                    .process_partial_into_buffer::<&[f32], Vec<f32>>(None, &mut self.work, None)
+                    .map_err(|error| MediaError::Resample(error.to_string()))?;
+                if produced == 0 {
+                    break;
+                }
+                self.write_resampled(produced)?;
+            }
+            if self.output_frames < expected {
+                return Err(MediaError::Resample(
+                    "resampler produced fewer frames than expected".to_owned(),
+                ));
+            }
+        }
+        self.writer
+            .take()
+            .expect("writer remains available until finalize")
+            .finalize()
+            .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+    }
+
+    fn process_full_windows(&mut self) -> Result<(), MediaError> {
+        loop {
+            let needed = self
+                .resampler
+                .as_ref()
+                .expect("resampler checked")
+                .input_frames_next();
+            if self.pending[0].len() < needed {
+                return Ok(());
+            }
+            let input = self.pending.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let (used, produced) = self
+                .resampler
+                .as_mut()
+                .expect("resampler checked")
+                .process_into_buffer(&input, &mut self.work, None)
+                .map_err(|error| MediaError::Resample(error.to_string()))?;
+            self.write_resampled(produced)?;
+            for channel in &mut self.pending {
+                let remaining = channel.len() - used;
+                channel.copy_within(used.., 0);
+                channel.truncate(remaining);
+            }
+        }
+    }
+
+    fn write_resampled(&mut self, produced: usize) -> Result<(), MediaError> {
+        let skip = (self.output_delay - self.output_skipped).min(produced);
+        self.output_skipped += skip;
+        let expected = ((self.input_frames as u128 * u128::from(self.target_rate))
+            / u128::from(self.source_rate)) as usize;
+        let frames = (produced - skip).min(expected.saturating_sub(self.output_frames));
+        for frame in skip..skip + frames {
+            for channel in 0..self.channels {
+                self.write_sample(self.work[channel][frame])?;
+            }
+        }
+        self.output_frames = self.output_frames.saturating_add(frames);
+        Ok(())
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<(), MediaError> {
+        for sample in samples {
+            self.write_sample(*sample)?;
+        }
+        Ok(())
+    }
+
+    fn write_sample(&mut self, sample: f32) -> Result<(), MediaError> {
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("writer remains available until finalize");
+        match self.bits_per_sample {
+            16 => {
+                let dither = (self.dither.next_f32() + self.dither.next_f32() - 1.0) / 32768.0;
+                writer.write_sample(((sample + dither) * 32768.0).clamp(-32768.0, 32767.0) as i16)
+            }
+            24 => {
+                writer.write_sample((sample * 8_388_608.0).clamp(-8_388_608.0, 8_388_607.0) as i32)
+            }
+            32 => writer.write_sample(sample),
+            _ => unreachable!("bit depth validated at construction"),
+        }
+        .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+    }
+}
+
 struct DitherGenerator {
     state: u32,
 }
@@ -889,12 +1134,6 @@ pub fn export_audio_to_wav(
     writer
         .finalize()
         .map_err(|error| MediaError::ProxyEncode(error.to_string()))
-}
-
-fn is_wave_file(bytes: &[u8]) -> bool {
-    bytes.len() >= 12
-        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
-        && &bytes[8..12] == b"WAVE"
 }
 
 fn path_ref(path: &Path) -> String {

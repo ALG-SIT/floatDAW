@@ -289,6 +289,45 @@ impl RetainedClapChain {
         }
     }
 
+    /// Saves one processor's opaque state while excluding the RT chain call.
+    ///
+    /// The caller must first stop transport and wait for the current callback to
+    /// quiesce. The access flag is still required so a late callback cannot overlap
+    /// the foreign main-thread state extension.
+    pub fn save_state(&self, processor: usize) -> Result<Vec<u8>, ClapAdapterError> {
+        if self
+            .access
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(ClapAdapterError::Host(
+                "retained CLAP chain is still processing".to_owned(),
+            ));
+        }
+        struct AccessGuard<'a>(&'a AtomicBool);
+        impl Drop for AccessGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = AccessGuard(&self.access);
+        let processor = self
+            .processors
+            .get(processor)
+            .ok_or(ClapAdapterError::InvalidCapacity)?;
+        let was_started = processor.is_started();
+        if was_started {
+            processor.stop_processing();
+        }
+        let state = processor.save_state_stopped();
+        if was_started && !processor.start_processing() {
+            return Err(ClapAdapterError::Host(
+                "retained CLAP processor did not restart after state capture".to_owned(),
+            ));
+        }
+        state
+    }
+
     /// Clears one block and all pending events without allocating.
     pub fn begin_block(&self, frames: usize) -> bool {
         if frames > self.max_frames
@@ -650,6 +689,49 @@ impl RetainedClapProcessor {
             runtime.stopped = Some(started.stop_processing());
         }
         self.processing.store(false, Ordering::Release);
+    }
+
+    fn is_started(&self) -> bool {
+        // SAFETY: callers hold the parent chain access flag, which excludes the
+        // only processing caller and every lifecycle transition.
+        unsafe { (&*self.runtime.get()).started.is_some() }
+    }
+
+    fn save_state_stopped(&self) -> Result<Vec<u8>, ClapAdapterError> {
+        if self
+            .processing
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(ClapAdapterError::Host(
+                "retained CLAP processor is still processing".to_owned(),
+            ));
+        }
+        struct ProcessingGuard<'a>(&'a AtomicBool);
+        impl Drop for ProcessingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ProcessingGuard(&self.processing);
+        // SAFETY: the processing flag excludes audio/lifecycle access and the
+        // parent chain access flag excludes its outer block state.
+        let runtime = unsafe { &mut *self.runtime.get() };
+        if runtime.started.is_some() {
+            return Err(ClapAdapterError::Host(
+                "CLAP state capture requires stopped processing".to_owned(),
+            ));
+        }
+        let state = runtime
+            .instance
+            .plugin_handle()
+            .get_extension::<PluginState>()
+            .ok_or_else(|| ClapAdapterError::Host("missing CLAP state extension".to_owned()))?;
+        let mut bytes = Vec::new();
+        state
+            .save(&mut runtime.instance.plugin_handle(), &mut bytes)
+            .map_err(|error| ClapAdapterError::Host(error.to_string()))?;
+        Ok(bytes)
     }
 
     /// Processes one interleaved stereo block with prevalidated CLAP parameter events.

@@ -49,6 +49,7 @@
     "allow-refine-draft",
     "allow-set-metronome",
     "allow-export-audio",
+    "allow-cancel-export",
     "allow-recording-inputs",
     "allow-arm-recording",
     "allow-start-recording",

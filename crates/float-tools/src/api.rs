@@ -3454,11 +3454,21 @@ fn plugin_health_for_effects(
         .collect()
 }
 
+/// Hard cap for any Tool API operation that materializes a stereo render in memory.
+/// At 48 kHz this is 250 seconds and bounds the PCM allocation to 96 MB.
+pub const MAX_TOOL_RENDER_FRAMES: u64 = 12_000_000;
+
 fn validate_range(range: SampleRange) -> ToolResult<()> {
     if range.start_sample >= range.end_sample {
         return Err(ToolError::new(
             ToolErrorCode::Validation,
             "The sample range must have a positive length.",
+        ));
+    }
+    if range.end_sample.saturating_sub(range.start_sample) > MAX_TOOL_RENDER_FRAMES {
+        return Err(ToolError::new(
+            ToolErrorCode::Validation,
+            "The sample range exceeds the bounded preview/analysis render limit.",
         ));
     }
     Ok(())

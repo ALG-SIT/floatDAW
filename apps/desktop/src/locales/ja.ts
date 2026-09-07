@@ -35,10 +35,13 @@ export const ja: Record<MessageKey, string> = {
   "export.rangeAll": "タイムライン全体",
   "export.rangeLoop": "ループ範囲",
   "export.stems": "ステム書き出し(トラック別)",
+  "export.tailSeconds": "エフェクト末尾（秒）:",
   "export.close": "閉じる",
+  "export.cancel": "書き出しを中止",
   "export.start": "書き出し開始",
   "export.exporting": "書き出し中...",
   "export.completed": "書き出し完了!",
+  "export.completedDegraded": "一部エフェクトをバイパスして書き出しました: {warnings}",
   "export.error": "エラー: {message}",
   "track.delete": "トラックを削除",
   "track.rename": "名前を変更",
@@ -107,6 +110,7 @@ export const ja: Record<MessageKey, string> = {
   "timeline.promptColor": "色コード(#RRGGBB)を入力するか、空欄にしてクリアしてください:",
   "timeline.scrollAriaLabel": "タイムライン横スクロール",
   "timeline.clipsAriaLabel": "タイムラインクリップ",
+  "timeline.waveformUnavailableRetry": "波形を取得できません — 再試行",
   "timeline.clipAriaOption": "{trackName}, 開始サンプル {start}",
 
   // Browser

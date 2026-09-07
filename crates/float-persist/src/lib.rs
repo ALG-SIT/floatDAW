@@ -27,8 +27,8 @@ pub use autosave::{
 };
 pub use export::{
     Anonymization, ExportPolicy, Granularity, SharedAnalysisDelta, SharedMetadata,
-    SharedOutputFeatures, SharedRecord, anonymize_intent, anonymize_string, anonymize_uuid,
-    export_journal_records,
+    SharedOutputFeatures, SharedRecord, anonymize_batch, anonymize_intent, anonymize_string,
+    anonymize_uuid, export_journal_records,
 };
 pub use gc::{DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, read_gc_ledger, run_gc};
 pub use history_log::{
@@ -63,14 +63,16 @@ pub fn store_plugin_state(
     let directory = project_dir.as_ref().join(PLUGIN_STATE_DIR);
     create_dir(&directory)?;
     let path = directory.join(&hash);
-    if !path.exists() {
-        write_and_sync(&path, state)?;
-        platform::sync_parent(&path).map_err(|source| SaveError::Io {
-            operation: "fsync plugin state directory",
-            path: directory,
-            source,
-        })?;
+    if let Ok(existing) = fs::read(&path)
+        && blake3::hash(&existing).to_hex().as_str() == hash
+    {
+        return Ok(StateBlobRef { hash });
     }
+    let temporary = directory.join(format!(".{hash}.{}.tmp", uuid::Uuid::new_v4()));
+    write_and_sync(&temporary, state)?;
+    replace_and_sync(&temporary, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })?;
     Ok(StateBlobRef { hash })
 }
 

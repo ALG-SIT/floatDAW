@@ -1964,11 +1964,26 @@ impl Project {
             scale_loop_sample(self.loop_region.end()),
         )?;
 
+        let pool = self
+            .pool
+            .iter()
+            .cloned()
+            .map(|mut asset| {
+                let expected_suffix = format!("-{old_sample_rate}.wav");
+                if asset.proxy_ref.starts_with("media/proxy/")
+                    && asset.proxy_ref.ends_with(&expected_suffix)
+                {
+                    asset.proxy_ref = format!("media/proxy/{}-{new_sample_rate}.wav", asset.hash);
+                }
+                asset
+            })
+            .collect();
+
         Self::with_project_state(
             new_meta,
             new_tracks,
             (*self.mixer).clone(),
-            self.pool.iter().cloned().collect(),
+            pool,
             self.markers.iter().cloned().collect(),
             self.creative_intents.iter().cloned().collect(),
             loop_region,

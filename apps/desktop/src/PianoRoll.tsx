@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
-import type { Batch, ClipDetail, MidiNote, TempoChange, Command, MidiEvent, MidiEventKind } from "./types";
+import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
-import { sampleToBeatTick } from "./renderer";
+import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
 
 // Constants
@@ -56,6 +56,7 @@ export function createMidiNoteAtGridPosition(
   useSnap: boolean,
   requestedLength: number,
   clipLength: number,
+  snapper?: (tick: number) => number,
 ): MidiNote | null {
   const safeClipLength = Math.max(0, Math.round(clipLength));
   if (safeClipLength === 0) return null;
@@ -64,7 +65,7 @@ export function createMidiNoteAtGridPosition(
   const maximumStart = Math.max(0, safeClipLength - minimumLength);
   const start = Math.min(
     maximumStart,
-    snapTick(xToTick(x, zoomX), snapMode, useSnap),
+    snapper ? snapper(xToTick(x, zoomX)) : snapTick(xToTick(x, zoomX), snapMode, useSnap),
   );
   const len = Math.max(
     minimumLength,
@@ -114,6 +115,19 @@ export function snapTick(tick: number, snapMode: SnapMode, useSnap: boolean): nu
   }
   const interval = getSnapTicks(snapMode);
   return Math.max(0, Math.round(tick / interval) * interval);
+}
+
+/** Converts the absolute transport sample into a clip-local musical position. */
+export function clipRelativePlayheadTick(
+  playheadSample: number,
+  clip: Pick<ClipDetail, "placement">,
+  viewport: Parameters<typeof sampleToBeatTick>[1],
+): number {
+  const projectTick = sampleToBeatTick(playheadSample, viewport);
+  const startTick = clip.placement.type === "musical"
+    ? clip.placement.start
+    : sampleToBeatTick(clip.placement.start, viewport);
+  return Math.max(0, projectTick - startTick);
 }
 
 export function midiValueToY(value: number, laneType: "pitch_bend" | "control_change" | "channel_pressure", height: number): number {
@@ -185,6 +199,7 @@ export interface PianoRollProps {
   sampleRate: number;
   tempoBpm: number;
   tempoChanges: TempoChange[];
+  meterSegments?: MeterSegment[];
   snapMode: SnapMode;
   onSnapModeChange: (mode: SnapMode) => void;
 }
@@ -198,6 +213,7 @@ export function PianoRoll({
   sampleRate,
   tempoBpm,
   tempoChanges,
+  meterSegments = [],
   snapMode,
   onSnapModeChange,
 }: PianoRollProps) {
@@ -208,6 +224,20 @@ export function PianoRoll({
   const notes = midiContent?.notes ?? [];
   const clipStart = clip.placement.start;
   const clipLen = clip.extent.type === "musical" ? clip.extent.len : 0;
+  const clipProjectStartTick = useMemo(() => {
+    if (clip.placement.type === "musical") return clip.placement.start;
+    return sampleToBeatTick(clip.placement.start, {
+      startSample: 0, endSample: 0, widthPx: 0, heightPx: 0, laneHeightPx: 0,
+      trackCount: 0, dpr: 1, sampleRate, tempoBpm, tempoChanges,
+    });
+  }, [clip.placement, sampleRate, tempoBpm, tempoChanges]);
+  const snapLocalTick = useCallback((tick: number, useSnap: boolean) => {
+    if (!useSnap || snapMode === "off") return Math.max(0, Math.round(tick));
+    if (snapMode === "bar") {
+      return Math.max(0, nearestBarTick(clipProjectStartTick + tick, meterSegments) - clipProjectStartTick);
+    }
+    return snapTick(tick, snapMode, true);
+  }, [clipProjectStartTick, meterSegments, snapMode]);
 
   // UI state
   const [zoomX, setZoomX] = useState(150); // pixels per beat (960,000 ticks)
@@ -365,10 +395,7 @@ export function PianoRoll({
       tempoChanges,
     };
     // playheadSample is project-absolute. We need clip-relative ticks.
-    const projectTick = sampleToBeatTick(playheadSample, viewportDummy);
-    // clipStart is also in musical ticks if placement is musical
-    const clipStartTicks = clip.placement.type === "musical" ? clip.placement.start : 0;
-    return Math.max(0, projectTick - clipStartTicks);
+    return clipRelativePlayheadTick(playheadSample, clip, viewportDummy);
   }, [playheadSample, sampleRate, tempoBpm, tempoChanges, clip.placement]);
 
   // Follow playhead logic
@@ -563,6 +590,7 @@ export function PianoRoll({
       useSnap,
       lastNoteLen,
       clipLen,
+      (tick) => snapLocalTick(tick, useSnap),
     );
     if (!newNote) return;
 
@@ -611,7 +639,7 @@ export function PianoRoll({
     }
 
     const useSnap = !e.altKey;
-    const snTick = snapTick(tick, snapMode, useSnap);
+    const snTick = snapLocalTick(tick, useSnap);
 
     if (clickedNote) {
       if (isResizeZone) {
@@ -679,7 +707,7 @@ export function PianoRoll({
     const tick = xToTick(x, zoomX);
     const key = yToKey(y, zoomY);
     const useSnap = !e.altKey;
-    const snTick = snapTick(tick, snapMode, useSnap);
+    const snTick = snapLocalTick(tick, useSnap);
 
     if (editMode === "move" && selectedNotes.length > 0) {
       const requestedDelta = snTick - dragStartTick;
@@ -919,7 +947,7 @@ export function PianoRoll({
 
     const useSnap = !e.altKey;
     const lastPlayableTick = Math.max(0, clipLen - 1);
-    const currentTick = Math.min(lastPlayableTick, snapTick(xToTick(x, zoomX), snapMode, useSnap));
+    const currentTick = Math.min(lastPlayableTick, snapLocalTick(xToTick(x, zoomX), useSnap));
     const currentValue = yToEventValue(y);
 
     const origEvent = midiContent?.events?.[ccDragStartIndex];
@@ -1007,7 +1035,7 @@ export function PianoRoll({
       const useSnap = !e.altKey;
       const at = Math.min(
         Math.max(0, clipLen - 1),
-        snapTick(xToTick(x, zoomX), snapMode, useSnap),
+        snapLocalTick(xToTick(x, zoomX), useSnap),
       );
       const value = yToEventValue(y);
 
@@ -1040,23 +1068,35 @@ export function PianoRoll({
   // Grid vertical helper lines (Bars and beats)
   const gridLines = useMemo(() => {
     const lines = [];
-    const beatWidth = zoomX;
-    const ticksPerMeasure = TICKS_PER_QUARTER * 4;
-    const totalBeats = Math.ceil(totalTicks / TICKS_PER_QUARTER);
-
-    for (let beat = 0; beat < totalBeats; beat++) {
-      const isBar = beat % 4 === 0;
-      const x = beat * beatWidth;
-      const label = isBar ? `${Math.floor(beat / 4) + 1}` : "";
-
-      lines.push({
-        x,
-        isBar,
-        label,
-      });
+    const map = meterSegments.length ? meterSegments : [
+      { id: "default", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } },
+    ];
+    let projectTick = clipProjectStartTick;
+    while (projectTick < clipProjectStartTick + totalTicks) {
+      let activeIndex = 0;
+      for (let index = 1; index < map.length; index++) {
+        if (map[index].start_beat > projectTick) break;
+        activeIndex = index;
+      }
+      const active = map[activeIndex];
+      const beatTicks = TICKS_PER_QUARTER * 4 / active.time_signature.denominator;
+      const elapsed = Math.max(0, projectTick - active.start_beat);
+      let gridTick = active.start_beat + Math.ceil(elapsed / beatTicks) * beatTicks;
+      const nextChange = map[activeIndex + 1]?.start_beat;
+      if (nextChange !== undefined && nextChange < gridTick) gridTick = nextChange;
+      const localTick = gridTick - clipProjectStartTick;
+      if (localTick >= 0 && localTick < totalTicks) {
+        const gridPosition = meterPosition(gridTick, meterSegments);
+        lines.push({
+          x: tickToX(localTick, zoomX),
+          isBar: gridPosition.isBar,
+          label: gridPosition.isBar ? `${gridPosition.bar}` : "",
+        });
+      }
+      projectTick = gridTick + 1;
     }
     return lines;
-  }, [totalTicks, zoomX]);
+  }, [clipProjectStartTick, meterSegments, totalTicks, zoomX]);
 
   // Keys array (127 down to 0)
   const keys = useMemo(() => {
