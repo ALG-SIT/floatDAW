@@ -1401,6 +1401,8 @@ export default function App() {
       project: ui.project,
       transport: ui.transport ?? ui.project?.transport ?? null,
       selectedClipIds,
+      selectedTrackId,
+      backend,
       lastSelectedClipId,
       showProjectStart,
       showSettings,
@@ -1416,6 +1418,8 @@ export default function App() {
   }, [
     ui.project,
     ui.transport,
+    selectedTrackId,
+    backend,
     selectedClipIds,
     lastSelectedClipId,
     showProjectStart,
@@ -1693,6 +1697,10 @@ export default function App() {
 
   const toggleLoop = useCallback(async (source: "ui" | "keyboard" = "ui") => {
     if (!transport) return;
+    if (!transport.loop_enabled && transport.loop_start >= transport.loop_end) {
+      dispatch({ type: "error", error: t("transport.loopRangeHint") });
+      return;
+    }
     void applyBatch({
       label: transport.loop_enabled ? "Disable loop" : "Enable loop",
       commands: [{
@@ -1704,7 +1712,7 @@ export default function App() {
         }
       }]
     }, source, "command.set_loop_region", ui.project?.revision);
-  }, [transport, applyBatch, ui.project?.revision]);
+  }, [transport, applyBatch, ui.project?.revision, t]);
 
   const toggleMetronome = useCallback(async () => {
     if (!transport) return;
@@ -3150,6 +3158,8 @@ export default function App() {
               onSelectionChange={(ids, lastId) => {
                 setSelectedClipIds(ids);
                 setLastSelectedClipId(lastId);
+                const owner = tracks.find((track) => track.clips.some((clip) => clip.clip_id === lastId));
+                if (owner) setSelectedTrackId(owner.track_id);
               }}
               onApplyBatch={(batch) => {
                 // Delete clip goes through confirm_destructive; others through apply_batch
@@ -3197,7 +3207,7 @@ export default function App() {
           onKeyDown={handleBottomKeyDown}
         />
 
-        <section className="bottom-dock" style={{ flex: `0 0 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
+        <section className="bottom-dock" style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
           <nav className="deck-tabs" role="tablist" aria-label="Editor detail panels">
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
@@ -4119,7 +4129,10 @@ export default function App() {
         </section>}
       </aside>
       <footer className="status-bar">
-        <span><i className="status-ok" /> {t("statusbar.audioReady")}</span><span>{ui.project.sample_rate / 1000} kHz</span><span>{t("statusbar.bufferStable")}</span>
+        <span>{backend?.state ?? "unknown"}</span><span>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
+          <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
+          <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
+        </details>
         <span className="spacer" /><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>

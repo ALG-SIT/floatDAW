@@ -556,7 +556,7 @@ p {
 
 .editor-pane > .timeline-section {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   min-height: 180px;
   overflow: hidden;
@@ -1189,7 +1189,7 @@ p {
 /* Scroll workspace */
 .piano-roll-workspace {
   flex: 1 1 auto;
-  min-height: 120px;
+  min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   position: relative;
@@ -2590,3 +2590,14 @@ p {
 .piano-velocity-lane { flex: 0 0 56px; height: 56px; }
 .piano-roll-toolbar .toolbar-middle { gap: 8px; }
 .piano-roll-toolbar .tool-btn { flex-direction: row; gap: 4px; padding: 4px 8px; font-size: 11px; white-space: nowrap; }
+
+/* Keep the editor inside its flex allocation, including the dock tabs. */
+.bottom-dock > .piano-roll-container { height: auto; flex: 1 1 0; }
+.audio-event-history { position: relative; }
+.audio-event-history summary { cursor: pointer; }
+.audio-event-history > div {
+  position: absolute; bottom: 24px; left: 0; z-index: 50;
+  width: min(480px, 70vw); max-height: 240px; overflow: auto;
+  padding: 12px; background: #171d22; border: 1px solid #46515c;
+  white-space: normal; overflow-wrap: anywhere;
+}

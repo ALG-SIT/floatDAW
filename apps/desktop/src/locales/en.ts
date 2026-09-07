@@ -6,6 +6,9 @@ export const en = {
   "transport.record": "Record",
   "transport.play": "Play",
   "transport.stop": "Stop",
+  "transport.loopRangeHint": "Drag across the timeline ruler to set a loop range, then enable Loop.",
+  "statusbar.audioEvents": "Audio events: {count}",
+  "statusbar.noAudioEvents": "No recorded audio events",
   "transport.loop": "Toggle Loop",
   "transport.metronome": "Toggle Metronome",
   "transport.metronomeVolume": "Metronome Volume",
@@ -363,8 +366,8 @@ export const en = {
   "statusbar.audioReady": "Audio ready",
   "statusbar.bufferStable": "Buffer stable",
   "statusbar.tracksCount": "{count} tracks",
-  "statusbar.warningsCount": "{count} warnings",
-  "statusbar.noWarnings": "No warnings",
+  "statusbar.warningsCount": "{count} media warnings",
+  "statusbar.noWarnings": "No media warnings",
   "statusbar.btnCommands": "Commands",
 
   // Palette

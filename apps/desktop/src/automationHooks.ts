@@ -1,4 +1,4 @@
-import type { DesktopState, TransportView } from "./types";
+import type { BackendStatus, DesktopState, TransportView } from "./types";
 import type { UiHealthSnapshot } from "./uiHealth";
 import type {
   FloatAutomationApi,
@@ -25,6 +25,8 @@ import {
 export interface AutomationStateSource {
   project: DesktopState | null;
   transport: TransportView | null;
+  selectedTrackId?: string | null;
+  backend?: BackendStatus;
   selectedClipIds: Set<string>;
   lastSelectedClipId: string | null;
   showProjectStart: boolean;
@@ -177,7 +179,7 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
       mute: t.mute,
       solo: t.solo,
       armed: isArmed,
-      selected: false,
+      selected: t.track_id === src?.selectedTrackId,
       clips,
     };
   });
@@ -185,7 +187,7 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
   const selection: UiSelectionSnapshot = {
     selectedClipIds,
     lastSelectedClipId: src?.lastSelectedClipId ?? null,
-    selectedTrackId: project?.recording.armed_track ?? null,
+    selectedTrackId: src?.selectedTrackId ?? null,
   };
 
   const openPanels: UiOpenPanelsSnapshot = {
@@ -206,6 +208,8 @@ export function createUiSnapshot(source?: AutomationStateSource | null): UiSnaps
   if (project?.media_issues && project.media_issues.length > 0) {
     notices.push(`${project.media_issues.length} media issues`);
   }
+
+  notices.push(...(src?.backend ?? project?.backend)?.events ?? []);
 
   const uiHealth = getUiHealthSnapshot();
   const errors: string[] = [];

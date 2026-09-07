@@ -8,6 +8,9 @@ export const ja: Record<MessageKey, string> = {
   "transport.record": "録音",
   "transport.play": "再生",
   "transport.stop": "停止",
+  "transport.loopRangeHint": "タイムラインのルーラーをドラッグしてループ範囲を設定してください。",
+  "statusbar.audioEvents": "音声イベント: {count}",
+  "statusbar.noAudioEvents": "音声イベントの記録なし",
   "transport.loop": "ループ切替",
   "transport.metronome": "メトロノーム切替",
   "transport.metronomeVolume": "メトロノーム音量",
@@ -365,8 +368,8 @@ export const ja: Record<MessageKey, string> = {
   "statusbar.audioReady": "オーディオ準備完了",
   "statusbar.bufferStable": "バッファ安定",
   "statusbar.tracksCount": "{count} トラック",
-  "statusbar.warningsCount": "{count} 警告",
-  "statusbar.noWarnings": "警告なし",
+  "statusbar.warningsCount": "メディア警告 {count} 件",
+  "statusbar.noWarnings": "メディア警告なし",
   "statusbar.btnCommands": "コマンド",
 
   // Palette
