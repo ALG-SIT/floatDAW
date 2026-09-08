@@ -8,6 +8,9 @@ export const ko: Record<MessageKey, string> = {
   "transport.record": "녹음",
   "transport.play": "재생",
   "transport.stop": "정지",
+  "transport.loopRangeHint": "타임라인 눈금자를 드래그하여 루프 범위를 설정하세요.",
+  "statusbar.audioEvents": "오디오 이벤트: {count}",
+  "statusbar.noAudioEvents": "기록된 오디오 이벤트 없음",
   "transport.loop": "루프 전환",
   "transport.metronome": "메트로놈 전환",
   "transport.metronomeVolume": "메트로놈 볼륨",
@@ -365,8 +368,8 @@ export const ko: Record<MessageKey, string> = {
   "statusbar.audioReady": "오디오 준비됨",
   "statusbar.bufferStable": "버퍼 안정적",
   "statusbar.tracksCount": "{count} 트랙",
-  "statusbar.warningsCount": "{count}개의 경고",
-  "statusbar.noWarnings": "경고 없음",
+  "statusbar.warningsCount": "미디어 경고 {count}개",
+  "statusbar.noWarnings": "미디어 경고 없음",
   "statusbar.btnCommands": "명령어",
 
   // Palette

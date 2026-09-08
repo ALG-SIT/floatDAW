@@ -115,6 +115,7 @@ describe("automationHooks", () => {
       project: mockProject,
       transport: mockProject.transport,
       selectedClipIds: new Set(["clip-1"]),
+      selectedTrackId: "track-1",
       lastSelectedClipId: "clip-1",
       showProjectStart: false,
       showSettings: true,
@@ -140,6 +141,13 @@ describe("automationHooks", () => {
     expect(snap.tracks[0].id).toBe("track-1");
     expect(snap.tracks[0].name).toBe("Audio 1");
     expect(snap.tracks[0].armed).toBe(true);
+    expect(snap.tracks[0].selected).toBe(true);
+    const differentSelection = createUiSnapshot({ ...source, selectedTrackId: "track-2",
+      backend: { ...mockProject.backend, events: ["Xrun: budget exceeded"] } });
+    expect(differentSelection.selection.selectedTrackId).toBe("track-2");
+    expect(differentSelection.tracks[0].selected).toBe(false);
+    expect(differentSelection.tracks[0].armed).toBe(true);
+    expect(differentSelection.notices).toContain("Xrun: budget exceeded");
     expect(snap.tracks[0].clips.length).toBe(1);
     expect(snap.tracks[0].clips[0].id).toBe("clip-1");
     expect(snap.tracks[0].clips[0].name).toBe("Audio 1");

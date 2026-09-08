@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import http from "node:http";
 import { chromium } from "@playwright/test";
+import { resolveTarget } from "./floatui-target.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -345,12 +346,10 @@ async function runDaemon(headed, floatuiStatePath, mockMode, viteUrl) {
 
           case "/click": {
             const target = params.target;
-            const testIdSelector = `[data-testid="${target}"]`;
-            const existsTestId = await page.$(testIdSelector);
-            const finalSelector = existsTestId ? testIdSelector : target;
+            const locator = await resolveTarget(page, target);
+            const finalSelector = target;
 
-            await page.waitForSelector(finalSelector, { timeout: params.timeoutMs || 15000 });
-            await page.click(finalSelector);
+            await locator.click({ timeout: params.timeoutMs || 15000 });
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: true, clicked: finalSelector }));
             break;
@@ -359,12 +358,10 @@ async function runDaemon(headed, floatuiStatePath, mockMode, viteUrl) {
           case "/type": {
             const target = params.target;
             const text = params.text;
-            const testIdSelector = `[data-testid="${target}"]`;
-            const existsTestId = await page.$(testIdSelector);
-            const finalSelector = existsTestId ? testIdSelector : target;
+            const locator = await resolveTarget(page, target);
+            const finalSelector = target;
 
-            await page.waitForSelector(finalSelector, { timeout: params.timeoutMs || 15000 });
-            await page.fill(finalSelector, text);
+            await locator.fill(text, { timeout: params.timeoutMs || 15000 });
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ ok: true, target: finalSelector, text }));
             break;

@@ -1,23 +1,12 @@
+import type { DesktopState, TrackDetail } from "../src/types";
 import type { Page } from "@playwright/test";
 
 /** Install a small, stateful implementation of the Tauri boundary before Vite
  * loads application modules. It intentionally models only test-owned backend
  * responses; production IPC and the native WDIO suite are unaffected. */
-export async function installTauriFixture(page: Page): Promise<void> {
-  await page.addInitScript(() => {
-    type Track = {
-      track_id: string;
-      kind: "audio";
-      name: string;
-      gain_db: number;
-      pan: number;
-      mute: boolean;
-      solo: boolean;
-      effects: unknown[];
-      plugin_health: unknown[];
-      automation: unknown[];
-      clips: unknown[];
-    };
+export async function installTauriFixture(page: Page, initial: Partial<DesktopState> = {}): Promise<void> {
+  await page.addInitScript((initial: Partial<DesktopState>) => {
+    type Track = TrackDetail;
 
     const emptyProject = () => ({
       project_path: "/tmp/playwright.floatproj",
@@ -62,7 +51,7 @@ export async function installTauriFixture(page: Page): Promise<void> {
       },
     });
 
-    let project = emptyProject();
+    let project = { ...emptyProject(), ...initial };
     let redoTrack: Track | null = null;
     const clone = () => structuredClone(project);
     const callbacks = new Map<number, (message: unknown) => void>();
@@ -106,6 +95,13 @@ export async function installTauriFixture(page: Page): Promise<void> {
             project.has_unsaved_changes = true;
             project.can_undo = true;
           }
+          const insert = batch.commands?.find((entry) => entry.kind === "insert_effect");
+          if (insert) {
+            const track = project.tracks.find((track) => track.track_id === insert.payload.track);
+            if (track) track.effects.push({ id: String(insert.payload.instance), stable_slot_id: String(insert.payload.instance),
+              plugin_id: { backend: "built_in", id: "float.chorus" }, enabled: true, params: {}, state_ref: null, latency_samples: 0 });
+            project.revision += 1;
+          }
           return { revision: project.revision };
         }
         if (command === "undo") {
@@ -127,5 +123,5 @@ export async function installTauriFixture(page: Page): Promise<void> {
       },
     };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
-  });
+  }, initial);
 }

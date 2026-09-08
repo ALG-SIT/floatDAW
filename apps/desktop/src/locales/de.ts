@@ -8,6 +8,9 @@ export const de: Record<MessageKey, string> = {
   "transport.record": "Aufnahme",
   "transport.play": "Wiedergabe",
   "transport.stop": "Stopp",
+  "transport.loopRangeHint": "Ziehe über das Zeitlineal, um einen Loop-Bereich festzulegen.",
+  "statusbar.audioEvents": "Audioereignisse: {count}",
+  "statusbar.noAudioEvents": "Keine aufgezeichneten Audioereignisse",
   "transport.loop": "Loop umschalten",
   "transport.metronome": "Metronom umschalten",
   "transport.metronomeVolume": "Metronom-Lautstärke",
@@ -365,8 +368,8 @@ export const de: Record<MessageKey, string> = {
   "statusbar.audioReady": "Audio bereit",
   "statusbar.bufferStable": "Puffer stabil",
   "statusbar.tracksCount": "{count} Spuren",
-  "statusbar.warningsCount": "{count} Warnungen",
-  "statusbar.noWarnings": "Keine Warnungen",
+  "statusbar.warningsCount": "{count} Medienwarnungen",
+  "statusbar.noWarnings": "Keine Medienwarnungen",
   "statusbar.btnCommands": "Befehle",
 
   // Palette

@@ -60,7 +60,9 @@ jobs:
         working-directory: apps/desktop
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Timing assertions share a runner with heavy 64-track playback tests.
+      # Run tests serially to avoid test-generated CPU contention; keep every assertion.
+      - run: cargo test --workspace -- --test-threads=1
 
   miri:
     runs-on: ubuntu-latest
@@ -103,6 +105,9 @@ jobs:
         working-directory: apps/desktop
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
+        working-directory: apps/desktop
+      - name: Test browser interaction regressions
+        run: npm run test:ui
         working-directory: apps/desktop
       - run: scripts/ui_layout_check.sh --work "$RUNNER_TEMP/float-ui-layout" --keep
       - name: Upload agent acceptance artifacts

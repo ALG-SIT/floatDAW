@@ -168,6 +168,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     });
   }, [tracks, expandedTrackIds]);
 
+  const loopDragStartRef = useRef<number | null>(null);
   const [loopDragStart, setLoopDragStart] = useState<number | null>(null);
   const [draggedLoopEnd, setDraggedLoopEnd] = useState<number | null>(null);
   const glRef = useRef<HTMLCanvasElement>(null);
@@ -529,7 +530,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     setView({ startSample: 0, samplesPerPixel: Math.max(MIN_SAMPLES_PER_PIXEL, (projectEnd * 1.05) / width) });
   }, [projectEnd]);
 
-  const onWheel = useCallback((event: React.WheelEvent) => {
+  const onWheel = useCallback((event: WheelEvent) => {
     event.preventDefault();
     if (event.ctrlKey || event.metaKey) {
       const rect = containerRef.current!.getBoundingClientRect();
@@ -540,6 +541,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (delta) setView((current) => ({ ...current, startSample: Math.max(0, current.startSample + delta * current.samplesPerPixel) }));
     }
   }, [zoom]);
+
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [onWheel]);
 
   const pointerPosition = (event: React.PointerEvent) => {
     const rect = containerRef.current!.getBoundingClientRect();
@@ -581,6 +589,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (vp) {
         const sample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
         const snapped = quantize(sample);
+        loopDragStartRef.current = snapped;
         setLoopDragStart(snapped);
         setDraggedLoopEnd(snapped);
       }
@@ -605,7 +614,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       pointerStartY: event.clientY, deltaSamples: 0, trackDelta: 0, duplicate: event.altKey };
     event.currentTarget.setPointerCapture(event.pointerId);
     setDragVersion((n) => n + 1);
-  }, [hitTest, located, onSelectionChange, seekAt, selectedClipIds]);
+  }, [buildViewport, quantize, hitTest, located, onSelectionChange, seekAt, selectedClipIds]);
 
   const onPointerMove = useCallback((event: React.PointerEvent) => {
     const { x, y } = pointerPosition(event);
@@ -617,7 +626,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     if (seekingRef.current) {
       seekAt(x);
-      if (loopDragStart !== null) {
+      if (loopDragStartRef.current !== null) {
         const vp = buildViewport();
         if (vp) {
           const currentSample = Math.max(0, Math.round(xToSample(x * vp.dpr, vp)));
@@ -641,7 +650,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (valid) drag.trackDelta = candidate;
     }
     setDragVersion((n) => n + 1);
-  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, loopDragStart, markerDrag]);
+  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, buildViewport, quantize, markerDrag]);
 
   const finishRubberBand = useCallback((band: RubberBand) => {
     const left = Math.min(band.startX, band.x), right = Math.max(band.startX, band.x);
@@ -682,9 +691,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     if (seekingRef.current) {
       seekingRef.current = false;
-      if (loopDragStart !== null && draggedLoopEnd !== null) {
-        const start = Math.min(loopDragStart, draggedLoopEnd);
-        const end = Math.max(loopDragStart, draggedLoopEnd);
+      const anchor = loopDragStartRef.current;
+      loopDragStartRef.current = null;
+      const vp = buildViewport();
+      if (anchor !== null && vp) {
+        const { x } = pointerPosition(event);
+        const endpoint = quantize(Math.max(0, Math.round(xToSample(x * vp.dpr, vp))), event.altKey);
+        const start = Math.min(anchor, endpoint);
+        const end = Math.max(anchor, endpoint);
+        seekAt(x);
         if (end > start) {
           onApplyBatch({
             label: "Set loop region",
@@ -767,7 +782,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
       new_length: durationFromSamples(newLength, anchorSample, clip, timebase),
     }}] });
-  }, [buildViewport, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
+  }, [buildViewport, seekAt, finishRubberBand, markerDrag, markerDragDelta, markers, onApplyBatch, onApplyInternalBatch, quantize, rubberBand, timebase, tracks]);
 
   const selectedLocated = useCallback(() => [...selectedClipIds]
     .map((id) => located.get(id)).filter((item): item is LocatedClip => Boolean(item)), [located, selectedClipIds]);
@@ -926,7 +941,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
-      onWheel={onWheel} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
+      onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onDragOver={(e) => {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
@@ -1022,11 +1037,24 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                 left,
                 top: 2,
                 zIndex: 4,
-                width: 10,
+                maxWidth: Math.max(10, Math.min(
+                  (glRef.current?.clientWidth ?? 1000) - left,
+                  ...markers.filter((other) => other.id !== marker.id).map((other) => {
+                    const next = other.position.type === "musical"
+                      ? (vp ? beatTickToSample(other.position.start, vp) : other.position.start)
+                      : other.position.start;
+                    return next > sample ? (next - sample) / view.samplesPerPixel - 3 : Infinity;
+                  }),
+                )),
                 height: RULER_HEIGHT_PX - 4,
                 backgroundColor: "#ff5500",
-                borderRadius: "50%",
-                transform: "translateX(-50%)",
+                borderRadius: 3,
+                padding: "0 4px",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: "#111",
+                fontSize: 11,
                 cursor: "move",
               }}
               title={marker.name}
@@ -1040,7 +1068,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   setMenu({ x: p.x, y: p.y, clipId: null, markerId: marker.id });
                 }
               }}
-            />
+            >{marker.name}</div>
           );
         })}
       </div>
