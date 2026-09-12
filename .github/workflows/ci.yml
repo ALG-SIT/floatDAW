@@ -2,12 +2,19 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+# 同一ブランチ/PRで新しいpushがあれば古い実行を打ち切る（main は履歴を残すため打ち切らない）。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   platform-build:
@@ -19,6 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-platform-build
+          key: ${{ matrix.os }}
+          # キャッシュ書き込みは main のみ。PR は main のキャッシュを読むだけにして、
+          # リポジトリ 10GB 上限の食い合い（= 追い出しでキャッシュが無効化される）を防ぐ。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check desktop and automation transports
         run: cargo check -p float-desktop -p float-tools --bins
 
@@ -39,6 +53,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -75,6 +93,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-miri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact
 
   agent-acceptance:
@@ -92,9 +114,15 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-agent-acceptance
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
       - run: cargo build -p float-desktop -p float-tools --bins
       - run: scripts/agent_accept.sh --work "$RUNNER_TEMP/float-agent-accept" --keep
       - run: scripts/plugin_degrade_matrix.sh --work "$RUNNER_TEMP/float-degrade" --keep
@@ -103,8 +131,20 @@ jobs:
       - name: Install desktop dependencies for the UI layout gate
         run: npm ci
         working-directory: apps/desktop
+      # Playwright のブラウザバイナリ（約 150MB）は package-lock.json が変わるまで再利用する。
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
       - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
+        working-directory: apps/desktop
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
         working-directory: apps/desktop
       - name: Test browser interaction regressions
         run: npm run test:ui
@@ -119,3 +159,4 @@ jobs:
             ${{ runner.temp }}/float-agent-accept/capture.wav
             ${{ runner.temp }}/float-agent-accept/analyze.json
             ${{ runner.temp }}/float-ui-layout/*.png
+          retention-days: 7
