@@ -2221,29 +2221,12 @@ fn run_vst3_processor_worker(
         while let Ok(command) = command_rx.try_recv() {
             match command {
                 PluginWorkerCommand::Save(path, response) => {
-                    let result = processor
-                        .state()
-                        .map_err(|error| error.to_string())
-                        .and_then(|state| {
-                            std::fs::write(path, state).map_err(|error| error.to_string())
-                        });
-                    let _ = response.send(match result {
-                        Ok(()) => "ok".to_owned(),
-                        Err(error) => format!("error {error}"),
-                    });
+                    let _ = path;
+                    let _ = response.send("error state_main_thread_only".to_owned());
                 }
                 PluginWorkerCommand::Load(path, response) => {
-                    let result = std::fs::read(path)
-                        .map_err(|error| error.to_string())
-                        .and_then(|state| {
-                            processor
-                                .set_component_state(&state)
-                                .map_err(|error| error.to_string())
-                        });
-                    let _ = response.send(match result {
-                        Ok(()) => "ok".to_owned(),
-                        Err(error) => format!("error {error}"),
-                    });
+                    let _ = path;
+                    let _ = response.send("error state_main_thread_only".to_owned());
                 }
                 PluginWorkerCommand::Parameter(_, response) => {
                     let _ = response.send("error unsupported_parameter_query".to_owned());
@@ -2621,25 +2604,29 @@ pub fn run_vst3_audio_child_with_options(
                     }
                     response
                 }
-                "save" => worker_request_timeout(
-                    &worker_tx,
-                    |tx| PluginWorkerCommand::Save(PathBuf::from(arg), tx),
-                    SANDBOX_STATE_TIMEOUT,
-                ),
+                "save" => match pause_vst3_worker(&observer) {
+                    Ok(()) => {
+                        let result = editor_host
+                            .component_state()
+                            .map_err(|error| error.to_string())
+                            .and_then(|state| {
+                                std::fs::write(arg, state).map_err(|error| error.to_string())
+                            });
+                        resume_vst3_worker(&observer);
+                        result.map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
+                    }
+                    Err(_) => "error worker_quiesce_timeout".to_owned(),
+                },
                 "load" => match std::fs::read(arg) {
                     Ok(state) => match pause_vst3_worker(&observer) {
                         Ok(()) => {
-                            let controller_result =
-                                editor_host.set_controller_component_state(&state);
+                            let result = editor_host
+                                .set_component_state(&state)
+                                .and_then(|_| editor_host.set_controller_component_state(&state))
+                                .map_err(|error| error.to_string());
                             resume_vst3_worker(&observer);
-                            match controller_result {
-                                Ok(()) => worker_request_timeout(
-                                    &worker_tx,
-                                    |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
-                                    SANDBOX_STATE_TIMEOUT,
-                                ),
-                                Err(_) => "error controller_state_failed".to_owned(),
-                            }
+                            result
+                                .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
                         }
                         Err(_) => "error worker_quiesce_timeout".to_owned(),
                     },
