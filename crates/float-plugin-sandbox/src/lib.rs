@@ -2332,7 +2332,9 @@ fn run_vst3_processor_worker(
                     .param_event_value(input_block, index)
                     .load(Ordering::Acquire),
             );
-            processor.add_parameter_change(id, offset, processor.plain_to_normalized(id, plain));
+            if plain.is_finite() && (0.0..=1.0).contains(&plain) {
+                processor.add_parameter_change(id, offset, plain);
+            }
         }
         let note_count = transport
             .note_event_count(input_block)
@@ -2519,10 +2521,14 @@ pub fn run_vst3_audio_child_with_options(
                 name,
                 step_count: info.step_count,
                 default_value: info.default_value,
-                default_plain: processor.normalized_to_plain(info.id, info.default_value),
-                unit,
-                min_plain: processor.normalized_to_plain(info.id, 0.0),
-                max_plain: processor.normalized_to_plain(info.id, 1.0),
+                default_plain: info.default_value,
+                unit: if unit.is_empty() {
+                    "normalized".to_owned()
+                } else {
+                    unit
+                },
+                min_plain: 0.0,
+                max_plain: 1.0,
             });
         }
     }
