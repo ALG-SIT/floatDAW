@@ -2623,6 +2623,9 @@ pub fn run_vst3_audio_child_with_options(
             break;
         }
         if service_vst3_restart_on_main(&editor_host, &observer).is_err()
+            // The controller is independent of the optional native view. Drain
+            // before view creation and after close so host notifications remain
+            // available to SDK control and latency tests.
             || service_vst3_parameter_changes_on_main(&editor_host).is_err()
         {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
