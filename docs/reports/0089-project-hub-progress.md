@@ -98,3 +98,23 @@ foreground/event-loss recovery, not native third-party editor interaction.
 The build emitted a libc++ deployment-target warning as well as the noted Vite
 warnings. The `e2e` binary is test-only and must be replaced by a normal build for
 product and subsequent real-plugin checks.
+
+## Live React/backend routing UI checkpoint
+
+The root `floatui` Chromium session connected to a real headless runtime for
+`tmp/0089/floatui-routing.floatproj`. Audio preferences listed the UR22C audio
+and MIDI ports; automation-only file/injected sources were absent from the
+preferences dropdown. Screenshot: `tmp/0089/settings-audio-live.png`.
+
+A CommandBus fixture created Keys (audio + Apple LowPass) and Room (bus), then
+an ordinary send. `get_plugin_bus_layouts` returned the live stereo input/output
+and 128-sample latency. A real UI PRE/POST click changed the backend send to PRE;
+`mixer-snapshot.json` and `mixer-backend-state.json` both reported revision 3 with
+no UI errors. This proves ordinary-send UI wiring; plugin-port routing is still
+pending its graph integration and separate sound test.
+
+The screenshot exposed undersized bus selectors. Labels now use 11 px, selectors
+12 px with 28 px height, stacked within a wider strip, and keyboard focus has a
+visible outline. Verified screenshot:
+`tmp/0089/mixer-send-controls-readable.png`. Frontend build and all 42 files /
+303 tests passed after this polish; the previously noted Vite warnings remain.
