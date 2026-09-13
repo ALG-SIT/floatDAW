@@ -78,6 +78,28 @@ def main():
         (out / f'{name}.wav').write_bytes(header+data)
         return result
 
+    def capture_realtime(name):
+        call('transport_control', {'action': {'action': 'stop'}})
+        call('transport_control', {'action': {'action': 'seek', 'sample': 0}})
+        before = call('runtime_metrics')
+        call('capture_start', {'path': str(out / f'{name}-rt.wav')})
+        try:
+            call('transport_control', {'action': {'action': 'play'}})
+            time.sleep(2)
+        finally:
+            call('transport_control', {'action': {'action': 'stop'}})
+            capture = call('capture_stop')
+        after = call('runtime_metrics')
+        capture['xrun_delta'] = after['engine']['xrun_count'] - before['engine']['xrun_count']
+        capture['runtime_metrics'] = after
+        state = call('state')
+        capture['plugin_health'] = [h for t in state['tracks'] for h in t['plugin_health'] if h['instance_id'] == instance]
+        capture['passed'] = (capture['non_finite'] == 0 and capture['dropped_samples'] == 0
+                             and capture['peak'] > 0 and capture['rms'] > 0
+                             and len(capture['plugin_health']) == 1
+                             and capture['plugin_health'][0]['status'] == 'available')
+        return capture
+
     try:
         report['launch'] = launch(True)
         launched = True
@@ -106,6 +128,7 @@ def main():
         if not report['health_before'] or report['health_before'][0]['status'] != 'available':
             raise RuntimeError('plugin did not instantiate; degraded playback is not a pass')
         report['before'] = render('before')
+        report['rt_before'] = capture_realtime('before')
         call('save_project')
         saved = call('state')
         report['saved_effect'] = next(e for t in saved['tracks'] for e in t['effects'] if e['id']==instance)
@@ -124,7 +147,9 @@ def main():
                 raise RuntimeError('committed plugin parameter did not survive save/reload')
             report['parameter_check']['restored_value'] = actual
         report['after'] = render('after')
+        report['rt_after'] = capture_realtime('after')
         report['passed'] = (report['health_after'][0]['status']=='available'
+            and report['rt_before']['passed'] and report['rt_after']['passed']
             and all(report[key]['finite'] and report[key]['peak']>0 and report[key]['rms']>0 for key in ('before','after')))
         if not report['passed']:
             report['error'] = 'plugin unavailable or silent/non-finite after save/reload'
