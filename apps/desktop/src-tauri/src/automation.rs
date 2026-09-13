@@ -240,6 +240,7 @@ pub const METHODS: &[&str] = &[
     "remove_recent_project",
     "apply_batch",
     "query_state",
+    "get_plugin_bus_layouts",
     "transport_control",
     "save_project",
     "undo",
@@ -347,6 +348,7 @@ fn method_params() -> Value {
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"],
         "get_startup_state":[], "get_recent_projects":[],
+        "get_plugin_bus_layouts":[],
         "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
         "list_project_templates":[],
         "get_plugin_editor_state":["instance_id"],
@@ -598,6 +600,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             )?)
         }
         "query_state" => ok(facade.query_state()?),
+        "get_plugin_bus_layouts" => ok(facade.query_plugin_bus_layouts()?),
         "transport_control" => {
             let action: TransportAction = param(params, "action")?;
             ok(facade.transport_control(action)?)

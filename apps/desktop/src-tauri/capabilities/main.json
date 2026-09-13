@@ -14,6 +14,7 @@
     "allow-apply-internal-arrangement-batch",
     "allow-preview-track-param",
     "allow-query-state",
+    "allow-get-plugin-bus-layouts",
     "allow-reinstantiate-plugins",
     "allow-subscribe-events",
     "allow-import-media",

@@ -200,6 +200,34 @@ pub struct EngineSnapshot {
         std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>,
 }
 
+/// Atomic Service-thread read of the committed project and the currently published
+/// live graph's negotiated plug-in bus descriptors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusLayoutSnapshot {
+    project: Project,
+    revision: ProjectRevision,
+    descriptors: std::collections::HashMap<InstanceId, crate::PluginBusDescriptor>,
+}
+
+impl PluginBusLayoutSnapshot {
+    /// Returns the committed project that owns the plug-in instances.
+    pub const fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Returns the revision paired with the project and live descriptors.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.revision
+    }
+
+    /// Returns descriptors captured from the live published graph.
+    pub const fn descriptors(
+        &self,
+    ) -> &std::collections::HashMap<InstanceId, crate::PluginBusDescriptor> {
+        &self.descriptors
+    }
+}
+
 impl EngineSnapshot {
     /// Returns the current immutable project snapshot.
     pub const fn project(&self) -> &Project {
@@ -425,6 +453,15 @@ impl EngineService {
             history_cursor: self.bus.history_cursor(),
             plugin_health: self.runtime.plugin_health(),
             plugin_parameters: self.runtime.plugin_parameters(),
+        }
+    }
+
+    /// Captures the project chain and live graph bus metadata on the Service thread.
+    pub fn plugin_bus_layout_snapshot(&self) -> PluginBusLayoutSnapshot {
+        PluginBusLayoutSnapshot {
+            project: self.bus.project().clone(),
+            revision: self.bus.revision(),
+            descriptors: self.runtime.plugin_bus_descriptors(),
         }
     }
 
@@ -1454,6 +1491,9 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    QueryPluginBusLayouts {
+        response: mpsc::SyncSender<PluginBusLayoutSnapshot>,
+    },
     QueryPluginHealth {
         response: mpsc::SyncSender<Vec<PluginHealthSnapshot>>,
     },
@@ -1656,6 +1696,19 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Snapshot { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Returns one atomic project/live-graph plug-in bus layout snapshot.
+    pub fn query_plugin_bus_layouts(
+        &self,
+    ) -> Result<PluginBusLayoutSnapshot, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryPluginBusLayouts { response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -2259,6 +2312,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
         match request {
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
+            }
+            ServiceRequest::QueryPluginBusLayouts { response } => {
+                let _ = response.send(service.plugin_bus_layout_snapshot());
             }
             ServiceRequest::QueryPluginHealth { response } => {
                 let _ = response.send(service.runtime.plugin_health());

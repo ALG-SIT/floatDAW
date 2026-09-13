@@ -21,6 +21,11 @@ description = "Allows the main editor to read the immutable desktop state view."
 commands.allow = ["query_state"]
 
 [[permission]]
+identifier = "allow-get-plugin-bus-layouts"
+description = "Allows the main editor to read live negotiated plug-in bus layouts."
+commands.allow = ["get_plugin_bus_layouts"]
+
+[[permission]]
 identifier = "allow-reinstantiate-plugins"
 description = "Allows the main editor to manually retry sandbox plug-in instantiation."
 commands.allow = ["reinstantiate_plugins"]

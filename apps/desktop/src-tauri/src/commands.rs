@@ -320,6 +320,17 @@ pub async fn query_state(
     state.facade.query_state().map_err(error_string)
 }
 
+/// Returns live negotiated audio bus layouts for hosted plug-ins.
+#[tauri::command]
+pub async fn get_plugin_bus_layouts(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<Vec<crate::facade::PluginBusLayoutView>, String> {
+    state
+        .facade
+        .query_plugin_bus_layouts()
+        .map_err(error_string)
+}
+
 #[tauri::command]
 pub async fn reinstantiate_plugins(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
     state.facade.reinstantiate_plugins().map_err(error_string)

@@ -50,7 +50,8 @@ use tauri_plugin_dialog::{
 
 pub use facade::{
     BackendStatusView, DesktopError, DesktopFacade, DesktopStateView, HistoryMoveView,
-    MusicalPositionView, TransportAction, TransportView,
+    MusicalPositionView, PluginBusEndpointView, PluginBusLayoutView, TransportAction,
+    TransportView,
 };
 
 use runtime::AudioHost;
@@ -816,6 +817,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
+        commands::get_plugin_bus_layouts,
         commands::reinstantiate_plugins,
         commands::subscribe_events,
         commands::import_media,
@@ -906,6 +908,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
+        commands::get_plugin_bus_layouts,
         commands::reinstantiate_plugins,
         commands::subscribe_events,
         commands::import_media,

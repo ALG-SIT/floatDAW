@@ -88,6 +88,18 @@ fn facade_apply_batch_revalidates_untrusted_webview_commands() {
 }
 
 #[test]
+fn plugin_bus_layout_query_is_read_only_and_uses_live_descriptors() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    assert!(facade.query_plugin_bus_layouts().unwrap().is_empty());
+
+    // The query is intentionally independent of the committed revision and cannot
+    // create a project change when no live native descriptor is present.
+    let before = facade.revision().unwrap();
+    let _ = facade.query_plugin_bus_layouts().unwrap();
+    assert_eq!(facade.revision().unwrap(), before);
+}
+
+#[test]
 fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
     let (_fixture, _temp, _service, facade, _drafts) = setup();
     assert!(!facade.query_state().unwrap().has_unsaved_changes);

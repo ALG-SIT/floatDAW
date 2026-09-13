@@ -440,6 +440,13 @@ impl PlaybackRuntime {
         self.graph.plugin_parameters()
     }
 
+    /// Returns the live negotiated audio bus descriptors from the published graph.
+    pub fn plugin_bus_descriptors(
+        &self,
+    ) -> std::collections::HashMap<InstanceId, crate::PluginBusDescriptor> {
+        self.graph.current.get().plugin_bus_descriptors()
+    }
+
     pub(crate) fn native_plugin_editor(
         &self,
         instance: InstanceId,

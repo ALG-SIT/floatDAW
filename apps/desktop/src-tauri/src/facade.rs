@@ -140,6 +140,40 @@ pub struct TrackMeterView {
     pub peak_r: f32,
 }
 
+/// One live negotiated audio bus exposed to the desktop UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginBusEndpointView {
+    /// Zero-based bus index.
+    pub index: u32,
+    /// Host-visible bus name.
+    pub name: String,
+    /// Negotiated channel count.
+    pub channels: u32,
+    /// Whether this bus is active in the live graph.
+    pub active: bool,
+    /// Whether this is the primary program bus.
+    pub main: bool,
+    /// Whether this input is a sidechain.
+    pub sidechain: bool,
+}
+
+/// Live bus layout for one persisted plug-in instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginBusLayoutView {
+    /// Stable plug-in instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Track containing the plug-in chain slot.
+    pub track_id: TrackId,
+    /// Backend-qualified plug-in identifier.
+    pub plugin_name: String,
+    /// Live audio input buses, including sidechains.
+    pub inputs: Vec<PluginBusEndpointView>,
+    /// Live audio output buses, including auxiliary outputs.
+    pub outputs: Vec<PluginBusEndpointView>,
+    /// Live plug-in latency in samples.
+    pub latency_samples: u32,
+}
+
 /// Master loudness and true-peak values calculated outside the RT callback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterMeterView {
@@ -590,6 +624,41 @@ impl DesktopFacade {
             media_issues,
             recording,
         })
+    }
+
+    /// Returns live plug-in bus layouts joined with the committed track chains.
+    ///
+    /// The Service request captures both sources on its own thread, so a returned
+    /// revision cannot pair an older project chain with a newer graph descriptor.
+    pub fn query_plugin_bus_layouts(&self) -> Result<Vec<PluginBusLayoutView>, DesktopError> {
+        let snapshot = self.service.query_plugin_bus_layouts()?;
+        let mut layouts = Vec::new();
+        for track in snapshot.project().tracks() {
+            for effect in track.chain() {
+                let Some(descriptor) = snapshot.descriptors().get(&effect.id()) else {
+                    // A missing live descriptor means the instance is unavailable or
+                    // bypassed; exposing a guessed bus would misrepresent routing.
+                    continue;
+                };
+                let endpoint = |bus: &float_engine::PluginBusInfo| PluginBusEndpointView {
+                    index: bus.index,
+                    name: bus.name.clone(),
+                    channels: bus.channels,
+                    active: bus.active,
+                    main: bus.is_main,
+                    sidechain: bus.is_sidechain,
+                };
+                layouts.push(PluginBusLayoutView {
+                    instance_id: effect.id(),
+                    track_id: track.id(),
+                    plugin_name: effect.plugin_id().id.clone(),
+                    inputs: descriptor.inputs.iter().map(endpoint).collect(),
+                    outputs: descriptor.outputs.iter().map(endpoint).collect(),
+                    latency_samples: descriptor.latency_samples,
+                });
+            }
+        }
+        Ok(layouts)
     }
 
     /// Captures the small immutable project projection needed by the transport event stream.

@@ -6,6 +6,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "apply_batch",
     "preview_track_param",
     "query_state",
+    "get_plugin_bus_layouts",
     "reinstantiate_plugins",
     "subscribe_events",
     "import_media",
