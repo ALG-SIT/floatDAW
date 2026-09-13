@@ -1136,11 +1136,32 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
 int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
                            float* out_l, float* out_r, int32_t frames) {
     if (!handle || handle->audio_input_buses > 1 || handle->audio_output_buses > 1) return 0;
-    FloatVst3InputBus input {2, in_l, in_r};
-    FloatVst3OutputBus output {2, out_l, out_r};
-    return float_vst3_process_buses(handle, handle->audio_input_buses ? &input : nullptr,
-                                    handle->audio_input_buses, &output,
-                                    handle->audio_output_buses, frames);
+    if (handle->audio_output_buses != 1) return 0;
+    const int32_t input_channels = handle->audio_input_buses
+                                       ? handle->input_bus_info[0].channels
+                                       : 0;
+    const int32_t output_channels = handle->output_bus_info[0].channels;
+    FloatVst3InputBus input {
+        input_channels,
+        in_l,
+        input_channels == 2 ? in_r : nullptr,
+    };
+    FloatVst3OutputBus output {
+        output_channels,
+        out_l,
+        output_channels == 2 ? out_r : nullptr,
+    };
+    const auto ok = float_vst3_process_buses(
+        handle,
+        handle->audio_input_buses ? &input : nullptr,
+        handle->audio_input_buses,
+        &output,
+        handle->audio_output_buses,
+        frames);
+    if (ok == 1 && output_channels == 1 && out_r && out_l) {
+        for (int32_t frame = 0; frame < frames; ++frame) out_r[frame] = out_l[frame];
+    }
+    return ok;
 }
 
 FloatVst3StateBytes float_vst3_get_state(FloatVst3Handle* handle) {
