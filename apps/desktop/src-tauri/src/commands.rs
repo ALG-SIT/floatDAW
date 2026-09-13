@@ -1699,3 +1699,18 @@ pub async fn set_plugin_editor_parameter(
         .facade
         .set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
 }
+
+/// Applies an instance-scoped preset atomically with a revision fence.
+#[tauri::command]
+pub async fn set_plugin_editor_parameters(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    parameters: std::collections::BTreeMap<String, f64>,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .set_plugin_editor_parameters(instance_id, parameters, base_revision)
+}

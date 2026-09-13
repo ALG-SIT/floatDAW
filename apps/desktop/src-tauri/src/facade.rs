@@ -2581,24 +2581,42 @@ impl DesktopFacade {
         value: f64,
         base_revision: u64,
     ) -> Result<PluginEditorState, String> {
+        self.set_plugin_editor_parameters(
+            instance,
+            [(param_id, value)].into_iter().collect(),
+            base_revision,
+        )
+    }
+
+    /// Applies a preset as one validated, revision-fenced CommandBus transaction.
+    pub fn set_plugin_editor_parameters(
+        &self,
+        instance: float_core::InstanceId,
+        parameters: std::collections::BTreeMap<String, f64>,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
         let before = self.plugin_editor_state(instance)?;
-        let parameter = before
-            .parameters
-            .iter()
-            .find(|p| p.id == param_id)
-            .ok_or_else(|| "plugin parameter not found".to_owned())?;
-        if !value.is_finite() || value < parameter.minimum || value > parameter.maximum {
-            return Err("plugin parameter value is outside its range".to_owned());
+        if parameters.is_empty() || parameters.len() > before.parameters.len() {
+            return Err("plugin parameter selection is empty or too large".to_owned());
+        }
+        let mut commands = Vec::with_capacity(parameters.len());
+        for (param_id, value) in parameters {
+            let parameter = before
+                .parameters
+                .iter()
+                .find(|p| p.id == param_id)
+                .ok_or_else(|| "plugin parameter not found".to_owned())?;
+            if !value.is_finite() || value < parameter.minimum || value > parameter.maximum {
+                return Err("plugin parameter value is outside its range".to_owned());
+            }
+            commands.push(Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id,
+                value,
+            }));
         }
         self.apply_batch_with_metadata(
-            Batch::new(
-                "Adjust plugin parameter",
-                vec![Command::SetEffectParam(float_core::SetEffectParam {
-                    instance,
-                    param_id,
-                    value,
-                })],
-            ),
+            Batch::new("Adjust plugin parameters", commands),
             ActionSource::Ui,
             None,
             Some(base_revision),

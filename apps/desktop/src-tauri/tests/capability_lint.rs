@@ -36,6 +36,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "close_plugin_editor",
     "get_plugin_editor_state",
     "set_plugin_editor_parameter",
+    "set_plugin_editor_parameters",
     "get_plugin_catalog",
     "start_plugin_scan",
     "get_plugin_scan_status",
@@ -191,6 +192,7 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
     let expected: BTreeSet<&str> = [
         "allow-get-plugin-editor-state",
         "allow-set-plugin-editor-parameter",
+        "allow-set-plugin-editor-parameters",
         "allow-close-plugin-editor",
         "allow-get-app-settings",
     ]

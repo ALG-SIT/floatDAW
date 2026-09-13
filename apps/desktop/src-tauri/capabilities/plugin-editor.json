@@ -8,6 +8,7 @@
   "permissions": [
     "allow-get-plugin-editor-state",
     "allow-set-plugin-editor-parameter",
+    "allow-set-plugin-editor-parameters",
     "allow-close-plugin-editor",
     "allow-get-app-settings"
   ]

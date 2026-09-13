@@ -511,6 +511,50 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
             .value,
         original
     );
+    let preset_before = facade.plugin_editor_state(instance).unwrap();
+    let invalid_preset = [("gain_db".into(), -12.0), ("attack_ms".into(), -1.0)]
+        .into_iter()
+        .collect();
+    assert!(
+        facade
+            .set_plugin_editor_parameters(instance, invalid_preset, preset_before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(facade.plugin_editor_state(instance).unwrap()).unwrap(),
+        serde_json::to_value(&preset_before).unwrap()
+    );
+    let preset = [("gain_db".into(), -12.0), ("attack_ms".into(), 25.0)]
+        .into_iter()
+        .collect();
+    let applied = facade
+        .set_plugin_editor_parameters(instance, preset, preset_before.revision)
+        .unwrap();
+    assert_eq!(applied.revision, preset_before.revision + 1);
+    assert_eq!(
+        applied
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        -12.0
+    );
+    assert_eq!(
+        applied
+            .parameters
+            .iter()
+            .find(|p| p.id == "attack_ms")
+            .unwrap()
+            .value,
+        25.0
+    );
+    facade.undo(false).unwrap();
+    let undone = facade.plugin_editor_state(instance).unwrap();
+    assert_eq!(
+        serde_json::to_value(undone.parameters).unwrap(),
+        serde_json::to_value(preset_before.parameters).unwrap()
+    );
     let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
     assert!(facade.plugin_editor_state(missing).is_err());
     assert!(

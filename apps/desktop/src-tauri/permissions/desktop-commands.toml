@@ -424,3 +424,8 @@ commands.allow = ["get_plugin_scan_status"]
 identifier = "allow-set-plugin-preferences"
 description = "Allows the trusted main window to persist projectless plugin preferences."
 commands.allow = ["set_plugin_preferences"]
+
+[[permission]]
+identifier = "allow-set-plugin-editor-parameters"
+description = "Apply an atomic preset within the validated instance scope."
+commands.allow = ["set_plugin_editor_parameters"]
