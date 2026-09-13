@@ -2999,7 +2999,9 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             if !matches!(
                 source.kind(),
                 TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
-            ) || destination.kind() != TrackKind::Bus
+            ) || !(destination.kind() == TrackKind::Bus
+                || (command.destination_input.is_some()
+                    && matches!(destination.kind(), TrackKind::Audio | TrackKind::Midi)))
             {
                 return Err(CommandError::IncompatibleTrack {
                     track: command.destination,

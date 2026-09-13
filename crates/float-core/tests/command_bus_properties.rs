@@ -1877,3 +1877,44 @@ fn reorder_track_has_diff_and_undo_redo() {
     assert_eq!(bus.project().tracks()[1].id(), track_id(3));
     assert_eq!(bus.project().tracks()[2].id(), track_id(1));
 }
+
+#[test]
+fn explicit_plugin_input_can_target_an_audio_track_without_allowing_implicit_audio_sends() {
+    let source = track_id(69_001);
+    let destination = track_id(69_002);
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(69_003));
+    let mut bus = CommandBus::new(project(vec![
+        Track::new(source, TrackKind::Audio, "Trigger"),
+        Track::new(destination, TrackKind::Audio, "Receiver"),
+    ]));
+    bus.apply_batch(
+        Batch::new(
+            "Insert receiver",
+            vec![Command::InsertEffect(InsertEffect {
+                track: destination,
+                instance,
+                plugin_id: "builtin:float.comp".to_owned(),
+                at: 0,
+            })],
+        ),
+        user_context(1, permissive_policy(8)),
+    )
+    .unwrap();
+    let mut send = UpsertSend {
+        source,
+        destination,
+        gain: Db::UNITY,
+        enabled: true,
+        pre_fader: false,
+        source_output: None,
+        destination_input: None,
+    };
+    assert!(send.validate(bus.project()).is_err());
+    send.destination_input = Some(PluginBusPort { instance, bus: 1 });
+    assert!(send.validate(bus.project()).is_ok());
+    send.destination_input = Some(PluginBusPort {
+        instance: float_core::InstanceId::from_uuid(Uuid::from_u128(69_004)),
+        bus: 1,
+    });
+    assert!(send.validate(bus.project()).is_err());
+}
