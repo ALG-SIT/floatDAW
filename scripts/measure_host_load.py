@@ -6,6 +6,7 @@ No CPU percentage is asserted: compare equal conditions before/after. Audio/xrun
 gates are reported explicitly, including failures. Requires built floatctl/desktop.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,12 @@ def main():
         "conditions": {**vars(args), "backend": "device" if args.device else "null",
                        "platform": platform.platform(), "machine": platform.machine(),
                        "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                       "binary_mtime": Path(cli).stat().st_mtime},
+                       "binary_mtime": Path(cli).stat().st_mtime,
+                       "binary_sha256": {
+                           name: hashlib.sha256((args.bin_dir.resolve() / name).read_bytes()).hexdigest()
+                           for name in ("floatctl", "float-desktop", "float-plugin-host")
+                           if (args.bin_dir.resolve() / name).is_file()
+                       }},
         "metrics": [], "processes": [], "completed": False,
     }
     try:
