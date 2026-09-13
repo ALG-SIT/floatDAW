@@ -169,7 +169,9 @@ export function StartupHub({
       setOutputDevices(outputs);
       setInputDevices(inputs);
     } catch (err) {
-      setSettingsError(err instanceof Error ? err.message : String(err));
+      if (request === settingsRequestRef.current) {
+        setSettingsError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (request === settingsRequestRef.current) setSettingsLoading(false);
     }
@@ -184,6 +186,9 @@ export function StartupHub({
   // Serialize settings saves, rollback on failure, distinguish saved pending audio
   const persistSettings = useCallback(
     (next: AppSettings, applyAudio: boolean) => {
+      // A save supersedes any in-flight read from an earlier dialog opening.
+      settingsRequestRef.current += 1;
+      setSettingsLoading(false);
       const prev = appSettings;
       prevSettingsRef.current = prev;
       setAppSettings(next);
