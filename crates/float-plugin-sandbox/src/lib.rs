@@ -1530,6 +1530,17 @@ impl SandboxGainChain {
             .write_input(sequence, frames, &self.input_block);
         if !self.cross_process {
             self.process_locally(sequence, frames);
+            if let Some(main_output) = self
+                .bus_outputs
+                .iter()
+                .find(|descriptor| descriptor.active && descriptor.role == SandboxBusRole::Main)
+            {
+                self.transport.mirror_legacy_output_to_bus(
+                    sequence,
+                    frames,
+                    main_output.index as usize,
+                );
+            }
         }
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
         if expected == 0 {
@@ -1639,6 +1650,11 @@ impl SandboxGainChain {
             self.transport
                 .clear_bus_input(sequence, descriptor.index as usize, frames);
         }
+        let main_input_index = self
+            .bus_inputs
+            .iter()
+            .find(|descriptor| descriptor.active && descriptor.role == SandboxBusRole::Main)
+            .map(|descriptor| descriptor.index);
         for bus in inputs {
             self.transport.write_bus_input(
                 sequence,
@@ -1648,7 +1664,7 @@ impl SandboxGainChain {
                 bus.left,
                 bus.right,
             );
-            if bus.index == 0 {
+            if Some(bus.index) == main_input_index {
                 for frame in 0..frames {
                     self.input_block[frame * CHANNELS].store(
                         bus.left.map_or(0.0, |left| left[frame]).to_bits(),
@@ -1661,13 +1677,27 @@ impl SandboxGainChain {
                 }
             }
         }
-        if !inputs.iter().any(|bus| bus.index == 0) {
-            self.transport.clear_bus_input(sequence, 0, frames);
+        if let Some(main_input_index) = main_input_index
+            && !inputs.iter().any(|bus| bus.index == main_input_index)
+        {
+            self.transport
+                .clear_bus_input(sequence, main_input_index as usize, frames);
         }
         self.transport
             .write_input(sequence, frames, &self.input_block);
         if !self.cross_process {
             self.process_locally(sequence, frames);
+            if let Some(main_output) = self
+                .bus_outputs
+                .iter()
+                .find(|descriptor| descriptor.active && descriptor.role == SandboxBusRole::Main)
+            {
+                self.transport.mirror_legacy_output_to_bus(
+                    sequence,
+                    frames,
+                    main_output.index as usize,
+                );
+            }
         }
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
         if expected == 0 || self.transport.output_sequence().load(Ordering::Acquire) < expected {
@@ -2401,8 +2431,16 @@ fn run_vst3_processor_worker(
                     bus.channels,
                     frames,
                     &output.left[..frames],
-                    &output.right[..frames],
+                    &output.right[..if bus.channels == 2 { frames } else { 0 }],
                 );
+                if bus.role == float_vst3::Vst3BusRole::Main {
+                    transport.write_legacy_output_from_bus(
+                        sequence,
+                        frames,
+                        &output.left[..frames],
+                        &output.right[..if bus.channels == 2 { frames } else { 0 }],
+                    );
+                }
             }
         }
         transport
@@ -2707,6 +2745,7 @@ pub fn run_vst3_audio_child_with_options(
             }
         }
     }
+    drop(active_editor.take());
     if let Some(view) = active_view.take() {
         let _ = view.removed();
     }
@@ -2715,7 +2754,8 @@ pub fn run_vst3_audio_child_with_options(
             .health()
             .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
     }
-    drop(worker);
+    drop(worker_tx);
+    let _ = worker.join();
     Ok(())
 }
 
@@ -2916,8 +2956,16 @@ fn run_au_processor_worker(
                     bus.channels,
                     frames,
                     &output.left[..frames],
-                    &output.right[..frames],
+                    &output.right[..if bus.channels == 2 { frames } else { 0 }],
                 );
+                if bus.role == float_au::AuBusRole::Main {
+                    transport.write_legacy_output_from_bus(
+                        sequence,
+                        frames,
+                        &output.left[..frames],
+                        &output.right[..if bus.channels == 2 { frames } else { 0 }],
+                    );
+                }
             }
         }
         transport
@@ -3151,12 +3199,14 @@ pub fn run_au_audio_child_with_options(
             }
         }
     }
+    drop(active_editor.take());
     if observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         observer
             .health()
             .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
     }
-    drop(worker);
+    drop(worker_tx);
+    let _ = worker.join();
     Ok(())
 }
 
@@ -3314,6 +3364,20 @@ impl SandboxTransport {
             .store(input_count as u32, Ordering::Release);
         self.bus_output_count()
             .store(output_count as u32, Ordering::Release);
+        self.main_bus_index(SandboxBusDirection::Input).store(
+            inputs
+                .iter()
+                .find(|descriptor| descriptor.active && descriptor.role == SandboxBusRole::Main)
+                .map_or(u32::MAX, |descriptor| descriptor.index),
+            Ordering::Release,
+        );
+        self.main_bus_index(SandboxBusDirection::Output).store(
+            outputs
+                .iter()
+                .find(|descriptor| descriptor.active && descriptor.role == SandboxBusRole::Main)
+                .map_or(u32::MAX, |descriptor| descriptor.index),
+            Ordering::Release,
+        );
         for index in 0..MAX_AUDIO_BUSES {
             if let Some(bus) = inputs.get(index) {
                 self.write_bus_descriptor(index, bus);
@@ -3351,6 +3415,17 @@ impl SandboxTransport {
 
     fn bus_output_count(&self) -> &AtomicU32 {
         self.atomic_u32(BUS_HEADER_BASE + 4)
+    }
+
+    fn main_bus_index(&self, direction: SandboxBusDirection) -> &AtomicU32 {
+        self.atomic_u32(
+            BUS_HEADER_BASE
+                + if direction == SandboxBusDirection::Input {
+                    8
+                } else {
+                    12
+                },
+        )
     }
 
     fn bus_input_sample(&self, bus: usize, block: usize, sample: usize) -> &AtomicU32 {
@@ -3498,8 +3573,57 @@ impl SandboxTransport {
             self.input_sample(block, sample)
                 .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
         }
+        let main_bus = self
+            .main_bus_index(SandboxBusDirection::Input)
+            .load(Ordering::Acquire);
+        if main_bus < MAX_AUDIO_BUSES as u32 {
+            for frame in 0..frames {
+                let sample = frame * CHANNELS;
+                self.bus_input_sample(main_bus as usize, block, sample)
+                    .store(input[sample].load(Ordering::Relaxed), Ordering::Relaxed);
+                self.bus_input_sample(main_bus as usize, block, sample + 1)
+                    .store(input[sample + 1].load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
         self.input_frames().store(frames as u32, Ordering::Release);
         self.input_sequence().store(sequence, Ordering::Release);
+    }
+
+    fn write_legacy_output_from_bus(
+        &self,
+        sequence: u64,
+        frames: usize,
+        left: &[f32],
+        right: &[f32],
+    ) {
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for (frame, left_sample) in left.iter().enumerate().take(frames) {
+            self.output_sample(block, frame * CHANNELS)
+                .store(left_sample.to_bits(), Ordering::Relaxed);
+            self.output_sample(block, frame * CHANNELS + 1).store(
+                right.get(frame).copied().unwrap_or(0.0).to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    fn mirror_legacy_output_to_bus(&self, sequence: u64, frames: usize, bus: usize) {
+        if bus >= MAX_AUDIO_BUSES {
+            return;
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            self.bus_output_sample(bus, block, sample).store(
+                self.output_sample(block, sample).load(Ordering::Acquire),
+                Ordering::Relaxed,
+            );
+            self.bus_output_sample(bus, block, sample + 1).store(
+                self.output_sample(block, sample + 1)
+                    .load(Ordering::Acquire),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     fn read_output(&self, sequence: u64, frames: usize, output: &[AtomicU32; BLOCK_SAMPLES]) {
@@ -4103,6 +4227,33 @@ mod editor_event_tests {
             .read_bus_input(2, 1, 2, 1, &mut cleared_left, &mut cleared_right);
         assert_eq!(cleared_left, [0.0]);
         assert_eq!(cleared_right, [0.0]);
+    }
+
+    #[test]
+    fn legacy_main_bus_mirrors_both_directions() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let input = [0.25_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+        let mut interleaved_input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+        for frame in 0..DEFAULT_SANDBOX_BLOCK_FRAMES {
+            interleaved_input[frame * CHANNELS] = input[frame];
+            interleaved_input[frame * CHANNELS + 1] = -input[frame];
+        }
+        let _ = chain.process_interleaved_block_rt(&interleaved_input, &mut output);
+        let mut bus_left = [0.0_f32; 1];
+        let mut bus_right = [0.0_f32; 1];
+        chain
+            .transport
+            .read_bus_input(1, 0, 2, 1, &mut bus_left, &mut bus_right);
+        assert_eq!(bus_left, [0.25]);
+        assert_eq!(bus_right, [-0.25]);
+        let mut legacy_left = [0.0_f32; 1];
+        let mut legacy_right = [0.0_f32; 1];
+        chain
+            .transport
+            .read_bus_output(1, 0, 2, 1, &mut legacy_left, &mut legacy_right);
+        assert_eq!(legacy_left, [0.25]);
+        assert_eq!(legacy_right, [-0.25]);
     }
 
     #[test]
