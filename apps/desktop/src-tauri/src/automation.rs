@@ -221,6 +221,10 @@ pub const METHODS: &[&str] = &[
     // Tauri command mirror (kept in sync by automation_contract.rs)
     "wait_until_ready",
     "get_startup_state",
+    "list_project_templates",
+    "create_startup_from_template",
+    "create_project_from_template",
+    "save_project_template",
     "choose_startup_project",
     "get_recent_projects",
     "remove_recent_project",
@@ -364,6 +368,27 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "choose_startup_project" => Err(RpcError::new(
             "startup hub is no longer active after project runtime is ready",
         )),
+        "list_project_templates" => ok(float_tools::list_project_templates(&ctx.config_dir)?),
+        "create_startup_from_template" => Err(RpcError::new(
+            "startup hub is not active; use create_project_from_template to create a separate project copy",
+        )),
+        "create_project_from_template" => {
+            let id: String = param(params, "template_id")?;
+            let path: PathBuf = param(params, "path")?;
+            float_tools::create_project_from_template(
+                &ctx.config_dir,
+                &id,
+                &path,
+                crate::headless::APP_VERSION,
+            )?;
+            ok(json!({"path": path}))
+        }
+        "save_project_template" => ok(crate::commands::save_template_snapshot(
+            &ctx.runtime,
+            &ctx.config_dir,
+            &param::<String>(params, "name")?,
+            &param_opt::<String>(params, "description")?.unwrap_or_default(),
+        )?),
         "get_recent_projects" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             ok(settings

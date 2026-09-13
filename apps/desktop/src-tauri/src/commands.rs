@@ -131,6 +131,113 @@ pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Resul
     crate::settings::save_settings(&settings_path, &settings)
 }
 
+/// Lists immutable factory starting points and the user's saved templates.
+#[tauri::command]
+pub async fn list_project_templates(
+    app: tauri::AppHandle,
+) -> Result<Vec<float_tools::ProjectTemplateEntry>, String> {
+    float_tools::list_project_templates(&crate::config_dir_for_app(&app)?).map_err(error_string)
+}
+
+/// Creates a template copy at a new destination and submits it to the startup worker.
+#[tauri::command]
+pub async fn create_startup_from_template(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<crate::LaunchDocument>>,
+    template_id: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    if !matches!(
+        state.state().phase,
+        crate::StartupPhase::Hub | crate::StartupPhase::Error
+    ) {
+        return Err("return to the project home before creating a project".into());
+    }
+    let mut destination = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Create project from template")
+            .set_file_name("Untitled.floatproj")
+            .add_filter("Float DAW Project", &["floatproj"])
+            .blocking_save_file();
+        let Some(selected) = selected else {
+            return Ok(());
+        };
+        selected.into_path().map_err(error_string)?
+    };
+    if destination.extension().is_none_or(|ext| ext != "floatproj") {
+        destination.set_extension("floatproj");
+    }
+    float_tools::create_project_from_template(
+        &crate::config_dir_for_app(&app)?,
+        &template_id,
+        &destination,
+        &app.package_info().version.to_string(),
+    )
+    .map_err(error_string)?;
+    state.choose(destination, crate::StartupProjectKind::Open)
+}
+
+/// Creates a separate project copy without changing the currently open project.
+#[tauri::command]
+pub async fn create_project_from_template(
+    app: tauri::AppHandle,
+    template_id: String,
+    path: std::path::PathBuf,
+) -> Result<serde_json::Value, String> {
+    float_tools::create_project_from_template(
+        &crate::config_dir_for_app(&app)?,
+        &template_id,
+        &path,
+        crate::headless::APP_VERSION,
+    )
+    .map_err(error_string)?;
+    Ok(serde_json::json!({"path": path}))
+}
+
+/// Captures and saves the current project before making a self-contained user template.
+#[tauri::command]
+pub async fn save_project_template(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    name: String,
+    description: String,
+) -> Result<float_tools::ProjectTemplateEntry, String> {
+    save_template_snapshot(
+        &state,
+        &crate::config_dir_for_app(&app)?,
+        &name,
+        &description,
+    )
+}
+
+pub(crate) fn save_template_snapshot(
+    runtime: &DesktopRuntime,
+    config_dir: &std::path::Path,
+    name: &str,
+    description: &str,
+) -> Result<float_tools::ProjectTemplateEntry, String> {
+    // Engine save captures external plugin state through its CommandBus before
+    // persistence. Loading this committed generation avoids a later edit racing
+    // between snapshot acquisition and state-blob capture.
+    runtime.facade.save_project().map_err(error_string)?;
+    let loaded = float_persist::load_project(runtime.facade.project_dir())
+        .into_loaded()
+        .ok_or_else(|| "the saved project could not be read".to_owned())?;
+    float_tools::save_project_template(
+        config_dir,
+        runtime.facade.project_dir(),
+        loaded.project(),
+        name,
+        description,
+        crate::headless::APP_VERSION,
+    )
+    .map_err(error_string)
+}
+
 #[tauri::command]
 pub async fn approve_http_grant(
     state: State<'_, Arc<DesktopRuntime>>,
