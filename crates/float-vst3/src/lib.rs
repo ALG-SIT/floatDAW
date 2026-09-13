@@ -618,6 +618,12 @@ impl Vst3EditorHost {
         ffi::drain_processor_parameter_changes(self.owner.raw)
     }
 
+    /// Returns the cumulative number of processor parameter changes dropped
+    /// because the bounded queue was full.
+    pub fn output_parameter_change_overflow_count(&self) -> u64 {
+        ffi::output_parameter_change_overflow_count(self.owner.raw)
+    }
+
     /// Returns the cached plug-in latency on the child control thread.
     pub fn latency_samples(&self) -> u32 {
         ffi::latency_samples(self.owner.raw)
@@ -805,7 +811,7 @@ pub enum Vst3Error {
 #[cfg(float_vst3_sdk_bridge)]
 mod ffi {
     use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
+    use std::os::raw::{c_char, c_double, c_int, c_uchar, c_uint, c_ulonglong, c_void};
     use std::path::Path;
     use std::ptr;
 
@@ -911,6 +917,9 @@ mod ffi {
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
         fn float_vst3_drain_processor_parameter_changes(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_output_parameter_change_overflow_count(
+            handle: *mut FloatVst3Handle,
+        ) -> c_ulonglong;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
@@ -1246,6 +1255,11 @@ mod ffi {
         } else {
             Ok(count as u32)
         }
+    }
+
+    pub fn output_parameter_change_overflow_count(raw: *mut FloatVst3Handle) -> u64 {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        unsafe { float_vst3_output_parameter_change_overflow_count(raw) }
     }
 
     pub fn restart_component(raw: *mut FloatVst3Handle) {
@@ -1692,6 +1706,10 @@ mod ffi {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
         })
+    }
+
+    pub fn output_parameter_change_overflow_count(_raw: *mut FloatVst3Handle) -> u64 {
+        0
     }
 
     pub fn restart_component(_raw: *mut FloatVst3Handle) {}

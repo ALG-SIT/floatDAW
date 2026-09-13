@@ -480,7 +480,8 @@ struct FloatVst3Handle {
     ParameterChanges output_params;
     std::array<OutputParameterSlot, kOutputParameterQueueCapacity> output_parameter_queue {};
     std::atomic<uint64_t> output_parameter_write_sequence {0};
-    uint64_t output_parameter_read_sequence {0};
+    std::atomic<uint64_t> output_parameter_read_sequence {0};
+    std::atomic<uint64_t> output_parameter_overflow_count {0};
     ParamID midi_mapping[kCountCtrlNumber] {};
     class InputEvents final : public IEventList {
     public:
@@ -572,13 +573,24 @@ void publish_output_parameter_changes(FloatVst3Handle& handle) {
         uint64_t value_bits = 0;
         static_assert(sizeof(value_bits) == sizeof(value));
         std::memcpy(&value_bits, &value, sizeof(value_bits));
-        const uint64_t sequence =
-            handle.output_parameter_write_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        // The processing callback is the sole producer. Reserve only when the
+        // consumer has released space; an unread slot is never overwritten.
+        const uint64_t previous =
+            handle.output_parameter_write_sequence.load(std::memory_order_relaxed);
+        const uint64_t read =
+            handle.output_parameter_read_sequence.load(std::memory_order_acquire);
+        if (previous - read >= kOutputParameterQueueCapacity) {
+            handle.output_parameter_overflow_count.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        const uint64_t sequence = previous + 1;
         auto& slot = handle.output_parameter_queue[sequence % kOutputParameterQueueCapacity];
-        // The sequence release publishes both atomics to the child main-thread consumer.
+        // The write-sequence release publishes the slot contents to the child
+        // main-thread consumer. The slot sequence is a second integrity check.
         slot.parameter_id.store(queue->getParameterId(), std::memory_order_relaxed);
         slot.value_bits.store(value_bits, std::memory_order_relaxed);
         slot.sequence.store(sequence, std::memory_order_release);
+        handle.output_parameter_write_sequence.store(sequence, std::memory_order_release);
     }
 }
 
@@ -971,13 +983,11 @@ int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
     if (!handle->controller) {
         // Headless components may legitimately have no edit controller. Consume
         // the bounded queue so a later controller attach cannot replay stale data.
-        handle->output_parameter_read_sequence = published;
+        handle->output_parameter_read_sequence.store(published, std::memory_order_release);
         return 0;
     }
-    uint64_t first = handle->output_parameter_read_sequence + 1;
-    if (published >= first && published - first + 1 > kOutputParameterQueueCapacity) {
-        first = published - kOutputParameterQueueCapacity + 1;
-    }
+    const uint64_t read = handle->output_parameter_read_sequence.load(std::memory_order_relaxed);
+    const uint64_t first = read + 1;
     int32_t drained = 0;
     bool failed = false;
     handle->handler.set_editor_callbacks_suppressed(true);
@@ -1003,8 +1013,12 @@ int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
         }
     }
     handle->handler.set_editor_callbacks_suppressed(false);
-    handle->output_parameter_read_sequence = published;
+    handle->output_parameter_read_sequence.store(published, std::memory_order_release);
     return failed ? -1 : drained;
+}
+
+uint64_t float_vst3_output_parameter_change_overflow_count(FloatVst3Handle* handle) {
+    return handle ? handle->output_parameter_overflow_count.load(std::memory_order_acquire) : 0;
 }
 
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
