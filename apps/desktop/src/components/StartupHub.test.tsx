@@ -553,4 +553,42 @@ describe("StartupHub", () => {
     });
     expect(onClearError).toHaveBeenCalled();
   });
+
+  it("labels built-in included for native samples/templates and only counts external plugins", async () => {
+    const templates: any[] = [
+      {
+        id: "factory:beat",
+        name: "Beat template",
+        description: "Built-in synth only",
+        factory_key: "beat",
+        kind: "template",
+        user_created: false,
+        required_plugins: ["builtin:float.synth"],
+      },
+      {
+        id: "user:external",
+        name: "External Proj",
+        description: "Requires external VST3 and built-in EQ",
+        factory_key: null,
+        kind: "template",
+        user_created: true,
+        required_plugins: ["vst3:Serum", "builtin:float.eq"],
+      },
+    ];
+
+    await renderHub({
+      templates,
+      initialTab: "templates",
+    });
+
+    const cards = container.querySelectorAll(".startup-hub-item-card");
+    expect(cards.length).toBe(2);
+
+    // First card: built-in only -> Built-in included, NOT "1 plugin(s) required"
+    expect(cards[0].textContent).toContain("Built-in included");
+    expect(cards[0].textContent).not.toContain("plugin(s) required");
+
+    // Second card: has 1 external plugin -> "1 plugin(s) required"
+    expect(cards[1].textContent).toContain("1 plugin(s) required");
+  });
 });

@@ -664,6 +664,7 @@ export const ja: Record<MessageKey, string> = {
   "template.openSample": "サンプルを開く",
   "template.userBadge": "カスタム",
   "template.pluginsRequired": "必要プラグイン: {count}個",
+  "template.builtinIncluded": "組み込みプラグイン同梱",
   "app.saveAsTemplate": "テンプレートとして保存…",
 
   // Settings projectless & error feedback
@@ -707,6 +708,9 @@ export const ja: Record<MessageKey, string> = {
   "plugins.pathPlaceholder": "/path/to/plugins",
   "plugins.insertToTrack": "トラックに挿入",
   "plugins.unavailable": "利用不可",
+  "plugins.roleUnconfirmed": "未確認",
+  "plugins.backendBuiltin": "内蔵",
+  "plugins.disabledNotice": "無効化設定は次回プロジェクト起動時に適用されます。実行中のプラグインは停止されません。",
   "plugins.enabled": "有効",
   "plugins.disabled": "無効",
   "plugins.toggleEnable": "プラグインの有効/無効を切り替え",

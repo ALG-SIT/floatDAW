@@ -144,31 +144,18 @@ export function PluginsSettingsSection({
     setActionError(null);
     setIsScanning(true);
     try {
-      const status = await invoke<PluginScanStatus | number>("start_plugin_scan");
+      const status = await invoke<PluginScanStatus>("start_plugin_scan");
       if (!activeRef.current) return;
       if (status && typeof status === "object" && "phase" in status) {
         setCatalog((prev) => (prev ? { ...prev, status } : null));
-      } else {
-        setCatalog((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: {
-                  phase: "scanning",
-                  scan_id: typeof status === "number" ? status : 1,
-                  discovered: 0,
-                  error: null,
-                },
-              }
-            : null,
-        );
       }
     } catch (err) {
-      if (!activeRef.current) return;
-      setIsScanning(false);
-      setActionError(err instanceof Error ? err.message : String(err));
+      if (activeRef.current) {
+        setIsScanning(false);
+        setActionError(t("plugins.statusFailed", { message: String(err) }));
+      }
     }
-  }, []);
+  }, [t]);
 
   // Save updated preferences via dedicated command and update local catalog enablement
   const savePreferences = useCallback(
@@ -413,47 +400,60 @@ export function PluginsSettingsSection({
             <p>{t("plugins.noMatch")}</p>
           </div>
         ) : (
-          <div className="plugins-table" role="table" aria-label="Installed Plugins">
-            {filteredPlugins.map((plugin) => (
-              <div
-                key={plugin.id}
-                className={`plugins-row ${!plugin.enabled ? "disabled" : ""} ${
-                  !plugin.available ? "unavailable" : ""
-                }`}
-                role="row"
-              >
-                <div className="plugin-col-enable" role="cell">
-                  <input
-                    type="checkbox"
-                    id={`plugin-toggle-${plugin.id}`}
-                    checked={plugin.enabled}
-                    onChange={() => handleToggleEnable(plugin.id, plugin.enabled)}
-                    aria-label={`${t("plugins.toggleEnable")}: ${plugin.name}`}
-                  />
-                </div>
-
-                <div className="plugin-col-info" role="cell">
-                  <div className="plugin-name-row">
-                    <span className="plugin-name">{plugin.name}</span>
-                    <span className={`plugin-badge backend-${plugin.backend}`}>
-                      {plugin.backend.toUpperCase()}
-                    </span>
-                    <span className={`plugin-badge role-${plugin.role}`}>
-                      {plugin.role === "instrument"
-                        ? t("plugins.roleInstrument")
-                        : plugin.role === "midi"
-                        ? t("plugins.roleMidi")
-                        : t("plugins.roleEffect")}
-                    </span>
-                    {!plugin.available && (
-                      <span
-                        className="plugin-badge unavailable"
-                        title={plugin.availability_reason ?? t("plugins.unavailable")}
-                      >
-                        {t("plugins.unavailable")}
-                      </span>
-                    )}
+          <div className="plugins-table-container">
+            <div className="plugins-disabled-notice" role="note">
+              <Icon name="info" size={14} />
+              <span>{t("plugins.disabledNotice")}</span>
+            </div>
+            <div className="plugins-table" role="table" aria-label="Installed Plugins">
+              {filteredPlugins.map((plugin) => (
+                <div
+                  key={plugin.id}
+                  className={`plugins-row ${!plugin.enabled ? "disabled" : ""} ${
+                    !plugin.available ? "unavailable" : ""
+                  }`}
+                  role="row"
+                >
+                  <div className="plugin-col-enable" role="cell">
+                    <input
+                      type="checkbox"
+                      id={`plugin-toggle-${plugin.id}`}
+                      checked={plugin.enabled}
+                      onChange={() => handleToggleEnable(plugin.id, plugin.enabled)}
+                      aria-label={`${t("plugins.toggleEnable")}: ${plugin.name}`}
+                    />
                   </div>
+
+                  <div className="plugin-col-info" role="cell">
+                    <div className="plugin-name-row">
+                      <span className="plugin-name">{plugin.name}</span>
+                      <span className={`plugin-badge backend-${plugin.backend}`}>
+                        {plugin.backend === "builtin"
+                          ? t("plugins.backendBuiltin")
+                          : plugin.backend.toUpperCase()}
+                      </span>
+                      {plugin.available ? (
+                        <span className={`plugin-badge role-${plugin.role}`}>
+                          {plugin.role === "instrument"
+                            ? t("plugins.roleInstrument")
+                            : plugin.role === "midi"
+                            ? t("plugins.roleMidi")
+                            : t("plugins.roleEffect")}
+                        </span>
+                      ) : (
+                        <span className="plugin-badge role-unconfirmed">
+                          {t("plugins.roleUnconfirmed")}
+                        </span>
+                      )}
+                      {!plugin.available && (
+                        <span
+                          className="plugin-badge unavailable"
+                          title={plugin.availability_reason ?? t("plugins.unavailable")}
+                        >
+                          {plugin.availability_reason || t("plugins.unavailable")}
+                        </span>
+                      )}
+                    </div>
                   <div className="plugin-id-row">
                     <span className="plugin-id">{plugin.id}</span>
                     {plugin.bundle_path && (
@@ -479,6 +479,7 @@ export function PluginsSettingsSection({
                 )}
               </div>
             ))}
+            </div>
           </div>
         )}
       </div>

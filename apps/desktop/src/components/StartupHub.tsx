@@ -99,6 +99,19 @@ function getTemplateDisplayDesc(
   return item.description;
 }
 
+export function getPluginRequirements(requiredPlugins?: string[]) {
+  if (!requiredPlugins || requiredPlugins.length === 0) {
+    return { externalCount: 0, hasBuiltin: false, externalPlugins: [] };
+  }
+  const external = requiredPlugins.filter((p) => !p.startsWith("builtin:"));
+  const hasBuiltin = requiredPlugins.some((p) => p.startsWith("builtin:"));
+  return {
+    externalCount: external.length,
+    hasBuiltin,
+    externalPlugins: external,
+  };
+}
+
 export function StartupHub({
   startupState,
   lastError,
@@ -658,8 +671,9 @@ export function StartupHub({
                   const displayName = getTemplateDisplayName(tmpl, t);
                   const displayDesc = getTemplateDisplayDesc(tmpl, t);
                   const isUser = "user_created" in tmpl && tmpl.user_created;
-                  const pluginsCount =
-                    "required_plugins" in tmpl ? tmpl.required_plugins.length : 0;
+                  const reqs = getPluginRequirements(
+                    "required_plugins" in tmpl ? tmpl.required_plugins : undefined,
+                  );
                   const legacyBadge = "badge" in tmpl ? tmpl.badge : undefined;
                   const legacyBpm = "bpm" in tmpl ? tmpl.bpm : undefined;
                   const legacyTracks = "tracks" in tmpl ? tmpl.tracks : undefined;
@@ -679,11 +693,15 @@ export function StartupHub({
                       </div>
                       <p>{displayDesc}</p>
                       <div className="startup-hub-item-meta">
-                        {pluginsCount > 0 && (
+                        {reqs.externalCount > 0 ? (
                           <span>
-                            {t("template.pluginsRequired", { count: pluginsCount })}
+                            {t("template.pluginsRequired", { count: reqs.externalCount })}
                           </span>
-                        )}
+                        ) : reqs.hasBuiltin ? (
+                          <span className="startup-hub-tag startup-hub-tag-builtin">
+                            {t("template.builtinIncluded")}
+                          </span>
+                        ) : null}
                         {legacyBpm && <span>{legacyBpm} BPM</span>}
                         {legacyTracks && <span>{legacyTracks} tracks</span>}
                       </div>
@@ -750,8 +768,9 @@ export function StartupHub({
                   const displayName = getTemplateDisplayName(sample, t);
                   const displayDesc = getTemplateDisplayDesc(sample, t);
                   const isUser = "user_created" in sample && sample.user_created;
-                  const pluginsCount =
-                    "required_plugins" in sample ? sample.required_plugins.length : 0;
+                  const reqs = getPluginRequirements(
+                    "required_plugins" in sample ? sample.required_plugins : undefined,
+                  );
                   const author = "author" in sample ? sample.author : undefined;
                   const genre = "genre" in sample ? sample.genre : undefined;
                   const isAvailable = "available" in sample ? sample.available : true;
@@ -774,11 +793,17 @@ export function StartupHub({
                         </span>
                       )}
                       <p>{displayDesc}</p>
-                      {pluginsCount > 0 && (
+                      {(reqs.externalCount > 0 || reqs.hasBuiltin) && (
                         <div className="startup-hub-item-meta">
-                          <span>
-                            {t("template.pluginsRequired", { count: pluginsCount })}
-                          </span>
+                          {reqs.externalCount > 0 ? (
+                            <span>
+                              {t("template.pluginsRequired", { count: reqs.externalCount })}
+                            </span>
+                          ) : (
+                            <span className="startup-hub-tag startup-hub-tag-builtin">
+                              {t("template.builtinIncluded")}
+                            </span>
+                          )}
                         </div>
                       )}
                       <button

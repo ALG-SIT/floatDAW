@@ -662,6 +662,7 @@ export const en = {
   "template.openSample": "Open Sample",
   "template.userBadge": "User",
   "template.pluginsRequired": "{count} plugin(s) required",
+  "template.builtinIncluded": "Built-in included",
   "app.saveAsTemplate": "Save as Template…",
 
   // Settings projectless & error feedback
@@ -705,6 +706,9 @@ export const en = {
   "plugins.pathPlaceholder": "/path/to/plugins",
   "plugins.insertToTrack": "Insert to Track",
   "plugins.unavailable": "Unavailable",
+  "plugins.roleUnconfirmed": "Unconfirmed",
+  "plugins.backendBuiltin": "Built-in",
+  "plugins.disabledNotice": "Changes apply on next project launch. Running plugins are not interrupted.",
   "plugins.enabled": "Enabled",
   "plugins.disabled": "Disabled",
   "plugins.toggleEnable": "Toggle plugin enablement",

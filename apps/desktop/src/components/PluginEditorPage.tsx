@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import type { PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
+import { SynthDevice, SYNTH_WAVEFORMS, type SynthPreset } from "./SynthDevice";
 import "../plugin-editor.css";
 
 export interface PluginEditorPageProps {
@@ -22,6 +23,97 @@ export function isExactPluginNotFoundError(err: unknown): boolean {
     msg.includes("is not present in") ||
     msg.includes("not found in project")
   );
+}
+
+/** Get localized or cleanly formatted backend label */
+export function getBackendLabel(
+  backend: string,
+  t: (key: any, vars?: Record<string, string | number>) => string,
+): string {
+  const lower = (backend || "").toLowerCase();
+  if (lower === "builtin" || lower === "built_in") {
+    const localized = t("plugins.backendBuiltin");
+    return localized && localized !== "plugins.backendBuiltin" ? localized : "Built-in";
+  }
+  if (lower === "vst3") return "VST3";
+  if (lower === "au") return "AU";
+  if (lower === "clap") return "CLAP";
+  return backend.toUpperCase();
+}
+
+/** Get localized plugin display name */
+export function getPluginDisplayName(
+  id: string,
+  name: string,
+  t: (key: any, vars?: Record<string, string | number>) => string,
+): string {
+  const lowerId = (id || "").toLowerCase();
+  const lowerName = (name || "").toLowerCase();
+
+  if (
+    lowerId === "float.synth" ||
+    lowerId === "builtin:float.synth" ||
+    lowerName === "float.synth" ||
+    lowerName === "float synth"
+  ) {
+    const title = t("synth.title");
+    return title && title !== "synth.title" ? title : "Float Synth";
+  }
+
+  const builtinEffects: Record<string, string> = {
+    "float.eq": "effect.eq.name",
+    "float.comp": "effect.comp.name",
+    "float.delay": "effect.delay.name",
+    "float.reverb": "effect.reverb.name",
+    "float.limiter": "effect.limiter.name",
+    "float.saturator": "effect.saturator.name",
+    "float.chorus": "effect.chorus.name",
+    "float.gate": "effect.gate.name",
+  };
+
+  const rawKey = lowerId.startsWith("builtin:") ? lowerId.slice(8) : lowerId;
+  const key = builtinEffects[rawKey];
+  if (key) {
+    const localized = t(key);
+    if (localized && localized !== key) return localized;
+  }
+
+  return name || id;
+}
+
+/** Get localized parameter label for built-in audio effects and synth */
+export function getParamDisplayName(
+  paramId: string,
+  paramName: string,
+  t: (key: any, vars?: Record<string, string | number>) => string,
+): string {
+  const builtinParamKeys: Record<string, string> = {
+    attack_ms: "synth.attack",
+    decay_ms: "synth.decay",
+    sustain: "synth.sustain",
+    release_ms: "synth.release",
+    filter_cutoff_hz: "synth.cutoff",
+    filter_resonance: "synth.resonance",
+    filter_env_amount: "synth.filterEnv",
+    velocity_sensitivity: "synth.velocity",
+    gain_db: "synth.gain",
+    waveform: "synth.waveform",
+  };
+
+  if (builtinParamKeys[paramId]) {
+    return t(builtinParamKeys[paramId]);
+  }
+  return paramName || paramId;
+}
+
+/** Filter internal units like "normalized" or "choice" */
+export function sanitizeUnit(unit: string | null | undefined): string | null {
+  if (!unit) return null;
+  const lower = unit.trim().toLowerCase();
+  if (["normalized", "choice", "numeric", "none", "raw"].includes(lower)) {
+    return null;
+  }
+  return unit.trim();
 }
 
 export function PluginEditorPage({
@@ -154,13 +246,25 @@ export function PluginEditorPage({
             ? `${t("pluginEditor.errorRollback")} (${msg})`
             : t("pluginEditor.errorRollback"),
         );
-        // Returning false causes EffectParamSlider to rollback to its last committed value
+        // Returning false causes slider to rollback to its last committed value
         return false;
       } finally {
         inFlightCommitRef.current = false;
       }
     },
     [instanceId, t],
+  );
+
+  const handleApplyPreset = useCallback(
+    async (preset: SynthPreset): Promise<boolean> => {
+      let success = true;
+      for (const [paramId, value] of Object.entries(preset.values)) {
+        const ok = await handleParamCommit(paramId, value);
+        if (!ok) success = false;
+      }
+      return success;
+    },
+    [handleParamCommit],
   );
 
   const handleCloseWindow = useCallback(async () => {
@@ -184,6 +288,16 @@ export function PluginEditorPage({
       }
     }
   }, [instanceId, clearTimer]);
+
+  const paramsMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (state?.parameters) {
+      for (const p of state.parameters) {
+        map[p.id] = p.value;
+      }
+    }
+    return map;
+  }, [state]);
 
   if (loading && !state && !isClosed) {
     return (
@@ -219,14 +333,22 @@ export function PluginEditorPage({
     );
   }
 
+  const backendLabel = getBackendLabel(state.plugin_id.backend, t);
+  const displayName = getPluginDisplayName(state.plugin_id.id, state.name, t);
+  const isFloatSynth =
+    state.plugin_id.id === "float.synth" ||
+    state.plugin_id.id === "builtin:float.synth" ||
+    state.name.toLowerCase() === "float.synth" ||
+    state.name.toLowerCase() === "float synth";
+
   return (
     <main className="plugin-editor-container">
       <header className="plugin-editor-header">
         <div className="plugin-editor-identity">
           <span className="plugin-editor-backend-badge">
-            {state.plugin_id.backend}
+            {backendLabel}
           </span>
-          <h1 className="plugin-editor-title">{state.name}</h1>
+          <h1 className="plugin-editor-title">{displayName}</h1>
           <span
             className={`plugin-editor-status-badge ${
               state.enabled ? "enabled" : "bypassed"
@@ -238,12 +360,6 @@ export function PluginEditorPage({
           </span>
         </div>
         <div className="plugin-editor-header-actions">
-          <span
-            className="plugin-editor-revision-tag"
-            title={`Revision ${state.revision}`}
-          >
-            rev {state.revision}
-          </span>
           <button
             type="button"
             className="plugin-editor-header-close-btn"
@@ -272,32 +388,76 @@ export function PluginEditorPage({
       )}
 
       <div className="plugin-editor-body">
-        {state.parameters.length === 0 ? (
+        {isFloatSynth ? (
+          <SynthDevice
+            params={paramsMap}
+            instanceId={state.instance_id}
+            onCommitParam={handleParamCommit}
+            onApplyPreset={handleApplyPreset}
+          />
+        ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">
             {t("pluginEditor.noParameters")}
           </p>
         ) : (
           <div className="plugin-editor-param-grid">
-            {state.parameters.map((param) => (
-              <div key={param.id} className="plugin-editor-param-item">
-                <EffectParamSlider
-                  name={param.name || param.id}
-                  paramId={param.id}
-                  minimum={param.minimum}
-                  maximum={param.maximum}
-                  defaultValue={param.default_value}
-                  value={param.value}
-                  step="0.01"
-                  onCommit={handleParamCommit}
-                />
-                {param.unit && (
-                  <span className="plugin-editor-param-unit">{param.unit}</span>
-                )}
-              </div>
-            ))}
+            {state.parameters.map((param) => {
+              const label = getParamDisplayName(param.id, param.name, t);
+              const cleanUnit = sanitizeUnit(param.unit);
+
+              if (param.id === "waveform") {
+                const currentWaveformIndex = Math.round(param.value);
+                return (
+                  <div key={param.id} className="plugin-editor-param-item plugin-editor-waveform-item">
+                    <span className="plugin-editor-param-label">{label}</span>
+                    <div
+                      className="synth-waveforms"
+                      role="radiogroup"
+                      aria-label={label}
+                    >
+                      {SYNTH_WAVEFORMS.map((waveform, index) => {
+                        const isSelected = currentWaveformIndex === index;
+                        return (
+                          <button
+                            key={waveform}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            className={isSelected ? "active" : ""}
+                            onClick={() => void handleParamCommit(param.id, index)}
+                          >
+                            {t(`synth.waveform.${waveform}`)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div key={param.id} className="plugin-editor-param-item">
+                  <EffectParamSlider
+                    name={label}
+                    paramId={param.id}
+                    minimum={param.minimum}
+                    maximum={param.maximum}
+                    defaultValue={param.default_value}
+                    value={param.value}
+                    step="0.01"
+                    onCommit={handleParamCommit}
+                  />
+                  {cleanUnit && (
+                    <span className="plugin-editor-param-unit">{cleanUnit}</span>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
     </main>
   );
 }
+
+export default PluginEditorPage;

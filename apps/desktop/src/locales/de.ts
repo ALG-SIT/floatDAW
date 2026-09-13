@@ -630,6 +630,7 @@ export const de: Record<MessageKey, string> = {
   "template.openSample": "Beispiel öffnen",
   "template.userBadge": "Benutzer",
   "template.pluginsRequired": "{count} Plugin(s) erforderlich",
+  "template.builtinIncluded": "Integrierte Plug-ins enthalten",
   "app.saveAsTemplate": "Als Vorlage speichern…",
 
   // Settings projectless & error feedback
@@ -673,6 +674,9 @@ export const de: Record<MessageKey, string> = {
   "plugins.pathPlaceholder": "/path/to/plugins",
   "plugins.insertToTrack": "In Spur einfügen",
   "plugins.unavailable": "Nicht verfügbar",
+  "plugins.roleUnconfirmed": "Unbestätigt",
+  "plugins.backendBuiltin": "Integriert",
+  "plugins.disabledNotice": "Deaktivierungen werden beim nächsten Projektstart wirksam. Laufende Plug-ins werden nicht unterbrochen.",
   "plugins.enabled": "Aktiviert",
   "plugins.disabled": "Deaktiviert",
   "plugins.toggleEnable": "Plugin aktivieren/deaktivieren",

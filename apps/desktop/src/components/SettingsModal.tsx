@@ -151,10 +151,21 @@ export default function SettingsModal({
     }
   };
 
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    dialogRef.current?.querySelector<HTMLElement>("button, select, input")?.focus();
-    return () => previous?.focus();
+    if (!previousFocusRef.current && document.activeElement && !dialogRef.current?.contains(document.activeElement)) {
+      previousFocusRef.current = document.activeElement as HTMLElement;
+    }
+
+    const activeTabButton = dialogRef.current?.querySelector<HTMLElement>(
+      "button[role='tab'][aria-selected='true']",
+    );
+    (activeTabButton ?? dialogRef.current?.querySelector<HTMLElement>("button, select, input"))?.focus();
+
+    return () => {
+      previousFocusRef.current?.focus();
+    };
   }, []);
 
   const containFocus = (event: React.KeyboardEvent) => {

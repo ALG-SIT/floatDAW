@@ -258,4 +258,44 @@ describe("SettingsModal", () => {
     expect(generalTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(generalTab);
   });
+
+  it("restores focus to trigger element on close", async () => {
+    const triggerButton = document.createElement("button");
+    triggerButton.id = "settings-trigger-btn";
+    document.body.appendChild(triggerButton);
+    triggerButton.focus();
+    expect(document.activeElement).toBe(triggerButton);
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={settings}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            actualSampleRate={48000}
+            actualBufferSize={256}
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    // Active tab in dialog should have received focus
+    expect(document.activeElement).not.toBe(triggerButton);
+
+    // Unmount modal (simulating close)
+    act(() => {
+      root.unmount();
+    });
+
+    // Focus restored to trigger element
+    expect(document.activeElement).toBe(triggerButton);
+    triggerButton.remove();
+  });
 });

@@ -122,10 +122,11 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).toContain("Pro-Q 3");
     expect(container.textContent).toContain("Diva");
     expect(container.textContent).toContain("Float Synth");
-    expect(container.textContent).toContain("Broken Synth");
     expect(container.textContent).toContain("VST3");
     expect(container.textContent).toContain("CLAP");
-    expect(container.textContent).toContain("Unavailable");
+    expect(container.textContent).toContain("Component failed AU validation");
+    expect(container.textContent).toContain("Unconfirmed");
+    expect(container.textContent).toContain("Changes apply on next project launch");
     expect(container.textContent).toContain("Catalog ready (4 plugins)");
   });
 

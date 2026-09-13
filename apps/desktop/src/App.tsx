@@ -31,6 +31,8 @@ import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
+import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
+export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { resolveLanguage, useI18n } from "./i18n";
 
 export interface ChatMessage {
@@ -565,27 +567,6 @@ export function makeAddMidiTrackWithSynthCommand(
   };
 }
 
-const SYNTH_DEFAULTS: Record<string, number> = {
-  waveform: 2,
-  attack_ms: 10,
-  decay_ms: 180,
-  sustain: 0.7,
-  release_ms: 350,
-  filter_cutoff_hz: 8000,
-  filter_resonance: 0.1,
-  filter_env_amount: 0.25,
-  velocity_sensitivity: 0.8,
-  gain_db: -12,
-};
-
-export const SYNTH_PRESETS = [
-  { id: "lead", values: { waveform: 2, attack_ms: 5, decay_ms: 120, sustain: 0.62, release_ms: 140, filter_cutoff_hz: 6500, filter_resonance: 0.32, filter_env_amount: 0.48, velocity_sensitivity: 0.75, gain_db: -13 } },
-  { id: "bass", values: { waveform: 3, attack_ms: 3, decay_ms: 180, sustain: 0.68, release_ms: 120, filter_cutoff_hz: 620, filter_resonance: 0.28, filter_env_amount: 0.62, velocity_sensitivity: 0.65, gain_db: -10 } },
-  { id: "pad", values: { waveform: 1, attack_ms: 850, decay_ms: 1200, sustain: 0.82, release_ms: 2400, filter_cutoff_hz: 3400, filter_resonance: 0.14, filter_env_amount: 0.3, velocity_sensitivity: 0.55, gain_db: -15 } },
-  { id: "pluck", values: { waveform: 2, attack_ms: 1, decay_ms: 145, sustain: 0.08, release_ms: 110, filter_cutoff_hz: 2400, filter_resonance: 0.36, filter_env_amount: 0.9, velocity_sensitivity: 0.9, gain_db: -11 } },
-  { id: "keys", values: { waveform: 0, attack_ms: 8, decay_ms: 420, sustain: 0.48, release_ms: 680, filter_cutoff_hz: 7200, filter_resonance: 0.08, filter_env_amount: 0.18, velocity_sensitivity: 0.95, gain_db: -9 } },
-] as const;
-
 export function makeSynthPresetCommand(
   effect: TrackDetail["effects"][number],
   preset: (typeof SYNTH_PRESETS)[number],
@@ -597,42 +578,6 @@ export function makeSynthPresetCommand(
       payload: { instance: effect.id, param_id: paramId, value },
     })),
   };
-}
-
-function SynthDevice({
-  effect,
-  onApplyBatch,
-}: {
-  effect: TrackDetail["effects"][number];
-  onApplyBatch: (batch: Batch) => Promise<boolean>;
-}) {
-  const { t } = useI18n();
-  const value = (id: string) => effect.params[id] ?? SYNTH_DEFAULTS[id];
-  const controls = [
-    { id: "attack_ms", label: t("synth.attack"), min: 0.1, max: 5000, logarithmic: true },
-    { id: "decay_ms", label: t("synth.decay"), min: 1, max: 5000, logarithmic: true },
-    { id: "sustain", label: t("synth.sustain"), min: 0, max: 1 },
-    { id: "release_ms", label: t("synth.release"), min: 1, max: 10000, logarithmic: true },
-    { id: "filter_cutoff_hz", label: t("synth.cutoff"), min: 20, max: 20000, logarithmic: true },
-    { id: "filter_resonance", label: t("synth.resonance"), min: 0, max: 1 },
-    { id: "filter_env_amount", label: t("synth.filterEnv"), min: -1, max: 1 },
-    { id: "velocity_sensitivity", label: t("synth.velocity"), min: 0, max: 1 },
-    { id: "gain_db", label: t("synth.gain"), min: -60, max: 12 },
-  ];
-  const waveforms = ["sine", "triangle", "saw", "square"] as const;
-  return <div className="synth-editor">
-    <div className="synth-section">
-      <span>{t("synth.waveform")}</span>
-      <div className="synth-waveforms">{waveforms.map((waveform, index) => <button key={waveform} className={value("waveform") === index ? "active" : ""} onClick={() => onApplyBatch(makeSetEffectParamCommand(effect, "waveform", index))}>{t(`synth.waveform.${waveform}`)}</button>)}</div>
-    </div>
-    <div className="synth-presets"><span>{t("synth.presets")}</span>{SYNTH_PRESETS.map(preset => <button key={preset.id} onClick={() => onApplyBatch(makeSynthPresetCommand(effect, preset))}>{t(`synth.preset.${preset.id}`)}</button>)}</div>
-    <div className="synth-controls">{controls.map(control => {
-      return <EffectParamSlider key={`${effect.id}:${control.id}`} name={control.label} paramId={control.id}
-        minimum={control.min} maximum={control.max} step={control.logarithmic ? 0.1 : 0.01}
-        value={value(control.id)} defaultValue={SYNTH_DEFAULTS[control.id]} logarithmic={control.logarithmic}
-        onCommit={(id, next) => onApplyBatch(makeSetEffectParamCommand(effect, id, next))} />;
-    })}</div>
-  </div>;
 }
 
 const PIANO_ROLL_TICK_STEP = 240_000;
@@ -3479,7 +3424,12 @@ export default function App() {
                       )}
 
                       {effect.plugin_id.id === "float.synth" ? (
-                        <SynthDevice effect={effect} onApplyBatch={batch => applyBatch(batch)} />
+                        <SynthDevice
+                          params={effect.params}
+                          instanceId={effect.id}
+                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next))}
+                          onApplyPreset={(preset) => void applyBatch(makeSynthPresetCommand(effect, preset))}
+                        />
                       ) : (
                         <div className="effect-param-grid">
                           {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (

@@ -253,3 +253,55 @@
 .plugin-editor-close-btn:hover {
   opacity: 0.9;
 }
+
+.plugin-editor-waveform-item {
+  grid-column: span 2;
+  min-width: 220px;
+}
+
+.plugin-editor-param-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, #9da3af);
+  margin-bottom: 6px;
+}
+
+/* Small window accessibility & keyboard focus */
+@media (max-width: 480px) or (max-height: 400px) {
+  .plugin-editor-header {
+    padding: 8px 12px;
+  }
+  .plugin-editor-title {
+    font-size: 14px;
+  }
+  .plugin-editor-body {
+    padding: 12px;
+  }
+  .plugin-editor-param-grid {
+    grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+    gap: 10px;
+  }
+}
+
+.plugin-editor-header-close-btn:focus-visible,
+.plugin-editor-close-btn:focus-visible,
+.plugin-editor-param-item input:focus-visible,
+.synth-waveforms button:focus-visible {
+  outline: 2px solid var(--accent, #3b82f6);
+  outline-offset: 2px;
+}
+
+/* Reduced motion support */
+@media (prefers-reduced-motion: reduce) {
+  .plugin-editor-spinner {
+    animation: none;
+    border-top-color: var(--accent, #3b82f6);
+    opacity: 0.8;
+  }
+  .plugin-editor-header-close-btn,
+  .plugin-editor-close-btn,
+  .synth-waveforms button {
+    transition: none !important;
+  }
+}
+

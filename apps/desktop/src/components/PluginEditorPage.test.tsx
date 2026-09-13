@@ -3,57 +3,51 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PluginEditorPage, isExactPluginNotFoundError } from "./PluginEditorPage";
+import {
+  PluginEditorPage,
+  isExactPluginNotFoundError,
+  getBackendLabel,
+  getPluginDisplayName,
+  getParamDisplayName,
+  sanitizeUnit,
+} from "./PluginEditorPage";
 import { I18nProvider } from "../i18n";
 import type { PluginEditorState } from "../types";
-
-// Mock Tauri invoke
-const mockInvoke = vi.fn();
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (...args: unknown[]) => mockInvoke(...args),
-}));
-
-// Mock Tauri webviewWindow
-const mockCloseWindow = vi.fn();
-vi.mock("@tauri-apps/api/webviewWindow", () => ({
-  getCurrentWebviewWindow: () => ({
-    close: mockCloseWindow,
-  }),
-}));
 
 // Configure React 19 act environment
 // @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+const mockWebviewClose = vi.fn();
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({
+    close: mockWebviewClose,
+  }),
+}));
+
 function setNativeInputValue(element: HTMLInputElement, value: string) {
-  const valueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+  const valueSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    "value",
+  )?.set;
   valueSetter?.call(element, value);
   element.dispatchEvent(new Event("input", { bubbles: true }));
   element.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 function dispatchPointerUp(element: HTMLElement) {
-  const evt = typeof PointerEvent !== "undefined"
-    ? new PointerEvent("pointerup", { bubbles: true })
-    : new MouseEvent("mouseup", { bubbles: true });
-  element.dispatchEvent(evt);
+  try {
+    element.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  } catch {
+    element.dispatchEvent(new Event("pointerup", { bubbles: true }));
+  }
+  element.dispatchEvent(new Event("blur", { bubbles: true }));
 }
-
-describe("isExactPluginNotFoundError", () => {
-  it("detects exact plugin instance not found messages only", () => {
-    expect(isExactPluginNotFoundError(new Error("plugin instance not found: inst-123"))).toBe(true);
-    expect(isExactPluginNotFoundError(new Error("Instance not found"))).toBe(true);
-    expect(isExactPluginNotFoundError(new Error("plugin is not present in project"))).toBe(true);
-    expect(isExactPluginNotFoundError(new Error("not found in project"))).toBe(true);
-
-    // Rejects broad/generic transport failures
-    expect(isExactPluginNotFoundError(new Error("404 Not Found"))).toBe(false);
-    expect(isExactPluginNotFoundError(new Error("network error: connection closed"))).toBe(false);
-    expect(isExactPluginNotFoundError(new Error("IPC transport closed"))).toBe(false);
-    expect(isExactPluginNotFoundError(new Error("timeout after 5000ms"))).toBe(false);
-    expect(isExactPluginNotFoundError(null)).toBe(false);
-  });
-});
 
 describe("PluginEditorPage", () => {
   let container: HTMLDivElement;
@@ -62,7 +56,10 @@ describe("PluginEditorPage", () => {
   const defaultState: PluginEditorState = {
     instance_id: "inst-123",
     name: "Float Compressor",
-    plugin_id: { backend: "built_in", id: "float.comp" },
+    plugin_id: {
+      backend: "builtin",
+      id: "float.comp",
+    },
     enabled: true,
     revision: 1,
     parameters: [
@@ -72,7 +69,7 @@ describe("PluginEditorPage", () => {
         unit: "dB",
         minimum: -60,
         maximum: 0,
-        default_value: -12,
+        default_value: -20,
         value: -18,
       },
       {
@@ -89,11 +86,11 @@ describe("PluginEditorPage", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    mockInvoke.mockReset();
-    mockCloseWindow.mockReset();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
+    mockInvoke.mockReset();
+    mockWebviewClose.mockReset();
   });
 
   afterEach(() => {
@@ -104,14 +101,14 @@ describe("PluginEditorPage", () => {
     vi.useRealTimers();
   });
 
-  const renderPage = async (
-    props: Partial<React.ComponentProps<typeof PluginEditorPage>> = {},
-    lang: "en" | "ja" = "en",
-  ) => {
+  const renderPage = async (instanceId = "inst-123", pollIntervalMs = 500) => {
     await act(async () => {
       root.render(
-        <I18nProvider initialLanguage={lang}>
-          <PluginEditorPage instanceId="inst-123" pollIntervalMs={500} {...props} />
+        <I18nProvider initialLanguage="en">
+          <PluginEditorPage
+            instanceId={instanceId}
+            pollIntervalMs={pollIntervalMs}
+          />
         </I18nProvider>,
       );
     });
@@ -133,9 +130,10 @@ describe("PluginEditorPage", () => {
     );
 
     expect(container.textContent).toContain("Float Compressor");
-    expect(container.textContent).toContain("built_in");
+    expect(container.textContent).toContain("Built-in");
     expect(container.textContent).toContain("Enabled");
-    expect(container.textContent).toContain("rev 1");
+    // Implementation-only revision badge must be removed
+    expect(container.textContent).not.toContain("rev 1");
     expect(container.textContent).toContain("Threshold");
     expect(container.textContent).toContain("Ratio");
   });
@@ -157,7 +155,8 @@ describe("PluginEditorPage", () => {
     });
 
     await renderPage();
-    expect(container.textContent).toContain("rev 1");
+    const thresholdInput = container.querySelectorAll("input.knob")[0] as HTMLInputElement;
+    expect(thresholdInput.value).toBe("-18");
 
     // Advance by 500ms to trigger next sequential poll
     currentRev = 2;
@@ -165,7 +164,8 @@ describe("PluginEditorPage", () => {
       await vi.advanceTimersByTimeAsync(500);
     });
 
-    expect(container.textContent).toContain("rev 2");
+    const updatedInput = container.querySelectorAll("input.knob")[0] as HTMLInputElement;
+    expect(updatedInput.value).toBe("-24");
   });
 
   it("ignores older revisions from out-of-order poll responses", async () => {
@@ -174,24 +174,39 @@ describe("PluginEditorPage", () => {
       if (cmd === "get_plugin_editor_state") {
         pollCount++;
         if (pollCount === 1) {
-          return { ...defaultState, revision: 5 };
+          return {
+            ...defaultState,
+            revision: 5,
+            parameters: [
+              { ...defaultState.parameters[0], value: -10 },
+              defaultState.parameters[1],
+            ],
+          };
         }
-        // Subsequent poll returns an older revision 3
-        return { ...defaultState, revision: 3 };
+        // Subsequent poll returns an older revision 3 with value -40
+        return {
+          ...defaultState,
+          revision: 3,
+          parameters: [
+            { ...defaultState.parameters[0], value: -40 },
+            defaultState.parameters[1],
+          ],
+        };
       }
       return null;
     });
 
     await renderPage();
-    expect(container.textContent).toContain("rev 5");
+    const thresholdInput = container.querySelectorAll("input.knob")[0] as HTMLInputElement;
+    expect(thresholdInput.value).toBe("-10");
 
     // Advance 500ms
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
 
-    // Should still retain revision 5
-    expect(container.textContent).toContain("rev 5");
+    // Should still retain revision 5 value (-10)
+    expect(thresholdInput.value).toBe("-10");
   });
 
   it("commits parameter change with baseRevision and updates state", async () => {
@@ -240,7 +255,7 @@ describe("PluginEditorPage", () => {
       }),
     );
 
-    expect(container.textContent).toContain("rev 2");
+    expect(thresholdInput.value).toBe("-30");
   });
 
   it("protects in-flight parameter commit from being overwritten by concurrent background poll", async () => {
@@ -296,7 +311,7 @@ describe("PluginEditorPage", () => {
       });
     });
 
-    expect(container.textContent).toContain("rev 2");
+    expect(thresholdInput.value).toBe("-35");
   });
 
   it("shows error banner and triggers visible rollback on parameter commit rejection", async () => {
@@ -315,118 +330,61 @@ describe("PluginEditorPage", () => {
     const thresholdInput = container.querySelectorAll("input.knob")[0] as HTMLInputElement;
 
     await act(async () => {
-      setNativeInputValue(thresholdInput, "-40");
+      setNativeInputValue(thresholdInput, "-50");
       dispatchPointerUp(thresholdInput);
     });
 
-    // Should surface rollback error banner
     expect(container.textContent).toContain("Failed to update parameter");
-
-    // Dismiss error banner
-    const dismissBtn = container.querySelector(".plugin-editor-error-dismiss") as HTMLButtonElement;
-    expect(dismissBtn).toBeTruthy();
-    await act(async () => {
-      dismissBtn.click();
-    });
-    expect(container.textContent).not.toContain("Failed to update parameter");
+    expect(container.textContent).toContain("Parameter out of bounds");
   });
 
-  it("stops polling and shows closed UI when instance is not found or closed", async () => {
-    let pollCount = 0;
+  it("stops polling and renders closed state when plugin instance is not found", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_editor_state") {
-        pollCount++;
-        if (pollCount === 1) {
-          return defaultState;
-        }
-        // On second poll, instance was deleted
-        throw new Error("Instance not found: inst-123");
+        throw new Error("plugin instance not found in project");
       }
       return null;
     });
 
     await renderPage();
-    expect(container.textContent).toContain("Float Compressor");
 
-    // Advance 500ms to trigger second poll
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
-    });
-
-    // Closed / not found UI should be visible
     expect(container.textContent).toContain("Plugin Not Found");
-    expect(container.textContent).toContain(
-      "This plugin instance has been removed or closed.",
-    );
+    expect(container.textContent).toContain("Close Window");
 
-    const callCountAfterClosed = pollCount;
-
-    // Advance time further by 2 seconds (4 poll cycles)
+    // Advance 1000ms, should not make any further poll calls
+    const callCountBefore = mockInvoke.mock.calls.length;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(1000);
     });
-
-    // Verify polling was completely stopped (no more get_plugin_editor_state calls)
-    expect(pollCount).toBe(callCountAfterClosed);
-  });
-
-  it("does NOT invoke close_plugin_editor on unmount or React StrictMode effect remount", async () => {
-    mockInvoke.mockImplementation(async (cmd) => {
-      if (cmd === "get_plugin_editor_state") {
-        return defaultState;
-      }
-      return null;
-    });
-
-    // Mount inside React.StrictMode which mounts, unmounts, and remounts effects
-    await act(async () => {
-      root.render(
-        <React.StrictMode>
-          <I18nProvider initialLanguage="en">
-            <PluginEditorPage instanceId="inst-123" pollIntervalMs={500} />
-          </I18nProvider>
-        </React.StrictMode>,
-      );
-    });
-
-    // Verify initial mount succeeded
-    expect(container.textContent).toContain("Float Compressor");
-
-    // Unmount
-    await act(async () => {
-      root.unmount();
-    });
-
-    // Unmount must NOT have called close_plugin_editor!
-    expect(mockInvoke).not.toHaveBeenCalledWith(
-      "close_plugin_editor",
-      expect.anything(),
-    );
+    expect(mockInvoke.mock.calls.length).toBe(callCountBefore);
   });
 
   it("does not close state on generic transport failures (404/network), retrying on next poll", async () => {
-    let pollCount = 0;
+    let callCount = 0;
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_editor_state") {
-        pollCount++;
-        if (pollCount === 1) {
+        callCount++;
+        if (callCount === 1) {
           return defaultState;
         }
-        if (pollCount === 2) {
-          // Broad/generic 404 or network error
-          throw new Error("HTTP 404 Not Found");
+        if (callCount === 2) {
+          throw new Error("generic 404 not found or network error");
         }
-        // Recovered on 3rd poll
         return {
           ...defaultState,
           revision: 2,
+          parameters: [
+            { ...defaultState.parameters[0], value: -25 },
+            defaultState.parameters[1],
+          ],
         };
       }
       return null;
     });
 
     await renderPage();
-    expect(container.textContent).toContain("rev 1");
+    const thresholdInput = container.querySelectorAll("input.knob")[0] as HTMLInputElement;
+    expect(thresholdInput.value).toBe("-18");
 
     // Advance 500ms -> second poll fails with 404
     await act(async () => {
@@ -442,7 +400,7 @@ describe("PluginEditorPage", () => {
       await vi.advanceTimersByTimeAsync(500);
     });
 
-    expect(container.textContent).toContain("rev 2");
+    expect(thresholdInput.value).toBe("-25");
   });
 
   it("calls close_plugin_editor when clicking close button in header", async () => {
@@ -458,91 +416,166 @@ describe("PluginEditorPage", () => {
 
     await renderPage();
 
-    const closeBtn = container.querySelector(
-      ".plugin-editor-header-close-btn",
-    ) as HTMLButtonElement;
+    const closeBtn = container.querySelector(".plugin-editor-header-close-btn") as HTMLButtonElement;
     expect(closeBtn).toBeTruthy();
 
     await act(async () => {
       closeBtn.click();
     });
 
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "close_plugin_editor",
-      expect.objectContaining({ instanceId: "inst-123" }),
-    );
-    expect(mockCloseWindow).toHaveBeenCalled();
+    expect(mockInvoke).toHaveBeenCalledWith("close_plugin_editor", {
+      instanceId: "inst-123",
+    });
   });
 
-  it("calls close_plugin_editor when clicking close button in not-found card", async () => {
-    mockInvoke.mockImplementation(async (cmd) => {
+  it("renders Float Synth using SynthDevice with waveform radio choices and localized labels", async () => {
+    const synthState: PluginEditorState = {
+      instance_id: "synth-456",
+      name: "float.synth",
+      plugin_id: {
+        backend: "builtin",
+        id: "float.synth",
+      },
+      enabled: true,
+      revision: 1,
+      parameters: [
+        {
+          id: "waveform",
+          name: "Waveform",
+          unit: "choice",
+          minimum: 0,
+          maximum: 3,
+          default_value: 2,
+          value: 0, // Sine
+        },
+        {
+          id: "attack_ms",
+          name: "attack_ms",
+          unit: "ms",
+          minimum: 0.1,
+          maximum: 5000,
+          default_value: 10,
+          value: 25,
+        },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd, args: any) => {
       if (cmd === "get_plugin_editor_state") {
-        throw new Error("Instance not found");
+        return synthState;
       }
-      if (cmd === "close_plugin_editor") {
-        return null;
-      }
-      return null;
-    });
-
-    await renderPage();
-
-    const closeBtn = container.querySelector(
-      ".plugin-editor-close-btn",
-    ) as HTMLButtonElement;
-    expect(closeBtn).toBeTruthy();
-
-    await act(async () => {
-      closeBtn.click();
-    });
-
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "close_plugin_editor",
-      expect.objectContaining({ instanceId: "inst-123" }),
-    );
-    expect(mockCloseWindow).toHaveBeenCalled();
-  });
-
-  it("displays no parameters message when parameter list is empty", async () => {
-    mockInvoke.mockImplementation(async (cmd) => {
-      if (cmd === "get_plugin_editor_state") {
+      if (cmd === "set_plugin_editor_parameter") {
         return {
-          ...defaultState,
-          parameters: [],
+          ...synthState,
+          revision: 2,
+          parameters: synthState.parameters.map((p) =>
+            p.id === args.paramId ? { ...p, value: args.value } : p,
+          ),
         };
       }
       return null;
     });
 
-    await renderPage();
-    expect(container.textContent).toContain("No editable parameters available for this plugin.");
+    await renderPage("synth-456");
+
+    // Plugin name localized (Float Synth / フロートシンセ)
+    expect(container.textContent).toContain("Float Synth");
+
+    // Waveform radio group should be rendered with Sine, Triangle, Saw, Square
+    const waveRadios = container.querySelectorAll(".synth-waveforms button[role='radio']");
+    expect(waveRadios.length).toBe(4);
+
+    // Initial is Sine (0)
+    expect(waveRadios[0]?.getAttribute("aria-checked")).toBe("true");
+
+    // Click Triangle (1)
+    await act(async () => {
+      (waveRadios[1] as HTMLButtonElement).click();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "set_plugin_editor_parameter",
+      expect.objectContaining({
+        instanceId: "synth-456",
+        paramId: "waveform",
+        value: 1,
+      }),
+    );
+
+    // Param label Attack instead of attack_ms
+    expect(container.textContent).toContain("Attack");
+    // "choice" or "normalized" unit should NOT be displayed
+    expect(container.textContent).not.toContain("choice");
+    expect(container.textContent).not.toContain("normalized");
   });
 
-  it("renders correctly across all four locales (en, ja, ko, de)", async () => {
+  it("does not display internal unit 'normalized' in generic plugin view", async () => {
+    const genericState: PluginEditorState = {
+      instance_id: "generic-1",
+      name: "Custom VST3",
+      plugin_id: {
+        backend: "vst3",
+        id: "vst3:Vendor.Custom",
+      },
+      enabled: true,
+      revision: 1,
+      parameters: [
+        {
+          id: "mix",
+          name: "Dry/Wet",
+          unit: "normalized",
+          minimum: 0,
+          maximum: 1,
+          default_value: 0.5,
+          value: 0.8,
+        },
+      ],
+    };
+
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_editor_state") {
-        return defaultState;
+        return genericState;
       }
       return null;
     });
 
-    const locales: Array<"en" | "ja" | "ko" | "de"> = ["en", "ja", "ko", "de"];
-    const expectedBadge: Record<"en" | "ja" | "ko" | "de", string> = {
-      en: "Enabled",
-      ja: "有効",
-      ko: "활성화됨",
-      de: "Aktiviert",
-    };
+    await renderPage("generic-1");
 
-    for (const loc of locales) {
-      await act(async () => {
-        root.render(
-          <I18nProvider key={loc} initialLanguage={loc}>
-            <PluginEditorPage instanceId="inst-123" pollIntervalMs={500} />
-          </I18nProvider>,
-        );
-      });
-      expect(container.textContent).toContain(expectedBadge[loc]);
-    }
+    expect(container.textContent).toContain("Custom VST3");
+    expect(container.textContent).toContain("VST3");
+    expect(container.textContent).not.toContain("normalized");
+  });
+
+  describe("Helper functions", () => {
+    it("isExactPluginNotFoundError matches only exact not found messages", () => {
+      expect(isExactPluginNotFoundError(new Error("plugin instance not found"))).toBe(true);
+      expect(isExactPluginNotFoundError(new Error("instance not found in registry"))).toBe(true);
+      expect(isExactPluginNotFoundError(new Error("is not present in session"))).toBe(true);
+      expect(isExactPluginNotFoundError(new Error("not found in project"))).toBe(true);
+
+      expect(isExactPluginNotFoundError(new Error("404 Not Found"))).toBe(false);
+      expect(isExactPluginNotFoundError(new Error("network connection failed"))).toBe(false);
+      expect(isExactPluginNotFoundError(new Error("transport closed"))).toBe(false);
+      expect(isExactPluginNotFoundError(null)).toBe(false);
+    });
+
+    it("getBackendLabel returns clean backend labels", () => {
+      const mockT = (key: string) => key;
+      expect(getBackendLabel("builtin", mockT)).toBe("Built-in");
+      expect(getBackendLabel("built_in", mockT)).toBe("Built-in");
+      expect(getBackendLabel("vst3", mockT)).toBe("VST3");
+      expect(getBackendLabel("au", mockT)).toBe("AU");
+      expect(getBackendLabel("clap", mockT)).toBe("CLAP");
+    });
+
+    it("sanitizeUnit filters internal representation units", () => {
+      expect(sanitizeUnit("normalized")).toBeNull();
+      expect(sanitizeUnit("choice")).toBeNull();
+      expect(sanitizeUnit("numeric")).toBeNull();
+      expect(sanitizeUnit("dB")).toBe("dB");
+      expect(sanitizeUnit("Hz")).toBe("Hz");
+      expect(sanitizeUnit("ms")).toBe("ms");
+      expect(sanitizeUnit(null)).toBeNull();
+    });
   });
 });

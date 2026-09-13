@@ -1,6 +1,6 @@
 import {
   AlertCircle, ArrowDown, ArrowRight, ArrowUp, AudioLines,
-  Circle, Clock, Disc, Ellipsis, FileAudio, FolderOpen, Home, KeyboardMusic, LayoutTemplate,
+  Circle, Clock, Disc, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
   Loader2, Magnet, MessageSquare, Metronome, Minus, MousePointer2, PanelLeft,
   Pencil, Play, Plus, Redo2, RefreshCw, Repeat2, Save, Search, Settings,
   SlidersHorizontal, Square, Target, Trash2, Undo2, X,
@@ -9,7 +9,7 @@ import {
 const icons = {
   alert: AlertCircle, arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
   record: Circle, recent: Clock, sample: Disc, more: Ellipsis,
-  fileAudio: FileAudio, folderOpen: FolderOpen, home: Home, instrument: KeyboardMusic, template: LayoutTemplate,
+  fileAudio: FileAudio, folderOpen: FolderOpen, home: Home, info: Info, instrument: KeyboardMusic, template: LayoutTemplate,
   loader: Loader2, snap: Magnet, partner: MessageSquare, metronome: Metronome, minus: Minus,
   select: MousePointer2, sidebar: PanelLeft, draw: Pencil, play: Play, plus: Plus,
   redo: Redo2, refresh: RefreshCw, loop: Repeat2, save: Save, search: Search, settings: Settings,
