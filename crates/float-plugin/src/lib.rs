@@ -1847,6 +1847,32 @@ impl PluginInstance for Vst3Instance {
 #[derive(Default)]
 pub struct AuBackend;
 
+impl AuBackend {
+    /// Discovers AU components while preserving discovery failures for app-level catalogs.
+    pub fn scan_detailed(&self) -> Result<Vec<PluginDescriptor>, String> {
+        float_au::scan_components()
+            .map_err(|error| format!("AU discovery failed: {error}"))
+            .map(|descriptors| {
+                descriptors
+                    .into_iter()
+                    .filter_map(|descriptor| {
+                        let capability = PluginCapability::from(descriptor.capability()?);
+                        Some(PluginDescriptor {
+                            plugin_id: PluginId {
+                                backend: BackendKind::Au,
+                                id: descriptor.stable_id(),
+                            },
+                            name: descriptor.name,
+                            stereo_audio_effect: capability != PluginCapability::MidiEffect,
+                            capability,
+                            bundle_path: None,
+                        })
+                    })
+                    .collect()
+            })
+    }
+}
+
 impl PluginBackend for AuBackend {
     fn backend_kind(&self) -> BackendKind {
         BackendKind::Au

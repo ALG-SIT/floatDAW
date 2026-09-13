@@ -142,8 +142,8 @@ impl PluginCatalogManager {
                     let mut descriptors = BuiltInBackend.scan(&[]);
                     descriptors.extend(ClapBackend.scan(&clap_paths));
                     descriptors.extend(Vst3Backend.scan(&vst3_paths));
-                    descriptors.extend(AuBackend.scan(&[]));
-                    catalog_entries(descriptors, &disabled)
+                    descriptors.extend(AuBackend.scan_detailed()?);
+                    Ok::<_, String>(catalog_entries(descriptors, &disabled))
                 });
                 let Ok(mut state) = manager.state.lock() else {
                     return;
@@ -156,10 +156,15 @@ impl PluginCatalogManager {
                     return;
                 }
                 match result {
-                    Ok(plugins) => {
+                    Ok(Ok(plugins)) => {
                         state.status.phase = PluginScanPhase::Ready;
                         state.status.discovered = plugins.len();
                         state.plugins = plugins;
+                    }
+                    Ok(Err(error)) => {
+                        state.status.phase = PluginScanPhase::Failed;
+                        state.status.error = Some(error);
+                        state.started = None;
                     }
                     Err(_) => {
                         state.status.phase = PluginScanPhase::Failed;
