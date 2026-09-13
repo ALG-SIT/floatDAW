@@ -2252,7 +2252,6 @@ fn run_vst3_processor_worker(
             processor.add_parameter_change(parameter_id, 0, value);
         }
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
-        let output_block = input_block;
         let param_count = transport
             .param_event_count(input_block)
             .load(Ordering::Acquire)
@@ -2292,19 +2291,7 @@ fn run_vst3_processor_worker(
                 (flags & 0xff) as u8,
             );
         }
-        for frame in 0..frames {
-            let sample = frame * CHANNELS;
-            left_in[frame] = f32::from_bits(
-                transport
-                    .input_sample(input_block, sample)
-                    .load(Ordering::Acquire),
-            );
-            right_in[frame] = f32::from_bits(
-                transport
-                    .input_sample(input_block, sample + 1)
-                    .load(Ordering::Acquire),
-            );
-        }
+        transport.read_bus_input(sequence, 0, 2, frames, &mut left_in, &mut right_in);
         processor
             .process(
                 &left_in[..frames],
@@ -2313,15 +2300,7 @@ fn run_vst3_processor_worker(
                 &mut right_out[..frames],
             )
             .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-        for frame in 0..frames {
-            let sample = frame * CHANNELS;
-            transport
-                .output_sample(output_block, sample)
-                .store(left_out[frame].to_bits(), Ordering::Release);
-            transport
-                .output_sample(output_block, sample + 1)
-                .store(right_out[frame].to_bits(), Ordering::Release);
-        }
+        transport.write_bus_output(sequence, 0, 2, frames, &left_out, &right_out);
         transport
             .output_sequence()
             .store(sequence, Ordering::Release);
@@ -3234,6 +3213,58 @@ impl SandboxTransport {
         self.write_bus_input(sequence, bus, 2, frames, None, None);
     }
 
+    fn read_bus_input(
+        &self,
+        sequence: u64,
+        bus: usize,
+        channels: u32,
+        frames: usize,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        if bus >= MAX_AUDIO_BUSES {
+            return;
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * MAX_BUS_CHANNELS;
+            left[frame] = f32::from_bits(
+                self.bus_input_sample(bus, block, sample)
+                    .load(Ordering::Acquire),
+            );
+            if channels == 2 {
+                right[frame] = f32::from_bits(
+                    self.bus_input_sample(bus, block, sample + 1)
+                        .load(Ordering::Acquire),
+                );
+            }
+        }
+    }
+
+    fn write_bus_output(
+        &self,
+        sequence: u64,
+        bus: usize,
+        channels: u32,
+        frames: usize,
+        left: &[f32],
+        right: &[f32],
+    ) {
+        if bus >= MAX_AUDIO_BUSES {
+            return;
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * MAX_BUS_CHANNELS;
+            self.bus_output_sample(bus, block, sample)
+                .store(left[frame].to_bits(), Ordering::Relaxed);
+            self.bus_output_sample(bus, block, sample + 1).store(
+                if channels == 2 { right[frame] } else { 0.0 }.to_bits(),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn read_bus_output(
         &self,
         sequence: u64,
@@ -3752,6 +3783,32 @@ mod editor_event_tests {
         assert!(!accepted);
         assert_eq!(output[0], 1.0);
         assert_eq!(right[0], 1.0);
+    }
+
+    #[test]
+    fn auxiliary_bus_slots_are_isolated_in_the_fixed_mapping() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        let descriptors = vec![SandboxBusDescriptor {
+            index: 1,
+            direction: SandboxBusDirection::Input,
+            role: SandboxBusRole::Sidechain,
+            channels: 2,
+            active: true,
+            name: "Sidechain".to_owned(),
+        }];
+        transport.initialize_bus_descriptors(&descriptors, &[]);
+        transport.write_bus_input(3, 1, 2, 2, Some(&[0.2, 0.3]), Some(&[0.4, 0.5]));
+        transport.write_bus_output(3, 1, 2, 2, &[0.6, 0.7], &[0.8, 0.9]);
+        let mut left = [0.0; 2];
+        let mut right = [0.0; 2];
+        transport.read_bus_input(3, 1, 2, 2, &mut left, &mut right);
+        assert_eq!(left, [0.2, 0.3]);
+        assert_eq!(right, [0.4, 0.5]);
+        left.fill(0.0);
+        right.fill(0.0);
+        transport.read_bus_output(3, 1, 2, 2, &mut left, &mut right);
+        assert_eq!(left, [0.6, 0.7]);
+        assert_eq!(right, [0.8, 0.9]);
     }
 }
 
