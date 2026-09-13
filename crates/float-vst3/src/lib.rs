@@ -431,7 +431,10 @@ impl Vst3Processor {
         if raw_view.is_null() {
             None
         } else {
-            Some(Vst3View { raw: raw_view })
+            Some(Vst3View {
+                raw: raw_view,
+                owner: self.raw,
+            })
         }
     }
 }
@@ -439,12 +442,32 @@ impl Vst3Processor {
 /// VST3 plug-in editor view handle.
 pub struct Vst3View {
     raw: *mut std::ffi::c_void,
+    owner: *mut ffi::FloatVst3Handle,
 }
 
 impl Vst3View {
     /// Creates a view wrapper from a raw pointer.
     pub fn from_raw(raw: *mut std::ffi::c_void) -> Self {
-        Self { raw }
+        Self {
+            raw,
+            owner: std::ptr::null_mut(),
+        }
+    }
+
+    /// Restores a controller value from the child main thread without
+    /// generating an editor gesture callback. The worker separately queues the
+    /// same normalized value for the processor.
+    pub fn restore_parameter_normalized(
+        &self,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        if self.owner.is_null() {
+            return Err(Vst3Error::Runtime {
+                reason: "view has no processor owner".to_owned(),
+            });
+        }
+        ffi::restore_controller_parameter(self.owner, parameter_id, value)
     }
 
     /// Returns the raw view pointer.
@@ -624,6 +647,11 @@ mod ffi {
             normalized: c_double,
         ) -> c_int;
         fn float_vst3_restore_param(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            normalized: c_double,
+        ) -> c_int;
+        fn float_vst3_restore_controller_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
             normalized: c_double,
@@ -958,6 +986,21 @@ mod ffi {
         }
     }
 
+    pub fn restore_controller_parameter(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a live processor handle while the owning processor exists.
+        if unsafe { float_vst3_restore_controller_param(raw, parameter_id, value) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "restore controller parameter failed".to_owned(),
+            })
+        }
+    }
+
     pub fn set_editor_event_sink(
         raw: *mut FloatVst3Handle,
         context: *mut c_void,
@@ -1114,6 +1157,16 @@ mod ffi {
     }
 
     pub fn restore_parameter_normalized(
+        _raw: *mut FloatVst3Handle,
+        _parameter_id: u32,
+        _value: f64,
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn restore_controller_parameter(
         _raw: *mut FloatVst3Handle,
         _parameter_id: u32,
         _value: f64,

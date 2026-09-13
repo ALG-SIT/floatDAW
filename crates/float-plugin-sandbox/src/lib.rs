@@ -1584,7 +1584,7 @@ enum PluginWorkerCommand {
     Save(PathBuf, std::sync::mpsc::SyncSender<String>),
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
-    Restore(u32, f64, std::sync::mpsc::SyncSender<String>),
+    RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
     WindowClosed,
     Quit(std::sync::mpsc::SyncSender<String>),
 }
@@ -1845,6 +1845,7 @@ fn run_vst3_processor_worker(
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
+    let mut pending_restore: Option<(u32, f64)> = None;
     while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         if parent.parent_is_gone() {
             transport.health().store(HEALTH_CRASHED, Ordering::Release);
@@ -1880,14 +1881,9 @@ fn run_vst3_processor_worker(
                 PluginWorkerCommand::Parameter(_, response) => {
                     let _ = response.send("error unsupported_parameter_query".to_owned());
                 }
-                PluginWorkerCommand::Restore(parameter_id, value, response) => {
-                    let result = processor
-                        .restore_parameter_normalized(parameter_id, value)
-                        .map_err(|error| error.to_string());
-                    let _ = response.send(match result {
-                        Ok(()) => "ok".to_owned(),
-                        Err(error) => format!("error {error}"),
-                    });
+                PluginWorkerCommand::RestoreProcessor(parameter_id, value, response) => {
+                    pending_restore = Some((parameter_id, value));
+                    let _ = response.send("ok".to_owned());
                 }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -1941,6 +1937,9 @@ fn run_vst3_processor_worker(
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
         processor.clear_parameter_changes();
         processor.clear_note_events();
+        if let Some((parameter_id, value)) = pending_restore.take() {
+            processor.add_parameter_change(parameter_id, 0, value);
+        }
         processor.add_parameter_change(
             0,
             0,
@@ -2149,9 +2148,16 @@ pub fn run_vst3_audio_child_with_options(
                         values.next().and_then(|v| v.parse::<f64>().ok()),
                     ) {
                         (Some(id), Some(value)) if value.is_finite() => {
-                            worker_request(&worker_tx, |tx| {
-                                PluginWorkerCommand::Restore(id, value, tx)
-                            })
+                            let controller = active_view
+                                .as_ref()
+                                .map(|view| view.restore_parameter_normalized(id, value));
+                            match controller {
+                                Some(Ok(())) => worker_request(&worker_tx, |tx| {
+                                    PluginWorkerCommand::RestoreProcessor(id, value, tx)
+                                }),
+                                Some(Err(_)) => "error restore_failed".to_owned(),
+                                None => "error no_view".to_owned(),
+                            }
                         }
                         _ => "error invalid_parameter".to_owned(),
                     }
@@ -2707,7 +2713,7 @@ fn run_au_processor_worker(
                         Err(error) => format!("error {error}"),
                     });
                 }
-                PluginWorkerCommand::Restore(id, value, response) => {
+                PluginWorkerCommand::RestoreProcessor(id, value, response) => {
                     let result = processor
                         .set_parameter(id, value, 0)
                         .map_err(|error| error.to_string());
@@ -2930,7 +2936,7 @@ pub fn run_au_audio_child_with_options(
                     ) {
                         (Some(id), Some(value)) if value.is_finite() => {
                             worker_request(&worker_tx, |tx| {
-                                PluginWorkerCommand::Restore(id, value, tx)
+                                PluginWorkerCommand::RestoreProcessor(id, value, tx)
                             })
                         }
                         _ => "error invalid_parameter".to_owned(),

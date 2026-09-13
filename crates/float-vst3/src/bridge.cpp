@@ -891,6 +891,18 @@ int32_t float_vst3_restore_param(FloatVst3Handle* handle, uint32_t param_id, dou
     return 1;
 }
 
+int32_t float_vst3_restore_controller_param(FloatVst3Handle* handle, uint32_t param_id,
+                                             double normalized) {
+    if (!handle || !handle->controller || !std::isfinite(normalized)) {
+        return 0;
+    }
+    normalized = std::clamp(normalized, 0.0, 1.0);
+    handle->handler.set_editor_callbacks_suppressed(true);
+    const auto result = handle->controller->setParamNormalized(param_id, normalized);
+    handle->handler.set_editor_callbacks_suppressed(false);
+    return result == kResultOk ? 1 : 0;
+}
+
 void float_vst3_clear_note_events(FloatVst3Handle* handle) {
     if (handle) handle->input_events.clear();
 }
