@@ -92,6 +92,28 @@ pub fn discover_adelay_bundle() -> Option<PathBuf> {
         })
 }
 
+/// Environment variable overriding the built NoteExpressionSynth bundle path.
+pub const FLOAT_VST3_SYNTH_BUNDLE_ENV: &str = "FLOAT_VST3_SYNTH_BUNDLE";
+
+/// Returns the configured NoteExpressionSynth bundle path if present.
+///
+/// This is the SDK's instrument example and the only SDK-backed way to cover
+/// note routing into a VST3 with no audio input bus.
+pub fn discover_note_expression_synth_bundle() -> Option<PathBuf> {
+    std::env::var_os(FLOAT_VST3_SYNTH_BUNDLE_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os(VST3_SDK_BUILD_DIR_ENV)
+                .map(|dir| PathBuf::from(dir).join("VST3/note-expression-synth.vst3"))
+        })
+        .or_else(|| {
+            let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from)?;
+            let synth =
+                manifest.join("../../target/vst3sdk-xcode/VST3/Release/note-expression-synth.vst3");
+            synth.exists().then_some(synth)
+        })
+}
+
 /// Returns the conventional HostChecker bundle path if an SDK build dir is configured.
 pub fn discover_hostchecker_bundle() -> Option<PathBuf> {
     std::env::var_os("FLOAT_VST3_HOSTCHECKER_BUNDLE")
@@ -143,6 +165,66 @@ pub fn sdk_bundle_or_skip(name: &str, bundle: Option<PathBuf>) -> Option<PathBuf
     }
 }
 
+/// What a VST3 Audio Module Class does in a track chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vst3Capability {
+    /// Audio in, audio out.
+    Effect,
+    /// Produces audio from note events and has no audio input bus.
+    Instrument,
+    /// Vendor-declared MIDI-only processor.
+    ///
+    /// VST3 has no standard MIDI-effect sub-category, so this is only reported
+    /// for classes that declare a `MIDI` sub-category; anything else that
+    /// consumes events is an effect with an event input bus.
+    MidiEffect,
+}
+
+impl Vst3Capability {
+    /// Classifies one class from its `|`-separated `PClassInfo2::subCategories`.
+    pub fn from_subcategories(subcategories: &str) -> Self {
+        let mut capability = Self::Effect;
+        for token in subcategories.split('|').map(str::trim) {
+            if token.eq_ignore_ascii_case("Instrument") {
+                return Self::Instrument;
+            }
+            if token.eq_ignore_ascii_case("MIDI") {
+                capability = Self::MidiEffect;
+            }
+        }
+        capability
+    }
+}
+
+/// One Audio Module Class exported by a VST3 bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vst3ClassInfo {
+    /// Class id as 32 upper-case hex digits; stable across installs and machines.
+    pub class_id: String,
+    /// User-visible class name.
+    pub name: String,
+    /// Vendor string, empty when the factory exposes no `PClassInfo2`.
+    pub vendor: String,
+    /// Raw `|`-separated sub-category string.
+    pub subcategories: String,
+}
+
+impl Vst3ClassInfo {
+    /// Returns what this class does in a chain.
+    pub fn capability(&self) -> Vst3Capability {
+        Vst3Capability::from_subcategories(&self.subcategories)
+    }
+}
+
+/// Reads every Audio Module Class a bundle exports, without activating any of them.
+///
+/// This loads plug-in code, so callers must run it in the scanner or sandbox
+/// child process, never in the audio engine. Builds without the SDK bridge
+/// return [`Vst3Error::SdkUnavailable`] so the caller can degrade.
+pub fn scan_bundle(bundle_path: impl AsRef<Path>) -> Result<Vec<Vst3ClassInfo>, Vst3Error> {
+    ffi::scan_bundle(bundle_path.as_ref())
+}
+
 /// SDK-backed VST3 processor handle.
 pub struct Vst3Processor {
     raw: *mut ffi::FloatVst3Handle,
@@ -156,13 +238,42 @@ impl Vst3Processor {
         max_samples_per_block: i32,
         restart_flags: *mut u32,
     ) -> Result<Self, Vst3Error> {
+        Self::load_class(
+            bundle_path,
+            None,
+            sample_rate,
+            max_samples_per_block,
+            restart_flags,
+        )
+    }
+
+    /// Loads one specific Audio Module Class of a bundle by scanned class id.
+    ///
+    /// Passing `None` keeps the historical behaviour of taking the first class,
+    /// which is only correct for single-class bundles.
+    pub fn load_class(
+        bundle_path: impl AsRef<Path>,
+        class_id: Option<&str>,
+        sample_rate: f64,
+        max_samples_per_block: i32,
+        restart_flags: *mut u32,
+    ) -> Result<Self, Vst3Error> {
         ffi::create(
             bundle_path.as_ref(),
+            class_id,
             sample_rate,
             max_samples_per_block,
             restart_flags,
         )
         .map(|raw| Self { raw })
+    }
+
+    /// Returns how many audio input buses the loaded component declares.
+    ///
+    /// Zero means the component is an instrument and must be rendered without
+    /// an audio input.
+    pub fn audio_input_bus_count(&self) -> i32 {
+        ffi::audio_input_bus_count(self.raw)
     }
 
     /// Returns the plugin-reported processing latency.
@@ -427,15 +538,33 @@ mod ffi {
         pub flags: c_int,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FloatVst3ClassInfo {
+        cid: [c_char; 33],
+        name: [c_char; 128],
+        vendor: [c_char; 128],
+        subcategories: [c_char; 128],
+    }
+
     unsafe extern "C" {
-        fn float_vst3_create(
+        fn float_vst3_scan_bundle(
             bundle_path: *const c_char,
+            out: *mut FloatVst3ClassInfo,
+            capacity: c_int,
+            error: *mut c_char,
+            error_len: usize,
+        ) -> c_int;
+        fn float_vst3_create_class(
+            bundle_path: *const c_char,
+            class_id: *const c_char,
             sample_rate: c_double,
             max_block: c_int,
             restart_flags: *mut u32,
             error: *mut c_char,
             error_len: usize,
         ) -> *mut FloatVst3Handle;
+        fn float_vst3_audio_input_bus_count(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
@@ -514,8 +643,72 @@ mod ffi {
         pub fn float_vst3_view_removed(view: *mut c_void) -> c_int;
     }
 
+    /// Upper bound on classes read from one bundle in a single scan call.
+    const MAX_SCANNED_CLASSES: usize = 64;
+
+    pub fn scan_bundle(path: &Path) -> Result<Vec<super::Vst3ClassInfo>, Vst3Error> {
+        let c_path =
+            CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
+                reason: "bundle path contained NUL".to_owned(),
+            })?;
+        let mut entries = vec![
+            FloatVst3ClassInfo {
+                cid: [0; 33],
+                name: [0; 128],
+                vendor: [0; 128],
+                subcategories: [0; 128],
+            };
+            MAX_SCANNED_CLASSES
+        ];
+        let mut error = vec![0_i8; 1024];
+        // SAFETY: entries is a live array of `capacity` records and error is a live buffer.
+        let found = unsafe {
+            float_vst3_scan_bundle(
+                c_path.as_ptr(),
+                entries.as_mut_ptr(),
+                MAX_SCANNED_CLASSES as c_int,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if found < 0 {
+            // SAFETY: the bridge always NUL-terminates the error buffer.
+            let reason = unsafe { CStr::from_ptr(error.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(Vst3Error::Runtime { reason });
+        }
+        Ok(entries
+            .into_iter()
+            .take(found as usize)
+            .map(|entry| super::Vst3ClassInfo {
+                class_id: c_array_to_string(&entry.cid),
+                name: c_array_to_string(&entry.name),
+                vendor: c_array_to_string(&entry.vendor),
+                subcategories: c_array_to_string(&entry.subcategories),
+            })
+            .collect())
+    }
+
+    fn c_array_to_string(value: &[c_char]) -> String {
+        // SAFETY: the bridge zero-fills every record before writing snprintf output.
+        unsafe { CStr::from_ptr(value.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn audio_input_bus_count(raw: *mut FloatVst3Handle) -> i32 {
+        if raw.is_null() {
+            0
+        } else {
+            // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+            unsafe { float_vst3_audio_input_bus_count(raw) }
+        }
+    }
+
     pub fn create(
         path: &Path,
+        class_id: Option<&str>,
         sample_rate: f64,
         max_block: i32,
         restart_flags: *mut u32,
@@ -524,11 +717,19 @@ mod ffi {
             CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
                 reason: "bundle path contained NUL".to_owned(),
             })?;
+        let class_id = class_id
+            .map(|id| {
+                CString::new(id).map_err(|_| Vst3Error::Runtime {
+                    reason: "class id contained NUL".to_owned(),
+                })
+            })
+            .transpose()?;
         let mut error = vec![0_i8; 1024];
-        // SAFETY: C ABI receives a NUL-terminated path and a valid error buffer.
+        // SAFETY: C ABI receives NUL-terminated strings and a valid error buffer.
         let raw = unsafe {
-            float_vst3_create(
+            float_vst3_create_class(
                 path.as_ptr(),
+                class_id.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
                 sample_rate,
                 max_block,
                 restart_flags,
@@ -771,6 +972,7 @@ mod ffi {
 
     pub fn create(
         _path: &Path,
+        _class_id: Option<&str>,
         _sample_rate: f64,
         _max_block: i32,
         _restart_flags: *mut u32,
@@ -778,6 +980,16 @@ mod ffi {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
         })
+    }
+
+    pub fn scan_bundle(_path: &Path) -> Result<Vec<super::Vst3ClassInfo>, Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn audio_input_bus_count(_raw: *mut FloatVst3Handle) -> i32 {
+        0
     }
 
     pub fn destroy(_raw: *mut FloatVst3Handle) {}
@@ -912,6 +1124,123 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let error = Vst3Sdk::from_root(temp.path()).unwrap_err();
         assert!(matches!(error, Vst3Error::SdkUnavailable { .. }));
+    }
+
+    #[test]
+    fn subcategories_classify_effects_and_instruments() {
+        assert_eq!(
+            Vst3Capability::from_subcategories("Fx|Delay"),
+            Vst3Capability::Effect
+        );
+        assert_eq!(
+            Vst3Capability::from_subcategories("Instrument|Synth"),
+            Vst3Capability::Instrument
+        );
+        assert_eq!(
+            Vst3Capability::from_subcategories("Fx|Instrument"),
+            Vst3Capability::Instrument
+        );
+        assert_eq!(
+            Vst3Capability::from_subcategories("Fx|MIDI"),
+            Vst3Capability::MidiEffect
+        );
+        // A class with no sub-categories at all is still hostable as an effect.
+        assert_eq!(
+            Vst3Capability::from_subcategories(""),
+            Vst3Capability::Effect
+        );
+    }
+
+    #[test]
+    fn scanning_a_bundle_reports_stable_class_ids_when_the_sdk_is_configured() {
+        let Some(bundle) = sdk_bundle_or_skip("AGain", discover_again_bundle()) else {
+            return;
+        };
+        let classes = scan_bundle(&bundle).unwrap();
+        assert!(!classes.is_empty(), "AGain exports no Audio Module Class");
+        for class in &classes {
+            assert_eq!(class.class_id.len(), 32, "class id must be 32 hex digits");
+            assert!(class.class_id.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(!class.name.is_empty());
+        }
+        // Scanning is pure metadata: repeating it yields the same identifiers,
+        // which is what makes a scanned id usable as a persisted plug-in id.
+        assert_eq!(scan_bundle(&bundle).unwrap(), classes);
+
+        let class_id = classes[0].class_id.clone();
+        let processor = Vst3Processor::load_class(
+            &bundle,
+            Some(&class_id),
+            48_000.0,
+            128,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        assert!(processor.audio_input_bus_count() > 0, "AGain is an effect");
+        assert!(
+            Vst3Processor::load_class(
+                &bundle,
+                Some("00000000000000000000000000000000"),
+                48_000.0,
+                128,
+                std::ptr::null_mut(),
+            )
+            .is_err(),
+            "an unknown class id must not silently load another class"
+        );
+    }
+
+    #[test]
+    fn instrument_class_loads_without_an_audio_input_and_renders_notes() {
+        let Some(bundle) = sdk_bundle_or_skip(
+            "NoteExpressionSynth",
+            discover_note_expression_synth_bundle(),
+        ) else {
+            return;
+        };
+        let classes = scan_bundle(&bundle).unwrap();
+        let instrument = classes
+            .iter()
+            .find(|class| class.capability() == Vst3Capability::Instrument)
+            .expect("the SDK synth example declares an Instrument sub-category");
+
+        let mut processor = Vst3Processor::load_class(
+            &bundle,
+            Some(&instrument.class_id),
+            48_000.0,
+            128,
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        assert_eq!(
+            processor.audio_input_bus_count(),
+            0,
+            "an instrument must load with no audio input bus"
+        );
+
+        let silence = [0.0_f32; 128];
+        let mut left = [0.0_f32; 128];
+        let mut right = [0.0_f32; 128];
+        assert!(processor.add_note_event(0, 69, 100, true));
+        let mut audible = false;
+        for _ in 0..8 {
+            processor
+                .process(&silence, &silence, &mut left, &mut right)
+                .unwrap();
+            audible |= left.iter().chain(&right).any(|sample| *sample != 0.0);
+        }
+        assert!(audible, "a held note produced silence");
+        assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
+    }
+
+    #[test]
+    fn scanning_degrades_with_a_structured_error_for_a_non_bundle_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = scan_bundle(temp.path().join("missing.vst3")).unwrap_err();
+        assert!(matches!(
+            error,
+            Vst3Error::Runtime { .. } | Vst3Error::SdkUnavailable { .. }
+        ));
     }
 
     #[test]

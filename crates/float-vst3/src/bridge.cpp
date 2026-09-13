@@ -402,6 +402,7 @@ struct FloatVst3Handle {
     Sample32* outputs[2] {};
     float last_gain {1.0f};
     uint32_t latency {0};
+    int32 audio_input_buses {0};
     std::atomic<uint32_t>* restart_flags {nullptr};
     FloatComponentHandler handler;
 
@@ -431,9 +432,25 @@ struct FloatVst3Handle {
     }
 };
 
-bool create_component(FloatVst3Handle& handle, std::string& error) {
+void cid_to_hex(const TUID cid, char* out) {
+    static const char* digits = "0123456789ABCDEF";
+    for (int i = 0; i < 16; ++i) {
+        const auto byte = static_cast<unsigned char>(cid[i]);
+        out[i * 2] = digits[(byte >> 4) & 0xF];
+        out[i * 2 + 1] = digits[byte & 0xF];
+    }
+    out[32] = '\0';
+}
+
+/// Instantiates one Audio Module Class, selecting by class id when one is given.
+///
+/// A bundle can export several components. Taking the first one silently bound
+/// a project to whichever class the vendor happened to list first, so a
+/// scanned class id is honoured when the caller has one.
+bool create_component(FloatVst3Handle& handle, const char* class_id, std::string& error) {
     auto count = handle.module.factory->countClasses();
     PClassInfo info {};
+    char hex[33] {};
     for (int32 i = 0; i < count; ++i) {
         if (handle.module.factory->getClassInfo(i, &info) != kResultOk) {
             continue;
@@ -441,13 +458,21 @@ bool create_component(FloatVst3Handle& handle, std::string& error) {
         if (std::strcmp(info.category, kVstAudioEffectClass) != 0) {
             continue;
         }
+        if (class_id && class_id[0] != '\0') {
+            cid_to_hex(info.cid, hex);
+            if (std::strcmp(hex, class_id) != 0) {
+                continue;
+            }
+        }
         if (handle.module.factory->createInstance(info.cid, IComponent::iid,
                                                   reinterpret_cast<void**>(&handle.component)) ==
             kResultOk) {
             return true;
         }
     }
-    error = "no Audio Module Class component could be instantiated";
+    error = class_id && class_id[0] != '\0'
+                ? std::string("no Audio Module Class matched class id ") + class_id
+                : std::string("no Audio Module Class component could be instantiated");
     return false;
 }
 
@@ -519,11 +544,25 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         }
     }
 
+    // An instrument reports no audio input bus. Activating bus 0 of a bus list
+    // that has no entries is what made SDK-backed instrument hosting impossible:
+    // the component refused setup and the whole load failed.
+    handle.audio_input_buses = handle.component->getBusCount(kAudio, kInput);
+    const int32 event_input_buses = handle.component->getBusCount(kEvent, kInput);
     SpeakerArrangement inputs[] = {SpeakerArr::kStereo};
     SpeakerArrangement outputs[] = {SpeakerArr::kStereo};
-    handle.processor->setBusArrangements(inputs, 1, outputs, 1);
-    handle.component->activateBus(kAudio, kInput, 0, true);
+    if (handle.audio_input_buses > 0) {
+        handle.processor->setBusArrangements(inputs, 1, outputs, 1);
+        handle.component->activateBus(kAudio, kInput, 0, true);
+    } else {
+        handle.processor->setBusArrangements(nullptr, 0, outputs, 1);
+    }
     handle.component->activateBus(kAudio, kOutput, 0, true);
+    // Note and controller events only reach a plug-in through an active event
+    // bus; without this an instrument received an empty event list every block.
+    for (int32 bus = 0; bus < event_input_buses; ++bus) {
+        handle.component->activateBus(kEvent, kInput, bus, true);
+    }
 
     ProcessSetup setup {};
     setup.processMode = kRealtime;
@@ -557,12 +596,67 @@ struct FloatVst3StateBytes {
     size_t len;
 };
 
-FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
-                                   uint32_t* restart_flags, char* error, size_t error_len) {
+struct FloatVst3ClassInfo {
+    char cid[33];
+    char name[128];
+    char vendor[128];
+    char subcategories[128];
+};
+
+int32_t float_vst3_scan_bundle(const char* bundle_path, FloatVst3ClassInfo* out, int32_t capacity,
+                               char* error, size_t error_len) {
+    if (!bundle_path || !out || capacity <= 0) {
+        set_error(error, error_len, "invalid scan arguments");
+        return -1;
+    }
+    LoadedModule module;
+    std::string message;
+    if (!module.load(bundle_path, message)) {
+        set_error(error, error_len, message);
+        return -1;
+    }
+    set_error(error, error_len, "");
+    int32_t found = 0;
+    const auto count = module.factory->countClasses();
+    PClassInfo info {};
+    IPluginFactory2* factory2 = nullptr;
+    module.factory->queryInterface(IPluginFactory2::iid, reinterpret_cast<void**>(&factory2));
+    for (int32 i = 0; i < count && found < capacity; ++i) {
+        if (module.factory->getClassInfo(i, &info) != kResultOk) {
+            continue;
+        }
+        if (std::strcmp(info.category, kVstAudioEffectClass) != 0) {
+            continue;
+        }
+        auto& entry = out[found];
+        std::memset(&entry, 0, sizeof(entry));
+        cid_to_hex(info.cid, entry.cid);
+        std::snprintf(entry.name, sizeof(entry.name), "%s", info.name);
+        // Sub-categories are only in PClassInfo2, and they are the only place a
+        // factory says whether a class is an instrument or an effect.
+        PClassInfo2 info2 {};
+        if (factory2 && factory2->getClassInfo2(i, &info2) == kResultOk) {
+            std::snprintf(entry.vendor, sizeof(entry.vendor), "%s", info2.vendor);
+            std::snprintf(entry.subcategories, sizeof(entry.subcategories), "%s",
+                          info2.subCategories);
+            if (info2.name[0] != '\0') {
+                std::snprintf(entry.name, sizeof(entry.name), "%s", info2.name);
+            }
+        }
+        ++found;
+    }
+    release_if(factory2);
+    return found;
+}
+
+FloatVst3Handle* float_vst3_create_class(const char* bundle_path, const char* class_id,
+                                         double sample_rate, int32_t max_block,
+                                         uint32_t* restart_flags, char* error, size_t error_len) {
     auto handle = new FloatVst3Handle();
     handle->restart_flags = reinterpret_cast<std::atomic<uint32_t>*>(restart_flags);
     std::string message;
-    if (!handle->module.load(bundle_path, message) || !create_component(*handle, message) ||
+    if (!handle->module.load(bundle_path, message) ||
+        !create_component(*handle, class_id, message) ||
         !initialize(*handle, sample_rate, max_block, message)) {
         set_error(error, error_len, message);
         delete handle;
@@ -570,6 +664,16 @@ FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, 
     }
     set_error(error, error_len, "");
     return handle;
+}
+
+FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
+                                   uint32_t* restart_flags, char* error, size_t error_len) {
+    return float_vst3_create_class(bundle_path, nullptr, sample_rate, max_block, restart_flags,
+                                   error, error_len);
+}
+
+int32_t float_vst3_audio_input_bus_count(FloatVst3Handle* handle) {
+    return handle ? handle->audio_input_buses : 0;
 }
 
 void float_vst3_destroy(FloatVst3Handle* handle) {
@@ -773,9 +877,9 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     data.processMode = kRealtime;
     data.symbolicSampleSize = kSample32;
     data.numSamples = frames;
-    data.numInputs = 1;
+    data.numInputs = handle->audio_input_buses > 0 ? 1 : 0;
     data.numOutputs = 1;
-    data.inputs = &handle->input_bus;
+    data.inputs = handle->audio_input_buses > 0 ? &handle->input_bus : nullptr;
     data.outputs = &handle->output_bus;
     data.inputParameterChanges = &handle->input_params;
     data.outputParameterChanges = &handle->output_params;
