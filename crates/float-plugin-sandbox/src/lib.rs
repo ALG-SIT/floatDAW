@@ -4170,6 +4170,32 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn bus_transport_rejects_width_mismatch_against_ready_descriptor() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let input = [0.25_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let mut output = [1.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let mut right = [1.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let accepted = chain.process_buses_rt(
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
+            &[SandboxInputBus {
+                index: 0,
+                channels: 1,
+                left: Some(&input),
+                right: None,
+            }],
+            &mut [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output,
+                right: &mut right,
+            }],
+        );
+        assert!(!accepted);
+        assert_eq!(output[0], 0.0);
+        assert_eq!(right[0], 0.0);
+    }
+
+    #[test]
     fn disconnected_sidechain_clears_previous_transport_samples() {
         let mut chain = SandboxGainChain::local_fallback(0);
         chain.bus_inputs.push(SandboxBusDescriptor {
