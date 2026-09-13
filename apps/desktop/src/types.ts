@@ -190,12 +190,37 @@ export interface MasterSpectrumView {
 }
 
 
+export interface PluginBusPort {
+  instance: string;
+  bus: number;
+}
+
 export interface SendRoute {
   source: string;
   destination: string;
   gain: number;
   enabled: boolean;
   pre_fader: boolean;
+  source_output?: PluginBusPort | null;
+  destination_input?: PluginBusPort | null;
+}
+
+export interface PluginBusInfo {
+  index: number;
+  name: string;
+  channels: number;
+  active: boolean;
+  main: boolean;
+  sidechain: boolean;
+}
+
+export interface PluginBusLayout {
+  instance_id: string;
+  track_id: string;
+  plugin_name: string;
+  inputs: PluginBusInfo[];
+  outputs: PluginBusInfo[];
+  latency_samples: number;
 }
 
 
@@ -740,6 +765,8 @@ export type Command =
         gain: number;
         enabled: boolean;
         pre_fader: boolean;
+        source_output?: PluginBusPort | null;
+        destination_input?: PluginBusPort | null;
       };
     }
   | {

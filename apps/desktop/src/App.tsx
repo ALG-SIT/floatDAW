@@ -31,6 +31,7 @@ import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
+import { TrackSends } from "./components/TrackSends";
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { resolveLanguage, useI18n } from "./i18n";
@@ -93,6 +94,9 @@ import type {
   MasterSpectrumView,
   LoopEntry,
   PluginCatalogEntry,
+  PluginBusLayout,
+  PluginBusPort,
+  SendRoute,
 } from "./types";
 import { formatMusicalTick } from "./renderer";
 
@@ -1036,6 +1040,9 @@ export default function App() {
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
+  const [pluginBusLayouts, setPluginBusLayouts] = useState<PluginBusLayout[]>([]);
+  const [layoutsLoading, setLayoutsLoading] = useState(false);
+  const [layoutsError, setLayoutsError] = useState<string | null>(null);
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
   const [snapMode, setSnapMode] = useState<SnapMode>("off");
@@ -1413,6 +1420,61 @@ export default function App() {
     };
     void fetchMcpUrl();
   }, []);
+
+  const refreshPluginBusLayouts = useCallback(async () => {
+    if (!ui.project) {
+      setPluginBusLayouts([]);
+      return;
+    }
+    setLayoutsLoading(true);
+    setLayoutsError(null);
+    try {
+      const layouts = await invoke<PluginBusLayout[]>("get_plugin_bus_layouts");
+      setPluginBusLayouts(Array.isArray(layouts) ? layouts : []);
+      setLayoutsError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPluginBusLayouts([]);
+      setLayoutsError(msg);
+    } finally {
+      setLayoutsLoading(false);
+    }
+  }, [ui.project]);
+
+  useEffect(() => {
+    let active = true;
+    const currentRev = ui.project?.revision;
+    if (!ui.project) {
+      setPluginBusLayouts([]);
+      return;
+    }
+
+    setLayoutsLoading(true);
+    setLayoutsError(null);
+    invoke<PluginBusLayout[]>("get_plugin_bus_layouts")
+      .then((layouts) => {
+        if (!active) return;
+        if (ui.project?.revision === currentRev) {
+          setPluginBusLayouts(Array.isArray(layouts) ? layouts : []);
+          setLayoutsError(null);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setPluginBusLayouts([]);
+        setLayoutsError(msg);
+      })
+      .finally(() => {
+        if (active) {
+          setLayoutsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [ui.project?.revision]);
 
   useEffect(() => {
     registerAutomationSource(() => ({
@@ -2335,7 +2397,15 @@ export default function App() {
     }));
   };
 
-  const commitSendGain = (source: string, destination: string, gain: number, enabled: boolean, pre_fader: boolean) => {
+  const commitSendGain = (
+    source: string,
+    destination: string,
+    gain: number,
+    enabled: boolean,
+    pre_fader: boolean,
+    source_output?: PluginBusPort | null,
+    destination_input?: PluginBusPort | null,
+  ) => {
     setSendsDraft(current => {
       const next = { ...current };
       delete next[`${source}:${destination}`];
@@ -2351,8 +2421,10 @@ export default function App() {
           gain,
           enabled,
           pre_fader,
-        }
-      }]
+          source_output: source_output ?? null,
+          destination_input: destination_input ?? null,
+        },
+      }],
     });
   };
 
@@ -2361,6 +2433,100 @@ export default function App() {
       const next = { ...current };
       delete next[`${source}:${destination}`];
       return next;
+    });
+  };
+
+  const toggleSendPreFader = (send: SendRoute) => {
+    void applyBatch({
+      label: "Toggle send pre-fader",
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: send.enabled,
+          pre_fader: !send.pre_fader,
+          source_output: send.source_output ?? null,
+          destination_input: send.destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const toggleSendEnabled = (send: SendRoute) => {
+    void applyBatch({
+      label: "Toggle send enable",
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: !send.enabled,
+          pre_fader: send.pre_fader,
+          source_output: send.source_output ?? null,
+          destination_input: send.destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const removeSendRoute = (send: SendRoute) => {
+    void applyBatch({
+      label: "Remove send",
+      commands: [{
+        kind: "remove_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+        },
+      }],
+    });
+  };
+
+  const addSendRoute = (
+    source: string,
+    destination: string,
+    destination_input?: PluginBusPort | null,
+    source_output?: PluginBusPort | null,
+  ) => {
+    void applyBatch({
+      label: "Add send",
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source,
+          destination,
+          gain: 0,
+          enabled: true,
+          pre_fader: false,
+          source_output: source_output ?? null,
+          destination_input: destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const updateSendRoute = (
+    send: SendRoute,
+    newSourceOutput?: PluginBusPort | null,
+    newDestinationInput?: PluginBusPort | null,
+  ) => {
+    void applyBatch({
+      label: "Update send route",
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: send.enabled,
+          pre_fader: send.pre_fader,
+          source_output: newSourceOutput !== undefined ? newSourceOutput : (send.source_output ?? null),
+          destination_input: newDestinationInput !== undefined ? newDestinationInput : (send.destination_input ?? null),
+        },
+      }],
     });
   };
 
@@ -3247,130 +3413,25 @@ export default function App() {
               </div>
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name))}>S</button></div>
               {track.kind !== "master" && (
-                <div className="mixer-sends">
-                  <span className="sends-title">{t("track.sends")}</span>
-                  <div className="sends-list">
-                    {(ui.project?.sends || []).filter(s => s.source === track.track_id).map(send => {
-                      const destTrack = tracks.find(t => t.track_id === send.destination);
-                      const key = `${send.source}:${send.destination}`;
-                      const gainValue = sendsDraft[key] ?? send.gain;
-                      return (
-                        <div key={send.destination} className="mixer-send-item">
-                          <span className="send-dest-name">{destTrack?.name ?? send.destination}</span>
-                          <div className="send-controls">
-                            <Knob
-                              value={gainValue}
-                              min={-60}
-                              max={6}
-                              defaultValue={0}
-                              label="Gain"
-                              onChange={gain => previewSendGain(track.track_id, send.destination, gain)}
-                              onCommit={value => commitSendGain(track.track_id, send.destination, value, send.enabled, send.pre_fader)}
-                              onCancel={() => cancelSendGain(track.track_id, send.destination)}
-                            />
-                            <button
-                              className={`send-pre-toggle ${send.pre_fader ? "active" : ""}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Toggle send pre-fader",
-                                  commands: [{
-                                    kind: "upsert_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination,
-                                      gain: send.gain,
-                                      enabled: send.enabled,
-                                      pre_fader: !send.pre_fader
-                                    }
-                                  }]
-                                });
-                              }}
-                              title={t("track.prePost")}
-                            >
-                              {send.pre_fader ? "PRE" : "POST"}
-                            </button>
-                            <button
-                              className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Toggle send enable",
-                                  commands: [{
-                                    kind: "upsert_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination,
-                                      gain: send.gain,
-                                      enabled: !send.enabled,
-                                      pre_fader: send.pre_fader
-                                    }
-                                  }]
-                                });
-                              }}
-                            >
-                              {send.enabled ? "On" : "Off"}
-                            </button>
-                            <button
-                              className="send-remove-btn" aria-label={t("track.removeSend")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Remove send",
-                                  commands: [{
-                                    kind: "remove_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination
-                                    }
-                                  }]
-                                });
-                              }}
-                              title={t("track.removeSend")}
-                            >
-                              <Icon name="close" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="add-send-wrapper">
-                    <select
-                      className="add-send-select"
-                      onClick={e => e.stopPropagation()}
-                      onChange={e => {
-                        e.stopPropagation();
-                        const dest = e.target.value;
-                        if (dest) {
-                          void applyBatch({
-                            label: "Add send",
-                            commands: [{
-                              kind: "upsert_send",
-                              payload: {
-                                source: track.track_id,
-                                destination: dest,
-                                gain: 0,
-                                enabled: true,
-                                pre_fader: false
-                              }
-                            }]
-                          });
-                          e.target.value = "";
-                        }
-                      }}
-                    >
-                      <option value="">{t("track.addSend")}</option>
-                      {tracks
-                        .filter(t => t.kind === "bus" && t.track_id !== track.track_id)
-                        .map(t => (
-                          <option key={t.track_id} value={t.track_id}>
-                            {t.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                </div>
+                <TrackSends
+                  track={track}
+                  tracks={tracks}
+                  sends={ui.project?.sends || []}
+                  sendsDraft={sendsDraft}
+                  layouts={pluginBusLayouts}
+                  layoutsLoading={layoutsLoading}
+                  layoutsError={layoutsError}
+                  onRefreshLayouts={refreshPluginBusLayouts}
+                  variant="mixer"
+                  onPreviewGain={previewSendGain}
+                  onCommitGain={commitSendGain}
+                  onCancelGain={cancelSendGain}
+                  onTogglePreFader={toggleSendPreFader}
+                  onToggleEnabled={toggleSendEnabled}
+                  onRemoveSend={removeSendRoute}
+                  onAddSend={addSendRoute}
+                  onUpdateSendRoute={updateSendRoute}
+                />
               )}
             </article>)}
           </div>}
@@ -3451,117 +3512,25 @@ export default function App() {
                 })}
               </div>
               {selectedTrack.kind !== "master" && (
-                <div className="device-sends-panel">
-                  <h3>{t("track.sends")}</h3>
-                  <div className="device-sends-list">
-                    {(ui.project?.sends || []).filter(s => s.source === selectedTrack.track_id).map(send => {
-                      const destTrack = tracks.find(t => t.track_id === send.destination);
-                      const key = `${send.source}:${send.destination}`;
-                      const gainValue = sendsDraft[key] ?? send.gain;
-                      return (
-                        <div key={send.destination} className="device-send-item">
-                          <span className="send-dest-name">{destTrack?.name ?? send.destination}</span>
-                          <div className="send-controls">
-                            <Knob
-                              value={gainValue}
-                              min={-60}
-                              max={6}
-                              defaultValue={0}
-                              label="Gain"
-                              onChange={gain => previewSendGain(selectedTrack.track_id, send.destination, gain)}
-                              onCommit={value => commitSendGain(selectedTrack.track_id, send.destination, value, send.enabled, send.pre_fader)}
-                              onCancel={() => cancelSendGain(selectedTrack.track_id, send.destination)}
-                            />
-                            <button
-                              className={`send-pre-toggle ${send.pre_fader ? "active" : ""}`}
-                              onClick={() => void applyBatch({
-                                label: "Toggle send pre-fader",
-                                commands: [{
-                                  kind: "upsert_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination,
-                                    gain: send.gain,
-                                    enabled: send.enabled,
-                                    pre_fader: !send.pre_fader
-                                  }
-                                }]
-                              })}
-                            >
-                              {send.pre_fader ? "PRE" : "POST"}
-                            </button>
-                            <button
-                              className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
-                              onClick={() => void applyBatch({
-                                label: "Toggle send enable",
-                                commands: [{
-                                  kind: "upsert_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination,
-                                    gain: send.gain,
-                                    enabled: !send.enabled,
-                                    pre_fader: send.pre_fader
-                                  }
-                                }]
-                              })}
-                            >
-                              {send.enabled ? "On" : "Off"}
-                            </button>
-                            <button
-                              className="send-remove-btn"
-                              onClick={() => void applyBatch({
-                                label: "Remove send",
-                                commands: [{
-                                  kind: "remove_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination
-                                  }
-                                }]
-                              })}
-                            >
-                              <Icon name="close" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="device-add-send-wrapper">
-                    <select
-                      className="add-send-select"
-                      onChange={e => {
-                        const dest = e.target.value;
-                        if (dest) {
-                          void applyBatch({
-                            label: "Add send",
-                            commands: [{
-                              kind: "upsert_send",
-                              payload: {
-                                source: selectedTrack.track_id,
-                                destination: dest,
-                                gain: 0,
-                                enabled: true,
-                                pre_fader: false
-                              }
-                            }]
-                          });
-                          e.target.value = "";
-                        }
-                      }}
-                    >
-                      <option value="">{t("track.addSend")}</option>
-                      {tracks
-                        .filter(t => t.kind === "bus" && t.track_id !== selectedTrack.track_id)
-                        .map(t => (
-                          <option key={t.track_id} value={t.track_id}>
-                            {t.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                </div>
+                <TrackSends
+                  track={selectedTrack}
+                  tracks={tracks}
+                  sends={ui.project?.sends || []}
+                  sendsDraft={sendsDraft}
+                  layouts={pluginBusLayouts}
+                  layoutsLoading={layoutsLoading}
+                  layoutsError={layoutsError}
+                  onRefreshLayouts={refreshPluginBusLayouts}
+                  variant="device"
+                  onPreviewGain={previewSendGain}
+                  onCommitGain={commitSendGain}
+                  onCancelGain={cancelSendGain}
+                  onTogglePreFader={toggleSendPreFader}
+                  onToggleEnabled={toggleSendEnabled}
+                  onRemoveSend={removeSendRoute}
+                  onAddSend={addSendRoute}
+                  onUpdateSendRoute={updateSendRoute}
+                />
               )}
             </div>
           ))}
