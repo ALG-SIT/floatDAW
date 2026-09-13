@@ -19,6 +19,8 @@ mod facade;
 pub mod headless;
 /// Launch argument parsing.
 pub mod launch;
+/// Projectless plug-in catalog and discovery lifecycle.
+pub mod plugin_catalog;
 mod plugin_editors;
 mod runtime;
 /// Secure storage for credentials and API keys.
@@ -530,7 +532,8 @@ pub fn run() {
     let launch_document = Arc::new(LaunchDocument::default());
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Arc::clone(&launch_document));
+        .manage(Arc::clone(&launch_document))
+        .manage(crate::plugin_catalog::PluginCatalogManager::default());
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
     // automation endpoint exists in shipped binaries.
@@ -798,6 +801,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::close_plugin_editor,
         commands::get_plugin_editor_state,
         commands::set_plugin_editor_parameter,
+        commands::get_plugin_catalog,
+        commands::start_plugin_scan,
+        commands::get_plugin_scan_status,
+        commands::set_plugin_preferences,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
@@ -883,6 +890,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::close_plugin_editor,
         commands::get_plugin_editor_state,
         commands::set_plugin_editor_parameter,
+        commands::get_plugin_catalog,
+        commands::start_plugin_scan,
+        commands::get_plugin_scan_status,
+        commands::set_plugin_preferences,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,

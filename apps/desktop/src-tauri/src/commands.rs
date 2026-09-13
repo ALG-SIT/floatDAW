@@ -913,6 +913,47 @@ pub async fn set_app_settings(
     crate::settings::save_settings(&path, &settings)
 }
 
+/// Returns the app-level plug-in catalog and scan status without a project runtime.
+#[tauri::command]
+pub async fn get_plugin_catalog(
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginCatalogSnapshot, String> {
+    Ok(state.snapshot())
+}
+
+/// Starts an isolated, non-RT plug-in discovery pass using saved app preferences.
+#[tauri::command]
+pub async fn start_plugin_scan(
+    app: tauri::AppHandle,
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
+    let settings =
+        crate::settings::load_settings(&crate::config_dir_for_app(&app)?.join("settings.json"))?;
+    state.start_scan(&settings.plugins)?;
+    Ok(state.snapshot().status)
+}
+
+/// Returns only the current plug-in scan status.
+#[tauri::command]
+pub async fn get_plugin_scan_status(
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
+    Ok(state.snapshot().status)
+}
+
+/// Persists projectless plug-in paths and disabled identifiers in app settings.
+#[tauri::command]
+pub async fn set_plugin_preferences(
+    app: tauri::AppHandle,
+    preferences: crate::settings::PluginSettings,
+) -> Result<(), String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&settings_path)?;
+    settings.plugins = preferences;
+    crate::settings::save_settings(&settings_path, &settings)
+}
+
 #[tauri::command]
 pub async fn list_loop_library(
     app: tauri::AppHandle,

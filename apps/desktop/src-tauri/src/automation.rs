@@ -121,6 +121,7 @@ pub struct AutomationContext {
     mirror_sink: Option<Arc<dyn DynEventSink>>,
     ai_provider: Arc<dyn crate::ai_provider::AiProvider>,
     ai_registry: crate::ai_provider::AiRequestRegistry,
+    catalog: crate::plugin_catalog::PluginCatalogManager,
 }
 
 impl AutomationContext {
@@ -229,6 +230,10 @@ pub const METHODS: &[&str] = &[
     "close_plugin_editor",
     "get_plugin_editor_state",
     "set_plugin_editor_parameter",
+    "get_plugin_catalog",
+    "start_plugin_scan",
+    "get_plugin_scan_status",
+    "set_plugin_preferences",
     "choose_startup_project",
     "get_recent_projects",
     "remove_recent_project",
@@ -348,7 +353,9 @@ fn method_params() -> Value {
         "open_plugin_editor":["instance_id"], "close_plugin_editor":["instance_id"],
         "create_startup_from_template":["template_id","path?"],
         "create_project_from_template":["template_id","path"],
-        "save_project_template":["name","description"]
+        "save_project_template":["name","description"],
+        "get_plugin_catalog":[], "start_plugin_scan":[],
+        "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     })
 }
 
@@ -411,6 +418,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             &param::<String>(params, "name")?,
             &param_opt::<String>(params, "description")?.unwrap_or_default(),
         )?),
+        "get_plugin_catalog" => ok(ctx.catalog.snapshot()),
+        "get_plugin_scan_status" => ok(ctx.catalog.snapshot().status),
+        "start_plugin_scan" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ctx.catalog.start_scan(&settings.plugins)?;
+            ok(ctx.catalog.snapshot().status)
+        }
+        "set_plugin_preferences" => {
+            let preferences: crate::settings::PluginSettings = param(params, "preferences")?;
+            let settings_path = ctx.settings_path();
+            let mut settings = crate::settings::load_settings(&settings_path)?;
+            settings.plugins = preferences;
+            crate::settings::save_settings(&settings_path, &settings)?;
+            ok(Value::Null)
+        }
         "get_recent_projects" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             ok(settings
@@ -982,6 +1004,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
         });
         let http = match config.http_port {
             Some(port) => Some(AutomationHttpServer::start(
@@ -1055,6 +1078,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
         });
         let http = AutomationHttpServer::start(
             Arc::clone(&ctx),

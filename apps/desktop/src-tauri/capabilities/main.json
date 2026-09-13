@@ -87,6 +87,10 @@
     "allow-open-plugin-editor",
     "allow-close-plugin-editor",
     "allow-get-plugin-editor-state",
-    "allow-set-plugin-editor-parameter"
+    "allow-set-plugin-editor-parameter",
+    "allow-get-plugin-catalog",
+    "allow-start-plugin-scan",
+    "allow-get-plugin-scan-status",
+    "allow-set-plugin-preferences"
   ]
 }

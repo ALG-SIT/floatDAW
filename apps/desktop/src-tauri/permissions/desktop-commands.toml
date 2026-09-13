@@ -404,3 +404,23 @@ commands.allow = ["get_plugin_editor_state"]
 identifier = "allow-set-plugin-editor-parameter"
 description = "Allow set_plugin_editor_parameter within its validated instance scope."
 commands.allow = ["set_plugin_editor_parameter"]
+
+[[permission]]
+identifier = "allow-get-plugin-catalog"
+description = "Allows the trusted main window to read the projectless plugin catalog."
+commands.allow = ["get_plugin_catalog"]
+
+[[permission]]
+identifier = "allow-start-plugin-scan"
+description = "Allows the trusted main window to start a background plugin scan."
+commands.allow = ["start_plugin_scan"]
+
+[[permission]]
+identifier = "allow-get-plugin-scan-status"
+description = "Allows the trusted main window to read plugin scan progress."
+commands.allow = ["get_plugin_scan_status"]
+
+[[permission]]
+identifier = "allow-set-plugin-preferences"
+description = "Allows the trusted main window to persist projectless plugin preferences."
+commands.allow = ["set_plugin_preferences"]
