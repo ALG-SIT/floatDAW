@@ -609,6 +609,22 @@ impl Vst3EditorHost {
         ffi::set_controller_state(self.owner.raw, state)
     }
 
+    /// Captures component state on the child control thread.
+    ///
+    /// VST3 specifies `IComponent::getState` as a UI/control-thread operation;
+    /// callers must quiesce the processing worker before invoking this method.
+    pub fn component_state(&self) -> Result<Vec<u8>, Vst3Error> {
+        ffi::get_state(self.owner.raw)
+    }
+
+    /// Restores component state on the child control thread.
+    ///
+    /// VST3 specifies `IComponent::setState` as a UI/control-thread operation;
+    /// callers must quiesce the processing worker before invoking this method.
+    pub fn set_component_state(&self, state: &[u8]) -> Result<(), Vst3Error> {
+        ffi::set_component_state(self.owner.raw, state)
+    }
+
     /// Restarts processing and refreshes latency on the designated control thread.
     pub fn restart_component(&self) -> Result<(), Vst3Error> {
         // SAFETY: the owner keeps the native handle alive; callers must invoke this
