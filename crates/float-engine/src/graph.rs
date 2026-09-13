@@ -34,6 +34,9 @@ pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
 /// v3 §5 graph compilation failure.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum GraphCompileError {
+    /// Plugin bus endpoints are persisted but not yet consumed by the graph compiler.
+    #[error("plugin bus routing is not supported by this graph compiler")]
+    UnsupportedPluginBusRouting,
     /// An audio clip referenced a buffer not loaded by the media Service.
     #[error("media {0:?} is not loaded for playback")]
     MissingMedia(MediaId),
@@ -238,6 +241,14 @@ impl GraphCompiler {
         generation: u64,
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
+        if project
+            .mixer()
+            .sends()
+            .iter()
+            .any(|send| send.source_output.is_some() || send.destination_input.is_some())
+        {
+            return Err(GraphCompileError::UnsupportedPluginBusRouting);
+        }
         let any_solo = project.tracks().iter().any(|track| {
             matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
         });

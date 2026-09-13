@@ -12,8 +12,8 @@ use float_core::{
     CommandKind, CommandPolicy, CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve,
     InsertEffect, InstanceId, LoadPluginPreset, MediaAsset, MediaId, MediaStorageMode,
     MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PermissionLevel,
-    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam, SetLoopRegion,
+    PluginBackendKind, PluginBusPort, PluginId, Project, ProjectId, ProjectMeta, SampleTime,
+    SendRoute, SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam, SetLoopRegion,
     SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
     TrackParam,
 };
@@ -232,6 +232,51 @@ fn builtin_effect(id: u128, plugin_id: &str, parameters: &[(&str, f64)]) -> Effe
 }
 
 #[test]
+fn graph_compiler_fails_closed_for_persisted_plugin_bus_ports() {
+    let source_id = track_id(70_001);
+    let bus_id = track_id(70_002);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(70_003));
+    let source = Track::from_parts(
+        source_id,
+        TrackKind::Audio,
+        "source",
+        Vec::new(),
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.eq".to_owned(),
+            },
+            "slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project_with_mixer(
+        vec![source, Track::new(bus_id, TrackKind::Bus, "bus")],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: Some(PluginBusPort { instance, bus: 1 }),
+                destination_input: None,
+            }],
+        ),
+        &[],
+    );
+    let error = match GraphCompiler::new().compile(&project, &HashMap::new(), 1) {
+        Ok(_) => panic!("plugin bus routing unexpectedly compiled"),
+        Err(error) => error,
+    };
+    assert_eq!(error, GraphCompileError::UnsupportedPluginBusRouting);
+}
+
+#[test]
 fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_return() {
     let media = media_id(61_001);
     let mut impulse = vec![0.0_f32; 96];
@@ -263,6 +308,8 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],
@@ -319,6 +366,8 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],
@@ -371,6 +420,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
                 },
                 SendRoute {
                     source: bus_a_id,
@@ -378,6 +429,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
                 },
             ],
         ),
@@ -402,6 +455,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader,
+                    source_output: None,
+                    destination_input: None,
                 }],
             ),
             &[media],
@@ -435,6 +490,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: true,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],

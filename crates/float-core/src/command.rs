@@ -1555,6 +1555,8 @@ pub enum DiffValue {
     MidiEvents(Vec<MidiEvent>),
     /// Full effect instance state.
     Effect(EffectInstance),
+    /// One mixer send route, including optional plugin bus endpoints.
+    SendRoute(SendRoute),
     /// One effect parameter value.
     EffectParam(f64),
     /// Full creative-intent state.
@@ -1919,6 +1921,9 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .position(|track| track.id() == command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
             project.tracks_mut().remove(index);
+            project.mixer_mut().sends_mut().retain(|route| {
+                route.source != command.track && route.destination != command.track
+            });
             if project.mixer().master_track() == Some(command.track) {
                 project.mixer_mut().set_master_track(None);
             }
@@ -2969,6 +2974,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::ReplacePluginChain(command) => {
             require_track(project, command.track)?;
+            ensure_replaced_chain_ports_are_valid(project, command)?;
         }
         Command::AddAutomationPoint(command) => match parse_automation_target(&command.target)? {
             ParsedAutomationTarget::Plugin { instance, .. } => {
@@ -3114,6 +3120,35 @@ fn ensure_track_plugin_port(
     } else {
         Err(CommandError::EffectNotFound(port.instance))
     }
+}
+
+fn ensure_replaced_chain_ports_are_valid(
+    project: &Project,
+    command: &ReplacePluginChain,
+) -> Result<(), CommandError> {
+    let retained_instances: Vec<_> = command
+        .plugin_ids
+        .iter()
+        .enumerate()
+        .map(|(index, _)| derived_instance_id(command.track, index))
+        .collect();
+    for route in project.mixer().sends() {
+        let port = if route.source == command.track {
+            route.source_output.as_ref()
+        } else if route.destination == command.track {
+            route.destination_input.as_ref()
+        } else {
+            None
+        };
+        if let Some(port) = port
+            && !retained_instances.contains(&port.instance)
+        {
+            return Err(CommandError::RoutingViolation(
+                "plugin bus send references an instance removed by chain replacement".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn send_update_creates_cycle(project: &Project, update: &UpsertSend) -> bool {
@@ -3514,6 +3549,40 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .ok()
                 .cloned()
                 .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
+        Command::UpsertSend(command) => {
+            let route = |state: &Project| {
+                state
+                    .mixer()
+                    .sends()
+                    .iter()
+                    .find(|route| {
+                        route.source == command.source && route.destination == command.destination
+                    })
+                    .cloned()
+            };
+            DiffChange {
+                target: DiffTarget::Project,
+                operation: DiffOperation::Set,
+                before: route(project).map(DiffValue::SendRoute),
+                after: route(&after).map(DiffValue::SendRoute),
+                quantize_error_samples: None,
+            }
+        }
+        Command::RemoveSend(command) => DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Delete,
+            before: project
+                .mixer()
+                .sends()
+                .iter()
+                .find(|route| {
+                    route.source == command.source && route.destination == command.destination
+                })
+                .cloned()
+                .map(DiffValue::SendRoute),
+            after: None,
             quantize_error_samples: None,
         },
         Command::SetCreativeIntent(command) => DiffChange {
