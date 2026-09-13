@@ -4775,3 +4775,44 @@ fn midi_note_rendering_is_bit_exact_with_legacy_formula_across_all_keys_and_samp
         }
     }
 }
+
+#[test]
+fn app_disabled_plugin_is_bypassed_before_instantiation_without_changing_project_state() {
+    let media = media_id(71_001);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(71_002));
+    let track = Track::from_parts(
+        track_id(71_001),
+        TrackKind::Audio,
+        "Excluded plugin",
+        vec![audio_clip(71_001, media, 0, 0, 16)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "this-plugin-must-never-load".into(),
+            },
+            "excluded",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let original = project.clone();
+    let source = [0.25_f32; 16];
+    let directory = tempfile::tempdir().unwrap();
+    let service = EngineService::new_with_plugin_exclusions(
+        CommandBus::new(project),
+        media_map(&[(media, 1, &source)]),
+        256,
+        directory.path(),
+        vec!["vst3:this-plugin-must-never-load".into()],
+    )
+    .unwrap();
+    let offline = service.render_current(0, 16).unwrap();
+    assert_samples_bit_exact(&offline.samples, &stereo(&source));
+    assert_eq!(offline.warnings.len(), 1);
+    assert_eq!(offline.warnings[0].code, "plugin_unavailable");
+    assert_eq!(service.snapshot().project(), &original);
+    service.shutdown().unwrap();
+}

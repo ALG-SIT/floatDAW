@@ -109,6 +109,7 @@ pub struct PluginHealthSnapshot {
 pub struct GraphCompiler {
     project_dir: Option<PathBuf>,
     disabled_backends: DisabledPluginBackends,
+    disabled_plugins: std::collections::HashSet<String>,
 }
 
 /// Environment variable listing plug-in backends to treat as unavailable
@@ -192,6 +193,7 @@ impl GraphCompiler {
         Self {
             project_dir: None,
             disabled_backends: DisabledPluginBackends::from_env(),
+            disabled_plugins: Default::default(),
         }
     }
 
@@ -200,6 +202,7 @@ impl GraphCompiler {
         Self {
             project_dir: Some(project_dir.into()),
             disabled_backends: DisabledPluginBackends::from_env(),
+            disabled_plugins: Default::default(),
         }
     }
 
@@ -212,6 +215,12 @@ impl GraphCompiler {
     /// The backend bypass set in effect.
     pub const fn disabled_backends(&self) -> DisabledPluginBackends {
         self.disabled_backends
+    }
+
+    /// Sets app-level exclusions before any foreign code is instantiated.
+    pub fn with_disabled_plugins(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.disabled_plugins = ids.into_iter().collect();
+        self
     }
 
     /// Resolves every clip placement and embeds media `Arc` references into the graph.
@@ -304,7 +313,17 @@ impl GraphCompiler {
                 } else {
                     None
                 };
-                if self.disabled_backends.contains(effect.plugin_id().backend) {
+                let backend_key = match effect.plugin_id().backend {
+                    float_core::PluginBackendKind::BuiltIn => "builtin",
+                    float_core::PluginBackendKind::Clap => "clap",
+                    float_core::PluginBackendKind::Vst3 => "vst3",
+                    float_core::PluginBackendKind::Au => "au",
+                };
+                if self.disabled_backends.contains(effect.plugin_id().backend)
+                    || self
+                        .disabled_plugins
+                        .contains(&format!("{backend_key}:{}", effect.plugin_id().id))
+                {
                     // Degrade exactly like a missing SDK/bundle: bypass and surface health.
                     warnings.push(GraphCompileWarning {
                         code: "plugin_unavailable",

@@ -309,8 +309,20 @@ impl EngineService {
         event_capacity: usize,
         project_dir: impl Into<PathBuf>,
     ) -> Result<Self, EngineServiceError> {
+        Self::new_with_plugin_exclusions(bus, media, event_capacity, project_dir, Vec::new())
+    }
+
+    /// Constructs a project runtime without loading app-disabled plugin identifiers.
+    pub fn new_with_plugin_exclusions(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        project_dir: impl Into<PathBuf>,
+        disabled_plugins: Vec<String>,
+    ) -> Result<Self, EngineServiceError> {
         let project_dir = project_dir.into();
-        let compiler = GraphCompiler::with_project_dir(project_dir.clone());
+        let compiler = GraphCompiler::with_project_dir(project_dir.clone())
+            .with_disabled_plugins(disabled_plugins);
         let initial = compiler.compile(bus.project(), &media, 0)?;
         let peaks = media
             .iter()

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use float_tools::{
-    DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi, open_project_service_from_plan,
-    plan_project_open,
+    DraftStore, HttpAuthRegistry, ProjectOpenPlan, ToolApi,
+    open_project_service_with_plugin_exclusions, plan_project_open,
 };
 
 use crate::facade::{BackendStatusView, DesktopFacade};
@@ -144,17 +144,21 @@ pub fn boot_runtime<P: StartupPrompter>(
         } else {
             approve_load_plan(prompter, project_dir)?
         };
-        let (service, rt, decision) =
-            open_project_service_from_plan(project_dir, &options.app_version, plan)?;
+        let settings_path = options.config_dir.join("settings.json");
+        let settings = crate::settings::load_settings(&settings_path)
+            .unwrap_or_else(|_| crate::settings::AppSettings::default());
+        let (service, rt, decision) = open_project_service_with_plugin_exclusions(
+            project_dir,
+            &options.app_version,
+            plan,
+            settings.plugins.disabled.clone(),
+        )?;
         let opened_revision = service.snapshot()?.revision().get();
         let initial_saved_revision = match decision {
             float_tools::ProjectOpenDecision::Created
             | float_tools::ProjectOpenDecision::LoadedCurrent => Some(opened_revision),
             float_tools::ProjectOpenDecision::LoadedBackup => None,
         };
-        let settings_path = options.config_dir.join("settings.json");
-        let settings = crate::settings::load_settings(&settings_path)
-            .unwrap_or_else(|_| crate::settings::AppSettings::default());
 
         let project_sr = service.snapshot()?.project().meta().sample_rate();
         let sample_rate = settings.audio.sample_rate.unwrap_or(project_sr);
