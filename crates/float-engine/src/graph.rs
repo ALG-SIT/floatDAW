@@ -72,10 +72,10 @@ pub struct PluginBusRoutePlan {
     pub source: TrackId,
     /// Destination track and input endpoint.
     pub destination: TrackId,
-    /// Validated source output endpoint.
-    pub source_output: PluginBusPort,
-    /// Validated destination input endpoint.
-    pub destination_input: PluginBusPort,
+    /// Optional source output endpoint. `None` means the track's main output.
+    pub source_output: Option<PluginBusPort>,
+    /// Optional destination input endpoint. `None` means the track's main input.
+    pub destination_input: Option<PluginBusPort>,
     /// Explicit channel conversion required by this route.
     pub channel_mode: PluginBusChannelMode,
     /// Combined source and destination plugin latency for PDC planning.
@@ -206,16 +206,9 @@ pub fn plan_plugin_bus_routes(
 ) -> Result<Vec<PluginBusRoutePlan>, GraphCompileError> {
     let mut plans = Vec::new();
     for route in project.mixer().sends() {
-        let (Some(source_output), Some(destination_input)) =
-            (&route.source_output, &route.destination_input)
-        else {
-            if route.source_output.is_some() || route.destination_input.is_some() {
-                return Err(GraphCompileError::InvalidPluginBusRoute(
-                    "source and destination plugin bus endpoints must be specified together",
-                ));
-            }
+        if route.source_output.is_none() && route.destination_input.is_none() {
             continue;
-        };
+        }
         if route.source == route.destination {
             return Err(GraphCompileError::InvalidPluginBusRoute(
                 "plugin bus route cannot target its source track",
@@ -233,51 +226,90 @@ pub fn plan_plugin_bus_routes(
                 .ok_or(GraphCompileError::InvalidPluginBusRoute(
                     "destination track is missing",
                 ))?;
-        let source_desc = descriptors.get(&source_output.instance).ok_or(
-            GraphCompileError::InvalidPluginBusRoute("source plugin bus descriptor is missing"),
-        )?;
-        let destination_desc = descriptors.get(&destination_input.instance).ok_or(
-            GraphCompileError::InvalidPluginBusRoute(
-                "destination plugin bus descriptor is missing",
-            ),
-        )?;
-        if !source_track
-            .chain()
-            .iter()
-            .any(|effect| effect.id() == source_output.instance)
-            || !destination_track
+        let source_desc = route
+            .source_output
+            .as_ref()
+            .map(|port| {
+                descriptors
+                    .get(&port.instance)
+                    .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                        "source plugin bus descriptor is missing",
+                    ))
+            })
+            .transpose()?;
+        let destination_desc = route
+            .destination_input
+            .as_ref()
+            .map(|port| {
+                descriptors
+                    .get(&port.instance)
+                    .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                        "destination plugin bus descriptor is missing",
+                    ))
+            })
+            .transpose()?;
+        if let Some(port) = &route.source_output
+            && !source_track
                 .chain()
                 .iter()
-                .any(|effect| effect.id() == destination_input.instance)
+                .any(|effect| effect.id() == port.instance)
         {
             return Err(GraphCompileError::InvalidPluginBusRoute(
-                "plugin bus instance is not on its route track",
+                "source plugin bus instance is not on its route track",
             ));
         }
-        let output = source_desc
-            .outputs
-            .iter()
-            .find(|bus| bus.index == source_output.bus)
-            .ok_or(GraphCompileError::InvalidPluginBusRoute(
-                "source output bus is unavailable",
-            ))?;
-        let input = destination_desc
-            .inputs
-            .iter()
-            .find(|bus| bus.index == destination_input.bus)
-            .ok_or(GraphCompileError::InvalidPluginBusRoute(
-                "destination input bus is unavailable",
-            ))?;
-        let channel_mode = channel_mode_for(output.channels, input.channels)?;
+        if let Some(port) = &route.destination_input
+            && !destination_track
+                .chain()
+                .iter()
+                .any(|effect| effect.id() == port.instance)
+        {
+            return Err(GraphCompileError::InvalidPluginBusRoute(
+                "destination plugin bus instance is not on its route track",
+            ));
+        }
+        let output_channels = route
+            .source_output
+            .as_ref()
+            .map(|port| {
+                source_desc
+                    .expect("source descriptor was resolved")
+                    .outputs
+                    .iter()
+                    .find(|bus| bus.index == port.bus)
+                    .map(|bus| bus.channels)
+                    .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                        "source output bus is unavailable",
+                    ))
+            })
+            .transpose()?
+            .unwrap_or(2);
+        let input_channels = route
+            .destination_input
+            .as_ref()
+            .map(|port| {
+                destination_desc
+                    .expect("destination descriptor was resolved")
+                    .inputs
+                    .iter()
+                    .find(|bus| bus.index == port.bus)
+                    .map(|bus| bus.channels)
+                    .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                        "destination input bus is unavailable",
+                    ))
+            })
+            .transpose()?
+            .unwrap_or(2);
+        let channel_mode = channel_mode_for(output_channels, input_channels)?;
         plans.push(PluginBusRoutePlan {
             source: route.source,
             destination: route.destination,
-            source_output: source_output.clone(),
-            destination_input: destination_input.clone(),
+            source_output: route.source_output.clone(),
+            destination_input: route.destination_input.clone(),
             channel_mode,
             path_latency_samples: source_desc
-                .latency_samples
-                .saturating_add(destination_desc.latency_samples),
+                .map_or(0, |d| d.latency_samples)
+                .saturating_add(destination_desc.map_or(0, |d| d.latency_samples)),
         });
     }
     Ok(plans)
@@ -300,7 +332,7 @@ pub fn plan_bus_path_latency(
         edges: &[(TrackId, TrackId, bool)],
         track_latencies: &HashMap<TrackId, u32>,
         visiting: &mut Vec<TrackId>,
-    ) -> Result<u32, GraphCompileError> {
+    ) -> Result<Option<u32>, GraphCompileError> {
         if visiting.contains(&node) {
             return Err(GraphCompileError::RoutingCycle);
         }
@@ -308,26 +340,33 @@ pub fn plan_bus_path_latency(
         let own = track_latencies.get(&node).copied().unwrap_or(0);
         if node == destination {
             visiting.pop();
-            return Ok(own);
+            return Ok(Some(own));
         }
-        let downstream = edges
+        let mut downstream = None;
+        let mut saw_cycle = false;
+        for (_, child, _) in edges
             .iter()
             .filter(|(parent, _, enabled)| *enabled && *parent == node)
-            .map(|(_, child, _)| {
-                path_latency(*child, destination, edges, track_latencies, visiting)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .max()
-            .ok_or(GraphCompileError::InvalidPluginBusRoute(
-                "destination is not reachable from source",
-            ))?;
+        {
+            match path_latency(*child, destination, edges, track_latencies, visiting) {
+                Ok(Some(latency)) => downstream = Some(downstream.unwrap_or(0).max(latency)),
+                Ok(None) => {}
+                Err(GraphCompileError::RoutingCycle) => saw_cycle = true,
+                Err(error) => return Err(error),
+            }
+        }
         visiting.pop();
-        Ok(own.saturating_add(downstream))
+        match downstream {
+            Some(latency) => Ok(Some(own.saturating_add(latency))),
+            None if saw_cycle => Err(GraphCompileError::RoutingCycle),
+            None => Ok(None),
+        }
     }
 
     let mut visiting = Vec::new();
-    path_latency(source, destination, edges, track_latencies, &mut visiting)
+    path_latency(source, destination, edges, track_latencies, &mut visiting)?.ok_or(
+        GraphCompileError::InvalidPluginBusRoute("destination is not reachable from source"),
+    )
 }
 
 fn channel_mode_for(
@@ -375,6 +414,46 @@ mod plugin_bus_planner_tests {
         let cyclic = vec![(a, b, true), (b, a, true)];
         assert_eq!(
             plan_bus_path_latency(a, c, &cyclic, &latencies),
+            Err(GraphCompileError::RoutingCycle)
+        );
+    }
+
+    #[test]
+    fn path_latency_uses_only_reaching_branch_and_maximizes_forked_dag() {
+        let a = TrackId::from_uuid(uuid::Uuid::from_u128(11));
+        let b = TrackId::from_uuid(uuid::Uuid::from_u128(12));
+        let c = TrackId::from_uuid(uuid::Uuid::from_u128(13));
+        let dead = TrackId::from_uuid(uuid::Uuid::from_u128(14));
+        let e = TrackId::from_uuid(uuid::Uuid::from_u128(15));
+        let mut latencies = HashMap::new();
+        latencies.insert(a, 3);
+        latencies.insert(b, 20);
+        latencies.insert(c, 7);
+        latencies.insert(dead, 10_000);
+        latencies.insert(e, 2);
+        let edges = vec![(a, b, true), (b, c, true), (a, c, true), (a, dead, true)];
+        assert_eq!(plan_bus_path_latency(a, c, &edges, &latencies).unwrap(), 30);
+
+        let unrelated_cycle = vec![
+            (a, c, true),
+            (a, dead, true),
+            (dead, e, true),
+            (e, dead, true),
+        ];
+        assert_eq!(
+            plan_bus_path_latency(a, c, &unrelated_cycle, &latencies).unwrap(),
+            10
+        );
+    }
+
+    #[test]
+    fn path_latency_rejects_cycle_when_it_is_the_only_route() {
+        let a = TrackId::from_uuid(uuid::Uuid::from_u128(21));
+        let b = TrackId::from_uuid(uuid::Uuid::from_u128(22));
+        let c = TrackId::from_uuid(uuid::Uuid::from_u128(23));
+        let edges = vec![(a, b, true), (b, a, true)];
+        assert_eq!(
+            plan_bus_path_latency(a, c, &edges, &HashMap::new()),
             Err(GraphCompileError::RoutingCycle)
         );
     }
