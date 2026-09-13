@@ -7,7 +7,7 @@
 #![deny(missing_docs)]
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -410,8 +410,16 @@ fn read_ready_with_timeout(
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let result = reader.read_line(&mut line).map(|_| (reader, line));
+        let result = read_bounded_line(&mut reader)
+            .and_then(|line| {
+                line.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "sandbox ready message missing",
+                    )
+                })
+            })
+            .map(|line| (reader, line));
         let _ = sender.send(result);
     });
     let Ok(Ok((reader, line))) = receiver.recv_timeout(timeout) else {
@@ -430,6 +438,22 @@ fn read_ready_with_timeout(
 }
 
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut bytes = Vec::with_capacity(256);
+    let count = reader.read_until(b'\n', &mut bytes)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > MAX_CONTROL_LINE_BYTES || bytes.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sandbox control response exceeds bound",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
 
 fn control_broker(
     mut stdin: ChildStdin,
@@ -441,10 +465,10 @@ fn control_broker(
         if stdin.write_all(command.as_bytes()).is_err() || stdin.flush().is_err() {
             break;
         }
-        let mut response = String::new();
-        if stdout.read_line(&mut response).is_err() || response.is_empty() {
-            break;
-        }
+        let response = match read_bounded_line(&mut stdout) {
+            Ok(Some(response)) if !response.is_empty() => response,
+            Ok(Some(_)) | Ok(None) | Err(_) => break,
+        };
         if responses.send(response.trim().to_owned()).is_err() {
             break;
         }
@@ -1667,7 +1691,8 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdin.lock());
+        while let Ok(Some(line)) = read_bounded_line(&mut reader) {
             if cmd_tx.send(line).is_err() {
                 break;
             }
@@ -1842,7 +1867,10 @@ fn run_vst3_processor_worker(
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
-    let mut pending_restore: Option<(u32, f64)> = None;
+    // Coalesce restores by parameter while stopped. The fixed array keeps a
+    // preset/Undo burst bounded and preserves every distinct parameter.
+    let mut pending_restores: [Option<(u32, f64)>; MAX_BLOCK_PARAM_EVENTS] =
+        std::array::from_fn(|_| None);
     while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         if parent.parent_is_gone() {
             transport.health().store(HEALTH_CRASHED, Ordering::Release);
@@ -1879,8 +1907,28 @@ fn run_vst3_processor_worker(
                     let _ = response.send("error unsupported_parameter_query".to_owned());
                 }
                 PluginWorkerCommand::RestoreProcessor(parameter_id, value, response) => {
-                    pending_restore = Some((parameter_id, value));
-                    let _ = response.send("ok".to_owned());
+                    let mut queued = false;
+                    for slot in &mut pending_restores {
+                        if slot.as_ref().is_some_and(|(id, _)| *id == parameter_id) {
+                            *slot = Some((parameter_id, value));
+                            queued = true;
+                            break;
+                        }
+                    }
+                    if !queued {
+                        for slot in &mut pending_restores {
+                            if slot.is_none() {
+                                *slot = Some((parameter_id, value));
+                                queued = true;
+                                break;
+                            }
+                        }
+                    }
+                    let _ = response.send(if queued {
+                        "ok".to_owned()
+                    } else {
+                        "error restore_queue_full".to_owned()
+                    });
                 }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -1934,14 +1982,12 @@ fn run_vst3_processor_worker(
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
         processor.clear_parameter_changes();
         processor.clear_note_events();
-        if let Some((parameter_id, value)) = pending_restore.take() {
+        for slot in &mut pending_restores {
+            let Some((parameter_id, value)) = slot.take() else {
+                continue;
+            };
             processor.add_parameter_change(parameter_id, 0, value);
         }
-        processor.add_parameter_change(
-            0,
-            0,
-            f64::from_bits(transport.gain_bits().load(Ordering::Acquire)),
-        );
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let output_block = input_block;
         let param_count = transport
@@ -2044,11 +2090,11 @@ pub fn run_vst3_audio_child_with_options(
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    let editor_host = processor.editor_host();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
         Some(native_editor_event_callback),
     );
+    let editor_host = processor.editor_host();
     let mut params = Vec::new();
     for index in 0..processor.parameter_count() {
         if let Some(info) = processor.parameter_info(index) {
@@ -2086,7 +2132,8 @@ pub fn run_vst3_audio_child_with_options(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdin.lock());
+        while let Ok(Some(line)) = read_bounded_line(&mut reader) {
             if cmd_tx.send(line).is_err() {
                 break;
             }
@@ -2851,11 +2898,13 @@ pub fn run_au_audio_child_with_options(
         options.max_block_frames as u32,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    let editor_host = processor.editor_host();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
         Some(native_editor_event_callback),
     );
+    // The host retains the listener handle so controller restores performed on
+    // the child main thread can suppress their matching AU callback.
+    let editor_host = processor.editor_host();
     let parameters = processor
         .parameters()
         .iter()
@@ -2886,7 +2935,8 @@ pub fn run_au_audio_child_with_options(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stdin.lock());
+        while let Ok(Some(line)) = read_bounded_line(&mut reader) {
             if cmd_tx.send(line).is_err() {
                 break;
             }
@@ -2941,9 +2991,24 @@ pub fn run_au_audio_child_with_options(
                         values.next().and_then(|v| v.parse::<f64>().ok()),
                     ) {
                         (Some(id), Some(value)) if value.is_finite() => {
-                            worker_request(&worker_tx, |tx| {
-                                PluginWorkerCommand::RestoreProcessor(id, value, tx)
-                            })
+                            #[cfg(target_os = "macos")]
+                            {
+                                let controller = active_view
+                                    .as_ref()
+                                    .map(|view| view.restore_parameter(id, value));
+                                match controller {
+                                    Some(Ok(())) => worker_request(&worker_tx, |tx| {
+                                        PluginWorkerCommand::RestoreProcessor(id, value, tx)
+                                    }),
+                                    Some(Err(_)) => "error restore_failed".to_owned(),
+                                    None => "error no_view".to_owned(),
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                let _ = (id, value);
+                                "error no_view".to_owned()
+                            }
                         }
                         _ => "error invalid_parameter".to_owned(),
                     }

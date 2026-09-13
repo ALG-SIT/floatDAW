@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioToolbox/AudioUnitUtilities.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <objc/message.h>
 #include <atomic>
 #include <array>
@@ -9,6 +10,8 @@
 struct FloatAuCocoaView {
     id controller;
     NSView *view;
+    AudioUnit unit;
+    void *listener;
 };
 
 using FloatAuEditorEventCallback = void (*)(void *, uint32_t, uint32_t, double, uint64_t);
@@ -16,6 +19,12 @@ struct FloatAuEditorListener {
     void *context;
     FloatAuEditorEventCallback callback;
     std::atomic<bool> suppressed;
+    struct SuppressedParameter {
+        std::atomic<uint32_t> parameter {UINT32_MAX};
+        std::atomic<uint32_t> valueBits {0};
+        std::atomic<bool> active {false};
+    };
+    std::array<SuppressedParameter, 32> suppressedParameters;
     struct GestureSlot {
         uint32_t parameter {UINT32_MAX};
         uint64_t gesture {0};
@@ -47,10 +56,21 @@ static void float_au_editor_listener(void *userData, void *, const AudioUnitEven
     if (!userData || !event || !event->mArgument.mParameter.mAudioUnit) return;
     auto *listener = static_cast<FloatAuEditorListener *>(userData);
     if (!listener->callback || listener->suppressed.load(std::memory_order_acquire)) return;
+    const uint32_t parameter = event->mArgument.mParameter.mParameterID;
+    const uint32_t valueBits = *reinterpret_cast<const uint32_t *>(&value);
+    for (auto &suppressed : listener->suppressedParameters) {
+        if (suppressed.active.load(std::memory_order_acquire) &&
+            suppressed.parameter.load(std::memory_order_relaxed) == parameter &&
+            suppressed.valueBits.load(std::memory_order_relaxed) == valueBits) {
+            suppressed.active.store(false, std::memory_order_release);
+            return;
+        }
+    }
     uint32_t kind = 0;
-    auto *slot = float_au_gesture_slot(
-        listener, event->mArgument.mParameter.mParameterID,
-        event->mEventType == kAudioUnitEvent_BeginParameterChangeGesture);
+    const bool hadSlot = float_au_gesture_slot(listener, parameter, false) != nullptr;
+    const bool synthetic = event->mEventType == kAudioUnitEvent_ParameterValueChange && !hadSlot;
+    auto *slot = float_au_gesture_slot(listener, parameter, synthetic ||
+                                       event->mEventType == kAudioUnitEvent_BeginParameterChangeGesture);
     uint64_t gesture = slot ? slot->gesture : 0;
     switch (event->mEventType) {
         case kAudioUnitEvent_BeginParameterChangeGesture:
@@ -65,8 +85,13 @@ static void float_au_editor_listener(void *userData, void *, const AudioUnitEven
         default:
             return;
     }
-    listener->callback(listener->context, kind,
-                       event->mArgument.mParameter.mParameterID, value, gesture);
+    if (synthetic && slot && slot->active) {
+        listener->callback(listener->context, 1, parameter, value, gesture);
+    }
+    listener->callback(listener->context, kind, parameter, value, gesture);
+    if (synthetic && slot && slot->active) {
+        listener->callback(listener->context, 3, parameter, value, gesture);
+    }
     if (kind == 3 && slot) slot->active = false;
 }
 
@@ -78,7 +103,8 @@ extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
     userData->suppressed.store(false, std::memory_order_relaxed);
     userData->nextGesture = 1;
     AUEventListenerRef listener = nullptr;
-    if (AUEventListenerCreate(float_au_editor_listener, userData, nullptr, nullptr, 0.0f, 0.0f,
+    if (AUEventListenerCreate(float_au_editor_listener, userData, CFRunLoopGetMain(),
+                              kCFRunLoopDefaultMode, 0.0f, 0.0f,
                               &listener) != noErr || !listener) {
         delete userData;
         return nullptr;
@@ -101,6 +127,20 @@ extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
     return new std::pair<AUEventListenerRef, FloatAuEditorListener *>(listener, userData);
 }
 
+extern "C" void float_au_editor_listener_mark_suppressed(void *raw, uint32_t parameter,
+                                                           float value) {
+    if (!raw) return;
+    auto *pair = static_cast<std::pair<AUEventListenerRef, FloatAuEditorListener *> *>(raw);
+    for (auto &slot : pair->second->suppressedParameters) {
+        if (!slot.active.load(std::memory_order_acquire)) {
+            slot.parameter.store(parameter, std::memory_order_relaxed);
+            slot.valueBits.store(*reinterpret_cast<uint32_t *>(&value), std::memory_order_relaxed);
+            slot.active.store(true, std::memory_order_release);
+            return;
+        }
+    }
+}
+
 extern "C" void float_au_editor_listener_set_suppressed(void *raw, bool suppressed) {
     if (!raw) return;
     auto *pair = static_cast<std::pair<AUEventListenerRef, FloatAuEditorListener *> *>(raw);
@@ -115,7 +155,7 @@ extern "C" void float_au_editor_listener_remove(void *raw) {
     delete pair;
 }
 
-extern "C" FloatAuCocoaView *float_au_cocoa_view_create(AudioUnit unit) {
+extern "C" FloatAuCocoaView *float_au_cocoa_view_create(AudioUnit unit, void *listener) {
     UInt32 size = 0;
     if (AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_CocoaUI,
                                  kAudioUnitScope_Global, 0, &size, nullptr) != noErr ||
@@ -142,7 +182,22 @@ extern "C" FloatAuCocoaView *float_au_cocoa_view_create(AudioUnit unit) {
     FloatAuCocoaView *result = new FloatAuCocoaView;
     result->controller = controller;
     result->view = view;
+    result->unit = unit;
+    result->listener = listener;
     return result;
+}
+
+extern "C" int float_au_cocoa_view_restore_parameter(FloatAuCocoaView *view, uint32_t parameter,
+                                                       float value) {
+    if (!view || !view->unit) return 0;
+    if (view->listener) {
+        float_au_editor_listener_mark_suppressed(view->listener, parameter, value);
+        float_au_editor_listener_set_suppressed(view->listener, true);
+    }
+    const bool success = AudioUnitSetParameter(view->unit, parameter, kAudioUnitScope_Global, 0,
+                                               value, 0) == noErr;
+    if (view->listener) float_au_editor_listener_set_suppressed(view->listener, false);
+    return success;
 }
 
 extern "C" void *float_au_cocoa_view_native_view(FloatAuCocoaView *view) {

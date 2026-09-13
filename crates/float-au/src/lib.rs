@@ -239,13 +239,14 @@ pub struct AuView {
 /// Non-owning main-thread access to one processor's AU editor controller.
 pub struct AuEditorHost {
     unit: *mut std::ffi::c_void,
+    listener: *mut std::ffi::c_void,
 }
 
 impl AuEditorHost {
     /// Creates the editor view on the caller's thread when supported.
     #[cfg(target_os = "macos")]
     pub fn create_view(&self) -> Option<AuView> {
-        let raw = unsafe { platform::float_au_cocoa_view_create(self.unit) };
+        let raw = unsafe { platform::float_au_cocoa_view_create(self.unit, self.listener) };
         (!raw.is_null()).then_some(AuView { raw })
     }
 
@@ -273,6 +274,25 @@ impl AuView {
         (ok != 0)
             .then_some((width, height))
             .ok_or(AuError::InvalidBuffer)
+    }
+
+    /// Restores one display-domain parameter on the editor's main thread.
+    ///
+    /// The native controller is not touched by the audio worker. The AU
+    /// listener suppresses the matching host-originated callback, including a
+    /// callback delivered after `AudioUnitSetParameter` returns.
+    #[cfg(target_os = "macos")]
+    pub fn restore_parameter(&self, parameter_id: u32, value: f64) -> Result<(), AuError> {
+        if !value.is_finite() {
+            return Err(AuError::InvalidBuffer);
+        }
+        let ok = unsafe {
+            platform::float_au_cocoa_view_restore_parameter(self.raw, parameter_id, value as f32)
+        };
+        (ok != 0).then_some(()).ok_or(AuError::OsStatus {
+            operation: "AudioUnitSetParameter(editor restore)",
+            status: -1,
+        })
     }
 }
 
@@ -623,12 +643,17 @@ mod platform {
             format: *mut u32,
             error: *mut *const c_void,
         ) -> *const c_void;
-        pub fn float_au_cocoa_view_create(unit: AudioUnit) -> *mut c_void;
+        pub fn float_au_cocoa_view_create(unit: AudioUnit, listener: *mut c_void) -> *mut c_void;
         pub fn float_au_cocoa_view_native_view(view: *mut c_void) -> *mut c_void;
         pub fn float_au_cocoa_view_size(
             view: *mut c_void,
             width: *mut i32,
             height: *mut i32,
+        ) -> i32;
+        pub fn float_au_cocoa_view_restore_parameter(
+            view: *mut c_void,
+            parameter: u32,
+            value: f32,
         ) -> i32;
         pub fn float_au_cocoa_view_destroy(view: *mut c_void);
         fn float_au_editor_listener_install(
@@ -638,6 +663,11 @@ mod platform {
         ) -> *mut c_void;
         fn float_au_editor_listener_remove(listener: *mut c_void);
         fn float_au_editor_listener_set_suppressed(listener: *mut c_void, suppressed: bool);
+        fn float_au_editor_listener_mark_suppressed(
+            listener: *mut c_void,
+            parameter: u32,
+            value: f32,
+        );
     }
 
     pub fn scan_types(types: &[super::FourCc]) -> Result<Vec<AuDescriptor>, AuError> {
@@ -695,6 +725,9 @@ mod platform {
         pub fn editor_host(&self) -> super::AuEditorHost {
             super::AuEditorHost {
                 unit: self.unit.as_ptr(),
+                listener: self
+                    .editor_listener
+                    .map_or(std::ptr::null_mut(), |listener| listener.as_ptr()),
             }
         }
 
@@ -980,6 +1013,13 @@ mod platform {
                 // Host-originated restoration must not echo as a new editor
                 // gesture. The guard is atomic in the native listener.
                 unsafe { float_au_editor_listener_set_suppressed(listener.as_ptr(), true) };
+                unsafe {
+                    float_au_editor_listener_mark_suppressed(
+                        listener.as_ptr(),
+                        parameter_id,
+                        value as f32,
+                    )
+                };
             }
             // SAFETY: all arguments are scalars and the unit is initialized.
             let result = check(
@@ -1343,6 +1383,7 @@ mod platform {
         pub fn editor_host(&self) -> super::AuEditorHost {
             super::AuEditorHost {
                 unit: std::ptr::null_mut(),
+                listener: std::ptr::null_mut(),
             }
         }
 
