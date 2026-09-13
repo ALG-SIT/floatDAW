@@ -894,15 +894,15 @@ uint32_t float_vst3_latency_samples(FloatVst3Handle* handle) {
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
     if (handle->processor) {
-        handle->processor->setProcessing(false);
+        if (handle->processor->setProcessing(false) != kResultOk) return 0;
     }
     if (handle->component) {
-        handle->component->setActive(false);
-        handle->component->setActive(true);
+        if (handle->component->setActive(false) != kResultOk ||
+            handle->component->setActive(true) != kResultOk) return 0;
     }
     if (handle->processor) {
         auto processing_result = handle->processor->setProcessing(true);
-        (void)processing_result;
+        if (processing_result != kResultOk && processing_result != kNotImplemented) return 0;
         handle->latency = handle->processor->getLatencySamples();
     }
     return 1;

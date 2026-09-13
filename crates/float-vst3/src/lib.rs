@@ -599,6 +599,19 @@ impl Vst3EditorHost {
     pub fn set_controller_component_state(&self, state: &[u8]) -> Result<(), Vst3Error> {
         ffi::set_controller_state(self.owner.raw, state)
     }
+
+    /// Restarts processing and refreshes latency on the designated control thread.
+    pub fn restart_component(&self) -> Result<(), Vst3Error> {
+        // SAFETY: the owner keeps the native handle alive; callers must invoke this
+        // control operation from the VST3 designated main/control thread.
+        if ffi::restart_component_result(self.owner.raw) {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "VST3 component restart failed".to_owned(),
+            })
+        }
+    }
 }
 
 /// VST3 plug-in editor view handle.
@@ -1186,6 +1199,10 @@ mod ffi {
         if !raw.is_null() {
             unsafe { float_vst3_restart_component(raw) };
         }
+    }
+
+    pub fn restart_component_result(raw: *mut FloatVst3Handle) -> bool {
+        !raw.is_null() && unsafe { float_vst3_restart_component(raw) } == 1
     }
 
     pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
