@@ -46,3 +46,34 @@ The selected third concept, **Song Map**, is the visual direction. This is a pro
 This result covers Chromium rendering with the real headless backend and deterministic failure fixtures. Native WKWebView, physical audio/MIDI devices, screen reader sessions, OS text scaling, touch/mobile use and live AI providers were not validated here. No WCAG certification or hardware playback claim is made. A future refinement can provide directly manipulated fade handles and a mixed master overview if those have real data and command semantics; they are not simulated in this implementation.
 
 Implementation checklist: layout, shared time projection, command-backed section edits, failure handling, keyboard focus, real backend round trips, unit/UI checks and final visual recapture are complete. Repository CI status is recorded separately in the implementation report and PR.
+
+## Follow-up: full theme and rotary-control audit
+
+The initial three passes above were scoped to the Song Map main flow. The subsequent
+user review identified genuine omissions in settings and secondary surfaces. The
+follow-up expands coverage to every settings tab, export, context tabs, menus,
+library, shortcuts, effect/synth controls, mixer and spectrum canvas.
+
+P1/P2 findings fixed: stale dark/cyan colors, clipped device controls, hidden mixer
+labels, completed gain drafts masking Undo, a shortcuts dialog resizing the timeline,
+and an effect catalogue covered by the timeline/deck tabs. Shared theme tokens now
+also drive canvas colors. The parameter grid uses labeled dials plus numeric readouts;
+track rows remain aligned at 80px. The synth capture shows all nine readouts, and the
+settings capture confirms all controls and actions on the shared opaque surface.
+
+Evidence is in `artifacts/theme-controls/`: real desktop/settings/compact captures,
+fixture captures for each secondary surface, and `real-verification.json`. The five
+fidelity surfaces above still apply; typography and source media remain unchanged,
+spacing now allocates actual control height, palette migration covers secondary UI,
+and copy exposes actual units with direct numeric entry. The selected Song Map source
+remains the reference for the main workspace; settings have no separate source mockup.
+
+The detailed cause/change/verification record is
+`docs/reports/2026-09-13-theme-and-knob-audit.md`. This follow-up uses Chromium and the
+real headless backend, with deterministic fixtures for refusals. Native/hardware and
+live-provider limitations above still apply.
+
+Final source/implementation comparison: `artifacts/theme-controls/comparison.png`
+(source left, real implementation right, native pixels). Inspected together; source
+1487×1058 and implementation1488×1058. Actual media and controls explain the documented
+content differences; the shared warm palette and floating work surfaces remain intact.

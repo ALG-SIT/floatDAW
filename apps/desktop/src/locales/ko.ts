@@ -2,6 +2,7 @@ import type { MessageKey } from "./en";
 
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
+  "knob.help": "위아래로 드래그 · Shift: 미세 조정 · 두 번 클릭: 초기화 · 값 클릭: 직접 입력",
   "song.previewLoading": "파형 불러오는 중…",
   "song.previewUnavailable": "파형을 불러올 수 없습니다",
   "song.overview": "곡 전체 보기",

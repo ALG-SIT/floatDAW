@@ -1,5 +1,6 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "knob.help": "Drag up or down · Shift: fine adjustment · Double-click: reset · Click value to type",
   "song.previewLoading": "Loading waveform…",
   "song.previewUnavailable": "Waveform unavailable",
   "song.overview": "Song overview",

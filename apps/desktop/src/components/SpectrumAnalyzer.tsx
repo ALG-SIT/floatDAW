@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import React, { useEffect, useRef } from "react";
 import { MasterSpectrumView } from "../types";
 
@@ -9,6 +10,7 @@ interface SpectrumAnalyzerProps {
 }
 
 export default function SpectrumAnalyzer({ width = 220, height = 120 }: SpectrumAnalyzerProps) {
+  const { t } = useI18n();
   const data = useMeteringStore().spectrum;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -18,15 +20,18 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const palette = getComputedStyle(canvas);
+    const color = (name: string) => palette.getPropertyValue(name).trim();
+
     // Clear canvas
     ctx.clearRect(0, 0, width, height);
 
     // Background color
-    ctx.fillStyle = "#0c0d12";
+    ctx.fillStyle = color("--surface-1");
     ctx.fillRect(0, 0, width, height);
 
     // Draw grid lines
-    ctx.strokeStyle = "#222530";
+    ctx.strokeStyle = color("--line-soft");
     ctx.lineWidth = 1;
     
     // Frequency grid: 100Hz, 1kHz, 10kHz
@@ -42,8 +47,8 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
       ctx.stroke();
 
       // Draw text label
-      ctx.fillStyle = "#5c6275";
-      ctx.font = "8px Outfit, sans-serif";
+      ctx.fillStyle = color("--text-secondary");
+      ctx.font = "10px system-ui, sans-serif";
       let text = `${f}Hz`;
       if (f >= 1000) text = `${f/1000}kHz`;
       ctx.fillText(text, x + 2, height - 4);
@@ -60,14 +65,14 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
       ctx.lineTo(width, y);
       ctx.stroke();
 
-      ctx.fillStyle = "#5c6275";
-      ctx.font = "8px Outfit, sans-serif";
+      ctx.fillStyle = color("--text-secondary");
+      ctx.font = "10px system-ui, sans-serif";
       ctx.fillText(`${db}dB`, 2, y - 2);
     });
 
     if (!data || !data.magnitudes_db || data.magnitudes_db.length === 0) {
       // Draw idle line
-      ctx.strokeStyle = "#2d313f";
+      ctx.strokeStyle = color("--line");
       ctx.beginPath();
       ctx.moveTo(0, height);
       ctx.lineTo(width, height);
@@ -83,9 +88,9 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
     
     // Create gradient for the spectrum line
     const gradient = ctx.createLinearGradient(0, 0, 0, height);
-    gradient.addColorStop(0, "#00ffcc");
-    gradient.addColorStop(0.5, "#00aaff");
-    gradient.addColorStop(1, "#3300aa");
+    gradient.addColorStop(0, color("--accent"));
+    gradient.addColorStop(0.5, color("--accent"));
+    gradient.addColorStop(1, color("--accent"));
     ctx.strokeStyle = gradient;
 
     let first = true;
@@ -130,8 +135,8 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
     ctx.lineTo(0, height);
     ctx.closePath();
     const fillGradient = ctx.createLinearGradient(0, 0, 0, height);
-    fillGradient.addColorStop(0, "rgba(0, 255, 204, 0.15)");
-    fillGradient.addColorStop(1, "rgba(51, 0, 170, 0.0)");
+    fillGradient.addColorStop(0, color("--accent-soft"));
+    fillGradient.addColorStop(1, color("--surface-1"));
     ctx.fillStyle = fillGradient;
     ctx.fill();
 
@@ -141,6 +146,7 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
     <div className="spectrum-analyzer-wrapper">
       <canvas
         ref={canvasRef}
+        role="img" aria-label={t("metering.spectrum")}
         width={width}
         height={height}
         style={{ width: `${width}px`, height: `${height}px`, display: "block" }}

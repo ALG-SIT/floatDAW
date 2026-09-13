@@ -56,3 +56,9 @@ Local evidence (generated and intentionally not committed):
 Native WKWebView, physical audio/MIDI devices, live AI services, screen readers and OS text scaling were not tested in this change. Recorded browser failures use deterministic fixtures; the success flow uses the real backend. No generated screenshots, audio or local state are included in the commit.
 
 Remote CI results are recorded in the pull-request checks. The local results above are not a claim of GitHub Actions success.
+
+## 追加監査
+
+設定などのテーマ適用漏れとツマミ操作の改善は
+[2026-09-13-theme-and-knob-audit.md](2026-09-13-theme-and-knob-audit.md) に記録。
+本報告の初回検証値と、追加監査の結果は別のチェックポイントとして扱う。

@@ -28,7 +28,7 @@ export function ClipPreview({ clip, timebase }: { clip: ClipDetail; timebase: Vi
       node.width = width * dpr; node.height = height * dpr;
       const ctx = node.getContext('2d'); if (!ctx) return;
       ctx.scale(dpr, dpr); ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = '#896358';
+      ctx.fillStyle = getComputedStyle(node).getPropertyValue('--accent').trim();
       if (clip.content.type === 'audio' && peaks) {
         const bins = peaks.length / 2;
         for (let i = 0; i < bins; i++) {

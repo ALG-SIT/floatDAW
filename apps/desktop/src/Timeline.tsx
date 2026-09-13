@@ -1067,13 +1067,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   }),
                 )),
                 height: RULER_HEIGHT_PX - 4,
-                backgroundColor: "#c17d66",
+                backgroundColor: "var(--accent-soft)",
                 borderRadius: 3,
                 padding: "0 4px",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
-                color: "#342922",
+                color: "var(--text-primary)",
                 fontSize: 11,
                 cursor: "move",
               }}
@@ -1409,7 +1409,7 @@ const AutomationLaneView = ({
           <path
             d={pathD}
             fill="none"
-            stroke="#ff9900"
+            stroke="var(--accent)"
             strokeWidth="2"
             style={{ pointerEvents: "none" }}
           />
@@ -1420,8 +1420,8 @@ const AutomationLaneView = ({
             cx={pt.cx}
             cy={pt.cy}
             r="5"
-            fill="#fff"
-            stroke="#ff9900"
+            fill="var(--surface-1)"
+            stroke="var(--accent)"
             strokeWidth="2"
             style={{ cursor: "move" }}
             onPointerDown={(e) => {

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
+import Knob, { formatPan } from "./Knob";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
 import { useI18n } from "../i18n";
@@ -19,7 +20,7 @@ interface Props {
   onInputSource?: (id: string) => void;
   onSelect: () => void;
   onMixChange: (type: "volume" | "pan", value: number) => void;
-  onCommit: (type: "volume" | "pan") => void;
+  onCommit: (type: "volume" | "pan", value?: number) => void;
   onCancel: (type: "volume" | "pan") => void;
   onToggle: (type: "mute" | "solo") => void;
   onRename: (name: string) => void;
@@ -39,6 +40,7 @@ export default function TrackHeader({
   index,
   selected,
   gain,
+  pan,
   isLast,
   armed,
   inputSource,
@@ -109,7 +111,7 @@ export default function TrackHeader({
               height: "12px",
               borderRadius: "50%",
               backgroundColor: activeColor,
-              border: "1px solid rgba(255,255,255,0.3)",
+              border: "1px solid var(--line)",
               cursor: "pointer",
               padding: 0,
               display: "block"
@@ -129,8 +131,8 @@ export default function TrackHeader({
                 top: "16px",
                 left: 0,
                 zIndex: 10,
-                backgroundColor: "#2a2a2a",
-                border: "1px solid #444",
+                backgroundColor: "var(--surface-2)",
+                border: "1px solid var(--line)",
                 borderRadius: "4px",
                 padding: "4px",
                 display: "grid",
@@ -223,12 +225,12 @@ export default function TrackHeader({
         )}
       </div>
       <div className="track-header-controls">
-        <input type="range" className="track-gain-slider" min={-60} max={6} step={0.5} value={gain}
-          aria-label={`${track.name}, ${t("track.gain")}`} title={`${gain.toFixed(1)} dB`}
-          onClick={event => event.stopPropagation()}
-          onChange={event => onMixChange("volume", Number(event.target.value))}
-          onPointerUp={() => onCommit("volume")} onKeyUp={() => onCommit("volume")}
-          onBlur={() => onCommit("volume")} onPointerCancel={() => onCancel("volume")} />
+        <div className="track-mix-knobs">
+          <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={-60} max={6} step={0.5} defaultValue={0}
+            format={value => `${value.toFixed(1)} dB`} onChange={value => onMixChange("volume", value)} onCommit={value => onCommit("volume", value)} onCancel={() => onCancel("volume")} />
+          <Knob size="small" label={`${track.name}, ${t("track.panLabel")}`} value={pan} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
+            format={formatPan} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
+        </div>
         <button
           className={track.mute ? "active" : ""}
           aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
@@ -326,7 +328,7 @@ export default function TrackHeader({
       </div>
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
-        <div className="track-automation-headers" style={{ borderTop: "1px solid #222", padding: "4px 8px 4px 12px", background: "#1a212a" }}>
+        <div className="track-automation-headers" style={{ borderTop: "1px solid var(--line)", padding: "4px 8px 4px 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane) => {
             const paramId = lane.target.param_id;
             const instanceId = lane.target.instance_id;
@@ -336,10 +338,10 @@ export default function TrackHeader({
             const rangeStr = meta ? `[${meta.minimum}..${meta.maximum}]` : "[0..1]";
             
             return (
-              <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid #2a333f" }}>
+              <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: "10px", color: "#ccc" }}>{label}</strong>
-                  <span style={{ fontSize: "8px", color: "#777" }}>{rangeStr}</span>
+                  <strong style={{ fontSize: "10px", color: "var(--text-primary)" }}>{label}</strong>
+                  <span style={{ fontSize: "8px", color: "var(--text-secondary)" }}>{rangeStr}</span>
                 </div>
                 <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
                   <button
@@ -349,7 +351,7 @@ export default function TrackHeader({
                         onClearAutomation(instanceId, paramId);
                       }
                     }}
-                    style={{ fontSize: "8px", padding: "2px 4px", background: "#333", border: "none", borderRadius: "2px", color: "#fff", cursor: "pointer" }}
+                    style={{ fontSize: "8px", padding: "2px 4px", background: "var(--surface-2)", border: "none", borderRadius: "2px", color: "var(--text-primary)", cursor: "pointer" }}
                   >
                     {t("automation.clear")}
                   </button>
@@ -369,7 +371,7 @@ export default function TrackHeader({
                 const currentVal = effect ? (effect.params[pId] ?? 0.5) : 0.5;
                 onAddAutomationLane(instId, pId, currentVal);
               }}
-              style={{ fontSize: "9px", width: "100%", background: "#222", color: "#ccc", border: "1px solid #444", padding: "2px" }}
+              style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
             >
               <option value="">{t("automation.paramSelect")}</option>
               {track.effects.flatMap((effect) => {

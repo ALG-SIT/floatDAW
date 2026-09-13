@@ -1571,16 +1571,16 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
+      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
         {/* Left selector sidebar */}
-        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
+        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid var(--line)", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
           <select
             value={laneType}
             onChange={(e) => {
               setLaneType(e.target.value as any);
               setSelectedEventIndices([]);
             }}
-            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid #444" }}
+            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)" }}
             title={t("piano.laneType")}
           >
             <option value="pitch_bend">{t("piano.pitchBend")}</option>
@@ -1590,7 +1590,7 @@ export function PianoRoll({
 
           {laneType === "control_change" && (
             <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-              <span style={{ fontSize: "9px", color: "#aaa" }}>{t("piano.ccNumber")}</span>
+              <span style={{ fontSize: "9px", color: "var(--text-secondary)" }}>{t("piano.ccNumber")}</span>
               <input
                 type="number"
                 min={0}
@@ -1600,7 +1600,7 @@ export function PianoRoll({
                   setCcNumber(Math.max(0, Math.min(127, Number(e.target.value))));
                   setSelectedEventIndices([]);
                 }}
-                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid #444" }}
+                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)" }}
               />
             </div>
           )}
@@ -1642,7 +1642,7 @@ export function PianoRoll({
                     left: `${line.x}px`,
                     position: "absolute",
                     height: "100%",
-                    borderLeft: line.isBar ? "1px solid rgba(255,255,255,0.15)" : "1px solid rgba(255,255,255,0.05)",
+                    borderLeft: line.isBar ? "1px solid var(--line)" : "1px solid var(--line-soft)",
                   }}
                 />
               ))}
@@ -1657,7 +1657,7 @@ export function PianoRoll({
                   right: 0,
                   top: `${eventToY(8192)}px`,
                   height: "1px",
-                  borderTop: "1px dashed rgba(255,255,255,0.25)",
+                  borderTop: "1px dashed var(--line)",
                   pointerEvents: "none",
                 }}
               />
@@ -1709,7 +1709,7 @@ export function PianoRoll({
                   <path
                     d={pathData}
                     fill="none"
-                    stroke="rgba(0, 180, 255, 0.5)"
+                    stroke="var(--info)"
                     strokeWidth="1.5"
                   />
                 );
@@ -1737,9 +1737,9 @@ export function PianoRoll({
                     width: "10px",
                     height: "10px",
                     borderRadius: "50%",
-                    backgroundColor: isSelected ? "#ffaa00" : "#00b4ff",
-                    border: "1.5px solid #fff",
-                    boxShadow: "0 0 4px rgba(0,0,0,0.5)",
+                    backgroundColor: isSelected ? "var(--accent)" : "var(--info)",
+                    border: "1.5px solid var(--line)",
+                    boxShadow: "0 1px 3px var(--shadow-color)",
                     cursor: "pointer",
                     zIndex: 10,
                   }}
@@ -1749,7 +1749,7 @@ export function PianoRoll({
             })}
 
             {/* Hover values or labels */}
-            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "#888", pointerEvents: "none" }}>
+            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "var(--text-secondary)", pointerEvents: "none" }}>
               {laneType === "pitch_bend" ? "PitchBend (0..16383)" : `CC ${ccNumber} (0..127)`}
             </div>
           </div>

@@ -2,6 +2,7 @@ import type { MessageKey } from "./en";
 
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
+  "knob.help": "上下にドラッグ・Shiftで微調整・ダブルクリックでリセット・数値をクリックして入力",
   "song.previewLoading": "波形を読み込み中…",
   "song.previewUnavailable": "波形を取得できませんでした",
   "song.overview": "曲全体のマップ",

@@ -110,3 +110,17 @@ read-only source-content preview uses actual peaks/notes; processing controls co
 to issue existing commands. Small windows prioritize the note editor when Piano Roll
 is active. See `docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
 for behavior, validation evidence and explicit platform limitations.
+
+## Shared light theme and rotary controls (2026-09-13)
+
+`theme.css` owns surface, text, line, accent and semantic status colors across settings,
+menus, dialogs, inspectors and canvas analysis. Canvas renderers read the same CSS
+properties. Physical piano keys and user track colors retain their meaning.
+
+Track gain/pan, effect/synth parameters, clip gain and metronome volume use native
+range semantics with a rotary face and editable numeric readout. Vertical drag and
+Shift precision keep compact controls useful; wheel scrolling never changes values.
+A release creates one command, cancellation restores the initial value, and finished
+track drafts stop masking authoritative state so Undo remains visible. Vertical mixer
+faders and timeline navigation retain their original forms for comparison/navigation.
+See `docs/reports/2026-09-13-theme-and-knob-audit.md` for coverage and limitations.
