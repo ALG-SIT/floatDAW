@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
+import type { MessageKey } from "../locales/en";
 import type { PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
-import { SynthDevice, SYNTH_WAVEFORMS, type SynthPreset } from "./SynthDevice";
+import { SynthDevice, SYNTH_WAVEFORMS } from "./SynthDevice";
 import "../plugin-editor.css";
 
 export interface PluginEditorPageProps {
@@ -25,57 +26,76 @@ export function isExactPluginNotFoundError(err: unknown): boolean {
   );
 }
 
+/** Check if backend kind is exact built-in */
+export function isExactBuiltin(backend: string): boolean {
+  const lower = (backend || "").toLowerCase();
+  return lower === "builtin" || lower === "built_in";
+}
+
+/** Check if plugin is the exact built-in float synth */
+export function isExactBuiltinSynth(backend: string, pluginId: string): boolean {
+  if (!isExactBuiltin(backend)) return false;
+  const rawId = (pluginId || "").toLowerCase();
+  return rawId === "float.synth" || rawId === "builtin:float.synth";
+}
+
+const BUILTIN_EFFECT_I18N_KEYS: Record<string, MessageKey> = {
+  "float.eq": "effect.eq.name",
+  "float.comp": "effect.comp.name",
+  "float.delay": "effect.delay.name",
+  "float.reverb": "effect.reverb.name",
+  "float.limiter": "effect.limiter.name",
+  "float.saturator": "effect.saturator.name",
+  "float.chorus": "effect.chorus.name",
+  "float.gate": "effect.gate.name",
+};
+
+const BUILTIN_PARAM_I18N_KEYS: Record<string, MessageKey> = {
+  attack_ms: "synth.attack",
+  decay_ms: "synth.decay",
+  sustain: "synth.sustain",
+  release_ms: "synth.release",
+  filter_cutoff_hz: "synth.cutoff",
+  filter_resonance: "synth.resonance",
+  filter_env_amount: "synth.filterEnv",
+  velocity_sensitivity: "synth.velocity",
+  gain_db: "synth.gain",
+  waveform: "synth.waveform",
+};
+
 /** Get localized or cleanly formatted backend label */
 export function getBackendLabel(
   backend: string,
-  t: (key: any, vars?: Record<string, string | number>) => string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
 ): string {
-  const lower = (backend || "").toLowerCase();
-  if (lower === "builtin" || lower === "built_in") {
-    const localized = t("plugins.backendBuiltin");
-    return localized && localized !== "plugins.backendBuiltin" ? localized : "Built-in";
+  if (isExactBuiltin(backend)) {
+    const val = t("plugins.backendBuiltin");
+    return val && val !== "plugins.backendBuiltin" ? val : "Built-in";
   }
+  const lower = (backend || "").toLowerCase();
   if (lower === "vst3") return "VST3";
   if (lower === "au") return "AU";
   if (lower === "clap") return "CLAP";
   return backend.toUpperCase();
 }
 
-/** Get localized plugin display name */
+/** Get localized plugin display name, requiring exact backend builtin for built-in effects/synth */
 export function getPluginDisplayName(
+  backend: string,
   id: string,
   name: string,
-  t: (key: any, vars?: Record<string, string | number>) => string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
 ): string {
-  const lowerId = (id || "").toLowerCase();
-  const lowerName = (name || "").toLowerCase();
-
-  if (
-    lowerId === "float.synth" ||
-    lowerId === "builtin:float.synth" ||
-    lowerName === "float.synth" ||
-    lowerName === "float synth"
-  ) {
-    const title = t("synth.title");
-    return title && title !== "synth.title" ? title : "Float Synth";
+  if (isExactBuiltinSynth(backend, id)) {
+    return t("synth.title");
   }
 
-  const builtinEffects: Record<string, string> = {
-    "float.eq": "effect.eq.name",
-    "float.comp": "effect.comp.name",
-    "float.delay": "effect.delay.name",
-    "float.reverb": "effect.reverb.name",
-    "float.limiter": "effect.limiter.name",
-    "float.saturator": "effect.saturator.name",
-    "float.chorus": "effect.chorus.name",
-    "float.gate": "effect.gate.name",
-  };
-
-  const rawKey = lowerId.startsWith("builtin:") ? lowerId.slice(8) : lowerId;
-  const key = builtinEffects[rawKey];
-  if (key) {
-    const localized = t(key);
-    if (localized && localized !== key) return localized;
+  if (isExactBuiltin(backend)) {
+    const rawKey = (id || "").toLowerCase().replace(/^builtin:/, "");
+    const key = BUILTIN_EFFECT_I18N_KEYS[rawKey];
+    if (key) {
+      return t(key);
+    }
   }
 
   return name || id;
@@ -83,25 +103,17 @@ export function getPluginDisplayName(
 
 /** Get localized parameter label for built-in audio effects and synth */
 export function getParamDisplayName(
+  backend: string,
+  pluginId: string,
   paramId: string,
   paramName: string,
-  t: (key: any, vars?: Record<string, string | number>) => string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
 ): string {
-  const builtinParamKeys: Record<string, string> = {
-    attack_ms: "synth.attack",
-    decay_ms: "synth.decay",
-    sustain: "synth.sustain",
-    release_ms: "synth.release",
-    filter_cutoff_hz: "synth.cutoff",
-    filter_resonance: "synth.resonance",
-    filter_env_amount: "synth.filterEnv",
-    velocity_sensitivity: "synth.velocity",
-    gain_db: "synth.gain",
-    waveform: "synth.waveform",
-  };
-
-  if (builtinParamKeys[paramId]) {
-    return t(builtinParamKeys[paramId]);
+  if (isExactBuiltin(backend)) {
+    const key = BUILTIN_PARAM_I18N_KEYS[paramId];
+    if (key) {
+      return t(key);
+    }
   }
   return paramName || paramId;
 }
@@ -140,11 +152,14 @@ export function PluginEditorPage({
     }
   }, []);
 
+  // Use a stable ref for pollState to eliminate the circular closure dependency with scheduleNextPoll
+  const pollStateRef = useRef<() => Promise<void>>(async () => {});
+
   const scheduleNextPoll = useCallback(() => {
     if (isClosedRef.current) return;
     clearTimer();
     timerRef.current = setTimeout(() => {
-      void pollState();
+      void pollStateRef.current();
     }, pollIntervalMs);
   }, [pollIntervalMs, clearTimer]);
 
@@ -195,6 +210,11 @@ export function PluginEditorPage({
       }
     }
   }, [instanceId, clearTimer, scheduleNextPoll]);
+
+  // Keep pollStateRef synchronized with the latest pollState callback
+  useEffect(() => {
+    pollStateRef.current = pollState;
+  }, [pollState]);
 
   // Initial fetch and cleanup on unmount
   useEffect(() => {
@@ -253,18 +273,6 @@ export function PluginEditorPage({
       }
     },
     [instanceId, t],
-  );
-
-  const handleApplyPreset = useCallback(
-    async (preset: SynthPreset): Promise<boolean> => {
-      let success = true;
-      for (const [paramId, value] of Object.entries(preset.values)) {
-        const ok = await handleParamCommit(paramId, value);
-        if (!ok) success = false;
-      }
-      return success;
-    },
-    [handleParamCommit],
   );
 
   const handleCloseWindow = useCallback(async () => {
@@ -334,12 +342,16 @@ export function PluginEditorPage({
   }
 
   const backendLabel = getBackendLabel(state.plugin_id.backend, t);
-  const displayName = getPluginDisplayName(state.plugin_id.id, state.name, t);
-  const isFloatSynth =
-    state.plugin_id.id === "float.synth" ||
-    state.plugin_id.id === "builtin:float.synth" ||
-    state.name.toLowerCase() === "float.synth" ||
-    state.name.toLowerCase() === "float synth";
+  const displayName = getPluginDisplayName(
+    state.plugin_id.backend,
+    state.plugin_id.id,
+    state.name,
+    t,
+  );
+  const isFloatSynth = isExactBuiltinSynth(
+    state.plugin_id.backend,
+    state.plugin_id.id,
+  );
 
   return (
     <main className="plugin-editor-container">
@@ -393,7 +405,9 @@ export function PluginEditorPage({
             params={paramsMap}
             instanceId={state.instance_id}
             onCommitParam={handleParamCommit}
-            onApplyPreset={handleApplyPreset}
+            /* NOTE: onApplyPreset is intentionally omitted in detached editor
+               until root adds atomic preset IPC endpoint. This prevents partial
+               application and multiple undo operations. */
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">
@@ -402,10 +416,17 @@ export function PluginEditorPage({
         ) : (
           <div className="plugin-editor-param-grid">
             {state.parameters.map((param) => {
-              const label = getParamDisplayName(param.id, param.name, t);
+              const label = getParamDisplayName(
+                state.plugin_id.backend,
+                state.plugin_id.id,
+                param.id,
+                param.name,
+                t,
+              );
               const cleanUnit = sanitizeUnit(param.unit);
 
-              if (param.id === "waveform") {
+              // Only exact built-in waveform parameters render as radio buttons
+              if (isExactBuiltin(state.plugin_id.backend) && param.id === "waveform") {
                 const currentWaveformIndex = Math.round(param.value);
                 return (
                   <div key={param.id} className="plugin-editor-param-item plugin-editor-waveform-item">

@@ -507,6 +507,51 @@ describe("PluginEditorPage", () => {
     // "choice" or "normalized" unit should NOT be displayed
     expect(container.textContent).not.toContain("choice");
     expect(container.textContent).not.toContain("normalized");
+
+    // Detached editor must NOT render sequential preset buttons
+    expect(container.querySelector(".synth-presets")).toBeNull();
+  });
+
+  it("does not treat external plugin named float.synth or with waveform parameter as builtin", async () => {
+    const externalSynthState: PluginEditorState = {
+      instance_id: "vst-fake-synth",
+      name: "float.synth", // External plugin coincidentally named float.synth
+      plugin_id: {
+        backend: "vst3",
+        id: "vst3:Vendor.float.synth",
+      },
+      enabled: true,
+      revision: 1,
+      parameters: [
+        {
+          id: "waveform",
+          name: "waveform",
+          unit: "none",
+          minimum: 0,
+          maximum: 10,
+          default_value: 0,
+          value: 2,
+        },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") {
+        return externalSynthState;
+      }
+      return null;
+    });
+
+    await renderPage("vst-fake-synth");
+
+    // Backend must be VST3
+    expect(container.textContent).toContain("VST3");
+
+    // Must NOT render SynthDevice waveform radio buttons
+    expect(container.querySelectorAll(".synth-waveforms button[role='radio']").length).toBe(0);
+
+    // Must render standard EffectParamSlider knob
+    expect(container.querySelectorAll("input.knob").length).toBe(1);
   });
 
   it("does not display internal unit 'normalized' in generic plugin view", async () => {
@@ -560,12 +605,28 @@ describe("PluginEditorPage", () => {
     });
 
     it("getBackendLabel returns clean backend labels", () => {
-      const mockT = (key: string) => key;
+      const mockT = (key: any) => key;
       expect(getBackendLabel("builtin", mockT)).toBe("Built-in");
       expect(getBackendLabel("built_in", mockT)).toBe("Built-in");
       expect(getBackendLabel("vst3", mockT)).toBe("VST3");
       expect(getBackendLabel("au", mockT)).toBe("AU");
       expect(getBackendLabel("clap", mockT)).toBe("CLAP");
+    });
+
+    it("getPluginDisplayName and getParamDisplayName require exact backend builtin", () => {
+      const mockT = (key: any) => `loc:${key}`;
+
+      // Builtin synth
+      expect(getPluginDisplayName("builtin", "float.synth", "float.synth", mockT)).toBe("loc:synth.title");
+      expect(getPluginDisplayName("builtin", "builtin:float.synth", "Synth", mockT)).toBe("loc:synth.title");
+
+      // External plugin with same name/id must NOT be localized as built-in
+      expect(getPluginDisplayName("vst3", "float.synth", "float.synth", mockT)).toBe("float.synth");
+      expect(getPluginDisplayName("vst3", "vst3:Vendor.float.synth", "My Synth", mockT)).toBe("My Synth");
+
+      // Param name mapping requires builtin
+      expect(getParamDisplayName("builtin", "float.synth", "attack_ms", "Attack Ms", mockT)).toBe("loc:synth.attack");
+      expect(getParamDisplayName("vst3", "float.synth", "attack_ms", "Attack Ms", mockT)).toBe("Attack Ms");
     });
 
     it("sanitizeUnit filters internal representation units", () => {
