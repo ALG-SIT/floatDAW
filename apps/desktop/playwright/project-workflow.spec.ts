@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
 
+test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
 test.beforeEach(async ({ page }) => {
   await installTauriFixture(page);
 });
@@ -20,7 +22,7 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   await page.getByTestId("add-audio-track").click();
   await expect(trackStatus).toHaveAttribute("data-track-count", "1");
   await expect(trackStatus).toHaveAttribute("data-revision", "1");
-  await expect(page.getByText("Audio 1", { exact: true }).first()).toBeVisible();
+  await expect(page.locator(".track-header-title").getByText("Audio 1", { exact: true })).toBeVisible();
 
   const [headerBounds, inputBounds] = await Promise.all([
     page.locator(".track-header").boundingBox(),
@@ -34,8 +36,8 @@ test("creates an audio track through the visible UI and supports undo/redo", asy
   // At the compact viewport used by the browser test, the Context Dock and
   // library share a side-panel slot. A contextual action must reveal its
   // destination instead of changing a panel that is currently hidden.
-  await page.getByRole("button", { name: /Scope/ }).click();
-  await expect(page.getByRole("heading", { name: "Context Dock · Partner" })).toBeVisible();
+  await page.getByRole("button", { name: "Assist", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Partner", exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Undo" }).click();
   await expect(trackStatus).toHaveAttribute("data-track-count", "0");

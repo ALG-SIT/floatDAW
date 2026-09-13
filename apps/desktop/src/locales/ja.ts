@@ -2,6 +2,23 @@ import type { MessageKey } from "./en";
 
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
+  "song.previewLoading": "波形を読み込み中…",
+  "song.previewUnavailable": "波形を取得できませんでした",
+  "song.overview": "曲全体のマップ",
+  "song.tracks": "{count} トラック",
+  "song.sections": "セクション",
+  "song.whole": "曲全体",
+  "song.add": "セクションを追加",
+  "song.name": "セクション名",
+  "song.atPlayhead": "再生位置から開始",
+  "song.empty": "曲の区切りを追加すると、目的の場所へ移動できます。",
+  "song.assist": "アシスト",
+  "song.details": "詳細",
+  "song.close": "パネルを閉じる",
+  "song.edit": "選択箇所を編集",
+  "song.select": "クリップを選択して音を編集",
+  "song.tools": "録音オプション",
+
   "app.import": "WAVを読み込む",
   "app.applying": "変更を反映中…",
   "app.saving": "保存中…",

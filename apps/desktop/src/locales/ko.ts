@@ -2,6 +2,23 @@ import type { MessageKey } from "./en";
 
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
+  "song.previewLoading": "파형 불러오는 중…",
+  "song.previewUnavailable": "파형을 불러올 수 없습니다",
+  "song.overview": "곡 전체 보기",
+  "song.tracks": "{count} 트랙",
+  "song.sections": "섹션",
+  "song.whole": "전체 곡",
+  "song.add": "섹션 추가",
+  "song.name": "섹션 이름",
+  "song.atPlayhead": "재생 위치에서 시작",
+  "song.empty": "곡에 섹션을 추가해 빠르게 이동하세요.",
+  "song.assist": "도움",
+  "song.details": "세부 정보",
+  "song.close": "패널 닫기",
+  "song.edit": "선택 편집",
+  "song.select": "클립을 선택해 편집하세요.",
+  "song.tools": "녹음 옵션",
+
   "app.import": "WAV 가져오기",
   "app.applying": "변경 적용 중…",
   "app.saving": "저장 중…",

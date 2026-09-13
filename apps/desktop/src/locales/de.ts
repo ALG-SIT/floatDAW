@@ -2,6 +2,23 @@ import type { MessageKey } from "./en";
 
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
+  "song.previewLoading": "Wellenform wird geladen…",
+  "song.previewUnavailable": "Wellenform nicht verfügbar",
+  "song.overview": "Songübersicht",
+  "song.tracks": "{count} Spuren",
+  "song.sections": "Abschnitte",
+  "song.whole": "Ganzer Song",
+  "song.add": "Abschnitt hinzufügen",
+  "song.name": "Abschnittsname",
+  "song.atPlayhead": "Beginnt am Abspielkopf",
+  "song.empty": "Markiere Songteile, um schnell zwischen ihnen zu wechseln.",
+  "song.assist": "Assistenz",
+  "song.details": "Details",
+  "song.close": "Panel schließen",
+  "song.edit": "Auswahl bearbeiten",
+  "song.select": "Wähle einen Clip, um seinen Klang zu bearbeiten.",
+  "song.tools": "Aufnahmeoptionen",
+
   "app.import": "WAV importieren",
   "app.applying": "Änderungen werden angewendet…",
   "app.saving": "Wird gespeichert…",

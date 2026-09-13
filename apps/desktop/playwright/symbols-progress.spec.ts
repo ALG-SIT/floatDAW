@@ -16,11 +16,13 @@ const track: TrackDetail = {
 test("symbols retain names and toggle semantics across transport and piano tools", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
+  await page.locator(".transport-options summary").click();
   const metronome = page.getByRole("button", { name: "Toggle Metronome", exact: true });
   await expect(metronome.locator('[data-icon="metronome"]')).toBeVisible();
   await expect(metronome).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByRole("button", { name: "Settings", exact: true }).locator('svg')).toBeVisible();
-  await page.getByRole("button", { name: "Piano midi · 1 clips 0", exact: true }).click();
+  await page.locator(".transport-options summary").click();
+  await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
   const hitbox = (await page.locator('[data-clip-id="clip-Piano"]').first().boundingBox())!;
   await page.mouse.click(hitbox.x + 30, hitbox.y + 14);
   await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();

@@ -1,3 +1,6 @@
+import { ClipPreview } from "./components/ClipPreview";
+import { SongOverview, SectionNavigator } from "./components/SongMap";
+import { songMap, type SongSection } from "./songMap";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
@@ -870,7 +873,7 @@ function ClipInspector({
         </label>
       </div>
       {clip.content.type === "audio" && (
-        <div style={{ marginTop: "1rem" }}>
+        <details className="clip-advanced"><summary>{t("song.details")}</summary><div className="clip-advanced-fields">
           <label>
             <span>{t("clip.timeStretch")}</span>
             <select value={stretchMode} disabled={busy} onChange={(event) => setStretchMode(event.target.value as typeof stretchMode)}>
@@ -952,7 +955,7 @@ function ClipInspector({
           >
             {t("clip.normalize")}
           </button>
-        </div>
+        </div></details>
       )}
     </section>
   );
@@ -1055,7 +1058,20 @@ export default function App() {
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
   const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
-  const [browserOpen, setBrowserOpen] = useState(true);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
+  const panelOpener = useRef<HTMLElement | null>(null);
+  const closeContext = useCallback(() => { setContextOpen(false); panelOpener.current?.focus(); }, []);
+  useEffect(() => {
+    if (!contextOpen) return;
+    document.querySelector<HTMLButtonElement>(".context-close")?.focus();
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeContext(); }
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [contextOpen, closeContext]);
   const [browserWidth, setBrowserWidth] = useState(() => {
     const saved = localStorage.getItem("float-browser-width");
     if (saved) {
@@ -1084,7 +1100,9 @@ export default function App() {
   // otherwise a successful action changes an invisible panel.
   const revealContextPanel = useCallback(
     (tab: "partner" | "inspector") => {
+      panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setContextTab(tab);
+      setContextOpen(true);
       if (windowWidth <= 1366) setBrowserOpen(false);
     },
     [windowWidth],
@@ -1107,7 +1125,7 @@ export default function App() {
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved, initialEditorHeight);
+    return clampBottomHeight(saved ?? 270, initialEditorHeight);
   });
 
   useEffect(() => {
@@ -1268,7 +1286,7 @@ export default function App() {
     stage?: string;
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
+  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
 
   // The piano roll needs vertical room for keys, velocity and controller lanes; grow the dock
   // once when it is opened at the compact mixer height so notes are not squeezed into ~4 rows.
@@ -1660,6 +1678,7 @@ export default function App() {
     if (profile === "mix") {
       setBrowserOpen(false);
       setBottomTab("mixer");
+      setContextOpen(false);
     } else if (profile === "partner") {
       setBrowserOpen(false);
       revealContextPanel("partner");
@@ -2518,16 +2537,21 @@ export default function App() {
     );
   }
 
-  const { columns, showLeftResizer, showRightResizer } = calculateGridColumns({
-    browserOpen,
-    isNarrow: windowWidth <= 1366,
-    browserWidth,
-    contextWidth
-  });
+  const columns = "minmax(0, 1fr)";
+  const showLeftResizer = false;
+  const showRightResizer = false;
+  const sections = songMap(ui.project).sections;
+  const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
+  const selectSection = (section: SongSection | null) => {
+    setSelectedSectionId(section?.id ?? null);
+    if (section) timelineRef.current?.focusRange(section.start, section.end);
+    else timelineRef.current?.fit();
+  };
+  const detailVisible = bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip;
 
   return (
     <main
-      className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomTab} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -2754,48 +2778,15 @@ export default function App() {
       />
 
       <section className="editor-pane">
+        <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" style={{ display: !browserOpen ? "inline-block" : undefined }} onClick={() => setBrowserOpen(true)} aria-label={t("browser.title")}><Icon name="sidebar" /></button><span className="app-mark">F</span><h1>Float</h1><span role="status" className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {isSaving ? t("app.saving") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
-            <p title={ui.project.project_path}>{ui.project.project_path}</p>
+            <div className="brand-row"><h1>Float</h1><span role="status" className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>{isSaving ? t("app.saving") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <div className="snap-control-topbar">
-              <button
-                className={`snap-toggle-btn${snapMode !== "off" ? " active" : ""}`}
-                onClick={() => setSnapMode(prev => prev === "off" ? "1/4" : "off")}
-                title={t("timeline.snap")}
-                aria-pressed={snapMode !== "off"}
-              >
-                <Icon name="snap" /> {t("timeline.snap")} {snapMode !== "off" ? "ON" : "OFF"}
-              </button>
-                <select
-                  className="snap-select-topbar"
-                  value={snapMode} disabled={snapMode === "off"}
-                  onChange={(e) => setSnapMode(e.target.value as SnapMode)}
-                  aria-label={t("timeline.snap")}
-                >
-                  <option value="off">{t("timeline.snapOff")}</option>
-                  <option value="bar">{t("timeline.snapBar")}</option>
-                  <option value="1/2">1/2</option>
-                  <option value="1/4">1/4</option>
-                  <option value="1/8">1/8</option>
-                  <option value="1/16">1/16</option>
-                  <option value="1/32">1/32</option>
-                  <option value="1/2t">1/2 Triplet</option>
-                  <option value="1/4t">1/4 Triplet</option>
-                  <option value="1/8t">1/8 Triplet</option>
-                  <option value="1/16t">1/16 Triplet</option>
-                  <option value="auto">{t("timeline.snapAuto")}</option>
-                </select>
-
-            </div>
-            <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
-              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} aria-pressed={layoutProfile === profile} onClick={() => applyLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
-            </div>
-            <span className={`backend backend-${backend?.state}`}>
-              {backend?.state ?? "unknown"}
-            </span>
+            <button className="library-toggle" aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="plus" /> {t("browser.title")}</button>
+            <button className="assist-toggle" aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /> {t("song.assist")}</button>
+            <button className="details-toggle" aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
@@ -2860,12 +2851,12 @@ export default function App() {
             <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} aria-pressed={ui.project.recording.recording} title={t("transport.record")}><Icon name="record" /><span className="sr-only">{t("transport.record")}</span></button>
           </div>
           <div className="transport-group transport-position">
-            <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
+            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
             <span title={t("transport.musicalPosition")}>
               {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
             </span>
           </div>
-          <div className="transport-group transport-options">
+          <details className="transport-options"><summary aria-label={t("song.tools")}><Icon name="metronome" /></summary><div className="transport-options-popover">
             <button
               className={transport?.loop_enabled ? "active" : ""}
               onClick={() => void toggleLoop()}
@@ -2892,7 +2883,7 @@ export default function App() {
             />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
 
-          </div>
+          </div></details>
           <label className="tempo-control">
             <input
               key={`tempo-${ui.project.tempo_bpm}`}
@@ -2900,6 +2891,7 @@ export default function App() {
               min="20"
               max="400"
               step="0.1"
+              aria-label={t("transport.tempo")}
               defaultValue={ui.project.tempo_bpm}
               disabled={ui.busy}
               onKeyDown={(event) => {
@@ -2943,6 +2935,7 @@ export default function App() {
             </button>
           </div>
         </nav>
+        </div>
 
         <details className="tempo-map-editor">
           <summary>
@@ -3001,20 +2994,11 @@ export default function App() {
           ))}
         </details>
 
-        <section className="intent-strip">
-          <Icon name="target" />
-          <div><span className="eyebrow">{t("intent.title")}</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
-          <button className="scope-chip" onClick={() => revealContextPanel("partner")}>
-            {selectedClip ? t("intent.scope", { name: selectedClip.track.name }) : t("intent.scopeAll")}
-          </button>
-          <span className="draft-count">
-            {pendingDrafts.length === 1
-              ? t("intent.draft", { count: pendingDrafts.length })
-              : t("intent.draftPlural", { count: pendingDrafts.length })}
-          </span>
-        </section>
+        <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
 
         <section className="timeline-section">
+          <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
+            onAdd={name => applyBatch({ label: `Add section ${name}`, commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
@@ -3169,6 +3153,7 @@ export default function App() {
           aria-valuenow={bottomHeight}
           aria-label="Mixer and Editor panel height resizer"
           className="resizer-bottom"
+          hidden={!detailVisible}
           onPointerDown={handleBottomPointerDown}
           onPointerUp={handleBottomPointerUpOrCancel}
           onPointerCancel={handleBottomPointerUpOrCancel}
@@ -3176,7 +3161,11 @@ export default function App() {
           onKeyDown={handleBottomKeyDown}
         />
 
-        <section className="bottom-dock" style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
+        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 64}px`, height: `${detailVisible ? bottomHeight : 64}px` }}>
+          {selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
+            <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
+            <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
+          </div>}
           <nav className="deck-tabs" role="tablist" aria-label="Editor detail panels">
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
@@ -3521,7 +3510,8 @@ export default function App() {
           ) : (
             <div className="dock-empty">{t("dock.selectMidiClip")}</div>
           ))}
-          {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
+          {bottomTab === "clip" && selectedClip && <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />}
+          {bottomTab === "clip" && (selectedClip ? <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>
 
       </section>
@@ -3539,10 +3529,10 @@ export default function App() {
         onKeyDown={handleRightKeyDown}
       />
 
-      <aside className="ai-pane" aria-label={t("inspector.askPartner")}>
+      <aside className="ai-pane" aria-label={t("inspector.askPartner")} hidden={!contextOpen}>
         <div className="context-header">
           <div><span className="eyebrow">CONTEXT</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
-          <span className="partner-mode">{t("partner.mode")}</span>
+          <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
         <nav className="context-tabs" role="tablist" aria-label="Context panels">
           {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
@@ -3969,8 +3959,8 @@ export default function App() {
               void applyBatch(batch, "ui", undefined, ui.project?.revision);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
-            onShowDeviceChain={() => setBottomTab("device")}
-            onShowClipDetail={() => setBottomTab("clip")}
+            onShowDeviceChain={() => { setBottomTab("device"); closeContext(); }}
+            onShowClipDetail={() => { setBottomTab("clip"); closeContext(); }}
             terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}

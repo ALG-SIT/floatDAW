@@ -1,2 +1,2 @@
-export const TRACK_COLORS = ["#57a5d8", "#d783b8", "#70c59b", "#dc9b59", "#9b8be0", "#d2c867", "#5fc5c8", "#d87070"];
+export const TRACK_COLORS = ["#c48872", "#c6a66b", "#91a38a", "#8d9fba", "#a496b5", "#bb9199", "#7ba5a1", "#ae9985"];
 export const trackColor = (index: number) => TRACK_COLORS[index % TRACK_COLORS.length];

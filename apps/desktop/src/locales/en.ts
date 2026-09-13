@@ -1,5 +1,22 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
+  "song.previewLoading": "Loading waveform…",
+  "song.previewUnavailable": "Waveform unavailable",
+  "song.overview": "Song overview",
+  "song.tracks": "{count} tracks",
+  "song.sections": "Sections",
+  "song.whole": "Whole song",
+  "song.add": "Add section",
+  "song.name": "Section name",
+  "song.atPlayhead": "Starts at the playhead",
+  "song.empty": "Mark the parts of your song to move between them.",
+  "song.assist": "Assist",
+  "song.details": "Details",
+  "song.close": "Close panel",
+  "song.edit": "Edit selection",
+  "song.select": "Select a clip to edit its sound.",
+  "song.tools": "Recording options",
+
   "app.import": "Import WAV",
   "app.applying": "Applying changes…",
   "app.saving": "Saving…",

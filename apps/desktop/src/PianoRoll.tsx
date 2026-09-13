@@ -1571,16 +1571,16 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "#1e1e1e" }}>
+      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
         {/* Left selector sidebar */}
-        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "#252525", zIndex: 2 }}>
+        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
           <select
             value={laneType}
             onChange={(e) => {
               setLaneType(e.target.value as any);
               setSelectedEventIndices([]);
             }}
-            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "#111", color: "#fff", border: "1px solid #444" }}
+            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid #444" }}
             title={t("piano.laneType")}
           >
             <option value="pitch_bend">{t("piano.pitchBend")}</option>
@@ -1600,7 +1600,7 @@ export function PianoRoll({
                   setCcNumber(Math.max(0, Math.min(127, Number(e.target.value))));
                   setSelectedEventIndices([]);
                 }}
-                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "#111", color: "#fff", border: "1px solid #444" }}
+                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid #444" }}
               />
             </div>
           )}

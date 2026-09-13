@@ -1,13 +1,13 @@
 import {
   ArrowDown, ArrowRight, ArrowUp, AudioLines,
-  Circle, FileAudio, KeyboardMusic, Magnet, MessageSquare,
+  Circle, Ellipsis, FileAudio, KeyboardMusic, Magnet, MessageSquare,
   Metronome, Minus, MousePointer2, PanelLeft, Pencil, Play, Plus, Redo2, Repeat2,
   Save, Search, Settings, SlidersHorizontal, Square, Target, Trash2, Undo2, X,
 } from "lucide-react";
 
 const icons = {
   arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
-  record: Circle,
+  record: Circle, more: Ellipsis,
   fileAudio: FileAudio, instrument: KeyboardMusic,
   snap: Magnet, partner: MessageSquare, metronome: Metronome, minus: Minus,
   select: MousePointer2, sidebar: PanelLeft, draw: Pencil, play: Play, plus: Plus,

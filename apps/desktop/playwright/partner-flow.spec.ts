@@ -21,7 +21,7 @@ test("conversation keeps input stable through waiting, retry and navigation", as
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: /Scope/ }).click();
+  await page.getByRole("button", { name: "Assist", exact: true }).click();
   const input = page.locator(".ai-chat-composer textarea");
   const y = async () => (await input.boundingBox())!.y;
   const initialY = await y();

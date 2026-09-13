@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { TrackDetail, ParameterMetadata } from "../types";
-import Knob, { formatPan } from "./Knob";
+import { Icon } from "./Icon";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
 import { useI18n } from "../i18n";
@@ -39,7 +39,6 @@ export default function TrackHeader({
   index,
   selected,
   gain,
-  pan,
   isLast,
   armed,
   inputSource,
@@ -72,7 +71,7 @@ export default function TrackHeader({
   const automationCount = expanded ? (track.automation?.length ?? 0) : 0;
   // The input picker occupies its own row so long device names never overlap
   // the arrangement canvas. Keep this base height in sync with Timeline.
-  const headerHeight = 96 + (automationCount * 60) + (expanded ? 24 : 0);
+  const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
 
   return (
     <article
@@ -188,7 +187,7 @@ export default function TrackHeader({
             setMenu(!menu);
           }}
         >
-          …
+          <Icon name="more" />
         </button>
         {menu && (
           <div
@@ -224,31 +223,12 @@ export default function TrackHeader({
         )}
       </div>
       <div className="track-header-controls">
-        <Knob
-          size="small"
-          value={gain}
-          min={-60}
-          max={6}
-          defaultValue={0}
-          label={t("track.gain")}
-          format={(v) => `${v.toFixed(1)} dB`}
-          onChange={(v) => onMixChange("volume", v)}
-          onCommit={() => onCommit("volume")}
-          onCancel={() => onCancel("volume")}
-        />
-        <Knob
-          size="small"
-          value={pan}
-          min={-1}
-          max={1}
-          defaultValue={0}
-          centerSnap
-          label={t("track.pan")}
-          format={formatPan}
-          onChange={(v) => onMixChange("pan", v)}
-          onCommit={() => onCommit("pan")}
-          onCancel={() => onCancel("pan")}
-        />
+        <input type="range" className="track-gain-slider" min={-60} max={6} step={0.5} value={gain}
+          aria-label={`${track.name}, ${t("track.gain")}`} title={`${gain.toFixed(1)} dB`}
+          onClick={event => event.stopPropagation()}
+          onChange={event => onMixChange("volume", Number(event.target.value))}
+          onPointerUp={() => onCommit("volume")} onKeyUp={() => onCommit("volume")}
+          onBlur={() => onCommit("volume")} onPointerCancel={() => onCancel("volume")} />
         <button
           className={track.mute ? "active" : ""}
           aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
@@ -293,7 +273,7 @@ export default function TrackHeader({
               onArm?.();
             }}
           >
-            ●
+            <Icon name="record" size={10} />
           </button>
         )}
         {(track.kind === "audio" || track.kind === "midi") && (

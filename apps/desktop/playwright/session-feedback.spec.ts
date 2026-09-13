@@ -110,5 +110,5 @@ test("empty-project actions remain reachable above a tall mixer", async ({ page 
   expect(box.y + box.height).toBeLessThanOrEqual(viewport.y + viewport.height);
   await page.screenshot({ path: "../../artifacts/ux-session/empty-actions.png" });
   await action.click();
-  await expect(page.getByRole("heading", { name: "Context Dock · Partner" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Partner", exact: true })).toBeVisible();
 });
