@@ -7,11 +7,79 @@
 #![deny(missing_docs)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
 
 /// Callback used by the child-owned editor to report bounded GUI events.
 pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f64, u64);
+
+/// Maximum number of audio buses accepted by the adapter.
+pub const MAX_AUDIO_BUSES: usize = 16;
+
+/// Role of an audio bus in a VST3 component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vst3BusRole {
+    /// The primary program input or output.
+    Main,
+    /// An auxiliary input used as a sidechain.
+    Sidechain,
+    /// An auxiliary output.
+    Auxiliary,
+}
+
+/// Descriptor for one VST3 audio bus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vst3AudioBusDescriptor {
+    /// Zero-based VST3 bus index.
+    pub index: u32,
+    /// Host-visible bus name.
+    pub name: String,
+    /// Negotiated channel count. Only one and two are supported.
+    pub channels: u32,
+    /// Bus role derived from `BusInfo::busType` and direction.
+    pub role: Vst3BusRole,
+    /// Whether this is the primary bus.
+    pub is_main: bool,
+    /// Whether this is a sidechain input.
+    pub is_sidechain: bool,
+    /// Whether the component currently has this bus active.
+    pub active: bool,
+    /// Whether the adapter can negotiate mono.
+    pub supports_mono: bool,
+    /// Whether the adapter can negotiate stereo.
+    pub supports_stereo: bool,
+}
+
+/// Complete audio bus descriptor returned by a VST3 processor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Vst3BusDescriptor {
+    /// Audio input buses, including sidechains.
+    pub inputs: Vec<Vst3AudioBusDescriptor>,
+    /// Audio output buses, including auxiliary outputs.
+    pub outputs: Vec<Vst3AudioBusDescriptor>,
+}
+
+/// Borrowed audio input for one VST3 bus. A missing channel means a disconnected
+/// input; the bridge supplies silence to the component for that channel.
+pub struct Vst3InputBus<'a> {
+    /// Number of channels requested for this bus.
+    pub channels: u32,
+    /// First channel samples, or `None` for a disconnected input.
+    pub left: Option<&'a [f32]>,
+    /// Second channel samples, or `None` for a mono/disconnected channel.
+    pub right: Option<&'a [f32]>,
+}
+
+/// Borrowed audio output for one VST3 bus.
+pub struct Vst3OutputBus<'a> {
+    /// Number of channels requested for this bus.
+    pub channels: u32,
+    /// First channel destination.
+    pub left: &'a mut [f32],
+    /// Second channel destination for stereo; must be empty for mono.
+    pub right: &'a mut [f32],
+}
 
 /// Environment variable pointing at a local Steinberg VST3 SDK checkout.
 pub const VST3_SDK_DIR_ENV: &str = "STEINBERG_VST3_SDK_DIR";
@@ -230,7 +298,23 @@ pub fn scan_bundle(bundle_path: impl AsRef<Path>) -> Result<Vec<Vst3ClassInfo>, 
 
 /// SDK-backed VST3 processor handle.
 pub struct Vst3Processor {
+    owner: Arc<Vst3ProcessorOwner>,
+}
+
+struct Vst3ProcessorOwner {
     raw: *mut ffi::FloatVst3Handle,
+}
+
+// SAFETY: the native handle is an opaque child-owned object. The owner only
+// keeps its lifetime; processing and controller calls remain serialized by
+// the child worker/main-thread protocol.
+unsafe impl Send for Vst3ProcessorOwner {}
+unsafe impl Sync for Vst3ProcessorOwner {}
+
+impl Drop for Vst3ProcessorOwner {
+    fn drop(&mut self) {
+        ffi::destroy(self.raw);
+    }
 }
 
 // SAFETY: the opaque SDK handle is owned by exactly one worker thread. The
@@ -273,7 +357,9 @@ impl Vst3Processor {
             max_samples_per_block,
             restart_flags,
         )
-        .map(|raw| Self { raw })
+        .map(|raw| Self {
+            owner: Arc::new(Vst3ProcessorOwner { raw }),
+        })
     }
 
     /// Returns how many audio input buses the loaded component declares.
@@ -281,7 +367,7 @@ impl Vst3Processor {
     /// Zero means the component is an instrument and must be rendered without
     /// an audio input.
     pub fn audio_input_bus_count(&self) -> i32 {
-        ffi::audio_input_bus_count(self.raw)
+        ffi::audio_input_bus_count(self.owner.raw)
     }
 
     /// Returns how many event input buses the loaded component declares.
@@ -289,17 +375,35 @@ impl Vst3Processor {
     /// Zero means note and controller events would be discarded, so a host can
     /// decide not to route MIDI to this component at all.
     pub fn event_input_bus_count(&self) -> i32 {
-        ffi::event_input_bus_count(self.raw)
+        ffi::event_input_bus_count(self.owner.raw)
+    }
+
+    /// Returns the complete audio bus layout captured during instantiation.
+    pub fn audio_bus_descriptor(&self) -> Vst3BusDescriptor {
+        ffi::audio_bus_descriptor(self.owner.raw)
+    }
+
+    /// Negotiates mono or stereo arrangements for every declared audio bus.
+    ///
+    /// The two slices must contain exactly the declared input and output buses.
+    /// The operation is performed before processing and rejects unsupported
+    /// widths without entering the RT path.
+    pub fn negotiate_bus_layout(
+        &mut self,
+        input_channels: &[u32],
+        output_channels: &[u32],
+    ) -> Result<(), Vst3Error> {
+        ffi::negotiate_bus_layout(self.owner.raw, input_channels, output_channels)
     }
 
     /// Returns the plugin-reported processing latency.
     pub fn latency_samples(&self) -> u32 {
-        ffi::latency_samples(self.raw)
+        ffi::latency_samples(self.owner.raw)
     }
 
     /// Restarts the component by cycling its active state (e.g. to update latency).
     pub fn restart_component(&mut self) {
-        ffi::restart_component(self.raw);
+        ffi::restart_component(self.owner.raw);
     }
 
     /// Sets a normalized VST3 parameter value.
@@ -308,7 +412,7 @@ impl Vst3Processor {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
-        ffi::set_parameter_normalized(self.raw, parameter_id, value)
+        ffi::set_parameter_normalized(self.owner.raw, parameter_id, value)
     }
 
     /// Restores a normalized value after a host-side gesture rejection.
@@ -321,12 +425,12 @@ impl Vst3Processor {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
-        ffi::restore_parameter_normalized(self.raw, parameter_id, value)
+        ffi::restore_parameter_normalized(self.owner.raw, parameter_id, value)
     }
 
     /// Clears any accumulated parameter changes.
     pub fn clear_parameter_changes(&mut self) {
-        ffi::clear_parameter_changes(self.raw);
+        ffi::clear_parameter_changes(self.owner.raw);
     }
 
     /// Installs a non-RT callback for controller gesture events.
@@ -339,17 +443,17 @@ impl Vst3Processor {
         context: *mut std::ffi::c_void,
         callback: Option<EditorEventCallback>,
     ) {
-        ffi::set_editor_event_sink(self.raw, context, callback);
+        ffi::set_editor_event_sink(self.owner.raw, context, callback);
     }
 
     /// Accumulates one parameter change for the next processing block.
     pub fn add_parameter_change(&mut self, parameter_id: u32, sample_offset: i32, value: f64) {
-        ffi::add_parameter_change(self.raw, parameter_id, sample_offset, value);
+        ffi::add_parameter_change(self.owner.raw, parameter_id, sample_offset, value);
     }
 
     /// Clears MIDI note events accumulated for the next processing block.
     pub fn clear_note_events(&mut self) {
-        ffi::clear_note_events(self.raw);
+        ffi::clear_note_events(self.owner.raw);
     }
 
     /// Accumulates one sample-accurate MIDI note event for the next processing block.
@@ -370,27 +474,27 @@ impl Vst3Processor {
 
     /// Accumulates one sample-accurate raw MIDI channel event for the next block.
     pub fn add_midi_event(&mut self, sample_offset: i32, status: u8, data1: u8, data2: u8) -> bool {
-        ffi::add_midi_event(self.raw, sample_offset, status, data1, data2)
+        ffi::add_midi_event(self.owner.raw, sample_offset, status, data1, data2)
     }
 
     /// Returns the number of parameters.
     pub fn parameter_count(&self) -> i32 {
-        ffi::get_parameter_count(self.raw)
+        ffi::get_parameter_count(self.owner.raw)
     }
 
     /// Returns parameter metadata at the given index.
     pub fn parameter_info(&self, index: i32) -> Option<ffi::FloatVst3ParameterInfo> {
-        ffi::get_parameter_info(self.raw, index)
+        ffi::get_parameter_info(self.owner.raw, index)
     }
 
     /// Converts a plain parameter value to a normalized value.
     pub fn plain_to_normalized(&self, parameter_id: u32, plain: f64) -> f64 {
-        ffi::plain_to_normalized(self.raw, parameter_id, plain)
+        ffi::plain_to_normalized(self.owner.raw, parameter_id, plain)
     }
 
     /// Converts a normalized parameter value to a plain value.
     pub fn normalized_to_plain(&self, parameter_id: u32, normalized: f64) -> f64 {
-        ffi::normalized_to_plain(self.raw, parameter_id, normalized)
+        ffi::normalized_to_plain(self.owner.raw, parameter_id, normalized)
     }
 
     /// Processes one stereo block.
@@ -407,7 +511,7 @@ impl Vst3Processor {
             .min(output_left.len())
             .min(output_right.len());
         ffi::process(
-            self.raw,
+            self.owner.raw,
             &input_left[..frames],
             &input_right[..frames],
             &mut output_left[..frames],
@@ -415,14 +519,35 @@ impl Vst3Processor {
         )
     }
 
+    /// Processes all audio buses with caller-owned, preallocated buffers.
+    ///
+    /// Bus order is the descriptor order. Inputs and outputs are validated
+    /// against the negotiated layout; no bus is silently dropped or folded
+    /// into the main stereo path.
+    pub fn process_buses(
+        &mut self,
+        inputs: &[Vst3InputBus<'_>],
+        outputs: &mut [Vst3OutputBus<'_>],
+    ) -> Result<(), Vst3Error> {
+        ffi::process_buses(self.owner.raw, inputs, outputs)
+    }
+
     /// Captures the component state bytes via `IComponent::getState`.
     pub fn state(&self) -> Result<Vec<u8>, Vst3Error> {
-        ffi::get_state(self.raw)
+        ffi::get_state(self.owner.raw)
     }
 
     /// Restores component state bytes via `IComponent::setState`.
     pub fn set_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
-        ffi::set_state(self.raw, state)
+        ffi::set_state(self.owner.raw, state)
+    }
+
+    /// Restores only processor state via `IComponent::setState`.
+    ///
+    /// Controller state is a main-thread operation and is exposed separately by
+    /// [`Vst3EditorHost::set_controller_component_state`].
+    pub fn set_component_state(&mut self, state: &[u8]) -> Result<(), Vst3Error> {
+        ffi::set_component_state(self.owner.raw, state)
     }
 
     /// Creates the editor view for the plug-in if supported.
@@ -436,25 +561,27 @@ impl Vst3Processor {
     /// its worker thread. It lets the child main thread create a view lazily
     /// without moving the processor or making a second instance.
     pub fn editor_host(&self) -> Vst3EditorHost {
-        Vst3EditorHost { owner: self.raw }
+        Vst3EditorHost {
+            owner: Arc::clone(&self.owner),
+        }
     }
 }
 
 /// Non-owning main-thread access to one processor's VST3 controller.
 pub struct Vst3EditorHost {
-    owner: *mut ffi::FloatVst3Handle,
+    owner: Arc<Vst3ProcessorOwner>,
 }
 
 impl Vst3EditorHost {
     /// Creates the editor view on the caller's thread when supported.
     pub fn create_view(&self) -> Option<Vst3View> {
-        let raw_view = ffi::create_view(self.owner);
+        let raw_view = ffi::create_view(self.owner.raw);
         if raw_view.is_null() {
             None
         } else {
             Some(Vst3View {
                 raw: raw_view,
-                owner: self.owner,
+                owner: Arc::clone(&self.owner),
             })
         }
     }
@@ -465,14 +592,19 @@ impl Vst3EditorHost {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
-        ffi::restore_controller_parameter(self.owner, parameter_id, value)
+        ffi::restore_controller_parameter(self.owner.raw, parameter_id, value)
+    }
+
+    /// Restores controller state on the caller's (child main) thread.
+    pub fn set_controller_component_state(&self, state: &[u8]) -> Result<(), Vst3Error> {
+        ffi::set_controller_state(self.owner.raw, state)
     }
 }
 
 /// VST3 plug-in editor view handle.
 pub struct Vst3View {
     raw: *mut std::ffi::c_void,
-    owner: *mut ffi::FloatVst3Handle,
+    owner: Arc<Vst3ProcessorOwner>,
 }
 
 impl Vst3View {
@@ -480,7 +612,9 @@ impl Vst3View {
     pub fn from_raw(raw: *mut std::ffi::c_void) -> Self {
         Self {
             raw,
-            owner: std::ptr::null_mut(),
+            owner: Arc::new(Vst3ProcessorOwner {
+                raw: std::ptr::null_mut(),
+            }),
         }
     }
 
@@ -492,7 +626,10 @@ impl Vst3View {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
-        Vst3EditorHost { owner: self.owner }.restore_parameter_normalized(parameter_id, value)
+        Vst3EditorHost {
+            owner: Arc::clone(&self.owner),
+        }
+        .restore_parameter_normalized(parameter_id, value)
     }
 
     /// Returns the raw view pointer.
@@ -581,9 +718,7 @@ impl Drop for Vst3View {
 }
 
 impl Drop for Vst3Processor {
-    fn drop(&mut self) {
-        ffi::destroy(self.raw);
-    }
+    fn drop(&mut self) {}
 }
 
 /// VST3 adapter errors surfaced as unavailable/degraded graph warnings.
@@ -600,6 +735,18 @@ pub enum Vst3Error {
     Runtime {
         /// Human-readable failure reason.
         reason: String,
+    },
+    /// A caller supplied a malformed process buffer or bus list.
+    #[error("invalid VST3 process buffer: {reason}")]
+    InvalidBuffer {
+        /// Human-readable validation reason.
+        reason: &'static str,
+    },
+    /// The component exposes a bus layout the adapter cannot represent.
+    #[error("unsupported VST3 bus layout: {reason}")]
+    UnsupportedBusLayout {
+        /// Human-readable layout reason.
+        reason: &'static str,
     },
 }
 
@@ -637,6 +784,36 @@ mod ffi {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct FloatVst3BusInfo {
+        index: c_int,
+        name: [c_char; 128],
+        channels: c_int,
+        role: c_int,
+        is_main: c_int,
+        is_sidechain: c_int,
+        active: c_int,
+        supports_mono: c_int,
+        supports_stereo: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FloatVst3InputBus {
+        channels: c_int,
+        left: *const f32,
+        right: *const f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FloatVst3OutputBus {
+        channels: c_int,
+        left: *mut f32,
+        right: *mut f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct FloatVst3ClassInfo {
         cid: [c_char; 33],
         name: [c_char; 128],
@@ -663,6 +840,20 @@ mod ffi {
         ) -> *mut FloatVst3Handle;
         fn float_vst3_audio_input_bus_count(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_event_input_bus_count(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_get_audio_bus_info(
+            handle: *mut FloatVst3Handle,
+            inputs: *mut FloatVst3BusInfo,
+            input_capacity: c_int,
+            outputs: *mut FloatVst3BusInfo,
+            output_capacity: c_int,
+        ) -> c_int;
+        fn float_vst3_negotiate_bus_layout(
+            handle: *mut FloatVst3Handle,
+            input_channels: *const c_int,
+            input_count: c_int,
+            output_channels: *const c_int,
+            output_count: c_int,
+        ) -> c_int;
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
@@ -733,8 +924,26 @@ mod ffi {
             out_r: *mut f32,
             frames: c_int,
         ) -> c_int;
+        fn float_vst3_process_buses(
+            handle: *mut FloatVst3Handle,
+            inputs: *const FloatVst3InputBus,
+            input_count: c_int,
+            outputs: *const FloatVst3OutputBus,
+            output_count: c_int,
+            frames: c_int,
+        ) -> c_int;
         fn float_vst3_get_state(handle: *mut FloatVst3Handle) -> FloatVst3StateBytes;
         fn float_vst3_set_state(
+            handle: *mut FloatVst3Handle,
+            bytes: *const c_uchar,
+            len: usize,
+        ) -> c_int;
+        fn float_vst3_set_component_state(
+            handle: *mut FloatVst3Handle,
+            bytes: *const c_uchar,
+            len: usize,
+        ) -> c_int;
+        fn float_vst3_set_controller_state(
             handle: *mut FloatVst3Handle,
             bytes: *const c_uchar,
             len: usize,
@@ -825,6 +1034,98 @@ mod ffi {
         } else {
             // SAFETY: raw is a live processor handle while Vst3Processor is alive.
             unsafe { float_vst3_event_input_bus_count(raw) }
+        }
+    }
+
+    pub fn audio_bus_descriptor(raw: *mut FloatVst3Handle) -> super::Vst3BusDescriptor {
+        let mut inputs = [FloatVst3BusInfo {
+            index: 0,
+            name: [0; 128],
+            channels: 0,
+            role: 0,
+            is_main: 0,
+            is_sidechain: 0,
+            active: 0,
+            supports_mono: 0,
+            supports_stereo: 0,
+        }; super::MAX_AUDIO_BUSES];
+        let mut outputs = inputs;
+        let input_count = unsafe {
+            float_vst3_get_audio_bus_info(
+                raw,
+                inputs.as_mut_ptr(),
+                super::MAX_AUDIO_BUSES as c_int,
+                outputs.as_mut_ptr(),
+                super::MAX_AUDIO_BUSES as c_int,
+            )
+        };
+        if input_count < 0 {
+            return super::Vst3BusDescriptor::default();
+        }
+        let output_count = input_count >> 16;
+        let input_count = input_count & 0xffff;
+        let to_descriptor = |entry: FloatVst3BusInfo| super::Vst3AudioBusDescriptor {
+            index: entry.index.max(0) as u32,
+            name: c_array_to_string(&entry.name),
+            channels: entry.channels.max(0) as u32,
+            role: match entry.role {
+                1 => super::Vst3BusRole::Sidechain,
+                2 => super::Vst3BusRole::Auxiliary,
+                _ => super::Vst3BusRole::Main,
+            },
+            is_main: entry.is_main != 0,
+            is_sidechain: entry.is_sidechain != 0,
+            active: entry.active != 0,
+            supports_mono: entry.supports_mono != 0,
+            supports_stereo: entry.supports_stereo != 0,
+        };
+        super::Vst3BusDescriptor {
+            inputs: inputs[..input_count as usize]
+                .iter()
+                .copied()
+                .map(to_descriptor)
+                .collect(),
+            outputs: outputs[..output_count as usize]
+                .iter()
+                .copied()
+                .map(to_descriptor)
+                .collect(),
+        }
+    }
+
+    pub fn negotiate_bus_layout(
+        raw: *mut FloatVst3Handle,
+        input_channels: &[u32],
+        output_channels: &[u32],
+    ) -> Result<(), Vst3Error> {
+        if input_channels.len() > super::MAX_AUDIO_BUSES
+            || output_channels.len() > super::MAX_AUDIO_BUSES
+            || input_channels
+                .iter()
+                .chain(output_channels)
+                .any(|channels| !matches!(channels, 1 | 2))
+        {
+            return Err(Vst3Error::UnsupportedBusLayout {
+                reason: "only mono and stereo buses are supported",
+            });
+        }
+        let input_channels: Vec<c_int> = input_channels.iter().map(|&v| v as c_int).collect();
+        let output_channels: Vec<c_int> = output_channels.iter().map(|&v| v as c_int).collect();
+        let ok = unsafe {
+            float_vst3_negotiate_bus_layout(
+                raw,
+                input_channels.as_ptr(),
+                input_channels.len() as c_int,
+                output_channels.as_ptr(),
+                output_channels.len() as c_int,
+            )
+        };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::UnsupportedBusLayout {
+                reason: "VST3 rejected the requested bus arrangement",
+            })
         }
     }
 
@@ -1064,6 +1365,111 @@ mod ffi {
         }
     }
 
+    pub fn process_buses(
+        raw: *mut FloatVst3Handle,
+        inputs: &[super::Vst3InputBus<'_>],
+        outputs: &mut [super::Vst3OutputBus<'_>],
+    ) -> Result<(), Vst3Error> {
+        if inputs.len() > super::MAX_AUDIO_BUSES || outputs.len() > super::MAX_AUDIO_BUSES {
+            return Err(Vst3Error::UnsupportedBusLayout {
+                reason: "too many audio buses",
+            });
+        }
+        let mut frames = None;
+        let mut native_inputs = [FloatVst3InputBus {
+            channels: 0,
+            left: ptr::null(),
+            right: ptr::null(),
+        }; super::MAX_AUDIO_BUSES];
+        for (index, bus) in inputs.iter().enumerate() {
+            if !matches!(bus.channels, 1 | 2) {
+                return Err(Vst3Error::UnsupportedBusLayout {
+                    reason: "only mono and stereo buses are supported",
+                });
+            }
+            let bus_frames = bus.left.or(bus.right).map_or(0, |slice| slice.len());
+            if bus.left.is_some_and(|slice| slice.len() != bus_frames)
+                || bus.right.is_some_and(|slice| slice.len() != bus_frames)
+            {
+                return Err(Vst3Error::InvalidBuffer {
+                    reason: "input channels have different frame counts",
+                });
+            }
+            if let Some(expected) = frames {
+                if expected != bus_frames {
+                    return Err(Vst3Error::InvalidBuffer {
+                        reason: "buses have different frame counts",
+                    });
+                }
+            } else {
+                frames = Some(bus_frames);
+            }
+            native_inputs[index] = FloatVst3InputBus {
+                channels: bus.channels as c_int,
+                left: bus.left.map_or(ptr::null(), |slice| slice.as_ptr()),
+                right: bus.right.map_or(ptr::null(), |slice| slice.as_ptr()),
+            };
+        }
+        let mut native_outputs = [FloatVst3OutputBus {
+            channels: 0,
+            left: ptr::null_mut(),
+            right: ptr::null_mut(),
+        }; super::MAX_AUDIO_BUSES];
+        for (index, bus) in outputs.iter_mut().enumerate() {
+            if !matches!(bus.channels, 1 | 2) {
+                return Err(Vst3Error::UnsupportedBusLayout {
+                    reason: "only mono and stereo buses are supported",
+                });
+            }
+            let bus_frames = bus.left.len();
+            if (bus.channels == 2 && bus.right.len() != bus_frames)
+                || (bus.channels == 1 && !bus.right.is_empty())
+            {
+                return Err(Vst3Error::InvalidBuffer {
+                    reason: "output channels have different frame counts",
+                });
+            }
+            if let Some(expected) = frames {
+                if expected != bus_frames {
+                    return Err(Vst3Error::InvalidBuffer {
+                        reason: "buses have different frame counts",
+                    });
+                }
+            } else {
+                frames = Some(bus_frames);
+            }
+            native_outputs[index] = FloatVst3OutputBus {
+                channels: bus.channels as c_int,
+                left: bus.left.as_mut_ptr(),
+                right: if bus.channels == 2 {
+                    bus.right.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                },
+            };
+        }
+        let frames = i32::try_from(frames.unwrap_or(0)).map_err(|_| Vst3Error::InvalidBuffer {
+            reason: "block too large",
+        })?;
+        let ok = unsafe {
+            float_vst3_process_buses(
+                raw,
+                native_inputs.as_ptr(),
+                inputs.len() as c_int,
+                native_outputs.as_ptr(),
+                outputs.len() as c_int,
+                frames,
+            )
+        };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "process failed".to_owned(),
+            })
+        }
+    }
+
     pub fn get_state(raw: *mut FloatVst3Handle) -> Result<Vec<u8>, Vst3Error> {
         // SAFETY: raw is a live processor handle while Vst3Processor is alive.
         let bytes = unsafe { float_vst3_get_state(raw) };
@@ -1097,6 +1503,36 @@ mod ffi {
         } else {
             Err(Vst3Error::Runtime {
                 reason: "setState failed".to_owned(),
+            })
+        }
+    }
+
+    fn state_ptr(state: &[u8]) -> *const c_uchar {
+        if state.is_empty() {
+            ptr::null()
+        } else {
+            state.as_ptr()
+        }
+    }
+
+    pub fn set_component_state(raw: *mut FloatVst3Handle, state: &[u8]) -> Result<(), Vst3Error> {
+        // SAFETY: state remains live for the duration of the synchronous ABI call.
+        if unsafe { float_vst3_set_component_state(raw, state_ptr(state), state.len()) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "set component state failed".to_owned(),
+            })
+        }
+    }
+
+    pub fn set_controller_state(raw: *mut FloatVst3Handle, state: &[u8]) -> Result<(), Vst3Error> {
+        // SAFETY: state remains live for the duration of the synchronous ABI call.
+        if unsafe { float_vst3_set_controller_state(raw, state_ptr(state), state.len()) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "set controller state failed".to_owned(),
             })
         }
     }
@@ -1154,6 +1590,20 @@ mod ffi {
 
     pub fn event_input_bus_count(_raw: *mut FloatVst3Handle) -> i32 {
         0
+    }
+
+    pub fn audio_bus_descriptor(_raw: *mut FloatVst3Handle) -> super::Vst3BusDescriptor {
+        super::Vst3BusDescriptor::default()
+    }
+
+    pub fn negotiate_bus_layout(
+        _raw: *mut FloatVst3Handle,
+        _input_channels: &[u32],
+        _output_channels: &[u32],
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
     }
 
     pub fn destroy(_raw: *mut FloatVst3Handle) {}
@@ -1263,6 +1713,16 @@ mod ffi {
         })
     }
 
+    pub fn process_buses(
+        _raw: *mut FloatVst3Handle,
+        _inputs: &[super::Vst3InputBus<'_>],
+        _outputs: &mut [super::Vst3OutputBus<'_>],
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
     pub fn get_state(_raw: *mut FloatVst3Handle) -> Result<Vec<u8>, Vst3Error> {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
@@ -1270,6 +1730,21 @@ mod ffi {
     }
 
     pub fn set_state(_raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn set_component_state(_raw: *mut FloatVst3Handle, _state: &[u8]) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn set_controller_state(
+        _raw: *mut FloatVst3Handle,
+        _state: &[u8],
+    ) -> Result<(), Vst3Error> {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
         })
@@ -1485,6 +1960,42 @@ mod tests {
             .unwrap();
         assert_eq!(first_left, second_left);
         assert_eq!(first_right, second_right);
+    }
+
+    #[test]
+    fn sdk_backed_again_process_buses_keeps_descriptor_and_rejects_widths() {
+        let Some(bundle) = sdk_bundle_or_skip("AGain", discover_again_bundle()) else {
+            return;
+        };
+        let mut processor =
+            Vst3Processor::load(&bundle, 48_000.0, 128, std::ptr::null_mut()).unwrap();
+        let descriptor = processor.audio_bus_descriptor();
+        assert_eq!(descriptor.inputs.len(), 1);
+        assert_eq!(descriptor.outputs.len(), 1);
+        assert!(descriptor.inputs[0].is_main);
+        assert!(descriptor.outputs[0].is_main);
+        assert!(descriptor.inputs[0].active);
+        assert!(matches!(
+            processor.negotiate_bus_layout(&[4], &[2]),
+            Err(Vst3Error::UnsupportedBusLayout { .. })
+        ));
+        let input = [0.5_f32; 128];
+        let mut left = [0.0_f32; 128];
+        let mut right = [0.0_f32; 128];
+        let input_bus = Vst3InputBus {
+            channels: 2,
+            left: Some(&input),
+            right: Some(&input),
+        };
+        let output_bus = Vst3OutputBus {
+            channels: 2,
+            left: &mut left,
+            right: &mut right,
+        };
+        processor
+            .process_buses(std::slice::from_ref(&input_bus), &mut [output_bus])
+            .unwrap();
+        assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
     }
 
     #[test]

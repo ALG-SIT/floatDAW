@@ -30,6 +30,34 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
+static constexpr int32_t kMaxAudioBuses = 16;
+
+struct FloatVst3BusInfo {
+    int32_t index;
+    char name[128];
+    int32_t channels;
+    int32_t role;
+    int32_t is_main;
+    int32_t is_sidechain;
+    int32_t active;
+    int32_t supports_mono;
+    int32_t supports_stereo;
+};
+
+struct FloatVst3InputBus {
+    int32_t channels;
+    const float* left;
+    const float* right;
+};
+
+struct FloatVst3OutputBus {
+    int32_t channels;
+    float* left;
+    float* right;
+};
+
+extern "C" void copy_tchar_to_utf8(const TChar* src, char* dst, size_t dst_len);
+
 namespace {
 
 void set_error(char* error, size_t error_len, const std::string& message) {
@@ -460,13 +488,16 @@ struct FloatVst3Handle {
         int32 count {0};
     } input_events;
     ProcessContext context {};
-    AudioBusBuffers input_bus {};
-    AudioBusBuffers output_bus {};
-    Sample32* inputs[2] {};
-    Sample32* outputs[2] {};
+    AudioBusBuffers input_buses[kMaxAudioBuses] {};
+    AudioBusBuffers output_buses[kMaxAudioBuses] {};
+    Sample32* input_channels[kMaxAudioBuses][2] {};
+    Sample32* output_channels[kMaxAudioBuses][2] {};
     float last_gain {1.0f};
     uint32_t latency {0};
     int32 audio_input_buses {0};
+    int32 audio_output_buses {0};
+    FloatVst3BusInfo input_bus_info[kMaxAudioBuses] {};
+    FloatVst3BusInfo output_bus_info[kMaxAudioBuses] {};
     std::atomic<uint32_t>* restart_flags {nullptr};
     FloatComponentHandler handler;
 
@@ -563,6 +594,44 @@ bool decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
     return false;
 }
 
+bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
+    handle.audio_input_buses = handle.component->getBusCount(kAudio, kInput);
+    handle.audio_output_buses = handle.component->getBusCount(kAudio, kOutput);
+    if (handle.audio_input_buses < 0 || handle.audio_output_buses < 0 ||
+        handle.audio_input_buses > kMaxAudioBuses || handle.audio_output_buses > kMaxAudioBuses) {
+        error = "component declares too many audio buses";
+        return false;
+    }
+    for (int32 direction = 0; direction < 2; ++direction) {
+        const auto bus_direction = direction == 0 ? kInput : kOutput;
+        const int32 count = direction == 0 ? handle.audio_input_buses : handle.audio_output_buses;
+        auto* entries = direction == 0 ? handle.input_bus_info : handle.output_bus_info;
+        for (int32 index = 0; index < count; ++index) {
+            BusInfo info {};
+            if (handle.component->getBusInfo(kAudio, bus_direction, index, info) != kResultOk) {
+                error = "IComponent::getBusInfo failed";
+                return false;
+            }
+            if (info.channelCount != 1 && info.channelCount != 2) {
+                error = "VST3 audio bus has unsupported channel width";
+                return false;
+            }
+            auto& entry = entries[index];
+            std::memset(&entry, 0, sizeof(entry));
+            entry.index = index;
+            copy_tchar_to_utf8(info.name, entry.name, sizeof(entry.name));
+            entry.channels = info.channelCount;
+            entry.is_main = info.busType == kMain ? 1 : 0;
+            entry.is_sidechain = direction == 0 && info.busType == kAux ? 1 : 0;
+            entry.role = entry.is_sidechain ? 1 : (direction == 1 && info.busType == kAux ? 2 : 0);
+            entry.active = 0;
+            entry.supports_mono = 1;
+            entry.supports_stereo = 1;
+        }
+    }
+    return true;
+}
+
 bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
     std::fill(handle.midi_mapping, handle.midi_mapping + kCountCtrlNumber, kNoParamId);
     if (handle.component->initialize(nullptr) != kResultOk) {
@@ -609,19 +678,39 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
     }
 
     // An instrument reports no audio input bus. Activating bus 0 of a bus list
-    // that has no entries is what made SDK-backed instrument hosting impossible:
-    // the component refused setup and the whole load failed.
-    handle.audio_input_buses = handle.component->getBusCount(kAudio, kInput);
-    const int32 event_input_buses = handle.component->getBusCount(kEvent, kInput);
-    SpeakerArrangement inputs[] = {SpeakerArr::kStereo};
-    SpeakerArrangement outputs[] = {SpeakerArr::kStereo};
-    if (handle.audio_input_buses > 0) {
-        handle.processor->setBusArrangements(inputs, 1, outputs, 1);
-        handle.component->activateBus(kAudio, kInput, 0, true);
-    } else {
-        handle.processor->setBusArrangements(nullptr, 0, outputs, 1);
+    // that has no entries is what made SDK-backed instrument hosting impossible.
+    if (!fill_audio_bus_info(handle, error)) {
+        return false;
     }
-    handle.component->activateBus(kAudio, kOutput, 0, true);
+    const int32 event_input_buses = handle.component->getBusCount(kEvent, kInput);
+    SpeakerArrangement inputs[kMaxAudioBuses] {};
+    SpeakerArrangement outputs[kMaxAudioBuses] {};
+    for (int32 bus = 0; bus < handle.audio_input_buses; ++bus) {
+        inputs[bus] = handle.input_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    for (int32 bus = 0; bus < handle.audio_output_buses; ++bus) {
+        outputs[bus] = handle.output_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    if (handle.processor->setBusArrangements(
+            handle.audio_input_buses ? inputs : nullptr, handle.audio_input_buses,
+            handle.audio_output_buses ? outputs : nullptr, handle.audio_output_buses) != kResultOk) {
+        error = "VST3 rejected its reported audio bus arrangements";
+        return false;
+    }
+    for (int32 bus = 0; bus < handle.audio_input_buses; ++bus) {
+        if (handle.component->activateBus(kAudio, kInput, bus, true) != kResultOk) {
+            error = "VST3 input bus activation failed";
+            return false;
+        }
+        handle.input_bus_info[bus].active = 1;
+    }
+    for (int32 bus = 0; bus < handle.audio_output_buses; ++bus) {
+        if (handle.component->activateBus(kAudio, kOutput, bus, true) != kResultOk) {
+            error = "VST3 output bus activation failed";
+            return false;
+        }
+        handle.output_bus_info[bus].active = 1;
+    }
     // Note and controller events only reach a plug-in through an active event
     // bus; without this an instrument received an empty event list every block.
     for (int32 bus = 0; bus < event_input_buses; ++bus) {
@@ -743,6 +832,48 @@ int32_t float_vst3_audio_input_bus_count(FloatVst3Handle* handle) {
 int32_t float_vst3_event_input_bus_count(FloatVst3Handle* handle) {
     if (!handle || !handle->component) return 0;
     return handle->component->getBusCount(kEvent, kInput);
+}
+
+int32_t float_vst3_get_audio_bus_info(FloatVst3Handle* handle, FloatVst3BusInfo* inputs,
+                                      int32_t input_capacity, FloatVst3BusInfo* outputs,
+                                      int32_t output_capacity) {
+    if (!handle || !inputs || !outputs || input_capacity < handle->audio_input_buses ||
+        output_capacity < handle->audio_output_buses) {
+        return -1;
+    }
+    std::memcpy(inputs, handle->input_bus_info,
+                sizeof(FloatVst3BusInfo) * handle->audio_input_buses);
+    std::memcpy(outputs, handle->output_bus_info,
+                sizeof(FloatVst3BusInfo) * handle->audio_output_buses);
+    return handle->audio_input_buses | (handle->audio_output_buses << 16);
+}
+
+int32_t float_vst3_negotiate_bus_layout(FloatVst3Handle* handle, const int32_t* input_channels,
+                                        int32_t input_count, const int32_t* output_channels,
+                                        int32_t output_count) {
+    if (!handle || input_count != handle->audio_input_buses ||
+        output_count != handle->audio_output_buses ||
+        (input_count > 0 && !input_channels) || (output_count > 0 && !output_channels)) {
+        return 0;
+    }
+    SpeakerArrangement inputs[kMaxAudioBuses] {};
+    SpeakerArrangement outputs[kMaxAudioBuses] {};
+    for (int32_t i = 0; i < input_count; ++i) {
+        if (input_channels[i] != 1 && input_channels[i] != 2) return 0;
+        inputs[i] = input_channels[i] == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    for (int32_t i = 0; i < output_count; ++i) {
+        if (output_channels[i] != 1 && output_channels[i] != 2) return 0;
+        outputs[i] = output_channels[i] == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    if (handle->processor->setBusArrangements(
+            input_count ? inputs : nullptr, input_count,
+            output_count ? outputs : nullptr, output_count) != kResultOk) {
+        return 0;
+    }
+    for (int32_t i = 0; i < input_count; ++i) handle->input_bus_info[i].channels = input_channels[i];
+    for (int32_t i = 0; i < output_count; ++i) handle->output_bus_info[i].channels = output_channels[i];
+    return 1;
 }
 
 void float_vst3_destroy(FloatVst3Handle* handle) {
@@ -868,9 +999,6 @@ int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double 
     if (!handle) {
         return 0;
     }
-    if (handle->controller) {
-        handle->controller->setParamNormalized(param_id, normalized);
-    }
     handle->last_gain = static_cast<float>(normalized);
     handle->input_params.add_change(param_id, 0, normalized);
     return 1;
@@ -881,11 +1009,6 @@ int32_t float_vst3_restore_param(FloatVst3Handle* handle, uint32_t param_id, dou
         return 0;
     }
     normalized = std::clamp(normalized, 0.0, 1.0);
-    if (handle->controller) {
-        handle->handler.set_editor_callbacks_suppressed(true);
-        handle->controller->setParamNormalized(param_id, normalized);
-        handle->handler.set_editor_callbacks_suppressed(false);
-    }
     handle->last_gain = static_cast<float>(normalized);
     handle->input_params.add_change(param_id, 0, normalized);
     return 1;
@@ -955,22 +1078,35 @@ int32_t float_vst3_decode_midi_controller(uint8_t status, uint8_t data1, uint8_t
     return 1;
 }
 
-int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
-                           float* out_l, float* out_r, int32_t frames) {
-    if (!handle || frames < 0) {
-        return 0;
+int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBus* inputs,
+                                 int32_t input_count, const FloatVst3OutputBus* outputs,
+                                 int32_t output_count, int32_t frames) {
+    if (!handle || frames < 0 || input_count != handle->audio_input_buses ||
+        output_count != handle->audio_output_buses ||
+        (input_count > 0 && !inputs) || (output_count > 0 && !outputs)) return 0;
+    for (int32_t bus = 0; bus < input_count; ++bus) {
+        if (inputs[bus].channels != handle->input_bus_info[bus].channels ||
+            inputs[bus].channels < 1 || inputs[bus].channels > 2) return 0;
+        auto& target = handle->input_buses[bus];
+        auto& channels = handle->input_channels[bus];
+        channels[0] = const_cast<float*>(inputs[bus].left);
+        channels[1] = const_cast<float*>(inputs[bus].right);
+        target.numChannels = inputs[bus].channels;
+        target.channelBuffers32 = channels;
+        target.silenceFlags = (channels[0] ? 0ULL : 1ULL) | (channels[1] ? 0ULL : 2ULL);
     }
-    handle->inputs[0] = const_cast<float*>(in_l);
-    handle->inputs[1] = const_cast<float*>(in_r);
-    handle->outputs[0] = out_l;
-    handle->outputs[1] = out_r;
-    handle->input_bus.numChannels = 2;
-    handle->input_bus.silenceFlags = 0;
-    handle->input_bus.channelBuffers32 = handle->inputs;
-    handle->output_bus.numChannels = 2;
-    handle->output_bus.silenceFlags = 0;
-    handle->output_bus.channelBuffers32 = handle->outputs;
-
+    for (int32_t bus = 0; bus < output_count; ++bus) {
+        if (outputs[bus].channels != handle->output_bus_info[bus].channels ||
+            outputs[bus].channels < 1 || outputs[bus].channels > 2 || !outputs[bus].left ||
+            (outputs[bus].channels == 2 && !outputs[bus].right)) return 0;
+        auto& target = handle->output_buses[bus];
+        auto& channels = handle->output_channels[bus];
+        channels[0] = outputs[bus].left;
+        channels[1] = outputs[bus].right;
+        target.numChannels = outputs[bus].channels;
+        target.channelBuffers32 = channels;
+        target.silenceFlags = 0;
+    }
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     handle->context.systemTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
     handle->context.projectTimeSamples += frames;
@@ -980,10 +1116,10 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     data.processMode = kRealtime;
     data.symbolicSampleSize = kSample32;
     data.numSamples = frames;
-    data.numInputs = handle->audio_input_buses > 0 ? 1 : 0;
-    data.numOutputs = 1;
-    data.inputs = handle->audio_input_buses > 0 ? &handle->input_bus : nullptr;
-    data.outputs = &handle->output_bus;
+    data.numInputs = input_count;
+    data.numOutputs = output_count;
+    data.inputs = input_count > 0 ? handle->input_buses : nullptr;
+    data.outputs = output_count > 0 ? handle->output_buses : nullptr;
     data.inputParameterChanges = &handle->input_params;
     data.outputParameterChanges = &handle->output_params;
     data.inputEvents = &handle->input_events;
@@ -992,25 +1128,19 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     handle->input_params.clear();
     handle->input_events.clear();
 
-    if (result == kResultOk && handle->controller) {
-        int32_t num_params = handle->output_params.getParameterCount();
-        for (int32_t i = 0; i < num_params; ++i) {
-            if (auto* queue = handle->output_params.getParameterData(i)) {
-                ParamID id = queue->getParameterId();
-                int32_t num_points = queue->getPointCount();
-                if (num_points > 0) {
-                    ParamValue valueNormalized = 0;
-                    int32_t sampleOffset = 0;
-                    if (queue->getPoint(num_points - 1, sampleOffset, valueNormalized) == kResultOk) {
-                        handle->controller->setParamNormalized(id, valueNormalized);
-                    }
-                }
-            }
-        }
-    }
     handle->output_params.clear();
 
     return result == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
+                           float* out_l, float* out_r, int32_t frames) {
+    if (!handle || handle->audio_input_buses > 1 || handle->audio_output_buses > 1) return 0;
+    FloatVst3InputBus input {2, in_l, in_r};
+    FloatVst3OutputBus output {2, out_l, out_r};
+    return float_vst3_process_buses(handle, handle->audio_input_buses ? &input : nullptr,
+                                    handle->audio_input_buses, &output,
+                                    handle->audio_output_buses, frames);
 }
 
 FloatVst3StateBytes float_vst3_get_state(FloatVst3Handle* handle) {
@@ -1035,16 +1165,26 @@ FloatVst3StateBytes float_vst3_get_state(FloatVst3Handle* handle) {
     return result;
 }
 
+int32_t float_vst3_set_component_state(FloatVst3Handle*, const uint8_t*, size_t);
+int32_t float_vst3_set_controller_state(FloatVst3Handle*, const uint8_t*, size_t);
+
 int32_t float_vst3_set_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
-    if (!handle || !handle->component) {
-        return 0;
-    }
+    if (float_vst3_set_component_state(handle, bytes, len) == 0) return 0;
+    return !handle || !handle->controller || float_vst3_set_controller_state(handle, bytes, len) == 1;
+}
+
+int32_t float_vst3_set_component_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
+    if (!handle || !handle->component) return 0;
     auto* stream = new MemoryStateStream(bytes, len);
-    auto result = handle->component->setState(stream);
-    if (result == kResultOk && handle->controller) {
-        stream->seek(0, IBStream::kIBSeekSet, nullptr);
-        handle->controller->setComponentState(stream);
-    }
+    const auto result = handle->component->setState(stream);
+    stream->release();
+    return result == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_set_controller_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
+    if (!handle || !handle->controller) return 0;
+    auto* stream = new MemoryStateStream(bytes, len);
+    const auto result = handle->controller->setComponentState(stream);
     stream->release();
     return result == kResultOk ? 1 : 0;
 }
