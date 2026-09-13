@@ -11,8 +11,8 @@ use float_clap_host_adapter::{
 };
 use float_core::{
     AutomationLaneState, AutomationTarget, BeatTick, ClipExtent, ClipPlacement, CurveShape,
-    DurationValue, Fade, FadeCurve, InstanceId, MediaId, MeterMap, MidiEventKind, Project,
-    StretchMode, TempoMap, TrackId, TrackKind,
+    DurationValue, Fade, FadeCurve, InstanceId, MediaId, MeterMap, MidiEventKind, PluginBusPort,
+    Project, StretchMode, TempoMap, TrackId, TrackKind,
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
@@ -30,6 +30,172 @@ const EFFECT_RAMP_MILLISECONDS: u32 = 30;
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
+
+/// One negotiated audio bus exposed by a plugin adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginBusInfo {
+    /// Zero-based bus index.
+    pub index: u32,
+    /// Number of channels; only mono and stereo are currently supported.
+    pub channels: u32,
+    /// Adapter-provided display name.
+    pub name: String,
+}
+
+/// Non-RT plugin bus layout supplied by the adapter during graph compilation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginBusDescriptor {
+    /// Input buses, including sidechain inputs.
+    pub inputs: Vec<PluginBusInfo>,
+    /// Output buses, including auxiliary outputs.
+    pub outputs: Vec<PluginBusInfo>,
+    /// Reported plugin latency used by path planning.
+    pub latency_samples: u32,
+}
+
+/// Explicit channel adaptation selected by the graph planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginBusChannelMode {
+    /// Source and destination have the same channel count.
+    Native,
+    /// Mono source is duplicated to a stereo destination.
+    MonoToStereo,
+    /// Stereo source is downmixed to a mono destination.
+    StereoToMono,
+}
+
+/// One validated, pre-RT bus binding plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginBusRoutePlan {
+    /// Source track and output endpoint.
+    pub source: TrackId,
+    /// Destination track and input endpoint.
+    pub destination: TrackId,
+    /// Validated source output endpoint.
+    pub source_output: PluginBusPort,
+    /// Validated destination input endpoint.
+    pub destination_input: PluginBusPort,
+    /// Explicit channel conversion required by this route.
+    pub channel_mode: PluginBusChannelMode,
+    /// Combined source and destination plugin latency for PDC planning.
+    pub path_latency_samples: u32,
+}
+
+/// Validates one persisted plugin bus route against adapter descriptors without touching RT state.
+pub fn plan_plugin_bus_routes(
+    project: &Project,
+    descriptors: &HashMap<InstanceId, PluginBusDescriptor>,
+) -> Result<Vec<PluginBusRoutePlan>, GraphCompileError> {
+    let mut plans = Vec::new();
+    for route in project.mixer().sends() {
+        let (Some(source_output), Some(destination_input)) =
+            (&route.source_output, &route.destination_input)
+        else {
+            if route.source_output.is_some() || route.destination_input.is_some() {
+                return Err(GraphCompileError::InvalidPluginBusRoute(
+                    "source and destination plugin bus endpoints must be specified together",
+                ));
+            }
+            continue;
+        };
+        if route.source == route.destination {
+            return Err(GraphCompileError::InvalidPluginBusRoute(
+                "plugin bus route cannot target its source track",
+            ));
+        }
+        let source_track =
+            project
+                .track(route.source)
+                .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                    "source track is missing",
+                ))?;
+        let destination_track =
+            project
+                .track(route.destination)
+                .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                    "destination track is missing",
+                ))?;
+        let source_desc = descriptors.get(&source_output.instance).ok_or(
+            GraphCompileError::InvalidPluginBusRoute("source plugin bus descriptor is missing"),
+        )?;
+        let destination_desc = descriptors.get(&destination_input.instance).ok_or(
+            GraphCompileError::InvalidPluginBusRoute(
+                "destination plugin bus descriptor is missing",
+            ),
+        )?;
+        if !source_track
+            .chain()
+            .iter()
+            .any(|effect| effect.id() == source_output.instance)
+            || !destination_track
+                .chain()
+                .iter()
+                .any(|effect| effect.id() == destination_input.instance)
+        {
+            return Err(GraphCompileError::InvalidPluginBusRoute(
+                "plugin bus instance is not on its route track",
+            ));
+        }
+        let output = source_desc
+            .outputs
+            .iter()
+            .find(|bus| bus.index == source_output.bus)
+            .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                "source output bus is unavailable",
+            ))?;
+        let input = destination_desc
+            .inputs
+            .iter()
+            .find(|bus| bus.index == destination_input.bus)
+            .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                "destination input bus is unavailable",
+            ))?;
+        let channel_mode = channel_mode_for(output.channels, input.channels)?;
+        plans.push(PluginBusRoutePlan {
+            source: route.source,
+            destination: route.destination,
+            source_output: source_output.clone(),
+            destination_input: destination_input.clone(),
+            channel_mode,
+            path_latency_samples: source_desc
+                .latency_samples
+                .saturating_add(destination_desc.latency_samples),
+        });
+    }
+    Ok(plans)
+}
+
+fn channel_mode_for(
+    output_channels: u32,
+    input_channels: u32,
+) -> Result<PluginBusChannelMode, GraphCompileError> {
+    match (output_channels, input_channels) {
+        (1, 1) | (2, 2) => Ok(PluginBusChannelMode::Native),
+        (1, 2) => Ok(PluginBusChannelMode::MonoToStereo),
+        (2, 1) => Ok(PluginBusChannelMode::StereoToMono),
+        _ => Err(GraphCompileError::InvalidPluginBusRoute(
+            "plugin bus channel count must be mono or stereo",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod plugin_bus_planner_tests {
+    use super::*;
+
+    #[test]
+    fn planner_requires_explicit_mono_conversion_direction() {
+        assert_eq!(
+            channel_mode_for(1, 2).unwrap(),
+            PluginBusChannelMode::MonoToStereo
+        );
+        assert_eq!(
+            channel_mode_for(2, 1).unwrap(),
+            PluginBusChannelMode::StereoToMono
+        );
+        assert!(channel_mode_for(4, 2).is_err());
+    }
+}
 
 /// v3 §5 graph compilation failure.
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -80,6 +246,9 @@ pub enum GraphCompileError {
     /// Persisted bus sends contained a cycle that command validation should reject.
     #[error("bus send routing contains a cycle")]
     RoutingCycle,
+    /// A persisted plugin bus route failed descriptor or channel validation.
+    #[error("invalid plugin bus route: {0}")]
+    InvalidPluginBusRoute(&'static str),
 }
 
 /// One effect that was bypassed while compiling a playable degraded graph.
