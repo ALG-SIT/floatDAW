@@ -1,6 +1,8 @@
 /** English UI dictionary. The key set here is the source of truth (ja must match). */
 export const en = {
   "app.import": "Import WAV",
+  "app.applying": "Applying changes…",
+  "app.saving": "Saving…",
   "app.save": "Save",
   "app.settings": "Settings",
   "transport.record": "Record",
@@ -23,6 +25,7 @@ export const en = {
   "tabs.piano": "Piano Roll",
   "tabs.clip": "Clip",
   "dock.selectMidiClip": "Select a MIDI clip",
+  "export.preparing": "Preparing audio export…",
   "export.title": "Export Audio",
   "export.outputPath": "Output Path:",
   "export.browse": "Browse...",
@@ -76,6 +79,7 @@ export const en = {
   "settings.applied": "Audio settings applied",
   "settings.applyFailed": "Failed to apply: {message}",
   "settings.loading": "Loading...",
+  "settings.defaultDevice": "Default",
   "settings.close": "Close",
 
   "peakmeter.resetTitle": "Click to reset clip indicator",
@@ -242,6 +246,7 @@ export const en = {
   "synth.preset.keys": "Keys",
 
   // Piano Roll
+  "piano.noteActions": "Note actions",
   "piano.title": "Piano Roll",
   "piano.notesCount": "{count} notes",
   "piano.addNote": "Add Note",
@@ -414,6 +419,7 @@ export const en = {
   "automation.clearConfirm": "Are you sure you want to clear all automation points on this lane?",
   "browser.previewTitle": "Preview Playback",
   "browser.previewAdd": "Add File",
+  "browser.previewRemove": "Remove {name} from preview",
   "browser.previewClear": "Clear All",
   "browser.previewPlay": "Play",
   "browser.previewStop": "Stop",

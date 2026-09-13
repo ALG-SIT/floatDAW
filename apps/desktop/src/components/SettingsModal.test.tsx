@@ -73,7 +73,8 @@ describe("SettingsModal", () => {
   it("lists output devices and marks the default", () => {
     const html = render("en", { initialTab: "audio" });
     expect(html).toContain("Studio Interface");
-    expect(html).toContain("★");
+    expect(html).toContain("(Default)");
+    expect(html).not.toContain("★");
     expect(html).toContain("Built-in Output");
   });
 

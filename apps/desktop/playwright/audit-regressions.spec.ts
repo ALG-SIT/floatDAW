@@ -35,8 +35,8 @@ test("clip selection changes the effect target and the piano roll fits a small w
     const footer = await page.locator(".status-bar").boundingBox();
     return lane!.y + lane!.height <= footer!.y;
   }).toBe(true);
-  const workspace = await page.locator(".piano-roll-workspace").boundingBox();
-  expect(workspace!.height).toBeGreaterThan(100);
+  // Viewport resizing also updates the dock allocation on the next React turn.
+  await expect.poll(async () => (await page.locator(".piano-roll-workspace").boundingBox())?.height ?? 0).toBeGreaterThan(100);
 });
 
 test("an unset loop offers an actionable instruction and audio history is visible", async ({ page }) => {

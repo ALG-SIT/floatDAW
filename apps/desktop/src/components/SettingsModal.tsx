@@ -233,7 +233,7 @@ export default function SettingsModal({
                 {outputDevices.map((device) => (
                   <option key={device.id} value={device.id}>
                     {device.name}
-                    {device.is_default_output ? " ★" : ""}
+                    {device.is_default_output ? ` (${t("settings.defaultDevice")})` : ""}
                   </option>
                 ))}
               </select>

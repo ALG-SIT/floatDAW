@@ -1,3 +1,5 @@
+import { ProgressIndicator } from "./components/ProgressIndicator";
+import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import { startAsyncPoll } from "./asyncPoll";
@@ -1013,6 +1015,12 @@ export default function App() {
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const chatViewportRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef({ follow: true, top: 0 });
+  useEffect(() => {
+    const viewport = chatViewportRef.current;
+    if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
+  }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
@@ -1284,6 +1292,7 @@ export default function App() {
   });
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgressReceived, setExportProgressReceived] = useState(false);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [trackColors, setTrackColors] = useState<Record<string, string>>(() => {
     try {
@@ -1541,7 +1550,7 @@ export default function App() {
         // any chance to emit. Minting it backend-side and returning it from `invoke` lost the
         // terminal event for fast (cache-hit) imports, hanging this promise forever.
         const jobId = newJobId();
-        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, progress: 0, stage: "validate" });
+        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, stage: "validate" });
 
         try {
           await runImportJob(
@@ -1595,13 +1604,23 @@ export default function App() {
     [run],
   );
 
+  const [isSaving, setIsSaving] = useState(false);
+  const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
-    await run(async () => {
-      await invoke("save_project");
-      const project = await invoke<DesktopStateType>("query_state");
-      markProjectionApplied(project.revision);
-      dispatch({ type: "project", project });
-    }, false);
+    if (saveGateRef.current) return;
+    saveGateRef.current = true;
+    setIsSaving(true);
+    try {
+      await run(async () => {
+        await invoke("save_project");
+        const project = await invoke<DesktopStateType>("query_state");
+        markProjectionApplied(project.revision);
+        dispatch({ type: "project", project });
+      }, false);
+    } finally {
+      saveGateRef.current = false;
+      setIsSaving(false);
+    }
   }, [run]);
 
   const addAudioTrack = useCallback(async () => {
@@ -1736,8 +1755,10 @@ export default function App() {
   }, [transport]);
 
   const startExport = useCallback(async () => {
+    let unlisten: (() => void) | undefined;
     try {
       setIsExporting(true);
+      setExportProgressReceived(false);
       setExportProgress({
         progress: 0,
         current_track: null,
@@ -1747,11 +1768,12 @@ export default function App() {
         degraded: false,
       });
 
-      const unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
+      unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
+        setExportProgressReceived(true);
         setExportProgress(event.payload);
         if (event.payload.done) {
           setIsExporting(false);
-          unlisten();
+          unlisten?.();
         }
       });
 
@@ -1759,9 +1781,10 @@ export default function App() {
         config: exportConfig,
       });
     } catch (error) {
+      unlisten?.();
       setIsExporting(false);
       setExportProgress({
-        progress: 1.0,
+        progress: 0,
         current_track: null,
         error: errorMessage(error),
         done: true,
@@ -2375,6 +2398,7 @@ export default function App() {
     if (!reuseLastUserMessage) setChatMessages(nextMessages);
     setAiPrompt("");
     setLastPrompt(prompt);
+    chatScrollRef.current.follow = true;
     setAiGenerating(true);
     setAiError(null);
 
@@ -2462,13 +2486,13 @@ export default function App() {
     ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
     : recentFiles;
   const paletteCommands = [
-    { label: "Import audio", icon: "⌘", action: () => void chooseAndImportAudio() },
-    { label: "Add audio track", icon: "⌘", action: () => void addAudioTrack() },
-    { label: "Add MIDI track", icon: "⌘", action: () => void addMidiTrack() },
-    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "⌘", action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
-    { label: "Save project", icon: "⌘", action: () => void saveProject() },
-    { label: "Ask Partner about selection", icon: "◇", action: () => revealContextPanel("partner") },
-    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "⌥B", action: () => setBrowserOpen(!browserOpen) },
+    { label: "Import audio", icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
+    { label: "Add audio track", icon: "audio" as const, action: () => void addAudioTrack() },
+    { label: "Add MIDI track", icon: "instrument" as const, action: () => void addMidiTrack() },
+    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
+    { label: "Save project", icon: "save" as const, action: () => void saveProject() },
+    { label: "Ask Partner about selection", icon: "partner" as const, action: () => revealContextPanel("partner") },
+    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
   ];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
@@ -2524,9 +2548,9 @@ export default function App() {
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
+          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}><Icon name="close" /></button>
           <label className="search-field">
-            <span aria-hidden="true">⌕</span>
+            <Icon name="search" />
             <input value={browserQuery} onChange={(event) => setBrowserQuery(event.target.value)} placeholder={t("browser.searchPlaceholder")} />
             <kbd>⌘F</kbd>
           </label>
@@ -2537,10 +2561,10 @@ export default function App() {
         <div className="browser-tree">
           <p className="tree-label">{t("browser.addToProject")}</p>
           <div className="add-surface" aria-label={t("browser.addToProject")}>
-            <button onClick={() => void startRecordingFromEmpty()}><span aria-hidden="true">●</span><strong>{t("browser.record")}</strong></button>
-            <button onClick={() => void chooseAndImportAudio()}><span aria-hidden="true">⌁</span><strong>{t("browser.file")}</strong></button>
-            <button onClick={() => void addMidiTrack()}><span aria-hidden="true">♬</span><strong>{t("browser.instrument")}</strong></button>
-            <button onClick={() => void addLoopFolder()}><span aria-hidden="true">↻</span><strong>{t("browser.loops")}</strong></button>
+            <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
+            <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
+            <button onClick={() => void addMidiTrack()}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
+            <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <p className="tree-label">{t("browser.loopLibrary")}</p>
           <div className="loop-library">
@@ -2548,9 +2572,9 @@ export default function App() {
               <button className="loop-library-empty" onClick={() => void addLoopFolder()}>{t("browser.chooseLoopFolder")}</button>
             ) : loopEntries.slice(0, 50).map((loop) => (
               <article key={loop.id} className="loop-entry">
-                <button aria-label={t("browser.previewLoop", { name: loop.name })} onClick={() => void playFilePreview(loop.path)}>{playingPreview === loop.path ? "■" : "▶"}</button>
+                <button aria-label={t("browser.previewLoop", { name: loop.name })} onClick={() => void playFilePreview(loop.path)}><Icon name={playingPreview === loop.path ? "stop" : "play"} /></button>
                 <span title={loop.path}><strong>{loop.name}</strong><small>{loop.tags.join(" · ") || t("browser.audioLoop")}</small></span>
-                <button aria-label={t("browser.addLoop", { name: loop.name })} onClick={() => void importFiles([loop.path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}>＋</button>
+                <button aria-label={t("browser.addLoop", { name: loop.name })} onClick={() => void importFiles([loop.path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}><Icon name="plus" /></button>
               </article>
             ))}
           </div>
@@ -2601,7 +2625,7 @@ export default function App() {
                 }}
                 style={{ flex: 1, padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "4px", color: "#fff" }}
               >
-                ＋ {t("browser.previewAdd")}
+                <Icon name="plus" /> {t("browser.previewAdd")}
               </button>
               {recentFiles.length > 0 && (
                 <button 
@@ -2651,17 +2675,17 @@ export default function App() {
                       <div style={{ display: "flex", gap: "4px", flexShrink: 0, alignItems: "center" }}>
                         {isPlaying ? (
                           <button 
-                            onClick={(e) => { e.stopPropagation(); stopPreview(); }} 
+                            aria-label={t("browser.previewStop")} onClick={(e) => { e.stopPropagation(); stopPreview(); }}
                             style={{ background: "#ff4444", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
-                            ■
+                            <Icon name="stop" />
                           </button>
                         ) : (
                           <button 
-                            onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }} 
+                            aria-label={t("browser.previewPlay")} onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }}
                             style={{ background: "rgba(255,255,255,0.15)", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
-                            ▶
+                            <Icon name="play" />
                           </button>
                         )}
                         <button 
@@ -2675,9 +2699,10 @@ export default function App() {
                               return next;
                             });
                           }} 
+                          aria-label={t("browser.previewRemove", { name })}
                           style={{ background: "transparent", border: "none", color: "#888", padding: "2px 4px", cursor: "pointer", fontSize: "10px" }}
                         >
-                          ×
+                          <Icon name="close" />
                         </button>
                       </div>
                     </div>
@@ -2711,7 +2736,7 @@ export default function App() {
           </div>
         </div>
         <button className="import-drop" disabled={ui.busy || !!importActivity} onClick={() => void chooseAndImportAudio()}>
-          <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
+          <Icon name="plus" /><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
         </button>
       </aside>
 
@@ -2731,7 +2756,7 @@ export default function App() {
       <section className="editor-pane">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" style={{ display: !browserOpen ? "inline-block" : undefined }} onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><button className="icon-button browser-trigger" style={{ display: !browserOpen ? "inline-block" : undefined }} onClick={() => setBrowserOpen(true)} aria-label={t("browser.title")}><Icon name="sidebar" /></button><span className="app-mark">F</span><h1>Float</h1><span role="status" className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {isSaving ? t("app.saving") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
             <p title={ui.project.project_path}>{ui.project.project_path}</p>
           </div>
           <div className="topbar-actions">
@@ -2742,15 +2767,15 @@ export default function App() {
                 title={t("timeline.snap")}
                 aria-pressed={snapMode !== "off"}
               >
-                <span aria-hidden="true">🧲</span> {t("timeline.snap")} {snapMode !== "off" ? "ON" : "OFF"}
+                <Icon name="snap" /> {t("timeline.snap")} {snapMode !== "off" ? "ON" : "OFF"}
               </button>
-              {snapMode !== "off" && (
                 <select
                   className="snap-select-topbar"
-                  value={snapMode}
+                  value={snapMode} disabled={snapMode === "off"}
                   onChange={(e) => setSnapMode(e.target.value as SnapMode)}
                   aria-label={t("timeline.snap")}
                 >
+                  <option value="off">{t("timeline.snapOff")}</option>
                   <option value="bar">{t("timeline.snapBar")}</option>
                   <option value="1/2">1/2</option>
                   <option value="1/4">1/4</option>
@@ -2763,7 +2788,7 @@ export default function App() {
                   <option value="1/16t">1/16 Triplet</option>
                   <option value="auto">{t("timeline.snapAuto")}</option>
                 </select>
-              )}
+
             </div>
             <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
               {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} aria-pressed={layoutProfile === profile} onClick={() => applyLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
@@ -2780,6 +2805,7 @@ export default function App() {
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
+              className="save-project-button" aria-busy={isSaving}
             >
               {t("app.save")}
             </button>
@@ -2790,67 +2816,11 @@ export default function App() {
               title={t("app.settings")}
               aria-label={t("app.settings")}
             >
-              ⚙
+              <Icon name="settings" />
             </button>
           </div>
         </header>
 
-        {ui.project.load_notice && (
-          <div className="notice">{ui.project.load_notice}</div>
-        )}
-        {importActivity && <div className="import-activity" role="status" aria-live="polite">
-          <div className="import-activity-header">
-            <div>
-              <strong>{t("import.loading")}</strong>
-              <span>{importActivity.fileName}</span>
-              <small>{importActivity.current} / {importActivity.total}</small>
-              {importActivity.stage && importStageKey(importActivity.stage) && (
-                <small className="import-activity-stage">
-                  ({t(importStageKey(importActivity.stage)!)})
-                </small>
-              )}
-            </div>
-            {importActivity.jobId && (
-              <button
-                type="button"
-                className="import-cancel-button"
-                aria-label={t("import.cancel")}
-                onClick={async () => {
-                  try {
-                    await invoke("cancel_import", { jobId: importActivity.jobId });
-                  } catch (e) {
-                    console.error("Cancel failed:", e);
-                  }
-                }}
-              >
-                {t("import.cancel")}
-              </button>
-            )}
-          </div>
-          {importActivity.progress !== undefined ? (
-            <div
-              className="import-progress-track"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(importActivity.progress * 100)}
-            >
-              <div
-                className="import-progress-fill"
-                style={{ width: `${importActivity.progress * 100}%` }}
-              />
-            </div>
-          ) : (
-            <div className="indeterminate-progress" aria-hidden="true"><i /></div>
-          )}
-        </div>}
-        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}>×</button></div>}
-        {syncBanner === "stale" && (
-          <div className="notice" role="status" data-testid="sync-stale-banner">
-            {t("sync.stale")}
-            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
-          </div>
-        )}
         <MediaIssuesBanner
           issues={ui.project.media_issues ?? []}
           busy={ui.busy}
@@ -2871,12 +2841,12 @@ export default function App() {
           <div className="transport-group transport-main">
             <button
               className={`transport-play${transport?.playing ? " active" : ""}`}
-              title={t("transport.play")}
+              aria-pressed={transport?.playing ?? false} title={t("transport.play")}
               onClick={() =>
                 void controlTransport("play")
               }
             >
-              <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
+              <Icon name="play" /><span className="sr-only">{t("transport.play")}</span>
             </button>
             <button
               className="transport-stop"
@@ -2885,9 +2855,9 @@ export default function App() {
                 void controlTransport("stop")
               }
             >
-              <span aria-hidden="true">■</span><span className="sr-only">{t("transport.stop")}</span>
+              <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
             </button>
-            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
+            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} aria-pressed={ui.project.recording.recording} title={t("transport.record")}><Icon name="record" /><span className="sr-only">{t("transport.record")}</span></button>
           </div>
           <div className="transport-group transport-position">
             <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
@@ -2899,16 +2869,16 @@ export default function App() {
             <button
               className={transport?.loop_enabled ? "active" : ""}
               onClick={() => void toggleLoop()}
-              title={t("transport.loop")}
+              aria-pressed={transport?.loop_enabled ?? false} title={t("transport.loop")}
             >
-              <span aria-hidden="true">🔁</span><span className="sr-only">{t("transport.loop")}</span>
+              <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
             </button>
             <button
               className={transport?.metronome_enabled ? "active" : ""}
               onClick={() => void toggleMetronome()}
-              title={t("transport.metronome")}
+              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
             >
-              <span aria-hidden="true">⏱️</span><span className="sr-only">{t("transport.metronome")}</span>
+              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
             </button>
             <input
               className="metronome-volume"
@@ -2921,8 +2891,7 @@ export default function App() {
               title={t("transport.metronomeVolume")}
             />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
-          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
+
           </div>
           <label className="tempo-control">
             <input
@@ -2962,7 +2931,7 @@ export default function App() {
               title={t("transport.undo")}
               onClick={() => void run(() => invoke("undo"))}
             >
-              <span aria-hidden="true">↶</span><span className="sr-only">{t("transport.undo")}</span>
+              <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
             </button>
             <button
               className="transport-icon-button"
@@ -2970,7 +2939,7 @@ export default function App() {
               title={t("transport.redo")}
               onClick={() => void run(() => invoke("redo"))}
             >
-              <span aria-hidden="true">↷</span><span className="sr-only">{t("transport.redo")}</span>
+              <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
             </button>
           </div>
         </nav>
@@ -3033,7 +3002,7 @@ export default function App() {
         </details>
 
         <section className="intent-strip">
-          <span className="intent-icon">◎</span>
+          <Icon name="target" />
           <div><span className="eyebrow">{t("intent.title")}</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
           <button className="scope-chip" onClick={() => revealContextPanel("partner")}>
             {selectedClip ? t("intent.scope", { name: selectedClip.track.name }) : t("intent.scopeAll")}
@@ -3056,7 +3025,6 @@ export default function App() {
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
           <div className="timeline-viewport" style={{ position: "relative" }}>
-            <div className="arrangement-grid" style={{ position: "relative" }}>
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}
@@ -3065,6 +3033,7 @@ export default function App() {
                   onAskAI={() => revealContextPanel("partner")}
                 />
               )}
+            <div className="arrangement-grid" style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
@@ -3296,7 +3265,7 @@ export default function App() {
                               {send.enabled ? "On" : "Off"}
                             </button>
                             <button
-                              className="send-remove-btn"
+                              className="send-remove-btn" aria-label={t("track.removeSend")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void applyBatch({
@@ -3312,7 +3281,7 @@ export default function App() {
                               }}
                               title={t("track.removeSend")}
                             >
-                              ×
+                              <Icon name="close" />
                             </button>
                           </div>
                         </div>
@@ -3386,8 +3355,8 @@ export default function App() {
                             : effect.plugin_id.id)}
                       </strong>
                       <div className="device-actions">
-                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button>
-                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button>
+                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
+                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
                         <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button>
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
@@ -3491,7 +3460,7 @@ export default function App() {
                                 }]
                               })}
                             >
-                              ×
+                              <Icon name="close" />
                             </button>
                           </div>
                         </div>
@@ -3623,12 +3592,22 @@ export default function App() {
             </div>
           ) : (
             <>
-              {chatMessages.length === 0 ? (
+              <div className="chat-messages-list" tabIndex={0}
+                ref={(node) => {
+                  chatViewportRef.current = node;
+                  if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
+                }}
+                onScroll={(event) => {
+                  const node = event.currentTarget;
+                  chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
+                }}
+              >
+              {chatMessages.length === 0 && !aiGenerating && !aiError ? (
                 <div style={{ padding: "16px", textAlign: "center", color: "#888", fontSize: "13px" }}>
                   {t("partner.noHistory")}
                 </div>
               ) : (
-                <div className="chat-messages-list">
+                <>
                   {chatMessages.map((msg) => (
                     <div key={msg.id} className={`chat-message role-${msg.role}`}>
                       <div className="chat-message-meta">
@@ -3644,22 +3623,25 @@ export default function App() {
                       )}
                     </div>
                   ))}
-                </div>
+                </>
               )}
 
-              {aiGenerating && (
-                <div className="ai-status-container">
+              {aiGenerating && chatMessages.at(-1)?.role !== "model" && (
+                <div className="ai-status-container" role="status">
+                  <ProgressIndicator label={t("partner.generating")} />
                   <span className="ai-status-text">{t("partner.generating")}</span>
                   <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={cancelActiveAiRequest}>{t("partner.cancel")}</button>
                 </div>
               )}
 
               {aiError && (
-                <div className="ai-error-container">
+                <div className="ai-error-container" role="alert">
                   <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}</span>
                   <button className="secondary" style={{ alignSelf: "flex-end", padding: "2px 8px", fontSize: "11px" }} onClick={() => void submitAiPrompt(lastPrompt, true)}>{t("partner.btnRetry")}</button>
                 </div>
               )}
+
+              </div>
 
               <form
                 className="ai-chat-composer"
@@ -3670,7 +3652,7 @@ export default function App() {
                 }}
               >
                 <div className="ai-chat-target">
-                  <span className="ai-dock-mark" aria-hidden="true">◇</span>
+                  <Icon name="target" />
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
                 </div>
                 <label>
@@ -3826,11 +3808,11 @@ export default function App() {
                     <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "#f5f5f5", borderRadius: "4px", fontSize: "0.85em" }}>
                       <strong>{t("partner.lineage")}</strong>
                       <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
-                      <span style={{ margin: "0 6px" }}>➔</span>
+                      <Icon name="arrowRight" />
                       <span style={{ padding: "2px 6px", backgroundColor: "#e0e0e0", borderRadius: "3px", marginRight: "6px" }}>
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
                       </span>
-                      <span style={{ margin: "0 6px" }}>➔</span>
+                      <Icon name="arrowRight" />
                       <span style={{ fontWeight: "bold" }}>{t("partner.lineageCurrent")}</span>
                     </div>
                   )}
@@ -4129,23 +4111,71 @@ export default function App() {
         </section>}
       </aside>
       <footer className="status-bar">
+        <div className="session-notices">
+        {ui.project.load_notice && (
+          <div className="notice">{ui.project.load_notice}</div>
+        )}
+        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
+        {syncBanner === "stale" && (
+          <div className="notice" role="status" data-testid="sync-stale-banner">
+            {t("sync.stale")}
+            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
+          </div>
+        )}
+        </div>
         <span>{backend?.state ?? "unknown"}</span><span>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
           <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
           <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
         </details>
-        <span className="spacer" /><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        <div className="session-activity">
+          {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
+        {importActivity && <div className="import-activity" role="status" aria-live="polite">
+          <ProgressIndicator label={t("import.loading")} value={importActivity.progress} />
+          <div className="import-activity-header">
+            <div>
+              <strong>{t("import.loading")}</strong>
+              <span title={importActivity.fileName}>{importActivity.fileName}</span>
+              <small>{importActivity.current} / {importActivity.total}</small>
+              {importActivity.stage && importStageKey(importActivity.stage) && (
+                <small className="import-activity-stage">
+                  ({t(importStageKey(importActivity.stage)!)})
+                </small>
+              )}
+            </div>
+            {importActivity.jobId && (
+              <button
+                type="button"
+                className="import-cancel-button"
+                aria-label={t("import.cancel")}
+                onClick={async () => {
+                  try {
+                    await invoke("cancel_import", { jobId: importActivity.jobId });
+                  } catch (e) {
+                    dispatch({ type: "error", error: errorMessage(e) });
+                  }
+                }}
+              >
+                {t("import.cancel")}
+              </button>
+            )}
+          </div>
+
+        </div>}
+          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
+          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
+        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
         <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>
-          <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
+          <label><Icon name="search" /><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
           <p className="tree-label">{t("palette.availableCommands")}</p>
-          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><span>{item.icon}</span><strong>{item.label}</strong><small>{item.icon === "⌘" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
+          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><Icon name={item.icon} /><strong>{item.label}</strong><small>{item.icon !== "partner" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
         </section>
       </div>}
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
-          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()}>
-            <h3>{t("export.title")}</h3>
+          <div className="export-dialog-content" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
+            <h3 id="export-title">{t("export.title")}</h3>
 
             <div className="export-field">
               <label>{t("export.outputPath")}</label>
@@ -4244,12 +4274,12 @@ export default function App() {
               />
             </div>
 
+            <div className="export-feedback-slot">
             {exportProgress && (
               <div className="export-progress-container">
-                <div className="progress-bar-bg">
-                  <div className="progress-bar-fg" style={{ width: `${exportProgress.progress * 100}%` }} />
-                </div>
-                <div className="progress-status">
+                {!exportProgress.done && <ProgressIndicator variant="bar" label={t("export.title")}
+                  value={exportProgressReceived ? exportProgress.progress : undefined} />}
+                <div className="progress-status" role="status">
                   {exportProgress.done ? (
                     exportProgress.error ? (
                       <span className="export-error">{t("export.error", { message: exportProgress.error })}</span>
@@ -4262,7 +4292,7 @@ export default function App() {
                     )
                   ) : (
                     <span>
-                      {t("export.exporting")} {Math.round(exportProgress.progress * 100)}%
+                      {exportProgressReceived ? `${t("export.exporting")} ${Math.round(exportProgress.progress * 100)}%` : t("export.preparing")}
                       {exportProgress.current_track && ` (${exportProgress.current_track})`}
                     </span>
                   )}
@@ -4270,6 +4300,7 @@ export default function App() {
               </div>
             )}
 
+            </div>
             <div className="export-actions">
               {isExporting && (
                 <button className="btn-cancel" onClick={() => void invoke("cancel_export")}>
@@ -4289,7 +4320,7 @@ export default function App() {
                 disabled={isExporting || !exportConfig.output_path}
                 onClick={startExport}
               >
-                {isExporting ? t("export.exporting") : t("export.start")}
+                {t("export.start")}
               </button>
             </div>
           </div>
@@ -4341,7 +4372,7 @@ export default function App() {
           <div className="settings-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "500px" }}>
             <div className="modal-header">
               <h2>{t("shortcuts.title")}</h2>
-              <button className="close-button" onClick={() => setShowShortcutsHelp(false)}>×</button>
+              <button className="close-button" aria-label={t("shortcuts.close")} onClick={() => setShowShortcutsHelp(false)}><Icon name="close" /></button>
             </div>
             <div className="modal-body" style={{ overflowY: "auto", maxHeight: "400px" }}>
               <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "12px", padding: "8px" }}>

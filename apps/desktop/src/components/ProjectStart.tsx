@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import { useEffect, useRef } from "react";
 
@@ -31,12 +32,12 @@ export function ProjectStart({
     return () => previous?.focus();
   }, []);
   const options = [
-    ["●", t("projectStart.record"), t("projectStart.recordDetail"), onRecord],
-    ["▦", t("projectStart.beat"), t("projectStart.beatDetail"), onBeat],
-    ["⌁", t("projectStart.editAudio"), t("projectStart.editAudioDetail"), onImport],
-    ["≋", t("projectStart.mix"), t("projectStart.mixDetail"), onMix],
-    ["◇", t("projectStart.ai"), t("projectStart.aiDetail"), onAskAI],
-    ["＋", t("projectStart.blank"), t("projectStart.blankDetail"), onBlank],
+    ["record", t("projectStart.record"), t("projectStart.recordDetail"), onRecord],
+    ["instrument", t("projectStart.beat"), t("projectStart.beatDetail"), onBeat],
+    ["fileAudio", t("projectStart.editAudio"), t("projectStart.editAudioDetail"), onImport],
+    ["mix", t("projectStart.mix"), t("projectStart.mixDetail"), onMix],
+    ["partner", t("projectStart.ai"), t("projectStart.aiDetail"), onAskAI],
+    ["plus", t("projectStart.blank"), t("projectStart.blankDetail"), onBlank],
   ] as const;
 
   return (
@@ -56,7 +57,7 @@ export function ProjectStart({
         <div className="project-start-grid">
           {options.map(([icon, label, detail, action]) => (
             <button key={label} disabled={busy} onClick={action}>
-              <span aria-hidden="true">{icon}</span>
+              <Icon name={icon} size={22} />
               <strong>{label}</strong>
               <small>{detail}</small>
             </button>

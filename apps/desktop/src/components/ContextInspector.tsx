@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useEffect, useState } from "react";
 import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n } from "../i18n";
@@ -33,7 +34,7 @@ function NoSelectionPanel({ onClickOutline }: NoSelectionPanelProps) {
       className="ci-panel ci-no-selection"
       data-testid="ci-no-selection"
     >
-      <span className="ci-empty-glyph" aria-hidden="true">◎</span>
+      <Icon name="select" size={24} />
       <h3 className="ci-empty-heading">
         {t("contextInspector.noSelection.heading")}
       </h3>

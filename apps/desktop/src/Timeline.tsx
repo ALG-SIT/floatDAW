@@ -1,3 +1,4 @@
+import { Icon } from "./components/Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
@@ -935,8 +936,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   return <div className="timeline-editor">
     <div className="timeline-toolbar">
-      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}>−</button>
-      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}>＋</button>
+      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
+      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}><Icon name="plus" /></button>
       <button onClick={fit}>{t("timeline.fit")}</button>
       <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
     </div>

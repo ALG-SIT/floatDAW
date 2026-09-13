@@ -758,11 +758,6 @@ p {
 .import-activity-stage { white-space:nowrap; }
 .import-cancel-button { flex:0 0 auto; border:1px solid #6d3b3f; border-radius:4px; padding:4px 10px; color:#ffd9dc; background:#4a2327; font-size:11px; cursor:pointer; }
 .import-cancel-button:hover { background:#5d2c31; }
-.import-progress-track { height:4px; overflow:hidden; border-radius:2px; background:#29473e; }
-.import-progress-fill { height:100%; background:#70d7ba; transition:width .12s linear; }
-.indeterminate-progress { height:3px; overflow:hidden; border-radius:2px; background:#29473e; }
-.indeterminate-progress i { display:block; width:35%; height:100%; background:#70d7ba; animation:import-progress 1.1s ease-in-out infinite; }
-@keyframes import-progress { from { transform:translateX(-110%); } to { transform:translateX(390%); } }
 .browser-tabs button:disabled { cursor:not-allowed; opacity:.35; }
 
 .proposal-list,
@@ -1539,20 +1534,6 @@ p {
   background: #0c121c;
   border: 1px solid #2c384c;
   border-radius: 6px;
-}
-
-.progress-bar-bg {
-  background: #1e293b;
-  height: 8px;
-  border-radius: 4px;
-  overflow: hidden;
-  margin-bottom: 8px;
-}
-
-.progress-bar-fg {
-  background: #29c7ac;
-  height: 100%;
-  transition: width 0.1s linear;
 }
 
 .progress-status {
@@ -2427,7 +2408,9 @@ p {
   flex-direction: column;
   gap: 10px;
   padding: 10px;
-  max-height: 300px;
+  height: clamp(220px, 38vh, 520px);
+  flex-shrink: 0;
+  scrollbar-gutter: stable;
   overflow-y: auto;
   border-bottom: 1px solid var(--line);
   background-color: var(--surface-1);
@@ -2439,7 +2422,9 @@ p {
   color: #fff;
   padding: 8px 12px;
   border-radius: 8px;
-  max-width: 85%;
+  max-width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
 }
 
 .chat-message.role-user {
@@ -2601,3 +2586,82 @@ p {
   padding: 12px; background: #171d22; border: 1px solid #46515c;
   white-space: normal; overflow-wrap: anywhere;
 }
+
+/* Pending replies occupy the same viewport as the eventual response. */
+.chat-messages-list > * { flex-shrink: 0; }
+.ai-status-container { gap: 8px; margin: 0; }
+.ai-status-text { flex: 1; }
+.ai-error-container { margin: 0; overflow-wrap: anywhere; }
+
+.export-feedback-slot { height: 108px; overflow-y: auto; scrollbar-gutter: stable; overflow-wrap: anywhere; }
+.export-feedback-slot .export-progress-container { margin-top: 12px; }
+.export-actions > button { min-width: 120px; }
+.export-dialog-content { max-height: calc(100dvh - 48px); overflow-y: auto; }
+
+/* Session activity belongs to the persistent footer, not the arrangement flow. */
+.session-activity { flex: 1 1 0; min-width: 0; height: 100%; display: flex; align-items: center; gap: 8px; overflow-x: auto; }
+.session-activity .import-activity { position: relative; flex: 1; min-width: 180px; margin: 0; padding: 2px 4px 5px; border: 0; border-radius: 0; gap: 0; font-size: 10px; background: transparent; }
+.session-activity .import-activity-header > div:first-child { display: flex; min-width: 0; gap: 6px; }
+.session-activity .import-activity-header span { min-width: 0; }
+.session-activity .recording-preview, .session-activity .recording-drop { flex-shrink: 0; }
+.project-state { display: inline-block; min-width: 72px; }
+
+.command-activity { display: flex; align-items: center; gap: 6px; }
+.status-bar { position: relative; }
+.session-notices { position: absolute; bottom: 100%; right: 12px; width: min(520px, calc(100vw - 24px)); max-height: 30vh; overflow-y: auto; z-index: 30; }
+.session-notices > .notice, .session-notices > .error { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: 0 4px 16px #0006; }
+.session-notices span { white-space: pre-wrap; }
+
+/* Anchor empty-project actions to the visible viewport, even with a tall mixer. */
+.timeline-viewport > .empty-timeline-prompt { left: 200px; }
+.empty-timeline-inner { box-sizing: border-box; max-width: calc(100% - 24px); }
+.empty-timeline-inner > * { flex-shrink: 0; }
+
+/* Shared monochrome symbols: color belongs to state, not decoration. */
+.ui-icon { display: inline-block; flex: 0 0 auto; vertical-align: middle; }
+button:has(> .ui-icon) { align-items: center; }
+button > .ui-icon + strong { margin-left: 4px; }
+.project-start-grid button > .ui-icon { grid-row: 1 / 3; align-self: center; color: var(--text-secondary); }
+.add-surface .ui-icon, .empty-action-btn > .ui-icon { color: #a9b6c6; }
+.piano-roll-toolbar .tool-btn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 28px; min-width: 28px; }
+.transport-play { color: #c6d0df; background: #202a38; border-color: #354256; }
+.transport-play.active { color: #caffdf; background: #254b38; border-color: #477f5c; box-shadow: none; }
+.transport-record.active { box-shadow: none; }
+button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+
+/* One stable shape for each operation, both before and after progress is known. */
+.progress-indicator { display: inline-block; flex: 0 0 auto; color: #a4c9c0; }
+.progress-ring { width: 16px; height: 16px; overflow: visible; }
+.progress-ring svg { display: block; width: 100%; height: 100%; transform: rotate(-90deg); }
+.progress-ring circle { fill: none; stroke-width: 2; }
+.progress-ring .progress-track { stroke: #405063; }
+.progress-ring .progress-value { stroke: currentColor; stroke-linecap: butt; }
+.progress-ring.is-indeterminate svg { animation: progress-turn 1s linear infinite; }
+.progress-bar { display: block; height: 6px; width: 100%; border-radius: 3px; background: #283547; overflow: hidden; }
+.progress-bar .progress-value { display: block; height: 100%; background: currentColor; }
+.progress-bar.is-indeterminate .progress-value { width: 30%; animation: progress-travel 1.5s ease-in-out infinite; }
+@keyframes progress-turn { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+@keyframes progress-travel { from { transform: translateX(-100%); } to { transform: translateX(334%); } }
+.export-progress-container > .progress-indicator { margin-bottom: 8px; }
+.session-activity .import-activity { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+.session-activity .import-activity-header { flex: 1; min-width: 0; }
+.session-activity .import-activity > .progress-ring { overflow: visible; }
+.session-activity .import-activity-header strong, .session-activity .import-activity-header small { flex-shrink: 0; }
+.session-activity .import-cancel-button { flex-shrink: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .progress-ring.is-indeterminate svg, .progress-bar.is-indeterminate .progress-value { animation: none !important; }
+  .progress-ring svg { transform: rotate(-90deg) !important; }
+  .progress-bar.is-indeterminate .progress-value { opacity: .65; }
+}
+
+/* Keep tool groups intact instead of squeezing symbols into adjacent labels. */
+.piano-roll-toolbar { flex-wrap: wrap; justify-content: flex-start; }
+.piano-roll-toolbar .toolbar-middle { flex: 0 1 auto; max-width: 100%; flex-wrap: wrap; overflow: visible; }
+.piano-roll-toolbar .toolbar-right { flex: 0 0 auto; flex-wrap: wrap; max-width: 100%; }
+.piano-roll-toolbar .toolbar-middle > *, .piano-roll-toolbar .control-group > *, .piano-roll-toolbar .toolbar-right > * { flex-shrink: 0; }
+.piano-roll-toolbar .snap-select, .snap-select-topbar { width: 90px; }
+
+.piano-note-actions { position: relative; flex: 0 0 auto; margin-left: auto; }
+.piano-note-actions summary { cursor: pointer; padding: 6px 8px; border: 1px solid #373e47; border-radius: 4px; font-size: 11px; white-space: nowrap; }
+.piano-note-actions summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+.piano-note-actions > .toolbar-right { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; padding: 8px; width: 300px; max-width: 70vw; background: #17202d; border: 1px solid #405063; border-radius: 6px; box-shadow: 0 6px 18px #0008; }

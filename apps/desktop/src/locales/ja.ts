@@ -3,6 +3,8 @@ import type { MessageKey } from "./en";
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
   "app.import": "WAVを読み込む",
+  "app.applying": "変更を反映中…",
+  "app.saving": "保存中…",
   "app.save": "保存",
   "app.settings": "設定",
   "transport.record": "録音",
@@ -25,6 +27,7 @@ export const ja: Record<MessageKey, string> = {
   "tabs.piano": "ピアノロール",
   "tabs.clip": "クリップ",
   "dock.selectMidiClip": "MIDIクリップを選択してください",
+  "export.preparing": "音声の書き出しを準備中…",
   "export.title": "オーディオ書き出し",
   "export.outputPath": "出力先:",
   "export.browse": "参照...",
@@ -78,6 +81,7 @@ export const ja: Record<MessageKey, string> = {
   "settings.applied": "オーディオ設定を適用しました",
   "settings.applyFailed": "適用に失敗しました: {message}",
   "settings.loading": "読み込み中...",
+  "settings.defaultDevice": "既定",
   "settings.close": "閉じる",
 
   "peakmeter.resetTitle": "クリックでクリップインジケーターをリセット",
@@ -244,6 +248,7 @@ export const ja: Record<MessageKey, string> = {
   "synth.preset.keys": "キーズ",
 
   // Piano Roll
+  "piano.noteActions": "ノート操作",
   "piano.title": "ピアノロール",
   "piano.notesCount": "{count} 音符",
   "piano.addNote": "音符を追加",
@@ -416,6 +421,7 @@ export const ja: Record<MessageKey, string> = {
   "automation.clearConfirm": "このレーンのすべてのオートメーションポイントをクリアしてもよろしいですか？",
   "browser.previewTitle": "試聴再生",
   "browser.previewAdd": "ファイル追加",
+  "browser.previewRemove": "プレビューから{name}を外す",
   "browser.previewClear": "すべてクリア",
   "browser.previewPlay": "再生",
   "browser.previewStop": "停止",

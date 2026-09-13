@@ -1,0 +1,25 @@
+import {
+  ArrowDown, ArrowRight, ArrowUp, AudioLines,
+  Circle, FileAudio, KeyboardMusic, Magnet, MessageSquare,
+  Metronome, Minus, MousePointer2, PanelLeft, Pencil, Play, Plus, Redo2, Repeat2,
+  Save, Search, Settings, SlidersHorizontal, Square, Target, Trash2, Undo2, X,
+} from "lucide-react";
+
+const icons = {
+  arrowDown: ArrowDown, arrowRight: ArrowRight, arrowUp: ArrowUp, audio: AudioLines,
+  record: Circle,
+  fileAudio: FileAudio, instrument: KeyboardMusic,
+  snap: Magnet, partner: MessageSquare, metronome: Metronome, minus: Minus,
+  select: MousePointer2, sidebar: PanelLeft, draw: Pencil, play: Play, plus: Plus,
+  redo: Redo2, loop: Repeat2, save: Save, search: Search, settings: Settings,
+  mix: SlidersHorizontal, stop: Square, target: Target, delete: Trash2, undo: Undo2, close: X,
+} as const;
+export type IconName = keyof typeof icons;
+
+/** Decorative glyph. The surrounding control owns its localized accessible name. */
+export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+  const Glyph = icons[name];
+  const filled = name === "play" || name === "stop" || name === "record";
+  return <Glyph className="ui-icon" data-icon={name} size={size} strokeWidth={1.75}
+    fill={filled ? "currentColor" : "none"} aria-hidden="true" focusable="false" />;
+}
