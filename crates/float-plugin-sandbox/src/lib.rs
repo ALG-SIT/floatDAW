@@ -2492,6 +2492,15 @@ fn publish_vst3_latency(transport: &SandboxTransport, raw_latency: u32) {
         .store(raw_latency, Ordering::Release);
 }
 
+fn service_vst3_parameter_changes_on_main(
+    editor_host: &float_vst3::Vst3EditorHost,
+) -> Result<(), SandboxError> {
+    editor_host
+        .drain_processor_parameter_changes()
+        .map(|_| ())
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))
+}
+
 fn service_vst3_restart_on_main(
     editor_host: &float_vst3::Vst3EditorHost,
     transport: &SandboxTransport,
@@ -2613,7 +2622,10 @@ pub fn run_vst3_audio_child_with_options(
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
-        if service_vst3_restart_on_main(&editor_host, &observer).is_err() {
+        if service_vst3_restart_on_main(&editor_host, &observer).is_err()
+            || service_vst3_parameter_changes_on_main(&editor_host).is_err()
+        {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
         #[cfg(target_os = "macos")]
