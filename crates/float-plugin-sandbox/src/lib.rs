@@ -2556,8 +2556,16 @@ pub fn run_vst3_audio_child_with_options(
     println!("ready {}", serde_json::to_string(&msg).unwrap());
     std::io::stdout().flush()?;
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
-    let worker =
-        std::thread::spawn(move || run_vst3_processor_worker(transport, processor, worker_rx));
+    let worker_path = observer.path().to_path_buf();
+    let worker = std::thread::spawn(move || {
+        let result = run_vst3_processor_worker(transport, processor, worker_rx);
+        if result.is_err()
+            && let Ok(observer) = SandboxTransport::open_observer(&worker_path)
+        {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+        }
+        result
+    });
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -2572,6 +2580,10 @@ pub fn run_vst3_audio_child_with_options(
     let mut parent = ParentWatch::new();
     while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         if parent.parent_is_gone() {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        if worker.is_finished() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
@@ -3028,8 +3040,16 @@ pub fn run_au_audio_child_with_options(
     println!("ready {}", serde_json::to_string(&msg).unwrap());
     std::io::stdout().flush()?;
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
-    let worker =
-        std::thread::spawn(move || run_au_processor_worker(transport, processor, worker_rx));
+    let worker_path = observer.path().to_path_buf();
+    let worker = std::thread::spawn(move || {
+        let result = run_au_processor_worker(transport, processor, worker_rx);
+        if result.is_err()
+            && let Ok(observer) = SandboxTransport::open_observer(&worker_path)
+        {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+        }
+        result
+    });
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -3044,6 +3064,10 @@ pub fn run_au_audio_child_with_options(
     let mut parent = ParentWatch::new();
     while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         if parent.parent_is_gone() {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        if worker.is_finished() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
