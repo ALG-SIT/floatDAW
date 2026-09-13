@@ -410,7 +410,7 @@ fn read_ready_with_timeout(
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let result = read_bounded_line(&mut reader)
+        let result = read_limited_line(&mut reader, MAX_READY_LINE_BYTES)
             .and_then(|line| {
                 line.ok_or_else(|| {
                     io::Error::new(
@@ -439,14 +439,20 @@ fn read_ready_with_timeout(
 
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
+const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
-    let mut bytes = Vec::with_capacity(256);
-    let count = reader.read_until(b'\n', &mut bytes)?;
+    read_limited_line(reader, MAX_CONTROL_LINE_BYTES)
+}
+
+fn read_limited_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
+    let mut bytes = Vec::with_capacity(256.min(limit));
+    let mut bounded = std::io::Read::take(reader, (limit + 1) as u64);
+    let count = bounded.read_until(b'\n', &mut bytes)?;
     if count == 0 {
         return Ok(None);
     }
-    if count > MAX_CONTROL_LINE_BYTES || bytes.last() != Some(&b'\n') {
+    if count > limit || bytes.last() != Some(&b'\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "sandbox control response exceeds bound",
@@ -3988,5 +3994,29 @@ mod editor_event_tests {
         let first = published - MAX_EDITOR_EVENTS as u64 + 1;
         assert_eq!(transport.read_editor_event(first).unwrap().parameter_id, 4);
         assert!(transport.read_editor_event(1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod bounded_control_tests {
+    use super::*;
+    #[test]
+    fn oversized_line_stops_reading_at_bound_instead_of_allocating_the_stream() {
+        let mut source = io::Cursor::new(vec![b'x'; MAX_CONTROL_LINE_BYTES * 4]);
+        assert!(read_bounded_line(&mut source).is_err());
+        assert_eq!(source.position(), (MAX_CONTROL_LINE_BYTES + 1) as u64);
+    }
+    #[test]
+    fn ready_metadata_can_exceed_small_control_budget_but_remains_bounded() {
+        let mut payload = vec![b'x'; MAX_CONTROL_LINE_BYTES * 2];
+        payload.push(b'\n');
+        assert!(
+            read_limited_line(&mut io::Cursor::new(payload), MAX_READY_LINE_BYTES)
+                .unwrap()
+                .is_some()
+        );
+        let mut source = io::Cursor::new(vec![b'x'; MAX_READY_LINE_BYTES + 100]);
+        assert!(read_limited_line(&mut source, MAX_READY_LINE_BYTES).is_err());
+        assert_eq!(source.position(), (MAX_READY_LINE_BYTES + 1) as u64);
     }
 }
