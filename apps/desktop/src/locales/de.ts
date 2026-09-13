@@ -626,8 +626,8 @@ export const de: Record<MessageKey, string> = {
   "factory.beat.desc": "Ein Bass- und Lead-Instrument bereit für MIDI.",
   "factory.mixing.name": "Abmischung",
   "factory.mixing.desc": "Vier Audiospuren mit integriertem EQ.",
-  "factory.pulse.name": "Pulse-Studie",
-  "factory.pulse.desc": "Ein kurzes rhythmisches Bass- und Synth-Muster.",
+  "factory.pulse.name": "Neon Night",
+  "factory.pulse.desc": "Ein 24-taktiges Arrangement mit Synth-Drums, Bass, Akkorden und Lead.",
   "factory.keys.name": "Abend-Keys",
   "factory.keys.desc": "Eine achttaktige melodische Synth-Skizze.",
   "factory.layers.name": "Drei Ebenen",
@@ -697,4 +697,3 @@ export const de: Record<MessageKey, string> = {
   "plugins.retry": "Erneut versuchen",
   "plugins.noMatch": "Keine Plugins entsprechen den Filtern.",
 };
-

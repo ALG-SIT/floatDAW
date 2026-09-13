@@ -556,8 +556,8 @@ describe("StartupHub", () => {
       sampleNavBtn?.click();
     });
 
-    // Factory sample translated: "パルススタディ"
-    expect(container.textContent).toContain("パルススタディ");
+    // Factory sample translated: "ネオン・ナイト"
+    expect(container.textContent).toContain("ネオン・ナイト");
   });
 
   it("calls onCreateFromTemplate instead of choose_startup_project for templates", async () => {

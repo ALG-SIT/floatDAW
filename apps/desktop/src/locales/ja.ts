@@ -660,8 +660,8 @@ export const ja: Record<MessageKey, string> = {
   "factory.beat.desc": "MIDI入力に対応したベースとリード音源。",
   "factory.mixing.name": "ミキシング",
   "factory.mixing.desc": "内蔵EQを備えた4つのオーディオトラック。",
-  "factory.pulse.name": "パルススタディ",
-  "factory.pulse.desc": "リズミカルなベースとシンセのショートパターン。",
+  "factory.pulse.name": "ネオン・ナイト",
+  "factory.pulse.desc": "シンセドラム、ベース、コード、リードで展開する24小節の楽曲。",
   "factory.keys.name": "イブニングキーズ",
   "factory.keys.desc": "8小節のメロディックなシンセスケッチ。",
   "factory.layers.name": "3レイヤー",
@@ -731,4 +731,3 @@ export const ja: Record<MessageKey, string> = {
   "plugins.retry": "再試行",
   "plugins.noMatch": "一致するプラグインがありません。",
 };
-

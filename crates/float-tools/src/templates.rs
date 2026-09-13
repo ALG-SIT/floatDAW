@@ -89,8 +89,8 @@ const FACTORY: &[(&str, &str, &str, ProjectTemplateKind)] = &[
     ),
     (
         "pulse",
-        "Pulse study",
-        "A short rhythmic bass and synth pattern.",
+        "Neon night",
+        "A 24-bar arrangement with synth drums, bass, chords and a lead.",
         ProjectTemplateKind::Sample,
     ),
     (
@@ -283,6 +283,10 @@ fn build_factory(id: &str) -> Result<Project, Box<dyn std::error::Error>> {
         TimeSignature::new(4, 4)?,
     )?;
     let mut bus = CommandBus::new(Project::new(meta, vec![], MixerState::default(), vec![])?);
+    if id == "pulse" {
+        add_neon_night(&mut bus)?;
+        return Ok(bus.project().clone());
+    }
     let names: &[&str] = match id {
         "empty" => &[],
         "recording" => &["Voice", "Instrument"],
@@ -393,6 +397,227 @@ fn build_factory(id: &str) -> Result<Project, Box<dyn std::error::Error>> {
     Ok(bus.project().clone())
 }
 
+/// Build a complete, editable arrangement from the instruments Float ships today.
+///
+/// The current built-in synth has no sampled drum kit, so the three drum tracks use
+/// short synth envelopes rather than claiming to contain acoustic drum samples.
+fn add_neon_night(bus: &mut CommandBus) -> Result<(), Box<dyn std::error::Error>> {
+    let mut commands = Vec::new();
+    let sections: &[(i64, &[i8])] = &[
+        (0, &[0, 5, 3, 7]),  // intro
+        (16, &[0, 5, 3, 7]), // groove A
+        (32, &[0, 5, 3, 7]), // groove B
+        (48, &[3, 0, 5, 7]), // lift
+        (64, &[3, 0, 5, 7]), // breakdown
+        (80, &[0, 5, 3, 7]), // finale
+    ];
+
+    let add_track = |commands: &mut Vec<Command>,
+                     name: &str,
+                     waveform: f64,
+                     gain: f64,
+                     attack: f64,
+                     decay: f64,
+                     sustain: f64,
+                     release: f64,
+                     cutoff: f64| {
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        let instance = InstanceId::from_uuid(Uuid::new_v4());
+        commands.push(Command::AddTrack(AddTrack {
+            id: track,
+            kind: TrackKind::Midi,
+            name: name.into(),
+        }));
+        commands.push(Command::InsertEffect(InsertEffect {
+            track,
+            instance,
+            plugin_id: "builtin:float.synth".into(),
+            at: 0,
+        }));
+        for (param_id, value) in [
+            ("waveform", waveform),
+            ("gain_db", gain),
+            ("attack_ms", attack),
+            ("decay_ms", decay),
+            ("sustain", sustain),
+            ("release_ms", release),
+            ("filter_cutoff_hz", cutoff),
+        ] {
+            commands.push(Command::SetEffectParam(SetEffectParam {
+                instance,
+                param_id: param_id.into(),
+                value,
+            }));
+        }
+        track
+    };
+    let add_clip = |commands: &mut Vec<Command>,
+                    track: TrackId,
+                    start_quarters: i64,
+                    quarters: i64,
+                    notes: Vec<Note>| {
+        let len = BeatTick::new(quarters * TICKS_PER_QUARTER).expect("bounded sample length");
+        commands.push(Command::AddClip(AddClip {
+            track,
+            clip: ClipId::from_uuid(Uuid::new_v4()),
+            placement: ClipPlacement::Musical {
+                start: BeatTick::new(start_quarters * TICKS_PER_QUARTER).expect("bounded start"),
+            },
+            extent: ClipExtent::Musical { len },
+            content: ClipContent::Midi(MidiClipContent {
+                notes,
+                events: vec![],
+                local_start: BeatTick::ZERO,
+                local_len: len,
+            }),
+        }));
+    };
+    let note = |start_sixteenths: i64, len_sixteenths: i64, key: u8, velocity: u8| Note {
+        start: BeatTick::new(start_sixteenths * TICKS_PER_QUARTER / 4).expect("bounded note"),
+        len: BeatTick::new(len_sixteenths * TICKS_PER_QUARTER / 4).expect("bounded note"),
+        key,
+        velocity,
+    };
+
+    let kick = add_track(
+        &mut commands,
+        "Kick",
+        0.0,
+        -15.0,
+        0.1,
+        70.0,
+        0.0,
+        20.0,
+        180.0,
+    );
+    let snare = add_track(
+        &mut commands,
+        "Snare",
+        1.0,
+        -20.0,
+        0.1,
+        55.0,
+        0.0,
+        25.0,
+        3_500.0,
+    );
+    let hats = add_track(
+        &mut commands,
+        "Hi-hat",
+        3.0,
+        -28.0,
+        0.1,
+        25.0,
+        0.0,
+        12.0,
+        9_000.0,
+    );
+    let bass = add_track(
+        &mut commands,
+        "Bass",
+        2.0,
+        -19.0,
+        4.0,
+        160.0,
+        0.55,
+        110.0,
+        900.0,
+    );
+    let chords = add_track(
+        &mut commands,
+        "Chords",
+        1.0,
+        -25.0,
+        20.0,
+        300.0,
+        0.6,
+        480.0,
+        2_800.0,
+    );
+    let lead = add_track(
+        &mut commands,
+        "Lead",
+        2.0,
+        -27.0,
+        8.0,
+        180.0,
+        0.45,
+        220.0,
+        4_200.0,
+    );
+
+    for (section_index, (start, progression)) in sections.iter().enumerate() {
+        let is_intro = section_index == 0;
+        let is_break = section_index == 4;
+        let is_finale = section_index == 5;
+        let mut kick_notes = Vec::new();
+        let mut snare_notes = Vec::new();
+        let mut hat_notes = Vec::new();
+        let mut bass_notes = Vec::new();
+        let mut chord_notes = Vec::new();
+        let mut lead_notes = Vec::new();
+        for (bar, degree) in progression.iter().enumerate() {
+            let bar16 = (bar as i64) * 16;
+            let root = (48_i8 + *degree) as u8;
+            if !is_break || bar % 2 == 0 {
+                kick_notes.push(note(bar16, 2, 36, if is_finale { 118 } else { 105 }));
+                kick_notes.push(note(bar16 + 8, 2, 36, 96));
+            }
+            if !is_intro && (!is_break || bar == 3) {
+                snare_notes.push(note(bar16 + 4, 2, 50, 92));
+                snare_notes.push(note(bar16 + 12, 2, 50, 104));
+            }
+            if !is_break {
+                for step in (0..16).step_by(if is_finale { 2 } else { 4 }) {
+                    hat_notes.push(note(
+                        bar16 + step,
+                        1,
+                        84,
+                        if step % 8 == 0 { 82 } else { 58 },
+                    ));
+                }
+            }
+            for beat in [0, 4, 8, 12] {
+                bass_notes.push(note(
+                    bar16 + beat,
+                    3,
+                    root - 12,
+                    if beat == 0 { 104 } else { 82 },
+                ));
+            }
+            for interval in [0, 3, 7] {
+                chord_notes.push(note(bar16, 14, (root as i8 + interval) as u8, 74));
+            }
+            if (!is_intro && !is_break) || is_finale {
+                for (offset, interval) in [(0, 12), (4, 15), (8, 19), (12, 15)] {
+                    lead_notes.push(note(bar16 + offset, 3, (root as i8 + interval) as u8, 84));
+                }
+            }
+        }
+        add_clip(&mut commands, kick, *start, 16, kick_notes);
+        if !snare_notes.is_empty() {
+            add_clip(&mut commands, snare, *start, 16, snare_notes);
+        }
+        if !hat_notes.is_empty() {
+            add_clip(&mut commands, hats, *start, 16, hat_notes);
+        }
+        add_clip(&mut commands, bass, *start, 16, bass_notes);
+        add_clip(&mut commands, chords, *start, 16, chord_notes);
+        if !lead_notes.is_empty() {
+            add_clip(&mut commands, lead, *start, 16, lead_notes);
+        }
+    }
+    bus.apply_batch(
+        Batch::new("Create Neon night sample arrangement", commands),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(0),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 512),
+        ),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +644,33 @@ mod tests {
             drop(service.take_rt_processor());
             service.shutdown().unwrap();
         }
+    }
+
+    #[test]
+    fn neon_night_is_an_arranged_multitrack_song() {
+        let project = factory_project("pulse").unwrap();
+        let names: Vec<_> = project.tracks().iter().map(|track| track.name()).collect();
+        assert_eq!(names, ["Kick", "Snare", "Hi-hat", "Bass", "Chords", "Lead"]);
+        assert!(
+            project
+                .tracks()
+                .iter()
+                .all(|track| !track.clips().is_empty())
+        );
+        assert!(
+            project
+                .tracks()
+                .iter()
+                .all(|track| track.chain().len() == 1)
+        );
+        assert!(
+            project
+                .tracks()
+                .iter()
+                .flat_map(|track| track.clips())
+                .count()
+                >= 30
+        );
     }
 
     #[test]

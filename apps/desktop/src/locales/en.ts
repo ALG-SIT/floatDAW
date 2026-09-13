@@ -658,8 +658,8 @@ export const en = {
   "factory.beat.desc": "A bass and lead instrument ready for MIDI.",
   "factory.mixing.name": "Mixing",
   "factory.mixing.desc": "Four audio tracks with built-in EQ.",
-  "factory.pulse.name": "Pulse study",
-  "factory.pulse.desc": "A short rhythmic bass and synth pattern.",
+  "factory.pulse.name": "Neon night",
+  "factory.pulse.desc": "A 24-bar arrangement with synth drums, bass, chords and lead.",
   "factory.keys.name": "Evening keys",
   "factory.keys.desc": "An eight-bar melodic synth sketch.",
   "factory.layers.name": "Three layers",
@@ -731,4 +731,3 @@ export const en = {
 } as const;
 
 export type MessageKey = keyof typeof en;
-
