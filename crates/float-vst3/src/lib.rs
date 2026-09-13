@@ -206,6 +206,15 @@ pub fn discover_hostchecker_bundle() -> Option<PathBuf> {
 /// When [`FLOAT_REQUIRE_VST3_SDK_ENV`] is set, missing SDK material is a hard
 /// failure so CI cannot hide SDK coverage gaps behind green skips.
 pub fn sdk_bundle_or_skip(name: &str, bundle: Option<PathBuf>) -> Option<PathBuf> {
+    if !cfg!(float_vst3_sdk_bridge) {
+        let message = format!("SDK-backed VST3 coverage for {name} requires a compiled SDK bridge");
+        assert!(
+            std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_none(),
+            "{message}; SDK coverage was explicitly required"
+        );
+        eprintln!("skipping {message}");
+        return None;
+    }
     match bundle {
         Some(bundle) if bundle.exists() => {
             eprintln!(
@@ -1805,6 +1814,20 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(float_vst3_sdk_bridge))]
+    #[test]
+    fn absent_compiled_bridge_reports_unavailable_even_with_bundle_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            scan_bundle(temp.path()),
+            Err(Vst3Error::SdkUnavailable { .. })
+        ));
+        assert!(matches!(
+            Vst3Processor::load(temp.path(), 48000.0, 128, std::ptr::null_mut()),
+            Err(Vst3Error::SdkUnavailable { .. })
+        ));
+    }
 
     #[test]
     fn rejects_non_sdk_directory() {
