@@ -544,6 +544,7 @@ fn read_ready_with_timeout(
 }
 
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
+const SANDBOX_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -891,6 +892,14 @@ impl SandboxGainChain {
     }
 
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
+        self.send_command_and_wait_timeout(cmd, SANDBOX_CONTROL_TIMEOUT)
+    }
+
+    fn send_command_and_wait_timeout(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> Result<String, SandboxError> {
         let _request_guard = self
             .control_request_lock
             .lock()
@@ -910,7 +919,7 @@ impl SandboxGainChain {
             .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?
             .as_ref()
             .ok_or(SandboxError::Unhealthy)?
-            .recv_timeout(SANDBOX_CONTROL_TIMEOUT)
+            .recv_timeout(timeout)
             .map_err(|_| {
                 self.transport
                     .health()
@@ -934,7 +943,7 @@ impl SandboxGainChain {
         let temp_dir = std::env::temp_dir();
         let path = temp_dir.join(format!("vst3-state-save-{}.bin", uuid::Uuid::new_v4()));
         let cmd = format!("save {}\n", path.display());
-        let res = self.send_command_and_wait(&cmd)?;
+        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT)?;
         if res == "ok" {
             let bytes = std::fs::read(&path)?;
             let _ = std::fs::remove_file(&path);
@@ -957,7 +966,7 @@ impl SandboxGainChain {
         let path = temp_dir.join(format!("vst3-state-load-{}.bin", uuid::Uuid::new_v4()));
         std::fs::write(&path, state)?;
         let cmd = format!("load {}\n", path.display());
-        let res = self.send_command_and_wait(&cmd)?;
+        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT)?;
         let _ = std::fs::remove_file(&path);
         if res == "ok" {
             Ok(())
@@ -1864,12 +1873,20 @@ fn worker_request(
     tx: &std::sync::mpsc::SyncSender<PluginWorkerCommand>,
     command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
 ) -> String {
+    worker_request_timeout(tx, command, SANDBOX_CONTROL_TIMEOUT)
+}
+
+fn worker_request_timeout(
+    tx: &std::sync::mpsc::SyncSender<PluginWorkerCommand>,
+    command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
+    timeout: Duration,
+) -> String {
     let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
     if tx.try_send(command(response_tx)).is_err() {
         return "error worker_busy".to_owned();
     }
     response_rx
-        .recv_timeout(SANDBOX_CONTROL_TIMEOUT)
+        .recv_timeout(timeout)
         .unwrap_or_else(|_| "error worker_timeout".to_owned())
 }
 
@@ -2428,12 +2445,16 @@ pub fn run_vst3_audio_child_with_options(
                     }
                     response
                 }
-                "save" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Save(PathBuf::from(arg), tx)
-                }),
-                "load" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Load(PathBuf::from(arg), tx)
-                }),
+                "save" => worker_request_timeout(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Save(PathBuf::from(arg), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
+                "load" => worker_request_timeout(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -2829,12 +2850,16 @@ pub fn run_au_audio_child_with_options(
                     active_editor = None;
                     response
                 }
-                "save" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Save(PathBuf::from(arg), tx)
-                }),
-                "load" => worker_request(&worker_tx, |tx| {
-                    PluginWorkerCommand::Load(PathBuf::from(arg), tx)
-                }),
+                "save" => worker_request_timeout(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Save(PathBuf::from(arg), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
+                "load" => worker_request_timeout(
+                    &worker_tx,
+                    |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
+                    SANDBOX_STATE_TIMEOUT,
+                ),
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
