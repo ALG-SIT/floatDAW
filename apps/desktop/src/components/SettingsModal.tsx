@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry } from "../types";
-import { useI18n } from "../i18n";
+import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 
@@ -285,10 +285,11 @@ export default function SettingsModal({
                 value={settings.general.language}
                 onChange={(e) => onChangeLanguage(e.target.value as Language)}
               >
-                <option value="en">{t("settings.languageEn")}</option>
-                <option value="ja">{t("settings.languageJa")}</option>
-                <option value="ko">{t("settings.languageKo")}</option>
-                <option value="de">{t("settings.languageDe")}</option>
+                {LANGUAGE_OPTIONS.map((option) => (
+                  <option key={option.code} value={option.code} lang={option.code}>
+                    {option.nativeName}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="export-field">

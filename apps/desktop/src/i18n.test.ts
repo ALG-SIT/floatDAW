@@ -1,41 +1,65 @@
 import { describe, expect, it } from "vitest";
 import { en } from "./locales/en";
-import { ja } from "./locales/ja";
-import { ko } from "./locales/ko";
-import { de } from "./locales/de";
-import { formatMessage, resolveLanguage } from "./i18n";
+import type { MessageKey } from "./locales/en";
+import { LANGUAGE_OPTIONS, dictionaryFor, formatMessage, resolveLanguage } from "./i18n";
+
+const placeholders = (message: string) => [...message.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
 describe("locale dictionaries", () => {
-  it("ja, ko, de and en have exactly the same key set", () => {
-    const enKeys = Object.keys(en).sort();
-    expect(Object.keys(ja).sort()).toEqual(enKeys);
-    expect(Object.keys(ko).sort()).toEqual(enKeys);
-    expect(Object.keys(de).sort()).toEqual(enKeys);
+  const enKeys = Object.keys(en).sort();
+
+  it("offers all 16 supported languages exactly once", () => {
+    const codes = LANGUAGE_OPTIONS.map((option) => option.code);
+    expect(new Set(codes).size).toBe(16);
+    expect(codes).toEqual([
+      "en", "fr", "ja", "ko", "pt", "es", "da", "nl", "de", "it", "nb", "sv", "tr", "vi", "zh-Hans", "zh-Hant",
+    ]);
   });
 
-  it("no dictionary value is empty", () => {
-    const allValues = [
-      ...Object.values(en),
-      ...Object.values(ja),
-      ...Object.values(ko),
-      ...Object.values(de),
-    ];
-    for (const value of allValues) {
-      expect(value.length).toBeGreaterThan(0);
-    }
-  });
+  for (const { code } of LANGUAGE_OPTIONS) {
+    describe(code, () => {
+      const dictionary = dictionaryFor(code);
+
+      it("has exactly the English key set", () => {
+        expect(Object.keys(dictionary).sort()).toEqual(enKeys);
+      });
+
+      it("has no empty values", () => {
+        for (const [key, value] of Object.entries(dictionary)) {
+          expect(value.trim().length, key).toBeGreaterThan(0);
+        }
+      });
+
+      it("keeps the English placeholders in every message", () => {
+        for (const key of enKeys as MessageKey[]) {
+          expect(placeholders(dictionary[key]), key).toEqual(placeholders(en[key]));
+        }
+      });
+
+      it("is translated rather than copied from English", () => {
+        if (code === "en") return;
+        const same = (enKeys as MessageKey[]).filter((key) => dictionary[key] === en[key]);
+        // Brand names, units and DAW terms (MIDI, EQ, Pan, …) legitimately match English.
+        expect(same.length / enKeys.length).toBeLessThan(0.2);
+      });
+    });
+  }
 });
 
 describe("resolveLanguage", () => {
-  it("maps supported locales to respective codes and everything else to en", () => {
-    expect(resolveLanguage("ja")).toBe("ja");
-    expect(resolveLanguage("ja-JP")).toBe("ja");
-    expect(resolveLanguage("ko")).toBe("ko");
-    expect(resolveLanguage("ko-KR")).toBe("ko");
-    expect(resolveLanguage("de")).toBe("de");
-    expect(resolveLanguage("de-DE")).toBe("de");
-    expect(resolveLanguage("en-US")).toBe("en");
-    expect(resolveLanguage("fr-FR")).toBe("en");
+  it("maps OS and stored locales to supported languages and everything else to en", () => {
+    const cases: Array<[string, string]> = [
+      ["ja", "ja"], ["ja-JP", "ja"], ["ko-KR", "ko"], ["de-DE", "de"], ["en-US", "en"],
+      ["fr-FR", "fr"], ["fr_CA.UTF-8", "fr"], ["pt-BR", "pt"], ["pt-PT", "pt"], ["es-419", "es"],
+      ["da-DK", "da"], ["nl-BE", "nl"], ["it-IT", "it"], ["nb-NO", "nb"], ["nn-NO", "nb"], ["no", "nb"],
+      ["sv-SE", "sv"], ["tr-TR", "tr"], ["vi-VN", "vi"],
+      ["zh", "zh-Hans"], ["zh-CN", "zh-Hans"], ["zh-Hans", "zh-Hans"], ["zh-SG", "zh-Hans"],
+      ["zh-TW", "zh-Hant"], ["zh-HK", "zh-Hant"], ["zh_MO", "zh-Hant"], ["zh-Hant", "zh-Hant"], ["zh-Hant-TW", "zh-Hant"],
+      ["ru-RU", "en"], ["", "en"],
+    ];
+    for (const [locale, expected] of cases) {
+      expect(resolveLanguage(locale), locale).toBe(expected);
+    }
   });
 });
 
@@ -50,7 +74,8 @@ describe("formatMessage", () => {
   it("switches language", () => {
     expect(formatMessage("en", "settings.title")).toBe("Settings");
     expect(formatMessage("ja", "settings.title")).toBe("設定");
-    expect(formatMessage("ko", "settings.title")).toBe("설정");
-    expect(formatMessage("de", "settings.title")).toBe("Einstellungen");
+    expect(formatMessage("fr", "settings.title")).toBe("Réglages");
+    expect(formatMessage("zh-Hans", "settings.title")).toBe("设置");
+    expect(formatMessage("zh-Hant", "settings.title")).toBe("設定");
   });
 });

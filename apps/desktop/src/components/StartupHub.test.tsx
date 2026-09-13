@@ -14,19 +14,22 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 describe("formatRelativeTime", () => {
-  it("formats relative time correctly for English and Japanese", () => {
+  it("formats relative time in the active UI language", () => {
     const nowSec = Math.floor(Date.now() / 1000);
     expect(formatRelativeTime(nowSec - 10, "en")).toBe("Just now");
     expect(formatRelativeTime(nowSec - 10, "ja")).toBe("たった今");
+    expect(formatRelativeTime(nowSec - 10, "fr")).toBe("À l’instant");
 
-    expect(formatRelativeTime(nowSec - 120, "en")).toBe("2 mins ago");
+    expect(formatRelativeTime(nowSec - 120, "en")).toBe("2 minutes ago");
     expect(formatRelativeTime(nowSec - 120, "ja")).toBe("2 分前");
+    expect(formatRelativeTime(nowSec - 120, "es")).toBe("hace 2 minutos");
 
     expect(formatRelativeTime(nowSec - 7200, "en")).toBe("2 hours ago");
-    expect(formatRelativeTime(nowSec - 7200, "ja")).toBe("2 時間前");
+    expect(formatRelativeTime(nowSec - 7200, "zh-Hant")).toBe("2 小時前");
 
-    expect(formatRelativeTime(nowSec - 86400, "en")).toBe("Yesterday");
+    expect(formatRelativeTime(nowSec - 86400, "en")).toBe("yesterday");
     expect(formatRelativeTime(nowSec - 86400, "ja")).toBe("昨日");
+    expect(formatRelativeTime(nowSec - 86400, "de")).toBe("gestern");
   });
 });
 

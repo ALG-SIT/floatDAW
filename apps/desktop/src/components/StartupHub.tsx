@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import SettingsModal from "./SettingsModal";
-import { useI18n } from "../i18n";
+import { formatMessage, useI18n } from "../i18n";
+import type { Language } from "../i18n";
 import type {
   AppSettings,
   InputDeviceInfo,
@@ -34,45 +35,34 @@ export interface StartupHubProps {
   initialTab?: StartupHubTab;
 }
 
-export function formatRelativeTime(unix: number, locale: string): string {
+/** Formats a last-opened timestamp relative to now in the given UI language. */
+export function formatRelativeTime(unix: number, language: Language): string {
   if (!unix || isNaN(unix)) return "";
   const ms = unix < 1e11 ? unix * 1000 : unix;
   const diffSec = Math.floor((Date.now() - ms) / 1000);
 
   if (diffSec < 60) {
-    return locale.startsWith("ja") ? "たった今" : "Just now";
+    return formatMessage(language, "hub.justNow");
   }
+  const relative = new Intl.RelativeTimeFormat(language, { numeric: "auto" });
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) {
-    return locale.startsWith("ja")
-      ? `${diffMin} 分前`
-      : `${diffMin} min${diffMin > 1 ? "s" : ""} ago`;
+    return relative.format(-diffMin, "minute");
   }
   const diffHours = Math.floor(diffMin / 60);
   if (diffHours < 24) {
-    return locale.startsWith("ja")
-      ? `${diffHours} 時間前`
-      : `${diffHours} hour${diffHours > 1 ? "s" : ""} ago`;
+    return relative.format(-diffHours, "hour");
   }
   const diffDays = Math.floor(diffHours / 24);
   if (diffDays < 7) {
-    if (diffDays === 1) {
-      return locale.startsWith("ja") ? "昨日" : "Yesterday";
-    }
-    return locale.startsWith("ja")
-      ? `${diffDays} 日前`
-      : `${diffDays} days ago`;
+    return relative.format(-diffDays, "day");
   }
 
-  try {
-    return new Intl.DateTimeFormat(locale, {
-      month: "short",
-      day: "numeric",
-      year: diffDays > 365 ? "numeric" : undefined,
-    }).format(new Date(ms));
-  } catch {
-    return new Date(ms).toLocaleDateString();
-  }
+  return new Intl.DateTimeFormat(language, {
+    month: "short",
+    day: "numeric",
+    year: diffDays > 365 ? "numeric" : undefined,
+  }).format(new Date(ms));
 }
 
 function getTemplateDisplayName(

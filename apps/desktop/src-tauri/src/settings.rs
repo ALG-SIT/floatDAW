@@ -80,7 +80,7 @@ impl Default for AiSettings {
 /// Settings related to generic user preferences (e.g. language).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GeneralSettings {
-    /// Primary interface language, e.g. "ja" or "en".
+    /// Primary interface language as a BCP 47 tag from [`SUPPORTED_LANGUAGES`], e.g. "ja" or "zh-Hant".
     pub language: String,
     /// Friendly or technical labels over the same actions and project data.
     #[serde(default)]
@@ -135,22 +135,42 @@ pub struct AudioSettings {
     pub metronome_volume: f32,
 }
 
+/// UI language codes accepted by the desktop frontend (`apps/desktop/src/i18n.tsx`).
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "en", "fr", "ja", "ko", "pt", "es", "da", "nl", "de", "it", "nb", "sv", "tr", "vi", "zh-Hans",
+    "zh-Hant",
+];
+
+/// Maps a POSIX or BCP 47 locale (e.g. `pt_BR.UTF-8`, `zh-TW`) to a supported UI language.
+///
+/// Mirrors `resolveLanguage` in the frontend; unknown locales fall back to English.
+pub fn language_from_locale(locale: &str) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    let base = lower.split(['.', '@']).next().unwrap_or_default();
+    let mut subtags = base.split(['-', '_']);
+    let primary = subtags.next().unwrap_or_default();
+    match primary {
+        "zh" => {
+            if subtags.any(|tag| matches!(tag, "hant" | "tw" | "hk" | "mo")) {
+                "zh-Hant"
+            } else {
+                "zh-Hans"
+            }
+        }
+        "no" | "nn" | "nb" => "nb",
+        _ => SUPPORTED_LANGUAGES
+            .iter()
+            .copied()
+            .find(|code| *code == primary)
+            .unwrap_or("en"),
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
-        let lang = if let Ok(lang) = std::env::var("LANG") {
-            let lang_lower = lang.to_lowercase();
-            if lang_lower.starts_with("ja") {
-                "ja".to_owned()
-            } else if lang_lower.starts_with("ko") {
-                "ko".to_owned()
-            } else if lang_lower.starts_with("de") {
-                "de".to_owned()
-            } else {
-                "en".to_owned()
-            }
-        } else {
-            "en".to_owned()
-        };
+        let lang = std::env::var("LANG")
+            .map(|locale| language_from_locale(&locale).to_owned())
+            .unwrap_or_else(|_| "en".to_owned());
 
         AppSettings {
             general: GeneralSettings {
@@ -287,6 +307,38 @@ mod tests {
         settings.ai.cloud_consent = true;
         save_settings(&path, &settings).unwrap();
         assert!(verify_cloud_consent_from_path(&path).is_ok());
+    }
+
+    #[test]
+    fn locale_maps_to_supported_language() {
+        for (locale, expected) in [
+            ("en_US.UTF-8", "en"),
+            ("fr_CA.UTF-8", "fr"),
+            ("ja_JP.UTF-8", "ja"),
+            ("ko-KR", "ko"),
+            ("pt_BR.UTF-8", "pt"),
+            ("es_MX", "es"),
+            ("da_DK", "da"),
+            ("nl_NL", "nl"),
+            ("de_DE@euro", "de"),
+            ("it_IT", "it"),
+            ("nb_NO.UTF-8", "nb"),
+            ("nn_NO", "nb"),
+            ("no", "nb"),
+            ("sv_SE", "sv"),
+            ("tr_TR", "tr"),
+            ("vi_VN", "vi"),
+            ("zh_CN.UTF-8", "zh-Hans"),
+            ("zh-Hans-SG", "zh-Hans"),
+            ("zh_TW.UTF-8", "zh-Hant"),
+            ("zh-HK", "zh-Hant"),
+            ("zh-Hant", "zh-Hant"),
+            ("C", "en"),
+            ("ru_RU", "en"),
+            ("", "en"),
+        ] {
+            assert_eq!(language_from_locale(locale), expected, "{locale}");
+        }
     }
 
     #[test]
