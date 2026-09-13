@@ -1631,6 +1631,10 @@ mod ffi {
 
     pub fn restart_component(_raw: *mut FloatVst3Handle) {}
 
+    pub fn restart_component_result(_raw: *mut FloatVst3Handle) -> bool {
+        false
+    }
+
     pub fn set_editor_event_sink(
         _raw: *mut FloatVst3Handle,
         _context: *mut std::ffi::c_void,
