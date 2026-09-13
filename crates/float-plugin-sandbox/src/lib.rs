@@ -263,6 +263,20 @@ pub struct SandboxParameterInfo {
 struct ReadyMessage {
     latency: u32,
     parameters: Vec<SandboxParameterInfo>,
+    /// Whether the hosted plug-in has somewhere to put note events.
+    ///
+    /// Reported by the child from the plug-in's own bus counts or component
+    /// type, so the host routes MIDI by what the instance accepts rather than
+    /// by what a scan once said. Older tenants omit it and route no MIDI.
+    #[serde(default)]
+    accepts_midi: bool,
+    /// Whether the plug-in generates audio instead of processing an input.
+    ///
+    /// Reported from the instance's own audio input bus count or component
+    /// type. An effect that merely listens to MIDI controllers is not an
+    /// instrument, so this is deliberately narrower than `accepts_midi`.
+    #[serde(default)]
+    is_instrument: bool,
 }
 
 /// Wait-free host-side bridge for one stereo sandbox tenant.
@@ -283,6 +297,8 @@ pub struct SandboxGainChain {
     input_block: [AtomicU32; BLOCK_SAMPLES],
     output_block: [AtomicU32; BLOCK_SAMPLES],
     plugin_parameters: Vec<SandboxParameterInfo>,
+    accepts_midi: bool,
+    is_instrument: bool,
     child_stdin: Mutex<Option<ChildStdin>>,
     child_stdout: Mutex<Option<BufReader<ChildStdout>>>,
 }
@@ -345,10 +361,9 @@ impl SandboxGainChain {
         reader.read_line(&mut line)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
-            ready.latency,
             transport,
+            ready,
             Some(child),
-            ready.parameters,
             stdin,
             Some(reader),
         ))
@@ -395,10 +410,9 @@ impl SandboxGainChain {
             .raw_latency_samples()
             .store(ready.latency, Ordering::Release);
         Ok(Self::from_transport(
-            ready.latency,
             transport,
+            ready,
             Some(child),
-            ready.parameters,
             stdin,
             Some(reader),
         ))
@@ -428,10 +442,9 @@ impl SandboxGainChain {
         reader.read_line(&mut line)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
-            ready.latency,
             transport,
+            ready,
             Some(child),
-            ready.parameters,
             stdin,
             Some(reader),
         ))
@@ -441,20 +454,30 @@ impl SandboxGainChain {
     pub fn local_fallback(latency_samples: u32) -> Self {
         let transport = SandboxTransport::anonymous(latency_samples)
             .expect("anonymous sandbox transport must be creatable");
-        Self::from_transport(latency_samples, transport, None, Vec::new(), None, None)
+        Self::from_transport(
+            transport,
+            ReadyMessage {
+                latency: latency_samples,
+                parameters: Vec::new(),
+                accepts_midi: false,
+                is_instrument: false,
+            },
+            None,
+            None,
+            None,
+        )
     }
 
     fn from_transport(
-        latency_samples: u32,
         transport: SandboxTransport,
+        ready: ReadyMessage,
         child: Option<Child>,
-        plugin_parameters: Vec<SandboxParameterInfo>,
         stdin: Option<ChildStdin>,
         stdout: Option<BufReader<ChildStdout>>,
     ) -> Self {
         let cross_process = child.is_some();
         Self {
-            latency_samples: latency_samples.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
+            latency_samples: ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
                 + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
             transport,
             child: Mutex::new(child),
@@ -470,7 +493,9 @@ impl SandboxGainChain {
             local_delay_right: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             input_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
             output_block: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
-            plugin_parameters,
+            plugin_parameters: ready.parameters,
+            accepts_midi: ready.accepts_midi,
+            is_instrument: ready.is_instrument,
             child_stdin: Mutex::new(stdin),
             child_stdout: Mutex::new(stdout),
         }
@@ -479,6 +504,23 @@ impl SandboxGainChain {
     /// Returns the parameters supported by the child process plug-in.
     pub fn plugin_parameters(&self) -> &[SandboxParameterInfo] {
         &self.plugin_parameters
+    }
+
+    /// Whether the hosted plug-in consumes note and controller events.
+    ///
+    /// Queueing MIDI for a plug-in that has nowhere to put it is wasted work,
+    /// and treating every sandbox tenant as MIDI-capable made a MIDI track with
+    /// a plain audio effect lose its preview tone.
+    pub const fn accepts_midi(&self) -> bool {
+        self.accepts_midi
+    }
+
+    /// Whether the hosted plug-in generates audio from note events.
+    ///
+    /// A track whose chain holds one of these must stop rendering its built-in
+    /// MIDI preview tone: the instrument is the sound source.
+    pub const fn is_instrument(&self) -> bool {
+        self.is_instrument
     }
 
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
@@ -1470,6 +1512,10 @@ pub fn run_vst3_audio_child(
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters: params,
+        // Only a component with an event input bus can receive notes.
+        accepts_midi: processor.event_input_bus_count() > 0,
+        // No audio input bus means nothing to process: the plug-in is a source.
+        is_instrument: processor.audio_input_bus_count() == 0,
     };
     println!("ready {}", serde_json::to_string(&msg).unwrap());
     std::io::stdout().flush()?;
@@ -1771,6 +1817,8 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     let msg = ReadyMessage {
         latency,
         parameters,
+        accepts_midi: descriptor.accepts_midi(),
+        is_instrument: descriptor.is_instrument(),
     };
     println!("ready {}", serde_json::to_string(&msg).unwrap());
     std::io::stdout().flush()?;
@@ -2359,11 +2407,15 @@ fn parse_ready_json(line: &str) -> Option<ReadyMessage> {
             Some(ReadyMessage {
                 latency: lat,
                 parameters: Vec::new(),
+                accepts_midi: false,
+                is_instrument: false,
             })
         }
         (Some("ready"), None, None, None) => Some(ReadyMessage {
             latency: 0,
             parameters: Vec::new(),
+            accepts_midi: false,
+            is_instrument: false,
         }),
         _ => None,
     }

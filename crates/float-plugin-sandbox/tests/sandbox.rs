@@ -256,6 +256,14 @@ fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
         .expect("the SDK synth example declares an Instrument class");
     let chain = SandboxGainChain::new_vst3(&bundle, Some(&instrument.class_id)).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(
+        chain.accepts_midi(),
+        "an instrument must report its event input to the host"
+    );
+    assert!(
+        chain.is_instrument(),
+        "a plug-in with no audio input bus is a sound source"
+    );
 
     assert!(chain.push_note_event(SandboxNoteEvent {
         sample_offset: 0,
@@ -400,6 +408,11 @@ fn vst3_parameter_generalization() {
     };
     let chain = SandboxGainChain::new_vst3(&bundle, None).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
+    // AGain declares an event input bus for MIDI controller mapping, so it does
+    // accept MIDI — but it processes an audio input, so it must not be taken
+    // for a sound source and replace a MIDI track's preview tone.
+    assert!(chain.accepts_midi());
+    assert!(!chain.is_instrument());
 
     // AGain should expose parameters
     let params = chain.plugin_parameters();

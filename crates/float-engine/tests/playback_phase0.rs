@@ -1618,6 +1618,154 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     service.shutdown().unwrap();
 }
 
+/// Returns the SDK instrument example bundle, or skips with an explicit reason.
+fn sdk_instrument_bundle_or_skip(test_name: &str) -> Option<std::path::PathBuf> {
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let host = std::env::var_os("FLOAT_PLUGIN_HOST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target/debug/float-plugin-host"));
+    let bundle = std::env::var_os("FLOAT_VST3_SYNTH_BUNDLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            workspace_root.join("target/vst3sdk-xcode/VST3/Release/note-expression-synth.vst3")
+        });
+    let message = if !host.is_file() {
+        "FLOAT_PLUGIN_HOST is unset and target/debug/float-plugin-host is missing"
+    } else if !bundle.exists() {
+        "NoteExpressionSynth bundle is missing; set FLOAT_VST3_SYNTH_BUNDLE or build ADR-0029 target/vst3sdk-xcode"
+    } else {
+        return Some(bundle);
+    };
+    if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+        panic!("{test_name} requires an SDK-backed VST3 instrument: {message}");
+    }
+    eprintln!("skipping {test_name}: {message}");
+    None
+}
+
+/// A foreign instrument must be playable from a MIDI clip, not just an effect.
+///
+/// The VST3 graph path only recognised the AGain example, so no instrument
+/// could reach the graph at all. With identifiers resolved generally, a MIDI
+/// track's notes have to arrive at the sandboxed plug-in through the same
+/// sample-offset queue the hosted CLAP path uses, and its audio has to reach
+/// the mix even though the track feeds the chain silence.
+#[test]
+fn a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph() {
+    let _guard = sandbox_child_test_guard();
+    let Some(bundle) = sdk_instrument_bundle_or_skip(
+        "a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph",
+    ) else {
+        return;
+    };
+    // A bundle path is one of the identifier forms resolution accepts, so this
+    // covers the general path without depending on a populated scan cache.
+    let effect = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_061)),
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: bundle.to_string_lossy().into_owned(),
+        },
+        "vst3-instrument",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(7_060),
+        TrackKind::Midi,
+        "VST3 instrument",
+        vec![midi_clip(
+            7_060,
+            0,
+            1_920,
+            vec![midi_note(0, 1_920, 69, 100)],
+        )],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[])),
+        media_map(&[]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 4_096).unwrap();
+    assert!(
+        rendered.warnings.is_empty(),
+        "instrument did not instantiate: {:?}",
+        rendered.warnings
+    );
+    // Proof that a live child is doing the work: a bypassed or missing plug-in
+    // would report Unavailable here and the audio below would be the built-in
+    // MIDI preview tone instead.
+    let snapshot = service.snapshot();
+    let health = snapshot.plugin_health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert_eq!(
+        health[0].health,
+        float_plugin_sandbox::PluginHealth::Available
+    );
+    assert!(
+        rendered.samples.iter().any(|sample| *sample != 0.0),
+        "a held MIDI note produced silence through the sandboxed instrument"
+    );
+    assert!(rendered.samples.iter().all(|sample| sample.is_finite()));
+    service.shutdown().unwrap();
+}
+
+/// A MIDI track whose chain is only an effect keeps its own preview tone.
+///
+/// The graph used to silence the built-in tone whenever any sandboxed plug-in
+/// sat in the chain, on the assumption that it would produce the sound. A VST3
+/// effect declares an event input bus for controller mapping, so AGain looked
+/// like an instrument and the track went silent.
+#[test]
+fn a_midi_track_with_a_foreign_effect_still_renders_its_preview_tone() {
+    let _guard = sandbox_child_test_guard();
+    if !configure_sdk_again_or_skip(
+        "a_midi_track_with_a_foreign_effect_still_renders_its_preview_tone",
+    ) {
+        return;
+    }
+    let mut effect = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_071)),
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.steinberg.again".to_owned(),
+        },
+        "sdk-again-on-midi",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(7_070),
+        TrackKind::Midi,
+        "MIDI through AGain",
+        vec![midi_clip(
+            7_070,
+            0,
+            1_920,
+            vec![midi_note(0, 1_920, 69, 100)],
+        )],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[])),
+        media_map(&[]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 4_096).unwrap();
+    assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+    assert!(
+        rendered.samples.iter().any(|sample| *sample != 0.0),
+        "the preview tone was swallowed by an effect that generates nothing"
+    );
+    service.shutdown().unwrap();
+}
+
 /// One rejected parameter must not remove the whole effect from the graph.
 ///
 /// A project written before a parameter was renamed, or restored from older

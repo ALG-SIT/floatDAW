@@ -276,6 +276,14 @@ impl Vst3Processor {
         ffi::audio_input_bus_count(self.raw)
     }
 
+    /// Returns how many event input buses the loaded component declares.
+    ///
+    /// Zero means note and controller events would be discarded, so a host can
+    /// decide not to route MIDI to this component at all.
+    pub fn event_input_bus_count(&self) -> i32 {
+        ffi::event_input_bus_count(self.raw)
+    }
+
     /// Returns the plugin-reported processing latency.
     pub fn latency_samples(&self) -> u32 {
         ffi::latency_samples(self.raw)
@@ -565,6 +573,7 @@ mod ffi {
             error_len: usize,
         ) -> *mut FloatVst3Handle;
         fn float_vst3_audio_input_bus_count(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_event_input_bus_count(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
@@ -703,6 +712,15 @@ mod ffi {
         } else {
             // SAFETY: raw is a live processor handle while Vst3Processor is alive.
             unsafe { float_vst3_audio_input_bus_count(raw) }
+        }
+    }
+
+    pub fn event_input_bus_count(raw: *mut FloatVst3Handle) -> i32 {
+        if raw.is_null() {
+            0
+        } else {
+            // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+            unsafe { float_vst3_event_input_bus_count(raw) }
         }
     }
 
@@ -989,6 +1007,10 @@ mod ffi {
     }
 
     pub fn audio_input_bus_count(_raw: *mut FloatVst3Handle) -> i32 {
+        0
+    }
+
+    pub fn event_input_bus_count(_raw: *mut FloatVst3Handle) -> i32 {
         0
     }
 

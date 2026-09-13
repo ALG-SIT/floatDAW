@@ -832,7 +832,19 @@ impl GraphCompiler {
                     .then_some(index)
                 })
                 .collect();
+            // Only a plug-in that generates audio from notes replaces the
+            // track's built-in preview tone. Treating every MIDI-capable
+            // processor as a sound source silenced a MIDI track whose chain was
+            // just an effect listening for controllers, which is what a VST3
+            // effect with an event input bus looks like.
+            let has_external_instrument = processors.iter().any(|processor| {
+                matches!(
+                    &processor.processor,
+                    CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument()
+                )
+            });
             tracks.push(CompiledTrack {
+                has_external_instrument,
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
                 kind: track.kind(),
@@ -1996,6 +2008,7 @@ struct CompiledTrack {
     processors: Vec<CompiledProcessor>,
     instrument_processors: Vec<usize>,
     external_midi_processors: Vec<usize>,
+    has_external_instrument: bool,
     automation: Vec<CompiledAutomation>,
     track_automation: Vec<CompiledTrackParam>,
     hosted_chain: Option<RetainedClapChain>,
@@ -2188,7 +2201,7 @@ impl CompiledTrack {
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
-        if self.external_midi_processors.is_empty() {
+        if !self.has_external_instrument {
             for note in &self.midi_notes {
                 note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
             }
@@ -2244,7 +2257,7 @@ impl CompiledTrack {
         for clip in &self.clips {
             clip.render_sample(source_sample, &mut left, &mut right);
         }
-        if self.external_midi_processors.is_empty() {
+        if !self.has_external_instrument {
             for note in &self.midi_notes {
                 note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
             }

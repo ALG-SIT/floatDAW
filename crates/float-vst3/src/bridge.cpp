@@ -676,6 +676,11 @@ int32_t float_vst3_audio_input_bus_count(FloatVst3Handle* handle) {
     return handle ? handle->audio_input_buses : 0;
 }
 
+int32_t float_vst3_event_input_bus_count(FloatVst3Handle* handle) {
+    if (!handle || !handle->component) return 0;
+    return handle->component->getBusCount(kEvent, kInput);
+}
+
 void float_vst3_destroy(FloatVst3Handle* handle) {
     delete handle;
 }
