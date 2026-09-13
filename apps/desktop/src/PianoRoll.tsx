@@ -1,3 +1,4 @@
+import { Icon } from "./components/Icon";
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
@@ -1189,7 +1190,7 @@ export function PianoRoll({
       {/* 1. Header Toolbar */}
       <div className="piano-roll-toolbar">
         <div className="toolbar-left">
-          <h2>{t("piano.title")}</h2>
+          <h2 className="sr-only">{t("piano.title")}</h2>
           <span className="notes-counter">
             {t("piano.notesCount", { count: notes.length })}
             {selectedNotes.length > 0 && ` ${t("piano.selectedCount", { count: selectedNotes.length })}`}
@@ -1204,7 +1205,7 @@ export function PianoRoll({
               title={t("piano.selectToolHint")}
               aria-pressed={toolMode === "select"}
             >
-              ↖ {t("piano.selectTool")}
+              <Icon name="select" /> {t("piano.selectTool")}
             </button>
             <button
               className={`tool-btn ${toolMode === "draw" ? "active" : ""}`}
@@ -1212,7 +1213,7 @@ export function PianoRoll({
               title={t("piano.drawToolHint")}
               aria-pressed={toolMode === "draw"}
             >
-              ✎ {t("piano.drawTool")}
+              <Icon name="draw" /> {t("piano.drawTool")}
             </button>
           </div>
 
@@ -1221,16 +1222,16 @@ export function PianoRoll({
             <button
               className={`tool-btn ${snapMode !== "off" ? "active" : ""}`}
               onClick={() => onSnapModeChange(snapMode === "off" ? "1/16" : "off")}
-              title="Toggle Snapping"
+              title={t("timeline.snap")} aria-label={t("timeline.snap")} aria-pressed={snapMode !== "off"}
             >
-              🧲 {snapMode !== "off" ? "ON" : "OFF"}
+              <Icon name="snap" /> {snapMode !== "off" ? "ON" : "OFF"}
             </button>
-            {snapMode !== "off" && (
               <select
-                value={snapMode}
+                value={snapMode} disabled={snapMode === "off"}
                 onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
-                className="snap-select"
+                className="snap-select" aria-label={t("timeline.snap")}
               >
+                <option value="off">{t("timeline.snapOff")}</option>
                 <option value="bar">Bar</option>
                 <option value="1/2">1/2</option>
                 <option value="beat">1/4 (Beat)</option>
@@ -1242,73 +1243,84 @@ export function PianoRoll({
                 <option value="1/8t">1/8t</option>
                 <option value="1/16t">1/16t</option>
               </select>
-            )}
+
           </div>
 
           {/* Follow Playhead */}
           <button
             className={`tool-btn ${followPlayhead ? "active" : ""}`}
             onClick={() => setFollowPlayhead((prev) => !prev)}
-            title="Follow Playhead"
+            title={t("timeline.follow")} aria-label={t("timeline.follow")} aria-pressed={followPlayhead}
           >
-            🎬 {followPlayhead ? t("piano.followOn") : t("piano.followOff")}
+            <Icon name="target" /> {t("timeline.follow")}
           </button>
 
           {/* Zoom controls */}
           <div className="control-group">
             <span className="zoom-label">{t("piano.zoomH")}</span>
-            <button className="tool-btn" onClick={() => setZoomX((z) => Math.max(50, z - 25))}>-</button>
-            <button className="tool-btn" onClick={() => setZoomX((z) => Math.min(1000, z + 25))}>+</button>
+            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomX((z) => Math.max(50, z - 25))}><Icon name="minus" /></button>
+            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomX((z) => Math.min(1000, z + 25))}><Icon name="plus" /></button>
           </div>
 
           <div className="control-group">
             <span className="zoom-label">{t("piano.zoomV")}</span>
-            <button className="tool-btn" onClick={() => setZoomY((z) => Math.max(12, z - 4))}>-</button>
-            <button className="tool-btn" onClick={() => setZoomY((z) => Math.min(60, z + 4))}>+</button>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.max(12, z - 4))}><Icon name="minus" /></button>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.min(60, z + 4))}><Icon name="plus" /></button>
           </div>
         </div>
 
         {/* Selected note tools */}
+        <details className="piano-note-actions" onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            event.currentTarget.open = false;
+            event.currentTarget.querySelector("summary")?.focus();
+          }
+        }} onClick={(event) => {
+          if (event.target instanceof Element && event.target.closest("button:not(:disabled)")) event.currentTarget.open = false;
+        }}>
+          <summary>{t("piano.noteActions")}</summary>
         <div className="toolbar-right">
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
             onClick={handleQuantize}
-            title={t("piano.quantize")}
+            title={t("piano.quantize")} aria-label={t("piano.quantize")}
           >
-            Q
+            {t("piano.quantize")}
           </button>
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
             onClick={() => handleTranspose(1)}
-            title={t("piano.transposeUp")}
+            title={t("piano.transposeUp")} aria-label={t("piano.transposeUp")}
           >
-            ▲ +1
+            <Icon name="arrowUp" /> +1
           </button>
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
             onClick={() => handleTranspose(-1)}
-            title={t("piano.transposeDown")}
+            title={t("piano.transposeDown")} aria-label={t("piano.transposeDown")}
           >
-            ▼ -1
+            <Icon name="arrowDown" /> -1
           </button>
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
             onClick={handleHumanize}
-            title={t("piano.humanize")}
+            title={t("piano.humanize")} aria-label={t("piano.humanize")}
           >
-            🎲
+            {t("piano.humanize")}
           </button>
           <button
             className="tool-btn action-btn"
             disabled={busy || selectedNotes.length === 0}
             onClick={handleLegato}
-            title={t("piano.legato")}
+            title={t("piano.legato")} aria-label={t("piano.legato")}
           >
-            L
+            {t("piano.legato")}
           </button>
           <button
             className="tool-btn action-btn danger-btn"
@@ -1320,11 +1332,12 @@ export function PianoRoll({
               });
               setSelectedNotes([]);
             }}
-            title={t("piano.delete")}
+            title={t("piano.delete")} aria-label={t("piano.delete")}
           >
-            🗑️
+            <Icon name="delete" />
           </button>
         </div>
+        </details>
       </div>
 
       {/* 2. Main Scroll Workspace */}
@@ -1558,16 +1571,16 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, #333)", height: `${ccLaneHeight + 30}px`, backgroundColor: "#1e1e1e" }}>
+      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
         {/* Left selector sidebar */}
-        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid #333", backgroundColor: "#252525", zIndex: 2 }}>
+        <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid var(--line)", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
           <select
             value={laneType}
             onChange={(e) => {
               setLaneType(e.target.value as any);
               setSelectedEventIndices([]);
             }}
-            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "#111", color: "#fff", border: "1px solid #444" }}
+            style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)" }}
             title={t("piano.laneType")}
           >
             <option value="pitch_bend">{t("piano.pitchBend")}</option>
@@ -1577,7 +1590,7 @@ export function PianoRoll({
 
           {laneType === "control_change" && (
             <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-              <span style={{ fontSize: "9px", color: "#aaa" }}>{t("piano.ccNumber")}</span>
+              <span style={{ fontSize: "9px", color: "var(--text-secondary)" }}>{t("piano.ccNumber")}</span>
               <input
                 type="number"
                 min={0}
@@ -1587,7 +1600,7 @@ export function PianoRoll({
                   setCcNumber(Math.max(0, Math.min(127, Number(e.target.value))));
                   setSelectedEventIndices([]);
                 }}
-                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "#111", color: "#fff", border: "1px solid #444" }}
+                style={{ width: "100%", fontSize: "10px", padding: "2px", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)" }}
               />
             </div>
           )}
@@ -1629,7 +1642,7 @@ export function PianoRoll({
                     left: `${line.x}px`,
                     position: "absolute",
                     height: "100%",
-                    borderLeft: line.isBar ? "1px solid rgba(255,255,255,0.15)" : "1px solid rgba(255,255,255,0.05)",
+                    borderLeft: line.isBar ? "1px solid var(--line)" : "1px solid var(--line-soft)",
                   }}
                 />
               ))}
@@ -1644,7 +1657,7 @@ export function PianoRoll({
                   right: 0,
                   top: `${eventToY(8192)}px`,
                   height: "1px",
-                  borderTop: "1px dashed rgba(255,255,255,0.25)",
+                  borderTop: "1px dashed var(--line)",
                   pointerEvents: "none",
                 }}
               />
@@ -1696,7 +1709,7 @@ export function PianoRoll({
                   <path
                     d={pathData}
                     fill="none"
-                    stroke="rgba(0, 180, 255, 0.5)"
+                    stroke="var(--info)"
                     strokeWidth="1.5"
                   />
                 );
@@ -1724,9 +1737,9 @@ export function PianoRoll({
                     width: "10px",
                     height: "10px",
                     borderRadius: "50%",
-                    backgroundColor: isSelected ? "#ffaa00" : "#00b4ff",
-                    border: "1.5px solid #fff",
-                    boxShadow: "0 0 4px rgba(0,0,0,0.5)",
+                    backgroundColor: isSelected ? "var(--accent)" : "var(--info)",
+                    border: "1.5px solid var(--line)",
+                    boxShadow: "0 1px 3px var(--shadow-color)",
                     cursor: "pointer",
                     zIndex: 10,
                   }}
@@ -1736,7 +1749,7 @@ export function PianoRoll({
             })}
 
             {/* Hover values or labels */}
-            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "#888", pointerEvents: "none" }}>
+            <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "var(--text-secondary)", pointerEvents: "none" }}>
               {laneType === "pitch_bend" ? "PitchBend (0..16383)" : `CC ${ccNumber} (0..127)`}
             </div>
           </div>

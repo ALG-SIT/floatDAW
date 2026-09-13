@@ -1,3 +1,4 @@
+import { trackColor } from "./components/trackColors";
 import type { TrackDetail } from "./types";
 import {
   type PeakData,
@@ -39,16 +40,14 @@ void main() {
 }`;
 
 // Design token colors [r, g, b, a]
-const COLOR_LANE_BG: RGBA = [0.08, 0.08, 0.1, 1];
-const COLOR_LANE_SEP: RGBA = [0.15, 0.15, 0.18, 1];
-const COLOR_CLIP: RGBA = [0.18, 0.38, 0.62, 1];
-const COLOR_CLIP_SELECTED: RGBA = [0.3, 0.6, 0.9, 1];
-const COLOR_CLIP_MUTED: RGBA = [0.25, 0.25, 0.35, 1];
-const COLOR_WAVEFORM: RGBA = [0.6, 0.8, 1.0, 0.7];
-const COLOR_LOOP_BOUNDARY: RGBA = [0.85, 0.9, 1.0, 0.28];
-const COLOR_PLAYHEAD: RGBA = [1.0, 0.4, 0.2, 1.0];
-const COLOR_RULER_BG: RGBA = [0.06, 0.06, 0.08, 1];
-const COLOR_MIDI_NOTE: RGBA = [0.86, 0.95, 1.0, 0.85];
+const COLOR_LANE_BG: RGBA = [0.977, 0.97, 0.955, 1];
+const COLOR_LANE_SEP: RGBA = [0.95, 0.94, 0.92, 1];
+const COLOR_CLIP_MUTED: RGBA = [0.78, 0.77, 0.74, 1];
+const COLOR_WAVEFORM: RGBA = [0.32, 0.27, 0.24, 0.7];
+const COLOR_LOOP_BOUNDARY: RGBA = [0.3, 0.27, 0.24, 0.28];
+const COLOR_PLAYHEAD: RGBA = [0.28, 0.3, 0.32, 1];
+const COLOR_RULER_BG: RGBA = [0.977, 0.97, 0.955, 1];
+const COLOR_MIDI_NOTE: RGBA = [0.26, 0.29, 0.25, 0.8];
 
 const RULER_HEIGHT_PX = 24;
 
@@ -183,11 +182,13 @@ export class WebGL2Renderer implements TimelineRenderer {
         const cy = contentY + px.y;
         const selected = selectedClipIds.has(clip.clip_id);
         const muted = track.mute;
+        const hex = /^#[0-9a-f]{6}$/i.test(clip.color ?? "") ? clip.color! : trackColor(ti);
+        const rgb: RGBA = [parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255, 1];
         const baseColor = muted
           ? COLOR_CLIP_MUTED
           : selected
-            ? COLOR_CLIP_SELECTED
-            : COLOR_CLIP;
+            ? rgb
+            : [rgb[0] * .65 + .35, rgb[1] * .65 + .35, rgb[2] * .65 + .35, 1] as RGBA;
         // Clip body
         this.pushQuad(px.x, cy + 1, px.w, px.h - 2, baseColor, vp);
 
@@ -272,7 +273,7 @@ export class WebGL2Renderer implements TimelineRenderer {
       0,
       this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX,
     );
-    gl.clearColor(0.06, 0.06, 0.08, 1);
+    gl.clearColor(0.977, 0.97, 0.955, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.drawArrays(gl.TRIANGLES, 0, this.quadCount * VERTS_PER_QUAD);
     gl.bindVertexArray(null);
@@ -341,7 +342,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     }
 
     // Ruler tick marks and labels
-    ctx.fillStyle = "#aaa";
+    ctx.fillStyle = "#66625c";
     ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.textBaseline = "top";
     const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
@@ -368,13 +369,13 @@ export class WebGL2Renderer implements TimelineRenderer {
     for (const change of vp.tempoChanges ?? []) {
       if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
       const x = sampleToX(change.start_sample, vp);
-      ctx.fillStyle = "#f4b942";
+      ctx.fillStyle = "#86513b";
       ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), contentY);
       // Second ruler row so the tempo label never collides with the bar number above it.
       ctx.font = `${8 * vp.dpr}px monospace`;
       ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 14 * vp.dpr);
       ctx.font = `${10 * vp.dpr}px monospace`;
-      ctx.fillStyle = "#aaa";
+      ctx.fillStyle = "#66625c";
     }
 
   }

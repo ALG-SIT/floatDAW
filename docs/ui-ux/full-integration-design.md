@@ -95,3 +95,32 @@ movement with a 120 ms opacity transition or an instant change.
 7. Abstract controls and detail controls round-trip through the same effect state.
 8. Core, tools, desktop Rust tests, TypeScript tests/typecheck, and production build pass.
 
+
+## Song Map workspace
+
+The default workspace projects real markers into navigable song sections, with clip
+extents in the overview and the arrangement as the primary editing surface. Section
+navigation only changes the viewport; adding a section uses `add_marker` through the
+existing CommandBus. An empty project has no fabricated sections. Shared tempo and
+meter projections define section labels and boundaries, including coincident markers.
+
+Library and contextual assistance open on demand without resizing the arrangement.
+The lower dock exposes the selected clip, MIDI editor, mixer and device chain. Its
+read-only source-content preview uses actual peaks/notes; processing controls continue
+to issue existing commands. Small windows prioritize the note editor when Piano Roll
+is active. See `docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
+for behavior, validation evidence and explicit platform limitations.
+
+## Shared light theme and rotary controls (2026-09-13)
+
+`theme.css` owns surface, text, line, accent and semantic status colors across settings,
+menus, dialogs, inspectors and canvas analysis. Canvas renderers read the same CSS
+properties. Physical piano keys and user track colors retain their meaning.
+
+Track gain/pan, effect/synth parameters, clip gain and metronome volume use native
+range semantics with a rotary face and editable numeric readout. Vertical drag and
+Shift precision keep compact controls useful; wheel scrolling never changes values.
+A release creates one command, cancellation restores the initial value, and finished
+track drafts stop masking authoritative state so Undo remains visible. Vertical mixer
+faders and timeline navigation retain their original forms for comparison/navigation.
+See `docs/reports/2026-09-13-theme-and-knob-audit.md` for coverage and limitations.

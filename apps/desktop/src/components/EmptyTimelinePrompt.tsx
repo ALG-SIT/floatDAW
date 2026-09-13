@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 
 export interface EmptyTimelinePromptProps {
@@ -37,7 +38,7 @@ export function EmptyTimelinePrompt({
             onClick={onRecord}
             data-testid="empty-timeline-record"
           >
-            <span className="empty-action-icon" aria-hidden="true">●</span>
+            <Icon name="record" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.record")}</strong>
               <small>{t("emptyTimeline.recordDetail")}</small>
@@ -50,7 +51,7 @@ export function EmptyTimelinePrompt({
             onClick={onImportFile}
             data-testid="empty-timeline-import"
           >
-            <span className="empty-action-icon" aria-hidden="true">＋</span>
+            <Icon name="fileAudio" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.importFile")}</strong>
               <small>{t("emptyTimeline.importFileDetail")}</small>
@@ -63,7 +64,7 @@ export function EmptyTimelinePrompt({
             onClick={onAskAI}
             data-testid="empty-timeline-ai"
           >
-            <span className="empty-action-icon" aria-hidden="true">◇</span>
+            <Icon name="partner" size={20} />
             <span className="empty-action-text">
               <strong>{t("emptyTimeline.aiHelp")}</strong>
               <small>{t("emptyTimeline.aiHelpDetail")}</small>

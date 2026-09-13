@@ -28,8 +28,8 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).not.toContain("Keyboard");
   expect(html).toContain('aria-label="Voice, Mute"');
   expect(html).toContain('aria-pressed="false"');
-  expect(html).toContain('aria-valuemin="-60"');
-  expect(html).toContain('aria-valuemax="6"');
+  expect(html).toContain('min="-60"');
+  expect(html).toContain('max="6"');
 });
 
 describe("context menu (B: expanded menu items)", () => {
@@ -39,7 +39,7 @@ describe("context menu (B: expanded menu items)", () => {
     const html = renderToString(<TrackHeader {...defaultProps} />);
     // Menu button is always present
     expect(html).toContain('more actions');
-    expect(html).toContain('…');
+    expect(html).toContain('data-icon="more"');
     // When closed, menu items must not be present
     expect(html).not.toContain('track-delete-menu');
   });

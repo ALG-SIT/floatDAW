@@ -2,7 +2,27 @@ import type { MessageKey } from "./en";
 
 /** Japanese UI dictionary. Keys must exactly match the English dictionary. */
 export const ja: Record<MessageKey, string> = {
+  "knob.help": "上下にドラッグ・Shiftで微調整・ダブルクリックでリセット・数値をクリックして入力",
+  "song.previewLoading": "波形を読み込み中…",
+  "song.previewUnavailable": "波形を取得できませんでした",
+  "song.overview": "曲全体のマップ",
+  "song.tracks": "{count} トラック",
+  "song.sections": "セクション",
+  "song.whole": "曲全体",
+  "song.add": "セクションを追加",
+  "song.name": "セクション名",
+  "song.atPlayhead": "再生位置から開始",
+  "song.empty": "曲の区切りを追加すると、目的の場所へ移動できます。",
+  "song.assist": "アシスト",
+  "song.details": "詳細",
+  "song.close": "パネルを閉じる",
+  "song.edit": "選択箇所を編集",
+  "song.select": "クリップを選択して音を編集",
+  "song.tools": "録音オプション",
+
   "app.import": "WAVを読み込む",
+  "app.applying": "変更を反映中…",
+  "app.saving": "保存中…",
   "app.save": "保存",
   "app.settings": "設定",
   "transport.record": "録音",
@@ -25,6 +45,7 @@ export const ja: Record<MessageKey, string> = {
   "tabs.piano": "ピアノロール",
   "tabs.clip": "クリップ",
   "dock.selectMidiClip": "MIDIクリップを選択してください",
+  "export.preparing": "音声の書き出しを準備中…",
   "export.title": "オーディオ書き出し",
   "export.outputPath": "出力先:",
   "export.browse": "参照...",
@@ -78,6 +99,7 @@ export const ja: Record<MessageKey, string> = {
   "settings.applied": "オーディオ設定を適用しました",
   "settings.applyFailed": "適用に失敗しました: {message}",
   "settings.loading": "読み込み中...",
+  "settings.defaultDevice": "既定",
   "settings.close": "閉じる",
 
   "peakmeter.resetTitle": "クリックでクリップインジケーターをリセット",
@@ -244,6 +266,7 @@ export const ja: Record<MessageKey, string> = {
   "synth.preset.keys": "キーズ",
 
   // Piano Roll
+  "piano.noteActions": "ノート操作",
   "piano.title": "ピアノロール",
   "piano.notesCount": "{count} 音符",
   "piano.addNote": "音符を追加",
@@ -416,6 +439,7 @@ export const ja: Record<MessageKey, string> = {
   "automation.clearConfirm": "このレーンのすべてのオートメーションポイントをクリアしてもよろしいですか？",
   "browser.previewTitle": "試聴再生",
   "browser.previewAdd": "ファイル追加",
+  "browser.previewRemove": "プレビューから{name}を外す",
   "browser.previewClear": "すべてクリア",
   "browser.previewPlay": "再生",
   "browser.previewStop": "停止",

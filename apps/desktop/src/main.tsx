@@ -6,6 +6,8 @@ import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
 import { installAutomationHooks } from "./automationHooks";
 import "./styles.css";
+import "./song-map.css";
+import "./theme.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();

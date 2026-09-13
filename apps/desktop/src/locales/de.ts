@@ -2,7 +2,27 @@ import type { MessageKey } from "./en";
 
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
+  "knob.help": "Auf/ab ziehen · Umschalt: fein · Doppelklick: zurücksetzen · Wert anklicken: eingeben",
+  "song.previewLoading": "Wellenform wird geladen…",
+  "song.previewUnavailable": "Wellenform nicht verfügbar",
+  "song.overview": "Songübersicht",
+  "song.tracks": "{count} Spuren",
+  "song.sections": "Abschnitte",
+  "song.whole": "Ganzer Song",
+  "song.add": "Abschnitt hinzufügen",
+  "song.name": "Abschnittsname",
+  "song.atPlayhead": "Beginnt am Abspielkopf",
+  "song.empty": "Markiere Songteile, um schnell zwischen ihnen zu wechseln.",
+  "song.assist": "Assistenz",
+  "song.details": "Details",
+  "song.close": "Panel schließen",
+  "song.edit": "Auswahl bearbeiten",
+  "song.select": "Wähle einen Clip, um seinen Klang zu bearbeiten.",
+  "song.tools": "Aufnahmeoptionen",
+
   "app.import": "WAV importieren",
+  "app.applying": "Änderungen werden angewendet…",
+  "app.saving": "Wird gespeichert…",
   "app.save": "Speichern",
   "app.settings": "Einstellungen",
   "transport.record": "Aufnahme",
@@ -25,6 +45,7 @@ export const de: Record<MessageKey, string> = {
   "tabs.piano": "Piano Roll",
   "tabs.clip": "Clip",
   "dock.selectMidiClip": "Wählen Sie einen MIDI-Clip aus",
+  "export.preparing": "Audioexport wird vorbereitet…",
   "export.title": "Audio exportieren",
   "export.outputPath": "Ausgabepfad:",
   "export.browse": "Durchsuchen...",
@@ -78,6 +99,7 @@ export const de: Record<MessageKey, string> = {
   "settings.applied": "Audioeinstellungen angewendet",
   "settings.applyFailed": "Fehler beim Anwenden: {message}",
   "settings.loading": "Laden...",
+  "settings.defaultDevice": "Standard",
   "settings.close": "Schließen",
 
   "peakmeter.resetTitle": "Klicken, um Clip-Anzeige zurückzusetzen",
@@ -244,6 +266,7 @@ export const de: Record<MessageKey, string> = {
   "synth.preset.keys": "Keys",
 
   // Piano Roll
+  "piano.noteActions": "Notenaktionen",
   "piano.title": "Piano Roll",
   "piano.notesCount": "{count} Noten",
   "piano.addNote": "Note hinzufügen",
@@ -416,6 +439,7 @@ export const de: Record<MessageKey, string> = {
   "automation.clearConfirm": "Sind Sie sicher, dass Sie alle Automationspunkte auf dieser Spur löschen möchten?",
   "browser.previewTitle": "Vorschau-Wiedergabe",
   "browser.previewAdd": "Datei hinzufügen",
+  "browser.previewRemove": "{name} aus der Vorschau entfernen",
   "browser.previewClear": "Alle löschen",
   "browser.previewPlay": "Wiedergeben",
   "browser.previewStop": "Stoppen",

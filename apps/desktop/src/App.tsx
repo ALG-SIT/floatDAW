@@ -1,3 +1,8 @@
+import { ClipPreview } from "./components/ClipPreview";
+import { SongOverview, SectionNavigator } from "./components/SongMap";
+import { songMap, type SongSection } from "./songMap";
+import { ProgressIndicator } from "./components/ProgressIndicator";
+import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import { startAsyncPoll } from "./asyncPoll";
@@ -551,7 +556,7 @@ function SynthDevice({
   onApplyBatch,
 }: {
   effect: TrackDetail["effects"][number];
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => Promise<boolean>;
 }) {
   const { t } = useI18n();
   const value = (id: string) => effect.params[id] ?? SYNTH_DEFAULTS[id];
@@ -574,11 +579,10 @@ function SynthDevice({
     </div>
     <div className="synth-presets"><span>{t("synth.presets")}</span>{SYNTH_PRESETS.map(preset => <button key={preset.id} onClick={() => onApplyBatch(makeSynthPresetCommand(effect, preset))}>{t(`synth.preset.${preset.id}`)}</button>)}</div>
     <div className="synth-controls">{controls.map(control => {
-      const current = value(control.id);
-      const sliderValue = control.logarithmic ? Math.log(current) : current;
-      const sliderMin = control.logarithmic ? Math.log(control.min) : control.min;
-      const sliderMax = control.logarithmic ? Math.log(control.max) : control.max;
-      return <label key={`${control.id}:${current}`}><span>{control.label}<output>{current < 10 ? current.toFixed(2) : Math.round(current)}</output></span><input type="range" min={sliderMin} max={sliderMax} step={control.logarithmic ? 0.001 : 0.01} defaultValue={sliderValue} onPointerUp={event => { const raw = Number(event.currentTarget.value); onApplyBatch(makeSetEffectParamCommand(effect, control.id, control.logarithmic ? Math.exp(raw) : raw)); }} /></label>;
+      return <EffectParamSlider key={`${effect.id}:${control.id}`} name={control.label} paramId={control.id}
+        minimum={control.min} maximum={control.max} step={control.logarithmic ? 0.1 : 0.01}
+        value={value(control.id)} defaultValue={SYNTH_DEFAULTS[control.id]} logarithmic={control.logarithmic}
+        onCommit={(id, next) => onApplyBatch(makeSetEffectParamCommand(effect, id, next))} />;
     })}</div>
   </div>;
 }
@@ -721,7 +725,7 @@ interface ClipInspectorProps {
   trackName: string;
   sampleRate: number;
   busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => Promise<boolean>;
 }
 
 
@@ -751,14 +755,15 @@ function ClipInspector({
   const audioContent = clip.content.type === "audio" ? clip.content.value : null;
   const [pitchSemitones, setPitchSemitones] = useState(audioContent?.pitch_semitones ?? 0);
 
-  const commitGain = () => {
-    if (gain !== clip.gain_db) {
-      onApplyBatch({
+  const commitGain = async (next = gain) => {
+    if (next !== clip.gain_db) {
+      const applied = await onApplyBatch({
         label: "Set clip gain",
         commands: [
-          { kind: "set_clip_gain", payload: { clip: clip.clip_id, gain } },
+          { kind: "set_clip_gain", payload: { clip: clip.clip_id, gain: next } },
         ],
       });
+      if (!applied) setGain(clip.gain_db);
     }
   };
   const commitFade = (edge: "start" | "end") => {
@@ -790,20 +795,10 @@ function ClipInspector({
         </div>
       </div>
       <div className="mix-grid">
-        <label>
-          <span>{t("clip.gainLabel", { gain: gain.toFixed(1) })}</span>
-          <input
-            type="range"
-            min="-60"
-            max="12"
-            step="0.5"
-            value={gain}
-            disabled={busy}
-            onChange={(event) => setGain(Number(event.target.value))}
-            onPointerUp={commitGain}
-            onBlur={commitGain}
-          />
-        </label>
+        <div className="clip-gain-knob"><span>{t("track.gain")}</span>
+          <Knob label={t("clip.gainLabel", { gain: gain.toFixed(1) })} value={gain} min={-60} max={12} step={0.5} defaultValue={0}
+            disabled={busy} format={value => `${value.toFixed(1)} dB`} onChange={setGain} onCommit={commitGain} onCancel={() => setGain(clip.gain_db)} />
+        </div>
         <label>
           <span>{t("clip.fadeIn")}</span>
           <input
@@ -868,7 +863,7 @@ function ClipInspector({
         </label>
       </div>
       {clip.content.type === "audio" && (
-        <div style={{ marginTop: "1rem" }}>
+        <details className="clip-advanced"><summary>{t("song.details")}</summary><div className="clip-advanced-fields">
           <label>
             <span>{t("clip.timeStretch")}</span>
             <select value={stretchMode} disabled={busy} onChange={(event) => setStretchMode(event.target.value as typeof stretchMode)}>
@@ -950,7 +945,7 @@ function ClipInspector({
           >
             {t("clip.normalize")}
           </button>
-        </div>
+        </div></details>
       )}
     </section>
   );
@@ -1013,6 +1008,12 @@ export default function App() {
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const chatViewportRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef({ follow: true, top: 0 });
+  useEffect(() => {
+    const viewport = chatViewportRef.current;
+    if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
+  }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
@@ -1023,16 +1024,24 @@ export default function App() {
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
   const [showShortcutsHelp, setShowShortcutsHelp] = useState(false);
+  useEffect(() => {
+    if (!showShortcutsHelp) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.querySelector<HTMLButtonElement>(".settings-modal .close-button")?.focus();
+    return () => previous?.focus();
+  }, [showShortcutsHelp]);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
   const transport = ui.transport ?? ui.project?.transport;
   const tracks = ui.project?.tracks ?? [];
+  const currentTracks = useRef(tracks);
+  currentTracks.current = tracks;
   const history = ui.project?.history ?? [];
   const priorHistory = ui.project?.prior_history ?? [];
   const backend = ui.backend ?? ui.project?.backend;
-  const [mixDraft, setMixDraft] = useState<Record<string, { gain: number; pan: number }>>({});
+  const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
@@ -1047,7 +1056,20 @@ export default function App() {
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
   const [contextTab, setContextTab] = useState<"partner" | "inspector" | "history" | "analysis">("inspector");
   const [layoutProfile, setLayoutProfile] = useState<"compose" | "mix" | "partner">("compose");
-  const [browserOpen, setBrowserOpen] = useState(true);
+  const [browserOpen, setBrowserOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
+  const panelOpener = useRef<HTMLElement | null>(null);
+  const closeContext = useCallback(() => { setContextOpen(false); panelOpener.current?.focus(); }, []);
+  useEffect(() => {
+    if (!contextOpen) return;
+    document.querySelector<HTMLButtonElement>(".context-close")?.focus();
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeContext(); }
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [contextOpen, closeContext]);
   const [browserWidth, setBrowserWidth] = useState(() => {
     const saved = localStorage.getItem("float-browser-width");
     if (saved) {
@@ -1076,7 +1098,9 @@ export default function App() {
   // otherwise a successful action changes an invisible panel.
   const revealContextPanel = useCallback(
     (tab: "partner" | "inspector") => {
+      panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setContextTab(tab);
+      setContextOpen(true);
       if (windowWidth <= 1366) setBrowserOpen(false);
     },
     [windowWidth],
@@ -1099,7 +1123,7 @@ export default function App() {
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved, initialEditorHeight);
+    return clampBottomHeight(saved ?? 270, initialEditorHeight);
   });
 
   useEffect(() => {
@@ -1260,15 +1284,15 @@ export default function App() {
     stage?: string;
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("mixer");
+  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
 
-  // The piano roll needs vertical room for keys, velocity and controller lanes; grow the dock
-  // once when it is opened at the compact mixer height so notes are not squeezed into ~4 rows.
+  // Give the active editor room for its controls without squeezing labels to zero height.
+  // The existing resizer still allows the user to choose a larger workspace.
   useEffect(() => {
-    if (bottomTab !== "piano") return;
+    if (!["piano", "device", "mixer"].includes(bottomTab)) return;
     const editorPane = document.querySelector(".editor-pane");
     const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
-    const target = clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight);
+    const target = clampBottomHeight(bottomTab === "piano" ? PIANO_ROLL_MIN_DOCK_HEIGHT : bottomTab === "device" ? 420 : 350, editorHeight);
     setBottomHeight((current) => (current < target ? target : current));
   }, [bottomTab, windowHeight]);
 
@@ -1284,6 +1308,7 @@ export default function App() {
   });
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgressReceived, setExportProgressReceived] = useState(false);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [trackColors, setTrackColors] = useState<Record<string, string>>(() => {
     try {
@@ -1541,7 +1566,7 @@ export default function App() {
         // any chance to emit. Minting it backend-side and returning it from `invoke` lost the
         // terminal event for fast (cache-hit) imports, hanging this promise forever.
         const jobId = newJobId();
-        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, progress: 0, stage: "validate" });
+        setImportActivity({ fileName, current: index + 1, total: paths.length, jobId, stage: "validate" });
 
         try {
           await runImportJob(
@@ -1595,13 +1620,23 @@ export default function App() {
     [run],
   );
 
+  const [isSaving, setIsSaving] = useState(false);
+  const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
-    await run(async () => {
-      await invoke("save_project");
-      const project = await invoke<DesktopStateType>("query_state");
-      markProjectionApplied(project.revision);
-      dispatch({ type: "project", project });
-    }, false);
+    if (saveGateRef.current) return;
+    saveGateRef.current = true;
+    setIsSaving(true);
+    try {
+      await run(async () => {
+        await invoke("save_project");
+        const project = await invoke<DesktopStateType>("query_state");
+        markProjectionApplied(project.revision);
+        dispatch({ type: "project", project });
+      }, false);
+    } finally {
+      saveGateRef.current = false;
+      setIsSaving(false);
+    }
   }, [run]);
 
   const addAudioTrack = useCallback(async () => {
@@ -1641,6 +1676,7 @@ export default function App() {
     if (profile === "mix") {
       setBrowserOpen(false);
       setBottomTab("mixer");
+      setContextOpen(false);
     } else if (profile === "partner") {
       setBrowserOpen(false);
       revealContextPanel("partner");
@@ -1725,19 +1761,22 @@ export default function App() {
     }
   }, [transport]);
 
-  const updateMetronomeVolume = useCallback(async (volume: number) => {
-    if (!transport) return;
+  const updateMetronomeVolume = useCallback(async (volume: number): Promise<boolean> => {
+    if (!transport) return false;
     try {
-      const enabled = transport.metronome_enabled;
-      await invoke("set_metronome", { enabled, volume });
+      await invoke("set_metronome", { enabled: transport.metronome_enabled, volume });
+      return true;
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
+      return false;
     }
   }, [transport]);
 
   const startExport = useCallback(async () => {
+    let unlisten: (() => void) | undefined;
     try {
       setIsExporting(true);
+      setExportProgressReceived(false);
       setExportProgress({
         progress: 0,
         current_track: null,
@@ -1747,11 +1786,12 @@ export default function App() {
         degraded: false,
       });
 
-      const unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
+      unlisten = await listen<ExportProgress>("float://export-progress", (event) => {
+        setExportProgressReceived(true);
         setExportProgress(event.payload);
         if (event.payload.done) {
           setIsExporting(false);
-          unlisten();
+          unlisten?.();
         }
       });
 
@@ -1759,9 +1799,10 @@ export default function App() {
         config: exportConfig,
       });
     } catch (error) {
+      unlisten?.();
       setIsExporting(false);
       setExportProgress({
-        progress: 1.0,
+        progress: 0,
         current_track: null,
         error: errorMessage(error),
         done: true,
@@ -2159,9 +2200,9 @@ export default function App() {
   const pendingMix = useMemo(() => {
     const values: Record<string, { gain: number; pan: number }> = {};
     for (const track of tracks) {
-      values[track.track_id] = mixDraft[track.track_id] ?? {
-        gain: track.gain_db,
-        pan: track.pan,
+      values[track.track_id] = {
+        gain: mixDraft[track.track_id]?.gain ?? track.gain_db,
+        pan: mixDraft[track.track_id]?.pan ?? track.pan,
       };
     }
     return values;
@@ -2193,40 +2234,45 @@ export default function App() {
     return null;
   }, [tracks, lastSelectedClipId]);
 
-  const commitMix = (track: TrackDetail, type: "volume" | "pan") => {
+  const clearMixDraft = (trackId: string, type: "volume" | "pan", expected?: number) => {
+    const field = type === "volume" ? "gain" : "pan";
+    setMixDraft(current => {
+      if (!current[trackId] || (expected !== undefined && current[trackId][field] !== expected)) return current;
+      const entry = { ...current[trackId] };
+      delete entry[field];
+      const next = { ...current };
+      if (Object.keys(entry).length) next[trackId] = entry;
+      else delete next[trackId];
+      return next;
+    });
+  };
+
+  const commitMix = (track: TrackDetail, type: "volume" | "pan", nextValue?: number) => {
     const pending = pendingMix[track.track_id];
-    const value = type === "volume" ? pending.gain : pending.pan;
-    void trackPreview(track.track_id, type).commit(() =>
-      applyBatch(
-        makeSetTrackCommand(track.track_id, { type, value } as
-          | { type: "volume"; value: number }
-          | { type: "pan"; value: number }, track.name),
-      ),
-    );
+    const value = nextValue ?? (type === "volume" ? pending.gain : pending.pan);
+    void trackPreview(track.track_id, type).commit(async () => {
+      const applied = await applyBatch(makeSetTrackCommand(track.track_id, { type, value }, track.name));
+      // A finished gesture must stop masking authoritative state, including Undo.
+      // Keep a newer gesture (or the other parameter) if it arrived while committing.
+      clearMixDraft(track.track_id, type, value);
+      if (!applied) {
+        const authoritative = currentTracks.current.find(candidate => candidate.track_id === track.track_id) ?? track;
+        await sendTrackPreview(track.track_id, type, type === "volume" ? authoritative.gain_db : authoritative.pan);
+      }
+    }).catch(() => clearMixDraft(track.track_id, type, value));
   };
 
   const previewMix = (track: TrackDetail, type: "volume" | "pan", value: number) => {
-    setMixDraft(current => ({
-      ...current,
-      [track.track_id]: {
-        gain: type === "volume" ? value : (current[track.track_id]?.gain ?? track.gain_db),
-        pan: type === "pan" ? value : (current[track.track_id]?.pan ?? track.pan),
-      },
-    }));
+    setMixDraft(current => ({ ...current, [track.track_id]: {
+      ...current[track.track_id], [type === "volume" ? "gain" : "pan"]: value,
+    } }));
     trackPreview(track.track_id, type).push(value);
   };
 
   const cancelMix = (track: TrackDetail, type: "volume" | "pan") => {
-    setMixDraft(current => {
-      const next = { ...current };
-      delete next[track.track_id];
-      return next;
-    });
+    clearMixDraft(track.track_id, type);
     const committed = type === "volume" ? track.gain_db : track.pan;
-    void trackPreview(track.track_id, type).cancel(
-      committed,
-      value => sendTrackPreview(track.track_id, type, value),
-    );
+    void trackPreview(track.track_id, type).cancel(committed, value => sendTrackPreview(track.track_id, type, value));
   };
 
   const previewSendGain = (source: string, destination: string, gain: number) => {
@@ -2375,6 +2421,7 @@ export default function App() {
     if (!reuseLastUserMessage) setChatMessages(nextMessages);
     setAiPrompt("");
     setLastPrompt(prompt);
+    chatScrollRef.current.follow = true;
     setAiGenerating(true);
     setAiError(null);
 
@@ -2462,13 +2509,13 @@ export default function App() {
     ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
     : recentFiles;
   const paletteCommands = [
-    { label: "Import audio", icon: "⌘", action: () => void chooseAndImportAudio() },
-    { label: "Add audio track", icon: "⌘", action: () => void addAudioTrack() },
-    { label: "Add MIDI track", icon: "⌘", action: () => void addMidiTrack() },
-    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "⌘", action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
-    { label: "Save project", icon: "⌘", action: () => void saveProject() },
-    { label: "Ask Partner about selection", icon: "◇", action: () => revealContextPanel("partner") },
-    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "⌥B", action: () => setBrowserOpen(!browserOpen) },
+    { label: "Import audio", icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
+    { label: "Add audio track", icon: "audio" as const, action: () => void addAudioTrack() },
+    { label: "Add MIDI track", icon: "instrument" as const, action: () => void addMidiTrack() },
+    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
+    { label: "Save project", icon: "save" as const, action: () => void saveProject() },
+    { label: "Ask Partner about selection", icon: "partner" as const, action: () => revealContextPanel("partner") },
+    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
   ];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
@@ -2494,16 +2541,21 @@ export default function App() {
     );
   }
 
-  const { columns, showLeftResizer, showRightResizer } = calculateGridColumns({
-    browserOpen,
-    isNarrow: windowWidth <= 1366,
-    browserWidth,
-    contextWidth
-  });
+  const columns = "minmax(0, 1fr)";
+  const showLeftResizer = false;
+  const showRightResizer = false;
+  const sections = songMap(ui.project).sections;
+  const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
+  const selectSection = (section: SongSection | null) => {
+    setSelectedSectionId(section?.id ?? null);
+    if (section) timelineRef.current?.focusRange(section.start, section.end);
+    else timelineRef.current?.fit();
+  };
+  const detailVisible = bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip;
 
   return (
     <main
-      className={`app-shell profile-${layoutProfile}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomTab} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -2524,9 +2576,9 @@ export default function App() {
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}>×</button>
+          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}><Icon name="close" /></button>
           <label className="search-field">
-            <span aria-hidden="true">⌕</span>
+            <Icon name="search" />
             <input value={browserQuery} onChange={(event) => setBrowserQuery(event.target.value)} placeholder={t("browser.searchPlaceholder")} />
             <kbd>⌘F</kbd>
           </label>
@@ -2537,10 +2589,10 @@ export default function App() {
         <div className="browser-tree">
           <p className="tree-label">{t("browser.addToProject")}</p>
           <div className="add-surface" aria-label={t("browser.addToProject")}>
-            <button onClick={() => void startRecordingFromEmpty()}><span aria-hidden="true">●</span><strong>{t("browser.record")}</strong></button>
-            <button onClick={() => void chooseAndImportAudio()}><span aria-hidden="true">⌁</span><strong>{t("browser.file")}</strong></button>
-            <button onClick={() => void addMidiTrack()}><span aria-hidden="true">♬</span><strong>{t("browser.instrument")}</strong></button>
-            <button onClick={() => void addLoopFolder()}><span aria-hidden="true">↻</span><strong>{t("browser.loops")}</strong></button>
+            <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
+            <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
+            <button onClick={() => void addMidiTrack()}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
+            <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <p className="tree-label">{t("browser.loopLibrary")}</p>
           <div className="loop-library">
@@ -2548,9 +2600,9 @@ export default function App() {
               <button className="loop-library-empty" onClick={() => void addLoopFolder()}>{t("browser.chooseLoopFolder")}</button>
             ) : loopEntries.slice(0, 50).map((loop) => (
               <article key={loop.id} className="loop-entry">
-                <button aria-label={t("browser.previewLoop", { name: loop.name })} onClick={() => void playFilePreview(loop.path)}>{playingPreview === loop.path ? "■" : "▶"}</button>
+                <button aria-label={t("browser.previewLoop", { name: loop.name })} onClick={() => void playFilePreview(loop.path)}><Icon name={playingPreview === loop.path ? "stop" : "play"} /></button>
                 <span title={loop.path}><strong>{loop.name}</strong><small>{loop.tags.join(" · ") || t("browser.audioLoop")}</small></span>
-                <button aria-label={t("browser.addLoop", { name: loop.name })} onClick={() => void importFiles([loop.path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}>＋</button>
+                <button aria-label={t("browser.addLoop", { name: loop.name })} onClick={() => void importFiles([loop.path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}><Icon name="plus" /></button>
               </article>
             ))}
           </div>
@@ -2599,15 +2651,15 @@ export default function App() {
                     console.error("Failed to pick file:", e);
                   }
                 }}
-                style={{ flex: 1, padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: "4px", color: "#fff" }}
+                style={{ flex: 1, padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "var(--surface-2)", border: "1px solid var(--line)", borderRadius: "4px", color: "var(--text-primary)" }}
               >
-                ＋ {t("browser.previewAdd")}
+                <Icon name="plus" /> {t("browser.previewAdd")}
               </button>
               {recentFiles.length > 0 && (
                 <button 
                   className="button-sm" 
                   onClick={clearRecentFiles}
-                  style={{ padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "transparent", border: "none", color: "#888" }}
+                  style={{ padding: "4px 8px", fontSize: "12px", cursor: "pointer", background: "transparent", border: "none", color: "var(--text-secondary)" }}
                 >
                   {t("browser.previewClear")}
                 </button>
@@ -2615,7 +2667,7 @@ export default function App() {
             </div>
             
             {filteredRecentFiles.length === 0 ? (
-              <p style={{ fontSize: "11px", color: "#888", margin: "8px 0" }}>{t("browser.previewNoFiles")}</p>
+              <p style={{ fontSize: "11px", color: "var(--text-secondary)", margin: "8px 0" }}>{t("browser.previewNoFiles")}</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "4px", maxHeight: "150px", overflowY: "auto" }}>
                 {filteredRecentFiles.map((file) => {
@@ -2633,7 +2685,7 @@ export default function App() {
                         justifyContent: "space-between", 
                         padding: "6px 8px", 
                         borderRadius: "4px",
-                        background: isSelected ? "rgba(255, 255, 255, 0.08)" : "transparent",
+                        background: isSelected ? "var(--accent-soft)" : "transparent",
                         cursor: "pointer",
                         fontSize: "12px"
                       }}
@@ -2651,17 +2703,17 @@ export default function App() {
                       <div style={{ display: "flex", gap: "4px", flexShrink: 0, alignItems: "center" }}>
                         {isPlaying ? (
                           <button 
-                            onClick={(e) => { e.stopPropagation(); stopPreview(); }} 
-                            style={{ background: "#ff4444", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
+                            aria-label={t("browser.previewStop")} onClick={(e) => { e.stopPropagation(); stopPreview(); }}
+                            style={{ background: "var(--danger-soft)", border: "none", color: "var(--text-primary)", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
-                            ■
+                            <Icon name="stop" />
                           </button>
                         ) : (
                           <button 
-                            onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }} 
-                            style={{ background: "rgba(255,255,255,0.15)", border: "none", color: "#fff", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
+                            aria-label={t("browser.previewPlay")} onClick={(e) => { e.stopPropagation(); setSelectedPreviewFile(file); void playFilePreview(file); }}
+                            style={{ background: "var(--surface-2)", border: "none", color: "var(--text-primary)", padding: "2px 6px", borderRadius: "3px", cursor: "pointer", fontSize: "10px" }}
                           >
-                            ▶
+                            <Icon name="play" />
                           </button>
                         )}
                         <button 
@@ -2675,9 +2727,10 @@ export default function App() {
                               return next;
                             });
                           }} 
-                          style={{ background: "transparent", border: "none", color: "#888", padding: "2px 4px", cursor: "pointer", fontSize: "10px" }}
+                          aria-label={t("browser.previewRemove", { name })}
+                          style={{ background: "transparent", border: "none", color: "var(--text-secondary)", padding: "2px 4px", cursor: "pointer", fontSize: "10px" }}
                         >
-                          ×
+                          <Icon name="close" />
                         </button>
                       </div>
                     </div>
@@ -2691,7 +2744,7 @@ export default function App() {
                 marginTop: "12px", 
                 padding: "8px", 
                 borderRadius: "4px", 
-                background: "rgba(255,255,255,0.05)",
+                background: "var(--surface-2)",
                 display: "flex",
                 flexDirection: "column",
                 gap: "6px"
@@ -2702,7 +2755,7 @@ export default function App() {
                     const target = selectedTrack?.kind === "audio" ? selectedTrack.track_id : null;
                     void importFiles([selectedPreviewFile], target, transport?.position_sample ?? 0);
                   }}
-                  style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "#ff9900", border: "none", color: "#000", fontWeight: "bold", borderRadius: "3px" }}
+                  style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "var(--warning-soft)", border: "none", color: "var(--text-primary)", fontWeight: "bold", borderRadius: "3px" }}
                 >
                   Import to Track
                 </button>
@@ -2711,7 +2764,7 @@ export default function App() {
           </div>
         </div>
         <button className="import-drop" disabled={ui.busy || !!importActivity} onClick={() => void chooseAndImportAudio()}>
-          <span>＋</span><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
+          <Icon name="plus" /><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
         </button>
       </aside>
 
@@ -2729,48 +2782,15 @@ export default function App() {
       />
 
       <section className="editor-pane">
+        <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><button className="icon-button browser-trigger" style={{ display: !browserOpen ? "inline-block" : undefined }} onClick={() => setBrowserOpen(true)}>☰</button><span className="app-mark">F</span><h1>Float</h1><span className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>● {ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
-            <p title={ui.project.project_path}>{ui.project.project_path}</p>
+            <div className="brand-row"><h1>Float</h1><span role="status" className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>{isSaving ? t("app.saving") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <div className="snap-control-topbar">
-              <button
-                className={`snap-toggle-btn${snapMode !== "off" ? " active" : ""}`}
-                onClick={() => setSnapMode(prev => prev === "off" ? "1/4" : "off")}
-                title={t("timeline.snap")}
-                aria-pressed={snapMode !== "off"}
-              >
-                <span aria-hidden="true">🧲</span> {t("timeline.snap")} {snapMode !== "off" ? "ON" : "OFF"}
-              </button>
-              {snapMode !== "off" && (
-                <select
-                  className="snap-select-topbar"
-                  value={snapMode}
-                  onChange={(e) => setSnapMode(e.target.value as SnapMode)}
-                  aria-label={t("timeline.snap")}
-                >
-                  <option value="bar">{t("timeline.snapBar")}</option>
-                  <option value="1/2">1/2</option>
-                  <option value="1/4">1/4</option>
-                  <option value="1/8">1/8</option>
-                  <option value="1/16">1/16</option>
-                  <option value="1/32">1/32</option>
-                  <option value="1/2t">1/2 Triplet</option>
-                  <option value="1/4t">1/4 Triplet</option>
-                  <option value="1/8t">1/8 Triplet</option>
-                  <option value="1/16t">1/16 Triplet</option>
-                  <option value="auto">{t("timeline.snapAuto")}</option>
-                </select>
-              )}
-            </div>
-            <div className="profile-switch" aria-label={t("topbar.layoutProfile")}>
-              {(["compose", "mix", "partner"] as const).map((profile) => <button key={profile} className={layoutProfile === profile ? "active" : ""} aria-pressed={layoutProfile === profile} onClick={() => applyLayoutProfile(profile)}>{{ compose: t("topbar.compose"), mix: t("topbar.mix"), partner: t("topbar.partner") }[profile] || profile}</button>)}
-            </div>
-            <span className={`backend backend-${backend?.state}`}>
-              {backend?.state ?? "unknown"}
-            </span>
+            <button className="library-toggle" aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="plus" /> {t("browser.title")}</button>
+            <button className="assist-toggle" aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /> {t("song.assist")}</button>
+            <button className="details-toggle" aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
@@ -2780,6 +2800,7 @@ export default function App() {
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
+              className="save-project-button" aria-busy={isSaving}
             >
               {t("app.save")}
             </button>
@@ -2790,67 +2811,11 @@ export default function App() {
               title={t("app.settings")}
               aria-label={t("app.settings")}
             >
-              ⚙
+              <Icon name="settings" />
             </button>
           </div>
         </header>
 
-        {ui.project.load_notice && (
-          <div className="notice">{ui.project.load_notice}</div>
-        )}
-        {importActivity && <div className="import-activity" role="status" aria-live="polite">
-          <div className="import-activity-header">
-            <div>
-              <strong>{t("import.loading")}</strong>
-              <span>{importActivity.fileName}</span>
-              <small>{importActivity.current} / {importActivity.total}</small>
-              {importActivity.stage && importStageKey(importActivity.stage) && (
-                <small className="import-activity-stage">
-                  ({t(importStageKey(importActivity.stage)!)})
-                </small>
-              )}
-            </div>
-            {importActivity.jobId && (
-              <button
-                type="button"
-                className="import-cancel-button"
-                aria-label={t("import.cancel")}
-                onClick={async () => {
-                  try {
-                    await invoke("cancel_import", { jobId: importActivity.jobId });
-                  } catch (e) {
-                    console.error("Cancel failed:", e);
-                  }
-                }}
-              >
-                {t("import.cancel")}
-              </button>
-            )}
-          </div>
-          {importActivity.progress !== undefined ? (
-            <div
-              className="import-progress-track"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(importActivity.progress * 100)}
-            >
-              <div
-                className="import-progress-fill"
-                style={{ width: `${importActivity.progress * 100}%` }}
-              />
-            </div>
-          ) : (
-            <div className="indeterminate-progress" aria-hidden="true"><i /></div>
-          )}
-        </div>}
-        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}>×</button></div>}
-        {syncBanner === "stale" && (
-          <div className="notice" role="status" data-testid="sync-stale-banner">
-            {t("sync.stale")}
-            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
-          </div>
-        )}
         <MediaIssuesBanner
           issues={ui.project.media_issues ?? []}
           busy={ui.busy}
@@ -2871,12 +2836,12 @@ export default function App() {
           <div className="transport-group transport-main">
             <button
               className={`transport-play${transport?.playing ? " active" : ""}`}
-              title={t("transport.play")}
+              aria-pressed={transport?.playing ?? false} title={t("transport.play")}
               onClick={() =>
                 void controlTransport("play")
               }
             >
-              <span aria-hidden="true">▶</span><span className="sr-only">{t("transport.play")}</span>
+              <Icon name="play" /><span className="sr-only">{t("transport.play")}</span>
             </button>
             <button
               className="transport-stop"
@@ -2885,45 +2850,36 @@ export default function App() {
                 void controlTransport("stop")
               }
             >
-              <span aria-hidden="true">■</span><span className="sr-only">{t("transport.stop")}</span>
+              <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
             </button>
-            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} title={t("transport.record")}><span aria-hidden="true">●</span><span className="sr-only">{t("transport.record")}</span></button>
+            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} aria-pressed={ui.project.recording.recording} title={t("transport.record")}><Icon name="record" /><span className="sr-only">{t("transport.record")}</span></button>
           </div>
           <div className="transport-group transport-position">
-            <strong>{transport?.position_sample.toLocaleString() ?? 0} smp</strong>
+            <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
             <span title={t("transport.musicalPosition")}>
               {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
             </span>
           </div>
-          <div className="transport-group transport-options">
+          <details className="transport-options"><summary aria-label={t("song.tools")}><Icon name="metronome" /></summary><div className="transport-options-popover">
             <button
               className={transport?.loop_enabled ? "active" : ""}
               onClick={() => void toggleLoop()}
-              title={t("transport.loop")}
+              aria-pressed={transport?.loop_enabled ?? false} title={t("transport.loop")}
             >
-              <span aria-hidden="true">🔁</span><span className="sr-only">{t("transport.loop")}</span>
+              <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
             </button>
             <button
               className={transport?.metronome_enabled ? "active" : ""}
               onClick={() => void toggleMetronome()}
-              title={t("transport.metronome")}
+              aria-pressed={transport?.metronome_enabled ?? false} title={t("transport.metronome")}
             >
-              <span aria-hidden="true">⏱️</span><span className="sr-only">{t("transport.metronome")}</span>
+              <Icon name="metronome" /><span className="sr-only">{t("transport.metronome")}</span>
             </button>
-            <input
-              className="metronome-volume"
-              type="range"
-              min="0"
-              max="1"
-              step="0.01"
-              value={transport?.metronome_volume ?? 1.0}
-              onChange={(e) => void updateMetronomeVolume(parseFloat(e.target.value))}
-              title={t("transport.metronomeVolume")}
-            />
+            <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
+              value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
-          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
-          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
-          </div>
+
+          </div></details>
           <label className="tempo-control">
             <input
               key={`tempo-${ui.project.tempo_bpm}`}
@@ -2931,6 +2887,7 @@ export default function App() {
               min="20"
               max="400"
               step="0.1"
+              aria-label={t("transport.tempo")}
               defaultValue={ui.project.tempo_bpm}
               disabled={ui.busy}
               onKeyDown={(event) => {
@@ -2962,7 +2919,7 @@ export default function App() {
               title={t("transport.undo")}
               onClick={() => void run(() => invoke("undo"))}
             >
-              <span aria-hidden="true">↶</span><span className="sr-only">{t("transport.undo")}</span>
+              <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
             </button>
             <button
               className="transport-icon-button"
@@ -2970,10 +2927,11 @@ export default function App() {
               title={t("transport.redo")}
               onClick={() => void run(() => invoke("redo"))}
             >
-              <span aria-hidden="true">↷</span><span className="sr-only">{t("transport.redo")}</span>
+              <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
             </button>
           </div>
         </nav>
+        </div>
 
         <details className="tempo-map-editor">
           <summary>
@@ -3032,20 +2990,11 @@ export default function App() {
           ))}
         </details>
 
-        <section className="intent-strip">
-          <span className="intent-icon">◎</span>
-          <div><span className="eyebrow">{t("intent.title")}</span><strong>Shape the sound with clarity while preserving its natural character</strong></div>
-          <button className="scope-chip" onClick={() => revealContextPanel("partner")}>
-            {selectedClip ? t("intent.scope", { name: selectedClip.track.name }) : t("intent.scopeAll")}
-          </button>
-          <span className="draft-count">
-            {pendingDrafts.length === 1
-              ? t("intent.draft", { count: pendingDrafts.length })
-              : t("intent.draftPlural", { count: pendingDrafts.length })}
-          </span>
-        </section>
+        <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
 
         <section className="timeline-section">
+          <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
+            onAdd={name => applyBatch({ label: `Add section ${name}`, commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
@@ -3056,7 +3005,6 @@ export default function App() {
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
           <div className="timeline-viewport" style={{ position: "relative" }}>
-            <div className="arrangement-grid" style={{ position: "relative" }}>
               {tracks.length === 0 && (
                 <EmptyTimelinePrompt
                   busy={ui.busy}
@@ -3065,6 +3013,7 @@ export default function App() {
                   onAskAI={() => revealContextPanel("partner")}
                 />
               )}
+            <div className="arrangement-grid" style={{ position: "relative" }}>
               <div className="track-headers">
                 <div className="track-header-ruler">{t("arrangement.tracksHeader")}</div>
                 {tracks.map((track, index) => <TrackHeader key={track.track_id} track={track} index={index} selected={selectedTrackId === track.track_id} gain={pendingMix[track.track_id]?.gain ?? track.gain_db} pan={pendingMix[track.track_id]?.pan ?? track.pan}
@@ -3080,7 +3029,7 @@ export default function App() {
                     setLastSelectedClipId(null);
                   }}
                   onMixChange={(type, value) => previewMix(track, type, value)}
-                  onCommit={type => commitMix(track, type)}
+                  onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
                   onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue, track.name))}
                   onRename={name => renameTrack(track, name)}
@@ -3200,6 +3149,7 @@ export default function App() {
           aria-valuenow={bottomHeight}
           aria-label="Mixer and Editor panel height resizer"
           className="resizer-bottom"
+          hidden={!detailVisible}
           onPointerDown={handleBottomPointerDown}
           onPointerUp={handleBottomPointerUpOrCancel}
           onPointerCancel={handleBottomPointerUpOrCancel}
@@ -3207,7 +3157,11 @@ export default function App() {
           onKeyDown={handleBottomKeyDown}
         />
 
-        <section className="bottom-dock" style={{ flex: `0 1 ${bottomHeight}px`, height: `${bottomHeight}px` }}>
+        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 64}px`, height: `${detailVisible ? bottomHeight : 64}px` }}>
+          {selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
+            <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
+            <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
+          </div>}
           <nav className="deck-tabs" role="tablist" aria-label="Editor detail panels">
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
@@ -3218,7 +3172,7 @@ export default function App() {
               setLastSelectedClipId(null);
             }}>
               <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
-              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={() => commitMix(track, "pan")} onCancel={() => cancelMix(track, "pan")} />
+              <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={value => commitMix(track, "pan", value)} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader">
                 <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
                 <PeakMeter trackId={track.track_id} />
@@ -3249,7 +3203,7 @@ export default function App() {
                               defaultValue={0}
                               label="Gain"
                               onChange={gain => previewSendGain(track.track_id, send.destination, gain)}
-                              onCommit={() => commitSendGain(track.track_id, send.destination, gainValue, send.enabled, send.pre_fader)}
+                              onCommit={value => commitSendGain(track.track_id, send.destination, value, send.enabled, send.pre_fader)}
                               onCancel={() => cancelSendGain(track.track_id, send.destination)}
                             />
                             <button
@@ -3296,7 +3250,7 @@ export default function App() {
                               {send.enabled ? "On" : "Off"}
                             </button>
                             <button
-                              className="send-remove-btn"
+                              className="send-remove-btn" aria-label={t("track.removeSend")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 void applyBatch({
@@ -3312,7 +3266,7 @@ export default function App() {
                               }}
                               title={t("track.removeSend")}
                             >
-                              ×
+                              <Icon name="close" />
                             </button>
                           </div>
                         </div>
@@ -3386,8 +3340,8 @@ export default function App() {
                             : effect.plugin_id.id)}
                       </strong>
                       <div className="device-actions">
-                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}>↑</button>
-                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}>↓</button>
+                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
+                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
                         <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button>
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
@@ -3399,7 +3353,7 @@ export default function App() {
                       )}
 
                       {effect.plugin_id.id === "float.synth" ? (
-                        <SynthDevice effect={effect} onApplyBatch={batch => void applyBatch(batch)} />
+                        <SynthDevice effect={effect} onApplyBatch={batch => applyBatch(batch)} />
                       ) : (
                         <div className="effect-param-grid">
                           {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (
@@ -3439,7 +3393,7 @@ export default function App() {
                               defaultValue={0}
                               label="Gain"
                               onChange={gain => previewSendGain(selectedTrack.track_id, send.destination, gain)}
-                              onCommit={() => commitSendGain(selectedTrack.track_id, send.destination, gainValue, send.enabled, send.pre_fader)}
+                              onCommit={value => commitSendGain(selectedTrack.track_id, send.destination, value, send.enabled, send.pre_fader)}
                               onCancel={() => cancelSendGain(selectedTrack.track_id, send.destination)}
                             />
                             <button
@@ -3491,7 +3445,7 @@ export default function App() {
                                 }]
                               })}
                             >
-                              ×
+                              <Icon name="close" />
                             </button>
                           </div>
                         </div>
@@ -3539,7 +3493,7 @@ export default function App() {
             <PianoRoll
               clip={selectedClip.clip}
               busy={ui.busy}
-              onApplyBatch={batch => void applyBatch(batch)}
+              onApplyBatch={batch => applyBatch(batch)}
               playheadSample={transport?.position_sample ?? 0}
               playing={transport?.playing ?? false}
               sampleRate={ui.project.sample_rate}
@@ -3552,7 +3506,8 @@ export default function App() {
           ) : (
             <div className="dock-empty">{t("dock.selectMidiClip")}</div>
           ))}
-          {bottomTab === "clip" && (selectedClip ? <ClipInspector clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => void applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
+          {bottomTab === "clip" && selectedClip && <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />}
+          {bottomTab === "clip" && (selectedClip ? <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
         </section>
 
       </section>
@@ -3570,10 +3525,10 @@ export default function App() {
         onKeyDown={handleRightKeyDown}
       />
 
-      <aside className="ai-pane" aria-label={t("inspector.askPartner")}>
+      <aside className="ai-pane" aria-label={t("inspector.askPartner")} hidden={!contextOpen}>
         <div className="context-header">
           <div><span className="eyebrow">CONTEXT</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
-          <span className="partner-mode">{t("partner.mode")}</span>
+          <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
         <nav className="context-tabs" role="tablist" aria-label="Context panels">
           {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
@@ -3623,12 +3578,22 @@ export default function App() {
             </div>
           ) : (
             <>
-              {chatMessages.length === 0 ? (
-                <div style={{ padding: "16px", textAlign: "center", color: "#888", fontSize: "13px" }}>
+              <div className="chat-messages-list" tabIndex={0}
+                ref={(node) => {
+                  chatViewportRef.current = node;
+                  if (node) node.scrollTop = chatScrollRef.current.follow ? node.scrollHeight : chatScrollRef.current.top;
+                }}
+                onScroll={(event) => {
+                  const node = event.currentTarget;
+                  chatScrollRef.current = { top: node.scrollTop, follow: node.scrollHeight - node.clientHeight - node.scrollTop < 24 };
+                }}
+              >
+              {chatMessages.length === 0 && !aiGenerating && !aiError ? (
+                <div style={{ padding: "16px", textAlign: "center", color: "var(--text-secondary)", fontSize: "13px" }}>
                   {t("partner.noHistory")}
                 </div>
               ) : (
-                <div className="chat-messages-list">
+                <>
                   {chatMessages.map((msg) => (
                     <div key={msg.id} className={`chat-message role-${msg.role}`}>
                       <div className="chat-message-meta">
@@ -3644,22 +3609,25 @@ export default function App() {
                       )}
                     </div>
                   ))}
-                </div>
+                </>
               )}
 
-              {aiGenerating && (
-                <div className="ai-status-container">
+              {aiGenerating && chatMessages.at(-1)?.role !== "model" && (
+                <div className="ai-status-container" role="status">
+                  <ProgressIndicator label={t("partner.generating")} />
                   <span className="ai-status-text">{t("partner.generating")}</span>
                   <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={cancelActiveAiRequest}>{t("partner.cancel")}</button>
                 </div>
               )}
 
               {aiError && (
-                <div className="ai-error-container">
+                <div className="ai-error-container" role="alert">
                   <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}</span>
                   <button className="secondary" style={{ alignSelf: "flex-end", padding: "2px 8px", fontSize: "11px" }} onClick={() => void submitAiPrompt(lastPrompt, true)}>{t("partner.btnRetry")}</button>
                 </div>
               )}
+
+              </div>
 
               <form
                 className="ai-chat-composer"
@@ -3670,7 +3638,7 @@ export default function App() {
                 }}
               >
                 <div className="ai-chat-target">
-                  <span className="ai-dock-mark" aria-hidden="true">◇</span>
+                  <Icon name="target" />
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
                 </div>
                 <label>
@@ -3745,11 +3713,11 @@ export default function App() {
                           </label>
                         );
                       })}
-                      <label className="ai-plan-strength">
+                      <div className="ai-plan-strength">
                         <span>{t("partner.strength")}</span>
-                        <input type="range" min={0} max={1} step={0.05} value={planStrength[draft.draft_id] ?? draft.strength} onChange={(event) => setPlanStrength((current) => ({ ...current, [draft.draft_id]: Number(event.target.value) }))} />
-                        <output>{Math.round((planStrength[draft.draft_id] ?? draft.strength) * 100)}%</output>
-                      </label>
+                        <Knob label={t("partner.strength")} value={planStrength[draft.draft_id] ?? draft.strength} min={0} max={1} step={0.05} defaultValue={draft.strength}
+                          format={value => `${Math.round(value * 100)}%`} onChange={value => setPlanStrength(current => ({ ...current, [draft.draft_id]: value }))} onCommit={() => {}} />
+                      </div>
                       <button
                         className="secondary"
                         onClick={() => void run(async () => {
@@ -3794,7 +3762,7 @@ export default function App() {
                       <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.analysisTitle")}</strong>
                         <table className="analysis-table">
                         <thead>
-                          <tr style={{ borderBottom: "1px solid #ccc" }}>
+                          <tr style={{ borderBottom: "1px solid var(--line)" }}>
                             <th style={{ textAlign: "left", padding: "4px" }}>{t("partner.analysisHeaderMetric")}</th>
                             <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderBefore")}</th>
                             <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderAfter")}</th>
@@ -3802,7 +3770,7 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          <tr style={{ borderBottom: "1px solid #eee" }}>
+                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
                             <td style={{ padding: "4px" }}>{t("partner.metricLoudness")}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
@@ -3810,7 +3778,7 @@ export default function App() {
                               {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
                             </td>
                           </tr>
-                          <tr style={{ borderBottom: "1px solid #eee" }}>
+                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
                             <td style={{ padding: "4px" }}>{t("partner.metricCentroid")}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
@@ -3823,14 +3791,14 @@ export default function App() {
                     </div>
                   )}
                   {draft.parent && (
-                    <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "#f5f5f5", borderRadius: "4px", fontSize: "0.85em" }}>
+                    <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "var(--surface-2)", borderRadius: "4px", fontSize: "0.85em" }}>
                       <strong>{t("partner.lineage")}</strong>
                       <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
-                      <span style={{ margin: "0 6px" }}>➔</span>
-                      <span style={{ padding: "2px 6px", backgroundColor: "#e0e0e0", borderRadius: "3px", marginRight: "6px" }}>
+                      <Icon name="arrowRight" />
+                      <span style={{ padding: "2px 6px", backgroundColor: "var(--surface-2)", borderRadius: "3px", marginRight: "6px" }}>
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
                       </span>
-                      <span style={{ margin: "0 6px" }}>➔</span>
+                      <Icon name="arrowRight" />
                       <span style={{ fontWeight: "bold" }}>{t("partner.lineageCurrent")}</span>
                     </div>
                   )}
@@ -3987,8 +3955,8 @@ export default function App() {
               void applyBatch(batch, "ui", undefined, ui.project?.revision);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
-            onShowDeviceChain={() => setBottomTab("device")}
-            onShowClipDetail={() => setBottomTab("clip")}
+            onShowDeviceChain={() => { setBottomTab("device"); closeContext(); }}
+            onShowClipDetail={() => { setBottomTab("clip"); closeContext(); }}
             terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
@@ -4014,7 +3982,7 @@ export default function App() {
             </button>
           </div>
 
-          <div style={{ margin: "10px 0", fontSize: "13px", padding: "8px 12px", backgroundColor: "#2d3748", borderRadius: "4px" }}>
+          <div style={{ margin: "10px 0", fontSize: "13px", padding: "8px 12px", backgroundColor: "var(--surface-2)", borderRadius: "4px" }}>
             <strong>{t("mcp.endpoint")}</strong> <code style={{ fontSize: "11px" }}>{mcpUrl ?? t("mcp.notBound")}</code>
           </div>
 
@@ -4033,7 +4001,7 @@ export default function App() {
               <div>
                 <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.httpDescriptor")}</strong>
                 <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
                     {httpMcpDescriptor}
                   </pre>
                   <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(httpMcpDescriptor)}>{t("mcp.copy")}</button>
@@ -4043,7 +4011,7 @@ export default function App() {
               <div>
                 <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.stdioConfig")}</strong>
                 <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "#111", color: "#a8a29e", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap" }}>
+                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap" }}>
                     {stdioMcpConfig}
                   </pre>
                   <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(stdioMcpConfig)}>{t("mcp.copy")}</button>
@@ -4129,23 +4097,71 @@ export default function App() {
         </section>}
       </aside>
       <footer className="status-bar">
+        <div className="session-notices">
+        {ui.project.load_notice && (
+          <div className="notice">{ui.project.load_notice}</div>
+        )}
+        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
+        {syncBanner === "stale" && (
+          <div className="notice" role="status" data-testid="sync-stale-banner">
+            {t("sync.stale")}
+            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
+          </div>
+        )}
+        </div>
         <span>{backend?.state ?? "unknown"}</span><span>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
           <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
           <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
         </details>
-        <span className="spacer" /><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        <div className="session-activity">
+          {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
+        {importActivity && <div className="import-activity" role="status" aria-live="polite">
+          <ProgressIndicator label={t("import.loading")} value={importActivity.progress} />
+          <div className="import-activity-header">
+            <div>
+              <strong>{t("import.loading")}</strong>
+              <span title={importActivity.fileName}>{importActivity.fileName}</span>
+              <small>{importActivity.current} / {importActivity.total}</small>
+              {importActivity.stage && importStageKey(importActivity.stage) && (
+                <small className="import-activity-stage">
+                  ({t(importStageKey(importActivity.stage)!)})
+                </small>
+              )}
+            </div>
+            {importActivity.jobId && (
+              <button
+                type="button"
+                className="import-cancel-button"
+                aria-label={t("import.cancel")}
+                onClick={async () => {
+                  try {
+                    await invoke("cancel_import", { jobId: importActivity.jobId });
+                  } catch (e) {
+                    dispatch({ type: "error", error: errorMessage(e) });
+                  }
+                }}
+              >
+                {t("import.cancel")}
+              </button>
+            )}
+          </div>
+
+        </div>}
+          {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
+          {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
+        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
         <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>
-          <label><span>⌕</span><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
+          <label><Icon name="search" /><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
           <p className="tree-label">{t("palette.availableCommands")}</p>
-          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><span>{item.icon}</span><strong>{item.label}</strong><small>{item.icon === "⌘" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
+          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><Icon name={item.icon} /><strong>{item.label}</strong><small>{item.icon !== "partner" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
         </section>
       </div>}
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
-          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()}>
-            <h3>{t("export.title")}</h3>
+          <div className="export-dialog-content" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
+            <h3 id="export-title">{t("export.title")}</h3>
 
             <div className="export-field">
               <label>{t("export.outputPath")}</label>
@@ -4244,12 +4260,12 @@ export default function App() {
               />
             </div>
 
+            <div className="export-feedback-slot">
             {exportProgress && (
               <div className="export-progress-container">
-                <div className="progress-bar-bg">
-                  <div className="progress-bar-fg" style={{ width: `${exportProgress.progress * 100}%` }} />
-                </div>
-                <div className="progress-status">
+                {!exportProgress.done && <ProgressIndicator variant="bar" label={t("export.title")}
+                  value={exportProgressReceived ? exportProgress.progress : undefined} />}
+                <div className="progress-status" role="status">
                   {exportProgress.done ? (
                     exportProgress.error ? (
                       <span className="export-error">{t("export.error", { message: exportProgress.error })}</span>
@@ -4262,7 +4278,7 @@ export default function App() {
                     )
                   ) : (
                     <span>
-                      {t("export.exporting")} {Math.round(exportProgress.progress * 100)}%
+                      {exportProgressReceived ? `${t("export.exporting")} ${Math.round(exportProgress.progress * 100)}%` : t("export.preparing")}
                       {exportProgress.current_track && ` (${exportProgress.current_track})`}
                     </span>
                   )}
@@ -4270,6 +4286,7 @@ export default function App() {
               </div>
             )}
 
+            </div>
             <div className="export-actions">
               {isExporting && (
                 <button className="btn-cancel" onClick={() => void invoke("cancel_export")}>
@@ -4289,7 +4306,7 @@ export default function App() {
                 disabled={isExporting || !exportConfig.output_path}
                 onClick={startExport}
               >
-                {isExporting ? t("export.exporting") : t("export.start")}
+                {t("export.start")}
               </button>
             </div>
           </div>
@@ -4337,54 +4354,62 @@ export default function App() {
         />
       )}
       {showShortcutsHelp && (
-        <div className="settings-modal-backdrop" onClick={() => setShowShortcutsHelp(false)}>
-          <div className="settings-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "500px" }}>
+        <div className="settings-modal-backdrop export-dialog-backdrop" onClick={() => setShowShortcutsHelp(false)}>
+          <div className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-dialog-title" onClick={(e) => e.stopPropagation()}
+            onKeyDown={event => {
+              if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setShowShortcutsHelp(false); }
+              if (event.key !== "Tab") return;
+              const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
+              const first = buttons[0], last = buttons[buttons.length - 1];
+              if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+              else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+            }}>
             <div className="modal-header">
-              <h2>{t("shortcuts.title")}</h2>
-              <button className="close-button" onClick={() => setShowShortcutsHelp(false)}>×</button>
+              <h2 id="shortcuts-dialog-title">{t("shortcuts.title")}</h2>
+              <button className="close-button" aria-label={t("shortcuts.close")} onClick={() => setShowShortcutsHelp(false)}><Icon name="close" /></button>
             </div>
             <div className="modal-body" style={{ overflowY: "auto", maxHeight: "400px" }}>
               <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "12px", padding: "8px" }}>
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Space</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Space</kbd>
                 <span>{t("shortcuts.space")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>R</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>R</kbd>
                 <span>{t("shortcuts.r")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘Z / Ctrl+Z</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘Z / Ctrl+Z</kbd>
                 <span>{t("shortcuts.undo")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘⇧Z / Ctrl+⇧Z</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘⇧Z / Ctrl+⇧Z</kbd>
                 <span>{t("shortcuts.redo")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘S / Ctrl+S</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘S / Ctrl+S</kbd>
                 <span>{t("shortcuts.save")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Delete / Backspace</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Delete / Backspace</kbd>
                 <span>{t("shortcuts.delete")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘D / Ctrl+D</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘D / Ctrl+D</kbd>
                 <span>{t("shortcuts.duplicate")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘E / Ctrl+E</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘E / Ctrl+E</kbd>
                 <span>{t("shortcuts.split")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>M</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>M</kbd>
                 <span>{t("shortcuts.mute")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>L</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>L</kbd>
                 <span>{t("shortcuts.loop")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>+ / -</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>+ / -</kbd>
                 <span>{t("shortcuts.zoom")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>0</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>0</kbd>
                 <span>{t("shortcuts.home")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⇧F</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⇧F</kbd>
                 <span>{t("shortcuts.fit")}</span>
 
-                <kbd style={{ background: "#444", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>?</kbd>
+                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>?</kbd>
                 <span>{t("shortcuts.help")}</span>
               </div>
             </div>

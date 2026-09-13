@@ -1,3 +1,4 @@
+import Knob from "./Knob";
 import { useState, useEffect, useRef } from "react";
 
 export interface EffectParamSliderProps {
@@ -7,22 +8,13 @@ export interface EffectParamSliderProps {
   maximum: number;
   step?: number | string;
   value: number;
+  defaultValue?: number;
+  logarithmic?: boolean;
   onCommit: (paramId: string, value: number) => Promise<boolean> | boolean | void;
 }
 
-const COMMIT_KEYS = new Set([
-  "ArrowUp",
-  "ArrowDown",
-  "ArrowLeft",
-  "ArrowRight",
-  "PageUp",
-  "PageDown",
-  "Home",
-  "End",
-]);
-
 /**
- * Parameter slider for generic effect cards.
+ * Rotary parameter control for generic effect cards.
  * - Commits on pointerUp and keyUp (Arrow/Page/Home/End)
  * - Disables input during in-flight commit
  * - Rolls back local display on command rejection, sync error, or pointerCancel
@@ -37,10 +29,14 @@ export default function EffectParamSlider({
   maximum,
   step = "0.01",
   value,
+  defaultValue,
+  logarithmic,
   onCommit,
 }: EffectParamSliderProps) {
+  const resetValue = useRef(defaultValue ?? value);
   const [localValue, setLocalValue] = useState(value);
   const [committing, setCommitting] = useState(false);
+  const inFlight = useRef(false);
   const lastCommittedRef = useRef(value);
   // 権威的な外部prop更新の世代カウンタ
   const propGenRef = useRef(0);
@@ -57,17 +53,18 @@ export default function EffectParamSlider({
     lastCommittedRef.current = value;
   }, [value]);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleChange = (next: number) => {
     if (committing) return;
-    setLocalValue(Number(e.target.value));
+    setLocalValue(next);
   };
 
   const handleCommit = async (nextValue: number) => {
     // Avoid committing if value is identical to last confirmed value
-    if (nextValue === lastCommittedRef.current) {
+    if (inFlight.current || nextValue === lastCommittedRef.current) {
       return;
     }
 
+    inFlight.current = true;
     const commitGen = propGenRef.current;
     setCommitting(true);
     setLocalValue(nextValue);
@@ -91,14 +88,9 @@ export default function EffectParamSlider({
         setLocalValue(lastCommittedRef.current);
       }
     } finally {
+      inFlight.current = false;
       setCommitting(false);
     }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLInputElement>) => {
-    if (committing) return;
-    const next = Number(e.currentTarget.value);
-    void handleCommit(next);
   };
 
   const handlePointerCancel = () => {
@@ -107,29 +99,9 @@ export default function EffectParamSlider({
     setLocalValue(lastCommittedRef.current);
   };
 
-  const handleKeyUp = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (committing) return;
-    if (COMMIT_KEYS.has(e.key)) {
-      const next = Number(e.currentTarget.value);
-      void handleCommit(next);
-    }
-  };
-
-  return (
-    <label>
-      {name}
-      <input
-        type="range"
-        min={minimum}
-        max={maximum}
-        step={step}
-        value={localValue}
-        disabled={committing}
-        onChange={handleChange}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onKeyUp={handleKeyUp}
-      />
-    </label>
-  );
+  return <div className="parameter-knob"><span>{name}</span><Knob
+    label={name} value={localValue} min={minimum} max={maximum} defaultValue={resetValue.current} logarithmic={logarithmic}
+    step={Number(step)} disabled={committing} format={value => Number(value.toFixed(2)).toString()}
+    onChange={handleChange} onCommit={next => { void handleCommit(next); }} onCancel={handlePointerCancel}
+  /></div>;
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSettings, InputDeviceInfo, OutputDeviceView } from "../types";
 import { useI18n } from "../i18n";
@@ -233,7 +234,7 @@ export default function SettingsModal({
                 {outputDevices.map((device) => (
                   <option key={device.id} value={device.id}>
                     {device.name}
-                    {device.is_default_output ? " ★" : ""}
+                    {device.is_default_output ? ` (${t("settings.defaultDevice")})` : ""}
                   </option>
                 ))}
               </select>
@@ -307,17 +308,11 @@ export default function SettingsModal({
                 ))}
               </select>
             </div>
-            <div className="export-field">
-              <label htmlFor="settings-metronome-volume">{t("settings.metronomeVolume")}</label>
-              <input
-                id="settings-metronome-volume"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-                value={audio.metronome_volume}
-                onChange={(e) => onChangeAudio({ ...audio, metronome_volume: Number(e.target.value) })}
-              />
+            <div className="settings-knob-field">
+              <span>{t("settings.metronomeVolume")}</span>
+              <Knob label={t("settings.metronomeVolume")} value={audio.metronome_volume} min={0} max={1} step={0.01} defaultValue={1}
+                disabled={busy} format={value => `${Math.round(value * 100)}%`}
+                onChange={value => onChangeAudio({ ...audio, metronome_volume: value })} onCommit={() => {}} />
             </div>
             <div className="export-actions">
               <button className="btn-confirm" disabled={busy} onClick={onApplyAudio}>
@@ -388,7 +383,7 @@ export default function SettingsModal({
                       {t("aiSettings.registerSecret")}
                     </button>
                     {hasSecret && (
-                      <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px", color: "#f87171" }} onClick={handleDeleteSecret}>
+                      <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleDeleteSecret}>
                         {t("aiSettings.deleteSecret")}
                       </button>
                     )}
@@ -460,10 +455,10 @@ export default function SettingsModal({
           </div>
         )}
 
-        {notice && <p className="settings-notice">{notice}</p>}
-        {testResult && <p className="settings-notice" style={{ color: "#4ade80" }}>{testResult}</p>}
-        {testError && <p className="export-error" role="alert">{testError}</p>}
-        {error && <p className="export-error" role="alert">{error}</p>}
+        <div className="settings-feedback">
+          {testError || error ? <p className="export-error" role="alert">{testError || error}</p>
+            : <p className="settings-notice" role="status">{testResult || notice || ""}</p>}
+        </div>
 
         <div className="export-actions">
           <button className="btn-cancel" disabled={busy} onClick={onClose}>

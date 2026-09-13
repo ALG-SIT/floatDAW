@@ -2,7 +2,27 @@ import type { MessageKey } from "./en";
 
 /** Korean UI dictionary. Keys must exactly match the English dictionary. */
 export const ko: Record<MessageKey, string> = {
+  "knob.help": "위아래로 드래그 · Shift: 미세 조정 · 두 번 클릭: 초기화 · 값 클릭: 직접 입력",
+  "song.previewLoading": "파형 불러오는 중…",
+  "song.previewUnavailable": "파형을 불러올 수 없습니다",
+  "song.overview": "곡 전체 보기",
+  "song.tracks": "{count} 트랙",
+  "song.sections": "섹션",
+  "song.whole": "전체 곡",
+  "song.add": "섹션 추가",
+  "song.name": "섹션 이름",
+  "song.atPlayhead": "재생 위치에서 시작",
+  "song.empty": "곡에 섹션을 추가해 빠르게 이동하세요.",
+  "song.assist": "도움",
+  "song.details": "세부 정보",
+  "song.close": "패널 닫기",
+  "song.edit": "선택 편집",
+  "song.select": "클립을 선택해 편집하세요.",
+  "song.tools": "녹음 옵션",
+
   "app.import": "WAV 가져오기",
+  "app.applying": "변경 적용 중…",
+  "app.saving": "저장 중…",
   "app.save": "저장",
   "app.settings": "설정",
   "transport.record": "녹음",
@@ -25,6 +45,7 @@ export const ko: Record<MessageKey, string> = {
   "tabs.piano": "피아노 롤",
   "tabs.clip": "클립",
   "dock.selectMidiClip": "MIDI 클립을 선택하십시오",
+  "export.preparing": "오디오 내보내기 준비 중…",
   "export.title": "오디오 내보내기",
   "export.outputPath": "출력 경로:",
   "export.browse": "찾아보기...",
@@ -78,6 +99,7 @@ export const ko: Record<MessageKey, string> = {
   "settings.applied": "오디오 설정이 적용되었습니다",
   "settings.applyFailed": "적용 실패: {message}",
   "settings.loading": "로딩 중...",
+  "settings.defaultDevice": "기본값",
   "settings.close": "닫기",
 
   "peakmeter.resetTitle": "클릭하여 클립 표시기 리셋",
@@ -244,6 +266,7 @@ export const ko: Record<MessageKey, string> = {
   "synth.preset.keys": "키즈",
 
   // Piano Roll
+  "piano.noteActions": "노트 작업",
   "piano.title": "피아노 롤",
   "piano.notesCount": "{count}개 음표",
   "piano.addNote": "음표 추가",
@@ -416,6 +439,7 @@ export const ko: Record<MessageKey, string> = {
   "automation.clearConfirm": "이 레인의 모든 자동화 포인트를 지우시겠습니까?",
   "browser.previewTitle": "미리듣기 재생",
   "browser.previewAdd": "파일 추가",
+  "browser.previewRemove": "미리보기에서 {name} 제거",
   "browser.previewClear": "모두 지우기",
   "browser.previewPlay": "재생",
   "browser.previewStop": "정지",

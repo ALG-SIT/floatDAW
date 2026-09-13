@@ -1,0 +1,148 @@
+/* Shared palette for every screen, portal, menu and editor. */
+:root {
+  color-scheme: light;
+  --surface-0: #f4f2ee;
+  --surface-1: #fbfaf8;
+  --surface-2: #efede9;
+  --surface-3: #e6e2dc;
+  --line: #d5d0c8;
+  --line-soft: #e6e1da;
+  --border-color: var(--line);
+  --text-primary: #292c30;
+  --text-secondary: #62666b;
+  --accent: #8f513d;
+  --accent-soft: #e5d4ca;
+  --on-accent: #ffffff;
+  --info: #365f8b;
+  --info-soft: #e2ebf3;
+  --success: #356452;
+  --success-soft: #e1eadf;
+  --warning: #815414;
+  --warning-soft: #f1e6d0;
+  --danger: #a13333;
+  --danger-soft: #f2dddd;
+  --draft-accent: var(--accent);
+  --mint: var(--success);
+  --scrim: rgb(41 38 33 / 25%);
+  --shadow-color: rgb(56 44 36 / 18%);
+}
+
+/* Shared dialogs inherit the theme, including titles, tabs, errors and progress. */
+.export-dialog-content { color: var(--text-primary); border-radius: 16px; }
+.export-dialog-content h3 { color: var(--text-primary); border-color: var(--line-soft); }
+.export-field label { color: var(--text-secondary); font-size: 13px; }
+.export-field input, .export-field select { background: var(--surface-0); color: var(--text-primary); border-color: var(--line); }
+.export-actions { border-color: var(--line-soft); flex-wrap: wrap; }
+.btn-confirm, .settings-tabs button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.btn-cancel { color: var(--text-primary); }
+.export-success, .settings-notice { color: var(--success); }
+.export-error, .danger { color: var(--danger); }
+.settings-dialog { min-width: 0; width: 560px; }
+.settings-tabs { gap: 4px; flex-wrap: wrap; }
+.settings-tabs button { flex: 1; min-width: 90px; padding: 8px 12px; }
+.settings-section { min-width: 0; }
+.settings-knob-field { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.settings-knob-field > span { font-size: 13px; color: var(--text-secondary); }
+.export-dialog-backdrop { padding: 16px; box-sizing: border-box; }
+.export-dialog-content { max-width: 100%; box-sizing: border-box; }
+.path-row { min-width: 0; flex-wrap: wrap; }
+.path-row input { min-width: 0; }
+.track-context-menu { border-radius: 9px; background: var(--surface-1); color: var(--text-primary); }
+.track-context-menu button { font-size: 12px; min-height: 30px; }
+.track-context-menu button:hover:not(:disabled), .timeline-context-menu button:hover:not(:disabled) { background: var(--surface-2); }
+
+/* A full-size hit target surrounds the dial; the native range keeps semantics. */
+.knob-control { display: grid; justify-items: center; align-content: start; gap: 3px; min-width: 64px; }
+.knob-body { position: relative; width: 40px; height: 40px; }
+.knob-face { position: absolute; inset: 2px; border: 1px solid var(--line); border-radius: 50%; background: var(--surface-1); box-shadow: 0 2px 3px var(--shadow-color); }
+.knob-face::after { content: ''; position: absolute; inset: 4px; border: 1px solid var(--line-soft); border-radius: inherit; }
+.knob-face i { position: absolute; left: calc(50% - 1.5px); bottom: 50%; width: 3px; height: 36%; background: var(--accent); border-radius: 2px; transform-origin: 50% 100%; z-index: 1; }
+.knob-control input.knob { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; border-radius: 50%; background: transparent; appearance: none; -webkit-appearance: none; touch-action: none; cursor: ns-resize; }
+.knob::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+.knob::-webkit-slider-thumb { appearance: none; -webkit-appearance: none; width: 0; height: 0; opacity: 0; }
+.knob::-moz-range-track { background: transparent; }
+.knob::-moz-range-thumb { opacity: 0; }
+.knob:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+.knob-body:has(.knob:disabled) { opacity: .45; }
+.knob-control .knob-value { min-height: 20px; border: 0; background: transparent; padding: 1px 3px; font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.knob-control .knob-value:hover:not(:disabled) { background: var(--surface-3); color: var(--text-primary); }
+.knob-control input.knob-value-input { width: 64px; height: 22px; min-height: 22px; padding: 1px 3px; font-size: 11px; text-align: center; box-sizing: border-box; }
+.knob-control.small { min-width: 44px; gap: 0; }
+.knob-control.small .knob-body { width: 28px; height: 28px; }
+.knob-control.small .knob-value { font-size: 9px; min-height: 16px; line-height: 14px; }
+.knob-control.small input.knob-value-input { width: 48px; height: 16px; min-height: 16px; font-size: 9px; }
+.parameter-knob, .clip-gain-knob, .ci-abstract-knob { display: grid; justify-items: center; align-content: start; gap: 6px; min-width: 0; }
+.parameter-knob > span, .clip-gain-knob > span, .ci-abstract-knob > span { color: var(--text-secondary); font-size: 12px; line-height: 1.3; text-align: center; overflow-wrap: anywhere; }
+.synth-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(85px, 1fr)); gap: 14px 8px; }
+.ci-abstract-controls { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px 4px; }
+.ci-mode-row, .ci-technical-map { grid-column: 1 / -1; }
+.effect-params { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px,1fr)); gap: 12px 8px; }
+.clip-inspector .mix-grid { grid-template-columns: 84px repeat(4, minmax(100px,1fr)); align-items: center; }
+.arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
+.track-header-title { flex-basis: 18px; min-height: 18px; }
+.track-header-controls { grid-template-columns: 80px repeat(4,18px); grid-template-rows: 26px 18px; gap: 2px; flex: 0 0 46px; min-height: 46px; }
+.track-mix-knobs { grid-column: 1; grid-row: 1 / 3; display: flex; align-items: start; }
+.track-mix-knobs .knob-control.small { min-width: 40px; }
+.track-mix-knobs .knob-body { width: 26px; height: 26px; }
+.track-header-controls > button { width: 18px; height: 22px; min-height: 22px; align-self: center; }
+.track-header-controls .track-input-select { grid-column: 2 / -1; grid-row: 2; padding: 0; font-size: 9px; }
+.track-header { padding-top: 4px; padding-bottom: 4px; }
+.effect-param-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.effect-param-grid .knob-control input.knob { height: 100%; }
+@media (max-width: 900px) {
+  .clip-inspector .mix-grid { grid-template-columns: 72px repeat(2,minmax(90px,1fr)); }
+  .ci-abstract-controls { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+.ci-toggle-btn.active, .project-start-mark { color: var(--on-accent); }
+.peak-meter i { background: linear-gradient(90deg, var(--success) 0 80%, var(--warning) 92%, var(--danger)); }
+.peak-meter.vertical i { background: linear-gradient(0deg, var(--success) 0 80%, var(--warning) 92%, var(--danger)); }
+.export-field input:not([type=checkbox]):not([type=range]), .export-field select { min-height: 36px; padding: 7px 10px; box-sizing: border-box; font-size: 14px; }
+.settings-section .export-field { margin-bottom: 4px; }
+#settings-audio-panel { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 16px; }
+#settings-audio-panel > p, #settings-audio-panel > .settings-knob-field, #settings-audio-panel > .export-actions { grid-column: 1 / -1; }
+.ai-plan-strength { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.transport-options-popover .parameter-knob { min-width: 94px; }
+/* Editors size to their content, rather than shrinking names and hiding controls. */
+.mixer-strips { min-height: 0; overflow: auto; align-items: flex-start; }
+.channel-strip { height: max-content; min-height: 100%; box-sizing: border-box; }
+.channel-strip > * { flex-shrink: 0; }
+.channel-strip > strong { min-height: 18px; font-size: 12px; line-height: 18px; }
+.channel-strip > small { font-size: 10px; }
+.real-device-chain { min-width: 0; align-items: flex-start; height: 100%; box-sizing: border-box; }
+.real-device-chain .rack-device { flex-basis: 220px; flex-shrink: 0; }
+.real-device-chain .rack-device:has(.synth-editor) { flex-basis: 520px; max-width: max(220px,calc(100% - 120px)); }
+.rack-device > strong { font-size: 13px; min-height: 18px; }
+.synth-editor { border: 0; padding: 0; gap: 10px; }
+.synth-waveforms { flex-wrap: wrap; }
+.synth-section > span, .synth-presets > span { min-width: 72px; font-size: 11px; }
+.synth-waveforms button, .synth-presets button { min-height: 26px; font-size: 12px; padding: 3px 7px; }
+.synth-controls { grid-template-columns: repeat(auto-fit,minmax(78px,1fr)); gap: 10px 6px; }
+.device-sends-panel { flex: 0 0 180px; min-width: 0; overflow: auto; }
+@media (max-width: 900px) { .device-sends-panel { flex-basis: 130px; padding-left: 8px; } }
+.real-device-chain .rack-device:has(.synth-editor) { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; }
+.rack-device:has(.synth-editor) > strong { grid-column: 1; grid-row: 1; align-self: center; }
+.rack-device:has(.synth-editor) > .device-actions { grid-column: 2; grid-row: 1; margin: 0; }
+.rack-device:has(.synth-editor) > .plugin-health { grid-column: 1; grid-row: 2; align-self: center; }
+.rack-device:has(.synth-editor) > button { grid-column: 2; grid-row: 2; width: auto; }
+.rack-device:has(.synth-editor) > .synth-editor { grid-column: 1 / -1; }
+#settings-audio-panel > p { order: 1; }
+#settings-audio-panel > .settings-knob-field { order: 2; }
+#settings-audio-panel > .export-actions { order: 3; }
+.settings-feedback { min-height: 32px; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.settings-feedback p { margin: 4px 0; }
+.settings-modal { width: min(560px,100%); max-height: calc(100dvh - 48px); padding: 20px; border-radius: 16px; box-sizing: border-box; display: flex; flex-direction: column; }
+.settings-modal .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.settings-modal .modal-header h2 { margin: 0; font-size: 18px; }
+.settings-modal .modal-body { min-height: 0; overflow: auto; }
+.settings-modal .modal-footer { display: flex; justify-content: flex-end; padding-top: 12px; }
+.synth-editor { gap: 6px; margin-top: 6px; }
+.synth-controls { gap: 6px; }
+.synth-controls .knob-body { width: 34px; height: 34px; }
+
+/* Keep the effect catalogue inside the scrolling dock, below its trigger. */
+.effect-browser { position: static; margin-top: 8px; max-height: 280px; width: min(260px, 65vw); }
+
+.add-track-row { display: grid; grid-template-columns: 1fr 1fr; height: auto; min-height: 64px; align-items: stretch; }
+.add-track-row button { min-height: 32px; height: auto; line-height: 1.2; font-size: 10px; overflow-wrap: normal; }
+
+.add-track-row .primary-action { grid-column: 1 / -1; }

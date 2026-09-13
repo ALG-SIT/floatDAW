@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import Knob from "./Knob";
+import { Icon } from "./Icon";
+import { useEffect, useState, useRef } from "react";
 import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n } from "../i18n";
 import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
@@ -33,7 +35,7 @@ function NoSelectionPanel({ onClickOutline }: NoSelectionPanelProps) {
       className="ci-panel ci-no-selection"
       data-testid="ci-no-selection"
     >
-      <span className="ci-empty-glyph" aria-hidden="true">◎</span>
+      <Icon name="select" size={24} />
       <h3 className="ci-empty-heading">
         {t("contextInspector.noSelection.heading")}
       </h3>
@@ -52,7 +54,7 @@ interface TrackPanelProps {
   track: TrackDetail;
   sampleRate: number;
   busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   onShowDeviceChain: () => void;
   terminologyMode: "friendly" | "technical";
 }
@@ -73,11 +75,18 @@ function TrackPanel({
           count: track.effects.length,
         });
   const [detailOpen, setDetailOpen] = useState(false);
+  const currentTrack = useRef(track);
+  currentTrack.current = track;
   const [abstractValues, setAbstractValues] = useState(() => abstractValuesForTrack(track));
   useEffect(() => setAbstractValues(abstractValuesForTrack(track)), [track]);
 
-  const commitAbstract = (control: AbstractControl) => {
-    onApplyBatch(buildAbstractTrackBatch(track, control, abstractValues[control]));
+  const commitAbstract = async (control: AbstractControl, value: number) => {
+    try {
+      const applied = await onApplyBatch(buildAbstractTrackBatch(track, control, value));
+      if (applied === false && currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
+    } catch {
+      if (currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
+    }
   };
 
   const handleMuteToggle = () => {
@@ -183,24 +192,13 @@ function TrackPanel({
           <button role="tab" aria-selected={detailOpen} className={detailOpen ? "active" : ""} onClick={() => setDetailOpen(true)}>Detail</button>
         </div>
         {!detailOpen ? ((["presence", "brightness", "width", "space"] as const).map((control) => (
-          <label className="ci-abstract-slider" key={control}>
+          <div className="ci-abstract-knob" key={control}>
             <span>{abstractControlLabel(control, terminologyMode)}</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={abstractValues[control]}
-              disabled={busy}
-              aria-valuetext={`${Math.round(abstractValues[control] * 100)} percent`}
-              onChange={(event) => setAbstractValues((current) => ({ ...current, [control]: Number(event.target.value) }))}
-              onPointerUp={() => commitAbstract(control)}
-              onKeyUp={(event) => {
-                if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) commitAbstract(control);
-              }}
-            />
-            <output>{Math.round(abstractValues[control] * 100)}%</output>
-          </label>
+            <Knob label={abstractControlLabel(control, terminologyMode)} value={abstractValues[control]} min={0} max={1} step={0.01} defaultValue={0.5}
+              disabled={busy} format={value => `${Math.round(value * 100)}%`}
+              onChange={value => setAbstractValues(current => ({ ...current, [control]: value }))}
+              onCommit={value => commitAbstract(control, value)} onCancel={() => setAbstractValues(abstractValuesForTrack(track))} />
+          </div>
         ))) : (
           <div className="ci-technical-map">
             <p><strong>Presence</strong><span>EQ mid gain + Compressor threshold</span></p>
@@ -232,7 +230,7 @@ interface ClipPanelProps {
   clip: ClipDetail;
   sampleRate: number;
   busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   onShowClipDetail: () => void;
 }
 
@@ -355,7 +353,7 @@ export interface ContextInspectorProps {
   selection: InspectorSelection;
   sampleRate: number;
   busy: boolean;
-  onApplyBatch: (batch: Batch) => void;
+  onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
   /** Navigate to the partner (AI) context tab */
   onOpenPartner: () => void;
   /** Navigate to the device-chain bottom tab */

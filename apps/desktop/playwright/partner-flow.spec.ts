@@ -1,0 +1,52 @@
+import { expect, test } from "@playwright/test";
+import { installTauriFixture } from "./tauriFixture";
+
+test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
+test("conversation keeps input stable through waiting, retry and navigation", async ({ page }) => {
+  await installTauriFixture(page);
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let attempt = 0;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === "get_app_settings") return { ...await original(command, args) as object, ai: { provider: "ollama", model: "fixture", cloud_consent: false } };
+      if (command === "chat_ai") {
+        attempt++;
+        await new Promise<void>(resolve => window.addEventListener("finish-test-reply", () => resolve(), { once: true }));
+        if (attempt === 1) throw new Error("timeout");
+        return { response: { text: "## Mix notes\n\n" + "Detailed explanation.\n\n".repeat(50) + "Final recommendation.", proposed_batch: null } };
+      }
+      return original(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
+  await page.getByRole("button", { name: "Assist", exact: true }).click();
+  const input = page.locator(".ai-chat-composer textarea");
+  const y = async () => (await input.boundingBox())!.y;
+  const initialY = await y();
+  await input.fill("Explain the mix");
+  await input.press("Enter");
+  await expect(page.locator(".chat-messages-list [role=status]")).toBeVisible();
+  expect(await y()).toBe(initialY);
+  await page.getByRole("tab", { name: "history", exact: true }).click();
+  await page.getByRole("tab", { name: "partner", exact: true }).click();
+  await expect(page.locator(".ai-status-container")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-test-reply")));
+  await expect(page.locator(".chat-messages-list [role=alert]")).toBeVisible();
+  expect(await y()).toBe(initialY);
+  await page.locator(".ai-error-container button").click();
+  await expect(page.locator(".ai-status-container")).toBeVisible();
+  await expect(page.locator(".role-user")).toHaveCount(1);
+  await page.evaluate(() => window.dispatchEvent(new Event("finish-test-reply")));
+  await expect(page.locator(".role-model")).toContainText("Final recommendation.");
+  await expect(page.locator(".ai-status-container")).toHaveCount(0);
+  expect(await y()).toBe(initialY);
+  await expect(page.locator(".role-model h2")).toHaveText("Mix notes");
+  const list = page.locator(".chat-messages-list");
+  await list.evaluate(node => { node.scrollTop = 50; node.dispatchEvent(new Event("scroll", { bubbles: true })); });
+  await page.getByRole("tab", { name: "history", exact: true }).click();
+  await page.getByRole("tab", { name: "partner", exact: true }).click();
+  expect(await list.evaluate(node => node.scrollTop)).toBe(50);
+  await page.screenshot({ path: "../../artifacts/ux-partner/reply.png" });
+});

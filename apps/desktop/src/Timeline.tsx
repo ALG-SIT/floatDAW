@@ -1,3 +1,4 @@
+import { Icon } from "./components/Icon";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
@@ -37,7 +38,7 @@ import { scheduleRaf } from "./rafLoop";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
-const LANE_HEIGHT_PX = 96;
+const LANE_HEIGHT_PX = 80;
 
 /** Returns a copy of `clip` whose extent expresses `lengthSamples` in the clip's own domain. */
 function withExtentSamples(
@@ -110,6 +111,7 @@ export interface TimelineRef {
   split: () => void;
   zoom: (factor: number) => void;
   fit: () => void;
+  focusRange: (start: number, end: number) => void;
 }
 
 const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
@@ -146,7 +148,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const top = currentTop;
       const automationCount = isExpanded ? (track.automation?.length ?? 0) : 0;
       const automationHeight = automationCount * 60; // 60px per lane
-      const height = LANE_HEIGHT_PX + automationHeight;
+      const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
 
       const lanes = (track.automation ?? []).map((lane, idx) => {
         return {
@@ -529,6 +531,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const width = glRef.current?.clientWidth ?? 1;
     setView({ startSample: 0, samplesPerPixel: Math.max(MIN_SAMPLES_PER_PIXEL, (projectEnd * 1.05) / width) });
   }, [projectEnd]);
+
+  const initialFit = useRef(false);
+  useEffect(() => {
+    if (!initialFit.current && tracks.some(track => track.clips.length) && (glRef.current?.clientWidth ?? 0) > 0) {
+      initialFit.current = true;
+      fit();
+    }
+  }, [tracks, fit, surfaceVersion]);
 
   const onWheel = useCallback((event: WheelEvent) => {
     event.preventDefault();
@@ -925,6 +935,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     split,
     zoom,
     fit,
+    focusRange: (start, end) => {
+      const width = glRef.current?.clientWidth ?? 1;
+      setFollowPlayhead(false);
+      setView({ startSample: Math.max(0, start), samplesPerPixel: Math.max(MIN_SAMPLES_PER_PIXEL, (end - start) / width) });
+    },
   }));
 
   const totalHeight = Math.max(MIN_TIMELINE_CONTENT_HEIGHT_PX, trackLayouts.length > 0 ? trackLayouts[trackLayouts.length - 1].top + trackLayouts[trackLayouts.length - 1].height : RULER_HEIGHT_PX);
@@ -935,10 +950,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   return <div className="timeline-editor">
     <div className="timeline-toolbar">
-      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}>−</button>
-      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}>＋</button>
+      <button onClick={() => zoom(1.2)} aria-label={t("timeline.zoomOut")}><Icon name="minus" /></button>
+      <button onClick={() => zoom(1 / 1.2)} aria-label={t("timeline.zoomIn")}><Icon name="plus" /></button>
       <button onClick={fit}>{t("timeline.fit")}</button>
       <button className={followPlayhead ? "active" : ""} onClick={() => setFollowPlayhead((value) => !value)}>{t("timeline.follow")}</button>
+      <label className="timeline-snap">{t("timeline.snap")}<select aria-label={t("timeline.snap")} value={snapMode} onChange={event => onSnapModeChange(event.target.value as SnapMode)}>
+        <option value="off">{t("timeline.snapOff")}</option><option value="bar">{t("timeline.snapBar")}</option>
+        {(["1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t"] as const).map(mode => <option key={mode} value={mode}>{mode}</option>)}
+        <option value="auto">{t("timeline.snapAuto")}</option>
+      </select></label>
     </div>
     <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
@@ -1047,13 +1067,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   }),
                 )),
                 height: RULER_HEIGHT_PX - 4,
-                backgroundColor: "#ff5500",
+                backgroundColor: "var(--accent-soft)",
                 borderRadius: 3,
                 padding: "0 4px",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
-                color: "#111",
+                color: "var(--text-primary)",
                 fontSize: 11,
                 cursor: "move",
               }}
@@ -1082,8 +1102,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const baseColor = clip.color || trackColor(trackIndex);
         const layout = trackLayouts[trackIndex];
         return <div key={clip.clip_id} data-clip-id={clip.clip_id} className={`timeline-region${selectedClipIds.has(clip.clip_id) ? " selected" : ""}${(track.mute || isClipMuted) ? " muted" : ""}`}
-          style={{ left, top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width), height: LANE_HEIGHT_PX - 10,
-            borderColor: baseColor, backgroundColor: `${baseColor}66` }}>
+          style={{ left: Math.max(0, left), top: (layout ? layout.top : RULER_HEIGHT_PX) + 5, width: Math.max(8, width + Math.min(0, left)), height: LANE_HEIGHT_PX - 10,
+            borderColor: baseColor, backgroundColor: "transparent" }}>
             <strong>{track.name}{isClipReversed ? " (R)" : ""}</strong>
             <span>{clip.content.type.toUpperCase()}</span>
           </div>;
@@ -1389,7 +1409,7 @@ const AutomationLaneView = ({
           <path
             d={pathD}
             fill="none"
-            stroke="#ff9900"
+            stroke="var(--accent)"
             strokeWidth="2"
             style={{ pointerEvents: "none" }}
           />
@@ -1400,8 +1420,8 @@ const AutomationLaneView = ({
             cx={pt.cx}
             cy={pt.cy}
             r="5"
-            fill="#fff"
-            stroke="#ff9900"
+            fill="var(--surface-1)"
+            stroke="var(--accent)"
             strokeWidth="2"
             style={{ cursor: "move" }}
             onPointerDown={(e) => {

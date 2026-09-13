@@ -16,7 +16,7 @@ const track = (id: string): TrackDetail => ({
 test("clip selection changes the effect target and the piano roll fits a small window", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Arpeggio"), track("Bass")] });
   await page.goto("/");
-  await page.getByRole("button", { name: "Arpeggio midi · 1 clips 0", exact: true }).click();
+  await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();
   await page.getByRole("tab", { name: "Device Chain" }).click();
   const clip = page.locator('[data-clip-id="clip-Bass"]').first();
   const bounds = await clip.boundingBox();
@@ -24,7 +24,7 @@ test("clip selection changes the effect target and the piano roll fits a small w
   await page.getByRole("button", { name: "+ Add Effect", exact: true }).click();
   await page.getByRole("button", { name: /^Chorus Widen/ }).click();
   await expect(page.locator(".real-device-chain")).toContainText("Chorus");
-  await page.getByRole("button", { name: "Arpeggio midi · 1 clips 0", exact: true }).click();
+  await page.locator(".track-header-title").getByText("Arpeggio", { exact: true }).click();
   await expect(page.locator(".real-device-chain")).not.toContainText("Chorus");
   const selectedBounds = await clip.boundingBox();
   await page.mouse.click(selectedBounds!.x + 40, selectedBounds!.y + 15);
@@ -35,8 +35,8 @@ test("clip selection changes the effect target and the piano roll fits a small w
     const footer = await page.locator(".status-bar").boundingBox();
     return lane!.y + lane!.height <= footer!.y;
   }).toBe(true);
-  const workspace = await page.locator(".piano-roll-workspace").boundingBox();
-  expect(workspace!.height).toBeGreaterThan(100);
+  // Viewport resizing also updates the dock allocation on the next React turn.
+  await expect.poll(async () => (await page.locator(".piano-roll-workspace").boundingBox())?.height ?? 0).toBeGreaterThan(100);
 });
 
 test("an unset loop offers an actionable instruction and audio history is visible", async ({ page }) => {
@@ -45,6 +45,7 @@ test("an unset loop offers an actionable instruction and audio history is visibl
     sr_mode: { is_resampled: false, device_sr: 48000, project_sr: 48000 },
   } });
   await page.goto("/");
+  await page.locator(".transport-options summary").click();
   await page.getByRole("button", { name: "Toggle Loop", exact: true }).click();
   await expect(page.getByText("Drag across the timeline ruler to set a loop range, then enable Loop.", { exact: true })).toBeVisible();
   await page.locator(".audio-event-history summary").click();
