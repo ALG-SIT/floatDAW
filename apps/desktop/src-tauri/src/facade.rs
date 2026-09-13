@@ -2466,3 +2466,134 @@ fn run_import_job<S, F>(
     // Must be the last statement: the manager reaps and joins this thread once the flag is set.
     finished.store(true, Ordering::SeqCst);
 }
+
+/// One committed, instance-scoped parameter shown in a detached editor.
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginEditorParameter {
+    /// Provider parameter identifier accepted by CommandBus.
+    pub id: String,
+    /// Human-readable parameter name.
+    pub name: String,
+    /// Display unit.
+    pub unit: String,
+    /// Minimum accepted value.
+    pub minimum: f64,
+    /// Maximum accepted value.
+    pub maximum: f64,
+    /// Initial value when the project has no override.
+    pub default_value: f64,
+    /// Committed value.
+    pub value: f64,
+}
+
+/// Small coherent projection for a detached plugin editor.
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginEditorState {
+    /// Stable instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Processor name.
+    pub name: String,
+    /// Backend-qualified processor identifier.
+    pub plugin_id: float_core::PluginId,
+    /// Whether this processor is enabled.
+    pub enabled: bool,
+    /// Revision of every project-derived field in this response.
+    pub revision: u64,
+    /// Editable parameters for this instance only.
+    pub parameters: Vec<PluginEditorParameter>,
+}
+
+impl DesktopFacade {
+    /// Reads one instance from one immutable engine snapshot.
+    pub fn plugin_editor_state(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<PluginEditorState, String> {
+        let snapshot = self.service.snapshot().map_err(|e| e.to_string())?;
+        let effect = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .ok_or_else(|| "plugin instance not found".to_owned())?;
+        let mut parameters = Vec::new();
+        if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
+            if let Some(metadata) = float_core::builtin_effect_parameters(&effect.plugin_id().id) {
+                parameters.extend(metadata.iter().map(|p| PluginEditorParameter {
+                    id: p.id.to_owned(),
+                    name: p.name.to_owned(),
+                    unit: p.unit.to_owned(),
+                    minimum: p.min,
+                    maximum: p.max,
+                    default_value: p.default,
+                    value: effect.params().get(p.id).copied().unwrap_or(p.default),
+                }));
+            }
+        } else if let Some(metadata) = snapshot.plugin_parameters().get(&instance) {
+            let au = effect.plugin_id().backend == float_core::PluginBackendKind::Au;
+            parameters.extend(metadata.iter().map(|p| {
+                let id = if au {
+                    p.id.to_string()
+                } else {
+                    format!("vst3:{}", p.id)
+                };
+                PluginEditorParameter {
+                    value: effect.params().get(&id).copied().unwrap_or(p.default_value),
+                    id,
+                    name: p.name.clone(),
+                    unit: if au {
+                        p.unit.clone()
+                    } else {
+                        "normalized".to_owned()
+                    },
+                    minimum: if au { p.min_plain } else { 0.0 },
+                    maximum: if au { p.max_plain } else { 1.0 },
+                    default_value: p.default_value,
+                }
+            }));
+        }
+        Ok(PluginEditorState {
+            instance_id: instance,
+            name: effect.plugin_id().id.clone(),
+            plugin_id: effect.plugin_id().clone(),
+            enabled: effect.enabled(),
+            revision: snapshot.revision().get(),
+            parameters,
+        })
+    }
+
+    /// Commits one validated parameter gesture with a revision fence.
+    pub fn set_plugin_editor_parameter(
+        &self,
+        instance: float_core::InstanceId,
+        param_id: String,
+        value: f64,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
+        let before = self.plugin_editor_state(instance)?;
+        let parameter = before
+            .parameters
+            .iter()
+            .find(|p| p.id == param_id)
+            .ok_or_else(|| "plugin parameter not found".to_owned())?;
+        if !value.is_finite() || value < parameter.minimum || value > parameter.maximum {
+            return Err("plugin parameter value is outside its range".to_owned());
+        }
+        self.apply_batch_with_metadata(
+            Batch::new(
+                "Adjust plugin parameter",
+                vec![Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id,
+                    value,
+                })],
+            ),
+            ActionSource::Ui,
+            None,
+            Some(base_revision),
+        )
+        .map_err(|e| e.to_string())?;
+        self.plugin_editor_state(instance)
+    }
+}

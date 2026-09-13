@@ -432,3 +432,90 @@ fn frontend_split_clip_json_deserializes_at_the_tauri_core_boundary() {
     );
     assert_eq!(serde_json::to_value(command).unwrap(), json);
 }
+
+#[test]
+fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add instrument",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Midi,
+                    name: "Keys".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.synth".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let before = facade.plugin_editor_state(instance).unwrap();
+    let original = before
+        .parameters
+        .iter()
+        .find(|p| p.id == "gain_db")
+        .unwrap()
+        .value;
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "gain_db".into(), f64::NAN, before.revision)
+            .is_err()
+    );
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "unknown".into(), 0.0, before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        facade.plugin_editor_state(instance).unwrap().revision,
+        before.revision
+    );
+    let changed = facade
+        .set_plugin_editor_parameter(instance, "gain_db".into(), -20.0, before.revision)
+        .unwrap();
+    assert_eq!(changed.revision, before.revision + 1);
+    assert_eq!(
+        changed
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        -20.0
+    );
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "gain_db".into(), -30.0, before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        facade.plugin_editor_state(instance).unwrap().revision,
+        changed.revision
+    );
+    facade.undo(false).unwrap();
+    assert_eq!(
+        facade
+            .plugin_editor_state(instance)
+            .unwrap()
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        original
+    );
+    let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    assert!(facade.plugin_editor_state(missing).is_err());
+    assert!(
+        facade
+            .set_plugin_editor_parameter(missing, "gain_db".into(), -20.0, changed.revision)
+            .is_err()
+    );
+}

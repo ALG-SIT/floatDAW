@@ -83,6 +83,10 @@
     "allow-list-project-templates",
     "allow-create-startup-from-template",
     "allow-create-project-from-template",
-    "allow-save-project-template"
+    "allow-save-project-template",
+    "allow-open-plugin-editor",
+    "allow-close-plugin-editor",
+    "allow-get-plugin-editor-state",
+    "allow-set-plugin-editor-parameter"
   ]
 }

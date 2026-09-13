@@ -1597,3 +1597,53 @@ mod tests {
         assert!(context.contains("risk="));
     }
 }
+
+/// Opens or focuses a detached editor for the existing processor instance.
+#[tauri::command]
+pub async fn open_plugin_editor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::plugin_editors::EditorOpened, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    crate::plugin_editors::open(&app, &state.facade, instance_id)
+}
+
+/// Closes the editor without removing or bypassing the processor.
+#[tauri::command]
+pub async fn close_plugin_editor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    instance_id: float_core::InstanceId,
+) -> Result<(), String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    crate::plugin_editors::close(&app, instance_id)
+}
+
+/// Reads one coherent instance-scoped editor snapshot.
+#[tauri::command]
+pub async fn get_plugin_editor_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state.facade.plugin_editor_state(instance_id)
+}
+
+/// Writes one parameter gesture through CommandBus and a revision fence.
+#[tauri::command]
+pub async fn set_plugin_editor_parameter(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    param_id: String,
+    value: f64,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
+}

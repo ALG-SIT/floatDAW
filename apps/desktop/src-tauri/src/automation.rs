@@ -225,6 +225,10 @@ pub const METHODS: &[&str] = &[
     "create_startup_from_template",
     "create_project_from_template",
     "save_project_template",
+    "open_plugin_editor",
+    "close_plugin_editor",
+    "get_plugin_editor_state",
+    "set_plugin_editor_parameter",
     "choose_startup_project",
     "get_recent_projects",
     "remove_recent_project",
@@ -339,6 +343,9 @@ fn method_params() -> Value {
         "get_startup_state":[], "get_recent_projects":[],
         "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
         "list_project_templates":[],
+        "get_plugin_editor_state":["instance_id"],
+        "set_plugin_editor_parameter":["instance_id","param_id","value","base_revision"],
+        "open_plugin_editor":["instance_id"], "close_plugin_editor":["instance_id"],
         "create_startup_from_template":["template_id","path?"],
         "create_project_from_template":["template_id","path"],
         "save_project_template":["name","description"]
@@ -373,6 +380,16 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "choose_startup_project" => Err(RpcError::new(
             "startup hub is no longer active after project runtime is ready",
         )),
+        "open_plugin_editor" | "close_plugin_editor" => Err(RpcError::new(
+            "native editor windows require the desktop shell",
+        )),
+        "get_plugin_editor_state" => ok(facade.plugin_editor_state(param(params, "instance_id")?)?),
+        "set_plugin_editor_parameter" => ok(facade.set_plugin_editor_parameter(
+            param(params, "instance_id")?,
+            param(params, "param_id")?,
+            param(params, "value")?,
+            param(params, "base_revision")?,
+        )?),
         "list_project_templates" => ok(float_tools::list_project_templates(&ctx.config_dir)?),
         "create_startup_from_template" => Err(RpcError::new(
             "startup hub is not active; use create_project_from_template to create a separate project copy",

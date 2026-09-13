@@ -384,3 +384,23 @@ commands.allow = ["create_project_from_template"]
 identifier = "allow-save-project-template"
 description = "Allows the trusted main window to use save project template through the application service."
 commands.allow = ["save_project_template"]
+
+[[permission]]
+identifier = "allow-open-plugin-editor"
+description = "Allow open_plugin_editor within its validated instance scope."
+commands.allow = ["open_plugin_editor"]
+
+[[permission]]
+identifier = "allow-close-plugin-editor"
+description = "Allow close_plugin_editor within its validated instance scope."
+commands.allow = ["close_plugin_editor"]
+
+[[permission]]
+identifier = "allow-get-plugin-editor-state"
+description = "Allow get_plugin_editor_state within its validated instance scope."
+commands.allow = ["get_plugin_editor_state"]
+
+[[permission]]
+identifier = "allow-set-plugin-editor-parameter"
+description = "Allow set_plugin_editor_parameter within its validated instance scope."
+commands.allow = ["set_plugin_editor_parameter"]

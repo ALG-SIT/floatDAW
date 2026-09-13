@@ -19,6 +19,7 @@ mod facade;
 pub mod headless;
 /// Launch argument parsing.
 pub mod launch;
+mod plugin_editors;
 mod runtime;
 /// Secure storage for credentials and API keys.
 pub mod secrets;
@@ -793,6 +794,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
+        commands::open_plugin_editor,
+        commands::close_plugin_editor,
+        commands::get_plugin_editor_state,
+        commands::set_plugin_editor_parameter,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
@@ -874,6 +879,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
+        commands::open_plugin_editor,
+        commands::close_plugin_editor,
+        commands::get_plugin_editor_state,
+        commands::set_plugin_editor_parameter,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
