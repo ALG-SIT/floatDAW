@@ -2462,7 +2462,7 @@ fn pause_vst3_worker(transport: &SandboxTransport) -> Result<(), SandboxError> {
     let deadline = Instant::now() + SANDBOX_CONTROL_TIMEOUT;
     while transport.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
         native_editor::NativeEditor::pump_events();
-        if transport.health().load(Ordering::Acquire) != HEALTH_AVAILABLE {
+        if !child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
             return Err(SandboxError::Unhealthy);
         }
         if Instant::now() >= deadline {
