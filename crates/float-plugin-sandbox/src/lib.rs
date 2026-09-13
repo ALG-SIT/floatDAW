@@ -9,6 +9,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1829,14 +1830,10 @@ pub fn run_vst3_audio_child(
 }
 
 fn run_vst3_processor_worker(
-    transport: SandboxTransport,
+    transport: Pin<Box<SandboxTransport>>,
     mut processor: float_vst3::Vst3Processor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
-    processor.set_editor_event_sink(
-        (&transport as *const SandboxTransport).cast_mut().cast(),
-        Some(native_editor_event_callback),
-    );
     let mut last_sequence = 0_u64;
     let mut left_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
     let mut right_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
@@ -2033,13 +2030,13 @@ pub fn run_vst3_audio_child_with_options(
 ) -> Result<(), SandboxError> {
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
-    let transport = SandboxTransport::open(&path)?;
+    let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
     transport
         .restart_component_flags()
         .store(0, Ordering::Release);
     let restart_flags_ptr = transport.restart_component_flags() as *const AtomicU32 as *mut u32;
-    let processor = float_vst3::Vst3Processor::load_class(
+    let mut processor = float_vst3::Vst3Processor::load_class(
         bundle.as_ref(),
         class_id,
         options.sample_rate,
@@ -2047,6 +2044,11 @@ pub fn run_vst3_audio_child_with_options(
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let editor_host = processor.editor_host();
+    processor.set_editor_event_sink(
+        transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
+        Some(native_editor_event_callback),
+    );
     let mut params = Vec::new();
     for index in 0..processor.parameter_count() {
         if let Some(info) = processor.parameter_info(index) {
@@ -2068,11 +2070,8 @@ pub fn run_vst3_audio_child_with_options(
             });
         }
     }
-    let mut active_view = processor.create_view();
-    let (view_width, view_height) = active_view
-        .as_ref()
-        .and_then(|view| view.size().ok())
-        .unwrap_or((640, 480));
+    let mut active_view: Option<float_vst3::Vst3View> = None;
+    let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters: params,
@@ -2162,11 +2161,20 @@ pub fn run_vst3_audio_child_with_options(
                         _ => "error invalid_parameter".to_owned(),
                     }
                 }
-                "view_create" => active_view
-                    .as_ref()
-                    .map(|_| format!("ok {view_width} {view_height}"))
-                    .unwrap_or_else(|| "error not_supported".to_owned()),
+                "view_create" => {
+                    if active_view.is_none() {
+                        active_view = editor_host.create_view();
+                    }
+                    active_view
+                        .as_ref()
+                        .and_then(|view| view.size().ok())
+                        .map(|(width, height)| format!("ok {width} {height}"))
+                        .unwrap_or_else(|| "error not_supported".to_owned())
+                }
                 "editor_open" => {
+                    if active_view.is_none() {
+                        active_view = editor_host.create_view();
+                    }
                     if active_editor.is_some() {
                         "error already_open".to_owned()
                     } else if let Some(view) = active_view.as_ref() {
@@ -2660,14 +2668,10 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
 }
 
 fn run_au_processor_worker(
-    transport: SandboxTransport,
+    transport: Pin<Box<SandboxTransport>>,
     mut processor: float_au::AuProcessor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
-    processor.set_editor_event_sink(
-        (&transport as *const SandboxTransport).cast_mut().cast(),
-        Some(native_editor_event_callback),
-    );
     let mut last_sequence = 0_u64;
     let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
     let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
@@ -2837,16 +2841,21 @@ pub fn run_au_audio_child_with_options(
 ) -> Result<(), SandboxError> {
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
-    let transport = SandboxTransport::open(&path)?;
+    let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    let processor = float_au::AuProcessor::instantiate(
+    let mut processor = float_au::AuProcessor::instantiate(
         &descriptor,
         options.sample_rate,
         options.max_block_frames as u32,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let editor_host = processor.editor_host();
+    processor.set_editor_event_sink(
+        transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
+        Some(native_editor_event_callback),
+    );
     let parameters = processor
         .parameters()
         .iter()
@@ -2861,11 +2870,8 @@ pub fn run_au_audio_child_with_options(
             max_plain: parameter.max,
         })
         .collect();
-    let active_view = processor.create_view();
-    let (view_width, view_height) = active_view
-        .as_ref()
-        .and_then(|view| view.size().ok())
-        .unwrap_or((640, 480));
+    let mut active_view: Option<float_au::AuView> = None;
+    let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters,
@@ -2942,13 +2948,23 @@ pub fn run_au_audio_child_with_options(
                         _ => "error invalid_parameter".to_owned(),
                     }
                 }
-                "view_create" => active_view
-                    .as_ref()
-                    .map(|_| format!("ok {view_width} {view_height}"))
-                    .unwrap_or_else(|| "error not_supported".to_owned()),
+                "view_create" => {
+                    #[cfg(target_os = "macos")]
+                    if active_view.is_none() {
+                        active_view = editor_host.create_view();
+                    }
+                    active_view
+                        .as_ref()
+                        .and_then(|view| view.size().ok())
+                        .map(|(width, height)| format!("ok {width} {height}"))
+                        .unwrap_or_else(|| "error not_supported".to_owned())
+                }
                 "editor_open" => {
                     #[cfg(target_os = "macos")]
                     {
+                        if active_view.is_none() {
+                            active_view = editor_host.create_view();
+                        }
                         if active_editor.is_some() {
                             "error already_open".to_owned()
                         } else if let Some(view) = active_view.as_ref() {

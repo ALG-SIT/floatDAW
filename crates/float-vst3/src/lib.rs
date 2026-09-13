@@ -427,15 +427,45 @@ impl Vst3Processor {
 
     /// Creates the editor view for the plug-in if supported.
     pub fn create_view(&self) -> Option<Vst3View> {
-        let raw_view = ffi::create_view(self.raw);
+        self.editor_host().create_view()
+    }
+
+    /// Returns a non-owning main-thread editor host.
+    ///
+    /// The returned host is valid only while this processor remains alive on
+    /// its worker thread. It lets the child main thread create a view lazily
+    /// without moving the processor or making a second instance.
+    pub fn editor_host(&self) -> Vst3EditorHost {
+        Vst3EditorHost { owner: self.raw }
+    }
+}
+
+/// Non-owning main-thread access to one processor's VST3 controller.
+pub struct Vst3EditorHost {
+    owner: *mut ffi::FloatVst3Handle,
+}
+
+impl Vst3EditorHost {
+    /// Creates the editor view on the caller's thread when supported.
+    pub fn create_view(&self) -> Option<Vst3View> {
+        let raw_view = ffi::create_view(self.owner);
         if raw_view.is_null() {
             None
         } else {
             Some(Vst3View {
                 raw: raw_view,
-                owner: self.raw,
+                owner: self.owner,
             })
         }
+    }
+
+    /// Restores a controller value without emitting an editor gesture.
+    pub fn restore_parameter_normalized(
+        &self,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        ffi::restore_controller_parameter(self.owner, parameter_id, value)
     }
 }
 
@@ -462,12 +492,7 @@ impl Vst3View {
         parameter_id: u32,
         value: f64,
     ) -> Result<(), Vst3Error> {
-        if self.owner.is_null() {
-            return Err(Vst3Error::Runtime {
-                reason: "view has no processor owner".to_owned(),
-            });
-        }
-        ffi::restore_controller_parameter(self.owner, parameter_id, value)
+        Vst3EditorHost { owner: self.owner }.restore_parameter_normalized(parameter_id, value)
     }
 
     /// Returns the raw view pointer.

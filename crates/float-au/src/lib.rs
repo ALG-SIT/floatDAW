@@ -236,6 +236,27 @@ pub struct AuView {
     raw: *mut std::ffi::c_void,
 }
 
+/// Non-owning main-thread access to one processor's AU editor controller.
+pub struct AuEditorHost {
+    unit: *mut std::ffi::c_void,
+}
+
+impl AuEditorHost {
+    /// Creates the editor view on the caller's thread when supported.
+    #[cfg(target_os = "macos")]
+    pub fn create_view(&self) -> Option<AuView> {
+        let raw = unsafe { platform::float_au_cocoa_view_create(self.unit) };
+        (!raw.is_null()).then_some(AuView { raw })
+    }
+
+    /// Returns no native view on platforms without AudioToolbox Cocoa views.
+    #[cfg(not(target_os = "macos"))]
+    pub fn create_view(&self) -> Option<AuView> {
+        let _ = self;
+        None
+    }
+}
+
 impl AuView {
     /// Returns the child-local NSView pointer for embedding in a child-owned window.
     #[cfg(target_os = "macos")]
@@ -285,7 +306,12 @@ impl AuProcessor {
 
     /// Creates the AU's Cocoa editor view when the component provides one.
     pub fn create_view(&self) -> Option<AuView> {
-        self.inner.create_view()
+        self.editor_host().create_view()
+    }
+
+    /// Returns a non-owning main-thread editor host for this processor.
+    pub fn editor_host(&self) -> AuEditorHost {
+        self.inner.editor_host()
     }
 
     /// Installs a non-RT callback for AU parameter gestures from its native editor.
@@ -597,7 +623,7 @@ mod platform {
             format: *mut u32,
             error: *mut *const c_void,
         ) -> *const c_void;
-        fn float_au_cocoa_view_create(unit: AudioUnit) -> *mut c_void;
+        pub fn float_au_cocoa_view_create(unit: AudioUnit) -> *mut c_void;
         pub fn float_au_cocoa_view_native_view(view: *mut c_void) -> *mut c_void;
         pub fn float_au_cocoa_view_size(
             view: *mut c_void,
@@ -666,9 +692,10 @@ mod platform {
     }
 
     impl AuProcessorInner {
-        pub fn create_view(&self) -> Option<super::AuView> {
-            let raw = unsafe { float_au_cocoa_view_create(self.unit.as_ptr()) };
-            (!raw.is_null()).then_some(super::AuView { raw })
+        pub fn editor_host(&self) -> super::AuEditorHost {
+            super::AuEditorHost {
+                unit: self.unit.as_ptr(),
+            }
         }
 
         pub fn set_editor_event_sink(
@@ -1313,9 +1340,10 @@ mod platform {
     pub struct AuProcessorInner;
 
     impl AuProcessorInner {
-        pub fn create_view(&self) -> Option<super::AuView> {
-            let _ = self;
-            None
+        pub fn editor_host(&self) -> super::AuEditorHost {
+            super::AuEditorHost {
+                unit: std::ptr::null_mut(),
+            }
         }
 
         pub fn set_editor_event_sink(
