@@ -35,7 +35,9 @@ use float_tools::{BridgeServer, HttpAuthRegistry};
 use serde::Serialize;
 use tauri::Manager;
 
-use crate::boot::{BootOptions, BootedRuntime, RecoveryChoice, StartupPrompter, boot_runtime};
+use crate::boot::{
+    BootOptions, BootedRuntime, RecoveryChoice, StartupPrompter, boot_runtime, now_unix_seconds,
+};
 use crate::events::EventSink;
 use crate::launch::LaunchArgs;
 use tauri_plugin_dialog::{
@@ -51,10 +53,95 @@ use runtime::AudioHost;
 
 pub use runtime::{AudioMode, ResidentHttpServer};
 
+/// Lifecycle phase of the project startup hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartupPhase {
+    /// The project hub is waiting for a project choice.
+    Hub,
+    /// A selected project is being loaded.
+    Loading,
+    /// A project runtime is ready.
+    Ready,
+    /// Loading failed; the hub remains usable.
+    Error,
+}
+
+/// Serializable startup lifecycle view returned to the shell.
+#[derive(Clone, Debug, Serialize)]
+pub struct StartupState {
+    /// Current startup lifecycle phase.
+    pub phase: StartupPhase,
+    /// Last startup error, if any.
+    pub error: Option<String>,
+}
+
+/// Project choice submitted by the startup hub.
+#[derive(Clone, Debug)]
+pub enum StartupProjectKind {
+    /// Create a new project at the selected path.
+    New,
+    /// Open an existing project at the selected path.
+    Open,
+}
+
+/// Shared startup selection state between the shell and worker.
 #[derive(Default)]
-struct LaunchDocument {
+pub struct LaunchDocument {
     path: Mutex<Option<PathBuf>>,
     ready: Condvar,
+    state: Mutex<StartupState>,
+}
+
+impl Default for StartupState {
+    fn default() -> Self {
+        Self {
+            phase: StartupPhase::Loading,
+            error: None,
+        }
+    }
+}
+
+impl LaunchDocument {
+    pub(crate) fn set_state(&self, phase: StartupPhase, error: Option<String>) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = StartupState { phase, error };
+        }
+        self.ready.notify_all();
+    }
+
+    pub(crate) fn state(&self) -> StartupState {
+        self.state
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_else(|_| StartupState {
+                phase: StartupPhase::Error,
+                error: Some("startup state unavailable".to_owned()),
+            })
+    }
+
+    pub(crate) fn choose(&self, path: PathBuf, kind: StartupProjectKind) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("project path is empty".to_owned());
+        }
+        if matches!(kind, StartupProjectKind::New) && path.exists() {
+            return Err(
+                "choose a new project name; replacing an existing project is not supported"
+                    .to_owned(),
+            );
+        }
+        let mut pending = self
+            .path
+            .lock()
+            .map_err(|_| "startup selection lock poisoned".to_owned())?;
+        if pending.is_some() {
+            return Err("startup project selection is already pending".to_owned());
+        }
+        *pending = Some(path);
+        drop(pending);
+        self.set_state(StartupPhase::Loading, None);
+        Ok(())
+    }
 }
 
 /// The outcome of a warm-open handoff decision.
@@ -365,7 +452,9 @@ pub fn run() {
     }
 
     let launch_document = Arc::new(LaunchDocument::default());
-    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Arc::clone(&launch_document));
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
     // automation endpoint exists in shipped binaries.
@@ -621,6 +710,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
 {
     tauri::generate_handler![
         commands::wait_until_ready,
+        commands::get_startup_state,
+        commands::choose_startup_project,
+        commands::get_recent_projects,
+        commands::remove_recent_project,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
@@ -694,6 +787,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
 fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         commands::wait_until_ready,
+        commands::get_startup_state,
+        commands::choose_startup_project,
+        commands::get_recent_projects,
+        commands::remove_recent_project,
         commands::apply_batch,
         commands::preview_track_param,
         commands::query_state,
@@ -820,7 +917,15 @@ fn initialize_desktop_runtime(
         "desktop startup must not run on the main thread"
     );
 
-    let selected = select_project_dir(&app, args, launch_document)?;
+    if args.project.is_none() {
+        launch_document.set_state(StartupPhase::Hub, None);
+        if let Some(window) = app.get_webview_window("main") {
+            window.show()?;
+            window.set_focus()?;
+        }
+    }
+    let selected = select_project_dir(args, launch_document)?;
+    launch_document.set_state(StartupPhase::Loading, None);
     let options = BootOptions {
         project_dir: selected.path,
         force_new: selected.force_new,
@@ -833,7 +938,7 @@ fn initialize_desktop_runtime(
         },
     };
     let booted = if args.dialogs_allowed() {
-        boot_runtime(&options, &DialogPrompter { app: &app })?
+        boot_runtime(&options, &DialogPrompter { app: &app })
     } else {
         boot_runtime(
             &options,
@@ -841,8 +946,17 @@ fn initialize_desktop_runtime(
                 on_unclean: args.on_unclean,
                 on_backup: args.on_backup,
             },
-        )?
+        )
     };
+    let booted = match booted {
+        Ok(booted) => booted,
+        Err(error) if args.project.is_none() => {
+            launch_document.set_state(StartupPhase::Error, Some(error.to_string()));
+            return initialize_desktop_runtime(app, args, launch_document);
+        }
+        Err(error) => return Err(error),
+    };
+    record_recent_project(&options.config_dir, &options.project_dir);
     let BootedRuntime {
         runtime,
         facade,
@@ -888,6 +1002,8 @@ fn initialize_desktop_runtime(
     }
     let _ = &drafts;
 
+    launch_document.set_state(StartupPhase::Ready, None);
+
     app.manage(Arc::clone(&runtime));
     let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
         std::sync::Arc::new(crate::ai_provider::RealAiProvider);
@@ -914,6 +1030,32 @@ fn initialize_desktop_runtime(
         }
     }
     Ok(())
+}
+
+fn record_recent_project(config_dir: &std::path::Path, project_dir: &std::path::Path) {
+    let path = config_dir.join("settings.json");
+    let Ok(mut settings) = crate::settings::load_settings(&path) else {
+        return;
+    };
+    let name = project_dir
+        .file_stem()
+        .or_else(|| project_dir.file_name())
+        .and_then(|value| value.to_str())
+        .unwrap_or("Untitled")
+        .to_owned();
+    settings
+        .recent_projects
+        .retain(|entry| entry.path != project_dir);
+    settings.recent_projects.insert(
+        0,
+        crate::settings::RecentProject {
+            path: project_dir.to_path_buf(),
+            name,
+            last_opened_unix: now_unix_seconds(),
+        },
+    );
+    settings.recent_projects.truncate(12);
+    let _ = crate::settings::save_settings(&path, &settings);
 }
 
 /// Headless-visible wrapper for the UI event pump.
@@ -955,8 +1097,7 @@ struct SelectedProject {
     force_new: bool,
 }
 
-fn select_project_dir<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+fn select_project_dir(
     args: &LaunchArgs,
     launch_document: &LaunchDocument,
 ) -> Result<SelectedProject, Box<dyn std::error::Error>> {
@@ -978,87 +1119,21 @@ fn select_project_dir<R: tauri::Runtime>(
         return Ok(SelectedProject { path, force_new });
     }
 
-    let opened_path = launch_document
+    let mut pending = launch_document
         .path
         .lock()
-        .ok()
-        .and_then(|pending| {
-            launch_document
-                .ready
-                .wait_timeout(pending, Duration::from_millis(800))
-                .ok()
-        })
-        .and_then(|(mut pending, _)| pending.take());
-    if let Some(path) = opened_path {
-        return Ok(SelectedProject {
-            path,
-            force_new: false,
-        });
+        .map_err(|_| "startup selection lock poisoned")?;
+    while pending.is_none() {
+        pending = launch_document
+            .ready
+            .wait(pending)
+            .map_err(|_| "startup selection lock poisoned")?;
     }
-
-    let choice = app
-        .dialog()
-        .message("Create a new Float project or open an existing .floatproj project?")
-        .title("Float DAW")
-        .kind(MessageDialogKind::Info)
-        .buttons(MessageDialogButtons::YesNoCancelCustom(
-            "New Project".to_owned(),
-            "Open Project".to_owned(),
-            "Cancel".to_owned(),
-        ))
-        .blocking_show_with_result();
-
-    let create_new = matches!(choice, MessageDialogResult::Yes)
-        || matches!(&choice, MessageDialogResult::Custom(label) if label == "New Project");
-    let open_existing = matches!(choice, MessageDialogResult::No)
-        || matches!(&choice, MessageDialogResult::Custom(label) if label == "Open Project");
-    let (path, force_new) = if create_new {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("Create Float DAW Project")
-            .set_file_name("Untitled.floatproj")
-            .add_filter("Float DAW Project", &["floatproj"])
-            .blocking_save_file()
-            .ok_or_else(|| -> Box<dyn std::error::Error> {
-                "project creation was cancelled".into()
-            })?;
-        let mut path = selected
-            .into_path()
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
-        if path
-            .extension()
-            .is_none_or(|extension| extension != "floatproj")
-        {
-            path.set_extension("floatproj");
-        }
-        if path.exists() {
-            return Err(
-                "choose a new project name; replacing an existing project is not supported".into(),
-            );
-        }
-        (path, true)
-    } else if open_existing {
-        let selected = app
-            .dialog()
-            .file()
-            .set_title("Open Float DAW Project")
-            .add_filter("Float DAW Project", &["floatproj"])
-            .blocking_pick_file()
-            .ok_or_else(|| -> Box<dyn std::error::Error> {
-                "project selection was cancelled".into()
-            })?;
-        (
-            selected
-                .into_path()
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?,
-            false,
-        )
-    } else {
-        return Err("project selection was cancelled".into());
-    };
-
-    Ok(SelectedProject { path, force_new })
+    let path = pending.take().expect("startup path checked above");
+    Ok(SelectedProject {
+        path,
+        force_new: false,
+    })
 }
 
 fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
@@ -1150,4 +1225,41 @@ fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
             }
         })
         .expect("failed to spawn UI event pump");
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_document_accepts_one_selection_and_enters_loading() {
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        document
+            .choose(
+                PathBuf::from("/tmp/new.floatproj"),
+                StartupProjectKind::Open,
+            )
+            .unwrap();
+        assert_eq!(document.state().phase, StartupPhase::Loading);
+        assert!(
+            document
+                .choose(
+                    PathBuf::from("/tmp/other.floatproj"),
+                    StartupProjectKind::Open
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn new_project_rejects_existing_path() {
+        let document = LaunchDocument::default();
+        let path =
+            std::env::temp_dir().join(format!("float-startup-test-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"occupied").unwrap();
+        let result = document.choose(path.clone(), StartupProjectKind::New);
+        let _ = std::fs::remove_file(path);
+        assert!(result.is_err());
+    }
 }

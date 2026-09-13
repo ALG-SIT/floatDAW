@@ -220,6 +220,10 @@ pub const METHODS: &[&str] = &[
     "wait_transport",
     // Tauri command mirror (kept in sync by automation_contract.rs)
     "wait_until_ready",
+    "get_startup_state",
+    "choose_startup_project",
+    "get_recent_projects",
+    "remove_recent_project",
     "apply_batch",
     "query_state",
     "transport_control",
@@ -328,6 +332,7 @@ fn method_params() -> Value {
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
         "inject_midi":["events"]
+        ,"choose_startup_project":["kind","path?"],"remove_recent_project":["path"]
     })
 }
 
@@ -352,6 +357,38 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(json!({ "shutting_down": true }))
         }
         "wait_until_ready" => ok(Value::Null),
+        "get_startup_state" => ok(crate::StartupState {
+            phase: crate::StartupPhase::Ready,
+            error: None,
+        }),
+        "choose_startup_project" => Err(RpcError::new(
+            "startup hub is no longer active after project runtime is ready",
+        )),
+        "get_recent_projects" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ok(settings
+                .recent_projects
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "path": entry.path,
+                        "name": entry.name,
+                        "last_opened_unix": entry.last_opened_unix,
+                        "available": entry.path.exists(),
+                    })
+                })
+                .collect::<Vec<_>>())
+        }
+        "remove_recent_project" => {
+            let path: String = param(params, "path")?;
+            let settings_path = ctx.settings_path();
+            let mut settings = crate::settings::load_settings(&settings_path)?;
+            settings
+                .recent_projects
+                .retain(|entry| entry.path.to_string_lossy() != path);
+            crate::settings::save_settings(&settings_path, &settings)?;
+            ok(Value::Null)
+        }
         "capture_start" => {
             let path: PathBuf = param(params, "path")?;
             let sample_rate: Option<u32> = param_opt(params, "sample_rate")?;

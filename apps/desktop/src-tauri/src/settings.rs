@@ -17,6 +17,20 @@ pub struct AppSettings {
     /// Settings related to the AI assistant partner.
     #[serde(default)]
     pub ai: AiSettings,
+    /// Recently opened projects shown by the project hub.
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
+}
+
+/// One project entry retained by the startup hub.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentProject {
+    /// Absolute project path.
+    pub path: std::path::PathBuf,
+    /// Display name derived from the project filename.
+    pub name: String,
+    /// Last successful open time in Unix seconds.
+    pub last_opened_unix: i64,
 }
 
 /// Settings related to the AI assistant partner.
@@ -135,6 +149,7 @@ impl Default for AppSettings {
             },
             library: LibrarySettings::default(),
             ai: AiSettings::default(),
+            recent_projects: Vec::new(),
         }
     }
 }

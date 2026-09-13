@@ -45,6 +45,92 @@ pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
     Err("desktop runtime did not become ready before timeout".to_owned())
 }
 
+/// Returns the project hub/loading/ready state before a project runtime exists.
+#[tauri::command]
+pub async fn get_startup_state(
+    state: State<'_, std::sync::Arc<crate::LaunchDocument>>,
+) -> Result<crate::StartupState, String> {
+    Ok(state.state())
+}
+
+/// Selects a project for the startup worker. The native picker is used only when no path is supplied.
+#[tauri::command]
+pub async fn choose_startup_project(
+    app: tauri::AppHandle,
+    state: State<'_, std::sync::Arc<crate::LaunchDocument>>,
+    kind: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    let kind = match kind.as_str() {
+        "new" => crate::StartupProjectKind::New,
+        "open" => crate::StartupProjectKind::Open,
+        _ => return Err("kind must be new or open".to_owned()),
+    };
+    let path = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let selected = match kind {
+            crate::StartupProjectKind::New => app
+                .dialog()
+                .file()
+                .set_title("Create Float DAW Project")
+                .set_file_name("Untitled.floatproj")
+                .add_filter("Float DAW Project", &["floatproj"])
+                .blocking_save_file(),
+            crate::StartupProjectKind::Open => app
+                .dialog()
+                .file()
+                .set_title("Open Float DAW Project")
+                .add_filter("Float DAW Project", &["floatproj"])
+                .blocking_pick_file(),
+        };
+        let Some(selected) = selected else {
+            return Ok(());
+        };
+        selected.into_path().map_err(error_string)?
+    };
+    let mut path = path;
+    if matches!(kind, crate::StartupProjectKind::New)
+        && path
+            .extension()
+            .is_none_or(|extension| extension != "floatproj")
+    {
+        path.set_extension("floatproj");
+    }
+    state.choose(path, kind).map_err(|error| error.to_owned())
+}
+
+/// Lists projects remembered by the startup hub, including availability.
+#[tauri::command]
+pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    Ok(settings
+        .recent_projects
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "path": entry.path,
+                "name": entry.name,
+                "last_opened_unix": entry.last_opened_unix,
+                "available": entry.path.exists(),
+            })
+        })
+        .collect())
+}
+
+/// Removes one path from the startup hub's recent-project list.
+#[tauri::command]
+pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&settings_path)?;
+    settings
+        .recent_projects
+        .retain(|entry| entry.path.to_string_lossy() != path);
+    crate::settings::save_settings(&settings_path, &settings)
+}
+
 #[tauri::command]
 pub async fn approve_http_grant(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -675,7 +761,6 @@ pub async fn get_app_settings(
 #[tauri::command]
 pub async fn set_app_settings(
     app: tauri::AppHandle,
-    state: State<'_, Arc<DesktopRuntime>>,
     settings: crate::settings::AppSettings,
     apply_audio: bool,
 ) -> Result<(), String> {
@@ -686,7 +771,9 @@ pub async fn set_app_settings(
         return crate::settings::save_settings(&path, &settings);
     }
 
-    if let Some(audio_host) = state.audio.lock().map_err(|e| e.to_string())?.as_ref() {
+    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>()
+        && let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref()
+    {
         let sample_rate = settings.audio.sample_rate.unwrap_or(44100);
         let buffer_size = settings.audio.buffer_size.unwrap_or(256);
         let device_id = settings.audio.output_device.clone();
@@ -694,15 +781,17 @@ pub async fn set_app_settings(
         audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
     }
 
-    let metronome_enabled = state
-        .facade
-        .query_state()
-        .map(|s| s.transport.metronome_enabled)
-        .unwrap_or(false);
-    state
-        .facade
-        .set_metronome(metronome_enabled, settings.audio.metronome_volume)
-        .map_err(|e| e.to_string())?;
+    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
+        let metronome_enabled = runtime
+            .facade
+            .query_state()
+            .map(|s| s.transport.metronome_enabled)
+            .unwrap_or(false);
+        runtime
+            .facade
+            .set_metronome(metronome_enabled, settings.audio.metronome_volume)
+            .map_err(|e| e.to_string())?;
+    }
 
     crate::settings::save_settings(&path, &settings)
 }
