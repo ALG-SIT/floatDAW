@@ -519,3 +519,62 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
             .is_err()
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple AU LowPass component and a freshly built float-plugin-host"]
+fn live_au_editor_and_tool_metadata_keep_display_domain_ranges() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add Apple low pass",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "AU".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let state = facade.plugin_editor_state(instance).unwrap();
+    assert!(
+        !state.parameters.is_empty(),
+        "AU must actually instantiate, not degrade"
+    );
+    let cutoff = state
+        .parameters
+        .iter()
+        .find(|p| p.maximum > 1000.0)
+        .expect("frequency parameter");
+    let metadata = facade.parameter_metadata().unwrap();
+    let meta_id = format!("{}:{}", instance.as_uuid(), cutoff.id);
+    let exposed = metadata
+        .iter()
+        .find(|p| p.id == meta_id)
+        .expect("AU numeric parameter ID");
+    assert_eq!(exposed.maximum, cutoff.maximum);
+    assert_eq!(exposed.minimum, cutoff.minimum);
+    let value = (cutoff.minimum + cutoff.maximum) * 0.5;
+    let after = facade
+        .set_plugin_editor_parameter(instance, cutoff.id.clone(), value, state.revision)
+        .unwrap();
+    assert_eq!(
+        after
+            .parameters
+            .iter()
+            .find(|p| p.id == cutoff.id)
+            .unwrap()
+            .value,
+        value
+    );
+    facade.save_project().unwrap();
+}
