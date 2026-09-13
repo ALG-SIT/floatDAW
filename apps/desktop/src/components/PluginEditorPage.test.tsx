@@ -12,6 +12,7 @@ import {
   sanitizeUnit,
 } from "./PluginEditorPage";
 import { I18nProvider } from "../i18n";
+import { SYNTH_PRESETS } from "./SynthDevice";
 import type { PluginEditorState } from "../types";
 
 // Configure React 19 act environment
@@ -508,8 +509,198 @@ describe("PluginEditorPage", () => {
     expect(container.textContent).not.toContain("choice");
     expect(container.textContent).not.toContain("normalized");
 
-    // Detached editor must NOT render sequential preset buttons
-    expect(container.querySelector(".synth-presets")).toBeNull();
+    // Detached editor renders preset buttons
+    expect(container.querySelector(".synth-presets")).not.toBeNull();
+  });
+
+  it("applies Float Synth preset atomically in exact ONE invocation via set_plugin_editor_parameters", async () => {
+    const synthState: PluginEditorState = {
+      instance_id: "synth-456",
+      name: "float.synth",
+      plugin_id: {
+        backend: "builtin",
+        id: "float.synth",
+      },
+      enabled: true,
+      revision: 3,
+      parameters: [
+        {
+          id: "waveform",
+          name: "waveform",
+          unit: "choice",
+          minimum: 0,
+          maximum: 3,
+          default_value: 0,
+          value: 0,
+        },
+        {
+          id: "attack_ms",
+          name: "attack_ms",
+          unit: "ms",
+          minimum: 1,
+          maximum: 2000,
+          default_value: 10,
+          value: 10,
+        },
+        {
+          id: "decay_ms",
+          name: "decay_ms",
+          unit: "ms",
+          minimum: 1,
+          maximum: 5000,
+          default_value: 100,
+          value: 100,
+        },
+        {
+          id: "sustain",
+          name: "sustain",
+          unit: "normalized",
+          minimum: 0,
+          maximum: 1,
+          default_value: 0.8,
+          value: 0.8,
+        },
+        {
+          id: "release_ms",
+          name: "release_ms",
+          unit: "ms",
+          minimum: 1,
+          maximum: 5000,
+          default_value: 200,
+          value: 200,
+        },
+        {
+          id: "cutoff_hz",
+          name: "cutoff_hz",
+          unit: "Hz",
+          minimum: 20,
+          maximum: 20000,
+          default_value: 2000,
+          value: 2000,
+        },
+        {
+          id: "resonance",
+          name: "resonance",
+          unit: "normalized",
+          minimum: 0,
+          maximum: 1,
+          default_value: 0.2,
+          value: 0.2,
+        },
+      ],
+    };
+
+    const targetPreset = SYNTH_PRESETS[1];
+
+    mockInvoke.mockImplementation(async (cmd, args: any) => {
+      if (cmd === "get_plugin_editor_state") {
+        return synthState;
+      }
+      if (cmd === "set_plugin_editor_parameters") {
+        expect(args.instanceId).toBe("synth-456");
+        expect(args.parameters).toEqual(targetPreset.values);
+        expect(args.baseRevision).toBe(3);
+        const presetValues: Record<string, number> = targetPreset.values;
+        return {
+          ...synthState,
+          revision: 4,
+          parameters: synthState.parameters.map((p) =>
+            p.id in presetValues ? { ...p, value: presetValues[p.id] } : p,
+          ),
+        };
+      }
+      return null;
+    });
+
+    await renderPage("synth-456");
+
+    const presetButtons = container.querySelectorAll(".synth-presets button");
+    expect(presetButtons.length).toBe(SYNTH_PRESETS.length);
+
+    await act(async () => {
+      (presetButtons[1] as HTMLButtonElement).click();
+    });
+
+    // Exact ONE invocation of set_plugin_editor_parameters with all preset values and baseRevision
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "set_plugin_editor_parameters",
+      expect.objectContaining({
+        instanceId: "synth-456",
+        parameters: targetPreset.values,
+        baseRevision: 3,
+      }),
+    );
+    const presetCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "set_plugin_editor_parameters");
+    expect(presetCalls.length).toBe(1);
+
+    // Absolutely NO sequential calls to set_plugin_editor_parameter
+    const sequentialCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "set_plugin_editor_parameter");
+    expect(sequentialCalls.length).toBe(0);
+
+    // No error banner
+    expect(container.querySelector(".plugin-editor-error-banner")).toBeNull();
+  });
+
+  it("handles set_plugin_editor_parameters rejection: preserves values and shows localized rollback error", async () => {
+    const synthState: PluginEditorState = {
+      instance_id: "synth-456",
+      name: "float.synth",
+      plugin_id: {
+        backend: "builtin",
+        id: "float.synth",
+      },
+      enabled: true,
+      revision: 3,
+      parameters: [
+        {
+          id: "waveform",
+          name: "waveform",
+          unit: "choice",
+          minimum: 0,
+          maximum: 3,
+          default_value: 0,
+          value: 0,
+        },
+        {
+          id: "attack_ms",
+          name: "attack_ms",
+          unit: "ms",
+          minimum: 1,
+          maximum: 2000,
+          default_value: 10,
+          value: 10,
+        },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") {
+        return synthState;
+      }
+      if (cmd === "set_plugin_editor_parameters") {
+        throw new Error("stale revision");
+      }
+      return null;
+    });
+
+    await renderPage("synth-456");
+
+    const presetButtons = container.querySelectorAll(".synth-presets button");
+    expect(presetButtons.length).toBe(SYNTH_PRESETS.length);
+
+    await act(async () => {
+      (presetButtons[0] as HTMLButtonElement).click();
+    });
+
+    // Error banner must be displayed with localized message
+    const banner = container.querySelector(".plugin-editor-error-banner");
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("Failed to update parameter. Reverted to previous value");
+    expect(banner?.textContent).toContain("stale revision");
+
+    // Values remain unchanged (waveform is still Sine / 0)
+    const waveRadios = container.querySelectorAll(".synth-waveforms button[role='radio']");
+    expect(waveRadios[0]?.getAttribute("aria-checked")).toBe("true");
   });
 
   it("does not treat external plugin named float.synth or with waveform parameter as builtin", async () => {

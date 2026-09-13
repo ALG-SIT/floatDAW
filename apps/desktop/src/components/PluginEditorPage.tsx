@@ -5,7 +5,7 @@ import type { MessageKey } from "../locales/en";
 import type { PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
-import { SynthDevice, SYNTH_WAVEFORMS } from "./SynthDevice";
+import { SynthDevice, SYNTH_WAVEFORMS, type SynthPreset } from "./SynthDevice";
 import "../plugin-editor.css";
 
 export interface PluginEditorPageProps {
@@ -275,6 +275,44 @@ export function PluginEditorPage({
     [instanceId, t],
   );
 
+  // set_plugin_editor_parameters を介して単一のIPC呼び出しでインスタンススコープのプリセットをアトミックに適用
+  const handleApplyPreset = useCallback(
+    async (preset: SynthPreset): Promise<boolean> => {
+      inFlightCommitRef.current = true;
+      const baseRevision = currentRevisionRef.current;
+
+      try {
+        const updatedState = await invoke<PluginEditorState>(
+          "set_plugin_editor_parameters",
+          {
+            instanceId,
+            parameters: preset.values,
+            baseRevision,
+          },
+        );
+
+        if (updatedState && typeof updatedState.revision === "number") {
+          currentRevisionRef.current = updatedState.revision;
+          setState(updatedState);
+        }
+        setErrorMessage(null);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(
+          msg && !msg.toLowerCase().includes("failed")
+            ? `${t("pluginEditor.errorRollback")} (${msg})`
+            : t("pluginEditor.errorRollback"),
+        );
+        // リジェクト時は state を更新せず既存の値をそのまま保持
+        return false;
+      } finally {
+        inFlightCommitRef.current = false;
+      }
+    },
+    [instanceId, t],
+  );
+
   const handleCloseWindow = useCallback(async () => {
     isClosedRef.current = true;
     clearTimer();
@@ -405,9 +443,7 @@ export function PluginEditorPage({
             params={paramsMap}
             instanceId={state.instance_id}
             onCommitParam={handleParamCommit}
-            /* NOTE: onApplyPreset is intentionally omitted in detached editor
-               until root adds atomic preset IPC endpoint. This prevents partial
-               application and multiple undo operations. */
+            onApplyPreset={handleApplyPreset}
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">
