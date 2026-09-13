@@ -814,10 +814,11 @@ pub async fn consolidate_clips(
 }
 
 #[tauri::command]
-pub async fn recording_inputs(
-    state: State<'_, Arc<DesktopRuntime>>,
-) -> Result<Vec<float_engine::InputDeviceInfo>, String> {
-    state.facade.recording_inputs().map_err(error_string)
+pub async fn recording_inputs() -> Result<Vec<float_engine::InputDeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(crate::facade::available_recording_inputs)
+        .await
+        .map_err(|_| "input device discovery failed".to_owned())?
+        .map_err(error_string)
 }
 
 #[tauri::command]

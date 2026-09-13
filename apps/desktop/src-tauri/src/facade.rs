@@ -616,30 +616,7 @@ impl DesktopFacade {
 
     /// Lists audio and MIDI input sources for track-header selectors.
     pub fn recording_inputs(&self) -> Result<Vec<InputDeviceInfo>, DesktopError> {
-        let mut devices = CpalBackend::new()
-            .enumerate_input_devices()
-            .unwrap_or_default();
-        devices.extend(
-            float_engine::enumerate_midi_inputs()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(id, name)| InputDeviceInfo {
-                    id,
-                    name,
-                    is_default: false,
-                }),
-        );
-        devices.push(InputDeviceInfo {
-            id: "midi-inject".to_owned(),
-            name: "Injected MIDI (automation)".to_owned(),
-            is_default: false,
-        });
-        devices.push(InputDeviceInfo {
-            id: "file:<path>".to_owned(),
-            name: "WAV file input (automation; replace <path>)".to_owned(),
-            is_default: false,
-        });
-        Ok(devices)
+        available_recording_inputs()
     }
 
     /// Changes transient arm/input/count-in state without creating Command history.
@@ -2624,4 +2601,32 @@ impl DesktopFacade {
         .map_err(|e| e.to_string())?;
         self.plugin_editor_state(instance)
     }
+}
+
+/// Enumerates input sources without constructing or requiring a project runtime.
+pub(crate) fn available_recording_inputs() -> Result<Vec<InputDeviceInfo>, DesktopError> {
+    let mut devices = CpalBackend::new()
+        .enumerate_input_devices()
+        .unwrap_or_default();
+    devices.extend(
+        float_engine::enumerate_midi_inputs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| InputDeviceInfo {
+                id,
+                name,
+                is_default: false,
+            }),
+    );
+    devices.push(InputDeviceInfo {
+        id: "midi-inject".to_owned(),
+        name: "Injected MIDI (automation)".to_owned(),
+        is_default: false,
+    });
+    devices.push(InputDeviceInfo {
+        id: "file:<path>".to_owned(),
+        name: "WAV file input (automation; replace <path>)".to_owned(),
+        is_default: false,
+    });
+    Ok(devices)
 }
