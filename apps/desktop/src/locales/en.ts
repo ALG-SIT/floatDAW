@@ -633,6 +633,41 @@ export const en = {
   "hub.backToHub": "Back to Hub",
   "hub.cancel": "Cancel",
   "hub.version": "Float DAW v{version}",
+  "hub.closeError": "Dismiss error",
+
+  // Factory project templates & samples
+  "factory.empty.name": "Empty project",
+  "factory.empty.desc": "Start with an empty timeline.",
+  "factory.recording.name": "Recording",
+  "factory.recording.desc": "Two audio tracks ready for your inputs.",
+  "factory.beat.name": "Beat production",
+  "factory.beat.desc": "A bass and lead instrument ready for MIDI.",
+  "factory.mixing.name": "Mixing",
+  "factory.mixing.desc": "Four audio tracks with built-in EQ.",
+  "factory.pulse.name": "Pulse study",
+  "factory.pulse.desc": "A short rhythmic bass and synth pattern.",
+  "factory.keys.name": "Evening keys",
+  "factory.keys.desc": "An eight-bar melodic synth sketch.",
+  "factory.layers.name": "Three layers",
+  "factory.layers.desc": "Bass, harmony and melody with built-in effects.",
+
+  // Template actions and UI
+  "template.saveTitle": "Save Project as Template",
+  "template.nameLabel": "Template Name",
+  "template.descriptionLabel": "Description (optional)",
+  "template.namePlaceholder": "Enter a descriptive template name",
+  "template.saving": "Saving template…",
+  "template.saved": "Template saved successfully",
+  "template.createProject": "Create Project",
+  "template.openSample": "Open Sample",
+  "template.userBadge": "User",
+  "template.pluginsRequired": "{count} plugin(s) required",
+  "app.saveAsTemplate": "Save as Template…",
+
+  // Settings projectless & error feedback
+  "settings.savedPending": "Audio settings saved. They will be applied when a project is opened.",
+  "settings.loadFailed": "Failed to load settings: {message}",
+  "settings.retry": "Retry loading",
 } as const;
 
 export type MessageKey = keyof typeof en;

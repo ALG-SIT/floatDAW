@@ -635,5 +635,40 @@ export const ja: Record<MessageKey, string> = {
   "hub.backToHub": "スタート画面に戻る",
   "hub.cancel": "キャンセル",
   "hub.version": "Float DAW v{version}",
+  "hub.closeError": "エラーを閉じる",
+
+  // Factory project templates & samples
+  "factory.empty.name": "空のプロジェクト",
+  "factory.empty.desc": "空のタイムラインから制作を開始します。",
+  "factory.recording.name": "レコーディング",
+  "factory.recording.desc": "入力準備が整った2つのオーディオトラック。",
+  "factory.beat.name": "ビート制作",
+  "factory.beat.desc": "MIDI入力に対応したベースとリード音源。",
+  "factory.mixing.name": "ミキシング",
+  "factory.mixing.desc": "内蔵EQを備えた4つのオーディオトラック。",
+  "factory.pulse.name": "パルススタディ",
+  "factory.pulse.desc": "リズミカルなベースとシンセのショートパターン。",
+  "factory.keys.name": "イブニングキーズ",
+  "factory.keys.desc": "8小節のメロディックなシンセスケッチ。",
+  "factory.layers.name": "3レイヤー",
+  "factory.layers.desc": "内蔵エフェクト付きのベース・ハーモニー・メロディ。",
+
+  // Template actions and UI
+  "template.saveTitle": "プロジェクトをテンプレートとして保存",
+  "template.nameLabel": "テンプレート名",
+  "template.descriptionLabel": "説明（任意）",
+  "template.namePlaceholder": "わかりやすいテンプレート名を入力",
+  "template.saving": "テンプレートを保存中…",
+  "template.saved": "テンプレートを保存しました",
+  "template.createProject": "プロジェクト作成",
+  "template.openSample": "サンプルを開く",
+  "template.userBadge": "カスタム",
+  "template.pluginsRequired": "必要プラグイン: {count}個",
+  "app.saveAsTemplate": "テンプレートとして保存…",
+
+  // Settings projectless & error feedback
+  "settings.savedPending": "オーディオ設定を保存しました。プロジェクト起動時に適用されます。",
+  "settings.loadFailed": "設定の読み込みに失敗しました: {message}",
+  "settings.retry": "再読み込み",
 };
 

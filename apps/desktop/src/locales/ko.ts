@@ -601,5 +601,40 @@ export const ko: Record<MessageKey, string> = {
   "hub.backToHub": "허브로 돌아가기",
   "hub.cancel": "취소",
   "hub.version": "Float DAW v{version}",
+  "hub.closeError": "오류 닫기",
+
+  // Factory project templates & samples
+  "factory.empty.name": "빈 프로젝트",
+  "factory.empty.desc": "빈 타임라인에서 시작합니다.",
+  "factory.recording.name": "레코딩",
+  "factory.recording.desc": "입력 준비가 된 2개의 오디오 트랙.",
+  "factory.beat.name": "비트 프로덕션",
+  "factory.beat.desc": "MIDI 준비가 된 베이스 및 리드 악기.",
+  "factory.mixing.name": "믹싱",
+  "factory.mixing.desc": "내장 EQ가 포함된 4개의 오디오 트랙.",
+  "factory.pulse.name": "펄스 스터디",
+  "factory.pulse.desc": "짧은 리듬 베이스와 신스 패턴.",
+  "factory.keys.name": "이브닝 키즈",
+  "factory.keys.desc": "8마디의 멜로디 신스 스케치.",
+  "factory.layers.name": "세 개의 레이어",
+  "factory.layers.desc": "내장 이펙트가 적용된 베이스, 화음 및 멜로디.",
+
+  // Template actions and UI
+  "template.saveTitle": "프로젝트를 템플릿으로 저장",
+  "template.nameLabel": "템플릿 이름",
+  "template.descriptionLabel": "설명 (선택사항)",
+  "template.namePlaceholder": "템플릿 이름을 입력하세요",
+  "template.saving": "템플릿 저장 중…",
+  "template.saved": "템플릿이 저장되었습니다",
+  "template.createProject": "프로젝트 생성",
+  "template.openSample": "샘플 열기",
+  "template.userBadge": "사용자",
+  "template.pluginsRequired": "{count}개 플러그인 필요",
+  "app.saveAsTemplate": "템플릿으로 저장…",
+
+  // Settings projectless & error feedback
+  "settings.savedPending": "오디오 설정이 저장되었습니다. 프로젝트가 열릴 때 적용됩니다.",
+  "settings.loadFailed": "설정을 불러오지 못했습니다: {message}",
+  "settings.retry": "다시 시도",
 };
 

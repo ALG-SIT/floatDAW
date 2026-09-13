@@ -601,5 +601,40 @@ export const de: Record<MessageKey, string> = {
   "hub.backToHub": "Zurück zur Startseite",
   "hub.cancel": "Abbrechen",
   "hub.version": "Float DAW v{version}",
+  "hub.closeError": "Fehler schließen",
+
+  // Factory project templates & samples
+  "factory.empty.name": "Leeres Projekt",
+  "factory.empty.desc": "Mit einer leeren Zeitleiste beginnen.",
+  "factory.recording.name": "Aufnahme",
+  "factory.recording.desc": "Zwei für Ihre Eingänge vorbereitete Audiospuren.",
+  "factory.beat.name": "Beat-Produktion",
+  "factory.beat.desc": "Ein Bass- und Lead-Instrument bereit für MIDI.",
+  "factory.mixing.name": "Abmischung",
+  "factory.mixing.desc": "Vier Audiospuren mit integriertem EQ.",
+  "factory.pulse.name": "Pulse-Studie",
+  "factory.pulse.desc": "Ein kurzes rhythmisches Bass- und Synth-Muster.",
+  "factory.keys.name": "Abend-Keys",
+  "factory.keys.desc": "Eine achttaktige melodische Synth-Skizze.",
+  "factory.layers.name": "Drei Ebenen",
+  "factory.layers.desc": "Bass, Harmonie und Melodie mit integrierten Effekten.",
+
+  // Template actions and UI
+  "template.saveTitle": "Projekt als Vorlage speichern",
+  "template.nameLabel": "Vorlagenname",
+  "template.descriptionLabel": "Beschreibung (optional)",
+  "template.namePlaceholder": "Geben Sie einen Namen für die Vorlage ein",
+  "template.saving": "Vorlage wird gespeichert…",
+  "template.saved": "Vorlage erfolgreich gespeichert",
+  "template.createProject": "Projekt erstellen",
+  "template.openSample": "Beispiel öffnen",
+  "template.userBadge": "Benutzer",
+  "template.pluginsRequired": "{count} Plugin(s) erforderlich",
+  "app.saveAsTemplate": "Als Vorlage speichern…",
+
+  // Settings projectless & error feedback
+  "settings.savedPending": "Audioeinstellungen gespeichert. Sie werden beim Öffnen eines Projekts angewendet.",
+  "settings.loadFailed": "Einstellungen konnten nicht geladen werden: {message}",
+  "settings.retry": "Erneut versuchen",
 };
 

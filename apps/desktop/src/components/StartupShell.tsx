@@ -4,18 +4,20 @@ import { StartupHub } from "./StartupHub";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import type {
+  ProjectTemplateEntry,
   RecentProject,
   StartupProjectChoice,
   StartupState,
 } from "../types";
 import { invoke } from "@tauri-apps/api/core";
-import { isRemoteBackendEnabled } from "../remoteBackend";
 
 export interface StartupShellProps {
   /** Optional initial state for testing or overrides */
   initialState?: StartupState;
   /** Optional recent projects for testing */
   initialRecentProjects?: RecentProject[];
+  /** Optional initial templates for testing */
+  initialTemplates?: ProjectTemplateEntry[];
   /** Optional bypass for headless/test environments */
   disablePolling?: boolean;
 }
@@ -35,6 +37,7 @@ export function isCommandNotFoundError(err: unknown): boolean {
 export function StartupShell({
   initialState,
   initialRecentProjects,
+  initialTemplates,
   disablePolling = false,
 }: StartupShellProps) {
   const { t } = useI18n();
@@ -42,8 +45,14 @@ export function StartupShell({
   const [startupState, setStartupState] = useState<StartupState>(
     initialState ?? { phase: "hub", error: null },
   );
+  const [lastError, setLastError] = useState<string | null>(
+    initialState?.phase === "error" ? initialState.error : null,
+  );
   const [recentProjects, setRecentProjects] = useState<RecentProject[]>(
     initialRecentProjects ?? [],
+  );
+  const [templates, setTemplates] = useState<ProjectTemplateEntry[]>(
+    initialTemplates ?? [],
   );
   const [busy, setBusy] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<StartupProjectChoice | null>(
@@ -76,6 +85,18 @@ export function StartupShell({
     }
   }, []);
 
+  // Fetch templates & samples
+  const refreshTemplates = useCallback(async () => {
+    try {
+      const list = await invoke<ProjectTemplateEntry[]>("list_project_templates");
+      if (activeRef.current && Array.isArray(list)) {
+        setTemplates(list);
+      }
+    } catch {
+      // Best-effort; fallback to existing or empty
+    }
+  }, []);
+
   // Single poll iteration with concurrency guard
   const pollOnce = useCallback(async (): Promise<StartupState | null> => {
     if (!activeRef.current || inFlightRef.current) return null;
@@ -87,24 +108,20 @@ export function StartupShell({
 
       if (nextState && typeof nextState === "object" && "phase" in nextState) {
         setStartupState(nextState);
+        if (nextState.phase === "error" && nextState.error) {
+          setLastError(nextState.error);
+        }
         return nextState;
       }
       return null;
     } catch (err) {
       if (!activeRef.current) return null;
 
-      // In remoteBackend, headless, or mock/test environments without get_startup_state,
-      // gracefully transition to ready so App mounts and wait_until_ready handles it.
-      if (isCommandNotFoundError(err) || isRemoteBackendEnabled()) {
-        const fallback: StartupState = { phase: "ready", error: null };
-        setStartupState(fallback);
-        return fallback;
-      }
-
-      // Real network or backend error
+      // Treat failure as actionable error; do not blanket fallback to ready
       const errorMsg = err instanceof Error ? err.message : String(err);
       const errorState: StartupState = { phase: "error", error: errorMsg };
       setStartupState(errorState);
+      setLastError(errorMsg);
       return errorState;
     } finally {
       inFlightRef.current = false;
@@ -125,15 +142,13 @@ export function StartupShell({
         // Adaptive polling frequency based on resulting phase:
         // - 'loading': 200ms (fast updates while project loads)
         // - 'hub': 1000ms (idle updates)
-        // - 'error': 2000ms (slow retry)
+        // - 'error': stop automatic polling so errors do not auto-disappear
         // - 'ready': stops polling
         const nextPhase = result?.phase ?? currentPhaseRef.current;
         if (nextPhase === "loading") {
           scheduleNext(200);
         } else if (nextPhase === "hub") {
           scheduleNext(1000);
-        } else if (nextPhase === "error") {
-          scheduleNext(2000);
         }
       }, delayMs);
     },
@@ -152,12 +167,16 @@ export function StartupShell({
     }
 
     void refreshRecents();
+    void refreshTemplates();
 
     void (async () => {
       const initial = await pollOnce();
       if (activeRef.current && initial?.phase !== "ready") {
-        const delay = initial?.phase === "loading" ? 200 : 1000;
-        scheduleNext(delay);
+        if (initial?.phase === "loading") {
+          scheduleNext(200);
+        } else if (initial?.phase === "hub") {
+          scheduleNext(1000);
+        }
       }
     })();
 
@@ -165,7 +184,7 @@ export function StartupShell({
       activeRef.current = false;
       clearTimer();
     };
-  }, [clearTimer, disablePolling, pollOnce, refreshRecents, scheduleNext]);
+  }, [clearTimer, disablePolling, pollOnce, refreshRecents, refreshTemplates, scheduleNext]);
 
   // Action: Choose project
   const handleChooseProject = useCallback(
@@ -174,24 +193,64 @@ export function StartupShell({
       setPendingChoice(choice);
       clearTimer();
 
-      // Immediately show loading phase
-      setStartupState({ phase: "loading", error: null });
-
       try {
         await invoke("choose_startup_project", {
           kind: choice.kind,
           path: choice.path,
         });
 
-        // Trigger immediate poll after choosing project
+        // Query real backend state immediately
         const immediate = await pollOnce();
-        if (activeRef.current && immediate?.phase !== "ready") {
-          scheduleNext(200);
+        if (activeRef.current) {
+          if (immediate?.phase === "loading") {
+            scheduleNext(200);
+          } else if (immediate?.phase === "hub") {
+            // User cancelled native picker; returned to hub cleanly
+            setPendingChoice(null);
+            scheduleNext(1000);
+          }
         }
       } catch (err) {
         if (!activeRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
         setStartupState({ phase: "error", error: msg });
+        setLastError(msg);
+      } finally {
+        if (activeRef.current) {
+          setBusy(false);
+        }
+      }
+    },
+    [clearTimer, pollOnce, scheduleNext],
+  );
+
+  // Action: Create startup project from template or playable sample
+  const handleCreateFromTemplate = useCallback(
+    async (templateId: string, path?: string) => {
+      setBusy(true);
+      clearTimer();
+
+      try {
+        await invoke("create_startup_from_template", {
+          templateId,
+          template_id: templateId,
+          path,
+        });
+
+        const immediate = await pollOnce();
+        if (activeRef.current) {
+          if (immediate?.phase === "loading") {
+            scheduleNext(200);
+          } else if (immediate?.phase === "hub") {
+            // Native picker cancelled
+            scheduleNext(1000);
+          }
+        }
+      } catch (err) {
+        if (!activeRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setStartupState({ phase: "error", error: msg });
+        setLastError(msg);
       } finally {
         if (activeRef.current) {
           setBusy(false);
@@ -216,27 +275,37 @@ export function StartupShell({
     [refreshRecents],
   );
 
-  // Action: Retry from error
-  const handleRetry = useCallback(() => {
+  // Action: Retry from error - properly rearms polling
+  const handleRetry = useCallback(async () => {
+    clearTimer();
+    setLastError(null);
     setStartupState({ phase: "hub", error: null });
-    void pollOnce();
+    const res = await pollOnce();
     void refreshRecents();
-  }, [pollOnce, refreshRecents]);
+    void refreshTemplates();
+    if (activeRef.current) {
+      const nextPhase = res?.phase ?? "hub";
+      if (nextPhase === "loading") {
+        scheduleNext(200);
+      } else if (nextPhase === "hub") {
+        scheduleNext(1000);
+      }
+    }
+  }, [clearTimer, pollOnce, refreshRecents, refreshTemplates, scheduleNext]);
 
-  // Action: Cancel loading and return to hub
-  const handleCancelLoading = useCallback(() => {
-    setBusy(false);
-    setPendingChoice(null);
+  // Action: Return to hub from error view while preserving last error inline
+  const handleReturnToHub = useCallback(() => {
+    clearTimer();
     setStartupState({ phase: "hub", error: null });
     scheduleNext(1000);
-  }, [scheduleNext]);
+  }, [clearTimer, scheduleNext]);
 
   // 1. Ready phase -> Mount the full existing DAW App!
   if (startupState.phase === "ready") {
     return <App />;
   }
 
-  // 2. Loading phase -> Elegant loading screen
+  // 2. Loading phase -> Elegant loading screen without fake cancel
   if (startupState.phase === "loading") {
     const loadingMessage =
       pendingChoice?.kind === "new"
@@ -254,19 +323,12 @@ export function StartupShell({
           </div>
           <h2>{loadingMessage}</h2>
           <p className="startup-loading-hint">{t("hub.loadingEngine")}</p>
-          <button
-            type="button"
-            className="startup-hub-btn startup-loading-cancel"
-            onClick={handleCancelLoading}
-          >
-            <span>{t("hub.cancel")}</span>
-          </button>
         </div>
       </div>
     );
   }
 
-  // 3. Error phase -> Actionable error screen
+  // 3. Error phase -> Actionable error screen with Retry and Return to Hub
   if (startupState.phase === "error") {
     return (
       <div className="startup-hub-layout startup-error-view" data-testid="startup-error">
@@ -282,7 +344,7 @@ export function StartupShell({
             <button
               type="button"
               className="startup-hub-btn startup-hub-btn-primary"
-              onClick={handleRetry}
+              onClick={() => void handleRetry()}
             >
               <Icon name="refresh" size={16} />
               <span>{t("hub.retry")}</span>
@@ -290,7 +352,7 @@ export function StartupShell({
             <button
               type="button"
               className="startup-hub-btn"
-              onClick={() => setStartupState({ phase: "hub", error: null })}
+              onClick={handleReturnToHub}
             >
               <span>{t("hub.backToHub")}</span>
             </button>
@@ -304,11 +366,16 @@ export function StartupShell({
   return (
     <StartupHub
       startupState={startupState}
+      lastError={lastError}
       recentProjects={recentProjects}
+      templates={templates}
       onChooseProject={handleChooseProject}
+      onCreateFromTemplate={handleCreateFromTemplate}
       onRemoveRecent={handleRemoveRecent}
       onRefreshRecents={refreshRecents}
-      onRetry={handleRetry}
+      onRefreshTemplates={refreshTemplates}
+      onRetry={() => void handleRetry()}
+      onClearError={() => setLastError(null)}
       busy={busy}
     />
   );

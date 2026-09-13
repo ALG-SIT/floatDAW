@@ -30,6 +30,7 @@ import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
+import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { resolveLanguage, useI18n } from "./i18n";
 
 export interface ChatMessage {
@@ -1621,6 +1622,8 @@ export default function App() {
   );
 
   const [isSaving, setIsSaving] = useState(false);
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
     if (saveGateRef.current) return;
@@ -2514,6 +2517,7 @@ export default function App() {
     { label: "Add MIDI track", icon: "instrument" as const, action: () => void addMidiTrack() },
     ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
     { label: "Save project", icon: "save" as const, action: () => void saveProject() },
+    { label: t("app.saveAsTemplate"), icon: "template" as const, action: () => setShowSaveTemplate(true) },
     { label: "Ask Partner about selection", icon: "partner" as const, action: () => revealContextPanel("partner") },
     { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
   ];
@@ -2803,6 +2807,14 @@ export default function App() {
               className="save-project-button" aria-busy={isSaving}
             >
               {t("app.save")}
+            </button>
+            <button
+              disabled={ui.busy || isSaving}
+              onClick={() => setShowSaveTemplate(true)}
+              className="save-template-button"
+              title={t("app.saveAsTemplate")}
+            >
+              {t("app.saveAsTemplate")}
             </button>
             <button
               className="settings-button"
@@ -4101,6 +4113,14 @@ export default function App() {
         {ui.project.load_notice && (
           <div className="notice">{ui.project.load_notice}</div>
         )}
+        {templateNotice && (
+          <div className="notice" role="status">
+            <span>{templateNotice}</span>
+            <button onClick={() => setTemplateNotice(null)} aria-label={t("error.dismiss")}>
+              <Icon name="close" />
+            </button>
+          </div>
+        )}
         {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
@@ -4351,6 +4371,15 @@ export default function App() {
             });
           }}
           onClose={() => setShowSettings(false)}
+        />
+      )}
+      {showSaveTemplate && (
+        <SaveTemplateModal
+          onClose={() => setShowSaveTemplate(false)}
+          onSaved={(entry) => {
+            setTemplateNotice(`${t("template.saved")}: ${entry.name}`);
+            setTimeout(() => setTemplateNotice(null), 5000);
+          }}
         />
       )}
       {showShortcutsHelp && (

@@ -832,3 +832,13 @@ export interface SampleProjectItem {
   available?: boolean;
 }
 
+export interface ProjectTemplateEntry {
+  id: string;
+  name: string;
+  description: string;
+  factory_key: string | null;
+  kind: "template" | "sample";
+  user_created: boolean;
+  required_plugins: string[];
+}
+

@@ -329,4 +329,228 @@ describe("StartupHub", () => {
     });
     expect(onChoose).toHaveBeenCalledWith({ kind: "open" });
   });
+
+  it("uses ordinary navigation buttons with aria-current without role=tablist", async () => {
+    await renderHub({ initialTab: "home" });
+
+    const nav = container.querySelector(".startup-hub-nav");
+    expect(nav?.getAttribute("role")).toBeNull();
+
+    const homeBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
+    ).find((b) => b.textContent?.includes("Home"));
+    const recentBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
+    ).find((b) => b.textContent?.includes("Recent"));
+
+    expect(homeBtn?.getAttribute("role")).toBeNull();
+    expect(homeBtn?.getAttribute("aria-current")).toBe("page");
+    expect(recentBtn?.getAttribute("aria-current")).toBeNull();
+
+    await act(async () => {
+      recentBtn?.click();
+    });
+
+    expect(homeBtn?.getAttribute("aria-current")).toBeNull();
+    expect(recentBtn?.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("surfaces visible retryable error when get_app_settings fails", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_app_settings") {
+        throw new Error("Disk read error: settings.json corrupted");
+      }
+      return [];
+    });
+
+    await renderHub();
+
+    const settingsBtn = container.querySelector<HTMLButtonElement>(
+      ".startup-hub-settings-btn",
+    );
+    expect(settingsBtn).not.toBeNull();
+
+    await act(async () => {
+      settingsBtn?.click();
+    });
+
+    // Should NOT be invisible! Surfaces retryable visible error dialog
+    const errorDialog = container.querySelector('[data-testid="settings-load-error"]');
+    expect(errorDialog).not.toBeNull();
+    expect(errorDialog?.textContent).toContain("Disk read error: settings.json corrupted");
+    expect(container.textContent).toContain("Retry loading");
+  });
+
+  it("distinguishes saved pending audio notice from applied when projectless", async () => {
+    let savedPayload: unknown = null;
+    mockInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_app_settings") {
+        return {
+          general: { language: "en", terminology_mode: "friendly" },
+          audio: {
+            output_device: null,
+            sample_rate: 44100,
+            buffer_size: 256,
+            default_input_device: null,
+            metronome_volume: 0.8,
+          },
+          library: { loop_folders: [] },
+          ai: null,
+        };
+      }
+      if (cmd === "set_app_settings") {
+        savedPayload = args;
+        return null;
+      }
+      return [];
+    });
+
+    await renderHub();
+
+    // Open settings
+    const settingsBtn = container.querySelector<HTMLButtonElement>(
+      ".startup-hub-settings-btn",
+    );
+    await act(async () => {
+      settingsBtn?.click();
+    });
+
+    // Switch to Audio tab in SettingsModal
+    const audioTabBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".settings-tabs button"),
+    ).find((b) => b.textContent?.includes("Audio"));
+    await act(async () => {
+      audioTabBtn?.click();
+    });
+
+    // Click Apply Audio button
+    const applyBtn = container.querySelector<HTMLButtonElement>(".btn-confirm");
+    expect(applyBtn).not.toBeNull();
+    await act(async () => {
+      applyBtn?.click();
+    });
+
+    expect(savedPayload).toEqual(
+      expect.objectContaining({
+        applyAudio: true,
+      }),
+    );
+    // Projectless notice must say saved pending, not applied
+    expect(container.textContent).toContain(
+      "Audio settings saved. They will be applied when a project is opened.",
+    );
+  });
+
+  it("displays translated factory templates and samples, and literal user templates", async () => {
+    const templates: any[] = [
+      {
+        id: "factory:beat",
+        name: "Beat production",
+        description: "A bass and lead instrument ready for MIDI.",
+        factory_key: "beat",
+        kind: "template",
+        user_created: false,
+        required_plugins: ["builtin:float.synth"],
+      },
+      {
+        id: "user:custom1",
+        name: "My Synthwave Template",
+        description: "Custom template with multiple tracks.",
+        factory_key: null,
+        kind: "template",
+        user_created: true,
+        required_plugins: [],
+      },
+      {
+        id: "factory:pulse",
+        name: "Pulse study",
+        description: "A short rhythmic bass and synth pattern.",
+        factory_key: "pulse",
+        kind: "sample",
+        user_created: false,
+        required_plugins: ["builtin:float.synth"],
+      },
+    ];
+
+    // In Japanese
+    await renderHub({ templates, initialTab: "templates" }, "ja");
+
+    // Factory template translated: "ビート制作"
+    expect(container.textContent).toContain("ビート制作");
+    // User template literal: "My Synthwave Template" and "カスタム" badge
+    expect(container.textContent).toContain("My Synthwave Template");
+    expect(container.textContent).toContain("カスタム");
+
+    // In Samples tab in Japanese
+    const sampleNavBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".startup-hub-nav-item"),
+    ).find((b) => b.textContent?.includes("サンプル"));
+    await act(async () => {
+      sampleNavBtn?.click();
+    });
+
+    // Factory sample translated: "パルススタディ"
+    expect(container.textContent).toContain("パルススタディ");
+  });
+
+  it("calls onCreateFromTemplate instead of choose_startup_project for templates", async () => {
+    const onCreateFromTemplate = vi.fn();
+    const onChoose = vi.fn();
+    const templates: any[] = [
+      {
+        id: "factory:mixing",
+        name: "Mixing",
+        description: "Four audio tracks with built-in EQ.",
+        factory_key: "mixing",
+        kind: "template",
+        user_created: false,
+        required_plugins: ["builtin:float.eq"],
+      },
+    ];
+
+    await renderHub({
+      templates,
+      onCreateFromTemplate,
+      onChooseProject: onChoose,
+      initialTab: "templates",
+    });
+
+    const createBtn = container.querySelector<HTMLButtonElement>(
+      ".startup-hub-item-card .startup-hub-btn",
+    );
+    expect(createBtn).not.toBeNull();
+    await act(async () => {
+      createBtn?.click();
+    });
+
+    expect(onCreateFromTemplate).toHaveBeenCalledWith("factory:mixing");
+    expect(onChoose).not.toHaveBeenCalled();
+  });
+
+  it("displays inline last error banner and allows dismissing or retrying", async () => {
+    const onRetry = vi.fn();
+    const onClearError = vi.fn();
+
+    await renderHub({
+      lastError: "Failed to open project: file not found",
+      onRetry,
+      onClearError,
+    });
+
+    const banner = container.querySelector('[data-testid="startup-hub-error-banner"]');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain("Failed to open project: file not found");
+
+    const retryBtn = banner?.querySelector<HTMLButtonElement>(".startup-hub-btn-secondary");
+    await act(async () => {
+      retryBtn?.click();
+    });
+    expect(onRetry).toHaveBeenCalled();
+
+    const closeBtn = banner?.querySelector<HTMLButtonElement>(".startup-hub-search-clear");
+    await act(async () => {
+      closeBtn?.click();
+    });
+    expect(onClearError).toHaveBeenCalled();
+  });
 });

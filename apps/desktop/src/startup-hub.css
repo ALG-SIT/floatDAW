@@ -105,10 +105,17 @@
   transform: scale(0.97);
 }
 
-.startup-hub-nav-item.active {
+.startup-hub-nav-item.active,
+.startup-hub-nav-item[aria-current="page"] {
   background-color: var(--surface-3);
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.startup-hub-tag-user {
+  background-color: rgba(59, 130, 246, 0.15);
+  color: #60a5fa;
+  border-color: rgba(59, 130, 246, 0.3);
 }
 
 .startup-hub-nav-item:focus-visible {

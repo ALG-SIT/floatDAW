@@ -6,6 +6,7 @@ import type {
   AppSettings,
   InputDeviceInfo,
   OutputDeviceView,
+  ProjectTemplateEntry,
   RecentProject,
   SampleProjectItem,
   StartupProjectChoice,
@@ -18,14 +19,18 @@ export type StartupHubTab = "home" | "recent" | "templates" | "samples";
 
 export interface StartupHubProps {
   startupState?: StartupState;
+  lastError?: string | null;
   recentProjects?: RecentProject[];
+  templates?: (ProjectTemplateEntry | TemplateItem)[];
+  samples?: SampleProjectItem[];
   onChooseProject: (choice: StartupProjectChoice) => Promise<void> | void;
+  onCreateFromTemplate?: (templateId: string, path?: string) => Promise<void> | void;
   onRemoveRecent?: (path: string) => Promise<void> | void;
   onRefreshRecents?: () => Promise<void> | void;
+  onRefreshTemplates?: () => Promise<void> | void;
   onRetry?: () => void;
+  onClearError?: () => void;
   busy?: boolean;
-  templates?: TemplateItem[];
-  samples?: SampleProjectItem[];
   initialTab?: StartupHubTab;
 }
 
@@ -70,16 +75,44 @@ export function formatRelativeTime(unix: number, locale: string): string {
   }
 }
 
+function getTemplateDisplayName(
+  item: ProjectTemplateEntry | TemplateItem | SampleProjectItem,
+  t: (key: any, vars?: Record<string, string | number>) => string,
+): string {
+  if ("factory_key" in item && item.factory_key) {
+    const key = `factory.${item.factory_key}.name`;
+    const val = t(key);
+    if (val && val !== key) return val;
+  }
+  return item.name;
+}
+
+function getTemplateDisplayDesc(
+  item: ProjectTemplateEntry | TemplateItem | SampleProjectItem,
+  t: (key: any, vars?: Record<string, string | number>) => string,
+): string {
+  if ("factory_key" in item && item.factory_key) {
+    const key = `factory.${item.factory_key}.desc`;
+    const val = t(key);
+    if (val && val !== key) return val;
+  }
+  return item.description;
+}
+
 export function StartupHub({
   startupState,
+  lastError,
   recentProjects = [],
-  onChooseProject,
-  onRemoveRecent,
-  onRefreshRecents,
-  onRetry,
-  busy = false,
   templates = [],
   samples = [],
+  onChooseProject,
+  onCreateFromTemplate,
+  onRemoveRecent,
+  onRefreshRecents,
+  onRefreshTemplates,
+  onRetry,
+  onClearError,
+  busy = false,
   initialTab = "home",
 }: StartupHubProps) {
   const { t, language, setLanguage } = useI18n();
@@ -96,43 +129,69 @@ export function StartupHub({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const prevSettingsRef = useRef<AppSettings | null>(null);
 
+  // Surface retryable visible error when reading settings fails
   const openSettings = useCallback(async () => {
+    setShowSettings(true);
     setSettingsError(null);
     setSettingsNotice(null);
+    setSettingsBusy(true);
+
     try {
-      const [loaded, outputs, inputs] = await Promise.all([
-        invoke<AppSettings>("get_app_settings").catch(() => null),
+      const loaded = await invoke<AppSettings>("get_app_settings");
+      setAppSettings(loaded);
+
+      // Best-effort device listing
+      const [outputs, inputs] = await Promise.all([
         invoke<OutputDeviceView[]>("output_devices").catch(() => []),
         invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []),
       ]);
-      if (loaded) setAppSettings(loaded);
       setOutputDevices(outputs);
       setInputDevices(inputs);
     } catch (err) {
-      setSettingsError(String(err));
+      setSettingsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSettingsBusy(false);
     }
-    setShowSettings(true);
   }, []);
 
+  // Serialize settings saves, rollback on failure, distinguish saved pending audio
   const persistSettings = useCallback(
-    async (next: AppSettings, applyAudio: boolean) => {
+    (next: AppSettings, applyAudio: boolean) => {
+      const prev = appSettings;
+      prevSettingsRef.current = prev;
       setAppSettings(next);
       setSettingsBusy(true);
       setSettingsError(null);
       setSettingsNotice(null);
-      try {
-        await invoke("set_app_settings", { settings: next, applyAudio });
-        if (applyAudio) {
-          setSettingsNotice(t("settings.applied"));
+
+      saveQueueRef.current = saveQueueRef.current.then(async () => {
+        try {
+          await invoke("set_app_settings", { settings: next, applyAudio });
+          if (applyAudio) {
+            // Projectless state: audio settings are saved to disk and will be applied upon project open
+            setSettingsNotice(t("settings.savedPending"));
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSettingsError(t("settings.applyFailed", { message: msg }));
+          // Rollback to previous valid state
+          if (prev) {
+            setAppSettings(prev);
+          } else {
+            void invoke<AppSettings>("get_app_settings")
+              .then((reloaded) => setAppSettings(reloaded))
+              .catch(() => {});
+          }
+        } finally {
+          setSettingsBusy(false);
         }
-      } catch (err) {
-        setSettingsError(t("settings.applyFailed", { message: String(err) }));
-      } finally {
-        setSettingsBusy(false);
-      }
+      });
+      return saveQueueRef.current;
     },
-    [t],
+    [appSettings, t],
   );
 
   // Keyboard shortcuts (Cmd+N, Cmd+O, Cmd+,, Escape)
@@ -179,13 +238,33 @@ export function StartupHub({
     [recentProjects],
   );
 
+  // Split real API template entries into templates and samples
+  const templateList = useMemo(() => {
+    return templates.filter((item) => {
+      if ("kind" in item && item.kind) {
+        return item.kind === "template";
+      }
+      return true; // legacy TemplateItem
+    });
+  }, [templates]);
+
+  const sampleList = useMemo(() => {
+    const fromTemplates = templates.filter(
+      (item) => "kind" in item && item.kind === "sample",
+    );
+    return [...fromTemplates, ...samples];
+  }, [templates, samples]);
+
+  const displayError =
+    (startupState?.phase === "error" ? startupState.error : null) || lastError;
+
   return (
     <div
       ref={containerRef}
       className="startup-hub-layout"
       data-testid="startup-hub"
     >
-      {/* Sidebar navigation */}
+      {/* Sidebar navigation using accessible ordinary navigation buttons */}
       <aside className="startup-hub-sidebar" aria-label="Startup Navigation">
         <div className="startup-hub-brand">
           <div className="startup-hub-logo-mark" aria-hidden="true">
@@ -197,11 +276,10 @@ export function StartupHub({
           </div>
         </div>
 
-        <nav className="startup-hub-nav" role="tablist">
+        <nav className="startup-hub-nav" aria-label="Startup Sections">
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === "home"}
+            aria-current={activeTab === "home" ? "page" : undefined}
             className={`startup-hub-nav-item ${activeTab === "home" ? "active" : ""}`}
             onClick={() => setActiveTab("home")}
           >
@@ -211,8 +289,7 @@ export function StartupHub({
 
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === "recent"}
+            aria-current={activeTab === "recent" ? "page" : undefined}
             className={`startup-hub-nav-item ${activeTab === "recent" ? "active" : ""}`}
             onClick={() => setActiveTab("recent")}
           >
@@ -227,8 +304,7 @@ export function StartupHub({
 
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === "templates"}
+            aria-current={activeTab === "templates" ? "page" : undefined}
             className={`startup-hub-nav-item ${activeTab === "templates" ? "active" : ""}`}
             onClick={() => setActiveTab("templates")}
           >
@@ -238,8 +314,7 @@ export function StartupHub({
 
           <button
             type="button"
-            role="tab"
-            aria-selected={activeTab === "samples"}
+            aria-current={activeTab === "samples" ? "page" : undefined}
             className={`startup-hub-nav-item ${activeTab === "samples" ? "active" : ""}`}
             onClick={() => setActiveTab("samples")}
           >
@@ -266,14 +341,18 @@ export function StartupHub({
       </aside>
 
       {/* Main Content Area */}
-      <main className="startup-hub-content" role="tabpanel">
-        {/* Hub Error Banner if startupState indicates an error */}
-        {startupState?.phase === "error" && (
-          <div className="startup-hub-error-banner" role="alert">
+      <main className="startup-hub-content">
+        {/* Inline Error Banner - does not auto disappear; user can retry or start another project */}
+        {displayError && (
+          <div
+            className="startup-hub-error-banner"
+            role="alert"
+            data-testid="startup-hub-error-banner"
+          >
             <Icon name="alert" size={20} />
             <div className="startup-hub-error-message">
               <strong>{t("hub.startupError")}</strong>
-              <span>{startupState.error || "An unexpected error occurred."}</span>
+              <span>{displayError}</span>
             </div>
             {onRetry && (
               <button
@@ -283,6 +362,16 @@ export function StartupHub({
               >
                 <Icon name="refresh" size={14} />
                 <span>{t("hub.retry")}</span>
+              </button>
+            )}
+            {onClearError && (
+              <button
+                type="button"
+                className="startup-hub-search-clear"
+                onClick={onClearError}
+                aria-label={t("hub.closeError")}
+              >
+                <Icon name="close" size={14} />
               </button>
             )}
           </div>
@@ -537,7 +626,7 @@ export function StartupHub({
               <p className="startup-hub-lead">{t("hub.templatesDesc")}</p>
             </header>
 
-            {templates.length === 0 ? (
+            {templateList.length === 0 ? (
               <div className="startup-hub-empty-state">
                 <Icon name="template" size={48} />
                 <h2>{t("hub.templatesEmptyTitle")}</h2>
@@ -565,30 +654,57 @@ export function StartupHub({
               </div>
             ) : (
               <div className="startup-hub-card-grid">
-                {templates.map((tmpl) => (
-                  <div key={tmpl.id} className="startup-hub-item-card">
-                    <div className="startup-hub-item-header">
-                      <strong>{tmpl.name}</strong>
-                      {tmpl.badge && (
-                        <span className="startup-hub-tag">{tmpl.badge}</span>
-                      )}
+                {templateList.map((tmpl) => {
+                  const displayName = getTemplateDisplayName(tmpl, t);
+                  const displayDesc = getTemplateDisplayDesc(tmpl, t);
+                  const isUser = "user_created" in tmpl && tmpl.user_created;
+                  const pluginsCount =
+                    "required_plugins" in tmpl ? tmpl.required_plugins.length : 0;
+                  const legacyBadge = "badge" in tmpl ? tmpl.badge : undefined;
+                  const legacyBpm = "bpm" in tmpl ? tmpl.bpm : undefined;
+                  const legacyTracks = "tracks" in tmpl ? tmpl.tracks : undefined;
+
+                  return (
+                    <div key={tmpl.id} className="startup-hub-item-card">
+                      <div className="startup-hub-item-header">
+                        <strong>{displayName}</strong>
+                        {isUser && (
+                          <span className="startup-hub-tag startup-hub-tag-user">
+                            {t("template.userBadge")}
+                          </span>
+                        )}
+                        {legacyBadge && (
+                          <span className="startup-hub-tag">{legacyBadge}</span>
+                        )}
+                      </div>
+                      <p>{displayDesc}</p>
+                      <div className="startup-hub-item-meta">
+                        {pluginsCount > 0 && (
+                          <span>
+                            {t("template.pluginsRequired", { count: pluginsCount })}
+                          </span>
+                        )}
+                        {legacyBpm && <span>{legacyBpm} BPM</span>}
+                        {legacyTracks && <span>{legacyTracks} tracks</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className="startup-hub-btn startup-hub-btn-primary"
+                        disabled={busy}
+                        onClick={() => {
+                          if (onCreateFromTemplate) {
+                            void onCreateFromTemplate(tmpl.id);
+                          } else {
+                            void onChooseProject({ kind: "new" });
+                          }
+                        }}
+                      >
+                        <Icon name="plus" size={14} />
+                        <span>{t("template.createProject")}</span>
+                      </button>
                     </div>
-                    <p>{tmpl.description}</p>
-                    <div className="startup-hub-item-meta">
-                      {tmpl.bpm && <span>{tmpl.bpm} BPM</span>}
-                      {tmpl.tracks && <span>{tmpl.tracks} tracks</span>}
-                    </div>
-                    <button
-                      type="button"
-                      className="startup-hub-btn startup-hub-btn-primary"
-                      disabled={busy}
-                      onClick={() => onChooseProject({ kind: "new" })}
-                    >
-                      <Icon name="plus" size={14} />
-                      <span>{t("hub.newProject")}</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -602,7 +718,7 @@ export function StartupHub({
               <p className="startup-hub-lead">{t("hub.samplesDesc")}</p>
             </header>
 
-            {samples.length === 0 ? (
+            {sampleList.length === 0 ? (
               <div className="startup-hub-empty-state">
                 <Icon name="sample" size={48} />
                 <h2>{t("hub.samplesEmptyTitle")}</h2>
@@ -630,42 +746,68 @@ export function StartupHub({
               </div>
             ) : (
               <div className="startup-hub-card-grid">
-                {samples.map((sample) => (
-                  <div key={sample.id} className="startup-hub-item-card">
-                    <div className="startup-hub-item-header">
-                      <strong>{sample.name}</strong>
-                      {sample.genre && (
-                        <span className="startup-hub-tag">{sample.genre}</span>
+                {sampleList.map((sample) => {
+                  const displayName = getTemplateDisplayName(sample, t);
+                  const displayDesc = getTemplateDisplayDesc(sample, t);
+                  const isUser = "user_created" in sample && sample.user_created;
+                  const pluginsCount =
+                    "required_plugins" in sample ? sample.required_plugins.length : 0;
+                  const author = "author" in sample ? sample.author : undefined;
+                  const genre = "genre" in sample ? sample.genre : undefined;
+                  const isAvailable = "available" in sample ? sample.available : true;
+                  const path = "path" in sample ? sample.path : undefined;
+
+                  return (
+                    <div key={sample.id} className="startup-hub-item-card">
+                      <div className="startup-hub-item-header">
+                        <strong>{displayName}</strong>
+                        {isUser && (
+                          <span className="startup-hub-tag startup-hub-tag-user">
+                            {t("template.userBadge")}
+                          </span>
+                        )}
+                        {genre && <span className="startup-hub-tag">{genre}</span>}
+                      </div>
+                      {author && (
+                        <span className="startup-hub-item-author">
+                          by {author}
+                        </span>
                       )}
+                      <p>{displayDesc}</p>
+                      {pluginsCount > 0 && (
+                        <div className="startup-hub-item-meta">
+                          <span>
+                            {t("template.pluginsRequired", { count: pluginsCount })}
+                          </span>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="startup-hub-btn startup-hub-btn-primary"
+                        disabled={busy || isAvailable === false}
+                        onClick={() => {
+                          if (onCreateFromTemplate) {
+                            void onCreateFromTemplate(sample.id);
+                          } else if (path) {
+                            void onChooseProject({ kind: "open", path });
+                          } else {
+                            void onChooseProject({ kind: "open" });
+                          }
+                        }}
+                      >
+                        <Icon name="play" size={14} />
+                        <span>{t("template.openSample")}</span>
+                      </button>
                     </div>
-                    {sample.author && (
-                      <span className="startup-hub-item-author">
-                        by {sample.author}
-                      </span>
-                    )}
-                    <p>{sample.description}</p>
-                    <button
-                      type="button"
-                      className="startup-hub-btn startup-hub-btn-primary"
-                      disabled={busy || !sample.available}
-                      onClick={() => {
-                        if (sample.path) {
-                          void onChooseProject({ kind: "open", path: sample.path });
-                        }
-                      }}
-                    >
-                      <Icon name="play" size={14} />
-                      <span>{t("hub.openProject")}</span>
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         )}
       </main>
 
-      {/* SettingsModal Integration */}
+      {/* Settings Dialog when loaded */}
       {showSettings && appSettings && (
         <SettingsModal
           settings={appSettings}
@@ -704,6 +846,61 @@ export function StartupHub({
           }}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {/* Visible Retryable Settings Error Dialog when read settings fails */}
+      {showSettings && !appSettings && (
+        <div
+          className="settings-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-error-dialog-title"
+        >
+          <div className="settings-dialog">
+            <div className="settings-header">
+              <h2 id="settings-error-dialog-title">{t("settings.title")}</h2>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setShowSettings(false)}
+                aria-label={t("settings.close")}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="settings-section">
+              <div
+                className="settings-error-banner"
+                role="alert"
+                data-testid="settings-load-error"
+              >
+                <Icon name="alert" size={20} />
+                <span>
+                  {settingsError ||
+                    t("settings.loadFailed", { message: "Unknown error" })}
+                </span>
+              </div>
+              <div className="export-actions">
+                <button
+                  type="button"
+                  className="btn-confirm"
+                  disabled={settingsBusy}
+                  onClick={() => void openSettings()}
+                >
+                  <Icon name="refresh" size={14} />
+                  <span>{t("settings.retry")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="startup-hub-btn"
+                  onClick={() => setShowSettings(false)}
+                >
+                  <span>{t("settings.close")}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
