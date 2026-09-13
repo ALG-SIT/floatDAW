@@ -325,9 +325,10 @@ pub async fn query_state(
 pub async fn get_plugin_bus_layouts(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::PluginBusLayoutView>, String> {
-    state
-        .facade
-        .query_plugin_bus_layouts()
+    let facade = state.facade.clone();
+    tauri::async_runtime::spawn_blocking(move || facade.query_plugin_bus_layouts())
+        .await
+        .map_err(|_| "plugin bus layout query worker failed".to_owned())?
         .map_err(error_string)
 }
 

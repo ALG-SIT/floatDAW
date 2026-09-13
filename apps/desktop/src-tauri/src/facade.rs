@@ -174,6 +174,137 @@ pub struct PluginBusLayoutView {
     pub latency_samples: u32,
 }
 
+fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
+    let identifier = plugin_id.id.as_str();
+    if plugin_id.backend == float_core::PluginBackendKind::BuiltIn {
+        return identifier
+            .strip_prefix("builtin:")
+            .unwrap_or(identifier)
+            .rsplit(':')
+            .next()
+            .unwrap_or(identifier)
+            .to_owned();
+    }
+    // Native identifiers may contain an absolute bundle path. Keep only its final
+    // file stem; if the provider uses an opaque identifier, expose the backend label.
+    if identifier.contains('/') || identifier.contains('\\') {
+        let normalized = identifier.replace('\\', "/");
+        if let Some(stem) = Path::new(&normalized)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            && !stem.is_empty()
+        {
+            return stem.to_owned();
+        }
+    }
+    match plugin_id.backend {
+        float_core::PluginBackendKind::Au => "Audio Unit".to_owned(),
+        float_core::PluginBackendKind::Vst3 => "VST3 plug-in".to_owned(),
+        float_core::PluginBackendKind::Clap => "CLAP plug-in".to_owned(),
+        float_core::PluginBackendKind::BuiltIn => unreachable!("handled above"),
+    }
+}
+
+fn plugin_bus_layout_views(
+    snapshot: &float_engine::PluginBusLayoutSnapshot,
+) -> Vec<PluginBusLayoutView> {
+    let mut layouts = Vec::new();
+    for track in snapshot.tracks() {
+        for effect in &track.effects {
+            let Some(descriptor) = snapshot.descriptors().get(&effect.instance_id) else {
+                // A missing live descriptor means the instance is unavailable or
+                // bypassed; exposing a guessed bus would misrepresent routing.
+                continue;
+            };
+            let endpoint = |bus: &float_engine::PluginBusInfo| PluginBusEndpointView {
+                index: bus.index,
+                name: bus.name.clone(),
+                channels: bus.channels,
+                active: bus.active,
+                main: bus.is_main,
+                sidechain: bus.is_sidechain,
+            };
+            layouts.push(PluginBusLayoutView {
+                instance_id: effect.instance_id,
+                track_id: track.track_id,
+                plugin_name: friendly_plugin_name(&effect.plugin_id),
+                inputs: descriptor.inputs.iter().map(endpoint).collect(),
+                outputs: descriptor.outputs.iter().map(endpoint).collect(),
+                latency_samples: descriptor.latency_samples,
+            });
+        }
+    }
+    layouts
+}
+
+#[cfg(test)]
+mod plugin_bus_layout_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn joins_nonempty_live_descriptor_without_exposing_provider_path() {
+        let instance_id = float_core::InstanceId::from_uuid(Uuid::new_v4());
+        let track_id = TrackId::from_uuid(Uuid::new_v4());
+        let snapshot = float_engine::PluginBusLayoutSnapshot::from_parts(
+            vec![float_engine::PluginBusTrackProjection {
+                track_id,
+                effects: vec![float_engine::PluginBusEffectProjection {
+                    instance_id,
+                    plugin_id: float_core::PluginId {
+                        backend: float_core::PluginBackendKind::Vst3,
+                        id: "/private/plug-ins/Example.vst3".to_owned(),
+                    },
+                }],
+            }],
+            float_core::ProjectRevision::new(12),
+            HashMap::from([(
+                instance_id,
+                float_engine::PluginBusDescriptor {
+                    inputs: vec![float_engine::PluginBusInfo {
+                        index: 0,
+                        channels: 2,
+                        name: "Main In".to_owned(),
+                        role: float_engine::PluginBusRole::Main,
+                        active: true,
+                        is_main: true,
+                        is_sidechain: false,
+                        supports_mono: true,
+                        supports_stereo: true,
+                    }],
+                    outputs: vec![float_engine::PluginBusInfo {
+                        index: 1,
+                        channels: 1,
+                        name: "Aux Out".to_owned(),
+                        role: float_engine::PluginBusRole::Auxiliary,
+                        active: true,
+                        is_main: false,
+                        is_sidechain: false,
+                        supports_mono: true,
+                        supports_stereo: false,
+                    }],
+                    latency_samples: 37,
+                },
+            )]),
+        );
+
+        let layouts = plugin_bus_layout_views(&snapshot);
+        assert_eq!(layouts.len(), 1);
+        let layout = &layouts[0];
+        assert_eq!(layout.instance_id, instance_id);
+        assert_eq!(layout.track_id, track_id);
+        assert_eq!(layout.plugin_name, "Example");
+        assert_eq!(layout.inputs[0].index, 0);
+        assert_eq!(layout.inputs[0].name, "Main In");
+        assert_eq!(layout.outputs[0].channels, 1);
+        assert!(!layout.outputs[0].main);
+        assert_eq!(layout.latency_samples, 37);
+        let encoded = serde_json::to_string(layout).unwrap();
+        assert!(!encoded.contains("/private/plug-ins"));
+        assert_eq!(plugin_bus_layout_views(&snapshot), layouts);
+    }
+}
+
 /// Master loudness and true-peak values calculated outside the RT callback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterMeterView {
@@ -632,33 +763,7 @@ impl DesktopFacade {
     /// revision cannot pair an older project chain with a newer graph descriptor.
     pub fn query_plugin_bus_layouts(&self) -> Result<Vec<PluginBusLayoutView>, DesktopError> {
         let snapshot = self.service.query_plugin_bus_layouts()?;
-        let mut layouts = Vec::new();
-        for track in snapshot.project().tracks() {
-            for effect in track.chain() {
-                let Some(descriptor) = snapshot.descriptors().get(&effect.id()) else {
-                    // A missing live descriptor means the instance is unavailable or
-                    // bypassed; exposing a guessed bus would misrepresent routing.
-                    continue;
-                };
-                let endpoint = |bus: &float_engine::PluginBusInfo| PluginBusEndpointView {
-                    index: bus.index,
-                    name: bus.name.clone(),
-                    channels: bus.channels,
-                    active: bus.active,
-                    main: bus.is_main,
-                    sidechain: bus.is_sidechain,
-                };
-                layouts.push(PluginBusLayoutView {
-                    instance_id: effect.id(),
-                    track_id: track.id(),
-                    plugin_name: effect.plugin_id().id.clone(),
-                    inputs: descriptor.inputs.iter().map(endpoint).collect(),
-                    outputs: descriptor.outputs.iter().map(endpoint).collect(),
-                    latency_samples: descriptor.latency_samples,
-                });
-            }
-        }
-        Ok(layouts)
+        Ok(plugin_bus_layout_views(&snapshot))
     }
 
     /// Captures the small immutable project projection needed by the transport event stream.

@@ -204,15 +204,33 @@ pub struct EngineSnapshot {
 /// live graph's negotiated plug-in bus descriptors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginBusLayoutSnapshot {
-    project: Project,
+    tracks: Vec<PluginBusTrackProjection>,
     revision: ProjectRevision,
     descriptors: std::collections::HashMap<InstanceId, crate::PluginBusDescriptor>,
 }
 
+/// Small Service-side projection of one project track for bus metadata joins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusTrackProjection {
+    /// Stable track identifier.
+    pub track_id: TrackId,
+    /// Ordered plug-in instances in this track's chain.
+    pub effects: Vec<PluginBusEffectProjection>,
+}
+
+/// Small Service-side projection of one persisted plug-in chain slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusEffectProjection {
+    /// Stable plug-in instance identifier.
+    pub instance_id: InstanceId,
+    /// Backend and provider identifier used for a friendly UI label.
+    pub plugin_id: float_core::PluginId,
+}
+
 impl PluginBusLayoutSnapshot {
-    /// Returns the committed project that owns the plug-in instances.
-    pub const fn project(&self) -> &Project {
-        &self.project
+    /// Returns the projected track chains that own the plug-in instances.
+    pub fn tracks(&self) -> &[PluginBusTrackProjection] {
+        &self.tracks
     }
 
     /// Returns the revision paired with the project and live descriptors.
@@ -225,6 +243,19 @@ impl PluginBusLayoutSnapshot {
         &self,
     ) -> &std::collections::HashMap<InstanceId, crate::PluginBusDescriptor> {
         &self.descriptors
+    }
+
+    /// Builds a layout snapshot from small project and live-graph projections.
+    pub fn from_parts(
+        tracks: Vec<PluginBusTrackProjection>,
+        revision: ProjectRevision,
+        descriptors: std::collections::HashMap<InstanceId, crate::PluginBusDescriptor>,
+    ) -> Self {
+        Self {
+            tracks,
+            revision,
+            descriptors,
+        }
     }
 }
 
@@ -458,8 +489,25 @@ impl EngineService {
 
     /// Captures the project chain and live graph bus metadata on the Service thread.
     pub fn plugin_bus_layout_snapshot(&self) -> PluginBusLayoutSnapshot {
+        let tracks = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .map(|track| PluginBusTrackProjection {
+                track_id: track.id(),
+                effects: track
+                    .chain()
+                    .iter()
+                    .map(|effect| PluginBusEffectProjection {
+                        instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
         PluginBusLayoutSnapshot {
-            project: self.bus.project().clone(),
+            tracks,
             revision: self.bus.revision(),
             descriptors: self.runtime.plugin_bus_descriptors(),
         }
