@@ -53,6 +53,18 @@ use runtime::AudioHost;
 
 pub use runtime::{AudioMode, ResidentHttpServer};
 
+/// Resolves the application settings directory, with an isolated test override.
+pub(crate) fn config_dir_for_app<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = std::env::var_os("FLOAT_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    app.path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())
+}
+
 /// Lifecycle phase of the project startup hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,7 +100,7 @@ pub enum StartupProjectKind {
 /// Shared startup selection state between the shell and worker.
 #[derive(Default)]
 pub struct LaunchDocument {
-    path: Mutex<Option<PathBuf>>,
+    path: Mutex<Option<SelectedProject>>,
     ready: Condvar,
     state: Mutex<StartupState>,
 }
@@ -130,6 +142,14 @@ impl LaunchDocument {
                     .to_owned(),
             );
         }
+        if matches!(kind, StartupProjectKind::Open) && !path.exists() {
+            return Err("the selected project does not exist".to_owned());
+        }
+        if self.state().phase != StartupPhase::Hub && self.state().phase != StartupPhase::Error {
+            return Err(
+                "startup project selection is not available in the current phase".to_owned(),
+            );
+        }
         let mut pending = self
             .path
             .lock()
@@ -137,7 +157,10 @@ impl LaunchDocument {
         if pending.is_some() {
             return Err("startup project selection is already pending".to_owned());
         }
-        *pending = Some(path);
+        *pending = Some(SelectedProject {
+            path,
+            force_new: matches!(kind, StartupProjectKind::New),
+        });
         drop(pending);
         self.set_state(StartupPhase::Loading, None);
         Ok(())
@@ -509,7 +532,10 @@ pub fn run() {
                     } else if let Ok(mut pending) = launch_document.path.lock()
                         && pending.is_none()
                     {
-                        *pending = Some(path);
+                        *pending = Some(SelectedProject {
+                            path,
+                            force_new: false,
+                        });
                         launch_document.ready.notify_all();
                     }
                 }
@@ -923,14 +949,32 @@ fn initialize_desktop_runtime(
             window.show()?;
             window.set_focus()?;
         }
+        loop {
+            let selected = select_project_dir(args, launch_document)?;
+            launch_document.set_state(StartupPhase::Loading, None);
+            match initialize_selected_runtime(app.clone(), args, launch_document, selected) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    launch_document.set_state(StartupPhase::Error, Some(error.to_string()))
+                }
+            }
+        }
     }
     let selected = select_project_dir(args, launch_document)?;
-    launch_document.set_state(StartupPhase::Loading, None);
+    initialize_selected_runtime(app, args, launch_document, selected)
+}
+
+fn initialize_selected_runtime(
+    app: tauri::AppHandle,
+    args: &LaunchArgs,
+    launch_document: &LaunchDocument,
+    selected: SelectedProject,
+) -> Result<(), Box<dyn std::error::Error>> {
     let options = BootOptions {
         project_dir: selected.path,
         force_new: selected.force_new,
         app_version: app.package_info().version.to_string(),
-        config_dir: app.path().app_config_dir()?,
+        config_dir: config_dir_for_app(&app).map_err(std::io::Error::other)?,
         audio: if args.no_audio {
             AudioMode::Null
         } else {
@@ -948,14 +992,7 @@ fn initialize_desktop_runtime(
             },
         )
     };
-    let booted = match booted {
-        Ok(booted) => booted,
-        Err(error) if args.project.is_none() => {
-            launch_document.set_state(StartupPhase::Error, Some(error.to_string()));
-            return initialize_desktop_runtime(app, args, launch_document);
-        }
-        Err(error) => return Err(error),
-    };
+    let booted = booted?;
     record_recent_project(&options.config_dir, &options.project_dir);
     let BootedRuntime {
         runtime,
@@ -1002,14 +1039,13 @@ fn initialize_desktop_runtime(
     }
     let _ = &drafts;
 
-    launch_document.set_state(StartupPhase::Ready, None);
-
     app.manage(Arc::clone(&runtime));
     let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
         std::sync::Arc::new(crate::ai_provider::RealAiProvider);
     app.manage(provider);
     app.manage(crate::ai_provider::AiRequestRegistry::new());
     app.manage(crate::secrets::AiSecretManager::new());
+    launch_document.set_state(StartupPhase::Ready, None);
     spawn_autosave_timer(facade.clone());
     spawn_event_pump(app.clone(), facade);
     if let Some(window) = app.get_webview_window("main") {
@@ -1129,11 +1165,7 @@ fn select_project_dir(
             .wait(pending)
             .map_err(|_| "startup selection lock poisoned")?;
     }
-    let path = pending.take().expect("startup path checked above");
-    Ok(SelectedProject {
-        path,
-        force_new: false,
-    })
+    Ok(pending.take().expect("startup selection checked above"))
 }
 
 fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
@@ -1236,16 +1268,29 @@ mod startup_tests {
         let document = LaunchDocument::default();
         document.set_state(StartupPhase::Hub, None);
         document
-            .choose(
-                PathBuf::from("/tmp/new.floatproj"),
-                StartupProjectKind::Open,
-            )
+            .choose(PathBuf::from("/tmp/new.floatproj"), StartupProjectKind::New)
             .unwrap();
         assert_eq!(document.state().phase, StartupPhase::Loading);
         assert!(
             document
                 .choose(
                     PathBuf::from("/tmp/other.floatproj"),
+                    StartupProjectKind::Open
+                )
+                .is_err()
+        );
+        document.path.lock().unwrap().take();
+        document.set_state(StartupPhase::Error, Some("load failed".to_owned()));
+        document
+            .choose(
+                PathBuf::from("/tmp/retry.floatproj"),
+                StartupProjectKind::New,
+            )
+            .unwrap();
+        assert!(
+            document
+                .choose(
+                    PathBuf::from("/tmp/third.floatproj"),
                     StartupProjectKind::Open
                 )
                 .is_err()
@@ -1261,5 +1306,14 @@ mod startup_tests {
         let result = document.choose(path.clone(), StartupProjectKind::New);
         let _ = std::fs::remove_file(path);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn open_project_rejects_missing_path() {
+        let document = LaunchDocument::default();
+        let path =
+            std::env::temp_dir().join(format!("float-missing-{}.floatproj", uuid::Uuid::new_v4()));
+        assert!(!path.exists());
+        assert!(document.choose(path, StartupProjectKind::Open).is_err());
     }
 }

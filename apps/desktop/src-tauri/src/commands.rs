@@ -103,7 +103,7 @@ pub async fn choose_startup_project(
 /// Lists projects remembered by the startup hub, including availability.
 #[tauri::command]
 pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
     Ok(settings
         .recent_projects
@@ -122,7 +122,7 @@ pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json
 /// Removes one path from the startup hub's recent-project list.
 #[tauri::command]
 pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let settings_path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&settings_path)?;
     settings
@@ -753,7 +753,7 @@ pub const fn event_name() -> &'static str {
 pub async fn get_app_settings(
     app: tauri::AppHandle,
 ) -> Result<crate::settings::AppSettings, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     crate::settings::load_settings(&path)
 }
@@ -761,11 +761,17 @@ pub async fn get_app_settings(
 #[tauri::command]
 pub async fn set_app_settings(
     app: tauri::AppHandle,
-    settings: crate::settings::AppSettings,
+    mut settings: crate::settings::AppSettings,
     apply_audio: bool,
 ) -> Result<(), String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
+
+    // Recent projects are owned by the startup lifecycle. Preserve them when an older UI
+    // settings snapshot is saved so opening a project cannot be lost by a stale write.
+    if let Ok(current) = crate::settings::load_settings(&path) {
+        settings.recent_projects = current.recent_projects;
+    }
 
     if !apply_audio {
         return crate::settings::save_settings(&path, &settings);
@@ -800,7 +806,7 @@ pub async fn set_app_settings(
 pub async fn list_loop_library(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
     Ok(crate::settings::index_loop_library(&settings))
 }
@@ -810,7 +816,7 @@ pub async fn add_loop_folder(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
     let selected = app.dialog().file().blocking_pick_folder();
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&path)?;
     if let Some(selected) = selected {
@@ -828,7 +834,7 @@ pub async fn remove_loop_folder(
     app: tauri::AppHandle,
     folder: String,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&path)?;
     settings
@@ -1235,7 +1241,7 @@ pub async fn chat_ai(
     scope_clip_id: Option<String>,
 ) -> Result<ChatAiResult, String> {
     if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let config_dir = crate::config_dir_for_app(&app)?;
         let settings_path = config_dir.join("settings.json");
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
@@ -1274,7 +1280,7 @@ pub async fn test_ai_provider(
     timeout_seconds: Option<u32>,
 ) -> Result<String, String> {
     if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let config_dir = crate::config_dir_for_app(&app)?;
         let settings_path = config_dir.join("settings.json");
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
