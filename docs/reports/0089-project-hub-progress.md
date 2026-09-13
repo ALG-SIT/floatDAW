@@ -61,3 +61,27 @@ failed the reload session lock. The harness now waits for process exit; the retr
 passed. A missing backend prefix was rejected by CommandBus as expected; the
 corrected VST3 invocation is shown above. Neither failed attempt is counted as a
 successful live validation.
+
+## Subsequent real-plugin and full-gate findings
+
+The same isolated host harness also passed AU Vital (instrument), AU Raum
+(effect), and VST3 Raum (effect), including available health after save/reload.
+
+| Artifact directory | Peak before save | RMS before save |
+| --- | ---: | ---: |
+| `tmp/0089/live-au-vital` | 0.3583130 | 0.1260157 |
+| `tmp/0089/live-au-raum` | 0.1862811 | 0.0527560 |
+| `tmp/0089/live-vst3-raum` | 0.1862811 | 0.0527560 |
+
+VST3 Vital is **not passed**: `tmp/0089/live-vst3-vital-bounded` saved its
+opaque state but reloaded with `plugin_state_load_failed`. Audible fallback output
+does not satisfy the harness because plugin health must remain available.
+
+`cargo test --workspace` failed two sandbox tests in
+`tmp/0089/workspace-tests-interim.log`: dynamic latency and latency clamping.
+The real SDK HostChecker reported controller parameter updates, component
+activation, and controller termination on the wrong thread. SDK thread ownership
+is being corrected; these tests have not been disabled or counted as successful.
+
+The existing `shared_cell_miri_smoke` gate passed under nightly Miri. This does not
+substitute for the still-pending multibus audio-path and full workspace gates.

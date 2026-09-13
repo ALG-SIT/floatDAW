@@ -34,7 +34,9 @@ def main():
     env = dict(os.environ, FLOAT_CONFIG_DIR=str(config), FLOAT_PLUGIN_HOST=str(binaries / 'float-plugin-host'))
     report = {'plugin_id': args.plugin_id, 'role': args.role, 'backend': 'NullBackend',
               'binary_sha256': hashlib.sha256((binaries / 'float-desktop').read_bytes()).hexdigest(),
-              'sample_rate': 48000, 'passed': False}
+              'sample_rate': 48000, 'passed': False,
+              'host_binary_sha256': hashlib.sha256((binaries / 'float-plugin-host').read_bytes()).hexdigest(),
+              'scanner_binary_sha256': hashlib.sha256((binaries / 'float-vst3-scanner').read_bytes()).hexdigest()}
     launched = False
 
     def call(method, params=None):
@@ -124,6 +126,8 @@ def main():
         report['after'] = render('after')
         report['passed'] = (report['health_after'][0]['status']=='available'
             and all(report[key]['finite'] and report[key]['peak']>0 and report[key]['rms']>0 for key in ('before','after')))
+        if not report['passed']:
+            report['error'] = 'plugin unavailable or silent/non-finite after save/reload'
     except Exception as error:
         report['error'] = str(error)
     finally:
