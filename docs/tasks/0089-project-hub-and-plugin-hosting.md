@@ -52,3 +52,5 @@ the other three models cover it meanwhile. See ADR-0089 for boundaries.
 - 2026-09-13: baseline d068ae4, clean main; initial read-only investigations complete.
   Implementation started on isolated startup-runtime, startup-hub and plugin-runtime
   worktrees. No completed feature or live-plugin validation is claimed yet.
+
+- 2026-09-13 停止時点: ユーザー指示により実装を中断。起動画面・設定・AU/VST3基盤は統合済み、マルチバス実グラフと最終実機/性能/CIは未完。[再開用引き継ぎ](../reports/0089-handoff-2026-09-13.md)を最新の状態とする。
