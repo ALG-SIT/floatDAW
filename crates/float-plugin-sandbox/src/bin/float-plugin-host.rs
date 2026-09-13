@@ -11,8 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
     #[cfg(feature = "vst3-child")]
-    if args.len() == 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
-        return float_plugin_sandbox::run_vst3_audio_child(&args[3], &args[5])
+    if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
+        // `--vst3-class` selects one Audio Module Class of a multi-class bundle.
+        let class_id = (args.len() == 8 && args[6] == "--vst3-class").then(|| args[7].as_str());
+        return float_plugin_sandbox::run_vst3_audio_child(&args[3], &args[5], class_id)
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
     #[cfg(feature = "au-child")]

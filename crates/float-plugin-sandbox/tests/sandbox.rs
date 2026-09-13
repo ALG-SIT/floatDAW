@@ -167,6 +167,116 @@ fn au_child_instantiates_and_renders_when_system_effect_exists() {
     assert!(output.iter().all(|sample| sample.is_finite()));
 }
 
+/// Renders blocks until the child has produced output for the last input.
+fn pump(chain: &SandboxGainChain, input: &[f32], output: &mut [f32], blocks: usize) {
+    for _ in 0..blocks {
+        let _ = chain.process_interleaved_block_rt(input, output);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn au_child_applies_parameter_events_and_roundtrips_state() {
+    let system = u32::from_be_bytes(*b"appl");
+    let Some((chain, descriptor, parameter)) = float_au::scan_components()
+        .unwrap()
+        .into_iter()
+        .filter(|descriptor| {
+            descriptor.component_manufacturer == system
+                && descriptor.capability() == Some(float_au::AuCapability::Effect)
+        })
+        .find_map(|descriptor| {
+            let chain = SandboxGainChain::spawn_au(host_binary(), &descriptor.stable_id()).ok()?;
+            let parameter = chain
+                .plugin_parameters()
+                .iter()
+                .find(|parameter| parameter.max_plain > parameter.min_plain)
+                .cloned()?;
+            Some((chain, descriptor, parameter))
+        })
+    else {
+        eprintln!("skipping AU parameter coverage: no system effect with a parameter");
+        return;
+    };
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(
+        !parameter.name.is_empty(),
+        "{} reported an unnamed parameter",
+        descriptor.stable_id()
+    );
+
+    // A write must reach the component, not just the host-side cache: reading
+    // it back goes through the child's own AudioUnitGetParameter.
+    let target = if parameter.default_plain > parameter.min_plain {
+        parameter.min_plain
+    } else {
+        parameter.max_plain
+    };
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: parameter.id,
+        value: target,
+    }));
+    let input = [0.25_f32, -0.25, 0.5, -0.5];
+    let mut output = [0.0_f32; 4];
+    pump(&chain, &input, &mut output, 4);
+    assert!((chain.read_parameter(parameter.id).unwrap() - target).abs() <= 1.0e-3);
+
+    let state = chain.save_state().unwrap();
+    assert!(
+        !state.is_empty(),
+        "{} produced an empty state blob",
+        descriptor.stable_id()
+    );
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: parameter.id,
+        value: parameter.default_plain,
+    }));
+    pump(&chain, &input, &mut output, 4);
+    chain.load_state(&state).unwrap();
+    assert!((chain.read_parameter(parameter.id).unwrap() - target).abs() <= 1.0e-3);
+}
+
+#[test]
+fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
+    unsafe {
+        std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());
+    }
+    let Some(bundle) = float_vst3::sdk_bundle_or_skip(
+        "NoteExpressionSynth",
+        float_vst3::discover_note_expression_synth_bundle(),
+    ) else {
+        return;
+    };
+    let instrument = float_vst3::scan_bundle(&bundle)
+        .unwrap()
+        .into_iter()
+        .find(|class| class.capability() == float_vst3::Vst3Capability::Instrument)
+        .expect("the SDK synth example declares an Instrument class");
+    let chain = SandboxGainChain::new_vst3(&bundle, Some(&instrument.class_id)).unwrap();
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        sample_offset: 0,
+        key: 69,
+        velocity: 100,
+        note_on: true,
+    }));
+    // An instrument is fed silence: everything audible has to come from the
+    // note event crossing the shared-memory queue.
+    let silence = [0.0_f32; 256];
+    let mut output = [0.0_f32; 256];
+    let mut audible = false;
+    for _ in 0..12 {
+        let _ = chain.process_interleaved_block_rt(&silence, &mut output);
+        std::thread::sleep(Duration::from_millis(10));
+        audible |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(audible, "a held note produced silence through the sandbox");
+    assert!(output.iter().all(|sample| sample.is_finite()));
+}
+
 #[test]
 fn sigkill_child_falls_back_without_blocking_host() {
     let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
@@ -264,7 +374,7 @@ fn vst3_formal_teardown_does_not_crash() {
         let Some(bundle) = float_vst3::sdk_bundle_or_skip(name, bundle) else {
             continue;
         };
-        let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &bundle).unwrap();
+        let chain = SandboxGainChain::spawn_vst3(host_binary(), &bundle, None).unwrap();
         assert_eq!(chain.poll_health(), PluginHealth::Available, "{name}");
         chain.shutdown_child();
         assert_eq!(
@@ -288,7 +398,7 @@ fn vst3_parameter_generalization() {
     else {
         return;
     };
-    let chain = SandboxGainChain::new_vst3_again(&bundle).unwrap();
+    let chain = SandboxGainChain::new_vst3(&bundle, None).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
 
     // AGain should expose parameters
@@ -329,7 +439,7 @@ fn vst3_dynamic_latency_pdc_resolution() {
     else {
         return;
     };
-    let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &hostchecker).unwrap();
+    let chain = SandboxGainChain::spawn_vst3(host_binary(), &hostchecker, None).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
 
     // Initial latency (default HostChecker should have 256 latency + bridge block latency)
@@ -366,7 +476,7 @@ fn vst3_latency_clamp_surfacing() {
     else {
         return;
     };
-    let chain = SandboxGainChain::spawn_vst3_again(host_binary(), &hostchecker).unwrap();
+    let chain = SandboxGainChain::spawn_vst3(host_binary(), &hostchecker, None).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
     assert!(!chain.is_latency_clamped());
 

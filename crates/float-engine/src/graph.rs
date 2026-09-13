@@ -367,15 +367,24 @@ impl GraphCompiler {
                         });
                         continue;
                     }
-                    if effect.plugin_id().id == "dev.steinberg.again" {
-                        let Some(bundle) = discover_again_bundle() else {
+                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test" {
+                        // Any scanned VST3 resolves here: a class id or bundle
+                        // stem recorded by the scanner, or a bundle path from an
+                        // older project. Only the deterministic test tenant below
+                        // is special-cased. An identifier that resolves to
+                        // nothing degrades exactly like a missing SDK.
+                        let Some(target) =
+                            float_plugin::resolve_vst3_target(&effect.plugin_id().id)
+                        else {
                             warnings.push(GraphCompileWarning {
                                 code: "plugin_unavailable",
                                 instance_id: effect.id(),
                             });
                             continue;
                         };
-                        let Ok(chain) = SandboxGainChain::new_vst3_again(bundle) else {
+                        let Ok(chain) =
+                            SandboxGainChain::new_vst3(&target.bundle, target.class_id.as_deref())
+                        else {
                             warnings.push(GraphCompileWarning {
                                 code: "plugin_instantiate_failed",
                                 instance_id: effect.id(),
@@ -415,13 +424,6 @@ impl GraphCompiler {
                                 instance_id: effect.id(),
                             });
                         }
-                        continue;
-                    }
-                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test" {
-                        warnings.push(GraphCompileWarning {
-                            code: "plugin_instantiate_failed",
-                            instance_id: effect.id(),
-                        });
                         continue;
                     }
                     let chain = SandboxGainChain::new(effect.latency_samples());
@@ -3401,20 +3403,6 @@ fn self_clap_binary_path() -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .find(|path| path.is_file())
-}
-
-fn discover_again_bundle() -> Option<PathBuf> {
-    std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("STEINBERG_VST3_SDK_BUILD_DIR")
-                .map(|dir| PathBuf::from(dir).join("VST3/AGain.vst3"))
-        })
-        .or_else(|| {
-            let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            Some(manifest.join("../../target/vst3sdk-xcode/VST3/Release/again.vst3"))
-        })
-        .filter(|path| path.exists())
 }
 
 #[cfg(test)]

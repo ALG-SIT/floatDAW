@@ -40,7 +40,43 @@ pub struct PluginId {
     pub id: String,
 }
 
-/// One discoverable stereo audio effect.
+/// What a discovered plug-in does in a track chain.
+///
+/// This is the backend-neutral projection of VST3 sub-categories and AU
+/// component types, so the chain rules do not have to know either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginCapability {
+    /// Audio in, audio out.
+    #[default]
+    Effect,
+    /// Produces audio from note events and has no audio input.
+    Instrument,
+    /// Consumes and produces MIDI only.
+    MidiEffect,
+}
+
+impl From<float_vst3::Vst3Capability> for PluginCapability {
+    fn from(value: float_vst3::Vst3Capability) -> Self {
+        match value {
+            float_vst3::Vst3Capability::Effect => Self::Effect,
+            float_vst3::Vst3Capability::Instrument => Self::Instrument,
+            float_vst3::Vst3Capability::MidiEffect => Self::MidiEffect,
+        }
+    }
+}
+
+impl From<float_au::AuCapability> for PluginCapability {
+    fn from(value: float_au::AuCapability) -> Self {
+        match value {
+            float_au::AuCapability::Effect => Self::Effect,
+            float_au::AuCapability::Instrument => Self::Instrument,
+            float_au::AuCapability::MidiEffect => Self::MidiEffect,
+        }
+    }
+}
+
+/// One discoverable plug-in: effect, instrument, or MIDI effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDescriptor {
     /// Stable backend-qualified identifier.
@@ -49,6 +85,36 @@ pub struct PluginDescriptor {
     pub name: String,
     /// Whether the effect has stereo input and output.
     pub stereo_audio_effect: bool,
+    /// What the plug-in does in a chain.
+    #[serde(default)]
+    pub capability: PluginCapability,
+    /// Bundle or component location, when the backend resolves one.
+    ///
+    /// This is what lets a persisted plug-in id be re-resolved to the file it
+    /// came from without re-scanning every installed plug-in.
+    #[serde(default)]
+    pub bundle_path: Option<PathBuf>,
+}
+
+impl PluginDescriptor {
+    /// Creates a stereo effect descriptor with no bundle location.
+    pub fn effect(plugin_id: PluginId, name: impl Into<String>) -> Self {
+        Self {
+            plugin_id,
+            name: name.into(),
+            stereo_audio_effect: true,
+            capability: PluginCapability::Effect,
+            bundle_path: None,
+        }
+    }
+
+    /// Whether this plug-in is driven by note events.
+    pub const fn accepts_midi(&self) -> bool {
+        matches!(
+            self.capability,
+            PluginCapability::Instrument | PluginCapability::MidiEffect
+        )
+    }
 }
 
 /// Plug-in hosting failure.
@@ -108,6 +174,10 @@ pub fn scan_vst3_isolated(
     struct ScannerPlugin {
         id: String,
         name: String,
+        #[serde(default)]
+        capability: PluginCapability,
+        #[serde(default)]
+        bundle_path: Option<PathBuf>,
     }
 
     let mut child = Command::new(scanner_executable)
@@ -134,7 +204,9 @@ pub fn scan_vst3_isolated(
                 id: plugin.id,
             },
             name: plugin.name,
-            stereo_audio_effect: true,
+            stereo_audio_effect: plugin.capability != PluginCapability::MidiEffect,
+            capability: plugin.capability,
+            bundle_path: plugin.bundle_path,
         })
         .collect())
 }
@@ -702,6 +774,12 @@ impl PluginBackend for BuiltInBackend {
             }
             .to_owned(),
             stereo_audio_effect: true,
+            capability: if id == "float.synth" {
+                PluginCapability::Instrument
+            } else {
+                PluginCapability::Effect
+            },
+            bundle_path: None,
         })
         .collect()
     }
@@ -1056,20 +1134,21 @@ impl PluginBackend for ClapBackend {
         }
         ["float.eq", "float.comp"]
             .into_iter()
-            .map(|id| PluginDescriptor {
-                plugin_id: PluginId {
-                    backend: BackendKind::Clap,
-                    id: id.to_owned(),
-                },
-                name: format!(
-                    "{} CLAP",
-                    if id == "float.eq" {
-                        "Float EQ"
-                    } else {
-                        "Float Compressor"
-                    }
-                ),
-                stereo_audio_effect: true,
+            .map(|id| {
+                PluginDescriptor::effect(
+                    PluginId {
+                        backend: BackendKind::Clap,
+                        id: id.to_owned(),
+                    },
+                    format!(
+                        "{} CLAP",
+                        if id == "float.eq" {
+                            "Float EQ"
+                        } else {
+                            "Float Compressor"
+                        }
+                    ),
+                )
             })
             .collect()
     }
@@ -1091,16 +1170,41 @@ impl PluginBackend for ClapBackend {
 #[derive(Default)]
 pub struct Vst3Backend;
 
+/// Directory holding the VST3 scan cache and crash blacklist.
+///
+/// Tests and parallel worktrees set this so they neither share nor corrupt one
+/// another's discovery state.
+pub const VST3_CACHE_DIR_ENV: &str = "FLOAT_VST3_CACHE_DIR";
+
+/// Extra VST3 search directories, separated by the platform path separator.
+pub const VST3_SEARCH_PATHS_ENV: &str = "FLOAT_VST3_SEARCH_PATHS";
+
+/// Cache layout version; a mismatch discards the file instead of misreading it.
+const SCAN_CACHE_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ScanCacheEntry {
     mtime: u64,
     hash: String,
-    descriptor: Option<PluginDescriptor>,
+    /// Every class the bundle exports. Empty means "scanned, nothing hostable".
+    #[serde(default)]
+    descriptors: Vec<PluginDescriptor>,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct ScanCache {
+    #[serde(default)]
+    version: u32,
     entries: BTreeMap<String, ScanCacheEntry>,
+}
+
+impl Default for ScanCache {
+    fn default() -> Self {
+        Self {
+            version: SCAN_CACHE_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -1108,32 +1212,45 @@ struct Blacklist {
     paths: Vec<String>,
 }
 
-fn get_cache_path() -> PathBuf {
-    std::env::temp_dir().join("float-vst3-scan-cache.json")
+fn cache_dir() -> PathBuf {
+    std::env::var_os(VST3_CACHE_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
 }
 
-fn get_blacklist_path() -> PathBuf {
-    std::env::temp_dir().join("float-vst3-blacklist.json")
+fn get_cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("float-vst3-scan-cache.json")
 }
 
-fn load_cache() -> ScanCache {
-    let path = get_cache_path();
-    if let Ok(bytes) = std::fs::read(&path) {
-        serde_json::from_slice(&bytes).unwrap_or_default()
+fn get_blacklist_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("float-vst3-blacklist.json")
+}
+
+fn load_cache(cache_dir: &Path) -> ScanCache {
+    let path = get_cache_path(cache_dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return ScanCache::default();
+    };
+    let cache: ScanCache = serde_json::from_slice(&bytes).unwrap_or_default();
+    if cache.version == SCAN_CACHE_VERSION {
+        cache
     } else {
+        // An older cache stored one descriptor per bundle with no class id.
+        // Reusing those entries would hide every class a bundle exports behind
+        // a still-matching hash, so the file is discarded and re-scanned.
         ScanCache::default()
     }
 }
 
-fn save_cache(cache: &ScanCache) {
-    let path = get_cache_path();
+fn save_cache(cache_dir: &Path, cache: &ScanCache) {
+    let path = get_cache_path(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(cache) {
         let _ = std::fs::write(&path, bytes);
     }
 }
 
-fn load_blacklist() -> Blacklist {
-    let path = get_blacklist_path();
+fn load_blacklist(cache_dir: &Path) -> Blacklist {
+    let path = get_blacklist_path(cache_dir);
     if let Ok(bytes) = std::fs::read(&path) {
         serde_json::from_slice(&bytes).unwrap_or_default()
     } else {
@@ -1141,8 +1258,8 @@ fn load_blacklist() -> Blacklist {
     }
 }
 
-fn save_blacklist(blacklist: &Blacklist) {
-    let path = get_blacklist_path();
+fn save_blacklist(cache_dir: &Path, blacklist: &Blacklist) {
+    let path = get_blacklist_path(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(blacklist) {
         let _ = std::fs::write(&path, bytes);
     }
@@ -1213,12 +1330,159 @@ fn discover_scanner_binary() -> PathBuf {
     .unwrap_or_else(|| PathBuf::from(file_name))
 }
 
-impl PluginBackend for Vst3Backend {
-    fn backend_kind(&self) -> BackendKind {
-        BackendKind::Vst3
+/// One resolved VST3 plug-in: the bundle to load and the class to instantiate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vst3Target {
+    /// Bundle path passed to the sandbox child.
+    pub bundle: PathBuf,
+    /// Scanned Audio Module Class id, when the identifier names one.
+    pub class_id: Option<String>,
+}
+
+/// Whether an identifier is a scanned 32-hex-digit VST3 class id.
+fn is_class_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// Directories searched for installed VST3 bundles on this platform.
+///
+/// [`VST3_SEARCH_PATHS_ENV`] entries come first so a test or a portable
+/// installation can point discovery somewhere else entirely.
+pub fn default_vst3_search_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(configured) = std::env::var_os(VST3_SEARCH_PATHS_ENV) {
+        paths.extend(std::env::split_paths(&configured));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        if let Some(home) = &home {
+            paths.push(home.join("Library/Audio/Plug-Ins/VST3"));
+        }
+        paths.push(PathBuf::from("/Library/Audio/Plug-Ins/VST3"));
+    } else if cfg!(target_os = "windows") {
+        if let Some(common) = std::env::var_os("CommonProgramFiles") {
+            paths.push(PathBuf::from(common).join("VST3"));
+        }
+    } else {
+        if let Some(home) = &home {
+            paths.push(home.join(".vst3"));
+        }
+        paths.push(PathBuf::from("/usr/local/lib/vst3"));
+        paths.push(PathBuf::from("/usr/lib/vst3"));
+    }
+    paths.retain(|path| path.is_dir());
+    paths
+}
+
+/// Lists installed `.vst3` bundles without loading any plug-in code.
+///
+/// Vendors commonly nest bundles one directory deep, so the walk descends into
+/// plain directories but never into a bundle.
+pub fn installed_vst3_bundles() -> Vec<PathBuf> {
+    fn walk(directory: &Path, depth: usize, bundles: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "vst3")
+            {
+                bundles.push(path);
+            } else if depth > 0 && path.is_dir() {
+                walk(&path, depth - 1, bundles);
+            }
+        }
     }
 
-    fn scan(&self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+    let mut bundles = Vec::new();
+    for directory in default_vst3_search_paths() {
+        walk(&directory, 2, &mut bundles);
+    }
+    bundles.sort();
+    bundles.dedup();
+    bundles
+}
+
+/// Resolves a persisted VST3 plug-in identifier to a bundle and class.
+///
+/// Resolution never loads plug-in code and never triggers a full rescan, so it
+/// is safe on a graph-compile path. Identifiers are accepted in the order:
+///
+/// 1. a bundle path, as older projects stored,
+/// 2. a scanned class id or bundle stem recorded in the scan cache,
+/// 3. an installed bundle whose file stem matches, and
+/// 4. the SDK example names, which are discovered from the environment.
+///
+/// Returning `None` is the caller's cue to degrade the effect to bypassed and
+/// surface it as unavailable, which is the same path a missing SDK takes.
+pub fn resolve_vst3_target(id: &str) -> Option<Vst3Target> {
+    resolve_vst3_target_in(id, &cache_dir())
+}
+
+/// [`resolve_vst3_target`] against an explicit scan-cache directory.
+pub fn resolve_vst3_target_in(id: &str, cache_dir: &Path) -> Option<Vst3Target> {
+    let path = Path::new(id);
+    if path.exists() {
+        return Some(Vst3Target {
+            bundle: path.to_path_buf(),
+            class_id: None,
+        });
+    }
+
+    for entry in load_cache(cache_dir).entries.values() {
+        for descriptor in &entry.descriptors {
+            if descriptor.plugin_id.id != id {
+                continue;
+            }
+            let Some(bundle) = descriptor.bundle_path.clone() else {
+                continue;
+            };
+            if !bundle.exists() {
+                continue;
+            }
+            return Some(Vst3Target {
+                bundle,
+                class_id: is_class_id(id).then(|| id.to_owned()),
+            });
+        }
+    }
+
+    if !is_class_id(id)
+        && let Some(bundle) = installed_vst3_bundles().into_iter().find(|bundle| {
+            bundle
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem == id)
+        })
+    {
+        return Some(Vst3Target {
+            bundle,
+            class_id: None,
+        });
+    }
+
+    // SDK example plug-ins keep their historical identifiers so existing
+    // projects and the sandbox degrade matrix continue to resolve.
+    let bundle = match id {
+        "dev.steinberg.again" | "again" => float_vst3::discover_again_bundle(),
+        "dev.steinberg.adelay" | "adelay" => float_vst3::discover_adelay_bundle(),
+        "host-checker" => float_vst3::discover_hostchecker_bundle(),
+        _ => None,
+    }?;
+    bundle.exists().then_some(Vst3Target {
+        bundle,
+        class_id: None,
+    })
+}
+
+impl Vst3Backend {
+    /// Scans candidate bundles against an explicit scan-cache directory.
+    ///
+    /// Callers that must not share discovery state — tests, parallel
+    /// worktrees — pass their own directory instead of the process-wide one.
+    pub fn scan_in(&self, paths: &[PathBuf], cache_dir: &Path) -> Vec<PluginDescriptor> {
         let mut results = Vec::new();
         let mut real_paths = Vec::new();
 
@@ -1230,14 +1494,13 @@ impl PluginBackend for Vst3Backend {
                     .and_then(|name| name.to_str())
                     .unwrap_or("unknown")
                     .to_owned();
-                results.push(PluginDescriptor {
-                    plugin_id: PluginId {
+                results.push(PluginDescriptor::effect(
+                    PluginId {
                         backend: BackendKind::Vst3,
                         id: id.clone(),
                     },
-                    name: format!("{id} (non-SDK VST3 feasibility stand-in)"),
-                    stereo_audio_effect: true,
-                });
+                    format!("{id} (non-SDK VST3 feasibility stand-in)"),
+                ));
             } else {
                 real_paths.push(path.clone());
             }
@@ -1247,8 +1510,8 @@ impl PluginBackend for Vst3Backend {
             return results;
         }
 
-        let mut cache = load_cache();
-        let mut blacklist = load_blacklist();
+        let mut cache = load_cache(cache_dir);
+        let mut blacklist = load_blacklist(cache_dir);
         let scanner = discover_scanner_binary();
         let mut cache_dirty = false;
 
@@ -1268,9 +1531,7 @@ impl PluginBackend for Vst3Backend {
                 && entry.mtime == mtime
                 && entry.hash == hash
             {
-                if let Some(desc) = &entry.descriptor {
-                    results.push(desc.clone());
-                }
+                results.extend(entry.descriptors.iter().cloned());
                 continue;
             }
 
@@ -1278,40 +1539,39 @@ impl PluginBackend for Vst3Backend {
             match scan_vst3_isolated(&scanner, std::slice::from_ref(path)) {
                 Ok(descriptors) => {
                     cache_dirty = true;
-                    if let Some(desc) = descriptors.first() {
-                        cache.entries.insert(
-                            path_str.clone(),
-                            ScanCacheEntry {
-                                mtime,
-                                hash,
-                                descriptor: Some(desc.clone()),
-                            },
-                        );
-                        results.push(desc.clone());
-                    } else {
-                        cache.entries.insert(
-                            path_str.clone(),
-                            ScanCacheEntry {
-                                mtime,
-                                hash,
-                                descriptor: None,
-                            },
-                        );
-                    }
+                    // Every exported class is kept, not just the first: a
+                    // multi-class bundle would otherwise be permanently
+                    // reduced to whichever class the vendor listed first.
+                    let descriptors = descriptors
+                        .into_iter()
+                        .map(|mut descriptor| {
+                            descriptor.bundle_path.get_or_insert_with(|| path.clone());
+                            descriptor
+                        })
+                        .collect::<Vec<_>>();
+                    results.extend(descriptors.iter().cloned());
+                    cache.entries.insert(
+                        path_str.clone(),
+                        ScanCacheEntry {
+                            mtime,
+                            hash,
+                            descriptors,
+                        },
+                    );
                 }
                 Err(Vst3ScanError::Crashed) => {
                     cache_dirty = true;
                     eprintln!("VST3 scanner CRASHED on plugin: {path_str}. Adding to blacklist.");
                     if !blacklist.paths.contains(&path_str) {
                         blacklist.paths.push(path_str.clone());
-                        save_blacklist(&blacklist);
+                        save_blacklist(cache_dir, &blacklist);
                     }
                     cache.entries.insert(
                         path_str.clone(),
                         ScanCacheEntry {
                             mtime,
                             hash,
-                            descriptor: None,
+                            descriptors: Vec::new(),
                         },
                     );
                 }
@@ -1322,9 +1582,19 @@ impl PluginBackend for Vst3Backend {
         }
 
         if cache_dirty {
-            save_cache(&cache);
+            save_cache(cache_dir, &cache);
         }
         results
+    }
+}
+
+impl PluginBackend for Vst3Backend {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::Vst3
+    }
+
+    fn scan(&self, paths: &[PathBuf]) -> Vec<PluginDescriptor> {
+        self.scan_in(paths, &cache_dir())
     }
 
     fn instantiate(
@@ -1360,7 +1630,7 @@ impl PluginBackend for Vst3Backend {
             }));
         }
 
-        let blacklist = load_blacklist();
+        let blacklist = load_blacklist(&cache_dir());
         if blacklist.paths.contains(&id.id) {
             return Err(PluginError::InstantiateFailed {
                 reason: format!(
@@ -1369,23 +1639,16 @@ impl PluginBackend for Vst3Backend {
                 ),
             });
         }
-        let bundle_path = if Path::new(&id.id).exists() {
-            PathBuf::from(&id.id)
-        } else if id.id == "dev.steinberg.again" || id.id == "again" {
-            float_vst3::discover_again_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
-        } else if id.id == "dev.steinberg.adelay" || id.id == "adelay" {
-            float_vst3::discover_adelay_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
-        } else if id.id == "host-checker" {
-            float_vst3::discover_hostchecker_bundle().ok_or(PluginError::NotFound(id.id.clone()))?
-        } else {
-            return Err(PluginError::NotFound(id.id.clone()));
-        };
+        let target =
+            resolve_vst3_target(&id.id).ok_or_else(|| PluginError::NotFound(id.id.clone()))?;
 
-        let chain = float_plugin_sandbox::SandboxGainChain::new_vst3_again(&bundle_path).map_err(
-            |error| PluginError::InstantiateFailed {
-                reason: error.to_string(),
-            },
-        )?;
+        let chain = float_plugin_sandbox::SandboxGainChain::new_vst3(
+            &target.bundle,
+            target.class_id.as_deref(),
+        )
+        .map_err(|error| PluginError::InstantiateFailed {
+            reason: error.to_string(),
+        })?;
 
         // Build static metadata for parameters
         let params = build_static_parameters(chain.plugin_parameters());
@@ -1542,16 +1805,24 @@ impl PluginBackend for AuBackend {
     }
 
     fn scan(&self, _paths: &[PathBuf]) -> Vec<PluginDescriptor> {
-        float_au::scan_effects()
+        // AU discovery is registry-wide, so scan paths do not apply. Components
+        // whose type Float does not host are dropped rather than offered as
+        // effects that would fail to instantiate.
+        float_au::scan_components()
             .unwrap_or_default()
             .into_iter()
-            .map(|descriptor| PluginDescriptor {
-                plugin_id: PluginId {
-                    backend: BackendKind::Au,
-                    id: descriptor.stable_id(),
-                },
-                name: descriptor.name,
-                stereo_audio_effect: true,
+            .filter_map(|descriptor| {
+                let capability = PluginCapability::from(descriptor.capability()?);
+                Some(PluginDescriptor {
+                    plugin_id: PluginId {
+                        backend: BackendKind::Au,
+                        id: descriptor.stable_id(),
+                    },
+                    name: descriptor.name,
+                    stereo_audio_effect: capability != PluginCapability::MidiEffect,
+                    capability,
+                    bundle_path: None,
+                })
             })
             .collect()
     }
@@ -1612,6 +1883,21 @@ impl PluginInstance for AuInstance {
         if !value.is_finite() || !(parameter.min..=parameter.max).contains(&value) {
             return Err(PluginError::InvalidParameter(id.to_owned()));
         }
+        // The value has to cross the sandbox boundary, not just be remembered
+        // here: without this the component kept rendering with its defaults and
+        // every AU parameter write was silently cosmetic.
+        let parameter_id = id
+            .strip_prefix("au:")
+            .and_then(|numeric| numeric.parse::<u32>().ok())
+            .ok_or_else(|| PluginError::InvalidParameter(id.to_owned()))?;
+        self.chain
+            .push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id,
+                value,
+            })
+            .then_some(())
+            .ok_or_else(|| PluginError::InvalidParameter(id.to_owned()))?;
         self.parameter_values
             .lock()
             .unwrap()
@@ -1645,15 +1931,40 @@ impl PluginInstance for AuInstance {
     }
 
     fn save_state(&self) -> Result<Vec<u8>, PluginError> {
-        Ok(Vec::new())
+        // The component's own ClassInfo property list, captured in the child.
+        // Returning an empty blob used to discard presets and every parameter
+        // Float does not enumerate.
+        self.chain
+            .save_state()
+            .map_err(|_error| PluginError::InvalidState)
     }
 
     fn load_state(&mut self, state: &[u8]) -> Result<(), PluginError> {
-        if state.is_empty() {
-            Ok(())
-        } else {
-            Err(PluginError::InvalidState)
+        self.chain
+            .load_state(state)
+            .map_err(|_error| PluginError::InvalidState)?;
+        // A restored blob carries values Float never wrote, so the cached
+        // display values are re-read from the component instead of reporting
+        // whatever the host last set.
+        let mut values = self.parameter_values.lock().unwrap();
+        for parameter in self.parameters {
+            let Some(parameter_id) = parameter
+                .id
+                .strip_prefix("au:")
+                .and_then(|numeric| numeric.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            match self.chain.read_parameter(parameter_id) {
+                Ok(value) => {
+                    values.insert(parameter.id.to_owned(), value);
+                }
+                Err(_) => {
+                    values.remove(parameter.id);
+                }
+            }
         }
+        Ok(())
     }
 
     fn latency_samples(&self) -> u32 {
@@ -1860,12 +2171,81 @@ mod tests {
     }
 
     #[test]
+    fn scanned_vst3_identifiers_resolve_back_to_their_bundle_and_class() {
+        // A private cache directory: discovery state is not shared between
+        // tests, worktrees, or whatever this machine happened to scan before.
+        let cache = tempfile::tempdir().unwrap();
+        let Some(bundle) =
+            float_vst3::sdk_bundle_or_skip("AGain", float_vst3::discover_again_bundle())
+        else {
+            return;
+        };
+
+        let descriptors = Vst3Backend.scan_in(std::slice::from_ref(&bundle), cache.path());
+        assert!(!descriptors.is_empty(), "AGain produced no descriptor");
+        for descriptor in &descriptors {
+            assert_eq!(descriptor.bundle_path.as_ref(), Some(&bundle));
+            let target = resolve_vst3_target_in(&descriptor.plugin_id.id, cache.path())
+                .expect("a scanned identifier must resolve");
+            assert_eq!(target.bundle, bundle);
+            if is_class_id(&descriptor.plugin_id.id) {
+                assert_eq!(
+                    target.class_id.as_deref(),
+                    Some(descriptor.plugin_id.id.as_str())
+                );
+            }
+        }
+
+        // A second scan is served from the cache and must resolve identically.
+        assert_eq!(
+            Vst3Backend.scan_in(std::slice::from_ref(&bundle), cache.path()),
+            descriptors
+        );
+
+        // An unknown identifier resolves to nothing instead of falling back to
+        // some other plug-in, which is what the AGain-only path used to do.
+        assert!(resolve_vst3_target_in("dev.example.not-installed", cache.path()).is_none());
+    }
+
+    #[test]
+    fn a_bundle_path_identifier_still_resolves_for_older_projects() {
+        let cache = tempfile::tempdir().unwrap();
+        let Some(bundle) =
+            float_vst3::sdk_bundle_or_skip("AGain", float_vst3::discover_again_bundle())
+        else {
+            return;
+        };
+        let target = resolve_vst3_target_in(&bundle.to_string_lossy(), cache.path()).unwrap();
+        assert_eq!(target.bundle, bundle);
+        assert_eq!(target.class_id, None);
+    }
+
+    #[test]
+    fn class_identifiers_are_recognised_by_shape_only() {
+        assert!(is_class_id("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!is_class_id("dev.steinberg.again"));
+        assert!(!is_class_id("0123456789ABCDEF"));
+    }
+
+    #[test]
     fn au_backend_scan_degrades_and_invalid_instantiate_is_structured() {
         let backend = AuBackend;
         let descriptors = backend.scan(&[]);
         for descriptor in &descriptors {
             assert_eq!(descriptor.plugin_id.backend, BackendKind::Au);
-            assert!(descriptor.stereo_audio_effect);
+            // A MIDI processor produces no audio, so it is discovered but is
+            // not offered as a stereo effect.
+            assert_eq!(
+                descriptor.stereo_audio_effect,
+                descriptor.capability != PluginCapability::MidiEffect
+            );
+            assert_eq!(
+                descriptor.accepts_midi(),
+                matches!(
+                    descriptor.capability,
+                    PluginCapability::Instrument | PluginCapability::MidiEffect
+                )
+            );
         }
 
         let error = match backend.instantiate(

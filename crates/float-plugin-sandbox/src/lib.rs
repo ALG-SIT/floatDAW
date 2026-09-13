@@ -62,7 +62,7 @@ static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(1);
 static WINDOWS_WORKING_SET_LOCK: Mutex<()> = Mutex::new(());
 const GAIN_BITS: usize = 40;
 const DETERMINISTIC_GAIN_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-gain";
-const VST3_AGAIN_TENANT: &str = "vst3:dev.steinberg.again";
+const VST3_TENANT: &str = "vst3:bundle";
 const AU_TENANT: &str = "au:audio-component-effect";
 /// Child heartbeat cadence used by sandbox audio loops.
 pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
@@ -298,10 +298,17 @@ impl SandboxGainChain {
         Self::local_fallback(latency_samples)
     }
 
-    /// Creates an SDK-backed AGain tenant if the child binary and bundle are configured.
-    pub fn new_vst3_again(bundle: impl AsRef<Path>) -> Result<Self, SandboxError> {
+    /// Creates an SDK-backed VST3 tenant for any bundle, optionally selecting a class.
+    ///
+    /// `class_id` is a scanned 32-hex-digit Audio Module Class id. Passing
+    /// `None` loads the bundle's first class, which is only unambiguous for
+    /// single-class bundles.
+    pub fn new_vst3(
+        bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
+    ) -> Result<Self, SandboxError> {
         let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
-        Self::spawn_vst3_again(path, bundle)
+        Self::spawn_vst3(path, bundle, class_id)
     }
 
     /// Creates an AU tenant for the given stable AudioComponent id.
@@ -347,19 +354,25 @@ impl SandboxGainChain {
         ))
     }
 
-    /// Creates an active SDK-backed AGain tenant using an explicit child binary and bundle path.
-    pub fn spawn_vst3_again(
+    /// Creates an active SDK-backed VST3 tenant using an explicit child binary and bundle path.
+    pub fn spawn_vst3(
         executable: impl AsRef<Path>,
         bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
     ) -> Result<Self, SandboxError> {
         let transport = SandboxTransport::create(0)?;
-        let mut child = Command::new(executable.as_ref())
+        let mut command = Command::new(executable.as_ref());
+        command
             .arg("--tenant")
-            .arg(VST3_AGAIN_TENANT)
+            .arg(VST3_TENANT)
             .arg("--audio-shm")
             .arg(transport.path())
             .arg("--vst3-bundle")
-            .arg(bundle.as_ref())
+            .arg(bundle.as_ref());
+        if let Some(class_id) = class_id {
+            command.arg("--vst3-class").arg(class_id);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -533,6 +546,22 @@ impl SandboxGainChain {
                 res
             )))
         }
+    }
+
+    /// Reads one display-domain parameter value from the child, outside the RT path.
+    ///
+    /// This is how a host re-reads values a plug-in changed by itself, for
+    /// example after restoring an opaque state blob. Tenants that do not
+    /// implement the query report [`SandboxError::UnknownParameter`].
+    pub fn read_parameter(&self, parameter_id: u32) -> Result<f64, SandboxError> {
+        if !self.cross_process {
+            return Err(SandboxError::UnknownParameter(parameter_id.to_string()));
+        }
+        let response = self.send_command_and_wait(&format!("param {parameter_id}\n"))?;
+        response
+            .strip_prefix("ok ")
+            .and_then(|value| value.trim().parse::<f64>().ok())
+            .ok_or_else(|| SandboxError::UnknownParameter(parameter_id.to_string()))
     }
 
     /// Creates the plug-in view and returns its size.
@@ -1377,6 +1406,7 @@ pub fn run_hung_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
 pub fn run_vst3_audio_child(
     path: impl AsRef<Path>,
     bundle: impl AsRef<Path>,
+    class_id: Option<&str>,
 ) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
 
@@ -1386,8 +1416,9 @@ pub fn run_vst3_audio_child(
         .store(0, Ordering::Release);
 
     let restart_flags_ptr = transport.restart_component_flags() as *const AtomicU32 as *mut u32;
-    let mut processor = float_vst3::Vst3Processor::load(
+    let mut processor = float_vst3::Vst3Processor::load_class(
         bundle.as_ref(),
+        class_id,
         48_000.0,
         DEFAULT_SANDBOX_BLOCK_FRAMES as i32,
         restart_flags_ptr,
@@ -1727,15 +1758,18 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
             id: parameter.id,
             name: parameter.name.clone(),
             step_count: 0,
+            // AU parameters are already in the display domain, so the plain and
+            // normalized defaults are the same value.
             default_value: parameter.default,
             default_plain: parameter.default,
-            unit: String::new(),
+            unit: parameter.unit.clone(),
             min_plain: parameter.min,
             max_plain: parameter.max,
         })
         .collect();
+    let latency = processor.latency_samples();
     let msg = ReadyMessage {
-        latency: 0,
+        latency,
         parameters,
     };
     println!("ready {}", serde_json::to_string(&msg).unwrap());
@@ -1762,13 +1796,46 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
             break;
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if cmd.trim() == "quit" {
+            let cmd = cmd.trim();
+            if cmd == "quit" {
                 transport
                     .health()
                     .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
                 break;
             }
-            println!("error unsupported");
+            let mut parts = cmd.splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("");
+            let response = match action {
+                // The AU state blob is the component's own ClassInfo property
+                // list, so a reload restores presets and every parameter the
+                // component owns, not just the ones Float enumerates.
+                "save" => match processor.state() {
+                    Ok(state) => match std::fs::write(arg, state) {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    },
+                    Err(error) => format!("error {error}"),
+                },
+                "load" => match std::fs::read(arg) {
+                    Ok(state) => match processor.set_state(&state) {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    },
+                    Err(error) => format!("error {error}"),
+                },
+                // Lets the host re-read values the component changed itself,
+                // which a restored state blob always does.
+                "param" => match arg.trim().parse::<u32>() {
+                    Ok(parameter_id) => match processor.parameter(parameter_id) {
+                        Ok(value) => format!("ok {value}"),
+                        Err(error) => format!("error {error}"),
+                    },
+                    Err(_) => "error invalid_parameter".to_owned(),
+                },
+                _ => "error unsupported_command".to_owned(),
+            };
+            println!("{response}");
             let _ = std::io::stdout().flush();
         }
 
@@ -1800,6 +1867,27 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
                     .input_sample(input_block, sample + 1)
                     .load(Ordering::Acquire),
             );
+        }
+        // Parameter writes reach the component through the same block-local
+        // sample offsets as note events, so automation lands on the frame the
+        // host scheduled it for instead of at the start of the next block.
+        let param_count = transport
+            .param_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..param_count as usize {
+            let parameter_id = transport
+                .param_event_id(input_block, index)
+                .load(Ordering::Acquire);
+            let offset = transport
+                .param_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let value = f64::from_bits(
+                transport
+                    .param_event_value(input_block, index)
+                    .load(Ordering::Acquire),
+            );
+            let _ = processor.set_parameter(parameter_id, value, offset.max(0) as u32);
         }
         let note_count = transport
             .note_event_count(input_block)
