@@ -603,7 +603,7 @@ export const de: Record<MessageKey, string> = {
   "hub.templatesEmptyDesc": "Eigene Vorlagen werden verfügbar, sobald sie in der Projektbibliothek eingerichtet sind. Sie können mit einem leeren Projekt beginnen.",
   "hub.templatesStartBlank": "Leeres Projekt starten",
   "hub.samplesTitle": "Demo-Projekte & Beispiele",
-  "hub.samplesDesc": "Entdecken Sie fertige Songs und Mehrspur-Arrangements, die mit Float erstellt wurden.",
+  "hub.samplesDesc": "Entdecken Sie kurze Musikbeispiele und Mehrspur-Arrangements mit Float.",
   "hub.samplesEmptyTitle": "Keine Beispielprojekte installiert",
   "hub.samplesEmptyDesc": "Beispielpakete und Demo-Songs erscheinen hier, wenn sie in Ihren Bibliotheksordnern installiert sind. Konfigurieren Sie diese in den Einstellungen.",
   "hub.samplesOpenSettings": "Einstellungen öffnen…",

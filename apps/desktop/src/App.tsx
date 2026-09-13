@@ -1041,6 +1041,7 @@ export default function App() {
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
   const [pluginBusLayouts, setPluginBusLayouts] = useState<PluginBusLayout[]>([]);
+  const layoutsRequest = useRef(0);
   const [layoutsLoading, setLayoutsLoading] = useState(false);
   const [layoutsError, setLayoutsError] = useState<string | null>(null);
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
@@ -1421,60 +1422,35 @@ export default function App() {
     void fetchMcpUrl();
   }, []);
 
+  const layoutsProjectPath = ui.project?.project_path;
+  const layoutsRevision = ui.project?.revision;
   const refreshPluginBusLayouts = useCallback(async () => {
-    if (!ui.project) {
+    const request = ++layoutsRequest.current;
+    if (layoutsProjectPath === undefined) {
       setPluginBusLayouts([]);
+      setLayoutsLoading(false);
+      setLayoutsError(null);
       return;
     }
     setLayoutsLoading(true);
     setLayoutsError(null);
     try {
       const layouts = await invoke<PluginBusLayout[]>("get_plugin_bus_layouts");
-      setPluginBusLayouts(Array.isArray(layouts) ? layouts : []);
-      setLayoutsError(null);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (request !== layoutsRequest.current) return;
+      setPluginBusLayouts(layouts);
+    } catch {
+      if (request !== layoutsRequest.current) return;
       setPluginBusLayouts([]);
-      setLayoutsError(msg);
+      setLayoutsError("unavailable");
     } finally {
-      setLayoutsLoading(false);
+      if (request === layoutsRequest.current) setLayoutsLoading(false);
     }
-  }, [ui.project]);
+  }, [layoutsProjectPath, layoutsRevision]);
 
   useEffect(() => {
-    let active = true;
-    const currentRev = ui.project?.revision;
-    if (!ui.project) {
-      setPluginBusLayouts([]);
-      return;
-    }
-
-    setLayoutsLoading(true);
-    setLayoutsError(null);
-    invoke<PluginBusLayout[]>("get_plugin_bus_layouts")
-      .then((layouts) => {
-        if (!active) return;
-        if (ui.project?.revision === currentRev) {
-          setPluginBusLayouts(Array.isArray(layouts) ? layouts : []);
-          setLayoutsError(null);
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setPluginBusLayouts([]);
-        setLayoutsError(msg);
-      })
-      .finally(() => {
-        if (active) {
-          setLayoutsLoading(false);
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [ui.project?.revision]);
+    void refreshPluginBusLayouts();
+    return () => { ++layoutsRequest.current; };
+  }, [refreshPluginBusLayouts]);
 
   useEffect(() => {
     registerAutomationSource(() => ({

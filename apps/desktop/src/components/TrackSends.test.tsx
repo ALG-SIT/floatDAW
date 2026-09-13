@@ -132,7 +132,7 @@ describe("TrackSends", () => {
 
   describe("formatBusChannels & isPortAvailable helpers", () => {
     it("formats channels correctly", () => {
-      const mockT = (key: string, params?: any) => {
+      const mockT = (key: string, params?: Record<string, string | number>) => {
         if (key === "send.mono") return "Mono";
         if (key === "send.stereo") return "Stereo";
         if (key === "send.channels") return `${params?.count} ch`;
@@ -371,6 +371,29 @@ describe("TrackSends", () => {
   });
 
   describe("Unavailable Option Handling", () => {
+    it("disables inactive and unsupported bus widths in every selector", async () => {
+      const layouts = mockLayouts.map((layout) => ({
+        ...layout,
+        inputs: layout.inputs.map((bus) => ({ ...bus, active: false })),
+        outputs: layout.outputs.map((bus) => ({ ...bus, channels: 6 })),
+      }));
+      await renderTrackSends({ layouts, sends: [{
+        source: audioTrack1.track_id, destination: audioTrack2.track_id,
+        gain: 0, enabled: true, pre_fader: false,
+        source_output: { instance: "inst-synth-1", bus: 1 },
+        destination_input: { instance: "inst-comp-2", bus: 1 },
+      }] });
+      expect(isPortAvailable({ instance: "inst-synth-1", bus: 1 }, "output", layouts)).toBe(false);
+      expect(isPortAvailable({ instance: "inst-comp-2", bus: 1 }, "input", layouts)).toBe(false);
+      const options = container.querySelectorAll<HTMLOptionElement>(
+        'option[value="inst-synth-1:1"], option[value="inst-comp-2:1"], option[value="plugin:track-audio-2:inst-comp-2:1"]',
+      );
+      expect(options.length).toBe(3);
+      for (const option of options) expect(option.disabled).toBe(true);
+      const destination = container.querySelector<HTMLSelectElement>('[aria-label="Destination input"]');
+      expect(destination?.querySelector('option[value=""]')).toBeFalsy();
+    });
+
     it("displays unavailable badge and preserves missing endpoints without silently rewriting", async () => {
       const onCommitGain = vi.fn();
       const onToggleEnabled = vi.fn();
@@ -521,103 +544,4 @@ describe("TrackSends", () => {
     });
   });
 
-  describe("CommandBus apply_batch & Failure Rollback", () => {
-    it("delegates mutations exclusively through CommandBus batch and preserves state on failure without optimistic mutation", async () => {
-      // Test the exact command generator and handler contracts used in App.tsx
-      const mockApplyBatch = vi.fn();
-      let sendsDraft: Record<string, number> = { "track-audio-1:track-audio-2": -18 };
-
-      const testSend: SendRoute = {
-        source: audioTrack1.track_id,
-        destination: audioTrack2.track_id,
-        gain: -6,
-        enabled: true,
-        pre_fader: true,
-        source_output: { instance: "inst-synth-1", bus: 1 },
-        destination_input: { instance: "inst-comp-2", bus: 1 },
-      };
-
-      // Handler mimicking App.tsx commitSendGain
-      const commitSendGain = (
-        source: string,
-        destination: string,
-        gain: number,
-        enabled: boolean,
-        pre_fader: boolean,
-        source_output?: { instance: string; bus: number } | null,
-        destination_input?: { instance: string; bus: number } | null,
-      ) => {
-        // Clears draft preview
-        const next = { ...sendsDraft };
-        delete next[`${source}:${destination}`];
-        sendsDraft = next;
-
-        // Dispatches to CommandBus WITHOUT optimistic project mutation
-        return mockApplyBatch({
-          label: "Set send gain",
-          commands: [{
-            kind: "upsert_send",
-            payload: {
-              source,
-              destination,
-              gain,
-              enabled,
-              pre_fader,
-              source_output: source_output ?? null,
-              destination_input: destination_input ?? null,
-            },
-          }],
-        });
-      };
-
-      // 1. Successful commit
-      mockApplyBatch.mockResolvedValueOnce(true);
-      await commitSendGain(
-        testSend.source,
-        testSend.destination,
-        -12,
-        testSend.enabled,
-        testSend.pre_fader,
-        testSend.source_output,
-        testSend.destination_input,
-      );
-
-      expect(mockApplyBatch).toHaveBeenCalledWith({
-        label: "Set send gain",
-        commands: [{
-          kind: "upsert_send",
-          payload: {
-            source: "track-audio-1",
-            destination: "track-audio-2",
-            gain: -12,
-            enabled: true,
-            pre_fader: true,
-            source_output: { instance: "inst-synth-1", bus: 1 },
-            destination_input: { instance: "inst-comp-2", bus: 1 },
-          },
-        }],
-      });
-      // Draft was cleared
-      expect(sendsDraft["track-audio-1:track-audio-2"]).toBeUndefined();
-
-      // 2. Failure rollback / rejection: no optimistic mutation occurs
-      mockApplyBatch.mockRejectedValueOnce(new Error("Command rejected by engine"));
-      await expect(
-        commitSendGain(
-          testSend.source,
-          testSend.destination,
-          -24,
-          testSend.enabled,
-          testSend.pre_fader,
-          testSend.source_output,
-          testSend.destination_input,
-        ),
-      ).rejects.toThrow("Command rejected by engine");
-
-      // Verify that the original send in the project remains completely untouched
-      expect(testSend.gain).toBe(-6);
-      expect(testSend.source_output).toEqual({ instance: "inst-synth-1", bus: 1 });
-      expect(testSend.destination_input).toEqual({ instance: "inst-comp-2", bus: 1 });
-    });
-  });
 });

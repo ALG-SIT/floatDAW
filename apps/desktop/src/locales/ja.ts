@@ -637,7 +637,7 @@ export const ja: Record<MessageKey, string> = {
   "hub.templatesEmptyDesc": "カスタムテンプレートは今後のライブラリ連携で利用可能になります。現在は新規プロジェクトから自由に制作を開始できます。",
   "hub.templatesStartBlank": "新規プロジェクトを作成",
   "hub.samplesTitle": "サンプル & デモ",
-  "hub.samplesDesc": "Floatで制作された完成曲デモやトラック構成を確認できます。",
+  "hub.samplesDesc": "短い演奏サンプルを開いて、Floatの音色やトラック構成を試せます。",
   "hub.samplesEmptyTitle": "サンプルプロジェクトはありません",
   "hub.samplesEmptyDesc": "ライブラリフォルダに配置されたデモ楽曲がここに表示されます。設定画面からライブラリフォルダを確認・変更できます。",
   "hub.samplesOpenSettings": "設定を開く…",

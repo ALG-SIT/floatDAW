@@ -603,7 +603,7 @@ export const ko: Record<MessageKey, string> = {
   "hub.templatesEmptyDesc": "프로젝트 라이브러리에 설정되면 맞춤 템플릿을 사용할 수 있습니다. 빈 프로젝트로 시작하거나 가이드 설정을 사용하세요.",
   "hub.templatesStartBlank": "빈 프로젝트로 시작",
   "hub.samplesTitle": "데모 프로젝트 및 샘플",
-  "hub.samplesDesc": "Float로 제작된 완성곡 데모와 멀티트랙 구성을 살펴보세요.",
+  "hub.samplesDesc": "짧은 연주 예제와 멀티트랙 구성을 열어 Float의 사운드를 살펴보세요.",
   "hub.samplesEmptyTitle": "설치된 샘플 프로젝트가 없습니다",
   "hub.samplesEmptyDesc": "라이브러리 폴더에 설치된 샘플 팩과 데모 곡이 여기에 나타납니다. 설정에서 라이브러리 폴더를 구성하세요.",
   "hub.samplesOpenSettings": "설정 열기…",

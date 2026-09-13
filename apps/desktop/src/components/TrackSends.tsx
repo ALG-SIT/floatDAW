@@ -67,7 +67,7 @@ export function isPortAvailable(
   if (!layout) return false;
   const buses: PluginBusInfo[] = direction === "input" ? layout.inputs : layout.outputs;
   const bus = buses.find((b) => b.index === port.bus);
-  return Boolean(bus && bus.active !== false);
+  return Boolean(bus && bus.active && (bus.channels === 1 || bus.channels === 2));
 }
 
 export function TrackSends({
@@ -184,7 +184,7 @@ export function TrackSends({
             type="button"
             className="sends-error-pill"
             onClick={onRefreshLayouts}
-            title={`${t("send.layoutsError")}: ${layoutsError}`}
+            title={t("send.layoutsError")}
             aria-label={t("send.layoutsError")}
           >
             !
@@ -202,7 +202,9 @@ export function TrackSends({
           // Check source availability
           const isSourceValid = isPortAvailable(send.source_output, "output", layouts);
           // Check destination availability
-          const isDestValid = isPortAvailable(send.destination_input, "input", layouts);
+          const isDestValid = send.destination_input
+            ? isPortAvailable(send.destination_input, "input", layouts)
+            : destTrack?.kind === "bus";
           const isRouteUnavailable = !isSourceValid || !isDestValid;
 
           // Build descriptive destination label
@@ -290,6 +292,7 @@ export function TrackSends({
                       <label className="send-port-label">{t("send.sourceOutput")}:</label>
                       <select
                         className="send-port-select"
+                        aria-label={t("send.sourceOutput")}
                         value={
                           !send.source_output
                             ? ""
@@ -319,6 +322,7 @@ export function TrackSends({
                           <option
                             key={`${out.instance}:${out.bus.index}`}
                             value={`${out.instance}:${out.bus.index}`}
+                            disabled={!out.bus.active || ![1, 2].includes(out.bus.channels)}
                           >
                             {out.plugin_name}: {out.bus.name} (
                             {formatBusChannels(out.bus.channels, t)})
@@ -339,6 +343,7 @@ export function TrackSends({
                       <label className="send-port-label">{t("send.destinationInput")}:</label>
                       <select
                         className="send-port-select"
+                        aria-label={t("send.destinationInput")}
                         value={
                           !send.destination_input
                             ? ""
@@ -370,6 +375,7 @@ export function TrackSends({
                           <option
                             key={`${inp.instance}:${inp.bus.index}`}
                             value={`${inp.instance}:${inp.bus.index}`}
+                            disabled={!inp.bus.active || ![1, 2].includes(inp.bus.channels)}
                           >
                             {inp.plugin_name}: {inp.bus.name}
                             {inp.bus.sidechain ? ` [${t("send.sidechain")}]` : ""} (
@@ -471,6 +477,7 @@ export function TrackSends({
                 <option
                   key={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
                   value={`plugin:${item.track_id}:${item.instance}:${item.bus.index}`}
+                            disabled={!item.bus.active || ![1, 2].includes(item.bus.channels)}
                 >
                   {item.track_name} &gt; {item.plugin_name}: {item.bus.name}
                   {item.bus.sidechain ? ` [${t("send.sidechain")}]` : ""} (

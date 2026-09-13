@@ -635,7 +635,7 @@ export const en = {
   "hub.templatesEmptyDesc": "Custom templates will be available once configured in your project library. You can start with a blank project or use guided setup.",
   "hub.templatesStartBlank": "Start Blank Project",
   "hub.samplesTitle": "Demo Projects & Samples",
-  "hub.samplesDesc": "Explore completed songs and multi-track arrangements made with Float.",
+  "hub.samplesDesc": "Explore short musical examples and multi-track arrangements made with Float.",
   "hub.samplesEmptyTitle": "No sample projects installed",
   "hub.samplesEmptyDesc": "Sample packs and demo songs will appear here when installed in your library folders. Configure your library folders in Settings.",
   "hub.samplesOpenSettings": "Open Settings…",
