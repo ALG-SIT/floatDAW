@@ -171,14 +171,18 @@ pub async fn create_startup_from_template(
     if destination.extension().is_none_or(|ext| ext != "floatproj") {
         destination.set_extension("floatproj");
     }
-    float_tools::create_project_from_template(
-        &crate::config_dir_for_app(&app)?,
-        &template_id,
-        &destination,
-        &app.package_info().version.to_string(),
-    )
-    .map_err(error_string)?;
-    state.choose(destination, crate::StartupProjectKind::Open)
+    let config = crate::config_dir_for_app(&app)?;
+    let version = app.package_info().version.to_string();
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.prepare_project(destination.clone(), || {
+            float_tools::create_project_from_template(&config, &template_id, &destination, &version)
+                .map(|_| ())
+                .map_err(error_string)
+        })
+    })
+    .await
+    .map_err(|_| "template creation could not finish".to_owned())?
 }
 
 /// Creates a separate project copy without changing the currently open project.

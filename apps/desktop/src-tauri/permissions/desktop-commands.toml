@@ -344,3 +344,43 @@ commands.allow = ["mcp_endpoint_info"]
 identifier = "allow-cancel-ai-request"
 description = "Allows cancelling an active AI partner request."
 commands.allow = ["cancel_ai_request"]
+
+[[permission]]
+identifier = "allow-get-startup-state"
+description = "Allows the trusted main window to use get startup state through the application service."
+commands.allow = ["get_startup_state"]
+
+[[permission]]
+identifier = "allow-choose-startup-project"
+description = "Allows the trusted main window to use choose startup project through the application service."
+commands.allow = ["choose_startup_project"]
+
+[[permission]]
+identifier = "allow-get-recent-projects"
+description = "Allows the trusted main window to use get recent projects through the application service."
+commands.allow = ["get_recent_projects"]
+
+[[permission]]
+identifier = "allow-remove-recent-project"
+description = "Allows the trusted main window to use remove recent project through the application service."
+commands.allow = ["remove_recent_project"]
+
+[[permission]]
+identifier = "allow-list-project-templates"
+description = "Allows the trusted main window to use list project templates through the application service."
+commands.allow = ["list_project_templates"]
+
+[[permission]]
+identifier = "allow-create-startup-from-template"
+description = "Allows the trusted main window to use create startup from template through the application service."
+commands.allow = ["create_startup_from_template"]
+
+[[permission]]
+identifier = "allow-create-project-from-template"
+description = "Allows the trusted main window to use create project from template through the application service."
+commands.allow = ["create_project_from_template"]
+
+[[permission]]
+identifier = "allow-save-project-template"
+description = "Allows the trusted main window to use save project template through the application service."
+commands.allow = ["save_project_template"]

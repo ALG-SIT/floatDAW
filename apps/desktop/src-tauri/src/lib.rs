@@ -115,6 +115,38 @@ impl Default for StartupState {
 }
 
 impl LaunchDocument {
+    pub(crate) fn prepare_project(
+        &self,
+        path: PathBuf,
+        prepare: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.state.lock().map_err(|_| "startup state unavailable")?;
+            if !matches!(state.phase, StartupPhase::Hub | StartupPhase::Error) {
+                return Err("project selection is already in progress".into());
+            }
+            state.phase = StartupPhase::Loading;
+            state.error = None;
+        }
+        // Disk copying is outside state locks and the audio callback. While it
+        // runs, Loading excludes another selection; the worker has no path yet.
+        if let Err(error) = prepare() {
+            self.set_state(StartupPhase::Error, Some(error.clone()));
+            return Err(error);
+        }
+        let mut pending = self
+            .path
+            .lock()
+            .map_err(|_| "startup selection unavailable")?;
+        *pending = Some(SelectedProject {
+            path,
+            force_new: false,
+        });
+        drop(pending);
+        self.ready.notify_all();
+        Ok(())
+    }
+
     pub(crate) fn set_state(&self, phase: StartupPhase, error: Option<String>) {
         if let Ok(mut state) = self.state.lock() {
             *state = StartupState { phase, error };
@@ -552,14 +584,8 @@ pub fn run() {
                     } else if matches!(
                         launch_document.state().phase,
                         StartupPhase::Hub | StartupPhase::Error
-                    ) && let Ok(mut pending) = launch_document.path.lock()
-                        && pending.is_none()
-                    {
-                        *pending = Some(SelectedProject {
-                            path,
-                            force_new: false,
-                        });
-                        launch_document.ready.notify_all();
+                    ) {
+                        let _ = launch_document.choose(path, StartupProjectKind::Open);
                     }
                 }
             }
@@ -1335,6 +1361,7 @@ mod startup_tests {
     #[test]
     fn new_project_rejects_existing_path() {
         let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
         let path =
             std::env::temp_dir().join(format!("float-startup-test-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"occupied").unwrap();
@@ -1346,10 +1373,36 @@ mod startup_tests {
     #[test]
     fn open_project_rejects_missing_path() {
         let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
         let path =
             std::env::temp_dir().join(format!("float-missing-{}.floatproj", uuid::Uuid::new_v4()));
         assert!(!path.exists());
         assert!(document.choose(path, StartupProjectKind::Open).is_err());
+    }
+
+    #[test]
+    fn template_preparation_excludes_other_selection_and_keeps_failure_visible() {
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        let path = std::env::temp_dir().join(format!("template-{}", uuid::Uuid::new_v4()));
+        let result = document.prepare_project(path.clone(), || {
+            assert_eq!(document.state().phase, StartupPhase::Loading);
+            assert!(
+                document
+                    .choose(path.clone(), StartupProjectKind::New)
+                    .is_err()
+            );
+            Err("missing template".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(document.state().phase, StartupPhase::Error);
+        assert_eq!(document.state().error.as_deref(), Some("missing template"));
+        assert!(document.path.lock().unwrap().is_none());
+        assert!(!path.exists());
+        document.prepare_project(path.clone(), || Ok(())).unwrap();
+        let pending = document.path.lock().unwrap().take().unwrap();
+        assert_eq!(pending.path, path);
+        assert!(!pending.force_new);
     }
 
     #[test]

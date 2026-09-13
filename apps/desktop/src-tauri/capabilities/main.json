@@ -75,6 +75,14 @@
     "allow-chat-ai",
     "allow-test-ai-provider",
     "allow-mcp-endpoint-info",
-    "allow-cancel-ai-request"
+    "allow-cancel-ai-request",
+    "allow-get-startup-state",
+    "allow-choose-startup-project",
+    "allow-get-recent-projects",
+    "allow-remove-recent-project",
+    "allow-list-project-templates",
+    "allow-create-startup-from-template",
+    "allow-create-project-from-template",
+    "allow-save-project-template"
   ]
 }

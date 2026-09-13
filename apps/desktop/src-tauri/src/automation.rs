@@ -335,8 +335,13 @@ fn method_params() -> Value {
         "import_media_new_track":["path","start_sample","job_id"], "export_audio":["config"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
-        "inject_midi":["events"]
-        ,"choose_startup_project":["kind","path?"],"remove_recent_project":["path"]
+        "inject_midi":["events"],
+        "get_startup_state":[], "get_recent_projects":[],
+        "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
+        "list_project_templates":[],
+        "create_startup_from_template":["template_id","path?"],
+        "create_project_from_template":["template_id","path"],
+        "save_project_template":["name","description"]
     })
 }
 
