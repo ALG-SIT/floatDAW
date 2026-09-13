@@ -120,7 +120,7 @@ impl PluginCatalogManager {
             .state
             .lock()
             .map_err(|_| "plugin catalog unavailable")?;
-        if matches!(state.status.phase, PluginScanPhase::Scanning) {
+        if state.started.is_some() {
             return Err("a plugin scan is already running".to_owned());
         }
         state.status.scan_id = state.status.scan_id.saturating_add(1);
@@ -149,6 +149,10 @@ impl PluginCatalogManager {
                 if state.status.scan_id != scan_id {
                     return;
                 }
+                if !matches!(state.status.phase, PluginScanPhase::Scanning) {
+                    state.started = None;
+                    return;
+                }
                 match result {
                     Ok(plugins) => {
                         state.status.phase = PluginScanPhase::Ready;
@@ -163,7 +167,12 @@ impl PluginCatalogManager {
                 }
                 state.started = None;
             })
-            .map_err(|error| format!("could not start plugin scanner: {error}"))?;
+            .map_err(|error| {
+                state.started = None;
+                state.status.phase = PluginScanPhase::Failed;
+                state.status.error = Some(format!("could not start plugin scanner: {error}"));
+                format!("could not start plugin scanner: {error}")
+            })?;
         Ok(scan_id)
     }
 
@@ -177,6 +186,18 @@ impl PluginCatalogManager {
             return Err("plugin is not present in the catalog".to_owned());
         };
         entry.enabled = enabled;
+        Ok(())
+    }
+
+    /// Applies persisted disabled identifiers to an already loaded catalog.
+    pub fn apply_disabled(&self, disabled: &[String]) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "plugin catalog unavailable")?;
+        for entry in &mut state.plugins {
+            entry.enabled = !disabled.iter().any(|id| id == &entry.id);
+        }
         Ok(())
     }
 }
@@ -249,5 +270,24 @@ mod tests {
         );
         let entries = catalog_entries(vec![descriptor], &["builtin:float.eq".to_owned()]);
         assert!(!entries[0].enabled);
+    }
+
+    #[test]
+    fn timed_out_scan_cannot_be_started_again_until_old_worker_finishes() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.started = Some(std::time::Instant::now() - SCAN_TIMEOUT);
+        }
+        assert!(matches!(
+            manager.snapshot().status.phase,
+            PluginScanPhase::TimedOut
+        ));
+        assert!(
+            manager
+                .start_scan(&crate::settings::PluginSettings::default())
+                .is_err()
+        );
     }
 }

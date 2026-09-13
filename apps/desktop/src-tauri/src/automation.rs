@@ -430,6 +430,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let settings_path = ctx.settings_path();
             let mut settings = crate::settings::load_settings(&settings_path)?;
             settings.plugins = preferences;
+            ctx.catalog.apply_disabled(&settings.plugins.disabled)?;
             crate::settings::save_settings(&settings_path, &settings)?;
             ok(Value::Null)
         }

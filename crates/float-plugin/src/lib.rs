@@ -149,6 +149,9 @@ pub enum Vst3ScanError {
     /// Scanner crashed or returned a non-success exit status.
     #[error("VST3 scanner exited unsuccessfully")]
     Crashed,
+    /// Scanner exceeded the bounded discovery deadline.
+    #[error("VST3 scanner timed out")]
+    TimedOut,
     /// Scanner returned malformed IPC data.
     #[error("VST3 scanner returned malformed JSON: {0}")]
     Protocol(#[from] serde_json::Error),
@@ -190,6 +193,21 @@ pub fn scan_vst3_isolated(
         .take()
         .expect("piped scanner stdin")
         .write_all(&serde_json::to_vec(&Request { paths })?)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(Vst3ScanError::Crashed);
+            }
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Vst3ScanError::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(Vst3ScanError::Crashed);

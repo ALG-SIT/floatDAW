@@ -945,12 +945,14 @@ pub async fn get_plugin_scan_status(
 #[tauri::command]
 pub async fn set_plugin_preferences(
     app: tauri::AppHandle,
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
     preferences: crate::settings::PluginSettings,
 ) -> Result<(), String> {
     let config_dir = crate::config_dir_for_app(&app)?;
     let settings_path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&settings_path)?;
     settings.plugins = preferences;
+    state.apply_disabled(&settings.plugins.disabled)?;
     crate::settings::save_settings(&settings_path, &settings)
 }
 
