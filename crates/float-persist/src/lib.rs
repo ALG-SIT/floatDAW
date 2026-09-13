@@ -12,6 +12,7 @@ mod journal;
 mod platform;
 mod schema;
 mod session;
+mod template;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -41,6 +42,7 @@ pub use journal::{
 };
 pub use schema::{LoadedProject, ProjectEnvelope, SCHEMA_VERSION, SchemaError};
 pub use session::{SessionGuard, SessionState, inspect_session};
+pub use template::{TemplateCopyError, copy_project_snapshot};
 
 const PROJECT_JSON: &str = "project.json";
 const PROJECT_JSON_TMP: &str = "project.json.tmp";
