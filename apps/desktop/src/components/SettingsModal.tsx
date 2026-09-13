@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, InputDeviceInfo, OutputDeviceView } from "../types";
+import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry } from "../types";
 import { useI18n } from "../i18n";
 import type { Language } from "../i18n";
+import { PluginsSettingsSection } from "./PluginsSettingsSection";
 
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
+
+export type SettingsTab = "general" | "audio" | "plugins" | "ai";
 
 export interface SettingsModalProps {
   settings: AppSettings;
@@ -23,10 +26,13 @@ export interface SettingsModalProps {
   onApplyAudio: () => void;
   onChangeAi: (ai: AppSettings["ai"]) => void;
   onClose: () => void;
-  initialTab?: "general" | "audio" | "ai";
+  initialTab?: SettingsTab;
+  onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
 }
 
-/** App-level settings dialog: General (language) and Audio (device/rates). */
+const TABS: SettingsTab[] = ["general", "audio", "plugins", "ai"];
+
+/** App-level settings dialog: General (language), Audio (device/rates), Plugins, and AI. */
 export default function SettingsModal({
   settings,
   outputDevices,
@@ -43,9 +49,10 @@ export default function SettingsModal({
   onChangeAi,
   onClose,
   initialTab,
+  onInsertPlugin,
 }: SettingsModalProps) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<"general" | "audio" | "ai">(initialTab ?? "general");
+  const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
   const audio = settings.audio;
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -170,6 +177,34 @@ export default function SettingsModal({
     }
   };
 
+  const handleTabKeyDown = (event: React.KeyboardEvent) => {
+    const currentIndex = TABS.indexOf(tab);
+    let nextIndex = -1;
+
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      event.preventDefault();
+      nextIndex = (currentIndex + 1) % TABS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      event.preventDefault();
+      nextIndex = (currentIndex - 1 + TABS.length) % TABS.length;
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      event.preventDefault();
+      nextIndex = TABS.length - 1;
+    }
+
+    if (nextIndex !== -1) {
+      const nextTab = TABS[nextIndex];
+      setTab(nextTab);
+      const tabButton = dialogRef.current?.querySelector<HTMLButtonElement>(
+        `button[data-tab='${nextTab}']`,
+      );
+      tabButton?.focus();
+    }
+  };
+
   return (
     <div className="export-dialog-backdrop" onClick={() => !busy && onClose()}>
       <div
@@ -182,14 +217,50 @@ export default function SettingsModal({
         onKeyDown={containFocus}
       >
         <h3 id="settings-dialog-title">{t("settings.title")}</h3>
-        <div className="settings-tabs" role="tablist" aria-label={t("settings.title")}>
-          <button role="tab" aria-selected={tab === "general"} aria-controls="settings-general-panel" className={tab === "general" ? "active" : ""} onClick={() => setTab("general")}>
+        <div
+          className="settings-tabs"
+          role="tablist"
+          aria-label={t("settings.title")}
+          onKeyDown={handleTabKeyDown}
+        >
+          <button
+            role="tab"
+            data-tab="general"
+            aria-selected={tab === "general"}
+            aria-controls="settings-general-panel"
+            className={tab === "general" ? "active" : ""}
+            onClick={() => setTab("general")}
+          >
             {t("settings.tabGeneral")}
           </button>
-          <button role="tab" aria-selected={tab === "audio"} aria-controls="settings-audio-panel" className={tab === "audio" ? "active" : ""} onClick={() => setTab("audio")}>
+          <button
+            role="tab"
+            data-tab="audio"
+            aria-selected={tab === "audio"}
+            aria-controls="settings-audio-panel"
+            className={tab === "audio" ? "active" : ""}
+            onClick={() => setTab("audio")}
+          >
             {t("settings.tabAudio")}
           </button>
-          <button role="tab" aria-selected={tab === "ai"} aria-controls="settings-ai-panel" className={tab === "ai" ? "active" : ""} onClick={() => setTab("ai")}>
+          <button
+            role="tab"
+            data-tab="plugins"
+            aria-selected={tab === "plugins"}
+            aria-controls="settings-plugins-panel"
+            className={tab === "plugins" ? "active" : ""}
+            onClick={() => setTab("plugins")}
+          >
+            {t("settings.tabPlugins")}
+          </button>
+          <button
+            role="tab"
+            data-tab="ai"
+            aria-selected={tab === "ai"}
+            aria-controls="settings-ai-panel"
+            className={tab === "ai" ? "active" : ""}
+            onClick={() => setTab("ai")}
+          >
             {t("settings.tabAi")}
           </button>
         </div>
@@ -320,6 +391,13 @@ export default function SettingsModal({
               </button>
             </div>
           </div>
+        )}
+
+        {tab === "plugins" && (
+          <PluginsSettingsSection
+            settings={settings}
+            onInsertPlugin={onInsertPlugin}
+          />
         )}
 
         {tab === "ai" && (

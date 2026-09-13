@@ -90,6 +90,7 @@ import type {
   GainReductionView,
   MasterSpectrumView,
   LoopEntry,
+  PluginCatalogEntry,
 } from "./types";
 import { formatMusicalTick } from "./renderer";
 
@@ -477,6 +478,52 @@ export function makeInsertBuiltinEffectCommand(
   return {
     label: `エフェクト「${pluginId}」を追加`,
     commands: [{ kind: "insert_effect", payload: { track: trackId, instance: instanceId, plugin_id: `builtin:${pluginId}`, at } }],
+  };
+}
+
+export function makeInsertPluginCommand(
+  trackId: string,
+  pluginId: string,
+  instanceId: string,
+  at: number,
+  pluginName?: string,
+): Batch {
+  return {
+    label: `プラグイン「${pluginName || pluginId}」を追加`,
+    commands: [
+      {
+        kind: "insert_effect",
+        payload: {
+          track: trackId,
+          instance: instanceId,
+          plugin_id: pluginId,
+          at,
+        },
+      },
+    ],
+  };
+}
+
+export function makeAddMidiTrackWithInstrumentCommand(
+  trackId: string,
+  name: string,
+  instrumentPluginId: string,
+  instanceId: string,
+): Batch {
+  return {
+    label: `MIDIトラック「${name}」を追加（${instrumentPluginId}）`,
+    commands: [
+      { kind: "add_track", payload: { id: trackId, kind: "midi", name } },
+      {
+        kind: "insert_effect",
+        payload: {
+          track: trackId,
+          instance: instanceId,
+          plugin_id: instrumentPluginId,
+          at: 0,
+        },
+      },
+    ],
   };
 }
 
@@ -1871,11 +1918,61 @@ export default function App() {
 
   const handleOpenPluginEditor = useCallback(async (instanceId: string) => {
     try {
-      await invoke("open_plugin_editor", { instanceId, instance_id: instanceId });
+      await invoke("open_plugin_editor", { instanceId });
     } catch (error) {
       console.error("Failed to open plugin editor:", error);
     }
   }, []);
+
+  const handleInsertPluginFromCatalog = useCallback(
+    (plugin: PluginCatalogEntry) => {
+      const currentSelectedTrack = tracks.find((track) => track.track_id === selectedTrackId) ?? null;
+      const instanceId = crypto.randomUUID();
+
+      if (plugin.role === "instrument") {
+        if (currentSelectedTrack && currentSelectedTrack.kind === "midi") {
+          const at = currentSelectedTrack.effects.length;
+          void applyBatch(
+            makeInsertPluginCommand(
+              currentSelectedTrack.track_id,
+              plugin.id,
+              instanceId,
+              at,
+              plugin.name,
+            ),
+          );
+        } else {
+          // If no track or selected track is audio/bus, add a new MIDI track with this exact instrument
+          const newTrackId = crypto.randomUUID();
+          void applyBatch(
+            makeAddMidiTrackWithInstrumentCommand(
+              newTrackId,
+              plugin.name || `MIDI ${tracks.length + 1}`,
+              plugin.id,
+              instanceId,
+            ),
+          );
+        }
+      } else {
+        const targetTrack = currentSelectedTrack || tracks[0];
+        if (targetTrack) {
+          const at = targetTrack.effects.length;
+          void applyBatch(
+            makeInsertPluginCommand(
+              targetTrack.track_id,
+              plugin.id,
+              instanceId,
+              at,
+              plugin.name,
+            ),
+          );
+        }
+      }
+
+      setShowSettings(false);
+    },
+    [selectedTrackId, tracks, applyBatch],
+  );
 
   useEffect(() => {
     // Cancellation + generation fencing (Codex F2): the async setup may resolve
@@ -4388,6 +4485,7 @@ export default function App() {
             });
           }}
           onClose={() => setShowSettings(false)}
+          onInsertPlugin={handleInsertPluginFromCatalog}
         />
       )}
       {showSaveTemplate && (

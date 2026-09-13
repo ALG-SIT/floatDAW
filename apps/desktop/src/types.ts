@@ -310,6 +310,7 @@ export interface AppSettings {
     metronome_volume: number;
   };
   library: { loop_folders: string[] };
+  plugins?: PluginSettings;
   ai?: {
     provider: "ollama" | "lm_studio" | "gemini" | null;
     endpoint: string | null;
@@ -866,5 +867,49 @@ export interface PluginEditorState {
 export interface OpenPluginEditorResult {
   kind: "generic" | "native";
   window_label: string | null;
+}
+
+// --- Plugin Discovery and Settings contract types ---
+
+export interface PluginSettings {
+  vst3_paths: string[];
+  clap_paths: string[];
+  disabled: string[];
+}
+
+export type PluginBackendKind = "builtin" | "clap" | "vst3" | "au";
+export type PluginRole = "effect" | "instrument" | "midi";
+
+export interface PluginCatalogEntry {
+  /** Stable backend-qualified identifier (e.g. "builtin:float.synth", "vst3:FabFilter Pro-Q 3") */
+  id: string;
+  /** Backend discriminator */
+  backend: PluginBackendKind;
+  /** Display name */
+  name: string;
+  /** Role / capability */
+  role: PluginRole;
+  /** Whether the backend currently reports the plug-in as available */
+  available: boolean;
+  /** Whether the user has enabled this plug-in */
+  enabled: boolean;
+  /** Optional source bundle path */
+  bundle_path: string | null;
+  /** Optional availability reason or failure detail */
+  availability_reason?: string;
+}
+
+export type PluginScanPhase = "idle" | "scanning" | "ready" | "failed" | "timed_out";
+
+export interface PluginScanStatus {
+  phase: PluginScanPhase;
+  scan_id: number;
+  discovered: number;
+  error: string | null;
+}
+
+export interface PluginCatalogSnapshot {
+  plugins: PluginCatalogEntry[];
+  status: PluginScanStatus;
 }
 

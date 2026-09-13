@@ -3,7 +3,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PluginEditorPage } from "./PluginEditorPage";
+import { PluginEditorPage, isExactPluginNotFoundError } from "./PluginEditorPage";
 import { I18nProvider } from "../i18n";
 import type { PluginEditorState } from "../types";
 
@@ -38,6 +38,22 @@ function dispatchPointerUp(element: HTMLElement) {
     : new MouseEvent("mouseup", { bubbles: true });
   element.dispatchEvent(evt);
 }
+
+describe("isExactPluginNotFoundError", () => {
+  it("detects exact plugin instance not found messages only", () => {
+    expect(isExactPluginNotFoundError(new Error("plugin instance not found: inst-123"))).toBe(true);
+    expect(isExactPluginNotFoundError(new Error("Instance not found"))).toBe(true);
+    expect(isExactPluginNotFoundError(new Error("plugin is not present in project"))).toBe(true);
+    expect(isExactPluginNotFoundError(new Error("not found in project"))).toBe(true);
+
+    // Rejects broad/generic transport failures
+    expect(isExactPluginNotFoundError(new Error("404 Not Found"))).toBe(false);
+    expect(isExactPluginNotFoundError(new Error("network error: connection closed"))).toBe(false);
+    expect(isExactPluginNotFoundError(new Error("IPC transport closed"))).toBe(false);
+    expect(isExactPluginNotFoundError(new Error("timeout after 5000ms"))).toBe(false);
+    expect(isExactPluginNotFoundError(null)).toBe(false);
+  });
+});
 
 describe("PluginEditorPage", () => {
   let container: HTMLDivElement;
@@ -354,27 +370,79 @@ describe("PluginEditorPage", () => {
     expect(pollCount).toBe(callCountAfterClosed);
   });
 
-  it("calls close_plugin_editor and cancels timer on unmount", async () => {
+  it("does NOT invoke close_plugin_editor on unmount or React StrictMode effect remount", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_editor_state") {
         return defaultState;
       }
-      if (cmd === "close_plugin_editor") {
-        return null;
+      return null;
+    });
+
+    // Mount inside React.StrictMode which mounts, unmounts, and remounts effects
+    await act(async () => {
+      root.render(
+        <React.StrictMode>
+          <I18nProvider initialLanguage="en">
+            <PluginEditorPage instanceId="inst-123" pollIntervalMs={500} />
+          </I18nProvider>
+        </React.StrictMode>,
+      );
+    });
+
+    // Verify initial mount succeeded
+    expect(container.textContent).toContain("Float Compressor");
+
+    // Unmount
+    await act(async () => {
+      root.unmount();
+    });
+
+    // Unmount must NOT have called close_plugin_editor!
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "close_plugin_editor",
+      expect.anything(),
+    );
+  });
+
+  it("does not close state on generic transport failures (404/network), retrying on next poll", async () => {
+    let pollCount = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") {
+        pollCount++;
+        if (pollCount === 1) {
+          return defaultState;
+        }
+        if (pollCount === 2) {
+          // Broad/generic 404 or network error
+          throw new Error("HTTP 404 Not Found");
+        }
+        // Recovered on 3rd poll
+        return {
+          ...defaultState,
+          revision: 2,
+        };
       }
       return null;
     });
 
     await renderPage();
+    expect(container.textContent).toContain("rev 1");
 
+    // Advance 500ms -> second poll fails with 404
     await act(async () => {
-      root.unmount();
+      await vi.advanceTimersByTimeAsync(500);
     });
 
-    expect(mockInvoke).toHaveBeenCalledWith(
-      "close_plugin_editor",
-      expect.objectContaining({ instanceId: "inst-123" }),
-    );
+    // Must NOT have transitioned to closed UI
+    expect(container.textContent).not.toContain("Plugin Not Found");
+    expect(container.textContent).toContain("Float Compressor");
+
+    // Advance another 500ms -> 3rd poll recovers
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(container.textContent).toContain("rev 2");
   });
 
   it("calls close_plugin_editor when clicking close button in header", async () => {

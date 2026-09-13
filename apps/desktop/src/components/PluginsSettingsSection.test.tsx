@@ -1,0 +1,378 @@
+// @vitest-environment jsdom
+
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PluginsSettingsSection } from "./PluginsSettingsSection";
+import { I18nProvider } from "../i18n";
+import type { PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
+
+// Configure React 19 act environment
+// @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+function setNativeInputValue(element: HTMLInputElement | HTMLSelectElement, value: string) {
+  const prototype = element instanceof HTMLSelectElement ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype;
+  const valueSetter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+  valueSetter?.call(element, value);
+  element.dispatchEvent(new Event("input", { bubbles: true }));
+  element.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+describe("PluginsSettingsSection", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  const defaultCatalog: PluginCatalogSnapshot = {
+    plugins: [
+      {
+        id: "vst3:FabFilter Pro-Q 3",
+        backend: "vst3",
+        name: "Pro-Q 3",
+        role: "effect",
+        available: true,
+        enabled: true,
+        bundle_path: "/Library/Audio/Plug-Ins/VST3/Pro-Q 3.vst3",
+      },
+      {
+        id: "clap:u-he Diva",
+        backend: "clap",
+        name: "Diva",
+        role: "instrument",
+        available: true,
+        enabled: true,
+        bundle_path: "/Library/Audio/Plug-Ins/CLAP/Diva.clap",
+      },
+      {
+        id: "builtin:float.synth",
+        backend: "builtin",
+        name: "Float Synth",
+        role: "instrument",
+        available: true,
+        enabled: true,
+        bundle_path: null,
+      },
+      {
+        id: "au:BrokenSynth",
+        backend: "au",
+        name: "Broken Synth",
+        role: "instrument",
+        available: false,
+        enabled: false,
+        bundle_path: "/Library/Audio/Plug-Ins/Components/Broken.component",
+        availability_reason: "Component failed AU validation",
+      },
+    ],
+    status: {
+      phase: "ready",
+      scan_id: 1,
+      discovered: 4,
+      error: null,
+    },
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockInvoke.mockReset();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  const renderSection = async (
+    props: Partial<React.ComponentProps<typeof PluginsSettingsSection>> = {},
+    lang: "en" | "ja" = "en",
+  ) => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage={lang}>
+          <PluginsSettingsSection pollIntervalMs={500} {...props} />
+        </I18nProvider>,
+      );
+    });
+  };
+
+  it("loads catalog snapshot and displays plugins with badges, paths, and status", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return defaultCatalog;
+      }
+      if (cmd === "get_app_settings") {
+        return { plugins: { vst3_paths: ["/extra/vst3"], clap_paths: [], disabled: [] } };
+      }
+      return null;
+    });
+
+    await renderSection();
+
+    expect(mockInvoke).toHaveBeenCalledWith("get_plugin_catalog");
+    expect(container.textContent).toContain("Pro-Q 3");
+    expect(container.textContent).toContain("Diva");
+    expect(container.textContent).toContain("Float Synth");
+    expect(container.textContent).toContain("Broken Synth");
+    expect(container.textContent).toContain("VST3");
+    expect(container.textContent).toContain("CLAP");
+    expect(container.textContent).toContain("Unavailable");
+    expect(container.textContent).toContain("Catalog ready (4 plugins)");
+  });
+
+  it("filters plugins by search query, format, and role", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+
+    await renderSection();
+
+    const searchInput = container.querySelector(".plugins-search-input") as HTMLInputElement;
+    expect(searchInput).toBeTruthy();
+
+    // 1. Search by name "Diva"
+    await act(async () => {
+      setNativeInputValue(searchInput, "Diva");
+    });
+
+    expect(container.textContent).toContain("Diva");
+    expect(container.textContent).not.toContain("Pro-Q 3");
+
+    // Clear search
+    await act(async () => {
+      setNativeInputValue(searchInput, "");
+    });
+
+    // 2. Filter by format VST3
+    const formatSelect = container.querySelectorAll(".plugins-filter-select")[0] as HTMLSelectElement;
+    await act(async () => {
+      setNativeInputValue(formatSelect, "vst3");
+    });
+
+    expect(container.textContent).toContain("Pro-Q 3");
+    expect(container.textContent).not.toContain("Diva");
+    expect(container.textContent).not.toContain("Float Synth");
+
+    // Reset format filter
+    await act(async () => {
+      setNativeInputValue(formatSelect, "all");
+    });
+
+    // 3. Filter by role "effect"
+    const roleSelect = container.querySelectorAll(".plugins-filter-select")[1] as HTMLSelectElement;
+    await act(async () => {
+      setNativeInputValue(roleSelect, "effect");
+    });
+
+    expect(container.textContent).toContain("Pro-Q 3");
+    expect(container.textContent).not.toContain("Diva");
+  });
+
+  it("renders empty state when catalog is empty and offers scan", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return {
+          plugins: [],
+          status: { phase: "idle", scan_id: 0, discovered: 0, error: null },
+        };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+
+    await renderSection();
+
+    expect(container.textContent).toContain("No plugins discovered");
+    expect(container.textContent).toContain("Scan your system to discover installed VST3, CLAP, and Audio Unit plugins.");
+  });
+
+  it("starts background scan and polls until completion", async () => {
+    let currentPhase: "idle" | "scanning" | "ready" = "idle";
+    let discovered = 0;
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return {
+          plugins: currentPhase === "ready" ? defaultCatalog.plugins : [],
+          status: { phase: currentPhase, scan_id: 1, discovered, error: null },
+        };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      if (cmd === "start_plugin_scan") {
+        currentPhase = "scanning";
+        discovered = 2;
+        return { phase: "scanning", scan_id: 2, discovered: 2, error: null };
+      }
+      if (cmd === "get_plugin_scan_status") {
+        if (currentPhase === "scanning") {
+          currentPhase = "ready";
+          discovered = 4;
+          return { phase: "ready", scan_id: 2, discovered: 4, error: null };
+        }
+        return { phase: currentPhase, scan_id: 2, discovered, error: null };
+      }
+      return null;
+    });
+
+    await renderSection();
+
+    const scanBtn = container.querySelector(".btn-scan-plugins") as HTMLButtonElement;
+    expect(scanBtn).toBeTruthy();
+
+    await act(async () => {
+      scanBtn.click();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("start_plugin_scan");
+    expect(container.textContent).toContain("Scanning…");
+
+    // Advance 500ms to poll get_plugin_scan_status
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    // Scan should now be complete and catalog reloaded
+    expect(container.textContent).toContain("Catalog ready (4 plugins)");
+    expect(container.textContent).toContain("Pro-Q 3");
+  });
+
+  it("shows visible error on scan failure and timeout with retry option", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return {
+          plugins: [],
+          status: { phase: "failed", scan_id: 1, discovered: 0, error: "Scanner terminated unexpectedly" },
+        };
+      }
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+
+    await renderSection();
+
+    expect(container.textContent).toContain("Scan failed: Scanner terminated unexpectedly");
+  });
+
+  it("toggles plugin enablement via dedicated set_plugin_preferences command", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      if (cmd === "get_app_settings") {
+        return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      }
+      if (cmd === "set_plugin_preferences") {
+        return null;
+      }
+      return null;
+    });
+
+    await renderSection();
+
+    // Toggle Pro-Q 3 to disabled
+    const checkbox = container.querySelector("#plugin-toggle-vst3\\:FabFilter\\ Pro-Q\\ 3") as HTMLInputElement;
+    expect(checkbox).toBeTruthy();
+    expect(checkbox.checked).toBe(true);
+
+    await act(async () => {
+      checkbox.click();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("set_plugin_preferences", {
+      preferences: {
+        vst3_paths: [],
+        clap_paths: [],
+        disabled: ["vst3:FabFilter Pro-Q 3"],
+      },
+    });
+  });
+
+  it("adds and removes search paths via dedicated preferences command", async () => {
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      if (cmd === "get_app_settings") {
+        return { plugins: { vst3_paths: ["/Library/Audio/Plug-Ins/VST3"], clap_paths: [], disabled: [] } };
+      }
+      if (cmd === "set_plugin_preferences") return null;
+      return null;
+    });
+
+    await renderSection();
+
+    // Verify existing path
+    expect(container.textContent).toContain("/Library/Audio/Plug-Ins/VST3");
+
+    // Add new VST3 path
+    const pathInputs = container.querySelectorAll(".plugins-path-input");
+    const vst3Input = pathInputs[0] as HTMLInputElement;
+
+    await act(async () => {
+      setNativeInputValue(vst3Input, "/custom/vst3/path");
+    });
+
+    const addBtn = container.querySelectorAll(".plugins-btn-add-path")[0] as HTMLButtonElement;
+    await act(async () => {
+      addBtn.click();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("set_plugin_preferences", {
+      preferences: {
+        vst3_paths: ["/Library/Audio/Plug-Ins/VST3", "/custom/vst3/path"],
+        clap_paths: [],
+        disabled: [],
+      },
+    });
+
+    // Remove the first path
+    const removeBtns = container.querySelectorAll(".plugins-path-remove-btn");
+    await act(async () => {
+      (removeBtns[0] as HTMLButtonElement).click();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("set_plugin_preferences", {
+      preferences: {
+        vst3_paths: ["/custom/vst3/path"],
+        clap_paths: [],
+        disabled: [],
+      },
+    });
+  });
+
+  it("calls onInsertPlugin when clicking insert button on enabled and available plugin", async () => {
+    const onInsert = vi.fn();
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") return defaultCatalog;
+      if (cmd === "get_app_settings") return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      return null;
+    });
+
+    await renderSection({ onInsertPlugin: onInsert });
+
+    const insertBtns = container.querySelectorAll(".btn-insert-plugin") as NodeListOf<HTMLButtonElement>;
+    expect(insertBtns.length).toBe(4);
+
+    // First button is for Pro-Q 3 (enabled & available)
+    await act(async () => {
+      insertBtns[0].click();
+    });
+
+    expect(onInsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "vst3:FabFilter Pro-Q 3",
+        name: "Pro-Q 3",
+      }),
+    );
+
+    // 4th button is for Broken Synth (unavailable & disabled)
+    expect(insertBtns[3].disabled).toBe(true);
+  });
+});

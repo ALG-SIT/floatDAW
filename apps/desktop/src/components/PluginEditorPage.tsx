@@ -12,6 +12,18 @@ export interface PluginEditorPageProps {
   pollIntervalMs?: number;
 }
 
+/** Detects only exact plugin instance not found errors, rejecting generic transport/404 failures */
+export function isExactPluginNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("instance not found") ||
+    msg.includes("plugin instance not found") ||
+    msg.includes("is not present in") ||
+    msg.includes("not found in project")
+  );
+}
+
 export function PluginEditorPage({
   instanceId,
   pollIntervalMs = 500,
@@ -51,7 +63,6 @@ export function PluginEditorPage({
     try {
       const res = await invoke<PluginEditorState>("get_plugin_editor_state", {
         instanceId,
-        instance_id: instanceId,
       });
 
       if (isClosedRef.current) return;
@@ -73,13 +84,17 @@ export function PluginEditorPage({
         currentRevisionRef.current = res.revision;
         setState(res);
       }
-    } catch {
-      // Instance not found or backend closed -> stop polling completely and show closed UI
+    } catch (err) {
       if (isClosedRef.current) return;
-      isClosedRef.current = true;
-      setIsClosed(true);
-      clearTimer();
-      return;
+      // Only transition to closed state on exact plugin instance not found
+      if (isExactPluginNotFoundError(err)) {
+        isClosedRef.current = true;
+        setIsClosed(true);
+        clearTimer();
+        return;
+      }
+      // Generic transport failures (e.g. temporary network/IPC hiccup) do NOT close the state.
+      // Next poll will retry.
     } finally {
       inFlightPollRef.current = false;
       setLoading(false);
@@ -102,10 +117,10 @@ export function PluginEditorPage({
     return () => {
       isClosedRef.current = true;
       clearTimer();
-      void invoke("close_plugin_editor", {
-        instanceId,
-        instance_id: instanceId,
-      }).catch(() => {});
+      // NOTE: Unmount must NOT invoke close_plugin_editor!
+      // React StrictMode intentionally mounts/unmounts/remounts effects,
+      // and closing the native window during effect cleanup is a bug.
+      // Only explicit close requests or OS-level window destruction close the window.
     };
   }, [instanceId, clearTimer, pollState]);
 
@@ -120,12 +135,9 @@ export function PluginEditorPage({
           "set_plugin_editor_parameter",
           {
             instanceId,
-            instance_id: instanceId,
             paramId,
-            param_id: paramId,
             value: nextValue,
             baseRevision,
-            base_revision: baseRevision,
           },
         );
 
@@ -158,7 +170,6 @@ export function PluginEditorPage({
     try {
       await invoke("close_plugin_editor", {
         instanceId,
-        instance_id: instanceId,
       });
     } catch {
       // Best-effort
