@@ -14,6 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+mod native_editor;
+
 use memmap2::{MmapMut, MmapOptions};
 use thiserror::Error;
 
@@ -48,8 +50,13 @@ const NOTE_EVENTS_COUNT_BASE: usize =
 const NOTE_EVENT_SIZE: usize = 12;
 const NOTE_EVENTS_DATA_BASE: usize =
     NOTE_EVENTS_COUNT_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU32>();
-const MAP_LEN: usize =
+/// Fixed-capacity event ring for native editor callbacks.
+pub const MAX_EDITOR_EVENTS: usize = 128;
+const EDITOR_EVENT_SEQUENCE: usize =
     NOTE_EVENTS_DATA_BASE + SANDBOX_RING_BLOCKS * MAX_BLOCK_PARAM_EVENTS * NOTE_EVENT_SIZE;
+const EDITOR_EVENT_SIZE: usize = 32; // sequence + kind/id + value + gesture id
+const EDITOR_EVENTS_DATA_BASE: usize = EDITOR_EVENT_SEQUENCE + std::mem::size_of::<AtomicU64>();
+const MAP_LEN: usize = EDITOR_EVENTS_DATA_BASE + MAX_EDITOR_EVENTS * EDITOR_EVENT_SIZE;
 
 const INPUT_SEQUENCE: usize = 0;
 const OUTPUT_SEQUENCE: usize = 8;
@@ -68,6 +75,8 @@ const AU_TENANT: &str = "au:audio-component-effect";
 pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
 /// Service-side heartbeat deadline used to classify a live but hung child as crashed.
 pub const SANDBOX_HEARTBEAT_DEADLINE: Duration = Duration::from_millis(500);
+/// Maximum time allowed for a foreign plug-in child to report its ready message.
+pub const SANDBOX_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 const HEALTH_AVAILABLE: u32 = 1;
 const HEALTH_BYPASSED_UNHEALTHY: u32 = 2;
@@ -90,6 +99,43 @@ pub enum SandboxError {
     /// A parameter was not known by the tenant.
     #[error("unknown sandbox parameter {0}")]
     UnknownParameter(String),
+}
+
+/// Preparation values used when starting an SDK-backed child.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SandboxPrepareOptions {
+    /// Project sample rate passed to the plug-in instance.
+    pub sample_rate: f64,
+    /// Maximum processing block in frames.
+    pub max_block_frames: usize,
+    /// Bounded child startup wait.
+    pub startup_timeout: Duration,
+}
+
+impl Default for SandboxPrepareOptions {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            max_block_frames: DEFAULT_SANDBOX_BLOCK_FRAMES,
+            startup_timeout: SANDBOX_STARTUP_TIMEOUT,
+        }
+    }
+}
+
+impl SandboxPrepareOptions {
+    fn validated(self) -> Result<Self, SandboxError> {
+        if !self.sample_rate.is_finite()
+            || self.sample_rate <= 0.0
+            || self.max_block_frames == 0
+            || self.max_block_frames > DEFAULT_SANDBOX_BLOCK_FRAMES
+            || self.startup_timeout.is_zero()
+        {
+            return Err(SandboxError::SharedMemory(
+                "invalid sandbox preparation options".to_owned(),
+            ));
+        }
+        Ok(self)
+    }
 }
 
 /// Coarse health state surfaced to UI and AI layers.
@@ -237,6 +283,55 @@ pub struct SandboxMidiEvent {
     pub data: [u8; 3],
 }
 
+/// Kind of a parameter event emitted by a native plug-in editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SandboxEditorEventKind {
+    /// The user began a parameter gesture.
+    BeginEdit = 1,
+    /// The user moved a parameter control.
+    PerformEdit = 2,
+    /// The user ended a parameter gesture.
+    EndEdit = 3,
+    /// The native editor window was closed by its title-bar close action.
+    WindowClosed = 4,
+}
+
+impl SandboxEditorEventKind {
+    fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::BeginEdit),
+            2 => Some(Self::PerformEdit),
+            3 => Some(Self::EndEdit),
+            4 => Some(Self::WindowClosed),
+            _ => None,
+        }
+    }
+}
+
+/// One bounded event emitted by a child-owned native editor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SandboxEditorEvent {
+    /// Event kind.
+    pub kind: SandboxEditorEventKind,
+    /// Plug-in parameter identifier in the backend's native numeric domain.
+    pub parameter_id: u32,
+    /// Parameter value in the backend's native domain: normalized for VST3
+    /// controller callbacks and display/plain for AUv2 callbacks.
+    pub value: f64,
+    /// Gesture identifier shared by Begin/Perform/End events.
+    pub gesture_id: u64,
+}
+
+/// Result of draining the fixed-capacity native editor event ring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SandboxEditorEventBatch {
+    /// Events in producer order.
+    pub events: Vec<SandboxEditorEvent>,
+    /// Number of events overwritten before the host drained them.
+    pub dropped: u64,
+}
+
 /// Parameter metadata exposed from a plugin instance.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
 pub struct SandboxParameterInfo {
@@ -288,6 +383,7 @@ pub struct SandboxGainChain {
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: AtomicU64,
     output_sequence: AtomicU64,
+    editor_read_sequence: AtomicU64,
     last_event_offset: AtomicU32,
     last_event_id: AtomicU32,
     underruns: AtomicU64,
@@ -301,6 +397,34 @@ pub struct SandboxGainChain {
     is_instrument: bool,
     child_stdin: Mutex<Option<ChildStdin>>,
     child_stdout: Mutex<Option<BufReader<ChildStdout>>>,
+}
+
+fn read_ready_with_timeout(
+    mut child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    timeout: Duration,
+) -> Result<(Child, Option<ChildStdin>, BufReader<ChildStdout>, String), SandboxError> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).map(|_| (reader, line));
+        let _ = sender.send(result);
+    });
+    let Ok(Ok((reader, line))) = receiver.recv_timeout(timeout) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SandboxError::SharedMemory(
+            "sandbox startup timed out".to_owned(),
+        ));
+    };
+    if line.is_empty() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(SandboxError::Unhealthy);
+    }
+    Ok((child, stdin, reader, line))
 }
 
 impl SandboxGainChain {
@@ -375,6 +499,22 @@ impl SandboxGainChain {
         bundle: impl AsRef<Path>,
         class_id: Option<&str>,
     ) -> Result<Self, SandboxError> {
+        Self::spawn_vst3_with_options(
+            executable,
+            bundle,
+            class_id,
+            SandboxPrepareOptions::default(),
+        )
+    }
+
+    /// Creates an SDK-backed VST3 tenant with explicit preparation settings.
+    pub fn spawn_vst3_with_options(
+        executable: impl AsRef<Path>,
+        bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
         let mut command = Command::new(executable.as_ref());
         command
@@ -384,6 +524,11 @@ impl SandboxGainChain {
             .arg(transport.path())
             .arg("--vst3-bundle")
             .arg(bundle.as_ref());
+        command
+            .arg("--sample-rate")
+            .arg(options.sample_rate.to_string())
+            .arg("--max-block")
+            .arg(options.max_block_frames.to_string());
         if let Some(class_id) = class_id {
             command.arg("--vst3-class").arg(class_id);
         }
@@ -394,9 +539,8 @@ impl SandboxGainChain {
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let (child, stdin, _reader, line) =
+            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         let is_clamped = ready.latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
         transport.child_delay_samples().store(
@@ -414,7 +558,7 @@ impl SandboxGainChain {
             ready,
             Some(child),
             stdin,
-            Some(reader),
+            Some(_reader),
         ))
     }
 
@@ -423,23 +567,38 @@ impl SandboxGainChain {
         executable: impl AsRef<Path>,
         component_id: &str,
     ) -> Result<Self, SandboxError> {
+        Self::spawn_au_with_options(executable, component_id, SandboxPrepareOptions::default())
+    }
+
+    /// Creates an AUv2 tenant with explicit preparation settings.
+    pub fn spawn_au_with_options(
+        executable: impl AsRef<Path>,
+        component_id: &str,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
-        let mut child = Command::new(executable.as_ref())
+        let mut command = Command::new(executable.as_ref());
+        command
             .arg("--tenant")
             .arg(AU_TENANT)
             .arg("--audio-shm")
             .arg(transport.path())
             .arg("--au-id")
             .arg(component_id)
+            .arg("--sample-rate")
+            .arg(options.sample_rate.to_string())
+            .arg("--max-block")
+            .arg(options.max_block_frames.to_string());
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let (child, stdin, reader, line) =
+            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
             transport,
@@ -485,6 +644,7 @@ impl SandboxGainChain {
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
+            editor_read_sequence: AtomicU64::new(0),
             last_event_offset: AtomicU32::new(u32::MAX),
             last_event_id: AtomicU32::new(u32::MAX),
             underruns: AtomicU64::new(0),
@@ -626,70 +786,139 @@ impl SandboxGainChain {
         )))
     }
 
-    /// Attaches the view to a parent window handle.
-    pub fn view_attach(&self, parent_handle: usize, platform: &str) -> Result<(), SandboxError> {
+    /// Opens a child-owned native editor window.
+    ///
+    /// The title is copied into the bounded command line and is never treated
+    /// as a native handle. Parent-process view pointers cannot cross this API.
+    pub fn open_editor(&self, title: &str) -> Result<(i32, i32), SandboxError> {
         if !self.cross_process {
-            return Ok(());
+            return Err(SandboxError::SharedMemory(
+                "native editor unavailable".to_owned(),
+            ));
         }
-        let cmd = format!("view_attach {parent_handle:#x} {platform}\n");
+        let title = title.replace(['\n', '\r'], " ");
+        let res = self.send_command_and_wait(&format!("editor_open {title}\n"))?;
+        if let Some(rest) = res.strip_prefix("ok ") {
+            let mut parts = rest.split_whitespace();
+            let width = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let height = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            return Ok((width, height));
+        }
+        Err(SandboxError::SharedMemory(format!(
+            "editor_open failed: {res}"
+        )))
+    }
+
+    /// Brings the child-owned editor window to the foreground.
+    pub fn focus_editor(&self) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Err(SandboxError::SharedMemory(
+                "native editor unavailable".to_owned(),
+            ));
+        }
+        let res = self.send_command_and_wait("editor_focus\n")?;
+        (res == "ok")
+            .then_some(())
+            .ok_or_else(|| SandboxError::SharedMemory(format!("editor_focus failed: {res}")))
+    }
+
+    /// Resizes the child-owned editor window.
+    pub fn resize_editor(&self, width: i32, height: i32) -> Result<(), SandboxError> {
+        if !self.cross_process {
+            return Err(SandboxError::SharedMemory(
+                "native editor unavailable".to_owned(),
+            ));
+        }
+        let cmd = format!("editor_resize {} {}\n", width.max(1), height.max(1));
         let res = self.send_command_and_wait(&cmd)?;
         if res == "ok" {
             Ok(())
         } else {
             Err(SandboxError::SharedMemory(format!(
-                "view_attach failed: {}",
+                "editor_resize failed: {}",
                 res
             )))
         }
     }
 
-    /// Resizes the view in the child process.
-    pub fn view_on_size(&self, width: i32, height: i32) -> Result<(), SandboxError> {
+    /// Returns the child-owned editor's current size, or `None` when closed.
+    pub fn editor_status(&self) -> Result<Option<(i32, i32)>, SandboxError> {
+        if !self.cross_process {
+            return Err(SandboxError::SharedMemory(
+                "native editor unavailable".to_owned(),
+            ));
+        }
+        let res = self.send_command_and_wait("editor_status\n")?;
+        if res == "closed" {
+            return Ok(None);
+        }
+        let mut parts = res.strip_prefix("open ").unwrap_or("").split_whitespace();
+        let width = parts.next().and_then(|value| value.parse().ok());
+        let height = parts.next().and_then(|value| value.parse().ok());
+        match (width, height) {
+            (Some(width), Some(height)) => Ok(Some((width, height))),
+            _ => Err(SandboxError::SharedMemory(format!(
+                "editor_status failed: {res}"
+            ))),
+        }
+    }
+
+    /// Closes the editor while keeping the audio processor alive.
+    pub fn close_editor(&self) -> Result<(), SandboxError> {
         if !self.cross_process {
             return Ok(());
         }
-        let cmd = format!("view_on_size {} {}\n", width, height);
-        let res = self.send_command_and_wait(&cmd)?;
+        let res = self.send_command_and_wait("editor_close\n")?;
         if res == "ok" {
             Ok(())
         } else {
             Err(SandboxError::SharedMemory(format!(
-                "view_on_size failed: {}",
+                "editor_close failed: {}",
                 res
             )))
         }
     }
 
-    /// Removes the view from its parent window.
-    pub fn view_removed(&self) -> Result<(), SandboxError> {
-        if !self.cross_process {
-            return Ok(());
+    /// Drains up to `max_events` native parameter callbacks on the non-RT side.
+    ///
+    /// The fixed-capacity ring is shared with the child. Events are copied into
+    /// owned memory before this call returns, so the returned batch is safe to
+    /// validate and forward through CommandBus.
+    pub fn drain_editor_events(&self, max_events: usize) -> SandboxEditorEventBatch {
+        let published = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let mut next = self
+            .editor_read_sequence
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        let mut dropped = 0;
+        if published >= next.saturating_add(MAX_EDITOR_EVENTS as u64) {
+            let first = published - MAX_EDITOR_EVENTS as u64 + 1;
+            dropped = first.saturating_sub(next);
+            next = first;
         }
-        let res = self.send_command_and_wait("view_removed\n")?;
-        if res == "ok" {
-            Ok(())
-        } else {
-            Err(SandboxError::SharedMemory(format!(
-                "view_removed failed: {}",
-                res
-            )))
+        let limit = max_events.min(MAX_EDITOR_EVENTS);
+        let mut events = Vec::with_capacity(limit.min(published.saturating_sub(next) as usize));
+        while next <= published && events.len() < limit {
+            let Some(event) = self.transport.read_editor_event(next) else {
+                dropped = dropped.saturating_add(1);
+                next = next.saturating_add(1);
+                continue;
+            };
+            events.push(event);
+            next = next.saturating_add(1);
         }
-    }
-
-    /// Closes the view and releases resources in the child process.
-    pub fn view_close(&self) -> Result<(), SandboxError> {
-        if !self.cross_process {
-            return Ok(());
-        }
-        let res = self.send_command_and_wait("view_close\n")?;
-        if res == "ok" {
-            Ok(())
-        } else {
-            Err(SandboxError::SharedMemory(format!(
-                "view_close failed: {}",
-                res
-            )))
-        }
+        self.editor_read_sequence
+            .store(next.saturating_sub(1), Ordering::Relaxed);
+        SandboxEditorEventBatch { events, dropped }
     }
 
     /// Returns the latency reported to PDC.
@@ -1255,6 +1484,34 @@ struct ParentWatch {
     last_check: Instant,
 }
 
+#[cfg(any(feature = "vst3-child", feature = "au-child"))]
+extern "C" fn native_editor_event_callback(
+    context: *mut std::ffi::c_void,
+    kind: u32,
+    parameter_id: u32,
+    value: f64,
+    gesture_id: u64,
+) {
+    let Some(kind) = SandboxEditorEventKind::from_raw(kind) else {
+        return;
+    };
+    if !value.is_finite() {
+        return;
+    }
+    // SAFETY: the callback is installed with the address of the child loop's
+    // live SandboxTransport and is cleared when that processor is dropped.
+    let transport = unsafe { context.cast::<SandboxTransport>().as_ref() };
+    let Some(transport) = transport else {
+        return;
+    };
+    transport.push_editor_event(SandboxEditorEvent {
+        kind,
+        parameter_id,
+        value,
+        gesture_id,
+    });
+}
+
 impl ParentWatch {
     const CHECK_PERIOD: Duration = Duration::from_millis(250);
 
@@ -1450,6 +1707,17 @@ pub fn run_vst3_audio_child(
     bundle: impl AsRef<Path>,
     class_id: Option<&str>,
 ) -> Result<(), SandboxError> {
+    run_vst3_audio_child_with_options(path, bundle, class_id, SandboxPrepareOptions::default())
+}
+
+/// Runs an SDK-backed VST3 audio child with explicit project preparation settings.
+pub fn run_vst3_audio_child_with_options(
+    path: impl AsRef<Path>,
+    bundle: impl AsRef<Path>,
+    class_id: Option<&str>,
+    options: SandboxPrepareOptions,
+) -> Result<(), SandboxError> {
+    let options = options.validated()?;
     let transport = SandboxTransport::open(path)?;
 
     // Clear restart flags before load
@@ -1461,11 +1729,15 @@ pub fn run_vst3_audio_child(
     let mut processor = float_vst3::Vst3Processor::load_class(
         bundle.as_ref(),
         class_id,
-        48_000.0,
-        DEFAULT_SANDBOX_BLOCK_FRAMES as i32,
+        options.sample_rate,
+        options.max_block_frames as i32,
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    processor.set_editor_event_sink(
+        (&transport as *const SandboxTransport).cast_mut().cast(),
+        Some(native_editor_event_callback),
+    );
 
     // Start background stdin reader thread for non-RT commands
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
@@ -1479,6 +1751,7 @@ pub fn run_vst3_audio_child(
     });
 
     let mut active_view: Option<float_vst3::Vst3View> = None;
+    let mut active_editor: Option<native_editor::NativeEditor> = None;
 
     // Gather parameter information with ranges
     let mut params = Vec::new();
@@ -1531,6 +1804,26 @@ pub fn run_vst3_audio_child(
     while transport.health().load(Ordering::Acquire) == 1 {
         if parent.parent_is_gone() {
             break;
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor.is_some() {
+            native_editor::NativeEditor::pump_events();
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor
+            .as_ref()
+            .is_some_and(|editor| editor.status().is_none())
+        {
+            active_editor = None;
+            if let Some(view) = active_view.take() {
+                let _ = view.removed();
+            }
+            transport.push_editor_event(SandboxEditorEvent {
+                kind: SandboxEditorEventKind::WindowClosed,
+                parameter_id: 0,
+                value: 0.0,
+                gesture_id: 0,
+            });
         }
         // Process non-RT view or state commands
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1593,27 +1886,59 @@ pub fn run_vst3_audio_child(
                     }
                     let _ = std::io::stdout().flush();
                 }
-                "view_attach" => {
-                    let mut attach_parts = arg.split_whitespace();
-                    let ptr_str = attach_parts.next().unwrap_or("");
-                    let platform = attach_parts.next().unwrap_or("NSView");
-                    let ptr_val = if let Some(stripped) = ptr_str.strip_prefix("0x") {
-                        u64::from_str_radix(stripped, 16).unwrap_or(0)
+                "editor_open" => {
+                    if active_editor.is_some() {
+                        println!("error already_open");
                     } else {
-                        ptr_str.parse::<u64>().unwrap_or(0)
-                    };
-                    if let Some(view) = &active_view {
-                        if view.attached(ptr_val as usize, platform).is_ok() {
-                            println!("ok");
-                        } else {
-                            println!("error attach_failed");
+                        if active_view.is_none() {
+                            active_view = processor.create_view();
                         }
-                    } else {
-                        println!("error no_view");
+                        if let Some(view) = &active_view {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let (width, height) = view.size().unwrap_or((640, 480));
+                                match native_editor::NativeEditor::create_content(width, height)
+                                    .and_then(|content| {
+                                        if view.attached_to_native_view(content).is_err() {
+                                            native_editor::NativeEditor::release_content(content);
+                                            return Err(
+                                                native_editor::NativeEditorError::OperationFailed,
+                                            );
+                                        }
+                                        native_editor::NativeEditor::open(
+                                            content, width, height, arg,
+                                        )
+                                    }) {
+                                    Ok(editor) => {
+                                        active_editor = Some(editor);
+                                        println!("ok {} {}", width, height);
+                                    }
+                                    Err(_) => println!("error open_failed"),
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                let _ = arg;
+                                println!("error unavailable");
+                            }
+                        } else {
+                            println!("error no_view");
+                        }
                     }
                     let _ = std::io::stdout().flush();
                 }
-                "view_on_size" => {
+                "editor_focus" => {
+                    match active_editor
+                        .as_ref()
+                        .map(native_editor::NativeEditor::focus)
+                    {
+                        Some(Ok(())) => println!("ok"),
+                        Some(Err(_)) => println!("error focus_failed"),
+                        None => println!("error no_editor"),
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                "editor_resize" => {
                     let mut size_parts = arg.split_whitespace();
                     let w = size_parts
                         .next()
@@ -1623,31 +1948,32 @@ pub fn run_vst3_audio_child(
                         .next()
                         .and_then(|s| s.parse::<i32>().ok())
                         .unwrap_or(0);
-                    if let Some(view) = &active_view {
-                        if view.on_size(w, h).is_ok() {
+                    if let (Some(view), Some(editor)) = (&active_view, &active_editor) {
+                        if view.on_size(w, h).is_ok() && editor.resize(w, h).is_ok() {
                             println!("ok");
                         } else {
                             println!("error resize_failed");
                         }
                     } else {
-                        println!("error no_view");
+                        println!("error no_editor");
                     }
                     let _ = std::io::stdout().flush();
                 }
-                "view_removed" => {
-                    if let Some(view) = &active_view {
-                        if view.removed().is_ok() {
-                            println!("ok");
-                        } else {
-                            println!("error remove_failed");
-                        }
-                    } else {
-                        println!("error no_view");
+                "editor_status" => {
+                    match active_editor
+                        .as_ref()
+                        .and_then(native_editor::NativeEditor::status)
+                    {
+                        Some((width, height)) => println!("open {} {}", width, height),
+                        None => println!("closed"),
                     }
                     let _ = std::io::stdout().flush();
                 }
-                "view_close" => {
-                    active_view = None;
+                "editor_close" => {
+                    active_editor = None;
+                    if let Some(view) = active_view.take() {
+                        let _ = view.removed();
+                    }
                     println!("ok");
                     let _ = std::io::stdout().flush();
                 }
@@ -1787,15 +2113,29 @@ pub fn run_vst3_audio_child(
 /// Runs an AUv2 AudioComponent audio child loop.
 #[cfg(feature = "au-child")]
 pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<(), SandboxError> {
+    run_au_audio_child_with_options(path, component_id, SandboxPrepareOptions::default())
+}
+
+/// Runs an AUv2 audio child with explicit project preparation settings.
+pub fn run_au_audio_child_with_options(
+    path: impl AsRef<Path>,
+    component_id: &str,
+    options: SandboxPrepareOptions,
+) -> Result<(), SandboxError> {
+    let options = options.validated()?;
     let transport = SandboxTransport::open(path)?;
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     let mut processor = float_au::AuProcessor::instantiate(
         &descriptor,
-        48_000.0,
-        DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+        options.sample_rate,
+        options.max_block_frames as u32,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    processor.set_editor_event_sink(
+        (&transport as *const SandboxTransport).cast_mut().cast(),
+        Some(native_editor_event_callback),
+    );
 
     let parameters = processor
         .parameters()
@@ -1834,6 +2174,8 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     });
 
     let mut last_sequence = 0_u64;
+    let mut active_view: Option<float_au::AuView> = None;
+    let mut active_editor: Option<native_editor::NativeEditor> = None;
     let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
     let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
     let mut last_heartbeat = Instant::now();
@@ -1842,6 +2184,24 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     while transport.health().load(Ordering::Acquire) == 1 {
         if parent.parent_is_gone() {
             break;
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor.is_some() {
+            native_editor::NativeEditor::pump_events();
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor
+            .as_ref()
+            .is_some_and(|editor| editor.status().is_none())
+        {
+            active_editor = None;
+            active_view = None;
+            transport.push_editor_event(SandboxEditorEvent {
+                kind: SandboxEditorEventKind::WindowClosed,
+                parameter_id: 0,
+                value: 0.0,
+                gesture_id: 0,
+            });
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             let cmd = cmd.trim();
@@ -1881,6 +2241,79 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
                     },
                     Err(_) => "error invalid_parameter".to_owned(),
                 },
+                "editor_open" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if active_editor.is_some() {
+                            "error already_open".to_owned()
+                        } else {
+                            if active_view.is_none() {
+                                active_view = processor.create_view();
+                            }
+                            let Some(view) = active_view.as_ref() else {
+                                return Err(SandboxError::SharedMemory(
+                                    "AU editor unavailable".to_owned(),
+                                ));
+                            };
+                            let (width, height) = view.size().unwrap_or((640, 480));
+                            match native_editor::NativeEditor::open(
+                                view.as_native_view(),
+                                width,
+                                height,
+                                arg,
+                            ) {
+                                Ok(editor) => {
+                                    active_editor = Some(editor);
+                                    format!("ok {width} {height}")
+                                }
+                                Err(_) => "error open_failed".to_owned(),
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        "error unavailable".to_owned()
+                    }
+                }
+                "editor_focus" => match active_editor
+                    .as_ref()
+                    .map(native_editor::NativeEditor::focus)
+                {
+                    Some(Ok(())) => "ok".to_owned(),
+                    Some(Err(_)) => "error focus_failed".to_owned(),
+                    None => "error no_editor".to_owned(),
+                },
+                "editor_resize" => {
+                    let mut sizes = arg.split_whitespace();
+                    let width = sizes
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    let height = sizes
+                        .next()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    match active_editor
+                        .as_ref()
+                        .map(|editor| editor.resize(width, height))
+                    {
+                        Some(Ok(())) => "ok".to_owned(),
+                        Some(Err(_)) => "error resize_failed".to_owned(),
+                        None => "error no_editor".to_owned(),
+                    }
+                }
+                "editor_status" => match active_editor
+                    .as_ref()
+                    .and_then(native_editor::NativeEditor::status)
+                {
+                    Some((width, height)) => format!("open {width} {height}"),
+                    None => "closed".to_owned(),
+                },
+                "editor_close" => {
+                    active_editor = None;
+                    active_view = None;
+                    "ok".to_owned()
+                }
                 _ => "error unsupported_command".to_owned(),
             };
             println!("{response}");
@@ -2086,6 +2519,11 @@ impl SandboxTransport {
         self.raw_latency_samples()
             .store(latency_samples, Ordering::Release);
         self.restart_component_flags().store(0, Ordering::Release);
+        self.editor_event_sequence().store(0, Ordering::Release);
+        for sequence in 0..MAX_EDITOR_EVENTS as u64 {
+            self.editor_event_slot_sequence(sequence)
+                .store(0, Ordering::Release);
+        }
         for block in 0..SANDBOX_RING_BLOCKS {
             self.param_event_count(block).store(0, Ordering::Release);
             self.note_event_count(block).store(0, Ordering::Release);
@@ -2160,6 +2598,78 @@ impl SandboxTransport {
 
     fn raw_latency_samples(&self) -> &AtomicU32 {
         self.atomic_u32(RAW_LATENCY_SAMPLES)
+    }
+
+    fn editor_event_sequence(&self) -> &AtomicU64 {
+        self.atomic_u64(EDITOR_EVENT_SEQUENCE)
+    }
+
+    fn editor_event_field(&self, sequence: u64, field: usize) -> usize {
+        let slot = sequence as usize % MAX_EDITOR_EVENTS;
+        EDITOR_EVENTS_DATA_BASE + slot * EDITOR_EVENT_SIZE + field
+    }
+
+    fn editor_event_kind(&self, sequence: u64) -> &AtomicU32 {
+        self.atomic_u32(self.editor_event_field(sequence, 8))
+    }
+
+    fn editor_event_slot_sequence(&self, sequence: u64) -> &AtomicU64 {
+        self.atomic_u64(self.editor_event_field(sequence, 0))
+    }
+
+    fn editor_event_parameter_id(&self, sequence: u64) -> &AtomicU32 {
+        self.atomic_u32(self.editor_event_field(sequence, 12))
+    }
+
+    fn editor_event_value(&self, sequence: u64) -> &AtomicU64 {
+        self.atomic_u64(self.editor_event_field(sequence, 16))
+    }
+
+    fn editor_event_gesture_id(&self, sequence: u64) -> &AtomicU64 {
+        self.atomic_u64(self.editor_event_field(sequence, 24))
+    }
+
+    fn push_editor_event(&self, event: SandboxEditorEvent) {
+        let sequence = self
+            .editor_event_sequence()
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.editor_event_parameter_id(sequence)
+            .store(event.parameter_id, Ordering::Relaxed);
+        self.editor_event_value(sequence)
+            .store(event.value.to_bits(), Ordering::Relaxed);
+        self.editor_event_gesture_id(sequence)
+            .store(event.gesture_id, Ordering::Relaxed);
+        self.editor_event_kind(sequence)
+            .store(event.kind as u32, Ordering::Relaxed);
+        self.editor_event_slot_sequence(sequence)
+            .store(sequence, Ordering::Release);
+        self.editor_event_sequence()
+            .store(sequence, Ordering::Release);
+    }
+
+    fn read_editor_event(&self, sequence: u64) -> Option<SandboxEditorEvent> {
+        if self.editor_event_sequence().load(Ordering::Acquire) < sequence
+            || self
+                .editor_event_slot_sequence(sequence)
+                .load(Ordering::Acquire)
+                != sequence
+        {
+            return None;
+        }
+        let kind = SandboxEditorEventKind::from_raw(
+            self.editor_event_kind(sequence).load(Ordering::Acquire),
+        )?;
+        Some(SandboxEditorEvent {
+            kind,
+            parameter_id: self
+                .editor_event_parameter_id(sequence)
+                .load(Ordering::Acquire),
+            value: f64::from_bits(self.editor_event_value(sequence).load(Ordering::Acquire)),
+            gesture_id: self
+                .editor_event_gesture_id(sequence)
+                .load(Ordering::Acquire),
+        })
     }
 
     fn param_event_count(&self, block: usize) -> &AtomicU32 {
@@ -2445,4 +2955,27 @@ fn discover_host_binary() -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod editor_event_tests {
+    use super::*;
+
+    #[test]
+    fn editor_ring_is_bounded_and_reports_overwrite() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        for index in 1..=(MAX_EDITOR_EVENTS as u64 + 3) {
+            transport.push_editor_event(SandboxEditorEvent {
+                kind: SandboxEditorEventKind::PerformEdit,
+                parameter_id: index as u32,
+                value: index as f64,
+                gesture_id: 7,
+            });
+        }
+        let published = transport.editor_event_sequence().load(Ordering::Acquire);
+        assert_eq!(published, (MAX_EDITOR_EVENTS + 3) as u64);
+        let first = published - MAX_EDITOR_EVENTS as u64 + 1;
+        assert_eq!(transport.read_editor_event(first).unwrap().parameter_id, 4);
+        assert!(transport.read_editor_event(1).is_none());
+    }
 }

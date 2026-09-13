@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+/// Callback used by the child-owned editor to report bounded GUI events.
+pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f64, u64);
+
 /// Environment variable pointing at a local Steinberg VST3 SDK checkout.
 pub const VST3_SDK_DIR_ENV: &str = "STEINBERG_VST3_SDK_DIR";
 /// Environment variable pointing at a CMake build directory containing examples.
@@ -308,6 +311,19 @@ impl Vst3Processor {
         ffi::clear_parameter_changes(self.raw);
     }
 
+    /// Installs a non-RT callback for controller gesture events.
+    ///
+    /// The callback is invoked by the plug-in's controller handler. Callers
+    /// should point it at a fixed-capacity child-owned queue; it must not block
+    /// or allocate because a plug-in may issue callbacks from its UI thread.
+    pub fn set_editor_event_sink(
+        &mut self,
+        context: *mut std::ffi::c_void,
+        callback: Option<EditorEventCallback>,
+    ) {
+        ffi::set_editor_event_sink(self.raw, context, callback);
+    }
+
     /// Accumulates one parameter change for the next processing block.
     pub fn add_parameter_change(&mut self, parameter_id: u32, sample_offset: i32, value: f64) {
         ffi::add_parameter_change(self.raw, parameter_id, sample_offset, value);
@@ -446,14 +462,21 @@ impl Vst3View {
         }
     }
 
-    /// Attaches the view to an opaque native parent window handle.
-    pub fn attached(&self, parent_handle: usize, platform_type: &str) -> Result<(), Vst3Error> {
+    /// Attaches the view to a child-owned native content view.
+    pub fn attached_to_native_view(
+        &self,
+        native_view: *mut std::ffi::c_void,
+    ) -> Result<(), Vst3Error> {
+        self.attached(native_view as usize, "NSView")
+    }
+
+    fn attached(&self, parent_handle: usize, platform_type: &str) -> Result<(), Vst3Error> {
         let c_platform = std::ffi::CString::new(platform_type).map_err(|_| Vst3Error::Runtime {
             reason: "platform type contained NUL".to_owned(),
         })?;
         // SAFETY: raw is a valid IPlugView, parent can be null or a window handle, c_platform is valid.
         let ok = unsafe {
-            ffi::float_vst3_view_attached(
+            ffi::float_vst3_view_attached_native(
                 self.raw,
                 parent_handle as *mut std::ffi::c_void,
                 c_platform.as_ptr(),
@@ -589,6 +612,11 @@ mod ffi {
             sample_offset: c_int,
             value: c_double,
         );
+        fn float_vst3_set_editor_event_sink(
+            handle: *mut FloatVst3Handle,
+            context: *mut c_void,
+            callback: Option<super::EditorEventCallback>,
+        );
         fn float_vst3_clear_note_events(handle: *mut FloatVst3Handle);
         fn float_vst3_add_midi_event(
             handle: *mut FloatVst3Handle,
@@ -644,7 +672,7 @@ mod ffi {
             height: *mut c_int,
         ) -> c_int;
         pub fn float_vst3_view_on_size(view: *mut c_void, width: c_int, height: c_int) -> c_int;
-        pub fn float_vst3_view_attached(
+        pub fn float_vst3_view_attached_native(
             view: *mut c_void,
             parent: *mut c_void,
             platform_type: *const c_char,
@@ -892,6 +920,14 @@ mod ffi {
         }
     }
 
+    pub fn set_editor_event_sink(
+        raw: *mut FloatVst3Handle,
+        context: *mut c_void,
+        callback: Option<super::EditorEventCallback>,
+    ) {
+        unsafe { float_vst3_set_editor_event_sink(raw, context, callback) }
+    }
+
     pub fn process(
         raw: *mut FloatVst3Handle,
         input_left: &[f32],
@@ -1022,6 +1058,13 @@ mod ffi {
 
     pub fn restart_component(_raw: *mut FloatVst3Handle) {}
 
+    pub fn set_editor_event_sink(
+        _raw: *mut FloatVst3Handle,
+        _context: *mut std::ffi::c_void,
+        _callback: Option<super::EditorEventCallback>,
+    ) {
+    }
+
     pub fn set_parameter_normalized(
         _raw: *mut FloatVst3Handle,
         _parameter_id: u32,
@@ -1125,7 +1168,7 @@ mod ffi {
     ) -> std::os::raw::c_int {
         0
     }
-    pub unsafe fn float_vst3_view_attached(
+    pub unsafe fn float_vst3_view_attached_native(
         _view: *mut std::ffi::c_void,
         _parent: *mut std::ffi::c_void,
         _platform_type: *const std::os::raw::c_char,

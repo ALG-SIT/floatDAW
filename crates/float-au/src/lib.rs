@@ -10,6 +10,9 @@ use thiserror::Error;
 /// Four-character AudioUnit type/subtype/manufacturer code.
 pub type FourCc = u32;
 
+/// Callback used by the child-owned AU editor to report bounded GUI events.
+pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f64, u64);
+
 /// `aufx`: audio effect that takes audio in and produces audio out.
 pub const AU_TYPE_EFFECT: FourCc = u32::from_be_bytes(*b"aufx");
 /// `aumf`: audio effect that additionally accepts MIDI.
@@ -223,6 +226,37 @@ pub struct AuProcessor {
     inner: platform::AuProcessorInner,
 }
 
+/// Native AUv2 editor view owned by one processor instance.
+pub struct AuView {
+    raw: *mut std::ffi::c_void,
+}
+
+impl AuView {
+    /// Returns the child-local NSView pointer for embedding in a child-owned window.
+    #[cfg(target_os = "macos")]
+    pub fn as_native_view(&self) -> *mut std::ffi::c_void {
+        unsafe { platform::float_au_cocoa_view_native_view(self.raw) }
+    }
+
+    /// Returns the view's preferred size.
+    #[cfg(target_os = "macos")]
+    pub fn size(&self) -> Result<(i32, i32), AuError> {
+        let mut width = 0;
+        let mut height = 0;
+        let ok = unsafe { platform::float_au_cocoa_view_size(self.raw, &mut width, &mut height) };
+        (ok != 0)
+            .then_some((width, height))
+            .ok_or(AuError::InvalidBuffer)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AuView {
+    fn drop(&mut self) {
+        unsafe { platform::float_au_cocoa_view_destroy(self.raw) }
+    }
+}
+
 impl AuProcessor {
     /// Instantiates and initializes an Audio Unit.
     ///
@@ -242,6 +276,20 @@ impl AuProcessor {
     /// Returns parameter metadata queried from the component's global scope.
     pub fn parameters(&self) -> &[AuParameter] {
         self.inner.parameters()
+    }
+
+    /// Creates the AU's Cocoa editor view when the component provides one.
+    pub fn create_view(&self) -> Option<AuView> {
+        self.inner.create_view()
+    }
+
+    /// Installs a non-RT callback for AU parameter gestures from its native editor.
+    pub fn set_editor_event_sink(
+        &mut self,
+        context: *mut std::ffi::c_void,
+        callback: Option<EditorEventCallback>,
+    ) {
+        self.inner.set_editor_event_sink(context, callback);
     }
 
     /// Sets one global-scope parameter at a block-local sample offset.
@@ -544,6 +592,20 @@ mod platform {
             format: *mut u32,
             error: *mut *const c_void,
         ) -> *const c_void;
+        fn float_au_cocoa_view_create(unit: AudioUnit) -> *mut c_void;
+        pub fn float_au_cocoa_view_native_view(view: *mut c_void) -> *mut c_void;
+        pub fn float_au_cocoa_view_size(
+            view: *mut c_void,
+            width: *mut i32,
+            height: *mut i32,
+        ) -> i32;
+        pub fn float_au_cocoa_view_destroy(view: *mut c_void);
+        fn float_au_editor_listener_install(
+            unit: AudioUnit,
+            context: *mut c_void,
+            callback: Option<super::EditorEventCallback>,
+        ) -> *mut c_void;
+        fn float_au_editor_listener_remove(listener: *mut c_void);
     }
 
     pub fn scan_types(types: &[super::FourCc]) -> Result<Vec<AuDescriptor>, AuError> {
@@ -594,9 +656,32 @@ mod platform {
         sample_rate: f64,
         has_audio_input: bool,
         parameters: Vec<AuParameter>,
+        editor_listener: Option<NonNull<c_void>>,
     }
 
     impl AuProcessorInner {
+        pub fn create_view(&self) -> Option<super::AuView> {
+            let raw = unsafe { float_au_cocoa_view_create(self.unit.as_ptr()) };
+            (!raw.is_null()).then_some(super::AuView { raw })
+        }
+
+        pub fn set_editor_event_sink(
+            &mut self,
+            context: *mut c_void,
+            callback: Option<super::EditorEventCallback>,
+        ) {
+            if let Some(listener) = self.editor_listener.take() {
+                unsafe { float_au_editor_listener_remove(listener.as_ptr()) };
+            }
+            let Some(callback) = callback else {
+                return;
+            };
+            let raw = unsafe {
+                float_au_editor_listener_install(self.unit.as_ptr(), context, Some(callback))
+            };
+            self.editor_listener = NonNull::new(raw);
+        }
+
         pub fn instantiate(
             descriptor: &AuDescriptor,
             sample_rate: f64,
@@ -639,6 +724,7 @@ mod platform {
                 // input elements, so the bus count decides.
                 has_audio_input: false,
                 parameters: Vec::new(),
+                editor_listener: None,
             };
             inner.has_audio_input = inner.input_element_count() > 0 && !descriptor.is_instrument();
             inner.configure(sample_rate, max_frames)?;
@@ -1100,6 +1186,9 @@ mod platform {
         fn drop(&mut self) {
             // SAFETY: unit is owned by this wrapper and may be uninitialized/disposed during drop.
             unsafe {
+                if let Some(listener) = self.editor_listener.take() {
+                    float_au_editor_listener_remove(listener.as_ptr());
+                }
                 let _ = AudioUnitUninitialize(self.unit.as_ptr());
                 let _ = AudioComponentInstanceDispose(self.unit.as_ptr());
             }
@@ -1209,6 +1298,18 @@ mod platform {
     pub struct AuProcessorInner;
 
     impl AuProcessorInner {
+        pub fn create_view(&self) -> Option<super::AuView> {
+            let _ = self;
+            None
+        }
+
+        pub fn set_editor_event_sink(
+            &mut self,
+            _context: *mut std::ffi::c_void,
+            _callback: Option<super::EditorEventCallback>,
+        ) {
+        }
+
         pub fn set_parameter(
             &mut self,
             _parameter_id: u32,

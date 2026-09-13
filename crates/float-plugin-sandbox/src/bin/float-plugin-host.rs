@@ -4,6 +4,25 @@
 compile_error!("vst3-child feature is NOT enabled in float-plugin-host binary!");
 
 use std::io::{BufRead, Write};
+use std::time::Duration;
+
+fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| pair[1].as_str())
+}
+
+fn preparation_options(args: &[String]) -> float_plugin_sandbox::SandboxPrepareOptions {
+    let mut options = float_plugin_sandbox::SandboxPrepareOptions::default();
+    if let Some(value) = option_value(args, "--sample-rate").and_then(|value| value.parse().ok()) {
+        options.sample_rate = value;
+    }
+    if let Some(value) = option_value(args, "--max-block").and_then(|value| value.parse().ok()) {
+        options.max_block_frames = value;
+    }
+    options.startup_timeout = Duration::from_secs(2);
+    options
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -13,14 +32,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "vst3-child")]
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
         // `--vst3-class` selects one Audio Module Class of a multi-class bundle.
-        let class_id = (args.len() == 8 && args[6] == "--vst3-class").then(|| args[7].as_str());
-        return float_plugin_sandbox::run_vst3_audio_child(&args[3], &args[5], class_id)
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        let class_id = option_value(&args, "--vst3-class");
+        return float_plugin_sandbox::run_vst3_audio_child_with_options(
+            &args[3],
+            &args[5],
+            class_id,
+            preparation_options(&args),
+        )
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
     #[cfg(feature = "au-child")]
-    if args.len() == 6 && args[2] == "--audio-shm" && args[4] == "--au-id" {
-        return float_plugin_sandbox::run_au_audio_child(&args[3], &args[5])
-            .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+    if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--au-id" {
+        return float_plugin_sandbox::run_au_audio_child_with_options(
+            &args[3],
+            &args[5],
+            preparation_options(&args),
+        )
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
     if args.len() == 4 && args[2] == "--audio-shm" {
         if args[1] == "builtin-test:dev.floatdaw.sandbox-hang" {

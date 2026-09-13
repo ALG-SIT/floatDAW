@@ -12,6 +12,7 @@
 #include "pluginterfaces/vst/vstspeaker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -317,6 +318,8 @@ struct LoadedModule {
     }
 };
 
+using EditorEventCallback = void (*)(void*, uint32_t, uint32_t, double, uint64_t);
+
 class FloatComponentHandler final : public IComponentHandler {
 public:
     explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
@@ -324,6 +327,11 @@ public:
 
     void set_restart_flags(std::atomic<uint32_t>* flags) {
         restart_flags = flags;
+    }
+
+    void set_editor_event_sink(void* context, EditorEventCallback callback) {
+        editor_context = context;
+        editor_callback = callback;
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -339,11 +347,29 @@ public:
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
 
-    tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API performEdit(ParamID, ParamValue) override {
+    tresult PLUGIN_API beginEdit(ParamID parameter) override {
+        if (editor_callback) {
+            active_gesture = next_gesture++;
+            editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
+                            active_gesture);
+        }
         return kResultOk;
     }
-    tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
+    tresult PLUGIN_API performEdit(ParamID parameter, ParamValue value) override {
+        if (editor_callback) {
+            editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
+                            active_gesture);
+        }
+        return kResultOk;
+    }
+    tresult PLUGIN_API endEdit(ParamID parameter) override {
+        if (editor_callback) {
+            editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
+                            active_gesture);
+            active_gesture = 0;
+        }
+        return kResultOk;
+    }
     tresult PLUGIN_API restartComponent(int32 flags) override {
         if (restart_flags) {
             restart_flags->fetch_or(flags);
@@ -353,6 +379,10 @@ public:
 
 private:
     std::atomic<uint32_t>* restart_flags {nullptr};
+    void* editor_context {nullptr};
+    EditorEventCallback editor_callback {nullptr};
+    uint64_t next_gesture {1};
+    uint64_t active_gesture {0};
 };
 
 struct FloatVst3Handle {
@@ -685,6 +715,13 @@ void float_vst3_destroy(FloatVst3Handle* handle) {
     delete handle;
 }
 
+void float_vst3_set_editor_event_sink(FloatVst3Handle* handle, void* context,
+                                      EditorEventCallback callback) {
+    if (handle) {
+        handle->handler.set_editor_event_sink(context, callback);
+    }
+}
+
 uint32_t float_vst3_latency_samples(FloatVst3Handle* handle) {
     return handle ? handle->latency : 0;
 }
@@ -986,7 +1023,7 @@ int32_t float_vst3_view_on_size(IPlugView* view, int32_t width, int32_t height) 
     return view->onSize(&rect) == kResultOk ? 1 : 0;
 }
 
-int32_t float_vst3_view_attached(IPlugView* view, void* parent, const char* platform_type) {
+int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const char* platform_type) {
     if (!view) return 0;
     FIDString type = kPlatformTypeHWND;
     if (platform_type && std::strcmp(platform_type, "NSView") == 0) {

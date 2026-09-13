@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 thiserror.workspace = true
 
+[build-dependencies]
+cc = "1.2"
+
 [lints.rust]
 missing_docs = "warn"
 unsafe_code = "allow"
