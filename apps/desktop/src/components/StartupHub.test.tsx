@@ -381,6 +381,33 @@ describe("StartupHub", () => {
     expect(container.textContent).toContain("Retry loading");
   });
 
+  it("allows closing settings while read-only settings and device loading is pending", async () => {
+    let resolveSettings!: (value: unknown) => void;
+    mockInvoke.mockImplementation((cmd) => {
+      if (cmd === "get_app_settings") {
+        return new Promise((resolve) => {
+          resolveSettings = resolve;
+        });
+      }
+      return [];
+    });
+
+    await renderHub();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>(".startup-hub-settings-btn")?.click();
+    });
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+
+    await act(async () => {
+      resolveSettings({});
+    });
+  });
+
   it("distinguishes saved pending audio notice from applied when projectless", async () => {
     let savedPayload: unknown = null;
     mockInvoke.mockImplementation(async (cmd, args) => {

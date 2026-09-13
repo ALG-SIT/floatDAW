@@ -138,22 +138,26 @@ export function StartupHub({
   const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const prevSettingsRef = useRef<AppSettings | null>(null);
+  const settingsRequestRef = useRef(0);
 
   // Surface retryable visible error when reading settings fails
   const openSettings = useCallback(async () => {
+    const request = ++settingsRequestRef.current;
     setShowSettings(true);
     setSettingsError(null);
     setSettingsNotice(null);
-    setSettingsBusy(true);
+    setSettingsLoading(true);
 
     try {
       const loaded = await invoke<AppSettings>("get_app_settings");
+      if (request !== settingsRequestRef.current) return;
       setAppSettings(loaded);
 
       // Best-effort device listing
@@ -161,13 +165,20 @@ export function StartupHub({
         invoke<OutputDeviceView[]>("output_devices").catch(() => []),
         invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []),
       ]);
+      if (request !== settingsRequestRef.current) return;
       setOutputDevices(outputs);
       setInputDevices(inputs);
     } catch (err) {
       setSettingsError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSettingsBusy(false);
+      if (request === settingsRequestRef.current) setSettingsLoading(false);
     }
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    settingsRequestRef.current += 1;
+    setShowSettings(false);
+    setSettingsLoading(false);
   }, []);
 
   // Serialize settings saves, rollback on failure, distinguish saved pending audio
@@ -213,7 +224,7 @@ export function StartupHub({
       if (showSettings) {
         if (e.key === "Escape" && !settingsBusy) {
           e.preventDefault();
-          setShowSettings(false);
+          closeSettings();
         }
         return;
       }
@@ -233,7 +244,7 @@ export function StartupHub({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [showSettings, settingsBusy, busy, onChooseProject, openSettings]);
+  }, [showSettings, settingsBusy, busy, onChooseProject, openSettings, closeSettings]);
 
   // Filtered recent projects
   const filteredRecents = useMemo(() => {
@@ -869,25 +880,25 @@ export function StartupHub({
           onChangeAi={(ai) => {
             void persistSettings({ ...appSettings, ai }, false);
           }}
-          onClose={() => setShowSettings(false)}
+          onClose={closeSettings}
         />
       )}
 
       {/* Visible Retryable Settings Error Dialog when read settings fails */}
       {showSettings && !appSettings && (
         <div
-          className="settings-overlay"
+          className="export-dialog-backdrop"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-error-dialog-title"
         >
-          <div className="settings-dialog">
+          <div className="export-dialog-content settings-dialog">
             <div className="settings-header">
               <h2 id="settings-error-dialog-title">{t("settings.title")}</h2>
               <button
                 type="button"
                 className="modal-close"
-                onClick={() => setShowSettings(false)}
+                onClick={closeSettings}
                 aria-label={t("settings.close")}
               >
                 ✕
@@ -895,13 +906,13 @@ export function StartupHub({
             </div>
             <div className="settings-section">
               <div
-                className="settings-error-banner"
-                role="alert"
+                className={settingsLoading ? "settings-notice" : "settings-error-banner"}
+                role={settingsLoading ? "status" : "alert"}
                 data-testid="settings-load-error"
               >
                 <Icon name="alert" size={20} />
                 <span>
-                  {settingsError ||
+                  {settingsLoading ? t("settings.loading") : settingsError ||
                     t("settings.loadFailed", { message: "Unknown error" })}
                 </span>
               </div>
@@ -918,7 +929,7 @@ export function StartupHub({
                 <button
                   type="button"
                   className="startup-hub-btn"
-                  onClick={() => setShowSettings(false)}
+                onClick={closeSettings}
                 >
                   <span>{t("settings.close")}</span>
                 </button>
