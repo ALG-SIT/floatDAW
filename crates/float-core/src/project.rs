@@ -1664,6 +1664,15 @@ impl MediaAsset {
 }
 
 /// v3 §3.1 mixer send routing state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginBusPort {
+    /// Plugin instance owning the bus.
+    pub instance: InstanceId,
+    /// Zero-based plugin bus index.
+    pub bus: u32,
+}
+
+/// v3 §3.1 mixer send routing state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SendRoute {
     /// Source track.
@@ -1677,6 +1686,12 @@ pub struct SendRoute {
     /// Whether the signal is tapped before source fader and mute.
     #[serde(default)]
     pub pre_fader: bool,
+    /// Optional source plugin output bus; None preserves the full-track route.
+    #[serde(default)]
+    pub source_output: Option<PluginBusPort>,
+    /// Optional destination plugin input bus; None preserves the full-track route.
+    #[serde(default)]
+    pub destination_input: Option<PluginBusPort>,
 }
 
 /// v3 §3.1 mixer routing state.

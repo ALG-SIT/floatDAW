@@ -130,6 +130,8 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         vec![media_asset()],
@@ -141,6 +143,8 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
         gain: Db::UNITY,
         enabled: true,
         pre_fader: false,
+        source_output: None,
+        destination_input: None,
     };
 
     assert!(matches!(
@@ -152,6 +156,8 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
     legacy_json.as_object_mut().unwrap().remove("pre_fader");
     let legacy: UpsertSend = serde_json::from_value(legacy_json).unwrap();
     assert!(!legacy.pre_fader);
+    assert!(legacy.source_output.is_none());
+    assert!(legacy.destination_input.is_none());
 }
 
 fn audio_clip(id: u128, sample: i64, length: i64) -> Clip {
