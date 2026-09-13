@@ -1569,6 +1569,10 @@ enum ServiceRequest {
         timing: crate::CallbackTimingSummary,
         response: mpsc::SyncSender<()>,
     },
+    NativePluginEditor {
+        instance: InstanceId,
+        response: mpsc::SyncSender<Option<crate::NativePluginEditor>>,
+    },
     ReinstantiatePlugins {
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
@@ -2151,6 +2155,20 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Gets a native view control handle without creating another processor.
+    pub fn native_plugin_editor(
+        &self,
+        instance: InstanceId,
+    ) -> Result<Option<crate::NativePluginEditor>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::NativePluginEditor { instance, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Recompiles and republishes the current project without a project edit.
     pub fn reinstantiate_plugins(&self) -> Result<ProjectRevision, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
@@ -2404,6 +2422,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::RecordCallbackTiming { timing, response } => {
                 service.record_callback_timing(timing);
                 let _ = response.send(());
+            }
+            ServiceRequest::NativePluginEditor { instance, response } => {
+                let _ = response.send(service.runtime.native_plugin_editor(instance));
             }
             ServiceRequest::ReinstantiatePlugins { response } => {
                 let _ = response.send(service.reinstantiate_plugins());

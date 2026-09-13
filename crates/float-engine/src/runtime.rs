@@ -440,6 +440,13 @@ impl PlaybackRuntime {
         self.graph.plugin_parameters()
     }
 
+    pub(crate) fn native_plugin_editor(
+        &self,
+        instance: InstanceId,
+    ) -> Option<crate::NativePluginEditor> {
+        self.graph.current.get().native_plugin_editor(instance)
+    }
+
     /// Stops transport, waits for the one RT callback to leave the graph, and
     /// captures live external plug-in states on the Service thread.
     pub(crate) fn capture_external_plugin_states(

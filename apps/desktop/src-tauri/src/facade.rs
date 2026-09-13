@@ -2504,6 +2504,16 @@ pub struct PluginEditorState {
 }
 
 impl DesktopFacade {
+    /// Returns the live native editor handle, if this is an available foreign processor.
+    pub fn native_plugin_editor(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<Option<float_engine::NativePluginEditor>, String> {
+        self.service
+            .native_plugin_editor(instance)
+            .map_err(|e| e.to_string())
+    }
+
     /// Reads one instance from one immutable engine snapshot.
     pub fn plugin_editor_state(
         &self,

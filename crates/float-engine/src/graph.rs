@@ -283,10 +283,10 @@ impl GraphCompiler {
             let mut hosted_processors = Vec::new();
             for effect in track.chain().iter() {
                 if !effect.enabled()
-                    && (effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn
+                    && (effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                         || clap_only)
                 {
-                    // Only built-in processors are cheap enough to keep instantiated
+                    // Legacy hosted CLAP chains are rebuilt when enabled; sandboxed
                     // while bypassed. A hosted or sandboxed backend owns OS resources,
                     // and a clap-only track replaces `processors` with the hosted chain
                     // further down, so a bypassed built-in there would be discarded.
@@ -328,6 +328,18 @@ impl GraphCompiler {
                     warnings.push(GraphCompileWarning {
                         code: "plugin_unavailable",
                         instance_id: effect.id(),
+                    });
+                    continue;
+                }
+                if !has_active_plugin_automation(track, effect.id())
+                    && let Some(chain) = pool.adopt_foreign(effect, project.meta().sample_rate())
+                {
+                    processors.push(CompiledProcessor {
+                        instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().id.clone(),
+                        bypassed: AtomicBool::new(!effect.enabled()),
+                        latency_samples: AtomicU32::new(chain.latency_samples()),
+                        processor: CompiledProcessorKind::SandboxGain(chain),
                     });
                     continue;
                 }
@@ -426,7 +438,7 @@ impl GraphCompiler {
                             latency_samples: std::sync::atomic::AtomicU32::new(
                                 chain.latency_samples(),
                             ),
-                            processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
+                            processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                         };
                         let mut valid = true;
                         for (parameter, value) in effect.params() {
@@ -465,7 +477,7 @@ impl GraphCompiler {
                                     * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
                             ),
                         ),
-                        processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
+                        processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                     };
                     let mut valid = true;
                     for (parameter, value) in effect.params() {
@@ -506,7 +518,7 @@ impl GraphCompiler {
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(chain.latency_samples()),
-                        processor: CompiledProcessorKind::SandboxGain(Box::new(chain)),
+                        processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                     };
                     let mut valid = true;
                     for (parameter, value) in effect.params() {
@@ -1160,7 +1172,28 @@ impl CompiledGraph {
                 }
             }
         }
-        BuiltinProcessorPool { entries }
+        let mut foreign = HashMap::new();
+        for track in &self.tracks {
+            for processor in &track.processors {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && let Some(effect) = live_project
+                        .tracks()
+                        .iter()
+                        .flat_map(|track| track.chain())
+                        .find(|effect| effect.id() == processor.instance_id)
+                {
+                    foreign.insert(
+                        processor.instance_id,
+                        PooledForeignProcessor {
+                            effect: effect.clone(),
+                            sample_rate: self.sample_rate,
+                            processor: Arc::clone(chain),
+                        },
+                    );
+                }
+            }
+        }
+        BuiltinProcessorPool { entries, foreign }
     }
 
     /// Returns effects bypassed during degraded compilation.
@@ -1400,6 +1433,27 @@ impl CompiledGraph {
             }
         }
         map
+    }
+
+    /// Returns a non-RT control handle for an existing sandbox instance.
+    pub(crate) fn native_plugin_editor(
+        &self,
+        instance: InstanceId,
+    ) -> Option<crate::NativePluginEditor> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .find_map(|processor| {
+                if processor.instance_id != instance {
+                    return None;
+                }
+                match &processor.processor {
+                    CompiledProcessorKind::SandboxGain(chain) => Some(crate::NativePluginEditor {
+                        chain: Arc::clone(chain),
+                    }),
+                    _ => None,
+                }
+            })
     }
 
     /// Captures every live external processor's opaque state outside the RT path.
@@ -2005,7 +2059,9 @@ impl Drop for CompiledGraph {
     fn drop(&mut self) {
         for track in &self.tracks {
             for processor in &track.processors {
-                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
+                    && Arc::strong_count(chain) == 1
+                {
                     chain.shutdown_child();
                 }
             }
@@ -2461,8 +2517,8 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 /// interior mutability and are only ever rendered by one graph at a time, so the
 /// new graph can adopt the live instance instead of building a fresh one.
 ///
-/// Only built-in processors are pooled. Hosted and sandboxed backends own OS
-/// resources with their own lifecycle and are rebuilt as before.
+/// Unchanged sandbox processors are retained too, so unrelated edits preserve
+/// native windows and live state. Hosted CLAP chains remain independently owned.
 ///
 /// An adopted processor is the one the callback is rendering right now, and a
 /// compile may be building a graph that is never published — a proposal, a batch
@@ -2473,6 +2529,13 @@ fn atomic_max_f32(target: &std::sync::atomic::AtomicU32, value: f32) {
 #[derive(Default)]
 pub struct BuiltinProcessorPool {
     entries: HashMap<InstanceId, PooledProcessor>,
+    foreign: HashMap<InstanceId, PooledForeignProcessor>,
+}
+
+struct PooledForeignProcessor {
+    effect: float_core::EffectInstance,
+    sample_rate: u32,
+    processor: Arc<SandboxGainChain>,
 }
 
 struct PooledProcessor {
@@ -2484,6 +2547,16 @@ struct PooledProcessor {
 }
 
 impl BuiltinProcessorPool {
+    fn adopt_foreign(
+        &self,
+        effect: &float_core::EffectInstance,
+        sample_rate: u32,
+    ) -> Option<Arc<SandboxGainChain>> {
+        let entry = self.foreign.get(&effect.id())?;
+        (entry.effect == *effect && entry.sample_rate == sample_rate)
+            .then(|| Arc::clone(&entry.processor))
+    }
+
     /// Returns the live processor for one effect instance, if it still matches.
     ///
     /// The plug-in id and sample rate must agree: a re-instantiated effect or a
@@ -2507,7 +2580,7 @@ impl BuiltinProcessorPool {
 
     /// Returns true when nothing can be adopted from this pool.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.foreign.is_empty()
     }
 }
 
@@ -2592,7 +2665,7 @@ fn for_each_controller_chase(
 
 enum CompiledProcessorKind {
     BuiltIn(Arc<RtPluginProcessor>),
-    SandboxGain(Box<SandboxGainChain>),
+    SandboxGain(Arc<SandboxGainChain>),
     Hosted {
         chain_index: usize,
         kind: HostedProcessorKind,
@@ -3454,6 +3527,67 @@ mod automation_tests {
                 curve: CurveShape::Linear,
             },
         ])
+    }
+
+    #[test]
+    fn unchanged_foreign_processor_survives_graph_retirement_and_failed_preview() {
+        use float_core::{
+            EffectInstance, MixerState, PluginBackendKind, PluginId, ProjectId, ProjectMeta,
+            TimeSignature, Track, TrackMixState,
+        };
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let effect = EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "foreign",
+            0,
+        );
+        let track = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            TrackKind::Audio,
+            "Foreign",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::new_v4()),
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let compiler = GraphCompiler::new().with_disabled_backends(DisabledPluginBackends::NONE);
+        let first = compiler
+            .compile(&project, &PlaybackMedia::new(), 0)
+            .unwrap();
+        let old = first.native_plugin_editor(instance).unwrap();
+        let pool = first.builtin_processor_pool(&project);
+        let second = compiler
+            .compile_reusing(&project, &PlaybackMedia::new(), 1, &pool)
+            .unwrap();
+        let retained = second.native_plugin_editor(instance).unwrap();
+        assert!(old.same_processor(&retained));
+        drop(pool);
+        drop(first);
+        assert_eq!(second.plugin_health()[0].health, PluginHealth::Available);
+        let preview = compiler
+            .compile(&project, &PlaybackMedia::new(), 2)
+            .unwrap();
+        assert!(!retained.same_processor(&preview.native_plugin_editor(instance).unwrap()));
+        drop(preview);
+        assert_eq!(second.plugin_health()[0].health, PluginHealth::Available);
     }
 
     #[test]
