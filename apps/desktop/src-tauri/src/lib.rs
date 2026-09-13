@@ -529,7 +529,10 @@ pub fn run() {
                 if let Some(path) = opened_project {
                     if app_handle.try_state::<Arc<DesktopRuntime>>().is_some() {
                         begin_warm_open_handoff(app_handle.clone(), path);
-                    } else if let Ok(mut pending) = launch_document.path.lock()
+                    } else if matches!(
+                        launch_document.state().phase,
+                        StartupPhase::Hub | StartupPhase::Error
+                    ) && let Ok(mut pending) = launch_document.path.lock()
                         && pending.is_none()
                     {
                         *pending = Some(SelectedProject {
