@@ -1909,6 +1909,19 @@ mod tests {
         ));
     }
 
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn sdk_output_parameter_queue_preserves_pairs_and_reports_overflow() {
+        unsafe extern "C" {
+            fn float_vst3_test_output_parameter_queue() -> std::os::raw::c_int;
+        }
+        // The C++ probe uses the production publisher and atomic cursors with
+        // concurrent producer/consumer threads, then fills the queue once to
+        // verify that unread entries are preserved and overflow is observable.
+        let result = unsafe { float_vst3_test_output_parameter_queue() };
+        assert_eq!(result, 1);
+    }
+
     #[test]
     fn rejects_non_sdk_directory() {
         let temp = tempfile::tempdir().unwrap();

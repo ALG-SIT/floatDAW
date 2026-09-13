@@ -19,6 +19,7 @@
 #include <cstring>
 #include <array>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(FLOAT_VST3_MACOS)
@@ -553,6 +554,35 @@ struct FloatVst3Handle {
     }
 };
 
+bool publish_output_parameter_change(FloatVst3Handle& handle, ParamID parameter_id,
+                                     ParamValue value) {
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    uint64_t value_bits = 0;
+    static_assert(sizeof(value_bits) == sizeof(value));
+    std::memcpy(&value_bits, &value, sizeof(value_bits));
+    // The processing callback is the sole producer. Reserve only when the
+    // consumer has released space; an unread slot is never overwritten.
+    const uint64_t previous =
+        handle.output_parameter_write_sequence.load(std::memory_order_relaxed);
+    const uint64_t read =
+        handle.output_parameter_read_sequence.load(std::memory_order_acquire);
+    if (previous - read >= kOutputParameterQueueCapacity) {
+        handle.output_parameter_overflow_count.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t sequence = previous + 1;
+    auto& slot = handle.output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+    // The write-sequence release publishes the slot contents to the child
+    // main-thread consumer. The slot sequence is a second integrity check.
+    slot.parameter_id.store(parameter_id, std::memory_order_relaxed);
+    slot.value_bits.store(value_bits, std::memory_order_relaxed);
+    slot.sequence.store(sequence, std::memory_order_release);
+    handle.output_parameter_write_sequence.store(sequence, std::memory_order_release);
+    return true;
+}
+
 void publish_output_parameter_changes(FloatVst3Handle& handle) {
     const int32 count = handle.output_params.getParameterCount();
     for (int32 index = 0; index < count; ++index) {
@@ -566,31 +596,9 @@ void publish_output_parameter_changes(FloatVst3Handle& handle) {
         }
         int32 sample_offset = 0;
         ParamValue value = 0.0;
-        if (queue->getPoint(point_count - 1, sample_offset, value) != kResultOk ||
-            !std::isfinite(value)) {
-            continue;
+        if (queue->getPoint(point_count - 1, sample_offset, value) == kResultOk) {
+            (void)publish_output_parameter_change(handle, queue->getParameterId(), value);
         }
-        uint64_t value_bits = 0;
-        static_assert(sizeof(value_bits) == sizeof(value));
-        std::memcpy(&value_bits, &value, sizeof(value_bits));
-        // The processing callback is the sole producer. Reserve only when the
-        // consumer has released space; an unread slot is never overwritten.
-        const uint64_t previous =
-            handle.output_parameter_write_sequence.load(std::memory_order_relaxed);
-        const uint64_t read =
-            handle.output_parameter_read_sequence.load(std::memory_order_acquire);
-        if (previous - read >= kOutputParameterQueueCapacity) {
-            handle.output_parameter_overflow_count.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        const uint64_t sequence = previous + 1;
-        auto& slot = handle.output_parameter_queue[sequence % kOutputParameterQueueCapacity];
-        // The write-sequence release publishes the slot contents to the child
-        // main-thread consumer. The slot sequence is a second integrity check.
-        slot.parameter_id.store(queue->getParameterId(), std::memory_order_relaxed);
-        slot.value_bits.store(value_bits, std::memory_order_relaxed);
-        slot.sequence.store(sequence, std::memory_order_release);
-        handle.output_parameter_write_sequence.store(sequence, std::memory_order_release);
     }
 }
 
@@ -1019,6 +1027,87 @@ int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
 
 uint64_t float_vst3_output_parameter_change_overflow_count(FloatVst3Handle* handle) {
     return handle ? handle->output_parameter_overflow_count.load(std::memory_order_acquire) : 0;
+}
+
+// Test-only boundary probe. It exercises the same production publisher and
+// cursors from concurrent producer/consumer threads, including full-queue
+// refusal. The Rust test declaration is cfg-gated, so this is not part of the
+// public adapter API.
+int32_t float_vst3_test_output_parameter_queue() {
+    constexpr uint64_t kStressCount = 4096;
+    auto* handle = new FloatVst3Handle();
+    std::atomic<bool> producer_done {false};
+    std::atomic<bool> valid {true};
+    std::atomic<uint64_t> consumed {0};
+    std::thread consumer([&] {
+        uint64_t read = 0;
+        while (!producer_done.load(std::memory_order_acquire) ||
+               read < handle->output_parameter_write_sequence.load(std::memory_order_acquire)) {
+            const uint64_t published =
+                handle->output_parameter_write_sequence.load(std::memory_order_acquire);
+            while (read < published) {
+                const uint64_t sequence = ++read;
+                auto& slot = handle->output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+                if (slot.sequence.load(std::memory_order_acquire) != sequence ||
+                    slot.parameter_id.load(std::memory_order_relaxed) != sequence) {
+                    valid.store(false, std::memory_order_release);
+                    break;
+                }
+                uint64_t value_bits = slot.value_bits.load(std::memory_order_relaxed);
+                ParamValue value = 0.0;
+                std::memcpy(&value, &value_bits, sizeof(value));
+                if (value != static_cast<ParamValue>(sequence)) {
+                    valid.store(false, std::memory_order_release);
+                    break;
+                }
+                consumed.fetch_add(1, std::memory_order_relaxed);
+                handle->output_parameter_read_sequence.store(read, std::memory_order_release);
+            }
+            if (read == published) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    for (uint64_t sequence = 1; sequence <= kStressCount; ++sequence) {
+        while (handle->output_parameter_write_sequence.load(std::memory_order_relaxed) -
+                   handle->output_parameter_read_sequence.load(std::memory_order_acquire) >=
+               kOutputParameterQueueCapacity) {
+            std::this_thread::yield();
+        }
+        if (!publish_output_parameter_change(*handle, static_cast<ParamID>(sequence),
+                                             static_cast<ParamValue>(sequence))) {
+            valid.store(false, std::memory_order_release);
+            break;
+        }
+    }
+    producer_done.store(true, std::memory_order_release);
+    consumer.join();
+    const bool stress_ok = valid.load(std::memory_order_acquire) &&
+                           consumed.load(std::memory_order_acquire) == kStressCount &&
+                           handle->output_parameter_overflow_count.load(std::memory_order_acquire) == 0;
+    delete handle;
+    if (!stress_ok) {
+        return 0;
+    }
+
+    auto* full = new FloatVst3Handle();
+    for (uint64_t sequence = 1; sequence <= kOutputParameterQueueCapacity; ++sequence) {
+        if (!publish_output_parameter_change(*full, static_cast<ParamID>(sequence),
+                                             static_cast<ParamValue>(sequence))) {
+            delete full;
+            return 0;
+        }
+    }
+    const bool rejected =
+        !publish_output_parameter_change(*full, static_cast<ParamID>(kOutputParameterQueueCapacity + 1),
+                                         static_cast<ParamValue>(kOutputParameterQueueCapacity + 1));
+    const bool full_ok = rejected &&
+                         full->output_parameter_write_sequence.load(std::memory_order_acquire) ==
+                             kOutputParameterQueueCapacity &&
+                         full->output_parameter_overflow_count.load(std::memory_order_acquire) == 1;
+    delete full;
+    return full_ok ? 1 : 0;
 }
 
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
