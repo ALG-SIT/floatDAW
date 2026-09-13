@@ -40,6 +40,11 @@ const OUTPUT_BASE: usize = INPUT_BASE + RING_SAMPLES * std::mem::size_of::<Atomi
 const AUDIO_MAP_LEN: usize = OUTPUT_BASE + RING_SAMPLES * std::mem::size_of::<AtomicU32>();
 
 const RESTART_COMPONENT_FLAGS: usize = 48;
+// Component-handler restart requests are raised by the VST3 worker-side SDK
+// callback. The worker acknowledges `RESTART_PAUSE_REQUEST` before the child
+// main thread invokes the SDK lifecycle cycle, then clears it to resume audio.
+const RESTART_PAUSE_REQUEST: u32 = 1 << 4;
+const RESTART_PAUSED: u32 = 1 << 5;
 const LATENCY_CLAMPED: usize = 52;
 const RAW_LATENCY_SAMPLES: usize = 56;
 
@@ -382,6 +387,17 @@ fn valid_bus_buffer(
     }
     (channels == 1 && left.is_some() && right.is_none())
         || (channels == 2 && left.is_some() && right.is_some())
+}
+
+fn zero_sandbox_outputs(outputs: &mut [SandboxOutputBus<'_>], frames: usize) {
+    for bus in outputs {
+        for sample in bus.left.iter_mut().take(frames) {
+            *sample = 0.0;
+        }
+        for sample in bus.right.iter_mut().take(frames) {
+            *sample = 0.0;
+        }
+    }
 }
 
 /// Kind of a parameter event emitted by a native plug-in editor.
@@ -1543,41 +1559,65 @@ impl SandboxGainChain {
         inputs: &[SandboxInputBus<'_>],
         outputs: &mut [SandboxOutputBus<'_>],
     ) -> bool {
-        let frames = frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES);
-        if inputs.len() > MAX_AUDIO_BUSES || outputs.len() > MAX_AUDIO_BUSES {
+        if frames > DEFAULT_SANDBOX_BLOCK_FRAMES
+            || inputs.len() > MAX_AUDIO_BUSES
+            || outputs.len() > MAX_AUDIO_BUSES
+        {
+            zero_sandbox_outputs(outputs, frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES));
             return false;
         }
-        for bus in inputs {
-            if !valid_bus_buffer(bus.index, bus.channels, bus.left, bus.right, frames)
-                || !self
-                    .bus_inputs
+        let active_input_count = self
+            .bus_inputs
+            .iter()
+            .filter(|descriptor| descriptor.active)
+            .count();
+        let active_output_count = self
+            .bus_outputs
+            .iter()
+            .filter(|descriptor| descriptor.active)
+            .count();
+        if inputs.len() != active_input_count || outputs.len() != active_output_count {
+            zero_sandbox_outputs(outputs, frames);
+            return false;
+        }
+        for (position, bus) in inputs.iter().enumerate() {
+            let Some(descriptor) = self.bus_inputs.iter().filter(|d| d.active).nth(position) else {
+                zero_sandbox_outputs(outputs, frames);
+                return false;
+            };
+            if bus.index != descriptor.index
+                || bus.channels != descriptor.channels
+                || !valid_bus_buffer(bus.index, bus.channels, bus.left, bus.right, frames)
+                || inputs[..position]
                     .iter()
-                    .any(|d| d.index == bus.index && d.active)
+                    .any(|previous| previous.index == bus.index)
             {
+                zero_sandbox_outputs(outputs, frames);
                 return false;
             }
         }
-        for bus in outputs.iter() {
-            if bus.channels != 1 && bus.channels != 2
+        for (position, bus) in outputs.iter().enumerate() {
+            let Some(descriptor) = self.bus_outputs.iter().filter(|d| d.active).nth(position)
+            else {
+                zero_sandbox_outputs(outputs, frames);
+                return false;
+            };
+            if bus.index != descriptor.index
+                || bus.channels != descriptor.channels
+                || bus.channels != 1 && bus.channels != 2
                 || bus.left.len() < frames
                 || (bus.channels == 2 && bus.right.len() < frames)
-                || !self
-                    .bus_outputs
+                || (bus.channels == 1 && !bus.right.is_empty())
+                || outputs[..position]
                     .iter()
-                    .any(|d| d.index == bus.index && d.active)
+                    .any(|previous| previous.index == bus.index)
             {
+                zero_sandbox_outputs(outputs, frames);
                 return false;
             }
         }
         if self.health() != PluginHealth::Available {
-            for bus in outputs {
-                for sample in bus.left.iter_mut().take(frames) {
-                    *sample = 0.0;
-                }
-                for sample in bus.right.iter_mut().take(frames) {
-                    *sample = 0.0;
-                }
-            }
+            zero_sandbox_outputs(outputs, frames);
             return false;
         }
         let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1591,6 +1631,14 @@ impl SandboxGainChain {
         self.input_block
             .iter()
             .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
+        for descriptor in self
+            .bus_inputs
+            .iter()
+            .filter(|descriptor| descriptor.active)
+        {
+            self.transport
+                .clear_bus_input(sequence, descriptor.index as usize, frames);
+        }
         for bus in inputs {
             self.transport.write_bus_input(
                 sequence,
@@ -2123,10 +2171,11 @@ fn run_vst3_processor_worker(
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
     let mut last_sequence = 0_u64;
-    let mut left_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
-    let mut right_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
-    let mut left_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
-    let mut right_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let bus_descriptor = processor.audio_bus_descriptor();
+    let mut bus_input_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
@@ -2158,7 +2207,7 @@ fn run_vst3_processor_worker(
                         .map_err(|error| error.to_string())
                         .and_then(|state| {
                             processor
-                                .set_state(&state)
+                                .set_component_state(&state)
                                 .map_err(|error| error.to_string())
                         });
                     let _ = response.send(match result {
@@ -2216,31 +2265,33 @@ fn run_vst3_processor_worker(
                 .fetch_add(1, Ordering::AcqRel);
             last_heartbeat = Instant::now();
         }
+        let flags = transport.restart_component_flags().load(Ordering::Acquire);
+        if flags & RESTART_PAUSE_REQUEST != 0 {
+            transport
+                .restart_component_flags()
+                .fetch_or(RESTART_PAUSED, Ordering::AcqRel);
+            while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE
+                && transport.restart_component_flags().load(Ordering::Acquire)
+                    & RESTART_PAUSE_REQUEST
+                    != 0
+            {
+                if parent.parent_is_gone() {
+                    transport.health().store(HEALTH_CRASHED, Ordering::Release);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            transport
+                .restart_component_flags()
+                .fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
+            continue;
+        }
         let sequence = transport.input_sequence().load(Ordering::Acquire);
         if sequence == last_sequence {
             idle.idle();
             continue;
         }
         idle.woke();
-        let flags = transport.restart_component_flags().load(Ordering::Acquire);
-        if flags & (1 << 3) != 0 {
-            processor.restart_component();
-            let latency = processor.latency_samples();
-            let clamped = latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
-            transport.child_delay_samples().store(
-                latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
-                Ordering::Release,
-            );
-            transport
-                .latency_clamped()
-                .store(u32::from(clamped), Ordering::Release);
-            transport
-                .raw_latency_samples()
-                .store(latency, Ordering::Release);
-            transport
-                .restart_component_flags()
-                .fetch_and(!(1 << 3), Ordering::AcqRel);
-        }
         let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
         processor.clear_parameter_changes();
@@ -2291,22 +2342,118 @@ fn run_vst3_processor_worker(
                 (flags & 0xff) as u8,
             );
         }
-        transport.read_bus_input(sequence, 0, 2, frames, &mut left_in, &mut right_in);
+        for bus in &bus_descriptor.inputs {
+            if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
+                transport.read_bus_input(
+                    sequence,
+                    bus.index as usize,
+                    bus.channels,
+                    frames,
+                    &mut bus_input_left[bus.index as usize],
+                    &mut bus_input_right[bus.index as usize],
+                );
+            }
+        }
+        let mut input_left_iter = bus_input_left.iter();
+        let mut input_right_iter = bus_input_right.iter();
+        let native_inputs: [float_vst3::Vst3InputBus<'_>; MAX_AUDIO_BUSES] =
+            std::array::from_fn(|index| {
+                let bus = bus_descriptor.inputs.get(index);
+                let channels = bus.map_or(2, |bus| bus.channels);
+                float_vst3::Vst3InputBus {
+                    channels,
+                    left: bus
+                        .is_some_and(|bus| bus.active)
+                        .then_some(&input_left_iter.next().expect("fixed bus slot")[..frames]),
+                    right: (bus.is_some_and(|bus| bus.active) && channels == 2)
+                        .then_some(&input_right_iter.next().expect("fixed bus slot")[..frames]),
+                }
+            });
+        let mut output_left_iter = bus_output_left.iter_mut();
+        let mut output_right_iter = bus_output_right.iter_mut();
+        let mut native_outputs: [float_vst3::Vst3OutputBus<'_>; MAX_AUDIO_BUSES] =
+            std::array::from_fn(|index| {
+                let bus = bus_descriptor.outputs.get(index);
+                let channels = bus.map_or(2, |bus| bus.channels);
+                let left = &mut output_left_iter.next().expect("fixed bus slot")[..frames];
+                let right = &mut output_right_iter.next().expect("fixed bus slot")[..frames];
+                float_vst3::Vst3OutputBus {
+                    channels,
+                    left,
+                    right: if channels == 2 {
+                        right
+                    } else {
+                        &mut right[..0]
+                    },
+                }
+            });
         processor
-            .process(
-                &left_in[..frames],
-                &right_in[..frames],
-                &mut left_out[..frames],
-                &mut right_out[..frames],
+            .process_buses(
+                &native_inputs[..bus_descriptor.inputs.len().min(MAX_AUDIO_BUSES)],
+                &mut native_outputs[..bus_descriptor.outputs.len().min(MAX_AUDIO_BUSES)],
             )
             .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-        transport.write_bus_output(sequence, 0, 2, frames, &left_out, &right_out);
+        for (bus, output) in bus_descriptor.outputs.iter().zip(native_outputs.iter_mut()) {
+            if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
+                transport.write_bus_output(
+                    sequence,
+                    bus.index as usize,
+                    bus.channels,
+                    frames,
+                    &output.left[..frames],
+                    &output.right[..frames],
+                );
+            }
+        }
         transport
             .output_sequence()
             .store(sequence, Ordering::Release);
         last_sequence = sequence;
     }
     Ok(())
+}
+
+fn pause_vst3_worker(transport: &SandboxTransport) -> Result<(), SandboxError> {
+    transport
+        .restart_component_flags()
+        .fetch_or(RESTART_PAUSE_REQUEST, Ordering::AcqRel);
+    let deadline = Instant::now() + SANDBOX_CONTROL_TIMEOUT;
+    while transport.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
+        native_editor::NativeEditor::pump_events();
+        if transport.health().load(Ordering::Acquire) != HEALTH_AVAILABLE {
+            return Err(SandboxError::Unhealthy);
+        }
+        if Instant::now() >= deadline {
+            transport.health().store(HEALTH_CRASHED, Ordering::Release);
+            return Err(SandboxError::SharedMemory(
+                "VST3 worker did not quiesce for control".to_owned(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn resume_vst3_worker(transport: &SandboxTransport) {
+    transport
+        .restart_component_flags()
+        .fetch_and(!RESTART_PAUSE_REQUEST, Ordering::AcqRel);
+}
+
+fn service_vst3_restart_on_main(
+    editor_host: &float_vst3::Vst3EditorHost,
+    transport: &SandboxTransport,
+) -> Result<(), SandboxError> {
+    let flags = transport.restart_component_flags().load(Ordering::Acquire);
+    if flags & (1 << 3) == 0 || flags & RESTART_PAUSE_REQUEST != 0 {
+        return Ok(());
+    }
+    pause_vst3_worker(transport)?;
+    let result = editor_host
+        .restart_component()
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()));
+    resume_vst3_worker(transport);
+    result
 }
 
 /// Runs an SDK-backed VST3 audio child with explicit project preparation settings.
@@ -2363,11 +2510,8 @@ pub fn run_vst3_audio_child_with_options(
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters: params,
-        bus_inputs: default_bus_descriptors(
-            SandboxBusDirection::Input,
-            processor.audio_input_bus_count() > 0,
-        ),
-        bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
+        bus_inputs: vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Input),
+        bus_outputs: vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Output),
         accepts_midi: processor.event_input_bus_count() > 0,
         is_instrument: processor.audio_input_bus_count() == 0,
     };
@@ -2391,6 +2535,9 @@ pub fn run_vst3_audio_child_with_options(
     while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        if service_vst3_restart_on_main(&editor_host, &observer).is_err() {
             break;
         }
         #[cfg(target_os = "macos")]
@@ -2429,11 +2576,25 @@ pub fn run_vst3_audio_child_with_options(
                     |tx| PluginWorkerCommand::Save(PathBuf::from(arg), tx),
                     SANDBOX_STATE_TIMEOUT,
                 ),
-                "load" => worker_request_timeout(
-                    &worker_tx,
-                    |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
-                    SANDBOX_STATE_TIMEOUT,
-                ),
+                "load" => match std::fs::read(arg) {
+                    Ok(state) => match pause_vst3_worker(&observer) {
+                        Ok(()) => {
+                            let controller_result =
+                                editor_host.set_controller_component_state(&state);
+                            resume_vst3_worker(&observer);
+                            match controller_result {
+                                Ok(()) => worker_request_timeout(
+                                    &worker_tx,
+                                    |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
+                                    SANDBOX_STATE_TIMEOUT,
+                                ),
+                                Err(_) => "error controller_state_failed".to_owned(),
+                            }
+                        }
+                        Err(_) => "error worker_quiesce_timeout".to_owned(),
+                    },
+                    Err(error) => format!("error {error}"),
+                },
                 "param" => arg.parse().map_or_else(
                     |_| "error invalid_parameter".to_owned(),
                     |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
@@ -2570,8 +2731,11 @@ fn run_au_processor_worker(
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
     let mut last_sequence = 0_u64;
-    let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
-    let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+    let bus_descriptor = processor.audio_bus_descriptor();
+    let mut bus_input_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
@@ -2655,19 +2819,6 @@ fn run_au_processor_worker(
         let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
             .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
-        for frame in 0..frames {
-            let sample = frame * CHANNELS;
-            input[sample] = f32::from_bits(
-                transport
-                    .input_sample(input_block, sample)
-                    .load(Ordering::Acquire),
-            );
-            input[sample + 1] = f32::from_bits(
-                transport
-                    .input_sample(input_block, sample + 1)
-                    .load(Ordering::Acquire),
-            );
-        }
         let param_count = transport
             .param_event_count(input_block)
             .load(Ordering::Acquire)
@@ -2706,21 +2857,68 @@ fn run_au_processor_worker(
                 offset,
             );
         }
+        for bus in &bus_descriptor.inputs {
+            if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
+                transport.read_bus_input(
+                    sequence,
+                    bus.index as usize,
+                    bus.channels,
+                    frames,
+                    &mut bus_input_left[bus.index as usize],
+                    &mut bus_input_right[bus.index as usize],
+                );
+            }
+        }
+        let mut input_left_iter = bus_input_left.iter();
+        let mut input_right_iter = bus_input_right.iter();
+        let native_inputs: [float_au::AuInputBus<'_>; MAX_AUDIO_BUSES] =
+            std::array::from_fn(|index| {
+                let bus = bus_descriptor.inputs.get(index);
+                let channels = bus.map_or(2, |bus| bus.channels);
+                float_au::AuInputBus {
+                    channels,
+                    left: bus
+                        .is_some_and(|bus| bus.active)
+                        .then_some(&input_left_iter.next().expect("fixed bus slot")[..frames]),
+                    right: (bus.is_some_and(|bus| bus.active) && channels == 2)
+                        .then_some(&input_right_iter.next().expect("fixed bus slot")[..frames]),
+                }
+            });
+        let mut output_left_iter = bus_output_left.iter_mut();
+        let mut output_right_iter = bus_output_right.iter_mut();
+        let mut native_outputs: [float_au::AuOutputBus<'_>; MAX_AUDIO_BUSES] =
+            std::array::from_fn(|index| {
+                let bus = bus_descriptor.outputs.get(index);
+                let channels = bus.map_or(2, |bus| bus.channels);
+                let left = &mut output_left_iter.next().expect("fixed bus slot")[..frames];
+                let right = &mut output_right_iter.next().expect("fixed bus slot")[..frames];
+                float_au::AuOutputBus {
+                    channels,
+                    left,
+                    right: if channels == 2 {
+                        right
+                    } else {
+                        &mut right[..0]
+                    },
+                }
+            });
         processor
-            .process_interleaved(
-                &input[..frames * CHANNELS],
-                &mut output[..frames * CHANNELS],
+            .process_buses(
+                &native_inputs[..bus_descriptor.inputs.len().min(MAX_AUDIO_BUSES)],
+                &mut native_outputs[..bus_descriptor.outputs.len().min(MAX_AUDIO_BUSES)],
             )
             .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-        let output_block = input_block;
-        for frame in 0..frames {
-            let sample = frame * CHANNELS;
-            transport
-                .output_sample(output_block, sample)
-                .store(output[sample].to_bits(), Ordering::Release);
-            transport
-                .output_sample(output_block, sample + 1)
-                .store(output[sample + 1].to_bits(), Ordering::Release);
+        for (bus, output) in bus_descriptor.outputs.iter().zip(native_outputs.iter_mut()) {
+            if bus.active && bus.index < MAX_AUDIO_BUSES as u32 {
+                transport.write_bus_output(
+                    sequence,
+                    bus.index as usize,
+                    bus.channels,
+                    frames,
+                    &output.left[..frames],
+                    &output.right[..frames],
+                );
+            }
         }
         transport
             .output_sequence()
@@ -2774,11 +2972,8 @@ pub fn run_au_audio_child_with_options(
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
         parameters,
-        bus_inputs: default_bus_descriptors(
-            SandboxBusDirection::Input,
-            !descriptor.is_instrument(),
-        ),
-        bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
+        bus_inputs: au_ready_bus_descriptors(&processor, SandboxBusDirection::Input),
+        bus_outputs: au_ready_bus_descriptors(&processor, SandboxBusDirection::Output),
         accepts_midi: descriptor.accepts_midi(),
         is_instrument: descriptor.is_instrument(),
     };
@@ -3711,6 +3906,60 @@ fn default_bus_descriptors(
     }]
 }
 
+#[cfg(feature = "vst3-child")]
+fn vst3_ready_bus_descriptors(
+    processor: &float_vst3::Vst3Processor,
+    direction: SandboxBusDirection,
+) -> Vec<SandboxBusDescriptor> {
+    let descriptor = processor.audio_bus_descriptor();
+    let source = match direction {
+        SandboxBusDirection::Input => descriptor.inputs,
+        SandboxBusDirection::Output => descriptor.outputs,
+    };
+    source
+        .into_iter()
+        .map(|bus| SandboxBusDescriptor {
+            index: bus.index,
+            direction,
+            role: match bus.role {
+                float_vst3::Vst3BusRole::Main => SandboxBusRole::Main,
+                float_vst3::Vst3BusRole::Sidechain => SandboxBusRole::Sidechain,
+                float_vst3::Vst3BusRole::Auxiliary => SandboxBusRole::Auxiliary,
+            },
+            channels: bus.channels,
+            active: bus.active,
+            name: bus.name,
+        })
+        .collect()
+}
+
+#[cfg(feature = "au-child")]
+fn au_ready_bus_descriptors(
+    processor: &float_au::AuProcessor,
+    direction: SandboxBusDirection,
+) -> Vec<SandboxBusDescriptor> {
+    let descriptor = processor.audio_bus_descriptor();
+    let source = match direction {
+        SandboxBusDirection::Input => descriptor.inputs,
+        SandboxBusDirection::Output => descriptor.outputs,
+    };
+    source
+        .into_iter()
+        .map(|bus| SandboxBusDescriptor {
+            index: bus.index,
+            direction,
+            role: match bus.role {
+                float_au::AuBusRole::Main => SandboxBusRole::Main,
+                float_au::AuBusRole::Sidechain => SandboxBusRole::Sidechain,
+                float_au::AuBusRole::Auxiliary => SandboxBusRole::Auxiliary,
+            },
+            channels: bus.channels,
+            active: bus.active,
+            name: bus.name,
+        })
+        .collect()
+}
+
 fn discover_host_binary() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("FLOAT_PLUGIN_HOST") {
         let path = PathBuf::from(path);
@@ -3781,8 +4030,79 @@ mod editor_event_tests {
             }],
         );
         assert!(!accepted);
-        assert_eq!(output[0], 1.0);
-        assert_eq!(right[0], 1.0);
+        assert_eq!(output[0], 0.0);
+        assert_eq!(right[0], 0.0);
+    }
+
+    #[test]
+    fn disconnected_sidechain_clears_previous_transport_samples() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.bus_inputs.push(SandboxBusDescriptor {
+            index: 1,
+            direction: SandboxBusDirection::Input,
+            role: SandboxBusRole::Sidechain,
+            channels: 2,
+            active: true,
+            name: "Sidechain".to_owned(),
+        });
+        let main = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let side_left = [0.75_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let side_right = [0.5_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let mut output_right = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+        let _ = chain.process_buses_rt(
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
+            &[
+                SandboxInputBus {
+                    index: 0,
+                    channels: 2,
+                    left: Some(&main),
+                    right: Some(&main),
+                },
+                SandboxInputBus {
+                    index: 1,
+                    channels: 2,
+                    left: Some(&side_left),
+                    right: Some(&side_right),
+                },
+            ],
+            &mut [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output,
+                right: &mut output_right,
+            }],
+        );
+        let _ = chain.process_buses_rt(
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
+            &[
+                SandboxInputBus {
+                    index: 0,
+                    channels: 2,
+                    left: Some(&main),
+                    right: Some(&main),
+                },
+                SandboxInputBus {
+                    index: 1,
+                    channels: 2,
+                    left: None,
+                    right: None,
+                },
+            ],
+            &mut [SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output,
+                right: &mut output_right,
+            }],
+        );
+        let mut cleared_left = [1.0_f32; 1];
+        let mut cleared_right = [1.0_f32; 1];
+        chain
+            .transport
+            .read_bus_input(2, 1, 2, 1, &mut cleared_left, &mut cleared_right);
+        assert_eq!(cleared_left, [0.0]);
+        assert_eq!(cleared_right, [0.0]);
     }
 
     #[test]
