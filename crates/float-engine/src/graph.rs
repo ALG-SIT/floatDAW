@@ -23,6 +23,7 @@ use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
 use crate::{GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot};
 
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
+const MAX_PLUGIN_BUS_BUFFER_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
 const MIDI_SYNTH_GAIN: f32 = 0.12;
 const MIX_RAMP_MILLISECONDS: u32 = 15;
@@ -111,9 +112,15 @@ struct PluginBusRouteBuffer {
 impl PluginBusRouteBuffers {
     /// Allocates all route and delay storage outside the RT callback.
     pub fn new(configs: &[PluginBusRouteBufferConfig]) -> Result<Self, GraphCompileError> {
-        let mut routes = Vec::with_capacity(configs.len());
+        let mut routes = Vec::new();
+        routes.try_reserve(configs.len()).map_err(|_| {
+            GraphCompileError::InvalidPluginBusRoute("route buffer allocation failed")
+        })?;
         for config in configs {
-            if config.max_frames == 0 || !config.gain.is_finite() {
+            if config.max_frames == 0
+                || config.max_frames > MAX_PLUGIN_BUS_BUFFER_FRAMES
+                || !config.gain.is_finite()
+            {
                 return Err(GraphCompileError::InvalidPluginBusRoute(
                     "route buffer requires nonzero frames and finite gain",
                 ));
@@ -125,13 +132,19 @@ impl PluginBusRouteBuffers {
                     "route buffer size overflow",
                 ))?
                 .max(1);
+            let mut samples = Vec::new();
+            samples.try_reserve(config.max_frames).map_err(|_| {
+                GraphCompileError::InvalidPluginBusRoute("route buffer allocation failed")
+            })?;
+            samples.resize_with(config.max_frames, AtomicStereoSample::default);
+            let mut delay = Vec::new();
+            delay.try_reserve(delay_len).map_err(|_| {
+                GraphCompileError::InvalidPluginBusRoute("route buffer allocation failed")
+            })?;
+            delay.resize_with(delay_len, AtomicStereoSample::default);
             routes.push(PluginBusRouteBuffer {
-                samples: (0..config.max_frames)
-                    .map(|_| AtomicStereoSample::default())
-                    .collect(),
-                delay: (0..delay_len)
-                    .map(|_| AtomicStereoSample::default())
-                    .collect(),
+                samples,
+                delay,
                 cursor: 0,
                 config: *config,
             });
