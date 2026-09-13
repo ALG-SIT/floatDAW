@@ -78,7 +78,9 @@ void release_if(T*& ptr) {
 class MemoryStateStream final : public IBStream {
 public:
     explicit MemoryStateStream(const uint8_t* bytes = nullptr, size_t len = 0)
-        : data(bytes, bytes + len) {}
+    {
+        if (bytes && len > 0) data.assign(bytes, bytes + len);
+    }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IBStream::iid) ||
@@ -99,6 +101,8 @@ public:
         return next;
     }
     tresult PLUGIN_API read(void* buffer, int32 num_bytes, int32* read_bytes) override {
+        if (read_bytes) *read_bytes = 0;
+        if (num_bytes < 0 || (!buffer && num_bytes > 0)) return kInvalidArgument;
         auto available = cursor < data.size() ? data.size() - cursor : 0;
         auto count = std::min<size_t>(available, std::max<int32>(0, num_bytes));
         if (count > 0) {
@@ -108,7 +112,10 @@ public:
         if (read_bytes) {
             *read_bytes = static_cast<int32>(count);
         }
-        return count == static_cast<size_t>(num_bytes) ? kResultOk : kResultFalse;
+        // IBStream reports a successful short read using numBytesRead, as the
+        // SDK MemoryStream does. Returning false discards the final partial
+        // chunk in JUCE's stream reader and corrupts otherwise valid presets.
+        return kResultOk;
     }
     tresult PLUGIN_API write(void* buffer, int32 num_bytes, int32* written_bytes) override {
         auto count = static_cast<size_t>(std::max<int32>(0, num_bytes));
@@ -792,6 +799,22 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
 
 extern "C" {
 
+// Boundary regression for readers that request fixed chunks through IBStream.
+int32_t float_vst3_state_stream_contract() {
+    const uint8_t source[] {1, 2, 3, 4, 5};
+    MemoryStateStream stream(source, sizeof(source));
+    uint8_t chunk[4] {};
+    int32 count = -1;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 4 || chunk[3] != 4) return 0;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 1 || chunk[0] != 5) return 0;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 0) return 0;
+    if (stream.read(nullptr, 1, &count) != kInvalidArgument || count != 0) return 0;
+    if (stream.read(chunk, -1, &count) != kInvalidArgument || count != 0) return 0;
+    if (stream.seek(0, IBStream::kIBSeekSet, nullptr) != kResultOk) return 0;
+    return stream.read(chunk, 4, &count) == kResultOk && count == 4 && chunk[0] == 1;
+}
+
+
 struct FloatVst3StateBytes {
     uint8_t* ptr;
     size_t len;
@@ -1301,7 +1324,10 @@ int32_t float_vst3_set_controller_state(FloatVst3Handle* handle, const uint8_t* 
     auto* stream = new MemoryStateStream(bytes, len);
     const auto result = handle->controller->setComponentState(stream);
     stream->release();
-    return result == kResultOk ? 1 : 0;
+    // The SDK base controller and older JUCE controllers return NotImplemented.
+    // Component state has already restored the processor; an optional controller
+    // implementation must not turn that success into unavailable audio.
+    return result == kResultOk || result == kNotImplemented ? 1 : 0;
 }
 
 void float_vst3_free_bytes(uint8_t* ptr) { std::free(ptr); }

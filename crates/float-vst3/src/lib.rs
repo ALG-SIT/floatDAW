@@ -874,6 +874,8 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        #[cfg(test)]
+        fn float_vst3_state_stream_contract() -> c_int;
         fn float_vst3_scan_bundle(
             bundle_path: *const c_char,
             out: *mut FloatVst3ClassInfo,
@@ -1287,6 +1289,12 @@ mod ffi {
     ) -> bool {
         // SAFETY: raw is live and the bridge copies this value into fixed storage.
         unsafe { float_vst3_add_midi_event(raw, sample_offset, status, data1, data2) != 0 }
+    }
+
+    #[cfg(test)]
+    pub fn state_stream_contract() -> bool {
+        // SAFETY: the bridge probe owns all data and exposes no pointers.
+        unsafe { float_vst3_state_stream_contract() == 1 }
     }
 
     #[cfg(test)]
@@ -1862,6 +1870,12 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn state_stream_preserves_short_final_chunk_and_eof() {
+        assert!(ffi::state_stream_contract());
+    }
 
     #[cfg(not(float_vst3_sdk_bridge))]
     #[test]
