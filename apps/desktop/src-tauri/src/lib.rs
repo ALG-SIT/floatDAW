@@ -136,16 +136,11 @@ impl LaunchDocument {
         if path.as_os_str().is_empty() {
             return Err("project path is empty".to_owned());
         }
-        if matches!(kind, StartupProjectKind::New) && path.exists() {
-            return Err(
-                "choose a new project name; replacing an existing project is not supported"
-                    .to_owned(),
-            );
-        }
-        if matches!(kind, StartupProjectKind::Open) && !path.exists() {
-            return Err("the selected project does not exist".to_owned());
-        }
-        if self.state().phase != StartupPhase::Hub && self.state().phase != StartupPhase::Error {
+        let mut startup_state = self
+            .state
+            .lock()
+            .map_err(|_| "startup state lock poisoned".to_owned())?;
+        if startup_state.phase != StartupPhase::Hub && startup_state.phase != StartupPhase::Error {
             return Err(
                 "startup project selection is not available in the current phase".to_owned(),
             );
@@ -157,12 +152,37 @@ impl LaunchDocument {
         if pending.is_some() {
             return Err("startup project selection is already pending".to_owned());
         }
+        if matches!(kind, StartupProjectKind::New) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(
+                        "choose a new project name; replacing an existing project is not supported"
+                            .to_owned(),
+                    );
+                }
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("cannot reserve new project path: {error}"));
+                }
+                Err(_) => {}
+            }
+            std::fs::create_dir(&path)
+                .map_err(|error| format!("cannot reserve new project path: {error}"))?;
+        } else if !path.is_dir()
+            || !["project.json", "project.json.bak", "manifests/current.json"]
+                .iter()
+                .any(|name| path.join(name).is_file())
+        {
+            return Err("the selected path is not an existing Float project".to_owned());
+        }
         *pending = Some(SelectedProject {
             path,
             force_new: matches!(kind, StartupProjectKind::New),
         });
+        startup_state.phase = StartupPhase::Loading;
+        startup_state.error = None;
         drop(pending);
-        self.set_state(StartupPhase::Loading, None);
+        drop(startup_state);
+        self.ready.notify_all();
         Ok(())
     }
 }
@@ -1277,9 +1297,11 @@ mod startup_tests {
     #[test]
     fn startup_document_accepts_one_selection_and_enters_loading() {
         let document = LaunchDocument::default();
+        let first =
+            std::env::temp_dir().join(format!("float-first-{}.floatproj", uuid::Uuid::new_v4()));
         document.set_state(StartupPhase::Hub, None);
         document
-            .choose(PathBuf::from("/tmp/new.floatproj"), StartupProjectKind::New)
+            .choose(first.clone(), StartupProjectKind::New)
             .unwrap();
         assert_eq!(document.state().phase, StartupPhase::Loading);
         assert!(
@@ -1291,12 +1313,12 @@ mod startup_tests {
                 .is_err()
         );
         document.path.lock().unwrap().take();
+        let _ = std::fs::remove_dir(&first);
         document.set_state(StartupPhase::Error, Some("load failed".to_owned()));
+        let retry =
+            std::env::temp_dir().join(format!("float-retry-{}.floatproj", uuid::Uuid::new_v4()));
         document
-            .choose(
-                PathBuf::from("/tmp/retry.floatproj"),
-                StartupProjectKind::New,
-            )
+            .choose(retry.clone(), StartupProjectKind::New)
             .unwrap();
         assert!(
             document
@@ -1306,6 +1328,8 @@ mod startup_tests {
                 )
                 .is_err()
         );
+        document.path.lock().unwrap().take();
+        let _ = std::fs::remove_dir(&retry);
     }
 
     #[test]
@@ -1326,5 +1350,32 @@ mod startup_tests {
             std::env::temp_dir().join(format!("float-missing-{}.floatproj", uuid::Uuid::new_v4()));
         assert!(!path.exists());
         assert!(document.choose(path, StartupProjectKind::Open).is_err());
+    }
+
+    #[test]
+    fn concurrent_new_selection_has_one_winner() {
+        let document = std::sync::Arc::new(LaunchDocument::default());
+        document.set_state(StartupPhase::Hub, None);
+        let path =
+            std::env::temp_dir().join(format!("float-race-{}.floatproj", uuid::Uuid::new_v4()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let document = std::sync::Arc::clone(&document);
+            let barrier = std::sync::Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                document.choose(path, StartupProjectKind::New).is_ok()
+            }));
+        }
+        let winners = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+        document.path.lock().unwrap().take();
+        let _ = std::fs::remove_dir(path);
     }
 }
