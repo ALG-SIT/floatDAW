@@ -1587,6 +1587,19 @@ impl SandboxGainChain {
             .iter()
             .filter(|descriptor| descriptor.active)
             .count();
+        if self
+            .bus_inputs
+            .iter()
+            .chain(self.bus_outputs.iter())
+            .any(|descriptor| {
+                descriptor.active
+                    && (descriptor.index as usize >= MAX_AUDIO_BUSES
+                        || descriptor.channels != 1 && descriptor.channels != 2)
+            })
+        {
+            zero_sandbox_outputs(outputs, frames);
+            return false;
+        }
         if inputs.len() != active_input_count || outputs.len() != active_output_count {
             zero_sandbox_outputs(outputs, frames);
             return false;
