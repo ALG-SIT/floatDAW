@@ -110,25 +110,33 @@ struct PluginBusRouteBuffer {
 
 impl PluginBusRouteBuffers {
     /// Allocates all route and delay storage outside the RT callback.
-    pub fn new(configs: &[PluginBusRouteBufferConfig]) -> Self {
-        Self {
-            routes: configs
-                .iter()
-                .map(|config| PluginBusRouteBuffer {
-                    samples: (0..config.max_frames)
-                        .map(|_| AtomicStereoSample::default())
-                        .collect(),
-                    delay: (0..config
-                        .delay_samples
-                        .saturating_add(config.max_frames)
-                        .max(1))
-                        .map(|_| AtomicStereoSample::default())
-                        .collect(),
-                    cursor: 0,
-                    config: *config,
-                })
-                .collect(),
+    pub fn new(configs: &[PluginBusRouteBufferConfig]) -> Result<Self, GraphCompileError> {
+        let mut routes = Vec::with_capacity(configs.len());
+        for config in configs {
+            if config.max_frames == 0 || !config.gain.is_finite() {
+                return Err(GraphCompileError::InvalidPluginBusRoute(
+                    "route buffer requires nonzero frames and finite gain",
+                ));
+            }
+            let delay_len = config
+                .delay_samples
+                .checked_add(config.max_frames)
+                .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                    "route buffer size overflow",
+                ))?
+                .max(1);
+            routes.push(PluginBusRouteBuffer {
+                samples: (0..config.max_frames)
+                    .map(|_| AtomicStereoSample::default())
+                    .collect(),
+                delay: (0..delay_len)
+                    .map(|_| AtomicStereoSample::default())
+                    .collect(),
+                cursor: 0,
+                config: *config,
+            });
         }
+        Ok(Self { routes })
     }
 
     /// Clears one block without allocating.
@@ -143,13 +151,22 @@ impl PluginBusRouteBuffers {
     pub fn write(&self, route: usize, frame: usize, left: f32, right: f32) {
         let buffer = &self.routes[route];
         let (left, right) = match buffer.config.channel_mode {
-            PluginBusChannelMode::Native | PluginBusChannelMode::MonoToStereo => (left, right),
+            PluginBusChannelMode::Native => (left, right),
+            PluginBusChannelMode::MonoToStereo => (left, left),
             PluginBusChannelMode::StereoToMono => {
                 let mono = (left + right) * 0.5;
                 (mono, mono)
             }
         };
         buffer.samples[frame].store(left, right);
+    }
+
+    /// Advances route delay rings by the actual completed block size.
+    pub fn finish_block(&mut self, frames: usize) {
+        for buffer in &mut self.routes {
+            buffer.cursor =
+                (buffer.cursor + frames.min(buffer.config.max_frames)) % buffer.delay.len();
+        }
     }
 
     /// Mixes one delayed route frame into a destination sidechain/input buffer.
@@ -165,9 +182,6 @@ impl PluginBusRouteBuffers {
         if buffer.config.enabled {
             *left += delayed_left * buffer.config.gain;
             *right += delayed_right * buffer.config.gain;
-        }
-        if frame + 1 == buffer.config.max_frames {
-            buffer.cursor = (buffer.cursor + buffer.config.max_frames) % buffer.delay.len();
         }
     }
 }
@@ -365,15 +379,16 @@ mod plugin_bus_planner_tests {
             PluginBusRouteBufferConfig {
                 max_frames: 4,
                 delay_samples: 0,
-                enabled: false,
+                enabled: true,
                 gain: 1.0,
-                channel_mode: PluginBusChannelMode::Native,
+                channel_mode: PluginBusChannelMode::MonoToStereo,
             },
-        ]);
+        ])
+        .unwrap();
         buffers.clear(0, 4);
         buffers.write(0, 0, 1.0, 0.0);
         let mut outputs = Vec::new();
-        for frame in 0..4 {
+        for frame in 0..2 {
             let mut left = 0.0;
             let mut right = 0.0;
             buffers.mix_into(0, frame, &mut left, &mut right);
@@ -381,11 +396,29 @@ mod plugin_bus_planner_tests {
         }
         assert_eq!(outputs[0], (0.0, 0.0));
         assert_eq!(outputs[1], (0.25, 0.25));
-        buffers.write(1, 0, 1.0, 1.0);
+        buffers.finish_block(2);
+        buffers.clear(0, 2);
+        buffers.write(0, 0, 2.0, -2.0);
+        let mut left = 0.0;
+        let mut right = 0.0;
+        buffers.mix_into(0, 0, &mut left, &mut right);
+        assert_eq!((left, right), (0.0, 0.0));
+        buffers.finish_block(1);
+        buffers.write(1, 0, 1.0, -1.0);
         let mut left = 0.0;
         let mut right = 0.0;
         buffers.mix_into(1, 0, &mut left, &mut right);
-        assert_eq!((left, right), (0.0, 0.0));
+        assert_eq!((left, right), (1.0, 1.0));
+        assert!(
+            PluginBusRouteBuffers::new(&[PluginBusRouteBufferConfig {
+                max_frames: 0,
+                delay_samples: 0,
+                enabled: true,
+                gain: 1.0,
+                channel_mode: PluginBusChannelMode::Native,
+            }])
+            .is_err()
+        );
     }
 }
 
