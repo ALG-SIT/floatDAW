@@ -16,7 +16,7 @@ use float_core::{
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
-use float_plugin_sandbox::{PluginHealth, SandboxGainChain, SandboxParameterEvent};
+use float_plugin_sandbox::{PluginHealth, SandboxBusRole, SandboxGainChain, SandboxParameterEvent};
 use thiserror::Error;
 
 use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
@@ -32,6 +32,17 @@ const EFFECT_RAMP_MILLISECONDS: u32 = 30;
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
 
+/// Semantic role of a negotiated plug-in bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginBusRole {
+    /// Primary program input or output.
+    Main,
+    /// Auxiliary sidechain input.
+    Sidechain,
+    /// Auxiliary output.
+    Auxiliary,
+}
+
 /// One negotiated audio bus exposed by a plugin adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginBusInfo {
@@ -41,6 +52,18 @@ pub struct PluginBusInfo {
     pub channels: u32,
     /// Adapter-provided display name.
     pub name: String,
+    /// Semantic role reported by the adapter.
+    pub role: PluginBusRole,
+    /// Whether this bus is active in the negotiated layout.
+    pub active: bool,
+    /// Whether this is the main bus.
+    pub is_main: bool,
+    /// Whether this is a sidechain input.
+    pub is_sidechain: bool,
+    /// Whether the adapter accepts mono for this bus.
+    pub supports_mono: bool,
+    /// Whether the adapter accepts stereo for this bus.
+    pub supports_stereo: bool,
 }
 
 /// Non-RT plugin bus layout supplied by the adapter during graph compilation.
@@ -380,6 +403,25 @@ fn channel_mode_for(
         _ => Err(GraphCompileError::InvalidPluginBusRoute(
             "plugin bus channel count must be mono or stereo",
         )),
+    }
+}
+
+fn plugin_bus_info(bus: &float_plugin_sandbox::SandboxBusDescriptor) -> PluginBusInfo {
+    let role = match bus.role {
+        SandboxBusRole::Main => PluginBusRole::Main,
+        SandboxBusRole::Sidechain => PluginBusRole::Sidechain,
+        SandboxBusRole::Auxiliary => PluginBusRole::Auxiliary,
+    };
+    PluginBusInfo {
+        index: bus.index,
+        channels: bus.channels,
+        name: bus.name.clone(),
+        role,
+        active: bus.active,
+        is_main: matches!(role, PluginBusRole::Main),
+        is_sidechain: matches!(role, PluginBusRole::Sidechain),
+        supports_mono: bus.channels == 1,
+        supports_stereo: bus.channels == 2,
     }
 }
 
@@ -1563,6 +1605,41 @@ pub struct CompiledGraph {
 }
 
 impl CompiledGraph {
+    /// Returns the negotiated bus layouts for every hosted sandbox instance.
+    ///
+    /// The descriptors are cloned on the control side; the audio callback never
+    /// performs discovery or allocates metadata. Missing native descriptors are
+    /// intentionally absent rather than represented as a guessed bus zero.
+    pub fn plugin_bus_descriptors(&self) -> HashMap<InstanceId, PluginBusDescriptor> {
+        self.tracks
+            .iter()
+            .flat_map(|track| track.processors.iter())
+            .filter_map(|processor| {
+                let CompiledProcessorKind::SandboxGain(chain) = &processor.processor else {
+                    return None;
+                };
+                let inputs = chain
+                    .input_bus_descriptors()
+                    .iter()
+                    .map(plugin_bus_info)
+                    .collect();
+                let outputs = chain
+                    .output_bus_descriptors()
+                    .iter()
+                    .map(plugin_bus_info)
+                    .collect();
+                Some((
+                    processor.instance_id,
+                    PluginBusDescriptor {
+                        inputs,
+                        outputs,
+                        latency_samples: chain.latency_samples(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn inherit_master_meter(&mut self, previous: &Self) {
         if self.sample_rate == previous.sample_rate {
             self.master_meter = Arc::clone(&previous.master_meter);
