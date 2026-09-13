@@ -408,6 +408,46 @@ describe("StartupHub", () => {
     });
   });
 
+  it("does not let a stale settings rejection poison a reopened dialog", async () => {
+    const requests: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    const settings = {
+      general: { language: "en", terminology_mode: "friendly" },
+      audio: {
+        output_device: null,
+        sample_rate: 48000,
+        buffer_size: 256,
+        default_input_device: null,
+        metronome_volume: 0.8,
+      },
+      library: { loop_folders: [] },
+      ai: null,
+    };
+    mockInvoke.mockImplementation((cmd) => {
+      if (cmd === "get_app_settings") {
+        return new Promise((resolve, reject) => requests.push({ resolve, reject }));
+      }
+      return [];
+    });
+
+    await renderHub();
+    const settingsButton = () =>
+      container.querySelector<HTMLButtonElement>(".startup-hub-settings-btn");
+    await act(async () => settingsButton()?.click());
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    await act(async () => settingsButton()?.click());
+    expect(requests).toHaveLength(2);
+
+    await act(async () => requests[0].reject(new Error("stale read failure")));
+    expect(container.textContent).not.toContain("stale read failure");
+    await act(async () => requests[1].resolve(settings));
+    expect(container.querySelector("#settings-dialog-title")).not.toBeNull();
+  });
+
   it("distinguishes saved pending audio notice from applied when projectless", async () => {
     let savedPayload: unknown = null;
     mockInvoke.mockImplementation(async (cmd, args) => {

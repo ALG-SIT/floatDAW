@@ -77,9 +77,10 @@ describe("projectless startup hub", () => {
       Boolean(document.activeElement?.closest('[role="dialog"]')),
     );
     expect(inside).toBe(true);
-    // The prior test covers Escape dismissal; use the concrete close control here
-    // so this test isolates focus containment from native key dispatch timing.
-    await browser.$('[role="dialog"] .modal-close').click();
-    await dialog.waitForDisplayed({ reverse: true, timeout: 5000 });
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => !(await browser.$('[role="dialog"]').isDisplayed()),
+      { timeout: 5000, timeoutMsg: "settings dialog did not close on Escape" },
+    );
   });
 });
