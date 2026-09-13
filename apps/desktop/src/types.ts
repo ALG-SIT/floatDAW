@@ -790,3 +790,45 @@ export interface ExportProgress {
   warnings: string[];
   degraded: boolean;
 }
+
+// --- Startup Hub contract types ---
+
+export type StartupPhase = "hub" | "loading" | "ready" | "error";
+
+export interface StartupState {
+  phase: StartupPhase;
+  error: string | null;
+}
+
+export interface StartupProjectChoice {
+  kind: "new" | "open";
+  path?: string;
+}
+
+export interface RecentProject {
+  path: string;
+  name: string;
+  last_opened_unix: number;
+  available: boolean;
+}
+
+export interface TemplateItem {
+  id: string;
+  name: string;
+  description: string;
+  category?: "music" | "recording" | "beat" | "empty";
+  bpm?: number;
+  tracks?: number;
+  badge?: string;
+}
+
+export interface SampleProjectItem {
+  id: string;
+  name: string;
+  author?: string;
+  description: string;
+  genre?: string;
+  path?: string;
+  available?: boolean;
+}
+
