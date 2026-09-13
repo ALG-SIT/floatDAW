@@ -85,3 +85,16 @@ is being corrected; these tests have not been disabled or counted as successful.
 
 The existing `shared_cell_miri_smoke` gate passed under nightly Miri. This does not
 substitute for the still-pending multibus audio-path and full workspace gates.
+
+## Native WebView regression checkpoint
+
+On the integrated `a156c49` checkpoint, `npm run e2e:build` and `npm run e2e`
+passed: `uirun01.spec.ts` (2 tests) and `resync.spec.ts` (4 tests). The run used
+`FLOAT_CONFIG_DIR=tmp/0089/e2e-config`, a disposable
+`/tmp/float-e2e-0089.floatproj`, and the root worktree's own debug binary.
+The log is `tmp/0089/e2e-native.log`; no matching test process remained after
+completion. These existing cases cover authoritative-state/DOM agreement and
+foreground/event-loss recovery, not native third-party editor interaction.
+The build emitted a libc++ deployment-target warning as well as the noted Vite
+warnings. The `e2e` binary is test-only and must be replaced by a normal build for
+product and subsequent real-plugin checks.
