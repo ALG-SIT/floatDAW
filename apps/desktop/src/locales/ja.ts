@@ -670,5 +670,17 @@ export const ja: Record<MessageKey, string> = {
   "settings.savedPending": "オーディオ設定を保存しました。プロジェクト起動時に適用されます。",
   "settings.loadFailed": "設定の読み込みに失敗しました: {message}",
   "settings.retry": "再読み込み",
+
+  // Plugin editor
+  "pluginEditor.title": "プラグインエディタ",
+  "pluginEditor.openInWindow": "別ウィンドウで開く",
+  "pluginEditor.notFoundTitle": "プラグインが見つかりません",
+  "pluginEditor.notFoundDesc": "このプラグインインスタンスは削除されたか、閉じられました。",
+  "pluginEditor.closeWindow": "ウィンドウを閉じる",
+  "pluginEditor.enabled": "有効",
+  "pluginEditor.bypassed": "バイパス",
+  "pluginEditor.errorRollback": "パラメータの更新に失敗したため、直前の値に戻しました。",
+  "pluginEditor.loading": "プラグインエディタを読み込み中…",
+  "pluginEditor.noParameters": "編集可能なパラメータがありません。",
 };
 

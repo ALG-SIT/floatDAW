@@ -636,5 +636,17 @@ export const ko: Record<MessageKey, string> = {
   "settings.savedPending": "오디오 설정이 저장되었습니다. 프로젝트가 열릴 때 적용됩니다.",
   "settings.loadFailed": "설정을 불러오지 못했습니다: {message}",
   "settings.retry": "다시 시도",
+
+  // Plugin editor
+  "pluginEditor.title": "플러그인 편집기",
+  "pluginEditor.openInWindow": "새 창에서 열기",
+  "pluginEditor.notFoundTitle": "플러그인을 찾을 수 없음",
+  "pluginEditor.notFoundDesc": "이 플러그인 인스턴스가 제거되었거나 닫혔습니다.",
+  "pluginEditor.closeWindow": "창 닫기",
+  "pluginEditor.enabled": "활성화됨",
+  "pluginEditor.bypassed": "바이패스됨",
+  "pluginEditor.errorRollback": "매개변수 업데이트에 실패하여 이전 값으로 복원되었습니다.",
+  "pluginEditor.loading": "플러그인 편집기 로드 중…",
+  "pluginEditor.noParameters": "편집 가능한 매개변수가 없습니다.",
 };
 

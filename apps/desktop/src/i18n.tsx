@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { en } from "./locales/en";
 import type { MessageKey } from "./locales/en";
 import { ja } from "./locales/ja";
 import { ko } from "./locales/ko";
 import { de } from "./locales/de";
+import type { AppSettings } from "./types";
 
 /** Supported UI languages. */
 export type Language = "en" | "ja" | "ko" | "de";
@@ -56,12 +57,40 @@ export function I18nProvider({
   children: ReactNode;
   initialLanguage?: Language;
 }) {
-  const [language, setLanguage] = useState<Language>(initialLanguage ?? resolveLanguage(null));
+  const [language, setLanguageState] = useState<Language>(initialLanguage ?? resolveLanguage(null));
+  const userChangedRef = useRef(false);
+
+  const setLanguage = useCallback((newLang: Language) => {
+    userChangedRef.current = true;
+    setLanguageState(newLang);
+  }, []);
+
+  useEffect(() => {
+    if (initialLanguage) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const loaded = await invoke<AppSettings>("get_app_settings");
+        if (!cancelled && !userChangedRef.current && loaded?.general?.language) {
+          setLanguageState(resolveLanguage(loaded.general.language));
+        }
+      } catch {
+        // Backend unavailable (e.g. test environment or startup)
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLanguage]);
+
   const t = useCallback(
     (key: MessageKey, vars?: Record<string, string | number>) => formatMessage(language, key, vars),
     [language],
   );
-  const value = useMemo(() => ({ language, setLanguage, t }), [language, t]);
+  const value = useMemo(() => ({ language, setLanguage, t }), [language, setLanguage, t]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

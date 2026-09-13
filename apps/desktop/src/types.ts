@@ -842,3 +842,29 @@ export interface ProjectTemplateEntry {
   required_plugins: string[];
 }
 
+// --- Standalone Plugin Editor contract types ---
+
+export interface PluginEditorParameter {
+  id: string;
+  name: string;
+  unit: string;
+  minimum: number;
+  maximum: number;
+  default_value: number;
+  value: number;
+}
+
+export interface PluginEditorState {
+  instance_id: string;
+  name: string;
+  plugin_id: { backend: string; id: string };
+  enabled: boolean;
+  revision: number;
+  parameters: PluginEditorParameter[];
+}
+
+export interface OpenPluginEditorResult {
+  kind: "generic" | "native";
+  window_label: string | null;
+}
+

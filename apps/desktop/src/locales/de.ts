@@ -636,5 +636,17 @@ export const de: Record<MessageKey, string> = {
   "settings.savedPending": "Audioeinstellungen gespeichert. Sie werden beim Öffnen eines Projekts angewendet.",
   "settings.loadFailed": "Einstellungen konnten nicht geladen werden: {message}",
   "settings.retry": "Erneut versuchen",
+
+  // Plugin editor
+  "pluginEditor.title": "Plugin-Editor",
+  "pluginEditor.openInWindow": "In separatem Fenster öffnen",
+  "pluginEditor.notFoundTitle": "Plugin nicht gefunden",
+  "pluginEditor.notFoundDesc": "Diese Plugin-Instanz wurde entfernt oder geschlossen.",
+  "pluginEditor.closeWindow": "Fenster schließen",
+  "pluginEditor.enabled": "Aktiviert",
+  "pluginEditor.bypassed": "Bypass",
+  "pluginEditor.errorRollback": "Parameter konnte nicht aktualisiert werden. Auf vorherigen Wert zurückgesetzt.",
+  "pluginEditor.loading": "Plugin-Editor wird geladen…",
+  "pluginEditor.noParameters": "Keine bearbeitbaren Parameter für dieses Plugin verfügbar.",
 };
 

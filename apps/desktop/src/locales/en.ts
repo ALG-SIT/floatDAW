@@ -668,6 +668,18 @@ export const en = {
   "settings.savedPending": "Audio settings saved. They will be applied when a project is opened.",
   "settings.loadFailed": "Failed to load settings: {message}",
   "settings.retry": "Retry loading",
+
+  // Plugin editor
+  "pluginEditor.title": "Plugin Editor",
+  "pluginEditor.openInWindow": "Open in window",
+  "pluginEditor.notFoundTitle": "Plugin Not Found",
+  "pluginEditor.notFoundDesc": "This plugin instance has been removed or closed.",
+  "pluginEditor.closeWindow": "Close Window",
+  "pluginEditor.enabled": "Enabled",
+  "pluginEditor.bypassed": "Bypassed",
+  "pluginEditor.errorRollback": "Failed to update parameter. Reverted to previous value.",
+  "pluginEditor.loading": "Loading plugin editor…",
+  "pluginEditor.noParameters": "No editable parameters available for this plugin.",
 } as const;
 
 export type MessageKey = keyof typeof en;

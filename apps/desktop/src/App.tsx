@@ -1869,6 +1869,14 @@ export default function App() {
     [refresh, t],
   );
 
+  const handleOpenPluginEditor = useCallback(async (instanceId: string) => {
+    try {
+      await invoke("open_plugin_editor", { instanceId, instance_id: instanceId });
+    } catch (error) {
+      console.error("Failed to open plugin editor:", error);
+    }
+  }, []);
+
   useEffect(() => {
     // Cancellation + generation fencing (Codex F2): the async setup may resolve
     // `listen()` AFTER this effect has been torn down (StrictMode double-invoke,
@@ -3352,6 +3360,15 @@ export default function App() {
                             : effect.plugin_id.id)}
                       </strong>
                       <div className="device-actions">
+                        <button
+                          type="button"
+                          className="btn-open-plugin-editor"
+                          onClick={() => void handleOpenPluginEditor(effect.id)}
+                          aria-label={t("pluginEditor.openInWindow")}
+                          title={t("pluginEditor.openInWindow")}
+                        >
+                          {t("pluginEditor.openInWindow")}
+                        </button>
                         <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
                         <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
                         <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button>

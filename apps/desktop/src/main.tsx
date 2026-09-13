@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { StartupShell } from "./components/StartupShell";
+import { PluginEditorPage } from "./components/PluginEditorPage";
 import { I18nProvider } from "./i18n";
 import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
@@ -9,6 +10,7 @@ import "./styles.css";
 import "./song-map.css";
 import "./theme.css";
 import "./startup-hub.css";
+import "./plugin-editor.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();
@@ -19,10 +21,17 @@ installUiHealth();
 // Install automation hooks for UI snapshot/actions inspection if enabled
 installAutomationHooks();
 
+const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+const pluginEditorInstance = params?.get("plugin-editor") || params?.get("plugin_editor");
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <I18nProvider>
-      <StartupShell />
+      {pluginEditorInstance ? (
+        <PluginEditorPage instanceId={pluginEditorInstance} />
+      ) : (
+        <StartupShell />
+      )}
     </I18nProvider>
   </StrictMode>,
 );
