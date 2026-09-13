@@ -4322,6 +4322,25 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn native_latency_publication_clamps_pdc_but_keeps_raw_value() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        publish_vst3_latency(&transport, MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17);
+        assert_eq!(
+            transport.child_delay_samples().load(Ordering::Acquire),
+            MAX_SANDBOX_LATENCY_SAMPLES as u32
+        );
+        assert_eq!(
+            transport.raw_latency_samples().load(Ordering::Acquire),
+            MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17
+        );
+        assert_eq!(transport.latency_clamped().load(Ordering::Acquire), 1);
+        publish_vst3_latency(&transport, 31);
+        assert_eq!(transport.child_delay_samples().load(Ordering::Acquire), 31);
+        assert_eq!(transport.raw_latency_samples().load(Ordering::Acquire), 31);
+        assert_eq!(transport.latency_clamped().load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn legacy_main_bus_mirrors_both_directions() {
         let chain = SandboxGainChain::local_fallback(0);
         let input = [0.25_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
