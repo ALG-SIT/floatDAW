@@ -917,8 +917,12 @@ pub async fn set_app_settings(
 /// Returns the app-level plug-in catalog and scan status without a project runtime.
 #[tauri::command]
 pub async fn get_plugin_catalog(
+    app: tauri::AppHandle,
     state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
 ) -> Result<crate::plugin_catalog::PluginCatalogSnapshot, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    state.restore_cache(&config_dir, &settings.plugins.disabled)?;
     Ok(state.snapshot())
 }
 
@@ -930,6 +934,10 @@ pub async fn start_plugin_scan(
 ) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
     let settings =
         crate::settings::load_settings(&crate::config_dir_for_app(&app)?.join("settings.json"))?;
+    state.restore_cache(
+        &crate::config_dir_for_app(&app)?,
+        &settings.plugins.disabled,
+    )?;
     state.start_scan(&settings.plugins)?;
     Ok(state.snapshot().status)
 }

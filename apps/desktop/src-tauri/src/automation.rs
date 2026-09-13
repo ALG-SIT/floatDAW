@@ -418,10 +418,17 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             &param::<String>(params, "name")?,
             &param_opt::<String>(params, "description")?.unwrap_or_default(),
         )?),
-        "get_plugin_catalog" => ok(ctx.catalog.snapshot()),
+        "get_plugin_catalog" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ctx.catalog
+                .restore_cache(&ctx.config_dir, &settings.plugins.disabled)?;
+            ok(ctx.catalog.snapshot())
+        }
         "get_plugin_scan_status" => ok(ctx.catalog.snapshot().status),
         "start_plugin_scan" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ctx.catalog
+                .restore_cache(&ctx.config_dir, &settings.plugins.disabled)?;
             ctx.catalog.start_scan(&settings.plugins)?;
             ok(ctx.catalog.snapshot().status)
         }

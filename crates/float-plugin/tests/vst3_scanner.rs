@@ -2,27 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use float_plugin::{
-    BackendKind, Vst3ScanError, scan_vst3_isolated, scan_vst3_isolated_with_timeout,
-};
+use float_plugin::{Vst3ScanError, scan_vst3_isolated, scan_vst3_isolated_with_timeout};
 
 fn scanner() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_float-vst3-scanner"))
 }
 
 #[test]
-fn isolated_scanner_reports_bundles_over_json_ipc() {
-    let descriptors = scan_vst3_isolated(
-        scanner(),
-        &[
-            PathBuf::from("/tmp/Float EQ.vst3"),
-            PathBuf::from("/tmp/not-a-plugin.txt"),
-        ],
-    )
-    .unwrap();
-    assert_eq!(descriptors.len(), 1);
-    assert_eq!(descriptors[0].plugin_id.backend, BackendKind::Vst3);
-    assert_eq!(descriptors[0].plugin_id.id, "Float EQ");
+fn isolated_scanner_rejects_unloadable_candidates_instead_of_claiming_availability() {
+    let error = scan_vst3_isolated(scanner(), &[PathBuf::from("/tmp/Float EQ.vst3")]).unwrap_err();
+    assert!(matches!(error, Vst3ScanError::Rejected));
 }
 
 #[test]
@@ -42,8 +31,13 @@ fn fake_scanner_timeout_and_oversize_output_are_bounded() {
     let hang = temp.path().join("hang.sh");
     std::fs::write(&hang, "#!/bin/sh\ncat >/dev/null\nsleep 2\n").unwrap();
     std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let started = std::time::Instant::now();
     let error = scan_vst3_isolated_with_timeout(&hang, &[], Duration::from_millis(25)).unwrap_err();
     assert!(matches!(error, Vst3ScanError::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "scanner descendants retained stdout beyond deadline"
+    );
 
     let oversized = temp.path().join("oversized.sh");
     std::fs::write(

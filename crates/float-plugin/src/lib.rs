@@ -156,6 +156,9 @@ pub enum Vst3ScanError {
     /// Scanner exceeded the bounded stdout response size.
     #[error("VST3 scanner response exceeded 4 MiB")]
     OutputTooLarge,
+    /// The scanner loaded successfully but could not inspect the candidate bundle.
+    #[error("VST3 bundle could not be inspected by this scanner build")]
+    Rejected,
     /// Scanner returned malformed IPC data.
     #[error("VST3 scanner returned malformed JSON: {0}")]
     Protocol(#[from] serde_json::Error),
@@ -190,6 +193,8 @@ pub fn scan_vst3_isolated_with_timeout(
     #[derive(Deserialize)]
     struct Response {
         plugins: Vec<ScannerPlugin>,
+        #[serde(default)]
+        failures: Vec<String>,
     }
     #[derive(Deserialize)]
     struct ScannerPlugin {
@@ -201,48 +206,91 @@ pub fn scan_vst3_isolated_with_timeout(
         bundle_path: Option<PathBuf>,
     }
 
-    let mut child = Command::new(scanner_executable)
+    let request = serde_json::to_vec(&Request { paths })?;
+    if request.len() > 4096 {
+        return Err(Vst3ScanError::OutputTooLarge);
+    }
+    let mut command = Command::new(scanner_executable);
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    child
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let terminate = |child: &mut std::process::Child| {
+        // The scanner owns this fresh process group. Terminate descendants that
+        // might otherwise retain its stdout pipe after the scanner exits.
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    if let Err(error) = child
         .stdin
         .take()
         .expect("piped scanner stdin")
-        .write_all(&serde_json::to_vec(&Request { paths })?)?;
+        .write_all(&request)
+    {
+        terminate(&mut child);
+        return Err(error.into());
+    }
     let stdout = child.stdout.take().expect("piped scanner stdout");
-    let output_reader = std::thread::spawn(move || {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        std::io::Read::take(&mut std::io::BufReader::new(stdout), 4 * 1024 * 1024 + 1)
+        let result = std::io::Read::take(&mut std::io::BufReader::new(stdout), 4 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .map(|_| bytes)
+            .map(|_| bytes);
+        let _ = sender.send(result);
     });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
+    let mut output = None;
+    let output = loop {
+        if output.is_none()
+            && let Ok(result) = receiver.try_recv()
+        {
+            match result {
+                Ok(bytes) if bytes.len() > 4 * 1024 * 1024 => {
+                    terminate(&mut child);
+                    return Err(Vst3ScanError::OutputTooLarge);
+                }
+                Ok(bytes) => output = Some(bytes),
+                Err(error) => {
+                    terminate(&mut child);
+                    return Err(error.into());
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                terminate(&mut child);
                 return Err(Vst3ScanError::Crashed);
             }
-            break;
+            Ok(Some(_)) if output.is_some() => break output.take().expect("checked output"),
+            Ok(_) => {}
+            Err(error) => {
+                terminate(&mut child);
+                return Err(error.into());
+            }
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = output_reader.join();
+            terminate(&mut child);
             return Err(Vst3ScanError::TimedOut);
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        return Err(Vst3ScanError::Crashed);
-    }
-    let output = output_reader.join().map_err(|_| Vst3ScanError::Crashed)??;
-    if output.len() > 4 * 1024 * 1024 {
-        return Err(Vst3ScanError::OutputTooLarge);
-    }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     let response: Response = serde_json::from_slice(&output)?;
+    if !response.failures.is_empty() {
+        return Err(Vst3ScanError::Rejected);
+    }
     Ok(response
         .plugins
         .into_iter()
@@ -2333,5 +2381,106 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, PluginError::InstantiateFailed { .. }));
+    }
+}
+
+/// A candidate that could not be inspected, retained for an actionable catalog.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginScanFailure {
+    /// Bundle which failed inspection.
+    pub bundle: PathBuf,
+    /// Sanitized failure category.
+    pub reason: String,
+}
+
+/// Discovery outcome preserving successful classes and failed candidates separately.
+#[derive(Clone, Debug, Default)]
+pub struct Vst3CatalogReport {
+    /// Verified class descriptors.
+    pub plugins: Vec<PluginDescriptor>,
+    /// Candidates which failed or exceeded the deadline.
+    pub failures: Vec<PluginScanFailure>,
+    /// Whether the total discovery budget was exhausted.
+    pub timed_out: bool,
+}
+
+impl Vst3Backend {
+    /// Scans installed and additional bundles with one total deadline and explicit failures.
+    /// Foreign code is loaded only by a short-lived scanner child, one bundle at a time.
+    pub fn scan_catalog(
+        &self,
+        additional_paths: &[PathBuf],
+        budget: std::time::Duration,
+    ) -> Vst3CatalogReport {
+        fn collect(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+            if path.extension().is_some_and(|ext| ext == "vst3") {
+                out.push(path.to_path_buf());
+            } else if depth > 0
+                && let Ok(entries) = std::fs::read_dir(path)
+            {
+                for entry in entries.filter_map(Result::ok) {
+                    collect(&entry.path(), depth - 1, out);
+                }
+            }
+        }
+        let mut paths = installed_vst3_bundles();
+        for path in additional_paths {
+            collect(path, 3, &mut paths);
+        }
+        paths.sort();
+        paths.dedup();
+        let deadline = std::time::Instant::now() + budget;
+        let cache_directory = cache_dir();
+        let mut cache = load_cache(&cache_directory);
+        let scanner = discover_scanner_binary();
+        let mut report = Vst3CatalogReport::default();
+        for path in paths {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                report.timed_out = true;
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: "scan deadline exceeded".into(),
+                });
+                continue;
+            }
+            match scan_vst3_isolated_with_timeout(
+                &scanner,
+                std::slice::from_ref(&path),
+                remaining.min(std::time::Duration::from_secs(5)),
+            ) {
+                Ok(mut descriptors) => {
+                    for descriptor in &mut descriptors {
+                        descriptor.bundle_path = Some(path.clone());
+                    }
+                    if let Some((mtime, hash)) = file_mtime_and_hash(&path) {
+                        cache.entries.insert(
+                            path.to_string_lossy().into_owned(),
+                            ScanCacheEntry {
+                                mtime,
+                                hash,
+                                descriptors: descriptors.clone(),
+                            },
+                        );
+                    }
+                    report.plugins.extend(descriptors);
+                }
+                Err(error) => report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: match error {
+                        Vst3ScanError::TimedOut => "plugin scanner timed out",
+                        Vst3ScanError::Rejected => {
+                            "bundle is incompatible or this build has no VST3 SDK"
+                        }
+                        Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
+                        Vst3ScanError::OutputTooLarge => "plugin scanner response was too large",
+                        _ => "plugin scanner could not inspect this bundle",
+                    }
+                    .to_owned(),
+                }),
+            }
+        }
+        save_cache(&cache_directory, &cache);
+        report
     }
 }

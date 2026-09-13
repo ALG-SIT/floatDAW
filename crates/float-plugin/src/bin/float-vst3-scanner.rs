@@ -18,6 +18,7 @@ struct Request {
 #[derive(Serialize)]
 struct Response {
     plugins: Vec<Plugin>,
+    failures: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -36,34 +37,20 @@ fn capability_name(capability: float_vst3::Vst3Capability) -> &'static str {
     }
 }
 
-fn scan_one(path: &PathBuf) -> Vec<Plugin> {
-    match float_vst3::scan_bundle(path) {
-        Ok(classes) => classes
-            .into_iter()
-            .map(|class| Plugin {
-                capability: capability_name(class.capability()),
-                id: class.class_id,
-                name: class.name,
-                bundle_path: path.clone(),
-            })
-            .collect(),
-        // No SDK bridge, or a bundle this machine cannot load: report the
-        // candidate under its file name so discovery still lists something the
-        // user recognises, and let instantiation fail with a real reason.
-        Err(_) => {
-            let id = path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("unknown")
-                .to_owned();
-            vec![Plugin {
-                name: format!("{id} (isolated VST3 candidate; runtime not SDK-backed)"),
-                id,
-                capability: "effect",
-                bundle_path: path.clone(),
-            }]
-        }
-    }
+fn scan_one(path: &PathBuf) -> Result<Vec<Plugin>, String> {
+    float_vst3::scan_bundle(path)
+        .map(|classes| {
+            classes
+                .into_iter()
+                .map(|class| Plugin {
+                    capability: capability_name(class.capability()),
+                    id: class.class_id,
+                    name: class.name,
+                    bundle_path: path.clone(),
+                })
+                .collect()
+        })
+        .map_err(|_| "The bundle cannot be loaded by this VST3 scanner build".to_owned())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -77,15 +64,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         std::process::abort();
     }
-    let plugins = request
+    let mut plugins = Vec::new();
+    let mut failures = Vec::new();
+    for path in request
         .paths
         .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "vst3")
-        })
-        .flat_map(|path| scan_one(&path))
-        .collect();
-    std::io::stdout().write_all(&serde_json::to_vec(&Response { plugins })?)?;
+        .filter(|path| path.extension().is_some_and(|ext| ext == "vst3"))
+    {
+        match scan_one(&path) {
+            Ok(found) => plugins.extend(found),
+            Err(error) => failures.push(error),
+        }
+    }
+    std::io::stdout().write_all(&serde_json::to_vec(&Response { plugins, failures })?)?;
     Ok(())
 }

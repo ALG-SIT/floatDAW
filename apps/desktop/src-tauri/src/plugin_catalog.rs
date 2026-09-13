@@ -4,7 +4,7 @@ use float_plugin::{
     AuBackend, BackendKind, BuiltInBackend, ClapBackend, PluginBackend, PluginCapability,
     PluginDescriptor, Vst3Backend,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use std::time::Duration;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A catalog entry exposed to the projectless shell.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginCatalogEntry {
     /// Stable backend-qualified identifier.
     pub id: String,
@@ -33,7 +33,7 @@ pub struct PluginCatalogEntry {
 }
 
 /// Scan lifecycle state returned by the stable IPC contract.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginScanPhase {
     /// No scan has run yet.
@@ -49,7 +49,7 @@ pub enum PluginScanPhase {
 }
 
 /// Progress and failure information for plug-in discovery.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginScanStatus {
     /// Current lifecycle phase.
     pub phase: PluginScanPhase,
@@ -62,7 +62,7 @@ pub struct PluginScanStatus {
 }
 
 /// Projectless catalog snapshot.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginCatalogSnapshot {
     /// Deduplicated catalog entries.
     pub plugins: Vec<PluginCatalogEntry>,
@@ -75,6 +75,8 @@ struct CatalogState {
     plugins: Vec<PluginCatalogEntry>,
     status: PluginScanStatus,
     started: Option<std::time::Instant>,
+    cache_path: Option<PathBuf>,
+    disabled: Vec<String>,
 }
 
 /// Thread-safe manager for app-level plug-in discovery and preferences.
@@ -94,11 +96,50 @@ impl Default for CatalogState {
                 error: None,
             },
             started: None,
+            cache_path: None,
+            disabled: Vec::new(),
         }
     }
 }
 
 impl PluginCatalogManager {
+    /// Restores the app-owned catalog once; current preferences always win over cache.
+    pub fn restore_cache(
+        &self,
+        config_dir: &std::path::Path,
+        disabled: &[String],
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "plugin catalog unavailable")?;
+        if state.cache_path.is_none() {
+            let path = config_dir.join("plugin-catalog.json");
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 8 * 1024 * 1024)
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bytes)
+            {
+                state.plugins = plugins;
+                state.status.phase = PluginScanPhase::Ready;
+                state.status.discovered = state.plugins.len();
+            }
+            state.cache_path = Some(path);
+        }
+        state.disabled = disabled.to_vec();
+        for entry in &mut state.plugins {
+            entry.enabled = !disabled.contains(&entry.id);
+            if entry
+                .bundle_path
+                .as_ref()
+                .is_some_and(|path| !path.exists())
+            {
+                entry.available = false;
+                entry.availability_reason = Some("plugin bundle is no longer installed".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the current catalog and bounded scan status.
     pub fn snapshot(&self) -> PluginCatalogSnapshot {
         let mut state = self.state.lock().expect("plugin catalog lock poisoned");
@@ -134,16 +175,17 @@ impl PluginCatalogManager {
         let manager = self.clone();
         let vst3_paths = settings.vst3_paths.clone();
         let clap_paths = settings.clap_paths.clone();
-        let disabled = settings.disabled.clone();
+        state.disabled = settings.disabled.clone();
         std::thread::Builder::new()
             .name("float-plugin-scan".to_owned())
             .spawn(move || {
                 let result = std::panic::catch_unwind(|| {
                     let mut descriptors = BuiltInBackend.scan(&[]);
                     descriptors.extend(ClapBackend.scan(&clap_paths));
-                    descriptors.extend(Vst3Backend.scan(&vst3_paths));
                     descriptors.extend(AuBackend.scan_detailed()?);
-                    Ok::<_, String>(catalog_entries(descriptors, &disabled))
+                    let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
+                    descriptors.extend(report.plugins);
+                    Ok::<_, String>((descriptors, report.failures, report.timed_out))
                 });
                 let Ok(mut state) = manager.state.lock() else {
                     return;
@@ -156,10 +198,44 @@ impl PluginCatalogManager {
                     return;
                 }
                 match result {
-                    Ok(Ok(plugins)) => {
-                        state.status.phase = PluginScanPhase::Ready;
+                    Ok(Ok((descriptors, failures, timed_out))) => {
+                        let mut plugins = catalog_entries(descriptors, &state.disabled);
+                        for failure in &failures {
+                            let id = format!("vst3:{}", failure.bundle.display());
+                            plugins.push(PluginCatalogEntry {
+                                enabled: !state.disabled.contains(&id),
+                                id,
+                                backend: BackendKind::Vst3,
+                                name: failure
+                                    .bundle
+                                    .file_stem()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                role: PluginCapability::Effect,
+                                available: false,
+                                availability_reason: Some(failure.reason.clone()),
+                                bundle_path: Some(failure.bundle.clone()),
+                            });
+                        }
+                        state.status.phase = if timed_out {
+                            PluginScanPhase::TimedOut
+                        } else if failures.is_empty() {
+                            PluginScanPhase::Ready
+                        } else {
+                            PluginScanPhase::Failed
+                        };
+                        state.status.error = (!failures.is_empty()).then(|| {
+                            format!(
+                                "{} plugin candidates could not be inspected",
+                                failures.len()
+                            )
+                        });
                         state.status.discovered = plugins.len();
                         state.plugins = plugins;
+                        if let Some(path) = &state.cache_path {
+                            let _ = save_catalog(path, &state.plugins);
+                        }
                     }
                     Ok(Err(error)) => {
                         state.status.phase = PluginScanPhase::Failed;
@@ -202,11 +278,24 @@ impl PluginCatalogManager {
             .state
             .lock()
             .map_err(|_| "plugin catalog unavailable")?;
+        state.disabled = disabled.to_vec();
         for entry in &mut state.plugins {
             entry.enabled = !disabled.iter().any(|id| id == &entry.id);
         }
         Ok(())
     }
+}
+
+fn save_catalog(path: &std::path::Path, plugins: &[PluginCatalogEntry]) -> Result<(), String> {
+    let parent = path.parent().ok_or("catalog directory unavailable")?;
+    std::fs::create_dir_all(parent).map_err(|_| "catalog directory unavailable")?;
+    let temporary = parent.join(format!(".plugin-catalog-{}.tmp", uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec(plugins).map_err(|_| "catalog could not be encoded")?;
+    let result = std::fs::write(&temporary, bytes).and_then(|_| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|_| "catalog could not be saved".to_owned())
 }
 
 fn catalog_entries(
@@ -252,6 +341,41 @@ fn plugin_key(backend: BackendKind, id: &str) -> String {
 mod tests {
     use super::*;
     use float_plugin::PluginId;
+
+    #[test]
+    fn catalog_cache_restores_entries_and_applies_current_preferences() {
+        let temporary = tempfile::tempdir().unwrap();
+        let plugins = catalog_entries(
+            vec![PluginDescriptor::effect(
+                float_plugin::PluginId {
+                    backend: BackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "Float EQ",
+            )],
+            &[],
+        );
+        save_catalog(&temporary.path().join("plugin-catalog.json"), &plugins).unwrap();
+        let manager = PluginCatalogManager::default();
+        manager
+            .restore_cache(temporary.path(), &["builtin:float.eq".into()])
+            .unwrap();
+        let restored = manager.snapshot();
+        assert_eq!(restored.plugins.len(), 1);
+        assert!(!restored.plugins[0].enabled);
+        assert!(matches!(restored.status.phase, PluginScanPhase::Ready));
+        manager.apply_disabled(&[]).unwrap();
+        assert!(manager.snapshot().plugins[0].enabled);
+    }
+
+    #[test]
+    fn malformed_cache_is_ignored_without_blocking_startup() {
+        let temporary = tempfile::tempdir().unwrap();
+        std::fs::write(temporary.path().join("plugin-catalog.json"), b"broken").unwrap();
+        let manager = PluginCatalogManager::default();
+        manager.restore_cache(temporary.path(), &[]).unwrap();
+        assert!(manager.snapshot().plugins.is_empty());
+    }
 
     #[test]
     fn catalog_deduplicates_by_backend_qualified_id_and_preserves_role() {
