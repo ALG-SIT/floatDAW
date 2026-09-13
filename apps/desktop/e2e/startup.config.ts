@@ -1,13 +1,13 @@
 /** Native startup hub E2E configuration. The app runs without a project. */
-import { mkdirSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 
 const APP =
   process.env.FLOAT_APP_PATH ??
   resolve(import.meta.dirname, "../../../target/debug/float-desktop");
-const CONFIG_DIR =
-  process.env.FLOAT_CONFIG_DIR ??
-  resolve(import.meta.dirname, "../../../artifacts/ui-runs/startup-hub/config");
+// Never delete a caller-provided application configuration directory.
+const CONFIG_DIR = mkdtempSync(join(tmpdir(), "float-startup-e2e-"));
 const ARTIFACTS =
   process.env.FLOAT_E2E_ARTIFACTS ??
   resolve(import.meta.dirname, "../../../artifacts/ui-runs/startup-hub");
@@ -48,8 +48,10 @@ export const config: WebdriverIO.Config = {
       value: async () => [],
     });
   },
-  onPrepare() {
+  onComplete() {
     rmSync(CONFIG_DIR, { recursive: true, force: true });
+  },
+  onPrepare() {
     mkdirSync(resolve(ARTIFACTS, "test-results"), { recursive: true });
     process.env.FLOAT_CONFIG_DIR = CONFIG_DIR;
     process.env.FLOAT_E2E_ARTIFACTS = ARTIFACTS;
