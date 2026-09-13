@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -152,6 +153,9 @@ pub enum Vst3ScanError {
     /// Scanner exceeded the bounded discovery deadline.
     #[error("VST3 scanner timed out")]
     TimedOut,
+    /// Scanner exceeded the bounded stdout response size.
+    #[error("VST3 scanner response exceeded 4 MiB")]
+    OutputTooLarge,
     /// Scanner returned malformed IPC data.
     #[error("VST3 scanner returned malformed JSON: {0}")]
     Protocol(#[from] serde_json::Error),
@@ -161,6 +165,20 @@ pub enum Vst3ScanError {
 pub fn scan_vst3_isolated(
     scanner_executable: &std::path::Path,
     paths: &[PathBuf],
+) -> Result<Vec<PluginDescriptor>, Vst3ScanError> {
+    scan_vst3_isolated_with_timeout(
+        scanner_executable,
+        paths,
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// Runs the isolated scanner with an explicit deadline, primarily for hosts and tests
+/// that need a shorter bounded probe than the normal 30-second catalog scan.
+pub fn scan_vst3_isolated_with_timeout(
+    scanner_executable: &std::path::Path,
+    paths: &[PathBuf],
+    timeout: std::time::Duration,
 ) -> Result<Vec<PluginDescriptor>, Vst3ScanError> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -193,7 +211,14 @@ pub fn scan_vst3_isolated(
         .take()
         .expect("piped scanner stdin")
         .write_all(&serde_json::to_vec(&Request { paths })?)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let stdout = child.stdout.take().expect("piped scanner stdout");
+    let output_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::take(&mut std::io::BufReader::new(stdout), 4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
@@ -204,15 +229,20 @@ pub fn scan_vst3_isolated(
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = output_reader.join();
             return Err(Vst3ScanError::TimedOut);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
+    let status = child.wait()?;
+    if !status.success() {
         return Err(Vst3ScanError::Crashed);
     }
-    let response: Response = serde_json::from_slice(&output.stdout)?;
+    let output = output_reader.join().map_err(|_| Vst3ScanError::Crashed)??;
+    if output.len() > 4 * 1024 * 1024 {
+        return Err(Vst3ScanError::OutputTooLarge);
+    }
+    let response: Response = serde_json::from_slice(&output)?;
     Ok(response
         .plugins
         .into_iter()

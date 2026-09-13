@@ -882,6 +882,7 @@ pub async fn set_app_settings(
     // settings snapshot is saved so opening a project cannot be lost by a stale write.
     if let Ok(current) = crate::settings::load_settings(&path) {
         settings.recent_projects = current.recent_projects;
+        settings.plugins = current.plugins;
     }
 
     if !apply_audio {

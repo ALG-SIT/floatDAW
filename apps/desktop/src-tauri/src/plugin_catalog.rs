@@ -24,6 +24,8 @@ pub struct PluginCatalogEntry {
     pub role: PluginCapability,
     /// Whether the backend currently reports the plug-in as available.
     pub available: bool,
+    /// Why a discovered candidate is unavailable, when applicable.
+    pub availability_reason: Option<String>,
     /// Whether the user has enabled this plug-in.
     pub enabled: bool,
     /// Optional source bundle path.
@@ -210,13 +212,18 @@ fn catalog_entries(
         .into_iter()
         .map(|descriptor| {
             let id = plugin_key(descriptor.plugin_id.backend, &descriptor.plugin_id.id);
+            let unavailable_reason = descriptor
+                .name
+                .contains("runtime not SDK-backed")
+                .then(|| "VST3 SDK runtime is unavailable on this build".to_owned());
             PluginCatalogEntry {
                 enabled: !disabled.iter().any(|candidate| candidate == &id),
                 id,
                 backend: descriptor.plugin_id.backend,
                 name: descriptor.name,
                 role: descriptor.capability,
-                available: true,
+                available: unavailable_reason.is_none(),
+                availability_reason: unavailable_reason,
                 bundle_path: descriptor.bundle_path,
             }
         })
