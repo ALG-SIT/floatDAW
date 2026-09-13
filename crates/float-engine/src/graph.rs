@@ -165,6 +165,53 @@ pub fn plan_plugin_bus_routes(
     Ok(plans)
 }
 
+/// Computes the complete upstream latency for one route in the bus graph.
+///
+/// `edges` contains source, destination, and whether the send is enabled. The
+/// returned value includes every enabled upstream track latency and the route
+/// destination latency; it is evaluated during graph compilation, never on RT.
+pub fn plan_bus_path_latency(
+    source: TrackId,
+    destination: TrackId,
+    edges: &[(TrackId, TrackId, bool)],
+    track_latencies: &HashMap<TrackId, u32>,
+) -> Result<u32, GraphCompileError> {
+    fn path_latency(
+        node: TrackId,
+        destination: TrackId,
+        edges: &[(TrackId, TrackId, bool)],
+        track_latencies: &HashMap<TrackId, u32>,
+        visiting: &mut Vec<TrackId>,
+    ) -> Result<u32, GraphCompileError> {
+        if visiting.contains(&node) {
+            return Err(GraphCompileError::RoutingCycle);
+        }
+        visiting.push(node);
+        let own = track_latencies.get(&node).copied().unwrap_or(0);
+        if node == destination {
+            visiting.pop();
+            return Ok(own);
+        }
+        let downstream = edges
+            .iter()
+            .filter(|(parent, _, enabled)| *enabled && *parent == node)
+            .map(|(_, child, _)| {
+                path_latency(*child, destination, edges, track_latencies, visiting)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .ok_or(GraphCompileError::InvalidPluginBusRoute(
+                "destination is not reachable from source",
+            ))?;
+        visiting.pop();
+        Ok(own.saturating_add(downstream))
+    }
+
+    let mut visiting = Vec::new();
+    path_latency(source, destination, edges, track_latencies, &mut visiting)
+}
+
 fn channel_mode_for(
     output_channels: u32,
     input_channels: u32,
@@ -194,6 +241,24 @@ mod plugin_bus_planner_tests {
             PluginBusChannelMode::StereoToMono
         );
         assert!(channel_mode_for(4, 2).is_err());
+    }
+
+    #[test]
+    fn path_latency_includes_all_upstream_bus_stages_and_rejects_cycles() {
+        let a = TrackId::from_uuid(uuid::Uuid::from_u128(1));
+        let b = TrackId::from_uuid(uuid::Uuid::from_u128(2));
+        let c = TrackId::from_uuid(uuid::Uuid::from_u128(3));
+        let mut latencies = HashMap::new();
+        latencies.insert(a, 10);
+        latencies.insert(b, 20);
+        latencies.insert(c, 30);
+        let edges = vec![(a, b, true), (b, c, true)];
+        assert_eq!(plan_bus_path_latency(a, c, &edges, &latencies).unwrap(), 60);
+        let cyclic = vec![(a, b, true), (b, a, true)];
+        assert_eq!(
+            plan_bus_path_latency(a, c, &cyclic, &latencies),
+            Err(GraphCompileError::RoutingCycle)
+        );
     }
 }
 
