@@ -118,3 +118,34 @@ The screenshot exposed undersized bus selectors. Labels now use 11 px, selectors
 visible outline. Verified screenshot:
 `tmp/0089/mixer-send-controls-readable.png`. Frontend build and all 42 files /
 303 tests passed after this polish; the previously noted Vite warnings remain.
+
+
+## State-stream and live VST3 regression follow-up
+
+The earlier Vital VST3 failure is resolved by `89724d3`. The component received
+truncated state because the host returned failure on a successful final short
+IBStream read. The implementation now follows the SDK MemoryStream contract:
+return success and report the actual byte count, including EOF. The optional
+controller `setComponentState` may return the SDK base implementation's
+`kNotImplemented`; genuine component restore failures remain errors.
+
+- `PATH=/opt/homebrew/bin:$PATH cargo test -p float-vst3 -- --nocapture`: 10 passed,
+  including a bridge short-read/EOF regression and real SDK bundles.
+- Targeted format and Clippy with `-D warnings`: passed.
+- `python3 scripts/verify_plugin_host.py --bin-dir target/debug --output
+  tmp/0089/live-vst3-vital-stream-fixed --plugin-id
+  vst3:/Library/Audio/Plug-Ins/VST3/Vital.vst3 --role instrument`: passed.
+  The isolated project was saved, its runtime shut down, then reopened. Health
+  remained available. Offline before/after peak was 0.358339459 and RMS
+  0.126015731. Realtime before/after peak was 0.491481125 / 0.358336449,
+  RMS 0.068073899 / 0.067306697; both reported zero dropped samples,
+  non-finite samples, and xrun delta. Different realtime values are reported,
+  not asserted bit-exact. Binary hashes and full measurements are in the report.
+- After integrating main-thread controller drain, latency publication and
+  transient bypass lifecycle fixes, `FLOAT_REQUIRE_VST3_SDK=1 cargo test
+  -p float-plugin-sandbox --features vst3-child --test sandbox vst3_ -- --nocapture`
+  passed all six tests, including the previously failing dynamic latency and
+  clamp tests. Log: `tmp/0089/vst3-thread-complete.log`.
+
+These results are targeted regressions, not the final performance or full
+hardware acceptance gate. Multibus graph integration remains under review.
