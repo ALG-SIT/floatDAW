@@ -1379,6 +1379,7 @@ dependencies = [
  "float-media",
  "float-ml",
  "float-persist",
+ "float-plugin",
  "float-tools",
  "hound",
  "keyring",

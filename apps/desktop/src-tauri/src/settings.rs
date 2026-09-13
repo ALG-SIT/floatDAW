@@ -20,6 +20,23 @@ pub struct AppSettings {
     /// Recently opened projects shown by the project hub.
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
+    /// Plug-in discovery and enablement preferences.
+    #[serde(default)]
+    pub plugins: PluginSettings,
+}
+
+/// App-level plug-in discovery preferences, independent of any project.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PluginSettings {
+    /// User-approved VST3 search paths.
+    #[serde(default)]
+    pub vst3_paths: Vec<std::path::PathBuf>,
+    /// User-approved CLAP search paths.
+    #[serde(default)]
+    pub clap_paths: Vec<std::path::PathBuf>,
+    /// Disabled stable backend-qualified identifiers.
+    #[serde(default)]
+    pub disabled: Vec<String>,
 }
 
 /// One project entry retained by the startup hub.
@@ -150,6 +167,7 @@ impl Default for AppSettings {
             library: LibrarySettings::default(),
             ai: AiSettings::default(),
             recent_projects: Vec::new(),
+            plugins: PluginSettings::default(),
         }
     }
 }
