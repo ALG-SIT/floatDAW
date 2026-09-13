@@ -286,10 +286,9 @@ impl GraphCompiler {
                     && (effect.plugin_id().backend == float_core::PluginBackendKind::Clap
                         || clap_only)
                 {
-                    // Legacy hosted CLAP chains are rebuilt when enabled; sandboxed
-                    // while bypassed. A hosted or sandboxed backend owns OS resources,
-                    // and a clap-only track replaces `processors` with the hosted chain
-                    // further down, so a bypassed built-in there would be discarded.
+                    // Legacy CLAP chains are rebuilt when enabled. A clap-only
+                    // track replaces `processors` below, so bypassed built-ins in
+                    // that chain would otherwise be constructed and discarded.
                     continue;
                 }
                 let state = if let Some(state_ref) = effect.state_ref() {
@@ -413,9 +412,14 @@ impl GraphCompiler {
                             });
                             continue;
                         };
-                        let Ok(chain) =
-                            SandboxGainChain::new_vst3(&target.bundle, target.class_id.as_deref())
-                        else {
+                        let Ok(chain) = SandboxGainChain::new_vst3_with_options(
+                            &target.bundle,
+                            target.class_id.as_deref(),
+                            float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate: f64::from(project.meta().sample_rate()),
+                                ..Default::default()
+                            },
+                        ) else {
                             warnings.push(GraphCompileWarning {
                                 code: "plugin_instantiate_failed",
                                 instance_id: effect.id(),
@@ -497,7 +501,13 @@ impl GraphCompiler {
                     continue;
                 }
                 if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
-                    let Ok(chain) = SandboxGainChain::new_au(&effect.plugin_id().id) else {
+                    let Ok(chain) = SandboxGainChain::new_au_with_options(
+                        &effect.plugin_id().id,
+                        float_plugin_sandbox::SandboxPrepareOptions {
+                            sample_rate: f64::from(project.meta().sample_rate()),
+                            ..Default::default()
+                        },
+                    ) else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_instantiate_failed",
                             instance_id: effect.id(),

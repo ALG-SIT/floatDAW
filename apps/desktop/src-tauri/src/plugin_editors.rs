@@ -32,6 +32,15 @@ pub(crate) fn open(
     instance: InstanceId,
 ) -> Result<EditorOpened, String> {
     let state = facade.plugin_editor_state(instance)?;
+    if app
+        .state::<crate::native_plugin_editors::NativeEditors>()
+        .open(facade, &state)?
+    {
+        return Ok(EditorOpened {
+            kind: "native",
+            window_label: None,
+        });
+    }
     let label = label(instance);
     if let Some(window) = app.get_webview_window(&label) {
         window
@@ -41,7 +50,7 @@ pub(crate) fn open(
             .set_focus()
             .map_err(|_| "plugin editor could not be focused")?;
     } else {
-        tauri::WebviewWindowBuilder::new(
+        let window = tauri::WebviewWindowBuilder::new(
             app,
             &label,
             tauri::WebviewUrl::App(
@@ -53,23 +62,33 @@ pub(crate) fn open(
         .min_inner_size(360.0, 280.0)
         .build()
         .map_err(|_| "plugin editor could not be opened")?;
-        let app = app.clone();
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let destroyed = closed.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                destroyed.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
         let facade = facade.clone();
-        let tracked_label = label.clone();
-        // This non-RT lifecycle watcher terminates as soon as its window closes.
-        // It never owns a processor and cannot keep a removed instance alive.
-        std::thread::Builder::new()
+        let tracked_window = window.clone();
+        // Track this concrete window's lifetime, never a reused label from a newer window.
+        let started = std::thread::Builder::new()
             .name("float-editor-lifecycle".to_owned())
             .spawn(move || {
-                while let Some(window) = app.get_webview_window(&tracked_label) {
+                while !closed.load(std::sync::atomic::Ordering::Acquire) {
                     if facade.plugin_editor_state(instance).is_err() {
-                        let _ = window.close();
+                        if !closed.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = tracked_window.close();
+                        }
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-            })
-            .map_err(|_| "plugin editor lifecycle could not start")?;
+            });
+        if started.is_err() {
+            let _ = window.close();
+            return Err("plugin editor lifecycle could not start".into());
+        }
     }
     Ok(EditorOpened {
         kind: "generic",
@@ -78,6 +97,8 @@ pub(crate) fn open(
 }
 
 pub(crate) fn close(app: &tauri::AppHandle, instance: InstanceId) -> Result<(), String> {
+    app.state::<crate::native_plugin_editors::NativeEditors>()
+        .close(instance)?;
     if let Some(window) = app.get_webview_window(&label(instance)) {
         window
             .close()

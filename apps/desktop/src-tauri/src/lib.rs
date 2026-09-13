@@ -19,6 +19,7 @@ mod facade;
 pub mod headless;
 /// Launch argument parsing.
 pub mod launch;
+mod native_plugin_editors;
 /// Projectless plug-in catalog and discovery lifecycle.
 pub mod plugin_catalog;
 mod plugin_editors;
@@ -533,7 +534,8 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
-        .manage(crate::plugin_catalog::PluginCatalogManager::default());
+        .manage(crate::plugin_catalog::PluginCatalogManager::default())
+        .manage(crate::native_plugin_editors::NativeEditors::default());
     // Embedded WebDriver server (E2E test access to the WKWebView). Compiled ONLY
     // under the `e2e` feature — release/production builds never link it, so no
     // automation endpoint exists in shipped binaries.
@@ -594,6 +596,11 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(editors) =
+                    app_handle.try_state::<crate::native_plugin_editors::NativeEditors>()
+                {
+                    editors.shutdown();
+                }
                 if let Some(server) = app_handle.try_state::<crate::automation::AutomationServer>()
                 {
                     server.remove_discovery();

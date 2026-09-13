@@ -1659,7 +1659,12 @@ pub async fn open_plugin_editor(
     instance_id: float_core::InstanceId,
 ) -> Result<crate::plugin_editors::EditorOpened, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    crate::plugin_editors::open(&app, &state.facade, instance_id)
+    let facade = state.facade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::plugin_editors::open(&app, &facade, instance_id)
+    })
+    .await
+    .map_err(|_| "plugin editor task failed".to_owned())?
 }
 
 /// Closes the editor without removing or bypassing the processor.
@@ -1670,7 +1675,9 @@ pub async fn close_plugin_editor(
     instance_id: float_core::InstanceId,
 ) -> Result<(), String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    crate::plugin_editors::close(&app, instance_id)
+    tauri::async_runtime::spawn_blocking(move || crate::plugin_editors::close(&app, instance_id))
+        .await
+        .map_err(|_| "plugin editor task failed".to_owned())?
 }
 
 /// Reads one coherent instance-scoped editor snapshot.

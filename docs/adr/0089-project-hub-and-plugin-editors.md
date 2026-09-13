@@ -40,7 +40,14 @@ Native GUI parameter gestures are validated, echoed through existing parameter
 Commands and consolidated into one history operation per gesture. Non-parameter
 state is captured on the non-RT side and committed through the existing state-blob
 and preset mechanism. A rejected edit restores committed state. No second plugin
-instance is created merely to display an editor.
+instance is created merely to display an editor. A control-side Arc handle retains
+an unchanged sandbox processor across unrelated graph recompilations; preview
+compiles cannot write to it. The native supervisor tracks per-parameter gesture
+IDs and the committed revision at BeginEdit. PerformEdit previews only, EndEdit
+commits once, and dropped/malformed/stale gestures restore committed values.
+Application-side Undo and parameter edits synchronize the same native controller.
+Detached presets use a single instance-scoped `set_plugin_editor_parameters`
+transaction, so validation failure never leaves a partly applied preset.
 
 Plugin descriptors expose roles and bus capabilities. Bus routing is explicit,
 validated before commit and saved with the project. Cycles and unsupported layouts
