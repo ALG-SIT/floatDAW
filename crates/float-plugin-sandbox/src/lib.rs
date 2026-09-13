@@ -105,6 +105,12 @@ const HEALTH_CRASHED: u32 = 3;
 const HEALTH_UNAVAILABLE: u32 = 4;
 const HEALTH_INTENTIONALLY_CLOSED: u32 = 5;
 
+/// A transient parent-side underrun bypass must not terminate the child. The
+/// supervisor may restore availability on its next health poll.
+const fn child_process_health_allows_work(value: u32) -> bool {
+    value == HEALTH_AVAILABLE || value == HEALTH_BYPASSED_UNHEALTHY
+}
+
 /// Sandbox lifecycle, shared-memory, and IPC failures.
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -2062,7 +2068,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
     );
-    while transport.health().load(Ordering::Acquire) == 1 {
+    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
         }
@@ -2226,7 +2232,7 @@ fn run_vst3_processor_worker(
     // preset/Undo burst bounded and preserves every distinct parameter.
     let mut pending_restores: [Option<(u32, f64)>; MAX_BLOCK_PARAM_EVENTS] =
         std::array::from_fn(|_| None);
-    while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             transport.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -2296,7 +2302,7 @@ fn run_vst3_processor_worker(
             transport
                 .restart_component_flags()
                 .fetch_or(RESTART_PAUSED, Ordering::AcqRel);
-            while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE
+            while child_process_health_allows_work(transport.health().load(Ordering::Acquire))
                 && transport.restart_component_flags().load(Ordering::Acquire)
                     & RESTART_PAUSE_REQUEST
                     != 0
@@ -2613,7 +2619,7 @@ pub fn run_vst3_audio_child_with_options(
     });
     let mut active_editor: Option<native_editor::NativeEditor> = None;
     let mut parent = ParentWatch::new();
-    while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+    while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -2836,7 +2842,7 @@ fn run_au_processor_worker(
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
-    while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             transport.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -3107,7 +3113,7 @@ pub fn run_au_audio_child_with_options(
     });
     let mut active_editor: Option<native_editor::NativeEditor> = None;
     let mut parent = ParentWatch::new();
-    while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+    while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
