@@ -2476,18 +2476,42 @@ fn resume_vst3_worker(transport: &SandboxTransport) {
         .fetch_and(!RESTART_PAUSE_REQUEST, Ordering::AcqRel);
 }
 
+const VST3_RESTART_LATENCY_CHANGED: u32 = 1 << 3;
+
+fn publish_vst3_latency(transport: &SandboxTransport, raw_latency: u32) {
+    let is_clamped = raw_latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
+    transport.child_delay_samples().store(
+        raw_latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+        Ordering::Release,
+    );
+    transport
+        .latency_clamped()
+        .store(u32::from(is_clamped), Ordering::Release);
+    transport
+        .raw_latency_samples()
+        .store(raw_latency, Ordering::Release);
+}
+
 fn service_vst3_restart_on_main(
     editor_host: &float_vst3::Vst3EditorHost,
     transport: &SandboxTransport,
 ) -> Result<(), SandboxError> {
     let flags = transport.restart_component_flags().load(Ordering::Acquire);
-    if flags & (1 << 3) == 0 || flags & RESTART_PAUSE_REQUEST != 0 {
+    if flags & VST3_RESTART_LATENCY_CHANGED == 0 || flags & RESTART_PAUSE_REQUEST != 0 {
         return Ok(());
     }
     pause_vst3_worker(transport)?;
+    // Consume only the request observed above. A callback raised during the
+    // control-thread restart remains pending for the next main-loop turn.
+    transport
+        .restart_component_flags()
+        .fetch_and(!VST3_RESTART_LATENCY_CHANGED, Ordering::AcqRel);
     let result = editor_host
         .restart_component()
-        .map_err(|error| SandboxError::SharedMemory(error.to_string()));
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))
+        .map(|_| {
+            publish_vst3_latency(transport, editor_host.latency_samples());
+        });
     resume_vst3_worker(transport);
     result
 }
