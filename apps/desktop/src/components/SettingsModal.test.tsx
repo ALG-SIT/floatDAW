@@ -65,6 +65,18 @@ function renderServerString(language: "en" | "ja", extra?: Partial<React.Compone
 }
 
 describe("SettingsModal", () => {
+  it("keeps automation-only recording sources out of device preferences", () => {
+    const html = renderServerString("en", {
+      initialTab: "audio",
+      inputDevices: [...inputDevices,
+        { id: "midi-inject", name: "Injected MIDI", is_default: false },
+        { id: "file:<path>", name: "WAV test fixture", is_default: false },
+      ],
+    });
+    expect(html).toContain("Mic In");
+    expect(html).not.toContain("Injected MIDI");
+    expect(html).not.toContain("WAV test fixture");
+  });
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 

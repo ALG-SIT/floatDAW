@@ -383,7 +383,7 @@ export default function SettingsModal({
                 }
               >
                 <option value="">{t("settings.systemDefault")}</option>
-                {inputDevices.map((device) => (
+                {inputDevices.filter((device) => device.id !== "midi-inject" && !device.id.startsWith("file:")).map((device) => (
                   <option key={device.id} value={device.id}>
                     {device.name}
                   </option>
