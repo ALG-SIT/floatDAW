@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -334,6 +335,10 @@ public:
         editor_callback = callback;
     }
 
+    void set_editor_callbacks_suppressed(bool suppressed) {
+        suppress_editor_callbacks.store(suppressed, std::memory_order_release);
+    }
+
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IComponentHandler::iid) ||
             FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
@@ -348,26 +353,29 @@ public:
     uint32 PLUGIN_API release() override { return 1000; }
 
     tresult PLUGIN_API beginEdit(ParamID parameter) override {
-        if (editor_callback) {
-            active_gesture = next_gesture++;
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            auto *slot = gesture_slot(parameter, true);
+            const uint64_t gesture = slot ? (slot->gesture = next_gesture++) : 0;
             editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
-                            active_gesture);
+                            gesture);
         }
         return kResultOk;
     }
     tresult PLUGIN_API performEdit(ParamID parameter, ParamValue value) override {
-        if (editor_callback) {
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            const auto *slot = gesture_slot(parameter, false);
             editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
-                            active_gesture);
+                            slot ? slot->gesture : 0);
         }
         return kResultOk;
     }
     tresult PLUGIN_API endEdit(ParamID parameter) override {
-        if (editor_callback) {
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            const auto *slot = gesture_slot(parameter, false);
             editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
-                            active_gesture);
-            active_gesture = 0;
+                            slot ? slot->gesture : 0);
         }
+        if (auto *slot = gesture_slot(parameter, false)) slot->active = false;
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
@@ -378,11 +386,37 @@ public:
     }
 
 private:
+    struct GestureSlot {
+        ParamID parameter {kNoParamId};
+        uint64_t gesture {0};
+        bool active {false};
+    };
+
+    GestureSlot* gesture_slot(ParamID parameter, bool activate) {
+        for (auto &slot : gestures) {
+            if (slot.active && slot.parameter == parameter) return &slot;
+        }
+        if (!activate) return nullptr;
+        for (auto &slot : gestures) {
+            if (!slot.active) {
+                slot.parameter = parameter;
+                slot.active = true;
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    const GestureSlot* gesture_slot(ParamID parameter, bool activate) const {
+        return const_cast<FloatComponentHandler *>(this)->gesture_slot(parameter, activate);
+    }
+
     std::atomic<uint32_t>* restart_flags {nullptr};
     void* editor_context {nullptr};
     EditorEventCallback editor_callback {nullptr};
+    std::atomic<bool> suppress_editor_callbacks {false};
     uint64_t next_gesture {1};
-    uint64_t active_gesture {0};
+    std::array<GestureSlot, 32> gestures {};
 };
 
 struct FloatVst3Handle {
@@ -836,6 +870,21 @@ int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double 
     }
     if (handle->controller) {
         handle->controller->setParamNormalized(param_id, normalized);
+    }
+    handle->last_gain = static_cast<float>(normalized);
+    handle->input_params.add_change(param_id, 0, normalized);
+    return 1;
+}
+
+int32_t float_vst3_restore_param(FloatVst3Handle* handle, uint32_t param_id, double normalized) {
+    if (!handle || !std::isfinite(normalized)) {
+        return 0;
+    }
+    normalized = std::clamp(normalized, 0.0, 1.0);
+    if (handle->controller) {
+        handle->handler.set_editor_callbacks_suppressed(true);
+        handle->controller->setParamNormalized(param_id, normalized);
+        handle->handler.set_editor_callbacks_suppressed(false);
     }
     handle->last_gain = static_cast<float>(normalized);
     handle->input_params.add_change(param_id, 0, normalized);

@@ -226,6 +226,11 @@ pub struct AuProcessor {
     inner: platform::AuProcessorInner,
 }
 
+// SAFETY: the AudioUnit instance is moved to one child audio worker and is
+// never accessed through a second Rust reference. Its Cocoa view is retained
+// separately for the child main thread, as required by the AU host contract.
+unsafe impl Send for AuProcessor {}
+
 /// Native AUv2 editor view owned by one processor instance.
 pub struct AuView {
     raw: *mut std::ffi::c_void,
@@ -606,6 +611,7 @@ mod platform {
             callback: Option<super::EditorEventCallback>,
         ) -> *mut c_void;
         fn float_au_editor_listener_remove(listener: *mut c_void);
+        fn float_au_editor_listener_set_suppressed(listener: *mut c_void, suppressed: bool);
     }
 
     pub fn scan_types(types: &[super::FourCc]) -> Result<Vec<AuDescriptor>, AuError> {
@@ -943,8 +949,13 @@ mod platform {
             if !value.is_finite() {
                 return Err(AuError::InvalidBuffer);
             }
+            if let Some(listener) = self.editor_listener {
+                // Host-originated restoration must not echo as a new editor
+                // gesture. The guard is atomic in the native listener.
+                unsafe { float_au_editor_listener_set_suppressed(listener.as_ptr(), true) };
+            }
             // SAFETY: all arguments are scalars and the unit is initialized.
-            check(
+            let result = check(
                 unsafe {
                     AudioUnitSetParameter(
                         self.unit.as_ptr(),
@@ -956,7 +967,11 @@ mod platform {
                     )
                 },
                 "AudioUnitSetParameter",
-            )
+            );
+            if let Some(listener) = self.editor_listener {
+                unsafe { float_au_editor_listener_set_suppressed(listener.as_ptr(), false) };
+            }
+            result
         }
 
         pub fn parameter(&self, parameter_id: u32) -> Result<f64, AuError> {

@@ -2,6 +2,8 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioToolbox/AudioUnitUtilities.h>
 #import <objc/message.h>
+#include <atomic>
+#include <array>
 #include <utility>
 
 struct FloatAuCocoaView {
@@ -13,22 +15,46 @@ using FloatAuEditorEventCallback = void (*)(void *, uint32_t, uint32_t, double, 
 struct FloatAuEditorListener {
     void *context;
     FloatAuEditorEventCallback callback;
+    std::atomic<bool> suppressed;
+    struct GestureSlot {
+        uint32_t parameter {UINT32_MAX};
+        uint64_t gesture {0};
+        bool active {false};
+    };
+    std::array<GestureSlot, 32> gestures;
     uint64_t nextGesture;
-    uint64_t activeGesture;
 };
+
+static FloatAuEditorListener::GestureSlot *float_au_gesture_slot(
+    FloatAuEditorListener *listener, uint32_t parameter, bool activate) {
+    for (auto &slot : listener->gestures) {
+        if (slot.active && slot.parameter == parameter) return &slot;
+    }
+    if (!activate) return nullptr;
+    for (auto &slot : listener->gestures) {
+        if (!slot.active) {
+            slot.parameter = parameter;
+            slot.gesture = listener->nextGesture++;
+            slot.active = true;
+            return &slot;
+        }
+    }
+    return nullptr;
+}
 
 static void float_au_editor_listener(void *userData, void *, const AudioUnitEvent *event,
                                      UInt64, AudioUnitParameterValue value) {
     if (!userData || !event || !event->mArgument.mParameter.mAudioUnit) return;
     auto *listener = static_cast<FloatAuEditorListener *>(userData);
-    if (!listener->callback) return;
+    if (!listener->callback || listener->suppressed.load(std::memory_order_acquire)) return;
     uint32_t kind = 0;
-    uint64_t gesture = listener->activeGesture;
+    auto *slot = float_au_gesture_slot(
+        listener, event->mArgument.mParameter.mParameterID,
+        event->mEventType == kAudioUnitEvent_BeginParameterChangeGesture);
+    uint64_t gesture = slot ? slot->gesture : 0;
     switch (event->mEventType) {
         case kAudioUnitEvent_BeginParameterChangeGesture:
             kind = 1;
-            listener->activeGesture = listener->nextGesture++;
-            gesture = listener->activeGesture;
             break;
         case kAudioUnitEvent_ParameterValueChange:
             kind = 2;
@@ -41,12 +67,16 @@ static void float_au_editor_listener(void *userData, void *, const AudioUnitEven
     }
     listener->callback(listener->context, kind,
                        event->mArgument.mParameter.mParameterID, value, gesture);
-    if (kind == 3) listener->activeGesture = 0;
+    if (kind == 3 && slot) slot->active = false;
 }
 
 extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
                                                      FloatAuEditorEventCallback callback) {
-    auto *userData = new FloatAuEditorListener {context, callback, 1, 0};
+    auto *userData = new FloatAuEditorListener;
+    userData->context = context;
+    userData->callback = callback;
+    userData->suppressed.store(false, std::memory_order_relaxed);
+    userData->nextGesture = 1;
     AUEventListenerRef listener = nullptr;
     if (AUEventListenerCreate(float_au_editor_listener, userData, nullptr, nullptr, 0.0f, 0.0f,
                               &listener) != noErr || !listener) {
@@ -69,6 +99,12 @@ extern "C" void *float_au_editor_listener_install(AudioUnit unit, void *context,
         }
     }
     return new std::pair<AUEventListenerRef, FloatAuEditorListener *>(listener, userData);
+}
+
+extern "C" void float_au_editor_listener_set_suppressed(void *raw, bool suppressed) {
+    if (!raw) return;
+    auto *pair = static_cast<std::pair<AUEventListenerRef, FloatAuEditorListener *> *>(raw);
+    pair->second->suppressed.store(suppressed, std::memory_order_release);
 }
 
 extern "C" void float_au_editor_listener_remove(void *raw) {

@@ -233,6 +233,11 @@ pub struct Vst3Processor {
     raw: *mut ffi::FloatVst3Handle,
 }
 
+// SAFETY: the opaque SDK handle is owned by exactly one worker thread. The
+// native editor receives its separate IPlugView and is driven by the child
+// main thread; no Rust reference to the handle crosses that boundary.
+unsafe impl Send for Vst3Processor {}
+
 impl Vst3Processor {
     /// Loads a VST3 bundle and activates the first audio component.
     pub fn load(
@@ -304,6 +309,19 @@ impl Vst3Processor {
         value: f64,
     ) -> Result<(), Vst3Error> {
         ffi::set_parameter_normalized(self.raw, parameter_id, value)
+    }
+
+    /// Restores a normalized value after a host-side gesture rejection.
+    ///
+    /// The controller write is guarded against feeding the value back through
+    /// the editor gesture callback, while the processor receives the value in
+    /// the next audio block.
+    pub fn restore_parameter_normalized(
+        &mut self,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        ffi::restore_parameter_normalized(self.raw, parameter_id, value)
     }
 
     /// Clears any accumulated parameter changes.
@@ -601,6 +619,11 @@ mod ffi {
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
+            handle: *mut FloatVst3Handle,
+            parameter_id: c_uint,
+            normalized: c_double,
+        ) -> c_int;
+        fn float_vst3_restore_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
             normalized: c_double,
@@ -920,6 +943,21 @@ mod ffi {
         }
     }
 
+    pub fn restore_parameter_normalized(
+        raw: *mut FloatVst3Handle,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a live processor handle while Vst3Processor is alive.
+        if unsafe { float_vst3_restore_param(raw, parameter_id, value) } == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "restore parameter failed".to_owned(),
+            })
+        }
+    }
+
     pub fn set_editor_event_sink(
         raw: *mut FloatVst3Handle,
         context: *mut c_void,
@@ -1066,6 +1104,16 @@ mod ffi {
     }
 
     pub fn set_parameter_normalized(
+        _raw: *mut FloatVst3Handle,
+        _parameter_id: u32,
+        _value: f64,
+    ) -> Result<(), Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
+    }
+
+    pub fn restore_parameter_normalized(
         _raw: *mut FloatVst3Handle,
         _parameter_id: u32,
         _value: f64,

@@ -395,8 +395,9 @@ pub struct SandboxGainChain {
     plugin_parameters: Vec<SandboxParameterInfo>,
     accepts_midi: bool,
     is_instrument: bool,
-    child_stdin: Mutex<Option<ChildStdin>>,
-    child_stdout: Mutex<Option<BufReader<ChildStdout>>>,
+    control_tx: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
+    control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
+    control_request_lock: Mutex<()>,
 }
 
 fn read_ready_with_timeout(
@@ -427,6 +428,28 @@ fn read_ready_with_timeout(
     Ok((child, stdin, reader, line))
 }
 
+const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
+
+fn control_broker(
+    mut stdin: ChildStdin,
+    mut stdout: BufReader<ChildStdout>,
+    requests: std::sync::mpsc::Receiver<String>,
+    responses: std::sync::mpsc::SyncSender<String>,
+) {
+    while let Ok(command) = requests.recv() {
+        if stdin.write_all(command.as_bytes()).is_err() || stdin.flush().is_err() {
+            break;
+        }
+        let mut response = String::new();
+        if stdout.read_line(&mut response).is_err() || response.is_empty() {
+            break;
+        }
+        if responses.send(response.trim().to_owned()).is_err() {
+            break;
+        }
+    }
+}
+
 impl SandboxGainChain {
     /// Creates an active sandbox gain tenant by discovering `float-plugin-host`.
     pub fn new(latency_samples: u32) -> Self {
@@ -451,10 +474,31 @@ impl SandboxGainChain {
         Self::spawn_vst3(path, bundle, class_id)
     }
 
+    /// Creates an SDK-backed VST3 tenant using the discovered host and project
+    /// preparation settings.
+    pub fn new_vst3_with_options(
+        bundle: impl AsRef<Path>,
+        class_id: Option<&str>,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
+        Self::spawn_vst3_with_options(path, bundle, class_id, options)
+    }
+
     /// Creates an AU tenant for the given stable AudioComponent id.
     pub fn new_au(component_id: &str) -> Result<Self, SandboxError> {
         let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
         Self::spawn_au(path, component_id)
+    }
+
+    /// Creates an AUv2 tenant using the discovered host and project
+    /// preparation settings.
+    pub fn new_au_with_options(
+        component_id: &str,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
+        Self::spawn_au_with_options(path, component_id, options)
     }
 
     /// Creates an active sandbox gain tenant using an explicit child binary.
@@ -480,9 +524,8 @@ impl SandboxGainChain {
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let (child, stdin, reader, line) =
+            read_ready_with_timeout(child, stdin, stdout, SANDBOX_STARTUP_TIMEOUT)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
             transport,
@@ -635,6 +678,15 @@ impl SandboxGainChain {
         stdout: Option<BufReader<ChildStdout>>,
     ) -> Self {
         let cross_process = child.is_some();
+        let (control_tx, control_rx) = match (stdin, stdout) {
+            (Some(stdin), Some(stdout)) => {
+                let (request_tx, request_rx) = std::sync::mpsc::sync_channel(1);
+                let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || control_broker(stdin, stdout, request_rx, response_tx));
+                (Some(request_tx), Some(response_rx))
+            }
+            _ => (None, None),
+        };
         Self {
             latency_samples: ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
                 + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
@@ -656,8 +708,9 @@ impl SandboxGainChain {
             plugin_parameters: ready.parameters,
             accepts_midi: ready.accepts_midi,
             is_instrument: ready.is_instrument,
-            child_stdin: Mutex::new(stdin),
-            child_stdout: Mutex::new(stdout),
+            control_tx: Mutex::new(control_tx),
+            control_rx: Mutex::new(control_rx),
+            control_request_lock: Mutex::new(()),
         }
     }
 
@@ -684,27 +737,39 @@ impl SandboxGainChain {
     }
 
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
-        let mut stdin_lock = self
-            .child_stdin
+        let _request_guard = self
+            .control_request_lock
             .lock()
-            .map_err(|_| SandboxError::SharedMemory("stdin lock poisoned".to_owned()))?;
-        let mut stdout_lock = self
-            .child_stdout
+            .map_err(|_| SandboxError::SharedMemory("control lock poisoned".to_owned()))?;
+        let tx = self
+            .control_tx
             .lock()
-            .map_err(|_| SandboxError::SharedMemory("stdout lock poisoned".to_owned()))?;
-
-        let stdin = stdin_lock.as_mut().ok_or(SandboxError::Unhealthy)?;
-        let stdout = stdout_lock.as_mut().ok_or(SandboxError::Unhealthy)?;
-
-        stdin.write_all(cmd.as_bytes())?;
-        stdin.flush()?;
-
-        let mut response = String::new();
-        stdout.read_line(&mut response)?;
-        if response.is_empty() {
-            return Err(SandboxError::Unhealthy);
-        }
-        Ok(response.trim().to_owned())
+            .map_err(|_| SandboxError::SharedMemory("control sender lock poisoned".to_owned()))?
+            .as_ref()
+            .cloned()
+            .ok_or(SandboxError::Unhealthy)?;
+        tx.try_send(cmd.to_owned())
+            .map_err(|_| SandboxError::Unhealthy)?;
+        let response = self
+            .control_rx
+            .lock()
+            .map_err(|_| SandboxError::SharedMemory("control receiver lock poisoned".to_owned()))?
+            .as_ref()
+            .ok_or(SandboxError::Unhealthy)?
+            .recv_timeout(SANDBOX_CONTROL_TIMEOUT)
+            .map_err(|_| {
+                self.transport
+                    .health()
+                    .store(HEALTH_CRASHED, Ordering::Release);
+                if let Ok(mut child) = self.child.lock()
+                    && let Some(child) = child.as_mut()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                SandboxError::Unhealthy
+            })?;
+        Ok(response)
     }
 
     /// Saves the VST3 plug-in state from the child process.
@@ -881,6 +946,37 @@ impl SandboxGainChain {
             Err(SandboxError::SharedMemory(format!(
                 "editor_close failed: {}",
                 res
+            )))
+        }
+    }
+
+    /// Restores a rejected native-editor value without opening a new gesture.
+    ///
+    /// VST3 values use normalized `[0, 1]` units; AUv2 values use the
+    /// component's display/plain units. The child applies this on its bounded
+    /// control worker and suppresses the matching native callback.
+    pub fn restore_editor_parameter(
+        &self,
+        parameter_id: u32,
+        value: f64,
+    ) -> Result<(), SandboxError> {
+        if !value.is_finite() {
+            return Err(SandboxError::SharedMemory(
+                "invalid editor parameter value".to_owned(),
+            ));
+        }
+        if !self.cross_process {
+            return Err(SandboxError::SharedMemory(
+                "native editor unavailable".to_owned(),
+            ));
+        }
+        let response =
+            self.send_command_and_wait(&format!("editor_restore {parameter_id} {value}\n"))?;
+        if response == "ok" {
+            Ok(())
+        } else {
+            Err(SandboxError::SharedMemory(format!(
+                "editor parameter restore failed: {response}"
             )))
         }
     }
@@ -1484,6 +1580,28 @@ struct ParentWatch {
     last_check: Instant,
 }
 
+enum PluginWorkerCommand {
+    Save(PathBuf, std::sync::mpsc::SyncSender<String>),
+    Load(PathBuf, std::sync::mpsc::SyncSender<String>),
+    Parameter(u32, std::sync::mpsc::SyncSender<String>),
+    Restore(u32, f64, std::sync::mpsc::SyncSender<String>),
+    WindowClosed,
+    Quit(std::sync::mpsc::SyncSender<String>),
+}
+
+fn worker_request(
+    tx: &std::sync::mpsc::SyncSender<PluginWorkerCommand>,
+    command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
+) -> String {
+    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.try_send(command(response_tx)).is_err() {
+        return "error worker_busy".to_owned();
+    }
+    response_rx
+        .recv_timeout(SANDBOX_CONTROL_TIMEOUT)
+        .unwrap_or_else(|_| "error worker_timeout".to_owned())
+}
+
 #[cfg(any(feature = "vst3-child", feature = "au-child"))]
 extern "C" fn native_editor_event_callback(
     context: *mut std::ffi::c_void,
@@ -1710,8 +1828,427 @@ pub fn run_vst3_audio_child(
     run_vst3_audio_child_with_options(path, bundle, class_id, SandboxPrepareOptions::default())
 }
 
+fn run_vst3_processor_worker(
+    transport: SandboxTransport,
+    mut processor: float_vst3::Vst3Processor,
+    command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
+) -> Result<(), SandboxError> {
+    processor.set_editor_event_sink(
+        (&transport as *const SandboxTransport).cast_mut().cast(),
+        Some(native_editor_event_callback),
+    );
+    let mut last_sequence = 0_u64;
+    let mut left_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut right_in = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut left_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut right_out = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES];
+    let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
+    while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        if parent.parent_is_gone() {
+            transport.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        while let Ok(command) = command_rx.try_recv() {
+            match command {
+                PluginWorkerCommand::Save(path, response) => {
+                    let result = processor
+                        .state()
+                        .map_err(|error| error.to_string())
+                        .and_then(|state| {
+                            std::fs::write(path, state).map_err(|error| error.to_string())
+                        });
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::Load(path, response) => {
+                    let result = std::fs::read(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|state| {
+                            processor
+                                .set_state(&state)
+                                .map_err(|error| error.to_string())
+                        });
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::Parameter(_, response) => {
+                    let _ = response.send("error unsupported_parameter_query".to_owned());
+                }
+                PluginWorkerCommand::Restore(parameter_id, value, response) => {
+                    let result = processor
+                        .restore_parameter_normalized(parameter_id, value)
+                        .map_err(|error| error.to_string());
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::WindowClosed => {
+                    transport.push_editor_event(SandboxEditorEvent {
+                        kind: SandboxEditorEventKind::WindowClosed,
+                        parameter_id: 0,
+                        value: 0.0,
+                        gesture_id: 0,
+                    });
+                }
+                PluginWorkerCommand::Quit(response) => {
+                    transport
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    let _ = response.send("ok".to_owned());
+                    return Ok(());
+                }
+            }
+        }
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            idle.idle();
+            continue;
+        }
+        idle.woke();
+        let flags = transport.restart_component_flags().load(Ordering::Acquire);
+        if flags & (1 << 3) != 0 {
+            processor.restart_component();
+            let latency = processor.latency_samples();
+            let clamped = latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
+            transport.child_delay_samples().store(
+                latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+                Ordering::Release,
+            );
+            transport
+                .latency_clamped()
+                .store(u32::from(clamped), Ordering::Release);
+            transport
+                .raw_latency_samples()
+                .store(latency, Ordering::Release);
+            transport
+                .restart_component_flags()
+                .fetch_and(!(1 << 3), Ordering::AcqRel);
+        }
+        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
+            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        processor.clear_parameter_changes();
+        processor.clear_note_events();
+        processor.add_parameter_change(
+            0,
+            0,
+            f64::from_bits(transport.gain_bits().load(Ordering::Acquire)),
+        );
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let output_block = input_block;
+        let param_count = transport
+            .param_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..param_count as usize {
+            let id = transport
+                .param_event_id(input_block, index)
+                .load(Ordering::Acquire);
+            let offset = transport
+                .param_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let plain = f64::from_bits(
+                transport
+                    .param_event_value(input_block, index)
+                    .load(Ordering::Acquire),
+            );
+            processor.add_parameter_change(id, offset, processor.plain_to_normalized(id, plain));
+        }
+        let note_count = transport
+            .note_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..note_count as usize {
+            let offset = transport
+                .note_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let key = transport
+                .note_event_key(input_block, index)
+                .load(Ordering::Acquire) as u8;
+            let flags = transport
+                .note_event_flags(input_block, index)
+                .load(Ordering::Acquire);
+            let _ = processor.add_midi_event(
+                offset as i32,
+                ((flags >> 8) & 0xff) as u8,
+                key,
+                (flags & 0xff) as u8,
+            );
+        }
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            left_in[frame] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample)
+                    .load(Ordering::Acquire),
+            );
+            right_in[frame] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample + 1)
+                    .load(Ordering::Acquire),
+            );
+        }
+        processor
+            .process(
+                &left_in[..frames],
+                &right_in[..frames],
+                &mut left_out[..frames],
+                &mut right_out[..frames],
+            )
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            transport
+                .output_sample(output_block, sample)
+                .store(left_out[frame].to_bits(), Ordering::Release);
+            transport
+                .output_sample(output_block, sample + 1)
+                .store(right_out[frame].to_bits(), Ordering::Release);
+        }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
 /// Runs an SDK-backed VST3 audio child with explicit project preparation settings.
 pub fn run_vst3_audio_child_with_options(
+    path: impl AsRef<Path>,
+    bundle: impl AsRef<Path>,
+    class_id: Option<&str>,
+    options: SandboxPrepareOptions,
+) -> Result<(), SandboxError> {
+    let options = options.validated()?;
+    let path = path.as_ref().to_path_buf();
+    let transport = SandboxTransport::open(&path)?;
+    let observer = SandboxTransport::open_observer(&path)?;
+    transport
+        .restart_component_flags()
+        .store(0, Ordering::Release);
+    let restart_flags_ptr = transport.restart_component_flags() as *const AtomicU32 as *mut u32;
+    let processor = float_vst3::Vst3Processor::load_class(
+        bundle.as_ref(),
+        class_id,
+        options.sample_rate,
+        options.max_block_frames as i32,
+        restart_flags_ptr,
+    )
+    .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let mut params = Vec::new();
+    for index in 0..processor.parameter_count() {
+        if let Some(info) = processor.parameter_info(index) {
+            let name = unsafe { std::ffi::CStr::from_ptr(info.name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let unit = unsafe { std::ffi::CStr::from_ptr(info.units.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            params.push(SandboxParameterInfo {
+                id: info.id,
+                name,
+                step_count: info.step_count,
+                default_value: info.default_value,
+                default_plain: processor.normalized_to_plain(info.id, info.default_value),
+                unit,
+                min_plain: processor.normalized_to_plain(info.id, 0.0),
+                max_plain: processor.normalized_to_plain(info.id, 1.0),
+            });
+        }
+    }
+    let mut active_view = processor.create_view();
+    let (view_width, view_height) = active_view
+        .as_ref()
+        .and_then(|view| view.size().ok())
+        .unwrap_or((640, 480));
+    let msg = ReadyMessage {
+        latency: processor.latency_samples(),
+        parameters: params,
+        accepts_midi: processor.event_input_bus_count() > 0,
+        is_instrument: processor.audio_input_bus_count() == 0,
+    };
+    println!("ready {}", serde_json::to_string(&msg).unwrap());
+    std::io::stdout().flush()?;
+    let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
+    let worker =
+        std::thread::spawn(move || run_vst3_processor_worker(transport, processor, worker_rx));
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut active_editor: Option<native_editor::NativeEditor> = None;
+    let mut parent = ParentWatch::new();
+    while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        if parent.parent_is_gone() {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor.is_some() {
+            native_editor::NativeEditor::pump_events();
+            if active_editor
+                .as_ref()
+                .is_some_and(|editor| editor.status().is_none())
+            {
+                active_editor = None;
+                if let Some(view) = active_view.as_ref() {
+                    let _ = view.removed();
+                }
+                let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
+            }
+        }
+        if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
+            let command = command.trim();
+            let mut parts = command.splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("");
+            let response = match action {
+                "quit" => {
+                    let response = worker_request(&worker_tx, PluginWorkerCommand::Quit);
+                    observer
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    active_editor = None;
+                    if let Some(view) = active_view.take() {
+                        let _ = view.removed();
+                    }
+                    response
+                }
+                "save" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Save(PathBuf::from(arg), tx)
+                }),
+                "load" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Load(PathBuf::from(arg), tx)
+                }),
+                "param" => arg.parse().map_or_else(
+                    |_| "error invalid_parameter".to_owned(),
+                    |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
+                ),
+                "editor_restore" => {
+                    let mut values = arg.split_whitespace();
+                    match (
+                        values.next().and_then(|v| v.parse::<u32>().ok()),
+                        values.next().and_then(|v| v.parse::<f64>().ok()),
+                    ) {
+                        (Some(id), Some(value)) if value.is_finite() => {
+                            worker_request(&worker_tx, |tx| {
+                                PluginWorkerCommand::Restore(id, value, tx)
+                            })
+                        }
+                        _ => "error invalid_parameter".to_owned(),
+                    }
+                }
+                "view_create" => active_view
+                    .as_ref()
+                    .map(|_| format!("ok {view_width} {view_height}"))
+                    .unwrap_or_else(|| "error not_supported".to_owned()),
+                "editor_open" => {
+                    if active_editor.is_some() {
+                        "error already_open".to_owned()
+                    } else if let Some(view) = active_view.as_ref() {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (width, height) = view.size().unwrap_or((view_width, view_height));
+                            match native_editor::NativeEditor::create_content(width, height)
+                                .and_then(|content| {
+                                    if view.attached_to_native_view(content).is_err() {
+                                        native_editor::NativeEditor::release_content(content);
+                                        return Err(
+                                            native_editor::NativeEditorError::OperationFailed,
+                                        );
+                                    }
+                                    native_editor::NativeEditor::open(content, width, height, arg)
+                                }) {
+                                Ok(editor) => {
+                                    active_editor = Some(editor);
+                                    format!("ok {width} {height}")
+                                }
+                                Err(_) => "error open_failed".to_owned(),
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = (view, arg);
+                            "error unavailable".to_owned()
+                        }
+                    } else {
+                        "error no_view".to_owned()
+                    }
+                }
+                "editor_focus" => active_editor
+                    .as_ref()
+                    .map(native_editor::NativeEditor::focus)
+                    .map_or_else(
+                        || "error no_editor".to_owned(),
+                        |r| r.map_or_else(|_| "error focus_failed".to_owned(), |_| "ok".to_owned()),
+                    ),
+                "editor_resize" => {
+                    let mut values = arg.split_whitespace();
+                    let width = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let height = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match (active_view.as_ref(), active_editor.as_ref()) {
+                        (Some(view), Some(editor))
+                            if view.on_size(width, height).is_ok()
+                                && editor.resize(width, height).is_ok() =>
+                        {
+                            "ok".to_owned()
+                        }
+                        _ => "error resize_failed".to_owned(),
+                    }
+                }
+                "editor_status" => active_editor
+                    .as_ref()
+                    .and_then(native_editor::NativeEditor::status)
+                    .map_or_else(|| "closed".to_owned(), |(w, h)| format!("open {w} {h}")),
+                "editor_close" => {
+                    active_editor = None;
+                    if let Some(view) = active_view.as_ref() {
+                        let _ = view.removed();
+                    }
+                    "ok".to_owned()
+                }
+                _ => "error unsupported_command".to_owned(),
+            };
+            println!("{response}");
+            std::io::stdout().flush()?;
+            if action == "quit" {
+                break;
+            }
+        }
+    }
+    if let Some(view) = active_view.take() {
+        let _ = view.removed();
+    }
+    if observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        observer
+            .health()
+            .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+    }
+    drop(worker);
+    Ok(())
+}
+
+/// Legacy single-threaded VST3 loop retained for compatibility tests.
+#[allow(dead_code)]
+fn run_vst3_audio_child_legacy_with_options(
     path: impl AsRef<Path>,
     bundle: impl AsRef<Path>,
     class_id: Option<&str>,
@@ -2116,8 +2653,375 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     run_au_audio_child_with_options(path, component_id, SandboxPrepareOptions::default())
 }
 
+fn run_au_processor_worker(
+    transport: SandboxTransport,
+    mut processor: float_au::AuProcessor,
+    command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
+) -> Result<(), SandboxError> {
+    processor.set_editor_event_sink(
+        (&transport as *const SandboxTransport).cast_mut().cast(),
+        Some(native_editor_event_callback),
+    );
+    let mut last_sequence = 0_u64;
+    let mut input = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+    let mut output = [0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS];
+    let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
+    while transport.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        if parent.parent_is_gone() {
+            transport.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        while let Ok(command) = command_rx.try_recv() {
+            match command {
+                PluginWorkerCommand::Save(path, response) => {
+                    let result = processor
+                        .state()
+                        .map_err(|error| error.to_string())
+                        .and_then(|state| {
+                            std::fs::write(path, state).map_err(|error| error.to_string())
+                        });
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::Load(path, response) => {
+                    let result = std::fs::read(path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|state| {
+                            processor
+                                .set_state(&state)
+                                .map_err(|error| error.to_string())
+                        });
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::Parameter(id, response) => {
+                    let result = processor.parameter(id).map_err(|error| error.to_string());
+                    let _ = response.send(match result {
+                        Ok(value) => format!("ok {value}"),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::Restore(id, value, response) => {
+                    let result = processor
+                        .set_parameter(id, value, 0)
+                        .map_err(|error| error.to_string());
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
+                PluginWorkerCommand::WindowClosed => {
+                    transport.push_editor_event(SandboxEditorEvent {
+                        kind: SandboxEditorEventKind::WindowClosed,
+                        parameter_id: 0,
+                        value: 0.0,
+                        gesture_id: 0,
+                    });
+                }
+                PluginWorkerCommand::Quit(response) => {
+                    transport
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    let _ = response.send("ok".to_owned());
+                    return Ok(());
+                }
+            }
+        }
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            idle.idle();
+            continue;
+        }
+        idle.woke();
+        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
+            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            input[sample] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample)
+                    .load(Ordering::Acquire),
+            );
+            input[sample + 1] = f32::from_bits(
+                transport
+                    .input_sample(input_block, sample + 1)
+                    .load(Ordering::Acquire),
+            );
+        }
+        let param_count = transport
+            .param_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..param_count as usize {
+            let id = transport
+                .param_event_id(input_block, index)
+                .load(Ordering::Acquire);
+            let offset = transport
+                .param_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let value = f64::from_bits(
+                transport
+                    .param_event_value(input_block, index)
+                    .load(Ordering::Acquire),
+            );
+            let _ = processor.set_parameter(id, value, offset.max(0) as u32);
+        }
+        let note_count = transport
+            .note_event_count(input_block)
+            .load(Ordering::Acquire)
+            .min(MAX_BLOCK_PARAM_EVENTS as u32);
+        for index in 0..note_count as usize {
+            let flags = transport
+                .note_event_flags(input_block, index)
+                .load(Ordering::Acquire);
+            let offset = transport
+                .note_event_offset(input_block, index)
+                .load(Ordering::Acquire);
+            let _ = processor.send_midi_event(
+                ((flags >> 8) & 0xff) as u8,
+                transport
+                    .note_event_key(input_block, index)
+                    .load(Ordering::Acquire) as u8,
+                (flags & 0xff) as u8,
+                offset,
+            );
+        }
+        processor
+            .process_interleaved(
+                &input[..frames * CHANNELS],
+                &mut output[..frames * CHANNELS],
+            )
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        let output_block = input_block;
+        for frame in 0..frames {
+            let sample = frame * CHANNELS;
+            transport
+                .output_sample(output_block, sample)
+                .store(output[sample].to_bits(), Ordering::Release);
+            transport
+                .output_sample(output_block, sample + 1)
+                .store(output[sample + 1].to_bits(), Ordering::Release);
+        }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
 /// Runs an AUv2 audio child with explicit project preparation settings.
 pub fn run_au_audio_child_with_options(
+    path: impl AsRef<Path>,
+    component_id: &str,
+    options: SandboxPrepareOptions,
+) -> Result<(), SandboxError> {
+    let options = options.validated()?;
+    let path = path.as_ref().to_path_buf();
+    let transport = SandboxTransport::open(&path)?;
+    let observer = SandboxTransport::open_observer(&path)?;
+    let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let processor = float_au::AuProcessor::instantiate(
+        &descriptor,
+        options.sample_rate,
+        options.max_block_frames as u32,
+    )
+    .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let parameters = processor
+        .parameters()
+        .iter()
+        .map(|parameter| SandboxParameterInfo {
+            id: parameter.id,
+            name: parameter.name.clone(),
+            step_count: 0,
+            default_value: parameter.default,
+            default_plain: parameter.default,
+            unit: parameter.unit.clone(),
+            min_plain: parameter.min,
+            max_plain: parameter.max,
+        })
+        .collect();
+    let active_view = processor.create_view();
+    let (view_width, view_height) = active_view
+        .as_ref()
+        .and_then(|view| view.size().ok())
+        .unwrap_or((640, 480));
+    let msg = ReadyMessage {
+        latency: processor.latency_samples(),
+        parameters,
+        accepts_midi: descriptor.accepts_midi(),
+        is_instrument: descriptor.is_instrument(),
+    };
+    println!("ready {}", serde_json::to_string(&msg).unwrap());
+    std::io::stdout().flush()?;
+    let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
+    let worker =
+        std::thread::spawn(move || run_au_processor_worker(transport, processor, worker_rx));
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<String>(64);
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut active_editor: Option<native_editor::NativeEditor> = None;
+    let mut parent = ParentWatch::new();
+    while observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        if parent.parent_is_gone() {
+            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            break;
+        }
+        #[cfg(target_os = "macos")]
+        if active_editor.is_some() {
+            native_editor::NativeEditor::pump_events();
+            if active_editor
+                .as_ref()
+                .is_some_and(|editor| editor.status().is_none())
+            {
+                active_editor = None;
+                let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
+            }
+        }
+        if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
+            let command = command.trim();
+            let mut parts = command.splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let arg = parts.next().unwrap_or("");
+            let response = match action {
+                "quit" => {
+                    let response = worker_request(&worker_tx, PluginWorkerCommand::Quit);
+                    observer
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    active_editor = None;
+                    response
+                }
+                "save" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Save(PathBuf::from(arg), tx)
+                }),
+                "load" => worker_request(&worker_tx, |tx| {
+                    PluginWorkerCommand::Load(PathBuf::from(arg), tx)
+                }),
+                "param" => arg.parse().map_or_else(
+                    |_| "error invalid_parameter".to_owned(),
+                    |id| worker_request(&worker_tx, |tx| PluginWorkerCommand::Parameter(id, tx)),
+                ),
+                "editor_restore" => {
+                    let mut values = arg.split_whitespace();
+                    match (
+                        values.next().and_then(|v| v.parse::<u32>().ok()),
+                        values.next().and_then(|v| v.parse::<f64>().ok()),
+                    ) {
+                        (Some(id), Some(value)) if value.is_finite() => {
+                            worker_request(&worker_tx, |tx| {
+                                PluginWorkerCommand::Restore(id, value, tx)
+                            })
+                        }
+                        _ => "error invalid_parameter".to_owned(),
+                    }
+                }
+                "view_create" => active_view
+                    .as_ref()
+                    .map(|_| format!("ok {view_width} {view_height}"))
+                    .unwrap_or_else(|| "error not_supported".to_owned()),
+                "editor_open" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if active_editor.is_some() {
+                            "error already_open".to_owned()
+                        } else if let Some(view) = active_view.as_ref() {
+                            let (width, height) = view.size().unwrap_or((view_width, view_height));
+                            match native_editor::NativeEditor::open(
+                                view.as_native_view(),
+                                width,
+                                height,
+                                arg,
+                            ) {
+                                Ok(editor) => {
+                                    active_editor = Some(editor);
+                                    format!("ok {width} {height}")
+                                }
+                                Err(_) => "error open_failed".to_owned(),
+                            }
+                        } else {
+                            "error no_view".to_owned()
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = arg;
+                        "error unavailable".to_owned()
+                    }
+                }
+                "editor_focus" => active_editor
+                    .as_ref()
+                    .map(native_editor::NativeEditor::focus)
+                    .map_or_else(
+                        || "error no_editor".to_owned(),
+                        |r| r.map_or_else(|_| "error focus_failed".to_owned(), |_| "ok".to_owned()),
+                    ),
+                "editor_resize" => {
+                    let mut values = arg.split_whitespace();
+                    let width = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let height = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    active_editor
+                        .as_ref()
+                        .map(|editor| editor.resize(width, height))
+                        .map_or_else(
+                            || "error no_editor".to_owned(),
+                            |r| {
+                                r.map_or_else(
+                                    |_| "error resize_failed".to_owned(),
+                                    |_| "ok".to_owned(),
+                                )
+                            },
+                        )
+                }
+                "editor_status" => active_editor
+                    .as_ref()
+                    .and_then(native_editor::NativeEditor::status)
+                    .map_or_else(|| "closed".to_owned(), |(w, h)| format!("open {w} {h}")),
+                "editor_close" => {
+                    active_editor = None;
+                    "ok".to_owned()
+                }
+                _ => "error unsupported_command".to_owned(),
+            };
+            println!("{response}");
+            std::io::stdout().flush()?;
+            if action == "quit" {
+                break;
+            }
+        }
+    }
+    if observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
+        observer
+            .health()
+            .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+    }
+    drop(worker);
+    Ok(())
+}
+
+/// Legacy single-threaded AU loop retained for compatibility tests.
+#[allow(dead_code)]
+fn run_au_audio_child_legacy_with_options(
     path: impl AsRef<Path>,
     component_id: &str,
     options: SandboxPrepareOptions,
@@ -2447,6 +3351,7 @@ struct SandboxTransport {
     _file: File,
     mmap: MmapMut,
     path: PathBuf,
+    remove_on_drop: bool,
 }
 
 impl SandboxTransport {
@@ -2463,6 +3368,7 @@ impl SandboxTransport {
             _file: file,
             mmap,
             path,
+            remove_on_drop: true,
         };
         transport.initialize(latency_samples);
         Ok(transport)
@@ -2482,6 +3388,7 @@ impl SandboxTransport {
             _file: file,
             mmap,
             path,
+            remove_on_drop: true,
         };
         transport.initialize(latency_samples);
         Ok(transport)
@@ -2497,6 +3404,21 @@ impl SandboxTransport {
             _file: file,
             mmap,
             path: path.as_ref().to_path_buf(),
+            remove_on_drop: true,
+        })
+    }
+
+    fn open_observer(path: impl AsRef<Path>) -> Result<Self, SandboxError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.as_ref())?;
+        let mmap = map_file_mut(&file)?;
+        Ok(Self {
+            _file: file,
+            mmap,
+            path: path.as_ref().to_path_buf(),
+            remove_on_drop: false,
         })
     }
 
@@ -2809,7 +3731,9 @@ impl SandboxHealthMonitor {
 
 impl Drop for SandboxTransport {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.remove_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
