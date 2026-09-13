@@ -142,5 +142,7 @@
 /* Keep the effect catalogue inside the scrolling dock, below its trigger. */
 .effect-browser { position: static; margin-top: 8px; max-height: 280px; width: min(260px, 65vw); }
 
-.add-track-row { height: auto; min-height: 64px; align-items: stretch; }
-.add-track-row button { min-height: 46px; height: auto; line-height: 1.2; font-size: 10px; overflow-wrap: anywhere; }
+.add-track-row { display: grid; grid-template-columns: 1fr 1fr; height: auto; min-height: 64px; align-items: stretch; }
+.add-track-row button { min-height: 32px; height: auto; line-height: 1.2; font-size: 10px; overflow-wrap: normal; }
+
+.add-track-row .primary-action { grid-column: 1 / -1; }
