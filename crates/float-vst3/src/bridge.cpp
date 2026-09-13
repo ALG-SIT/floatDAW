@@ -165,10 +165,14 @@ public:
     ParamValue value;
 };
 
+static constexpr int32_t kMaxParameterQueues = 256;
+static constexpr int32_t kMaxParameterPoints = 256;
+
 class ParamValueQueue final : public IParamValueQueue {
 public:
     ParamID parameter_id {0};
-    std::vector<ParamPoint> points;
+    ParamPoint points[kMaxParameterPoints] {};
+    int32_t point_count {0};
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IParamValueQueue::iid) ||
@@ -183,9 +187,9 @@ public:
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
     ParamID PLUGIN_API getParameterId() override { return parameter_id; }
-    int32 PLUGIN_API getPointCount() override { return static_cast<int32>(points.size()); }
+    int32 PLUGIN_API getPointCount() override { return point_count; }
     tresult PLUGIN_API getPoint(int32 index, int32& sample_offset, ParamValue& out) override {
-        if (index < 0 || index >= static_cast<int32>(points.size())) {
+        if (index < 0 || index >= point_count) {
             return kResultFalse;
         }
         sample_offset = points[index].sample_offset;
@@ -193,34 +197,32 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API addPoint(int32 sample_offset, ParamValue in, int32& index) override {
-        ParamPoint pt { sample_offset, in };
-        points.push_back(pt);
-        index = static_cast<int32>(points.size()) - 1;
+        if (point_count >= kMaxParameterPoints) {
+            return kOutOfMemory;
+        }
+        points[point_count] = ParamPoint {sample_offset, in};
+        index = point_count++;
         return kResultOk;
     }
 };
 
 class ParameterChanges final : public IParameterChanges {
 public:
-    std::vector<ParamValueQueue> queues;
+    std::array<ParamValueQueue, kMaxParameterQueues> queues {};
+    int32_t queue_count {0};
 
     void clear() {
-        queues.clear();
+        queue_count = 0;
     }
 
     void add_change(ParamID id, int32_t sample_offset, ParamValue value) {
-        for (auto& q : queues) {
-            if (q.parameter_id == id) {
-                ParamPoint pt { sample_offset, value };
-                q.points.push_back(pt);
-                return;
-            }
+        int32 index = -1;
+        auto* queue = addParameterData(id, index);
+        if (!queue) {
+            return;
         }
-        ParamValueQueue q;
-        q.parameter_id = id;
-        ParamPoint pt { sample_offset, value };
-        q.points.push_back(pt);
-        queues.push_back(q);
+        int32 point_index = -1;
+        (void)queue->addPoint(sample_offset, value, point_index);
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -235,26 +237,39 @@ public:
     }
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
-    int32 PLUGIN_API getParameterCount() override { return static_cast<int32>(queues.size()); }
+    int32 PLUGIN_API getParameterCount() override { return queue_count; }
     IParamValueQueue* PLUGIN_API getParameterData(int32 index) override {
-        if (index < 0 || index >= static_cast<int32>(queues.size())) {
+        if (index < 0 || index >= queue_count) {
             return nullptr;
         }
         return &queues[index];
     }
     IParamValueQueue* PLUGIN_API addParameterData(const ParamID& id, int32& index) override {
-        for (size_t i = 0; i < queues.size(); ++i) {
-            if (queues[i].parameter_id == id) {
-                index = static_cast<int32>(i);
-                return &queues[i];
+        for (int32 queue_index = 0; queue_index < queue_count; ++queue_index) {
+            auto& q = queues[queue_index];
+            if (q.parameter_id == id) {
+                index = queue_index;
+                return &q;
             }
         }
-        ParamValueQueue q;
-        q.parameter_id = id;
-        queues.push_back(q);
-        index = static_cast<int32>(queues.size()) - 1;
-        return &queues[index];
+        if (queue_count >= kMaxParameterQueues) {
+            index = -1;
+            return nullptr;
+        }
+        auto& queue = queues[queue_count];
+        queue.parameter_id = id;
+        queue.point_count = 0;
+        index = queue_count++;
+        return &queue;
     }
+};
+
+static constexpr uint32_t kOutputParameterQueueCapacity = 256;
+
+struct OutputParameterSlot {
+    std::atomic<uint64_t> sequence {0};
+    std::atomic<uint32_t> parameter_id {0};
+    std::atomic<uint64_t> value_bits {0};
 };
 
 struct LoadedModule {
@@ -456,6 +471,9 @@ struct FloatVst3Handle {
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
+    std::array<OutputParameterSlot, kOutputParameterQueueCapacity> output_parameter_queue {};
+    std::atomic<uint64_t> output_parameter_write_sequence {0};
+    uint64_t output_parameter_read_sequence {0};
     ParamID midi_mapping[kCountCtrlNumber] {};
     class InputEvents final : public IEventList {
     public:
@@ -526,6 +544,36 @@ struct FloatVst3Handle {
         release_if(component);
     }
 };
+
+void publish_output_parameter_changes(FloatVst3Handle& handle) {
+    const int32 count = handle.output_params.getParameterCount();
+    for (int32 index = 0; index < count; ++index) {
+        auto* queue = handle.output_params.getParameterData(index);
+        if (!queue) {
+            continue;
+        }
+        const int32 point_count = queue->getPointCount();
+        if (point_count <= 0) {
+            continue;
+        }
+        int32 sample_offset = 0;
+        ParamValue value = 0.0;
+        if (queue->getPoint(point_count - 1, sample_offset, value) != kResultOk ||
+            !std::isfinite(value)) {
+            continue;
+        }
+        uint64_t value_bits = 0;
+        static_assert(sizeof(value_bits) == sizeof(value));
+        std::memcpy(&value_bits, &value, sizeof(value_bits));
+        const uint64_t sequence =
+            handle.output_parameter_write_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        auto& slot = handle.output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+        // The sequence release publishes both atomics to the child main-thread consumer.
+        slot.parameter_id.store(queue->getParameterId(), std::memory_order_relaxed);
+        slot.value_bits.store(value_bits, std::memory_order_relaxed);
+        slot.sequence.store(sequence, std::memory_order_release);
+    }
+}
 
 void cid_to_hex(const TUID cid, char* out) {
     static const char* digits = "0123456789ABCDEF";
@@ -891,6 +939,51 @@ uint32_t float_vst3_latency_samples(FloatVst3Handle* handle) {
     return handle ? handle->latency : 0;
 }
 
+int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
+    if (!handle) {
+        return -1;
+    }
+    const uint64_t published =
+        handle->output_parameter_write_sequence.load(std::memory_order_acquire);
+    if (!handle->controller) {
+        // Headless components may legitimately have no edit controller. Consume
+        // the bounded queue so a later controller attach cannot replay stale data.
+        handle->output_parameter_read_sequence = published;
+        return 0;
+    }
+    uint64_t first = handle->output_parameter_read_sequence + 1;
+    if (published >= first && published - first + 1 > kOutputParameterQueueCapacity) {
+        first = published - kOutputParameterQueueCapacity + 1;
+    }
+    int32_t drained = 0;
+    bool failed = false;
+    handle->handler.set_editor_callbacks_suppressed(true);
+    for (uint64_t sequence = first; sequence <= published; ++sequence) {
+        auto& slot = handle->output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+        if (slot.sequence.load(std::memory_order_acquire) != sequence) {
+            continue;
+        }
+        const auto parameter_id = slot.parameter_id.load(std::memory_order_relaxed);
+        const auto value_bits = slot.value_bits.load(std::memory_order_relaxed);
+        if (slot.sequence.load(std::memory_order_acquire) != sequence) {
+            // A producer may have wrapped the ring while this consumer was
+            // draining. Never apply a partially replaced slot.
+            continue;
+        }
+        ParamValue value = 0.0;
+        static_assert(sizeof(value_bits) == sizeof(value));
+        std::memcpy(&value, &value_bits, sizeof(value));
+        if (handle->controller->setParamNormalized(parameter_id, value) != kResultOk) {
+            failed = true;
+        } else {
+            ++drained;
+        }
+    }
+    handle->handler.set_editor_callbacks_suppressed(false);
+    handle->output_parameter_read_sequence = published;
+    return failed ? -1 : drained;
+}
+
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
     if (handle->processor) {
@@ -1128,6 +1221,7 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
     handle->input_params.clear();
     handle->input_events.clear();
 
+    publish_output_parameter_changes(*handle);
     handle->output_params.clear();
 
     return result == kResultOk ? 1 : 0;

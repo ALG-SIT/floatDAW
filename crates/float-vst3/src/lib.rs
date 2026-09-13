@@ -609,6 +609,20 @@ impl Vst3EditorHost {
         ffi::set_controller_state(self.owner.raw, state)
     }
 
+    /// Delivers processor output parameter changes to the controller.
+    ///
+    /// The bridge collects these changes from the processing thread in a fixed
+    /// capacity queue. This method drains that queue on the child control thread
+    /// and applies the values with editor callbacks suppressed.
+    pub fn drain_processor_parameter_changes(&self) -> Result<u32, Vst3Error> {
+        ffi::drain_processor_parameter_changes(self.owner.raw)
+    }
+
+    /// Returns the cached plug-in latency on the child control thread.
+    pub fn latency_samples(&self) -> u32 {
+        ffi::latency_samples(self.owner.raw)
+    }
+
     /// Captures component state on the child control thread.
     ///
     /// VST3 specifies `IComponent::getState` as a UI/control-thread operation;
@@ -894,6 +908,7 @@ mod ffi {
         ) -> c_int;
         fn float_vst3_destroy(handle: *mut FloatVst3Handle);
         fn float_vst3_latency_samples(handle: *mut FloatVst3Handle) -> c_uint;
+        fn float_vst3_drain_processor_parameter_changes(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
@@ -1218,6 +1233,17 @@ mod ffi {
     pub fn latency_samples(raw: *mut FloatVst3Handle) -> u32 {
         // SAFETY: raw is a live processor handle while Vst3Processor is alive.
         unsafe { float_vst3_latency_samples(raw) }
+    }
+
+    pub fn drain_processor_parameter_changes(raw: *mut FloatVst3Handle) -> Result<u32, Vst3Error> {
+        let count = unsafe { float_vst3_drain_processor_parameter_changes(raw) };
+        if count < 0 {
+            Err(Vst3Error::Runtime {
+                reason: "processor parameter change drain failed".to_owned(),
+            })
+        } else {
+            Ok(count as u32)
+        }
     }
 
     pub fn restart_component(raw: *mut FloatVst3Handle) {
@@ -1652,6 +1678,12 @@ mod ffi {
 
     pub fn latency_samples(_raw: *mut FloatVst3Handle) -> u32 {
         0
+    }
+
+    pub fn drain_processor_parameter_changes(_raw: *mut FloatVst3Handle) -> Result<u32, Vst3Error> {
+        Err(Vst3Error::SdkUnavailable {
+            reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
+        })
     }
 
     pub fn restart_component(_raw: *mut FloatVst3Handle) {}
