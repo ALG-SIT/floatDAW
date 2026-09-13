@@ -182,10 +182,23 @@ impl PluginCatalogManager {
                 let result = std::panic::catch_unwind(|| {
                     let mut descriptors = BuiltInBackend.scan(&[]);
                     descriptors.extend(ClapBackend.scan(&clap_paths));
-                    descriptors.extend(AuBackend.scan_detailed()?);
+                    let au_error = match AuBackend.scan_detailed() {
+                        Ok(plugins) => {
+                            descriptors.extend(plugins);
+                            None
+                        }
+                        Err(error) => Some(error),
+                    };
+                    // Show fast discovery immediately while isolated VST3 children run.
+                    if let Ok(mut state) = manager.state.lock()
+                        && state.status.scan_id == scan_id
+                    {
+                        state.plugins = catalog_entries(descriptors.clone(), &state.disabled);
+                        state.status.discovered = state.plugins.len();
+                    }
                     let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
                     descriptors.extend(report.plugins);
-                    Ok::<_, String>((descriptors, report.failures, report.timed_out))
+                    Ok::<_, String>((descriptors, report.failures, report.timed_out, au_error))
                 });
                 let Ok(mut state) = manager.state.lock() else {
                     return;
@@ -193,12 +206,8 @@ impl PluginCatalogManager {
                 if state.status.scan_id != scan_id {
                     return;
                 }
-                if !matches!(state.status.phase, PluginScanPhase::Scanning) {
-                    state.started = None;
-                    return;
-                }
                 match result {
-                    Ok(Ok((descriptors, failures, timed_out))) => {
+                    Ok(Ok((descriptors, failures, timed_out, au_error))) => {
                         let mut plugins = catalog_entries(descriptors, &state.disabled);
                         for failure in &failures {
                             let id = format!("vst3:{}", failure.bundle.display());
@@ -220,16 +229,18 @@ impl PluginCatalogManager {
                         }
                         state.status.phase = if timed_out {
                             PluginScanPhase::TimedOut
-                        } else if failures.is_empty() {
+                        } else if failures.is_empty() && au_error.is_none() {
                             PluginScanPhase::Ready
                         } else {
                             PluginScanPhase::Failed
                         };
-                        state.status.error = (!failures.is_empty()).then(|| {
-                            format!(
-                                "{} plugin candidates could not be inspected",
-                                failures.len()
-                            )
+                        state.status.error = au_error.or_else(|| {
+                            (!failures.is_empty()).then(|| {
+                                format!(
+                                    "{} plugin candidates could not be inspected",
+                                    failures.len()
+                                )
+                            })
                         });
                         state.status.discovered = plugins.len();
                         state.plugins = plugins;

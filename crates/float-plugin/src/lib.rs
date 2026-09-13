@@ -1282,9 +1282,18 @@ const SCAN_CACHE_VERSION: u32 = 2;
 struct ScanCacheEntry {
     mtime: u64,
     hash: String,
+    /// Only successful isolated scans may be reused as catalog evidence.
+    #[serde(default)]
+    verified: bool,
     /// Every class the bundle exports. Empty means "scanned, nothing hostable".
     #[serde(default)]
     descriptors: Vec<PluginDescriptor>,
+}
+
+impl ScanCacheEntry {
+    fn is_verified_for(&self, mtime: u64, hash: &str) -> bool {
+        self.verified && self.mtime == mtime && self.hash == hash
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1651,6 +1660,7 @@ impl Vst3Backend {
                         ScanCacheEntry {
                             mtime,
                             hash,
+                            verified: true,
                             descriptors,
                         },
                     );
@@ -1667,6 +1677,7 @@ impl Vst3Backend {
                         ScanCacheEntry {
                             mtime,
                             hash,
+                            verified: false,
                             descriptors: Vec::new(),
                         },
                     );
@@ -2435,6 +2446,16 @@ impl Vst3Backend {
         let scanner = discover_scanner_binary();
         let mut report = Vst3CatalogReport::default();
         for path in paths {
+            // A rescan continues past unchanged, successfully inspected bundles.
+            // Old/failed cache entries never count as availability evidence.
+            let fingerprint = file_mtime_and_hash(&path);
+            if let Some((mtime, hash)) = &fingerprint
+                && let Some(entry) = cache.entries.get(&path.to_string_lossy().into_owned())
+                && entry.is_verified_for(*mtime, hash)
+            {
+                report.plugins.extend(entry.descriptors.iter().cloned());
+                continue;
+            }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 report.timed_out = true;
@@ -2453,12 +2474,13 @@ impl Vst3Backend {
                     for descriptor in &mut descriptors {
                         descriptor.bundle_path = Some(path.clone());
                     }
-                    if let Some((mtime, hash)) = file_mtime_and_hash(&path) {
+                    if let Some((mtime, hash)) = fingerprint {
                         cache.entries.insert(
                             path.to_string_lossy().into_owned(),
                             ScanCacheEntry {
                                 mtime,
                                 hash,
+                                verified: true,
                                 descriptors: descriptors.clone(),
                             },
                         );
@@ -2482,5 +2504,22 @@ impl Vst3Backend {
         }
         save_cache(&cache_directory, &cache);
         report
+    }
+}
+
+#[cfg(test)]
+mod catalog_cache_trust_tests {
+    use super::*;
+    #[test]
+    fn old_failed_or_changed_cache_entries_cannot_prove_catalog_availability() {
+        let mut entry: ScanCacheEntry = serde_json::from_value(serde_json::json!({
+            "mtime": 10, "hash": "bundle-a", "descriptors": []
+        }))
+        .unwrap();
+        assert!(!entry.is_verified_for(10, "bundle-a"));
+        entry.verified = true;
+        assert!(entry.is_verified_for(10, "bundle-a"));
+        assert!(!entry.is_verified_for(11, "bundle-a"));
+        assert!(!entry.is_verified_for(10, "bundle-b"));
     }
 }
