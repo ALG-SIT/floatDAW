@@ -884,7 +884,7 @@ impl GraphCompiler {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
-                        latency_samples: AtomicU32::new(chain.latency_samples()),
+                        latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(chain),
                     });
                     continue;
@@ -966,7 +966,7 @@ impl GraphCompiler {
                             target.class_id.as_deref(),
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
-                                max_block_frames: block_frames,
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
                                 ..Default::default()
                             },
                         ) else {
@@ -989,9 +989,10 @@ impl GraphCompiler {
                             instance_id: effect.id(),
                             plugin_id: effect.plugin_id().id.clone(),
                             bypassed: AtomicBool::new(!effect.enabled()),
-                            latency_samples: std::sync::atomic::AtomicU32::new(
-                                chain.latency_samples(),
-                            ),
+                            latency_samples: std::sync::atomic::AtomicU32::new(sandbox_latency(
+                                &chain,
+                                block_frames,
+                            )),
                             processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                         };
                         let mut valid = true;
@@ -1018,7 +1019,7 @@ impl GraphCompiler {
                         match SandboxGainChain::new_multibus_test(
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
-                                max_block_frames: block_frames,
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
                                 ..Default::default()
                             },
                         ) {
@@ -1036,7 +1037,7 @@ impl GraphCompiler {
                             effect.latency_samples(),
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
-                                max_block_frames: block_frames,
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
                                 ..Default::default()
                             },
                         )
@@ -1055,9 +1056,7 @@ impl GraphCompiler {
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(
-                            effect
-                                .latency_samples()
-                                .saturating_add(chain.block_frames() as u32),
+                            effect.latency_samples().saturating_add(block_frames as u32),
                         ),
                         processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                     };
@@ -1083,7 +1082,7 @@ impl GraphCompiler {
                         &effect.plugin_id().id,
                         float_plugin_sandbox::SandboxPrepareOptions {
                             sample_rate: f64::from(project.meta().sample_rate()),
-                            max_block_frames: block_frames,
+                            max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
                             ..Default::default()
                         },
                     ) else {
@@ -1106,7 +1105,7 @@ impl GraphCompiler {
                         instance_id: effect.id(),
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
-                        latency_samples: AtomicU32::new(chain.latency_samples()),
+                        latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                     };
                     let mut valid = true;
@@ -1695,7 +1694,7 @@ impl CompiledGraph {
                     PluginBusDescriptor {
                         inputs,
                         outputs,
-                        latency_samples: chain.latency_samples(),
+                        latency_samples: sandbox_latency(chain, self.block_frames),
                     },
                 ))
             })
@@ -1993,7 +1992,7 @@ impl CompiledGraph {
                         raw_latency: raw_lat,
                     });
                     let current_lat = processor.latency_samples.load(Ordering::Acquire);
-                    let dynamic_lat = chain.dynamic_latency_samples();
+                    let dynamic_lat = sandbox_latency(chain, self.block_frames);
                     if current_lat != dynamic_lat {
                         processor
                             .latency_samples
@@ -3659,7 +3658,7 @@ impl BuiltinProcessorPool {
         let entry = self.foreign.get(&effect.id())?;
         (entry.effect == *effect
             && entry.sample_rate == sample_rate
-            && entry.processor.block_frames() == block_frames)
+            && entry.processor.block_frames() >= block_frames)
             .then(|| Arc::clone(&entry.processor))
     }
 
@@ -4257,6 +4256,18 @@ struct ForeignStage {
     main_output: Option<usize>,
 }
 
+/// Latency of a sandboxed processor in a graph handing it `block_frames` per call.
+///
+/// Sandboxes are prepared with the full transport capacity so a device buffer
+/// change can re-publish the graph while keeping every live instance. Their
+/// transport latency is the graph's latency FIFO, not the prepared capacity.
+fn sandbox_latency(chain: &SandboxGainChain, block_frames: usize) -> u32 {
+    chain
+        .dynamic_latency_samples()
+        .saturating_sub(chain.block_frames() as u32)
+        .saturating_add(block_frames as u32)
+}
+
 /// Sum of non-bypassed processor latencies before processor index `end`.
 fn chain_prefix_latency(track: &CompiledTrack, end: usize) -> u32 {
     track.processors[..end.min(track.processors.len())]
@@ -4312,7 +4323,7 @@ impl ForeignStage {
     fn new(processor: usize, chain: Arc<SandboxGainChain>, block_frames: usize) -> Self {
         use float_plugin_sandbox::SandboxBusBuffer;
         let frames = block_frames.max(chain.block_frames());
-        let delay = chain.block_frames();
+        let delay = block_frames;
         let active_inputs = chain
             .input_bus_descriptors()
             .iter()

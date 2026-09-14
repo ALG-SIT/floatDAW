@@ -1171,6 +1171,31 @@ impl EngineService {
         true
     }
 
+    /// Matches sandboxed plug-in transport blocks to the audio device buffer.
+    ///
+    /// A sandbox returns each call's audio on the next call, so a render longer
+    /// than the graph's block reaches a child that has not had a callback period
+    /// to process its first part. Call this whenever the device buffer size is
+    /// known or changes. Live sandbox instances are adopted, so native editor
+    /// state is kept; only the graph's latency FIFOs are rebuilt. Returns whether
+    /// a new graph was published.
+    pub fn set_plugin_block_frames(&mut self, frames: usize) -> Result<bool, EngineServiceError> {
+        let compiler = self.compiler.clone().with_max_block_frames(frames);
+        if compiler.max_block_frames() == self.compiler.max_block_frames() {
+            return Ok(false);
+        }
+        let graph = compiler.compile_reusing(
+            self.bus.project(),
+            &self.media,
+            self.next_generation,
+            &self.runtime.builtin_processor_pool(self.bus.project()),
+        )?;
+        self.compiler = compiler;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(true)
+    }
+
     /// Applies one snapshot undo only after the candidate graph compiles.
     pub fn undo(
         &mut self,
@@ -1545,6 +1570,10 @@ enum ServiceRequest {
     QueryPluginHealth {
         response: mpsc::SyncSender<Vec<PluginHealthSnapshot>>,
     },
+    SetPluginBlockFrames {
+        frames: usize,
+        response: mpsc::SyncSender<Result<bool, EngineServiceError>>,
+    },
     QueryMasterMeter {
         response: mpsc::SyncSender<crate::MasterMeterSnapshot>,
     },
@@ -1771,6 +1800,22 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::QueryPluginHealth { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Matches sandboxed plug-in transport blocks to the audio device buffer.
+    ///
+    /// See [`EngineService::set_plugin_block_frames`].
+    pub fn set_plugin_block_frames(
+        &self,
+        frames: usize,
+    ) -> Result<Result<bool, EngineServiceError>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SetPluginBlockFrames { frames, response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -2366,6 +2411,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             }
             ServiceRequest::QueryPluginHealth { response } => {
                 let _ = response.send(service.runtime.plugin_health());
+            }
+            ServiceRequest::SetPluginBlockFrames { frames, response } => {
+                let _ = response.send(service.set_plugin_block_frames(frames));
             }
             ServiceRequest::Propose {
                 batch,

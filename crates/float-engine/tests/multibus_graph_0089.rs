@@ -1424,3 +1424,49 @@ fn render_offline_block_does_not_allocate_on_subsequent_blocks() {
         "memory allocation detected during render_offline_block"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Test 11: device buffer changes re-publish the graph with the new transport latency
+// ---------------------------------------------------------------------------
+/// Proves that `set_plugin_block_frames` republishes only on a real change and
+/// that the published sandbox latency follows the device buffer (128 → 256).
+#[test]
+fn plugin_block_frames_follow_device_buffer_changes() {
+    let _guard = sandbox_child_test_guard();
+    let _host = assert_host_binary_exists();
+
+    let instance = instance_id(89_120);
+    let effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.floatdaw.sandbox-multibus-test".to_owned(),
+        },
+        "multibus",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(89_120),
+        TrackKind::Audio,
+        "Buffer Track",
+        Vec::new(),
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let mut service =
+        EngineService::new(float_core::CommandBus::new(project), HashMap::new(), 64).unwrap();
+    let latency = |service: &EngineService| {
+        service
+            .plugin_bus_layout_snapshot()
+            .descriptors()
+            .get(&instance)
+            .map(|descriptor| descriptor.latency_samples)
+    };
+    assert_eq!(latency(&service), Some(128));
+    assert!(service.set_plugin_block_frames(256).unwrap());
+    assert_eq!(latency(&service), Some(256));
+    assert!(!service.set_plugin_block_frames(256).unwrap());
+    service.shutdown().unwrap();
+}
