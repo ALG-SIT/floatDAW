@@ -688,7 +688,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           ? { type: "musical" as const, start: vp ? sampleToBeatTick(targetSample, vp) : marker.position.start }
           : { type: "absolute" as const, start: targetSample };
         onApplyBatch({
-          label: "Move marker",
+          label: t("cmd.moveMarker"),
           commands: [{
             kind: "move_marker",
             payload: { marker_id: markerDrag.id, position }
@@ -712,7 +712,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         seekAt(x);
         if (end > start) {
           onApplyBatch({
-            label: "Set loop region",
+            label: t("cmd.setLoopRegion"),
             commands: [{
               kind: "set_loop_region",
               payload: {
@@ -770,7 +770,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           to: activeClip.placement, track: tracks[item.trackIndex + drag.trackDelta].track_id } };
       });
 
-      onApplyInternalBatch({ label: drag.duplicate ? "Duplicate clips" : "Move clips", commands: [...primaryCmds, ...overlapCmds] });
+      onApplyInternalBatch({ label: drag.duplicate ? t("cmd.duplicateClips") : t("cmd.moveClips"), commands: [...primaryCmds, ...overlapCmds] });
       return;
     }
     const clip = drag.primary.clip;
@@ -788,7 +788,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       newLength = Math.max(1, snappedEnd - clipStart);
       anchorSample = clipStart;
     }
-    onApplyBatch({ label: "Trim clip", commands: [{ kind: "trim_clip", payload: {
+    onApplyBatch({ label: t("cmd.trimClip"), commands: [{ kind: "trim_clip", payload: {
       clip: clip.clip_id, edge: drag.kind === "trim-start" ? "start" : "end",
       new_length: durationFromSamples(newLength, anchorSample, clip, timebase),
     }}] });
@@ -800,7 +800,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const remove = useCallback(() => {
     const clips = selectedLocated();
     if (!clips.length) return;
-    onApplyBatch({ label: "Delete clips", commands: clips.map((item) => ({ kind: "delete_clip", payload: { clip: item.clip.clip_id } })) });
+    onApplyBatch({ label: t("cmd.deleteClips"), commands: clips.map((item) => ({ kind: "delete_clip", payload: { clip: item.clip.clip_id } })) });
     onSelectionChange(new Set(), null);
   }, [onApplyBatch, onSelectionChange, selectedLocated]);
   const paste = useCallback((at = playheadSample) => {
@@ -829,7 +829,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       extent: structuredClone(item.clip.extent), content: structuredClone(item.clip.content),
     }}));
 
-    onApplyInternalBatch({ label: "Paste clips", commands: [...primaryCmds, ...overlapCmds] });
+    onApplyInternalBatch({ label: t("cmd.pasteClips"), commands: [...primaryCmds, ...overlapCmds] });
   }, [onApplyInternalBatch, playheadSample, quantize, timebase, tracks]);
   const duplicate = useCallback(() => {
     const clips = selectedLocated();
@@ -847,7 +847,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         },
       };
     });
-    onApplyBatch({ label: "Duplicate clips", commands });
+    onApplyBatch({ label: t("cmd.duplicateClips"), commands });
   }, [onApplyBatch, selectedLocated, timebase]);
   const split = useCallback(() => {
     const item = lastSelectedClipId ? located.get(lastSelectedClipId) : undefined;
@@ -855,7 +855,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const clipStart = clipStartSample(item.clip, timebase);
     const at = quantize(playheadSample) - clipStart;
     if (at <= 0 || at >= clipLengthSamples(item.clip, timebase)) return;
-    onApplyBatch({ label: "Split clip", commands: [{ kind: "split_clip", payload: {
+    onApplyBatch({ label: t("cmd.splitClip"), commands: [{ kind: "split_clip", payload: {
       clip: item.clip.clip_id, right_clip: crypto.randomUUID(),
       at: durationFromSamples(at, clipStart, item.clip, timebase),
     }}] });
@@ -867,14 +867,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const name = window.prompt(t("timeline.promptNewMarkerName"), marker.name);
     if (!name) return;
     onApplyBatch({
-      label: "Rename marker",
+      label: t("cmd.renameMarker"),
       commands: [{ kind: "rename_marker", payload: { marker_id: markerId, name } }]
     });
   }, [markers, onApplyBatch]);
 
   const deleteMarker = useCallback((markerId: string) => {
     onApplyBatch({
-      label: "Delete marker",
+      label: t("cmd.deleteMarker"),
       commands: [{ kind: "delete_marker", payload: { marker_id: markerId } }]
     });
   }, [onApplyBatch]);
@@ -884,7 +884,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (!item) return;
     const currentMuted = item.clip.muted ?? false;
     onApplyBatch({
-      label: `${currentMuted ? "Unmute" : "Mute"} clip`,
+      label: currentMuted ? t("cmd.unmuteClip") : t("cmd.muteClip"),
       commands: [{ kind: "set_clip_muted", payload: { clip_id: clipId, muted: !currentMuted } }]
     });
   }, [located, onApplyBatch]);
@@ -896,7 +896,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (color === null) return;
     const payloadColor = color.trim() === "" ? null : color.trim();
     onApplyBatch({
-      label: "Set clip color",
+      label: t("cmd.setClipColor"),
       commands: [{ kind: "set_clip_color", payload: { clip_id: clipId, color: payloadColor } }]
     });
   }, [located, onApplyBatch]);
@@ -906,7 +906,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     if (!item || item.clip.content.type !== "audio") return;
     const currentReversed = item.clip.reversed ?? false;
     onApplyBatch({
-      label: `${currentReversed ? "Forward" : "Reverse"} clip`,
+      label: currentReversed ? t("cmd.clipForward") : t("cmd.clipReverse"),
       commands: [{ kind: "set_clip_reversed", payload: { clip_id: clipId, reversed: !currentReversed } }]
     });
   }, [located, onApplyBatch]);
@@ -1022,7 +1022,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             ? { type: "absolute" as const, start: snapped }
             : { type: "musical" as const, start: sampleToBeatTick(snapped, vp) };
           onApplyBatch({
-            label: "Add marker",
+            label: t("cmd.addMarker"),
             commands: [{
               kind: "add_marker",
               payload: {
@@ -1158,7 +1158,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
               const target = getCrossfadeTarget();
               if (target) {
                 const commands = createCrossfadeCommands(target.left, target.right, sampleRate, timebase);
-                onApplyBatch({ label: "Crossfade clips", commands });
+                onApplyBatch({ label: t("cmd.crossfadeClips"), commands });
               }
               setMenu(null);
             }}>{t("timeline.menuCrossfade")}</button>
@@ -1208,6 +1208,7 @@ const AutomationLaneView = ({
   parameterMetadata,
   buildViewport,
 }: AutomationLaneViewProps) => {
+  const { t } = useI18n();
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [draggedPoints, setDraggedPoints] = useState<{ at: ClipPlacement; value: number }[] | null>(null);
 
@@ -1257,7 +1258,7 @@ const AutomationLaneView = ({
       : { type: "absolute", start: snappedSample };
 
     onApplyBatch({
-      label: "Add automation point",
+      label: t("cmd.addAutomationPoint"),
       commands: [
         {
           kind: "add_automation_point",
@@ -1324,7 +1325,7 @@ const AutomationLaneView = ({
     }
 
     onApplyBatch({
-      label: "Move automation point",
+      label: t("cmd.moveAutomationPoint"),
       commands,
     });
 
@@ -1360,7 +1361,7 @@ const AutomationLaneView = ({
     }
 
     onApplyBatch({
-      label: "Delete automation point",
+      label: t("cmd.deleteAutomationPoint"),
       commands,
     });
   };

@@ -444,7 +444,7 @@ export function PianoRoll({
         e.stopPropagation();
         if (selectedNotes.length > 0) {
           onApplyBatch({
-            label: "Delete MIDI notes",
+            label: t("cmd.deleteMidiNotes"),
             commands: [
               {
                 kind: "delete_notes",
@@ -455,7 +455,7 @@ export function PianoRoll({
           setSelectedNotes([]);
         } else if (selectedEventIndices.length > 0) {
           onApplyBatch({
-            label: "Delete MIDI Events",
+            label: t("cmd.deleteMidiEvents"),
             commands: [
               {
                 kind: "delete_midi_events",
@@ -488,7 +488,7 @@ export function PianoRoll({
 
           if (duplicated.length > 0) {
             onApplyBatch({
-              label: "Duplicate MIDI notes",
+              label: t("cmd.duplicateMidiNotes"),
               commands: [
                 {
                   kind: "add_notes",
@@ -506,7 +506,7 @@ export function PianoRoll({
           const diff = e.key === "ArrowUp" ? (e.shiftKey ? 12 : 1) : e.shiftKey ? -12 : -1;
           // Transpose command
           onApplyBatch({
-            label: "Transpose MIDI notes",
+            label: t("cmd.transposeMidiNotes"),
             commands: [
               {
                 kind: "transpose_notes",
@@ -545,7 +545,7 @@ export function PianoRoll({
             }));
 
           if (commands.length > 0) {
-            onApplyBatch({ label: "Move MIDI notes", commands });
+            onApplyBatch({ label: t("cmd.moveMidiNotes"), commands });
             setSelectedNotes(movedNotes);
           }
         }
@@ -596,7 +596,7 @@ export function PianoRoll({
     if (!newNote) return;
 
     onApplyBatch({
-      label: "Add MIDI note",
+      label: t("cmd.addMidiNote"),
       commands: [
         {
           kind: "add_notes",
@@ -830,7 +830,7 @@ export function PianoRoll({
       }
 
       if (commands.length > 0) {
-        onApplyBatch({ label: "Move MIDI notes", commands });
+        onApplyBatch({ label: t("cmd.moveMidiNotes"), commands });
         setSelectedNotes(draggedNotes);
       }
     } else if (editMode === "resize" && draggedNotes) {
@@ -845,7 +845,7 @@ export function PianoRoll({
       }));
 
       onApplyBatch({
-        label: "Resize MIDI notes",
+        label: t("cmd.resizeMidiNotes"),
         commands,
       });
 
@@ -884,7 +884,7 @@ export function PianoRoll({
   const handleVelocityMouseUp = () => {
     if (editMode === "velocity" && selectedNotes.length > 0 && velocityDragVal !== null) {
       onApplyBatch({
-        label: "Set MIDI velocity",
+        label: t("cmd.setMidiVelocity"),
         commands: [
           {
             kind: "set_note_velocity",
@@ -998,7 +998,7 @@ export function PianoRoll({
 
         if (commands.length > 0) {
           onApplyBatch({
-            label: "Edit MIDI Event",
+            label: t("cmd.editMidiEvent"),
             commands,
           });
           if (tickChanged) setSelectedEventIndices([]);
@@ -1020,7 +1020,7 @@ export function PianoRoll({
 
     if (clickedIndex !== null) {
       onApplyBatch({
-        label: "Delete MIDI Event",
+        label: t("cmd.deleteMidiEvent"),
         commands: [
           {
             kind: "delete_midi_events",
@@ -1052,7 +1052,7 @@ export function PianoRoll({
       const newEvent: MidiEvent = { at, kind };
 
       onApplyBatch({
-        label: "Add MIDI Event",
+        label: t("cmd.addMidiEvent"),
         commands: [
           {
             kind: "add_midi_events",
@@ -1113,7 +1113,7 @@ export function PianoRoll({
     if (selectedNotes.length === 0) return;
     const gridVal = getSnapTicks(snapMode);
     onApplyBatch({
-      label: "Quantize MIDI notes",
+      label: t("cmd.quantizeMidiNotes"),
       commands: [
         {
           kind: "quantize_notes",
@@ -1131,7 +1131,7 @@ export function PianoRoll({
   const handleTranspose = (semitones: number) => {
     if (selectedNotes.length === 0) return;
     onApplyBatch({
-      label: "Transpose MIDI notes",
+      label: t("cmd.transposeMidiNotes"),
       commands: [
         {
           kind: "transpose_notes",
@@ -1151,7 +1151,7 @@ export function PianoRoll({
   const handleHumanize = () => {
     if (selectedNotes.length === 0) return;
     onApplyBatch({
-      label: "Humanize MIDI notes",
+      label: t("cmd.humanizeMidiNotes"),
       commands: [
         {
           kind: "humanize_notes",
@@ -1170,7 +1170,7 @@ export function PianoRoll({
   const handleLegato = () => {
     if (selectedNotes.length === 0) return;
     onApplyBatch({
-      label: "Legato MIDI notes",
+      label: t("cmd.legatoMidiNotes"),
       commands: [
         {
           kind: "legato_notes",
@@ -1327,7 +1327,7 @@ export function PianoRoll({
             disabled={busy || selectedNotes.length === 0}
             onClick={() => {
               onApplyBatch({
-                label: "Delete MIDI notes",
+                label: t("cmd.deleteMidiNotes"),
                 commands: [{ kind: "delete_notes", payload: { clip: clip.clip_id, notes: selectedNotes } }],
               });
               setSelectedNotes([]);
@@ -1750,7 +1750,7 @@ export function PianoRoll({
 
             {/* Hover values or labels */}
             <div style={{ position: "absolute", bottom: "2px", left: "8px", fontSize: "9px", color: "var(--text-secondary)", pointerEvents: "none" }}>
-              {laneType === "pitch_bend" ? "PitchBend (0..16383)" : `CC ${ccNumber} (0..127)`}
+              {laneType === "pitch_bend" ? t("piano.laneLabelPitchBend") : t("piano.laneLabelCc", { n: ccNumber })}
             </div>
           </div>
         </div>

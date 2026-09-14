@@ -284,7 +284,7 @@ export function StartupHub({
       data-testid="startup-hub"
     >
       {/* Sidebar navigation using accessible ordinary navigation buttons */}
-      <aside className="startup-hub-sidebar" aria-label="Startup Navigation">
+      <aside className="startup-hub-sidebar" aria-label={t("hub.navAriaLabel")}>
         <div className="startup-hub-brand">
           <div className="startup-hub-logo-mark" aria-hidden="true">
             F
@@ -295,7 +295,7 @@ export function StartupHub({
           </div>
         </div>
 
-        <nav className="startup-hub-nav" aria-label="Startup Sections">
+        <nav className="startup-hub-nav" aria-label={t("hub.sectionsAriaLabel")}>
           <button
             type="button"
             aria-current={activeTab === "home" ? "page" : undefined}

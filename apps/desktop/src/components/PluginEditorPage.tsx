@@ -430,7 +430,7 @@ export function PluginEditorPage({
             type="button"
             className="plugin-editor-error-dismiss"
             onClick={() => setErrorMessage(null)}
-            aria-label="Dismiss error"
+            aria-label={t("pluginEditor.dismissError")}
           >
             ✕
           </button>

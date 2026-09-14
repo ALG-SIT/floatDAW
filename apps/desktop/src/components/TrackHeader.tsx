@@ -78,7 +78,7 @@ export default function TrackHeader({
   return (
     <article
       className={`track-header${selected ? " selected" : ""}`}
-      aria-label={`${track.name}, ${track.kind} track`}
+      aria-label={t("track.headerAriaLabel", { name: track.name, kind: track.kind })}
       aria-current={selected ? "true" : undefined}
       onClick={onSelect}
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
@@ -121,7 +121,7 @@ export default function TrackHeader({
               setPickerOpen(!pickerOpen);
             }}
             title={t("timeline.menuColor")}
-            aria-label="Choose color"
+            aria-label={t("track.chooseColor")}
           />
           {pickerOpen && (
             <div
@@ -156,7 +156,7 @@ export default function TrackHeader({
                     onColorChange?.(c);
                     setPickerOpen(false);
                   }}
-                  aria-label={`Color ${c}`}
+                  aria-label={t("track.colorSwatch", { color: c })}
                 />
               ))}
             </div>
@@ -182,7 +182,7 @@ export default function TrackHeader({
         <small>{track.kind.toUpperCase()}</small>
         <button
           className="track-menu"
-          aria-label={`${track.name}, more actions`}
+          aria-label={t("track.moreActionsAriaLabel", { name: track.name })}
           aria-expanded={menu}
           onClick={(e) => {
             e.stopPropagation();

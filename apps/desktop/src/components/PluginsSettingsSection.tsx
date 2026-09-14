@@ -268,7 +268,7 @@ export function PluginsSettingsSection({
             type="button"
             className="plugins-banner-dismiss"
             onClick={() => setActionError(null)}
-            aria-label="Dismiss error"
+            aria-label={t("plugins.dismissError")}
           >
             ✕
           </button>
@@ -339,7 +339,7 @@ export function PluginsSettingsSection({
               type="button"
               className="plugins-search-clear"
               onClick={() => setSearchQuery("")}
-              aria-label="Clear search"
+              aria-label={t("plugins.clearSearch")}
             >
               ✕
             </button>
@@ -355,8 +355,8 @@ export function PluginsSettingsSection({
           <option value="all">{t("plugins.formatFilterAll")}</option>
           <option value="vst3">VST3</option>
           <option value="clap">CLAP</option>
-          <option value="au">Audio Unit (AU)</option>
-          <option value="builtin">Built-in</option>
+          <option value="au">{t("plugins.optionAudioUnit")}</option>
+          <option value="builtin">{t("plugins.backendBuiltin")}</option>
         </select>
 
         <select
@@ -405,7 +405,7 @@ export function PluginsSettingsSection({
               <Icon name="info" size={14} />
               <span>{t("plugins.disabledNotice")}</span>
             </div>
-            <div className="plugins-table" role="table" aria-label="Installed Plugins">
+            <div className="plugins-table" role="table" aria-label={t("plugins.installedPluginsAriaLabel")}>
               {filteredPlugins.map((plugin) => (
                 <div
                   key={plugin.id}
