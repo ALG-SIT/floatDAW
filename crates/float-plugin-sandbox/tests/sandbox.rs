@@ -899,3 +899,47 @@ fn vst3_latency_clamp_surfacing() {
     assert!(!chain.is_latency_clamped());
     assert!(chain.raw_latency_samples() <= 4096);
 }
+
+#[test]
+fn gain_tenant_main_bus_and_atomic_buffers_carry_audio() {
+    use float_plugin_sandbox::SandboxBusBuffer;
+    use std::sync::atomic::Ordering;
+
+    let chain = SandboxGainChain::spawn(host_binary(), 0).unwrap();
+    assert!(chain.is_cross_process());
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: 0,
+        value: 0.5,
+    }));
+    let inputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let outputs = [SandboxBusBuffer::new(0, 2, chain.block_frames())];
+    let mut collected = Vec::new();
+    for (call, frames) in [100_usize, 28, 128, 64].into_iter().enumerate() {
+        for frame in 0..frames {
+            let value = (call * 1_000 + frame + 1) as f32;
+            inputs[0].left()[frame].store(value.to_bits(), Ordering::Relaxed);
+            inputs[0].right()[frame].store((-value).to_bits(), Ordering::Relaxed);
+        }
+        let block = chain.process_bus_buffers_offline_block(frames, &inputs, &outputs);
+        for frame in 0..block.output_frames {
+            collected.push((
+                block.ready,
+                f32::from_bits(outputs[0].left()[frame].load(Ordering::Relaxed)),
+                f32::from_bits(outputs[0].right()[frame].load(Ordering::Relaxed)),
+            ));
+        }
+    }
+    // Three completed calls return the first three blocks, scaled by the gain.
+    let expected = [100_usize, 28, 128]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(call, frames)| {
+            (0..frames).map(move |frame| {
+                let value = (call * 1_000 + frame + 1) as f32 * 0.5;
+                (true, value, -value)
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(collected, expected);
+}

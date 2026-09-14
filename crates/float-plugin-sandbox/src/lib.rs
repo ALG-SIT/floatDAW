@@ -2626,6 +2626,10 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
                     .store(processed.to_bits(), Ordering::Release);
             }
         }
+        // The tenant advertises a default Main output bus, so typed bus reads
+        // must see the same block as the legacy stereo transport. Without this
+        // mirror every bus-API caller received silence.
+        transport.mirror_legacy_output_to_bus(sequence, frames.min(MAX_SANDBOX_BLOCK_FRAMES), 0);
         transport
             .output_sequence()
             .store(sequence, Ordering::Release);
