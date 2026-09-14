@@ -95,4 +95,15 @@ pub fn process_buses_offline_block(&self, frames: usize, inputs: &[SandboxInputB
 - sandbox 呼び出しはエンジン所有の atomic バスバッファ（`SandboxBusBuffer`）で行う
   （`process_bus_buffers_{rt,offline}_block`）。`&self` のグラフから unsafe なしで
   無確保に渡すため。スライス版 API と同じ検証・計数を共有する。
+- sandbox が `ready=false` を返したとき（未準備・不健康・検証失敗）、エンジンは main 出力に
+  **前回呼び出しの main 入力（L だけ遅延した dry）** を流し、aux 出力はゼロにする。
+  sandbox API の「ゼロ埋め」はバッファ上の規定であり、エンジンは従来の sandbox 経路が
+  不健康時に入力を素通ししていた挙動を、レイテンシを揃えたまま保つ（2026-09-14 レビュー指摘への判断）。
+- バイパス中の外部インスタンスは呼び出さず、plane を素通しし、そのバス出力（route のタップ）は
+  ゼロにする。FIFO と sandbox の計数は「呼ばれた回数」単位なので崩れない。再有効化直後に
+  バイパス前の出力が最大 2L サンプル出るのは、built-in のバイパスが DSP メモリを保持するのと
+  同じ意味論とし、既存のエフェクト切替ディクリックに任せる。
+- デバイスのバッファサイズは Tauri の audio host が `EngineServiceThread::set_plugin_block_frames`
+  で通知する。サンプルレート変換時は resampler の出力チャンクをデバイスバッファと一致させ、
+  1デバイスコールバックにつきエンジン呼び出しを1回に保ち、入力最大フレーム数を渡す。
 - RT 経路は無確保・無ロック。バッファ、FIFO、route 遅延はすべて compile 時に確保。
