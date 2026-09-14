@@ -365,6 +365,11 @@ fn run_null_audio_host(
         );
     };
     apply_status(sample_rate, buffer_size);
+    let null_control = AudioHostControl {
+        status: Arc::clone(&status),
+        service: Arc::clone(&service),
+    };
+    apply_plugin_block_frames(&null_control, buffer_size as usize);
     let mut deadline = std::time::Instant::now();
     loop {
         let budget = Duration::from_secs_f64(f64::from(buffer_size) / f64::from(sample_rate));
@@ -393,6 +398,7 @@ fn run_null_audio_host(
                 buffer_size = next_buffer.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
                 block.resize(buffer_size as usize * STEREO, 0.0);
                 apply_status(sample_rate, buffer_size);
+                apply_plugin_block_frames(&null_control, buffer_size as usize);
                 let _ = response.send(Ok(()));
                 deadline = std::time::Instant::now();
                 continue;
@@ -529,6 +535,10 @@ fn open_stream(
         }
         *project_sr = sample_rate;
     }
+    apply_plugin_block_frames(
+        control,
+        plugin_block_frames(buffer_size, sample_rate, device_sr),
+    );
     activated.store(true, Ordering::Release);
 
     let detail = if device_sr != sample_rate {
@@ -619,6 +629,49 @@ fn build_resampled_callback(
             written_frames += copied_frames;
         }
     }))
+}
+
+/// Project-rate frames the engine renders per device callback.
+///
+/// A resampled stream renders a proportionally different count, rounded up
+/// with one frame of slack for the resampler's fractional position.
+fn plugin_block_frames(buffer_size: u32, project_sr: u32, device_sr: u32) -> usize {
+    let buffer = u64::from(buffer_size.max(1));
+    if project_sr == device_sr || device_sr == 0 {
+        return buffer as usize;
+    }
+    (buffer * u64::from(project_sr)).div_ceil(u64::from(device_sr)) as usize + 1
+}
+
+/// Tells the engine how many frames a callback renders so sandboxed plug-ins
+/// receive whole callbacks. A failure keeps the previous graph playing and is
+/// surfaced in the backend status rather than failing the stream.
+fn apply_plugin_block_frames(control: &AudioHostControl, frames: usize) {
+    match control.service.set_plugin_block_frames(frames) {
+        Ok(Ok(_)) => {}
+        // The compile error can name plug-in state paths, so only its fact is surfaced.
+        Ok(Err(_)) => record_event(
+            &control.status,
+            BackendEvent::StreamError {
+                kind: float_engine::AudioErrorKind::Backend,
+                message: format!("plug-in block size update to {frames} frames failed"),
+            },
+        ),
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod plugin_block_frames_tests {
+    use super::plugin_block_frames;
+
+    #[test]
+    fn resampled_streams_round_up_with_slack() {
+        assert_eq!(plugin_block_frames(256, 48_000, 48_000), 256);
+        assert_eq!(plugin_block_frames(256, 48_000, 44_100), 280);
+        assert_eq!(plugin_block_frames(512, 44_100, 48_000), 472);
+        assert_eq!(plugin_block_frames(0, 48_000, 48_000), 1);
+    }
 }
 
 fn build_chunked_callback(mut callback: RtCallback) -> RtCallback {
