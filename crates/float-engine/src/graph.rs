@@ -2808,6 +2808,17 @@ impl CompiledGraph {
                         }
                     }
                     if track.processors[stage.processor].is_bypassed() {
+                        // A bypassed instance passes the plane through untouched. Its
+                        // buses are silent, so routes tapping them must not replay the
+                        // last block the instance produced.
+                        for bus in &stage.aligned {
+                            for frame in 0..frames {
+                                store(bus.left(), frame, 0.0);
+                                if bus.channels() == 2 {
+                                    store(bus.right(), frame, 0.0);
+                                }
+                            }
+                        }
                         continue;
                     }
                     let block = if offline {
