@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    PluginHealth, SandboxGainChain, SandboxMidiEvent, SandboxNoteEvent, SandboxParameterEvent,
+    MAX_SANDBOX_BLOCK_FRAMES, PluginHealth, SandboxGainChain, SandboxInputBus, SandboxMidiEvent,
+    SandboxNoteEvent, SandboxOutputBus, SandboxParameterEvent, SandboxPrepareOptions,
     SandboxSupervisor,
 };
 
@@ -143,6 +144,367 @@ fn offline_processing_does_not_skip_a_block_when_host_outpaces_child() {
     assert!(chain.process_block_offline(2));
     assert_eq!(chain.output_frame(0), Some((0.25, -0.25)));
     assert_eq!(chain.output_frame(1), Some((0.125, -0.125)));
+}
+
+#[test]
+fn multibus_child_preserves_variable_block_lengths_bit_exactly() {
+    let chain = SandboxGainChain::spawn_multibus_test_with_options(
+        host_binary(),
+        0,
+        SandboxPrepareOptions {
+            max_block_frames: MAX_SANDBOX_BLOCK_FRAMES,
+            ..SandboxPrepareOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(chain.block_frames(), MAX_SANDBOX_BLOCK_FRAMES);
+    assert_eq!(
+        chain.dynamic_latency_samples(),
+        MAX_SANDBOX_BLOCK_FRAMES as u32
+    );
+    assert_eq!(
+        chain
+            .input_bus_descriptors()
+            .iter()
+            .map(|bus| (bus.index, bus.role, bus.channels))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, float_plugin_sandbox::SandboxBusRole::Main, 2),
+            (1, float_plugin_sandbox::SandboxBusRole::Sidechain, 2),
+        ]
+    );
+    assert_eq!(
+        chain
+            .output_bus_descriptors()
+            .iter()
+            .map(|bus| (bus.index, bus.role, bus.channels))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, float_plugin_sandbox::SandboxBusRole::Main, 2),
+            (1, float_plugin_sandbox::SandboxBusRole::Auxiliary, 1),
+        ]
+    );
+
+    let lengths = [128, 64, 100, 28, 256, 1024];
+    let mut previous: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+    for (block_index, &frames) in lengths.iter().enumerate() {
+        let main_left: Vec<_> = (0..frames)
+            .map(|frame| block_index as f32 + frame as f32 * 0.01)
+            .collect();
+        let main_right: Vec<_> = main_left.iter().map(|sample| -*sample).collect();
+        let side_left: Vec<_> = main_left.iter().map(|sample| 0.5 * *sample).collect();
+        let side_right: Vec<_> = main_right.iter().map(|sample| 0.25 * *sample).collect();
+        let mut output_left = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+        let mut output_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+        let mut auxiliary = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+        let mut no_right = [];
+        let result = chain.process_buses_offline_block(
+            frames,
+            &[
+                SandboxInputBus {
+                    index: 0,
+                    channels: 2,
+                    left: Some(&main_left),
+                    right: Some(&main_right),
+                },
+                SandboxInputBus {
+                    index: 1,
+                    channels: 2,
+                    left: Some(&side_left),
+                    right: Some(&side_right),
+                },
+            ],
+            &mut [
+                SandboxOutputBus {
+                    index: 0,
+                    channels: 2,
+                    left: &mut output_left,
+                    right: &mut output_right,
+                },
+                SandboxOutputBus {
+                    index: 1,
+                    channels: 1,
+                    left: &mut auxiliary,
+                    right: &mut no_right,
+                },
+            ],
+        );
+        assert_eq!(
+            result.output_frames,
+            previous.as_ref().map_or(0, |data| data.0.len())
+        );
+        assert_eq!(result.ready, previous.is_some());
+        if let Some((expected_left, expected_right, expected_aux)) = previous.take() {
+            assert_eq!(
+                &output_left[..expected_left.len()],
+                expected_left.as_slice()
+            );
+            assert_eq!(
+                &output_right[..expected_right.len()],
+                expected_right.as_slice()
+            );
+            assert_eq!(&auxiliary[..expected_aux.len()], expected_aux.as_slice());
+        }
+        previous = Some((
+            main_left
+                .iter()
+                .zip(&side_left)
+                .map(|(main, side)| *main + 2.0 * *side)
+                .collect(),
+            main_right
+                .iter()
+                .zip(&side_right)
+                .map(|(main, side)| *main + 2.0 * *side)
+                .collect(),
+            main_left.iter().map(|sample| 3.0 * *sample).collect(),
+        ));
+    }
+
+    // Flush the final block through the one-block transport latency.
+    let mut output_left = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut output_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut auxiliary = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut no_right = [];
+    let flush = [0.0_f32; 1];
+    let result = chain.process_buses_offline_block(
+        0,
+        &[
+            SandboxInputBus {
+                index: 0,
+                channels: 2,
+                left: Some(&flush),
+                right: Some(&flush),
+            },
+            SandboxInputBus {
+                index: 1,
+                channels: 2,
+                left: Some(&flush),
+                right: Some(&flush),
+            },
+        ],
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output_left,
+                right: &mut output_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut auxiliary,
+                right: &mut no_right,
+            },
+        ],
+    );
+    assert_eq!(result.output_frames, 1024);
+    assert!(result.ready);
+    let (expected_left, expected_right, expected_aux) = previous.unwrap();
+    assert_eq!(&output_left[..1024], expected_left.as_slice());
+    assert_eq!(&output_right[..1024], expected_right.as_slice());
+    assert_eq!(&auxiliary[..1024], expected_aux.as_slice());
+    let state = chain.save_state().unwrap();
+    assert_eq!(state, b"FDMB");
+    chain.load_state(&state).unwrap();
+}
+
+#[test]
+fn multibus_contract_rejects_bad_shapes_and_handles_disconnected_inputs() {
+    let chain = SandboxGainChain::spawn_multibus_test(host_binary(), 0).unwrap();
+    let side = [2.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut main_out = [9.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut main_right = [9.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut aux = [9.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut empty = [];
+    let inputs = [
+        SandboxInputBus {
+            index: 0,
+            channels: 2,
+            left: None,
+            right: None,
+        },
+        SandboxInputBus {
+            index: 1,
+            channels: 2,
+            left: Some(&side),
+            right: Some(&side),
+        },
+    ];
+    let result = chain.process_buses_offline_block(
+        4,
+        &inputs,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut main_out,
+                right: &mut main_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut aux,
+                right: &mut empty,
+            },
+        ],
+    );
+    assert!(!result.ready);
+    let mut next_empty = [];
+    let result = chain.process_buses_offline_block(
+        4,
+        &inputs,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut main_out,
+                right: &mut main_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut aux,
+                right: &mut next_empty,
+            },
+        ],
+    );
+    assert!(result.ready);
+    assert_eq!(&main_out[..4], &[4.0; 4]);
+    assert_eq!(&main_right[..4], &[4.0; 4]);
+    assert_eq!(&aux[..4], &[0.0; 4]);
+
+    let mut wrong_right = [1.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let result = chain.process_buses_rt_block(
+        4,
+        &inputs,
+        &mut [SandboxOutputBus {
+            index: 0,
+            channels: 1,
+            left: &mut main_out,
+            right: &mut wrong_right,
+        }],
+    );
+    assert!(!result.ready);
+    assert_eq!(main_out[0], 0.0);
+    assert_eq!(wrong_right[0], 0.0);
+
+    let mut valid_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut valid_aux = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut valid_empty = [];
+    let duplicate = [inputs[0], inputs[0]];
+    let result = chain.process_buses_rt_block(
+        4,
+        &duplicate,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut main_out,
+                right: &mut valid_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut valid_aux,
+                right: &mut valid_empty,
+            },
+        ],
+    );
+    assert!(!result.ready);
+
+    let reordered = [inputs[1], inputs[0]];
+    let result = chain.process_buses_rt_block(
+        4,
+        &reordered,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut main_out,
+                right: &mut valid_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut valid_aux,
+                right: &mut valid_empty,
+            },
+        ],
+    );
+    assert!(!result.ready);
+}
+
+#[test]
+fn multibus_contract_bounds_oversized_and_killed_child_offline() {
+    let chain = SandboxGainChain::spawn_multibus_test(host_binary(), 0).unwrap();
+    let input = [1.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let inputs = [
+        SandboxInputBus {
+            index: 0,
+            channels: 2,
+            left: Some(&input),
+            right: Some(&input),
+        },
+        SandboxInputBus {
+            index: 1,
+            channels: 2,
+            left: Some(&input),
+            right: Some(&input),
+        },
+    ];
+    let mut output = [7.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut output_right = [7.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut aux = [7.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut empty = [];
+    let oversized = chain.process_buses_rt_block(
+        MAX_SANDBOX_BLOCK_FRAMES + 1,
+        &inputs,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output,
+                right: &mut output_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut aux,
+                right: &mut empty,
+            },
+        ],
+    );
+    assert_eq!(oversized.output_frames, 0);
+    assert!(!oversized.ready);
+    assert!(
+        output[..chain.block_frames()]
+            .iter()
+            .all(|sample| *sample == 0.0)
+    );
+
+    let start = std::time::Instant::now();
+    chain.kill_child_for_test();
+    let result = chain.process_buses_offline_block(
+        4,
+        &inputs,
+        &mut [
+            SandboxOutputBus {
+                index: 0,
+                channels: 2,
+                left: &mut output,
+                right: &mut output_right,
+            },
+            SandboxOutputBus {
+                index: 1,
+                channels: 1,
+                left: &mut aux,
+                right: &mut empty,
+            },
+        ],
+    );
+    assert!(!result.ready);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(output[..4], [0.0; 4]);
 }
 
 #[test]

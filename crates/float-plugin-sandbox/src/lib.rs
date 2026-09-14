@@ -22,6 +22,8 @@ use thiserror::Error;
 
 /// Fixed processing quantum used by the sandbox bridge.
 pub const DEFAULT_SANDBOX_BLOCK_FRAMES: usize = 128;
+/// Maximum block size supported by the sandbox shared-memory transport.
+pub const MAX_SANDBOX_BLOCK_FRAMES: usize = 1024;
 /// Number of fixed blocks in the shared-memory ring.
 pub const SANDBOX_RING_BLOCKS: usize = 8;
 /// Fixed cross-process transport latency used to make jitter PDC deterministic.
@@ -31,7 +33,7 @@ const CHANNELS: usize = 2;
 /// Maximum number of fixed audio buses carried by one sandbox mapping.
 pub const MAX_AUDIO_BUSES: usize = 16;
 const MAX_BUS_CHANNELS: usize = 2;
-const BLOCK_SAMPLES: usize = DEFAULT_SANDBOX_BLOCK_FRAMES * CHANNELS;
+const BLOCK_SAMPLES: usize = MAX_SANDBOX_BLOCK_FRAMES * CHANNELS;
 const MAX_SANDBOX_LATENCY_SAMPLES: usize = 4_096;
 const HEADER_U64: usize = 8;
 const INPUT_BASE: usize = 64;
@@ -67,10 +69,11 @@ const EDITOR_EVENT_SIZE: usize = 32; // sequence + kind/id + value + gesture id
 const EDITOR_EVENTS_DATA_BASE: usize = EDITOR_EVENT_SEQUENCE + std::mem::size_of::<AtomicU64>();
 const LEGACY_MAP_LEN: usize = EDITOR_EVENTS_DATA_BASE + MAX_EDITOR_EVENTS * EDITOR_EVENT_SIZE;
 const BUS_HEADER_BASE: usize = LEGACY_MAP_LEN;
-const BUS_DESCRIPTOR_BASE: usize = BUS_HEADER_BASE + 16;
+const BUS_FRAME_COUNTS_BASE: usize = BUS_HEADER_BASE + 16;
+const BUS_DESCRIPTOR_BASE: usize =
+    BUS_FRAME_COUNTS_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU32>();
 const BUS_DESCRIPTOR_SIZE: usize = 32;
-const BUS_RING_SAMPLES: usize =
-    SANDBOX_RING_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS;
+const BUS_RING_SAMPLES: usize = SANDBOX_RING_BLOCKS * MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS;
 const BUS_INPUT_BASE: usize = BUS_DESCRIPTOR_BASE + MAX_AUDIO_BUSES * BUS_DESCRIPTOR_SIZE;
 const BUS_OUTPUT_BASE: usize = BUS_INPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
 const MAP_LEN: usize = BUS_OUTPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
@@ -90,6 +93,7 @@ static NEXT_TRANSPORT_ID: AtomicUsize = AtomicUsize::new(1);
 static WINDOWS_WORKING_SET_LOCK: Mutex<()> = Mutex::new(());
 const GAIN_BITS: usize = 40;
 const DETERMINISTIC_GAIN_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-gain";
+const DETERMINISTIC_MULTIBUS_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-multibus";
 const VST3_TENANT: &str = "vst3:bundle";
 const AU_TENANT: &str = "au:audio-component-effect";
 /// Child heartbeat cadence used by sandbox audio loops.
@@ -154,7 +158,7 @@ impl SandboxPrepareOptions {
         if !self.sample_rate.is_finite()
             || self.sample_rate <= 0.0
             || self.max_block_frames == 0
-            || self.max_block_frames > DEFAULT_SANDBOX_BLOCK_FRAMES
+            || self.max_block_frames > MAX_SANDBOX_BLOCK_FRAMES
             || self.startup_timeout.is_zero()
         {
             return Err(SandboxError::SharedMemory(
@@ -350,6 +354,7 @@ pub struct SandboxBusDescriptor {
 }
 
 /// Borrowed input bus copied into the next sandbox block without allocation.
+#[derive(Clone, Copy)]
 pub struct SandboxInputBus<'a> {
     /// Direction-local bus index.
     pub index: u32,
@@ -371,6 +376,15 @@ pub struct SandboxOutputBus<'a> {
     pub left: &'a mut [f32],
     /// Second channel destination; it must be empty for mono.
     pub right: &'a mut [f32],
+}
+
+/// Result of one multi-bus sandbox transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxBusBlock {
+    /// Number of frames written to `outputs`, taken from the preceding call.
+    pub output_frames: usize,
+    /// Whether those frames came from a healthy child output.
+    pub ready: bool,
 }
 
 fn valid_bus_buffer(
@@ -504,12 +518,15 @@ struct ReadyMessage {
 /// Wait-free host-side bridge for one stereo sandbox tenant.
 pub struct SandboxGainChain {
     latency_samples: u32,
+    block_frames: usize,
     transport: SandboxTransport,
     child: Mutex<Option<Child>>,
     cross_process: bool,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: AtomicU64,
     output_sequence: AtomicU64,
+    last_block_frames: AtomicUsize,
+    last_block_valid: std::sync::atomic::AtomicBool,
     editor_read_sequence: AtomicU64,
     last_event_offset: AtomicU32,
     last_event_id: AtomicU32,
@@ -665,7 +682,25 @@ impl SandboxGainChain {
 
     /// Creates an active sandbox gain tenant using an explicit child binary.
     pub fn spawn(executable: impl AsRef<Path>, latency_samples: u32) -> Result<Self, SandboxError> {
-        Self::spawn_tenant(executable, DETERMINISTIC_GAIN_TENANT, latency_samples)
+        Self::spawn_with_options(
+            executable,
+            latency_samples,
+            SandboxPrepareOptions::default(),
+        )
+    }
+
+    /// Creates the deterministic gain tenant with an explicit preparation block size.
+    pub fn spawn_with_options(
+        executable: impl AsRef<Path>,
+        latency_samples: u32,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_tenant_with_options(
+            executable,
+            DETERMINISTIC_GAIN_TENANT,
+            latency_samples,
+            options,
+        )
     }
 
     /// Creates an active sandbox tenant with an explicit test tenant id.
@@ -674,6 +709,22 @@ impl SandboxGainChain {
         tenant: &str,
         latency_samples: u32,
     ) -> Result<Self, SandboxError> {
+        Self::spawn_tenant_with_options(
+            executable,
+            tenant,
+            latency_samples,
+            SandboxPrepareOptions::default(),
+        )
+    }
+
+    /// Creates an active sandbox tenant with explicit preparation settings.
+    pub fn spawn_tenant_with_options(
+        executable: impl AsRef<Path>,
+        tenant: &str,
+        latency_samples: u32,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        let options = options.validated()?;
         let transport = SandboxTransport::create(latency_samples)?;
         let mut child = Command::new(executable.as_ref())
             .arg("--tenant")
@@ -687,15 +738,51 @@ impl SandboxGainChain {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
-            read_ready_with_timeout(child, stdin, stdout, SANDBOX_STARTUP_TIMEOUT)?;
+            read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
         let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
         Ok(Self::from_transport(
             transport,
             ready,
+            options.max_block_frames,
             Some(child),
             stdin,
             Some(reader),
         ))
+    }
+
+    /// Creates the deterministic multi-bus tenant by discovering the host.
+    ///
+    /// Unlike [`Self::new`], this constructor never falls back to a local
+    /// single-bus implementation because that would hide routing failures.
+    pub fn new_multibus_test(options: SandboxPrepareOptions) -> Result<Self, SandboxError> {
+        let path = discover_host_binary().ok_or(SandboxError::Unhealthy)?;
+        Self::spawn_multibus_test_with_options(path, 0, options)
+    }
+
+    /// Creates the deterministic multi-bus tenant with an explicit host binary.
+    pub fn spawn_multibus_test(
+        executable: impl AsRef<Path>,
+        latency_samples: u32,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_multibus_test_with_options(
+            executable,
+            latency_samples,
+            SandboxPrepareOptions::default(),
+        )
+    }
+
+    /// Creates the deterministic multi-bus tenant with explicit preparation settings.
+    pub fn spawn_multibus_test_with_options(
+        executable: impl AsRef<Path>,
+        latency_samples: u32,
+        options: SandboxPrepareOptions,
+    ) -> Result<Self, SandboxError> {
+        Self::spawn_tenant_with_options(
+            executable,
+            DETERMINISTIC_MULTIBUS_TENANT,
+            latency_samples,
+            options,
+        )
     }
 
     /// Creates an active SDK-backed VST3 tenant using an explicit child binary and bundle path.
@@ -761,6 +848,7 @@ impl SandboxGainChain {
         Ok(Self::from_transport(
             transport,
             ready,
+            options.max_block_frames,
             Some(child),
             stdin,
             Some(_reader),
@@ -808,6 +896,7 @@ impl SandboxGainChain {
         Ok(Self::from_transport(
             transport,
             ready,
+            options.max_block_frames,
             Some(child),
             stdin,
             Some(reader),
@@ -828,6 +917,7 @@ impl SandboxGainChain {
                 accepts_midi: false,
                 is_instrument: false,
             },
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
             None,
             None,
             None,
@@ -837,6 +927,7 @@ impl SandboxGainChain {
     fn from_transport(
         transport: SandboxTransport,
         ready: ReadyMessage,
+        block_frames: usize,
         child: Option<Child>,
         stdin: Option<ChildStdin>,
         stdout: Option<BufReader<ChildStdout>>,
@@ -854,13 +945,16 @@ impl SandboxGainChain {
         };
         Self {
             latency_samples: ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
-                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
+                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * block_frames as u32,
+            block_frames,
             transport,
             child: Mutex::new(child),
             cross_process,
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
+            last_block_frames: AtomicUsize::new(0),
+            last_block_valid: std::sync::atomic::AtomicBool::new(false),
             editor_read_sequence: AtomicU64::new(0),
             last_event_offset: AtomicU32::new(u32::MAX),
             last_event_id: AtomicU32::new(u32::MAX),
@@ -911,6 +1005,11 @@ impl SandboxGainChain {
     /// MIDI preview tone: the instrument is the sound source.
     pub const fn is_instrument(&self) -> bool {
         self.is_instrument
+    }
+
+    /// Returns the maximum block size negotiated during preparation.
+    pub const fn block_frames(&self) -> usize {
+        self.block_frames
     }
 
     fn send_command_and_wait(&self, cmd: &str) -> Result<String, SandboxError> {
@@ -1211,7 +1310,7 @@ impl SandboxGainChain {
     pub fn dynamic_latency_samples(&self) -> u32 {
         if self.cross_process {
             self.transport.child_delay_samples().load(Ordering::Acquire)
-                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * DEFAULT_SANDBOX_BLOCK_FRAMES as u32
+                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * self.block_frames as u32
         } else {
             self.latency_samples
         }
@@ -1494,7 +1593,7 @@ impl SandboxGainChain {
 
     /// Begins a fixed-size block accumulation.
     pub fn begin_block(&self, frames: usize) -> bool {
-        if frames > DEFAULT_SANDBOX_BLOCK_FRAMES {
+        if frames > self.block_frames {
             return false;
         }
         for sample in &self.input_block {
@@ -1505,7 +1604,7 @@ impl SandboxGainChain {
 
     /// Sets one stereo input frame for the current block.
     pub fn set_input_frame(&self, frame: usize, left: f32, right: f32) -> bool {
-        if frame >= DEFAULT_SANDBOX_BLOCK_FRAMES {
+        if frame >= self.block_frames {
             return false;
         }
         let offset = frame * CHANNELS;
@@ -1516,7 +1615,7 @@ impl SandboxGainChain {
 
     /// Publishes the input block and reads the fixed-latency output block if available.
     pub fn process_block_rt(&self, frames: usize) -> bool {
-        let frames = frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let frames = frames.min(self.block_frames);
         if self.health() != PluginHealth::Available {
             self.copy_input_to_output(frames);
             return false;
@@ -1558,8 +1657,13 @@ impl SandboxGainChain {
             self.copy_input_to_output(frames);
             return false;
         }
+        let previous_frames = self
+            .transport
+            .input_frame_count(expected as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         self.transport
-            .read_output(expected, frames, &self.output_block);
+            .read_output(expected, previous_frames, &self.output_block);
         self.output_sequence.store(expected, Ordering::Release);
         true
     }
@@ -1576,11 +1680,114 @@ impl SandboxGainChain {
         inputs: &[SandboxInputBus<'_>],
         outputs: &mut [SandboxOutputBus<'_>],
     ) -> bool {
-        if frames > DEFAULT_SANDBOX_BLOCK_FRAMES
+        self.process_buses_rt_block(frames, inputs, outputs).ready
+    }
+
+    /// Processes one preallocated bus block without allocation, locking, or waiting.
+    pub fn process_buses_rt_block(
+        &self,
+        frames: usize,
+        inputs: &[SandboxInputBus<'_>],
+        outputs: &mut [SandboxOutputBus<'_>],
+    ) -> SandboxBusBlock {
+        let output_frames = self.last_block_frames.load(Ordering::Acquire);
+        let ready = self.process_buses_rt_impl(frames, inputs, outputs);
+        SandboxBusBlock {
+            output_frames,
+            ready,
+        }
+    }
+
+    /// Processes one preallocated bus block while waiting for the preceding child output.
+    ///
+    /// This method is for offline or service-thread rendering only. It has a
+    /// bounded wait and therefore cannot hang when the child exits.
+    pub fn process_buses_offline_block(
+        &self,
+        frames: usize,
+        inputs: &[SandboxInputBus<'_>],
+        outputs: &mut [SandboxOutputBus<'_>],
+    ) -> SandboxBusBlock {
+        let output_frames = self.last_block_frames.load(Ordering::Acquire);
+        let sequence = self
+            .input_sequence
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        if self.cross_process && self.poll_health() != PluginHealth::Available {
+            self.record_invalid_bus_block(frames);
+            self.last_block_frames
+                .store(frames.min(self.block_frames), Ordering::Release);
+            self.last_block_valid.store(false, Ordering::Release);
+            zero_sandbox_outputs(outputs, output_frames);
+            return SandboxBusBlock {
+                output_frames,
+                ready: false,
+            };
+        }
+        if sequence > 1 && !self.wait_for_output_offline(sequence.saturating_sub(1)) {
+            self.record_invalid_bus_block(frames);
+            self.last_block_frames
+                .store(frames.min(self.block_frames), Ordering::Release);
+            self.last_block_valid.store(false, Ordering::Release);
+            zero_sandbox_outputs(outputs, output_frames);
+            return SandboxBusBlock {
+                output_frames,
+                ready: false,
+            };
+        }
+        let ready = self.process_buses_rt_impl(frames, inputs, outputs);
+        if ready {
+            let expected = sequence.saturating_sub(1);
+            if expected != 0 {
+                let previous_frames =
+                    self.transport
+                        .input_frame_count(expected as usize % SANDBOX_RING_BLOCKS)
+                        .load(Ordering::Acquire)
+                        .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
+                if !self.wait_for_output_offline(expected) {
+                    zero_sandbox_outputs(outputs, previous_frames);
+                    return SandboxBusBlock {
+                        output_frames: previous_frames,
+                        ready: false,
+                    };
+                }
+            }
+        }
+        SandboxBusBlock {
+            output_frames,
+            ready,
+        }
+    }
+
+    /// Compatibility wrapper returning only the child-ready bit.
+    pub fn process_buses_offline(
+        &self,
+        frames: usize,
+        inputs: &[SandboxInputBus<'_>],
+        outputs: &mut [SandboxOutputBus<'_>],
+    ) -> bool {
+        self.process_buses_offline_block(frames, inputs, outputs)
+            .ready
+    }
+
+    fn process_buses_rt_impl(
+        &self,
+        frames: usize,
+        inputs: &[SandboxInputBus<'_>],
+        outputs: &mut [SandboxOutputBus<'_>],
+    ) -> bool {
+        let output_frames = self
+            .last_block_frames
+            .swap(frames.min(self.block_frames), Ordering::AcqRel);
+        let previous_valid = self.last_block_valid.load(Ordering::Acquire);
+        self.last_block_valid.store(false, Ordering::Release);
+        let output_frames = output_frames.max(frames.min(self.block_frames));
+        if frames > self.block_frames
             || inputs.len() > MAX_AUDIO_BUSES
             || outputs.len() > MAX_AUDIO_BUSES
         {
-            zero_sandbox_outputs(outputs, frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES));
+            self.record_invalid_bus_block(frames);
+            zero_sandbox_outputs(outputs, output_frames);
             return false;
         }
         let active_input_count = self
@@ -1603,16 +1810,19 @@ impl SandboxGainChain {
                         || descriptor.channels != 1 && descriptor.channels != 2)
             })
         {
-            zero_sandbox_outputs(outputs, frames);
+            self.record_invalid_bus_block(frames);
+            zero_sandbox_outputs(outputs, output_frames);
             return false;
         }
         if inputs.len() != active_input_count || outputs.len() != active_output_count {
-            zero_sandbox_outputs(outputs, frames);
+            self.record_invalid_bus_block(frames);
+            zero_sandbox_outputs(outputs, output_frames);
             return false;
         }
         for (position, bus) in inputs.iter().enumerate() {
             let Some(descriptor) = self.bus_inputs.iter().filter(|d| d.active).nth(position) else {
-                zero_sandbox_outputs(outputs, frames);
+                self.record_invalid_bus_block(frames);
+                zero_sandbox_outputs(outputs, output_frames);
                 return false;
             };
             if bus.index != descriptor.index
@@ -1622,32 +1832,36 @@ impl SandboxGainChain {
                     .iter()
                     .any(|previous| previous.index == bus.index)
             {
-                zero_sandbox_outputs(outputs, frames);
+                self.record_invalid_bus_block(frames);
+                zero_sandbox_outputs(outputs, output_frames);
                 return false;
             }
         }
         for (position, bus) in outputs.iter().enumerate() {
             let Some(descriptor) = self.bus_outputs.iter().filter(|d| d.active).nth(position)
             else {
-                zero_sandbox_outputs(outputs, frames);
+                self.record_invalid_bus_block(frames);
+                zero_sandbox_outputs(outputs, output_frames);
                 return false;
             };
             if bus.index != descriptor.index
                 || bus.channels != descriptor.channels
                 || bus.channels != 1 && bus.channels != 2
-                || bus.left.len() < frames
-                || (bus.channels == 2 && bus.right.len() < frames)
+                || bus.left.len() < self.block_frames
+                || (bus.channels == 2 && bus.right.len() < self.block_frames)
                 || (bus.channels == 1 && !bus.right.is_empty())
                 || outputs[..position]
                     .iter()
                     .any(|previous| previous.index == bus.index)
             {
-                zero_sandbox_outputs(outputs, frames);
+                self.record_invalid_bus_block(frames);
+                zero_sandbox_outputs(outputs, output_frames);
                 return false;
             }
         }
         if self.health() != PluginHealth::Available {
-            zero_sandbox_outputs(outputs, frames);
+            self.record_invalid_bus_block(frames);
+            zero_sandbox_outputs(outputs, output_frames);
             return false;
         }
         let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1719,30 +1933,59 @@ impl SandboxGainChain {
             }
         }
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
-        if expected == 0 || self.transport.output_sequence().load(Ordering::Acquire) < expected {
-            self.underruns.fetch_add(1, Ordering::AcqRel);
-            for bus in outputs {
-                for sample in bus.left.iter_mut().take(frames) {
-                    *sample = 0.0;
-                }
-                for sample in bus.right.iter_mut().take(frames) {
-                    *sample = 0.0;
-                }
-            }
+        if expected == 0 {
+            zero_sandbox_outputs(outputs, output_frames);
+            self.last_block_valid.store(true, Ordering::Release);
             return false;
         }
+        if self.transport.output_sequence().load(Ordering::Acquire) < expected {
+            self.underruns.fetch_add(1, Ordering::AcqRel);
+            zero_sandbox_outputs(outputs, output_frames);
+            self.last_block_valid.store(true, Ordering::Release);
+            return false;
+        }
+        if !previous_valid {
+            zero_sandbox_outputs(outputs, output_frames);
+            self.last_block_valid.store(true, Ordering::Release);
+            return false;
+        }
+        let previous_frames = self
+            .transport
+            .input_frame_count(expected as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         for bus in outputs {
             self.transport.read_bus_output(
                 expected,
                 bus.index as usize,
                 bus.channels,
-                frames,
+                previous_frames,
                 bus.left,
                 bus.right,
             );
         }
         self.output_sequence.store(expected, Ordering::Release);
+        self.last_block_valid.store(true, Ordering::Release);
         true
+    }
+
+    fn record_invalid_bus_block(&self, frames: usize) {
+        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
+        self.transport
+            .param_event_count(next_block)
+            .store(0, Ordering::Release);
+        self.transport
+            .note_event_count(next_block)
+            .store(0, Ordering::Release);
+        self.input_block
+            .iter()
+            .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
+        self.transport
+            .write_input(sequence, frames.min(self.block_frames), &self.input_block);
+        if !self.cross_process {
+            self.process_locally(sequence, frames.min(self.block_frames));
+        }
     }
 
     /// Processes one block for a non-RT offline render, waiting for the child result.
@@ -1751,7 +1994,7 @@ impl SandboxGainChain {
     /// tenant finishes the fixed-latency block. It must never be called from an audio
     /// callback.
     pub fn process_block_offline(&self, frames: usize) -> bool {
-        let frames = frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let frames = frames.min(self.block_frames);
         if self.health() != PluginHealth::Available {
             self.copy_input_to_output(frames);
             return false;
@@ -1789,8 +2032,13 @@ impl SandboxGainChain {
             self.copy_input_to_output(frames);
             return false;
         }
+        let previous_frames = self
+            .transport
+            .input_frame_count(expected as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         self.transport
-            .read_output(expected, frames, &self.output_block);
+            .read_output(expected, previous_frames, &self.output_block);
         self.output_sequence.store(expected, Ordering::Release);
         true
     }
@@ -1811,7 +2059,7 @@ impl SandboxGainChain {
 
     /// Returns one stereo output frame from the last processed block.
     pub fn output_frame(&self, frame: usize) -> Option<(f32, f32)> {
-        if frame >= DEFAULT_SANDBOX_BLOCK_FRAMES {
+        if frame >= self.block_frames {
             return None;
         }
         let offset = frame * CHANNELS;
@@ -2123,11 +2371,14 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             continue;
         }
         idle.woke();
-        let frames = transport.input_frames().load(Ordering::Acquire) as usize;
+        let frames = transport
+            .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         let gain = f64::from_bits(transport.gain_bits().load(Ordering::Acquire)) as f32;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let output_block = sequence as usize % SANDBOX_RING_BLOCKS;
-        for frame in 0..frames.min(DEFAULT_SANDBOX_BLOCK_FRAMES) {
+        for frame in 0..frames.min(MAX_SANDBOX_BLOCK_FRAMES) {
             for channel in 0..CHANNELS {
                 let sample = frame * CHANNELS + channel;
                 let input = f32::from_bits(
@@ -2141,6 +2392,144 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
                     .store(processed.to_bits(), Ordering::Release);
             }
         }
+        transport
+            .output_sequence()
+            .store(sequence, Ordering::Release);
+        last_sequence = sequence;
+    }
+    Ok(())
+}
+
+/// Runs the deterministic multi-bus regression tenant in a child process.
+pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    let inputs = vec![
+        SandboxBusDescriptor {
+            index: 0,
+            direction: SandboxBusDirection::Input,
+            role: SandboxBusRole::Main,
+            channels: 2,
+            active: true,
+            name: "Main".to_owned(),
+        },
+        SandboxBusDescriptor {
+            index: 1,
+            direction: SandboxBusDirection::Input,
+            role: SandboxBusRole::Sidechain,
+            channels: 2,
+            active: true,
+            name: "Sidechain".to_owned(),
+        },
+    ];
+    let outputs = vec![
+        SandboxBusDescriptor {
+            index: 0,
+            direction: SandboxBusDirection::Output,
+            role: SandboxBusRole::Main,
+            channels: 2,
+            active: true,
+            name: "Main".to_owned(),
+        },
+        SandboxBusDescriptor {
+            index: 1,
+            direction: SandboxBusDirection::Output,
+            role: SandboxBusRole::Auxiliary,
+            channels: 1,
+            active: true,
+            name: "Auxiliary".to_owned(),
+        },
+    ];
+    transport.initialize_bus_descriptors(&inputs, &outputs);
+    let ready = ReadyMessage {
+        latency: transport.child_delay_samples().load(Ordering::Acquire),
+        parameters: Vec::new(),
+        bus_inputs: inputs,
+        bus_outputs: outputs,
+        accepts_midi: false,
+        is_instrument: false,
+    };
+    println!("ready {}", serde_json::to_string(&ready).unwrap());
+    std::io::stdout().flush()?;
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        while let Ok(Some(line)) = read_bounded_line(&mut reader) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut main_left = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut main_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut side_left = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut side_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut output_left = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut output_right = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut auxiliary = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut last_sequence = 0_u64;
+    let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
+    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
+        if parent.parent_is_gone() {
+            break;
+        }
+        while let Ok(command) = cmd_rx.try_recv() {
+            let mut parts = command.trim().splitn(2, ' ');
+            let action = parts.next().unwrap_or("");
+            let argument = parts.next().unwrap_or("");
+            let response = match action {
+                "quit" => {
+                    transport
+                        .health()
+                        .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                    "ok".to_owned()
+                }
+                "save" => match std::fs::write(argument, b"FDMB") {
+                    Ok(()) => "ok".to_owned(),
+                    Err(error) => format!("error {error}"),
+                },
+                "load" => match std::fs::read(argument) {
+                    Ok(state) if state == b"FDMB" => "ok".to_owned(),
+                    Ok(_) => "error invalid_state".to_owned(),
+                    Err(error) => format!("error {error}"),
+                },
+                _ => "error unsupported_command".to_owned(),
+            };
+            println!("{response}");
+            std::io::stdout().flush()?;
+            if action == "quit" {
+                return Ok(());
+            }
+        }
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            idle.idle();
+            continue;
+        }
+        idle.woke();
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let frames = transport
+            .input_frame_count(block)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
+        transport.read_bus_input(sequence, 0, 2, frames, &mut main_left, &mut main_right);
+        transport.read_bus_input(sequence, 1, 2, frames, &mut side_left, &mut side_right);
+        for frame in 0..frames {
+            output_left[frame] = main_left[frame] + 2.0 * side_left[frame];
+            output_right[frame] = main_right[frame] + 2.0 * side_right[frame];
+            auxiliary[frame] = 3.0 * main_left[frame];
+        }
+        transport.write_bus_output(sequence, 0, 2, frames, &output_left, &output_right);
+        transport.write_bus_output(sequence, 1, 1, frames, &auxiliary, &[]);
+        transport.write_legacy_output_from_bus(sequence, frames, &output_left, &output_right);
         transport
             .output_sequence()
             .store(sequence, Ordering::Release);
@@ -2221,10 +2610,10 @@ fn run_vst3_processor_worker(
 ) -> Result<(), SandboxError> {
     let mut last_sequence = 0_u64;
     let bus_descriptor = processor.audio_bus_descriptor();
-    let mut bus_input_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_input_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_output_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_output_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
@@ -2324,8 +2713,10 @@ fn run_vst3_processor_worker(
             continue;
         }
         idle.woke();
-        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
-            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let frames = transport
+            .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         processor.clear_parameter_changes();
         processor.clear_note_events();
         for slot in &mut pending_restores {
@@ -2835,10 +3226,10 @@ fn run_au_processor_worker(
 ) -> Result<(), SandboxError> {
     let mut last_sequence = 0_u64;
     let bus_descriptor = processor.audio_bus_descriptor();
-    let mut bus_input_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_input_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_output_left = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
-    let mut bus_output_right = [[0.0_f32; DEFAULT_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_input_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
+    let mut bus_output_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
@@ -2919,8 +3310,10 @@ fn run_au_processor_worker(
             continue;
         }
         idle.woke();
-        let frames = (transport.input_frames().load(Ordering::Acquire) as usize)
-            .min(DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let frames = transport
+            .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let param_count = transport
             .param_event_count(input_block)
@@ -3419,6 +3812,7 @@ impl SandboxTransport {
         for block in 0..SANDBOX_RING_BLOCKS {
             self.param_event_count(block).store(0, Ordering::Release);
             self.note_event_count(block).store(0, Ordering::Release);
+            self.input_frame_count(block).store(0, Ordering::Release);
         }
         for sample in 0..RING_SAMPLES {
             self.input_sample(0, sample)
@@ -3488,6 +3882,10 @@ impl SandboxTransport {
         self.atomic_u32(BUS_HEADER_BASE)
     }
 
+    fn input_frame_count(&self, block: usize) -> &AtomicU32 {
+        self.atomic_u32(BUS_FRAME_COUNTS_BASE + block * std::mem::size_of::<AtomicU32>())
+    }
+
     fn bus_output_count(&self) -> &AtomicU32 {
         self.atomic_u32(BUS_HEADER_BASE + 4)
     }
@@ -3507,7 +3905,7 @@ impl SandboxTransport {
         self.atomic_u32(
             BUS_INPUT_BASE
                 + (bus * BUS_RING_SAMPLES
-                    + block * DEFAULT_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS
+                    + block * MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS
                     + sample)
                     * std::mem::size_of::<u32>(),
         )
@@ -3517,7 +3915,7 @@ impl SandboxTransport {
         self.atomic_u32(
             BUS_OUTPUT_BASE
                 + (bus * BUS_RING_SAMPLES
-                    + block * DEFAULT_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS
+                    + block * MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS
                     + sample)
                     * std::mem::size_of::<u32>(),
         )
@@ -3661,6 +4059,8 @@ impl SandboxTransport {
             }
         }
         self.input_frames().store(frames as u32, Ordering::Release);
+        self.input_frame_count(block)
+            .store(frames as u32, Ordering::Release);
         self.input_sequence().store(sequence, Ordering::Release);
     }
 
