@@ -12,7 +12,6 @@ use rubato::{FftFixedOut, Resampler};
 
 use crate::facade::{BackendStatusView, SrModeView};
 
-const BLOCK_FRAMES: u32 = 256;
 const STEREO: usize = 2;
 // CoreAudio normally honours the requested block size, while WASAPI shared mode
 // can deliver the device period instead (for example 960 frames at 96 kHz).
@@ -496,10 +495,13 @@ fn open_stream(
     });
     let rt_inner_cb = build_chunked_callback(rt_inner_cb);
 
-    let callback = if device_sr != sample_rate {
-        build_resampled_callback(rt_inner_cb, sample_rate, device_sr)?
+    let chunk_frames = usize::try_from(buffer_size)
+        .unwrap_or(MAX_PROCESS_BLOCK_FRAMES)
+        .clamp(1, MAX_PROCESS_BLOCK_FRAMES);
+    let (callback, engine_frames) = if device_sr != sample_rate {
+        build_resampled_callback(rt_inner_cb, sample_rate, device_sr, chunk_frames)?
     } else {
-        rt_inner_cb
+        (rt_inner_cb, chunk_frames)
     };
 
     let req = StreamRequest {
@@ -535,10 +537,7 @@ fn open_stream(
         }
         *project_sr = sample_rate;
     }
-    apply_plugin_block_frames(
-        control,
-        plugin_block_frames(buffer_size, sample_rate, device_sr),
-    );
+    apply_plugin_block_frames(control, engine_frames);
     activated.store(true, Ordering::Release);
 
     let detail = if device_sr != sample_rate {
@@ -563,15 +562,24 @@ fn open_stream(
     Ok((stream, return_receiver))
 }
 
+/// Wraps a project-rate callback for a device running at another rate.
+///
+/// The resampler emits `chunk_frames` device frames per engine call. With the
+/// chunk equal to the device buffer, each device callback renders the engine
+/// once, so a sandboxed plug-in always has a full callback period before its
+/// next block. Returns the callback and the most project-rate frames one engine
+/// call can render.
 fn build_resampled_callback(
     mut rt_callback: RtCallback,
     project_sr: u32,
     device_sr: u32,
-) -> Result<RtCallback, String> {
+    chunk_frames: usize,
+) -> Result<(RtCallback, usize), String> {
+    let chunk_frames = chunk_frames.max(1);
     let mut resampler = FftFixedOut::<f32>::new(
         project_sr as usize,
         device_sr as usize,
-        BLOCK_FRAMES as usize,
+        chunk_frames,
         2,
         STEREO,
     )
@@ -580,13 +588,11 @@ fn build_resampled_callback(
     let input_max = resampler.input_frames_max();
     let mut interleaved_in = vec![0f32; input_max * STEREO];
     let mut planar_in: Vec<Vec<f32>> = (0..STEREO).map(|_| vec![0f32; input_max]).collect();
-    let mut planar_out: Vec<Vec<f32>> = (0..STEREO)
-        .map(|_| vec![0f32; BLOCK_FRAMES as usize])
-        .collect();
-    let mut pending_offset = BLOCK_FRAMES as usize;
-    let mut pending_frames = BLOCK_FRAMES as usize;
+    let mut planar_out: Vec<Vec<f32>> = (0..STEREO).map(|_| vec![0f32; chunk_frames]).collect();
+    let mut pending_offset = chunk_frames;
+    let mut pending_frames = chunk_frames;
 
-    Ok(Box::new(move |output: &mut [f32]| {
+    let callback: RtCallback = Box::new(move |output: &mut [f32]| {
         if !output.len().is_multiple_of(STEREO) {
             output.fill(0.0);
             return;
@@ -628,19 +634,8 @@ fn build_resampled_callback(
             pending_offset += copied_frames;
             written_frames += copied_frames;
         }
-    }))
-}
-
-/// Project-rate frames the engine renders per device callback.
-///
-/// A resampled stream renders a proportionally different count, rounded up
-/// with one frame of slack for the resampler's fractional position.
-fn plugin_block_frames(buffer_size: u32, project_sr: u32, device_sr: u32) -> usize {
-    let buffer = u64::from(buffer_size.max(1));
-    if project_sr == device_sr || device_sr == 0 {
-        return buffer as usize;
-    }
-    (buffer * u64::from(project_sr)).div_ceil(u64::from(device_sr)) as usize + 1
+    });
+    Ok((callback, input_max))
 }
 
 /// Tells the engine how many frames a callback renders so sandboxed plug-ins
@@ -658,19 +653,6 @@ fn apply_plugin_block_frames(control: &AudioHostControl, frames: usize) {
             },
         ),
         Err(_) => {}
-    }
-}
-
-#[cfg(test)]
-mod plugin_block_frames_tests {
-    use super::plugin_block_frames;
-
-    #[test]
-    fn resampled_streams_round_up_with_slack() {
-        assert_eq!(plugin_block_frames(256, 48_000, 48_000), 256);
-        assert_eq!(plugin_block_frames(256, 48_000, 44_100), 280);
-        assert_eq!(plugin_block_frames(512, 44_100, 48_000), 472);
-        assert_eq!(plugin_block_frames(0, 48_000, 48_000), 1);
     }
 }
 
@@ -745,9 +727,28 @@ mod tests {
     }
 
     #[test]
+    fn resampled_callback_renders_the_engine_once_per_device_buffer() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let callback: RtCallback = Box::new(move |output| {
+            observed.lock().unwrap().push(output.len() / STEREO);
+            output.fill(0.25);
+        });
+        let (mut callback, engine_frames) =
+            build_resampled_callback(callback, 48_000, 44_100, 512).unwrap();
+        let mut output = vec![0.0; 512 * STEREO];
+        for _ in 0..8 {
+            callback(&mut output);
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 8, "one engine render per device callback");
+        assert!(calls.iter().all(|frames| *frames <= engine_frames));
+    }
+
+    #[test]
     fn resampled_callback_fills_a_wasapi_sized_buffer() {
         let callback: RtCallback = Box::new(|output| output.fill(0.5));
-        let mut callback = build_resampled_callback(callback, 48_000, 96_000).unwrap();
+        let (mut callback, _) = build_resampled_callback(callback, 48_000, 96_000, 256).unwrap();
         let mut output = vec![f32::NAN; 960 * STEREO];
 
         callback(&mut output);
