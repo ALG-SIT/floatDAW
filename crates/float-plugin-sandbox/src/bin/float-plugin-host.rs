@@ -55,6 +55,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return float_plugin_sandbox::run_hung_audio_child(&args[3])
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
         }
+        if args[1] == "builtin-test:dev.floatdaw.sandbox-multibus" {
+            return float_plugin_sandbox::run_multibus_audio_child(&args[3])
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        }
         return float_plugin_sandbox::run_audio_child(&args[3])
             .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
     }
