@@ -1,0 +1,252 @@
+//! Pre-allocated building blocks for block-staged plug-in chains (task 0089).
+//!
+//! A sandboxed plug-in hands back the output of the *previous* process call, so
+//! its output count per call equals the frame count of the call before. The
+//! graph keeps latency constant regardless of how a render is chunked by pushing
+//! each returned block into a [`LatencyFifo`] pre-filled with `block_frames`
+//! zeros and popping exactly the frames the current call needs. Every structure
+//! here is sized at graph compilation; the render path only stores and loads
+//! atomics, so it neither allocates nor locks.
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use float_core::TrackKind;
+
+use crate::GraphCompileError;
+
+/// Allocates one channel of zeroed atomic samples outside the RT path.
+pub(crate) fn atomic_channel(frames: usize) -> Vec<AtomicU32> {
+    (0..frames).map(|_| AtomicU32::new(0)).collect()
+}
+
+/// Loads one sample from an atomic channel. Scratch channels are written and
+/// consumed by a single render invocation; atomics only make the graph `Sync`.
+pub(crate) fn load(channel: &[AtomicU32], frame: usize) -> f32 {
+    f32::from_bits(channel[frame].load(Ordering::Relaxed))
+}
+
+/// Stores one sample into an atomic channel.
+pub(crate) fn store(channel: &[AtomicU32], frame: usize, value: f32) {
+    channel[frame].store(value.to_bits(), Ordering::Relaxed);
+}
+
+/// Fixed-delay single-channel FIFO between a sandbox and the graph.
+///
+/// With a pre-fill of `delay` zeros and at most `delay` frames popped per call,
+/// pushing each call's returned block and popping the current call's frames
+/// delays the stream by exactly `delay` frames for any chunking.
+pub(crate) struct LatencyFifo {
+    samples: Vec<AtomicU32>,
+    read: AtomicUsize,
+    len: AtomicUsize,
+}
+
+impl LatencyFifo {
+    /// Creates a FIFO holding `delay` zeros with room for one more block.
+    pub(crate) fn new(delay: usize) -> Self {
+        let capacity = delay.saturating_mul(2).max(1);
+        Self {
+            samples: atomic_channel(capacity),
+            read: AtomicUsize::new(0),
+            len: AtomicUsize::new(delay),
+        }
+    }
+
+    /// Appends one sample. A full FIFO drops the oldest sample so the render
+    /// path never grows; this only happens if a caller violates the contract.
+    pub(crate) fn push(&self, value: f32) {
+        let capacity = self.samples.len();
+        let len = self.len.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Relaxed);
+        if len == capacity {
+            self.read.store((read + 1) % capacity, Ordering::Relaxed);
+            store(&self.samples, (read + len) % capacity, value);
+            return;
+        }
+        store(&self.samples, (read + len) % capacity, value);
+        self.len.store(len + 1, Ordering::Relaxed);
+    }
+
+    /// Removes the oldest sample, or returns silence when empty.
+    pub(crate) fn pop(&self) -> f32 {
+        let len = self.len.load(Ordering::Relaxed);
+        if len == 0 {
+            return 0.0;
+        }
+        let read = self.read.load(Ordering::Relaxed);
+        let value = load(&self.samples, read);
+        self.read
+            .store((read + 1) % self.samples.len(), Ordering::Relaxed);
+        self.len.store(len - 1, Ordering::Relaxed);
+        value
+    }
+}
+
+/// Stereo delay line for one plug-in bus route, with a runtime-adjustable delay.
+pub(crate) struct RouteDelay {
+    left: Vec<AtomicU32>,
+    right: Vec<AtomicU32>,
+    cursor: AtomicUsize,
+    delay: AtomicU32,
+}
+
+impl RouteDelay {
+    /// Largest delay a route can compensate, in frames.
+    pub(crate) const MAX_DELAY_FRAMES: usize = 1 << 16;
+
+    /// Allocates a delay line sized for `max_delay` frames.
+    pub(crate) fn new(max_delay: usize) -> Self {
+        let capacity = max_delay.min(Self::MAX_DELAY_FRAMES) + 1;
+        Self {
+            left: atomic_channel(capacity),
+            right: atomic_channel(capacity),
+            cursor: AtomicUsize::new(0),
+            delay: AtomicU32::new(0),
+        }
+    }
+
+    /// Sets the delay, clamped to the allocated capacity.
+    pub(crate) fn set_delay(&self, delay: u32) {
+        let limit = (self.left.len() - 1) as u32;
+        self.delay.store(delay.min(limit), Ordering::Release);
+    }
+
+    /// Current delay in frames.
+    pub(crate) fn delay(&self) -> u32 {
+        self.delay.load(Ordering::Acquire)
+    }
+
+    /// Writes one frame and returns the frame written `delay` frames earlier.
+    pub(crate) fn process(&self, left: f32, right: f32) -> (f32, f32) {
+        let capacity = self.left.len();
+        let cursor = self.cursor.load(Ordering::Relaxed);
+        store(&self.left, cursor, left);
+        store(&self.right, cursor, right);
+        let delay = self.delay.load(Ordering::Acquire) as usize;
+        let read = (cursor + capacity - delay) % capacity;
+        self.cursor
+            .store((cursor + 1) % capacity, Ordering::Relaxed);
+        (load(&self.left, read), load(&self.right, read))
+    }
+}
+
+/// Orders every mixable track so that each routing source renders before its
+/// destination. `edges` are enabled `(source, destination)` track indices.
+///
+/// Audio and MIDI tracks without incoming edges keep their relative order, so a
+/// project without plug-in routes renders tracks in the same sequence as before.
+/// A cycle is rejected rather than broken arbitrarily.
+pub(crate) fn plan_track_order(
+    kinds: &[TrackKind],
+    edges: &[(usize, usize)],
+) -> Result<Vec<usize>, GraphCompileError> {
+    let routed =
+        |kind: TrackKind| matches!(kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Bus);
+    let nodes = kinds
+        .iter()
+        .enumerate()
+        .filter_map(|(index, kind)| routed(*kind).then_some(index))
+        .collect::<Vec<_>>();
+    let mut indegree = vec![0_usize; kinds.len()];
+    for &(source, destination) in edges {
+        if source == destination {
+            return Err(GraphCompileError::RoutingCycle);
+        }
+        if routed(kinds[source]) && routed(kinds[destination]) {
+            indegree[destination] += 1;
+        }
+    }
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut emitted = vec![false; kinds.len()];
+    while order.len() < nodes.len() {
+        let Some(next) = nodes
+            .iter()
+            .copied()
+            .find(|&node| !emitted[node] && indegree[node] == 0)
+        else {
+            return Err(GraphCompileError::RoutingCycle);
+        };
+        emitted[next] = true;
+        order.push(next);
+        for &(source, destination) in edges {
+            if source == next && routed(kinds[destination]) {
+                indegree[destination] -= 1;
+            }
+        }
+    }
+    Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_delay_is_constant_for_any_chunking() {
+        const DELAY: usize = 8;
+        let input = (1..=64).map(|value| value as f32).collect::<Vec<_>>();
+        for chunks in [
+            vec![8; 8],
+            vec![3, 5, 8, 1, 7, 8, 8, 8, 8, 8],
+            vec![1; 64],
+            vec![8, 2, 6, 8, 4, 4, 8, 8, 8, 8],
+        ] {
+            let fifo = LatencyFifo::new(DELAY);
+            let mut previous: &[f32] = &[];
+            let mut offset = 0;
+            let mut output = Vec::new();
+            for frames in chunks {
+                // A sandbox returns the previous call's block on this call.
+                for &sample in previous {
+                    fifo.push(sample);
+                }
+                previous = &input[offset..offset + frames];
+                offset += frames;
+                output.extend((0..frames).map(|_| fifo.pop()));
+            }
+            assert_eq!(output.len(), 64);
+            assert!(output[..DELAY].iter().all(|sample| *sample == 0.0));
+            assert_eq!(&output[DELAY..], &input[..64 - DELAY]);
+        }
+    }
+
+    #[test]
+    fn route_delay_reads_back_after_configured_frames_and_clamps() {
+        let route = RouteDelay::new(4);
+        route.set_delay(2);
+        let outputs = (1..=5)
+            .map(|value| route.process(value as f32, -(value as f32)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outputs,
+            vec![
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (1.0, -1.0),
+                (2.0, -2.0),
+                (3.0, -3.0)
+            ]
+        );
+        route.set_delay(1_000);
+        assert_eq!(route.delay(), 4);
+    }
+
+    #[test]
+    fn track_order_places_route_sources_first_and_rejects_cycles() {
+        let kinds = [
+            TrackKind::Audio,
+            TrackKind::Audio,
+            TrackKind::Bus,
+            TrackKind::Master,
+        ];
+        assert_eq!(plan_track_order(&kinds, &[]).unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            plan_track_order(&kinds, &[(1, 0), (0, 2)]).unwrap(),
+            vec![1, 0, 2]
+        );
+        assert_eq!(
+            plan_track_order(&kinds, &[(0, 1), (1, 0)]),
+            Err(GraphCompileError::RoutingCycle)
+        );
+    }
+}
