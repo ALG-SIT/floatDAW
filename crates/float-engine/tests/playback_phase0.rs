@@ -232,7 +232,10 @@ fn builtin_effect(id: u128, plugin_id: &str, parameters: &[(&str, f64)]) -> Effe
 }
 
 #[test]
-fn graph_compiler_fails_closed_for_persisted_plugin_bus_ports() {
+/// A route naming a bus on a built-in effect cannot be honoured: built-ins expose
+/// no negotiated buses. Only that route is dropped, with a warning, so the
+/// project keeps playing instead of failing the whole graph (task 0089).
+fn graph_compiler_drops_plugin_bus_route_without_negotiated_bus() {
     let source_id = track_id(70_001);
     let bus_id = track_id(70_002);
     let instance = InstanceId::from_uuid(Uuid::from_u128(70_003));
@@ -269,11 +272,18 @@ fn graph_compiler_fails_closed_for_persisted_plugin_bus_ports() {
         ),
         &[],
     );
-    let error = match GraphCompiler::new().compile(&project, &HashMap::new(), 1) {
-        Ok(_) => panic!("plugin bus routing unexpectedly compiled"),
-        Err(error) => error,
-    };
-    assert_eq!(error, GraphCompileError::UnsupportedPluginBusRouting);
+    let graph = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 1)
+        .expect("an unresolvable bus route must not fail the graph");
+    assert!(
+        graph
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_bus_route_unavailable"
+                && warning.instance_id == instance),
+        "{:?}",
+        graph.warnings()
+    );
 }
 
 #[test]

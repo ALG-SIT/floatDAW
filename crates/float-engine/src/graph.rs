@@ -28,6 +28,8 @@ const MAX_HOSTED_EVENTS: usize = 4_096;
 const MIDI_SYNTH_GAIN: f32 = 0.12;
 const MIX_RAMP_MILLISECONDS: u32 = 15;
 const EFFECT_RAMP_MILLISECONDS: u32 = 30;
+/// Deterministic multi-bus sandbox tenant used by routing regression tests.
+const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -559,9 +561,6 @@ mod plugin_bus_planner_tests {
 /// v3 §5 graph compilation failure.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum GraphCompileError {
-    /// Plugin bus endpoints are persisted but not yet consumed by the graph compiler.
-    #[error("plugin bus routing is not supported by this graph compiler")]
-    UnsupportedPluginBusRouting,
     /// An audio clip referenced a buffer not loaded by the media Service.
     #[error("media {0:?} is not loaded for playback")]
     MissingMedia(MediaId),
@@ -638,6 +637,8 @@ pub struct GraphCompiler {
     project_dir: Option<PathBuf>,
     disabled_backends: DisabledPluginBackends,
     disabled_plugins: std::collections::HashSet<String>,
+    /// Largest render block handed to a sandboxed plug-in; `0` means the default.
+    max_block_frames: usize,
 }
 
 /// Environment variable listing plug-in backends to treat as unavailable
@@ -722,6 +723,7 @@ impl GraphCompiler {
             project_dir: None,
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
+            max_block_frames: 0,
         }
     }
 
@@ -731,6 +733,7 @@ impl GraphCompiler {
             project_dir: Some(project_dir.into()),
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
+            max_block_frames: 0,
         }
     }
 
@@ -738,6 +741,28 @@ impl GraphCompiler {
     pub fn with_disabled_backends(mut self, disabled: DisabledPluginBackends) -> Self {
         self.disabled_backends = disabled;
         self
+    }
+
+    /// Sets the largest block a sandboxed plug-in processes in one call.
+    ///
+    /// A sandbox returns each call's audio on the following call, so this is also
+    /// the transport latency of every foreign instance. It should match the audio
+    /// device buffer: a render longer than this is split, and in real time the
+    /// second part of such a split reaches a child that has not yet had a callback
+    /// period to process the first. Values are clamped to
+    /// `1..=MAX_SANDBOX_BLOCK_FRAMES`.
+    pub fn with_max_block_frames(mut self, frames: usize) -> Self {
+        self.max_block_frames = frames.clamp(1, float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES);
+        self
+    }
+
+    /// Largest block handed to a sandboxed plug-in by graphs from this compiler.
+    pub fn max_block_frames(&self) -> usize {
+        if self.max_block_frames == 0 {
+            float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES
+        } else {
+            self.max_block_frames
+        }
     }
 
     /// The backend bypass set in effect.
@@ -778,14 +803,7 @@ impl GraphCompiler {
         generation: u64,
         pool: &BuiltinProcessorPool,
     ) -> Result<CompiledGraph, GraphCompileError> {
-        if project
-            .mixer()
-            .sends()
-            .iter()
-            .any(|send| send.source_output.is_some() || send.destination_input.is_some())
-        {
-            return Err(GraphCompileError::UnsupportedPluginBusRouting);
-        }
+        let block_frames = self.max_block_frames();
         let any_solo = project.tracks().iter().any(|track| {
             matches!(track.kind(), TrackKind::Audio | TrackKind::Midi) && track.solo()
         });
@@ -859,7 +877,8 @@ impl GraphCompiler {
                     continue;
                 }
                 if !has_active_plugin_automation(track, effect.id())
-                    && let Some(chain) = pool.adopt_foreign(effect, project.meta().sample_rate())
+                    && let Some(chain) =
+                        pool.adopt_foreign(effect, project.meta().sample_rate(), block_frames)
                 {
                     processors.push(CompiledProcessor {
                         instance_id: effect.id(),
@@ -925,7 +944,9 @@ impl GraphCompiler {
                         });
                         continue;
                     }
-                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test" {
+                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
+                        && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID
+                    {
                         // Any scanned VST3 resolves here: a class id or bundle
                         // stem recorded by the scanner, or a bundle path from an
                         // older project. Only the deterministic test tenant below
@@ -945,6 +966,7 @@ impl GraphCompiler {
                             target.class_id.as_deref(),
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
+                                max_block_frames: block_frames,
                                 ..Default::default()
                             },
                         ) else {
@@ -989,7 +1011,36 @@ impl GraphCompiler {
                         }
                         continue;
                     }
-                    let chain = SandboxGainChain::new(effect.latency_samples());
+                    let chain = if effect.plugin_id().id == MULTIBUS_TEST_PLUGIN_ID {
+                        // The deterministic multi-bus tenant has no in-process
+                        // fallback: a silently local stand-in would prove nothing
+                        // about bus transport.
+                        match SandboxGainChain::new_multibus_test(
+                            float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate: f64::from(project.meta().sample_rate()),
+                                max_block_frames: block_frames,
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(chain) => chain,
+                            Err(_) => {
+                                warnings.push(GraphCompileWarning {
+                                    code: "plugin_unavailable",
+                                    instance_id: effect.id(),
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        SandboxGainChain::new_with_options(
+                            effect.latency_samples(),
+                            float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate: f64::from(project.meta().sample_rate()),
+                                max_block_frames: block_frames,
+                                ..Default::default()
+                            },
+                        )
+                    };
                     if let Some(state) = state.as_deref()
                         && chain.load_state(state).is_err()
                     {
@@ -1004,10 +1055,9 @@ impl GraphCompiler {
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(
-                            effect.latency_samples().saturating_add(
-                                float_plugin_sandbox::SANDBOX_TRANSPORT_LATENCY_BLOCKS
-                                    * float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES as u32,
-                            ),
+                            effect
+                                .latency_samples()
+                                .saturating_add(chain.block_frames() as u32),
                         ),
                         processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
                     };
@@ -1033,6 +1083,7 @@ impl GraphCompiler {
                         &effect.plugin_id().id,
                         float_plugin_sandbox::SandboxPrepareOptions {
                             sample_rate: f64::from(project.meta().sample_rate()),
+                            max_block_frames: block_frames,
                             ..Default::default()
                         },
                     ) else {
@@ -1412,7 +1463,11 @@ impl GraphCompiler {
                     CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument()
                 )
             });
+            let staged = build_staged_chain(&processors, block_frames);
             tracks.push(CompiledTrack {
+                staged,
+                input_lag: AtomicU32::new(0),
+                route_tap: None,
                 has_external_instrument,
                 chain_latency: std::sync::atomic::AtomicU32::new(chain_latency),
                 id: track.id(),
@@ -1459,6 +1514,7 @@ impl GraphCompiler {
             .mixer()
             .sends()
             .iter()
+            .filter(|send| send.source_output.is_none() && send.destination_input.is_none())
             .filter_map(|send| {
                 let source = tracks.iter().position(|track| track.id == send.source)?;
                 let destination = tracks
@@ -1480,7 +1536,26 @@ impl GraphCompiler {
                 })
             })
             .collect::<Vec<_>>();
-        let bus_order = topological_bus_order(&tracks, &sends)?;
+        let port_routes = compile_port_routes(project, &tracks, &mut warnings);
+        for route in &port_routes {
+            let track = &mut tracks[route.source_track];
+            if track.route_tap.is_none() {
+                track.route_tap = Some(RouteTap::new());
+            }
+        }
+        let kinds = tracks.iter().map(|track| track.kind).collect::<Vec<_>>();
+        let edges = sends
+            .iter()
+            .filter(|send| send.enabled)
+            .map(|send| (send.source, send.destination))
+            .chain(
+                port_routes
+                    .iter()
+                    .filter(|route| route.enabled)
+                    .map(|route| (route.source_track, route.destination_track)),
+            )
+            .collect::<Vec<_>>();
+        let track_order = crate::bus_stage::plan_track_order(&kinds, &edges)?;
         let sample_rate = project.meta().sample_rate();
         let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
         let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
@@ -1509,12 +1584,14 @@ impl GraphCompiler {
                     .collect()
             })
             .collect();
-        Ok(CompiledGraph {
+        let graph = CompiledGraph {
             generation,
             parameter_revision: AtomicU64::new(0),
             tracks,
             sends,
-            bus_order,
+            port_routes,
+            track_order,
+            block_frames,
             master,
             master_meter: Arc::new(crate::metering::MasterMeter::new(sample_rate)),
             track_output_scratch,
@@ -1528,45 +1605,25 @@ impl GraphCompiler {
             note_chase_enabled: AtomicBool::new(true),
             accent_click,
             normal_click,
-        })
-    }
-}
-
-fn topological_bus_order(
-    tracks: &[CompiledTrack],
-    sends: &[CompiledSend],
-) -> Result<Vec<usize>, GraphCompileError> {
-    let buses = tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(index, track)| (track.kind == TrackKind::Bus).then_some(index))
-        .collect::<Vec<_>>();
-    let mut indegree = vec![0_usize; tracks.len()];
-    for send in sends.iter().filter(|send| send.enabled) {
-        if tracks[send.source].kind == TrackKind::Bus {
-            indegree[send.destination] += 1;
-        }
-    }
-    let mut order = Vec::with_capacity(buses.len());
-    let mut emitted = vec![false; tracks.len()];
-    while order.len() < buses.len() {
-        let Some(bus) = buses
-            .iter()
-            .copied()
-            .find(|&bus| !emitted[bus] && indegree[bus] == 0)
-        else {
-            return Err(GraphCompileError::RoutingCycle);
         };
-        emitted[bus] = true;
-        order.push(bus);
-        for send in sends
+        graph.resolve_route_delays();
+        let mut graph = graph;
+        let uncompensated = graph
+            .port_routes
             .iter()
-            .filter(|send| send.enabled && send.source == bus)
-        {
-            indegree[send.destination] -= 1;
-        }
+            .filter(|route| route.uncompensated.load(Ordering::Acquire))
+            .map(|route| route.warning_instance)
+            .collect::<Vec<_>>();
+        graph.warnings.extend(
+            uncompensated
+                .into_iter()
+                .map(|instance_id| GraphCompileWarning {
+                    code: "plugin_bus_route_latency_uncompensated",
+                    instance_id,
+                }),
+        );
+        Ok(graph)
     }
-    Ok(order)
 }
 
 fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -> Vec<f32> {
@@ -1588,7 +1645,12 @@ pub struct CompiledGraph {
     parameter_revision: AtomicU64,
     tracks: Vec<CompiledTrack>,
     sends: Vec<CompiledSend>,
-    bus_order: Vec<usize>,
+    /// Sends with at least one plug-in bus endpoint.
+    port_routes: Vec<CompiledPortRoute>,
+    /// Audio, MIDI and bus tracks with every routing source before its destination.
+    track_order: Vec<usize>,
+    /// Largest block handed to a sandboxed plug-in in one call.
+    block_frames: usize,
     master: Option<usize>,
     master_meter: Arc<crate::metering::MasterMeter>,
     track_output_scratch: Vec<Vec<AtomicStereoSample>>,
@@ -1990,6 +2052,138 @@ impl CompiledGraph {
                 .compensated_delay
                 .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
         }
+        self.resolve_route_delays();
+    }
+
+    /// Aligns every plug-in bus route with its destination from current latencies.
+    ///
+    /// A signal's lag is how far behind the timeline it runs. Each track's input
+    /// lag is the smallest value that lets every route into it arrive no later
+    /// than its insertion point (a longest path in routing order). The common
+    /// output lag is the largest input lag plus chain latency. Tracks that feed
+    /// routes keep their minimal source lag and delay their published output up
+    /// to the common lag; every other track shifts its source as before. Route
+    /// delays then fill the remaining difference, so they are never negative
+    /// unless a bus input forces it, which is flagged. Runs without allocation,
+    /// so an RT latency change may call it.
+    fn resolve_route_delays(&self) {
+        if self.port_routes.is_empty() {
+            return;
+        }
+        self.assign_input_lags(0);
+        let common = self.common_output_lag();
+        self.assign_input_lags(common);
+        let common = self.common_output_lag();
+        for track in &self.tracks {
+            let chain = track.chain_latency.load(Ordering::Acquire);
+            let minimal = track.input_lag.load(Ordering::Acquire);
+            match track.kind {
+                TrackKind::Audio | TrackKind::Midi => {
+                    let source_lag = if track.route_tap.is_some() {
+                        minimal
+                    } else {
+                        common.saturating_sub(chain).max(minimal)
+                    };
+                    track.compensated_delay.store(source_lag, Ordering::Release);
+                    track.input_lag.store(source_lag, Ordering::Release);
+                    if let Some(tap) = &track.route_tap {
+                        let delay = common.saturating_sub(source_lag.saturating_add(chain));
+                        tap.pre_delay.set_delay(delay);
+                        tap.post_delay.set_delay(delay);
+                    }
+                }
+                TrackKind::Bus => {
+                    if let Some(tap) = &track.route_tap {
+                        let delay = common.saturating_sub(minimal.saturating_add(chain));
+                        tap.pre_delay.set_delay(delay);
+                        tap.post_delay.set_delay(delay);
+                    }
+                }
+                TrackKind::Master => {}
+            }
+        }
+        for route in &self.port_routes {
+            let source = self.route_source_lag(route);
+            let destination_track = &self.tracks[route.destination_track];
+            let destination = destination_track
+                .input_lag
+                .load(Ordering::Acquire)
+                .saturating_add(match route.destination {
+                    RouteDestination::TrackInput => 0,
+                    RouteDestination::Stage { processor, .. } => {
+                        chain_prefix_latency(destination_track, processor)
+                    }
+                });
+            route
+                .uncompensated
+                .store(destination < source, Ordering::Release);
+            route.delay.set_delay(destination.saturating_sub(source));
+        }
+    }
+
+    /// Stores each track's minimal input lag in routing order.
+    ///
+    /// `send_lag` is the lag at which ordinary sends arrive at a bus, which is
+    /// the common output lag once it is known.
+    fn assign_input_lags(&self, send_lag: u32) {
+        for &track_index in &self.track_order {
+            let track = &self.tracks[track_index];
+            let mut lag = 0_u32;
+            if track.kind == TrackKind::Bus
+                && self
+                    .sends
+                    .iter()
+                    .any(|send| send.enabled && send.destination == track_index)
+            {
+                lag = send_lag;
+            }
+            for route in self
+                .port_routes
+                .iter()
+                .filter(|route| route.enabled && route.destination_track == track_index)
+            {
+                let source = self.route_source_lag(route);
+                let needed = match route.destination {
+                    RouteDestination::TrackInput => source,
+                    RouteDestination::Stage { processor, .. } => {
+                        source.saturating_sub(chain_prefix_latency(track, processor))
+                    }
+                };
+                lag = lag.max(needed);
+            }
+            track.input_lag.store(lag, Ordering::Release);
+        }
+    }
+
+    /// Largest lag at which any track's chain output is ready.
+    fn common_output_lag(&self) -> u32 {
+        self.tracks
+            .iter()
+            .map(|track| {
+                let chain = track.chain_latency.load(Ordering::Acquire);
+                match track.kind {
+                    TrackKind::Master => chain,
+                    _ => track
+                        .input_lag
+                        .load(Ordering::Acquire)
+                        .saturating_add(chain),
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn route_source_lag(&self, route: &CompiledPortRoute) -> u32 {
+        let track = &self.tracks[route.source_track];
+        let input = track.input_lag.load(Ordering::Acquire);
+        match route.source {
+            RouteSource::TrackOutput { .. } => {
+                input.saturating_add(track.chain_latency.load(Ordering::Acquire))
+            }
+            RouteSource::Stage { processor, .. } => {
+                input.saturating_add(chain_prefix_latency(track, processor + 1))
+            }
+        }
     }
 
     /// Returns dynamic plugin parameters keyed by instance.
@@ -2170,9 +2364,10 @@ impl CompiledGraph {
     pub(crate) fn can_render_static_tracks_parallel(&self) -> bool {
         self.master.is_none()
             && self.sends.is_empty()
+            && self.port_routes.is_empty()
             && self.tracks.iter().all(|track| {
                 track.hosted_chain.is_none()
-                    && !track.has_sandbox_gain()
+                    && track.staged.is_none()
                     && track.kind == TrackKind::Audio
             })
     }
@@ -2217,6 +2412,34 @@ impl CompiledGraph {
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
     ) {
+        let frames = output.len() / 2;
+        if frames <= self.block_frames || self.tracks.iter().all(|track| track.staged.is_none()) {
+            self.render_chunk(timeline_start, output, events, 0);
+            return;
+        }
+        // A sandbox call carries at most `block_frames`. Longer renders are split
+        // so staged plug-ins keep a constant latency; graphs without sandboxes
+        // keep rendering the whole block at once.
+        let mut offset = 0;
+        while offset < frames {
+            let chunk = (frames - offset).min(self.block_frames);
+            self.render_chunk(
+                timeline_start.saturating_add(offset as u64),
+                &mut output[offset * 2..(offset + chunk) * 2],
+                events.as_deref_mut(),
+                offset,
+            );
+            offset += chunk;
+        }
+    }
+
+    fn render_chunk(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+        mut events: Option<&mut crate::event::RtEventReceiver>,
+        event_base: usize,
+    ) {
         let offline = events.is_none();
         output.fill(0.0);
         let frames = output.len() / 2;
@@ -2238,20 +2461,18 @@ impl CompiledGraph {
             if let Some(chain) = &track.hosted_chain {
                 let _ = chain.begin_block(frames);
             }
-            for processor in &track.processors {
-                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
-                    let _ = chain.begin_block(frames);
-                }
-            }
         }
         for frame_offset in 0..frames {
             if let Some(receiver) = events.as_deref_mut() {
                 while receiver
                     .peek()
-                    .is_some_and(|event| event.sample_offset as usize <= frame_offset)
+                    .is_some_and(|event| event.sample_offset as usize <= event_base + frame_offset)
                 {
                     if let Some(event) = receiver.pop() {
-                        self.apply_event(event);
+                        self.apply_event(BlockEvent {
+                            sample_offset: event.sample_offset.saturating_sub(event_base as u32),
+                            ..event
+                        });
                     }
                 }
             }
@@ -2270,10 +2491,12 @@ impl CompiledGraph {
                             frame_offset,
                             self.note_chase_enabled.load(Ordering::Relaxed),
                         );
-                    } else if track.has_sandbox_gain() {
-                        track.render_sandbox_input_sample(
+                    } else if let Some(staged) = &track.staged {
+                        track.render_staged_source_sample(
+                            staged,
                             timeline_sample,
                             frame_offset,
+                            tempo,
                             self.note_chase_enabled.load(Ordering::Relaxed),
                         );
                     } else {
@@ -2286,87 +2509,40 @@ impl CompiledGraph {
                             &mut left,
                             &mut right,
                         );
-                        self.track_pre_fader_scratch[track_index][frame_offset].store(left, right);
-                        track.apply_mix(timeline_sample, &mut left, &mut right);
-                        self.track_output_scratch[track_index][frame_offset].store(left, right);
+                        self.publish_track_frame(
+                            track_index,
+                            frame_offset,
+                            timeline_sample,
+                            left,
+                            right,
+                        );
                     }
                 }
             }
         }
         for (track_index, track) in self.tracks.iter().enumerate() {
-            if !matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
-                continue;
-            }
-            let Some(chain) = &track.hosted_chain else {
-                continue;
-            };
-            let _ = chain.process();
-            for frame in 0..frames {
-                let Some((mut left, mut right)) = chain.output_frame(frame) else {
-                    continue;
-                };
-                self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                track.apply_mix(timeline_sample, &mut left, &mut right);
-                self.track_output_scratch[track_index][frame].store(left, right);
-            }
-        }
-        for (track_index, track) in self.tracks.iter().enumerate() {
-            if !matches!(track.kind, TrackKind::Audio | TrackKind::Midi) {
-                continue;
-            }
-            let Some(chain) = track.sandbox_gain_chain() else {
-                continue;
-            };
-            process_sandbox_block(chain, frames, offline);
-            for frame in 0..frames {
-                let Some((mut left, mut right)) = chain.output_frame(frame) else {
-                    continue;
-                };
-                self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                track.apply_mix(timeline_sample, &mut left, &mut right);
-                self.track_output_scratch[track_index][frame].store(left, right);
+            if matches!(track.kind, TrackKind::Audio | TrackKind::Midi)
+                && track.hosted_chain.is_some()
+            {
+                self.finish_hosted_track_to_scratch(track_index, timeline_start, frames);
             }
         }
 
-        // Every source is rendered once. Buses complete in dependency order so a bus
-        // output can feed later buses without re-running any stateful processor.
-        for &track_index in &self.bus_order {
+        // Every source is rendered once. Tracks complete in routing order so a bus
+        // or a plug-in output can feed later tracks without re-running any
+        // stateful processor.
+        for &track_index in &self.track_order {
             let track = &self.tracks[track_index];
-            for frame in 0..frames {
-                let mut left = 0.0;
-                let mut right = 0.0;
-                for send in &self.sends {
-                    if send.enabled && send.destination == track_index {
-                        let source = if send.pre_fader {
-                            &self.track_pre_fader_scratch[send.source]
-                        } else {
-                            &self.track_output_scratch[send.source]
-                        };
-                        let (source_left, source_right) = source[frame].load();
-                        left += source_left * send.gain;
-                        right += source_right * send.gain;
+            match track.kind {
+                TrackKind::Audio | TrackKind::Midi => {
+                    if track.staged.is_some() {
+                        self.run_stages(track_index, timeline_start, frames, offline);
+                        self.finish_staged_track(track_index, timeline_start, frames, None);
                     }
                 }
-                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                if track.hosted_chain.is_some() {
-                    track.set_hosted_input_sample(timeline_sample, frame, left, right);
-                } else if track.has_sandbox_gain() {
-                    track.set_sandbox_input_sample(timeline_sample, frame, left, right);
-                } else {
-                    track.process_input_sample_pre_fader(
-                        timeline_sample,
-                        self.tempo_at_sample(timeline_sample),
-                        &mut left,
-                        &mut right,
-                    );
-                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    track.apply_mix(timeline_sample, &mut left, &mut right);
-                    self.track_output_scratch[track_index][frame].store(left, right);
-                }
+                TrackKind::Bus => self.render_bus(track_index, timeline_start, frames, offline),
+                TrackKind::Master => {}
             }
-            self.finish_external_track_to_scratch(track_index, timeline_start, frames, offline);
         }
 
         for frame in 0..frames {
@@ -2388,8 +2564,10 @@ impl CompiledGraph {
                 let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
                 if master.hosted_chain.is_some() {
                     master.set_hosted_input_sample(timeline_sample, frame, left, right);
-                } else if master.has_sandbox_gain() {
-                    master.set_sandbox_input_sample(timeline_sample, frame, left, right);
+                } else if let Some(staged) = &master.staged {
+                    master.apply_staged_foreign_automation(staged, timeline_sample, frame);
+                    crate::bus_stage::store(&staged.plane_left, frame, left);
+                    crate::bus_stage::store(&staged.plane_right, frame, right);
                 } else {
                     master.process_input_sample_pre_fader(
                         timeline_sample,
@@ -2408,77 +2586,382 @@ impl CompiledGraph {
         }
         if let Some(master_index) = self.master {
             let master = &self.tracks[master_index];
-            if master.hosted_chain.is_some() || master.has_sandbox_gain() {
-                self.finish_external_track_to_output(
-                    master_index,
-                    timeline_start,
-                    frames,
-                    output,
-                    offline,
-                );
+            if master.hosted_chain.is_some() {
+                self.finish_hosted_track_to_output(master_index, timeline_start, frames, output);
+            } else if master.staged.is_some() {
+                self.run_stages(master_index, timeline_start, frames, offline);
+                self.finish_staged_track(master_index, timeline_start, frames, Some(output));
             }
         }
     }
 
-    fn finish_external_track_to_scratch(
+    /// Mixes a bus track's sends and plug-in routes, then runs its chain.
+    fn render_bus(&self, track_index: usize, timeline_start: u64, frames: usize, offline: bool) {
+        let track = &self.tracks[track_index];
+        for frame in 0..frames {
+            let mut left = 0.0;
+            let mut right = 0.0;
+            for send in &self.sends {
+                if send.enabled && send.destination == track_index {
+                    let source = if send.pre_fader {
+                        &self.track_pre_fader_scratch[send.source]
+                    } else {
+                        &self.track_output_scratch[send.source]
+                    };
+                    let (source_left, source_right) = source[frame].load();
+                    left += source_left * send.gain;
+                    right += source_right * send.gain;
+                }
+            }
+            for route in &self.port_routes {
+                if route.destination_track == track_index
+                    && matches!(route.destination, RouteDestination::TrackInput)
+                {
+                    let (route_left, route_right) = self.route_sample(route, frame);
+                    left += route_left;
+                    right += route_right;
+                }
+            }
+            let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+            if track.hosted_chain.is_some() {
+                track.set_hosted_input_sample(timeline_sample, frame, left, right);
+            } else if let Some(staged) = &track.staged {
+                crate::bus_stage::store(&staged.plane_left, frame, left);
+                crate::bus_stage::store(&staged.plane_right, frame, right);
+            } else {
+                track.process_input_sample_pre_fader(
+                    timeline_sample,
+                    self.tempo_at_sample(timeline_sample),
+                    &mut left,
+                    &mut right,
+                );
+                self.publish_track_frame(track_index, frame, timeline_sample, left, right);
+            }
+        }
+        if track.hosted_chain.is_some() {
+            self.finish_hosted_track_to_scratch(track_index, timeline_start, frames);
+        } else if track.staged.is_some() {
+            if let Some(staged) = &track.staged {
+                // Automation for the sandboxes on a bus is queued per frame, as the
+                // per-sample source render does for audio and MIDI tracks.
+                for frame in 0..frames {
+                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                    track.apply_staged_foreign_automation(staged, timeline_sample, frame);
+                }
+            }
+            self.run_stages(track_index, timeline_start, frames, offline);
+            self.finish_staged_track(track_index, timeline_start, frames, None);
+        }
+    }
+
+    /// Stores one pre-fader frame and its mixed result for sends and the master.
+    ///
+    /// A track that feeds a plug-in bus route keeps its source lag as small as
+    /// the routes require, so its taps stay early enough to align with their
+    /// destinations. Its published frames are then delayed to the common output
+    /// lag, and the fader is evaluated at the time the frame is heard.
+    fn publish_track_frame(
+        &self,
+        track_index: usize,
+        frame: usize,
+        timeline_sample: i64,
+        mut left: f32,
+        mut right: f32,
+    ) {
+        let track = &self.tracks[track_index];
+        let Some(tap) = &track.route_tap else {
+            self.track_pre_fader_scratch[track_index][frame].store(left, right);
+            track.apply_mix(timeline_sample, &mut left, &mut right);
+            self.track_output_scratch[track_index][frame].store(left, right);
+            return;
+        };
+        tap.pre_fader[frame].store(left, right);
+        let (pre_left, pre_right) = tap.pre_delay.process(left, right);
+        self.track_pre_fader_scratch[track_index][frame].store(pre_left, pre_right);
+        track.apply_mix(
+            timeline_sample.saturating_add(i64::from(tap.pre_delay.delay())),
+            &mut left,
+            &mut right,
+        );
+        tap.post_fader[frame].store(left, right);
+        let (post_left, post_right) = tap.post_delay.process(left, right);
+        self.track_output_scratch[track_index][frame].store(post_left, post_right);
+    }
+
+    /// Reads one frame of a plug-in bus route after conversion, delay and gain.
+    ///
+    /// Called exactly once per frame per route, so the route delay advances in
+    /// step with the timeline even while the route is disabled.
+    fn route_sample(&self, route: &CompiledPortRoute, frame: usize) -> (f32, f32) {
+        let (left, right) = match route.source {
+            RouteSource::TrackOutput { pre_fader } => {
+                match &self.tracks[route.source_track].route_tap {
+                    Some(tap) if pre_fader => tap.pre_fader[frame].load(),
+                    Some(tap) => tap.post_fader[frame].load(),
+                    None => (0.0, 0.0),
+                }
+            }
+            RouteSource::Stage {
+                segment, output, ..
+            } => match self.tracks[route.source_track]
+                .staged
+                .as_ref()
+                .map(|staged| &staged.segments[segment])
+            {
+                Some(StageSegment::Foreign(stage)) => {
+                    let bus = &stage.aligned[output];
+                    let left = crate::bus_stage::load(bus.left(), frame);
+                    let right = if bus.channels() == 2 {
+                        crate::bus_stage::load(bus.right(), frame)
+                    } else {
+                        0.0
+                    };
+                    (left, right)
+                }
+                _ => (0.0, 0.0),
+            },
+        };
+        let (left, right) = match route.channel_mode {
+            PluginBusChannelMode::Native => (left, right),
+            PluginBusChannelMode::MonoToStereo => (left, left),
+            PluginBusChannelMode::StereoToMono => {
+                let mono = (left + right) * 0.5;
+                (mono, mono)
+            }
+        };
+        let (left, right) = route.delay.process(left, right);
+        if route.enabled {
+            (left * route.gain, right * route.gain)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Runs a staged track chain on its plane, from the first sandbox onward.
+    fn run_stages(&self, track_index: usize, timeline_start: u64, frames: usize, offline: bool) {
+        use crate::bus_stage::{load, store};
+        let track = &self.tracks[track_index];
+        let Some(staged) = &track.staged else {
+            return;
+        };
+        for (segment_index, segment) in staged.segments.iter().enumerate() {
+            match segment {
+                StageSegment::BuiltIn { start, end } => {
+                    for frame in 0..frames {
+                        let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                        for lane in track
+                            .automation
+                            .iter()
+                            .filter(|lane| (*start..*end).contains(&lane.processor))
+                        {
+                            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64)
+                            {
+                                track.processors[lane.processor].set_parameter_rt(
+                                    None,
+                                    &lane.parameter,
+                                    value,
+                                    0,
+                                );
+                            }
+                        }
+                        let mut left = load(&staged.plane_left, frame);
+                        let mut right = load(&staged.plane_right, frame);
+                        let tempo = self.tempo_at_sample(timeline_sample);
+                        for processor in &track.processors[*start..*end] {
+                            if processor.is_bypassed() {
+                                continue;
+                            }
+                            processor.set_tempo(tempo);
+                            processor.process_frame(&mut left, &mut right);
+                        }
+                        store(&staged.plane_left, frame, left);
+                        store(&staged.plane_right, frame, right);
+                    }
+                }
+                StageSegment::Foreign(stage) => {
+                    for (position, bus) in stage.inputs.iter().enumerate() {
+                        for frame in 0..frames {
+                            let (mut left, mut right) = if Some(position) == stage.main_input {
+                                (
+                                    load(&staged.plane_left, frame),
+                                    load(&staged.plane_right, frame),
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            for route in &self.port_routes {
+                                if route.destination_track == track_index
+                                    && matches!(
+                                        route.destination,
+                                        RouteDestination::Stage { segment, input, .. }
+                                            if segment == segment_index && input == position
+                                    )
+                                {
+                                    let (route_left, route_right) = self.route_sample(route, frame);
+                                    left += route_left;
+                                    right += route_right;
+                                }
+                            }
+                            store(bus.left(), frame, left);
+                            if bus.channels() == 2 {
+                                store(bus.right(), frame, right);
+                            }
+                        }
+                    }
+                    if track.processors[stage.processor].is_bypassed() {
+                        continue;
+                    }
+                    let block = if offline {
+                        stage.chain.process_bus_buffers_offline_block(
+                            frames,
+                            &stage.inputs,
+                            &stage.outputs,
+                        )
+                    } else {
+                        stage.chain.process_bus_buffers_rt_block(
+                            frames,
+                            &stage.inputs,
+                            &stage.outputs,
+                        )
+                    };
+                    for (position, fifos) in stage.fifos.iter().enumerate() {
+                        let bus = &stage.outputs[position];
+                        for frame in 0..block.output_frames.min(bus.frames()) {
+                            let (left, right) = if block.ready {
+                                let left = load(bus.left(), frame);
+                                let right = if bus.channels() == 2 {
+                                    load(bus.right(), frame)
+                                } else {
+                                    left
+                                };
+                                (left, right)
+                            } else if Some(position) == stage.main_output {
+                                (
+                                    load(&stage.previous_left, frame),
+                                    load(&stage.previous_right, frame),
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            fifos[0].push(left);
+                            fifos[1].push(right);
+                        }
+                    }
+                    for frame in 0..frames {
+                        let (left, right) = match stage.main_input {
+                            Some(main) => {
+                                let bus = &stage.inputs[main];
+                                let left = load(bus.left(), frame);
+                                let right = if bus.channels() == 2 {
+                                    load(bus.right(), frame)
+                                } else {
+                                    left
+                                };
+                                (left, right)
+                            }
+                            None => (0.0, 0.0),
+                        };
+                        store(&stage.previous_left, frame, left);
+                        store(&stage.previous_right, frame, right);
+                    }
+                    for (position, fifos) in stage.fifos.iter().enumerate() {
+                        let bus = &stage.aligned[position];
+                        for frame in 0..frames {
+                            store(bus.left(), frame, fifos[0].pop());
+                            let right = fifos[1].pop();
+                            if bus.channels() == 2 {
+                                store(bus.right(), frame, right);
+                            }
+                        }
+                    }
+                    for frame in 0..frames {
+                        let (left, right) = match stage.main_output {
+                            Some(main) => {
+                                let bus = &stage.aligned[main];
+                                let left = load(bus.left(), frame);
+                                let right = if bus.channels() == 2 {
+                                    load(bus.right(), frame)
+                                } else {
+                                    left
+                                };
+                                (left, right)
+                            }
+                            None => (0.0, 0.0),
+                        };
+                        store(&staged.plane_left, frame, left);
+                        store(&staged.plane_right, frame, right);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies the fader stage to a staged plane and publishes the result.
+    fn finish_staged_track(
         &self,
         track_index: usize,
         timeline_start: u64,
         frames: usize,
-        offline: bool,
+        mut output: Option<&mut [f32]>,
     ) {
         let track = &self.tracks[track_index];
-        if let Some(chain) = &track.hosted_chain {
-            let _ = chain.process();
-            for frame in 0..frames {
-                if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+        let Some(staged) = &track.staged else {
+            return;
+        };
+        for frame in 0..frames {
+            let mut left = crate::bus_stage::load(&staged.plane_left, frame);
+            let mut right = crate::bus_stage::load(&staged.plane_right, frame);
+            let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+            match output.as_deref_mut() {
+                Some(output) => {
                     track.apply_mix(timeline_sample, &mut left, &mut right);
-                    self.track_output_scratch[track_index][frame].store(left, right);
+                    output[frame * 2] = left;
+                    output[frame * 2 + 1] = right;
                 }
-            }
-        } else if let Some(chain) = track.sandbox_gain_chain() {
-            process_sandbox_block(chain, frames, offline);
-            for frame in 0..frames {
-                if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    self.track_pre_fader_scratch[track_index][frame].store(left, right);
-                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                    track.apply_mix(timeline_sample, &mut left, &mut right);
-                    self.track_output_scratch[track_index][frame].store(left, right);
+                None => {
+                    self.publish_track_frame(track_index, frame, timeline_sample, left, right);
                 }
             }
         }
     }
 
-    fn finish_external_track_to_output(
+    fn finish_hosted_track_to_scratch(
+        &self,
+        track_index: usize,
+        timeline_start: u64,
+        frames: usize,
+    ) {
+        let track = &self.tracks[track_index];
+        let Some(chain) = &track.hosted_chain else {
+            return;
+        };
+        let _ = chain.process();
+        for frame in 0..frames {
+            if let Some((left, right)) = chain.output_frame(frame) {
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                self.publish_track_frame(track_index, frame, timeline_sample, left, right);
+            }
+        }
+    }
+
+    fn finish_hosted_track_to_output(
         &self,
         track_index: usize,
         timeline_start: u64,
         frames: usize,
         output: &mut [f32],
-        offline: bool,
     ) {
         let track = &self.tracks[track_index];
-        if let Some(chain) = &track.hosted_chain {
-            let _ = chain.process();
-            for frame in 0..frames {
-                if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                    track.apply_mix(timeline_sample, &mut left, &mut right);
-                    output[frame * 2] = left;
-                    output[frame * 2 + 1] = right;
-                }
-            }
-        } else if let Some(chain) = track.sandbox_gain_chain() {
-            process_sandbox_block(chain, frames, offline);
-            for frame in 0..frames {
-                if let Some((mut left, mut right)) = chain.output_frame(frame) {
-                    let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
-                    track.apply_mix(timeline_sample, &mut left, &mut right);
-                    output[frame * 2] = left;
-                    output[frame * 2 + 1] = right;
-                }
+        let Some(chain) = &track.hosted_chain else {
+            return;
+        };
+        let _ = chain.process();
+        for frame in 0..frames {
+            if let Some((mut left, mut right)) = chain.output_frame(frame) {
+                let timeline_sample = timeline_start.saturating_add(frame as u64) as i64;
+                track.apply_mix(timeline_sample, &mut left, &mut right);
+                output[frame * 2] = left;
+                output[frame * 2 + 1] = right;
             }
         }
     }
@@ -2647,6 +3130,12 @@ impl Drop for CompiledGraph {
 }
 
 struct CompiledTrack {
+    /// Block-staged chain for tracks hosting sandboxed plug-ins.
+    staged: Option<StagedChain>,
+    /// Timeline lag of the signal entering this track's chain, for route PDC.
+    input_lag: AtomicU32,
+    /// Early taps and output alignment for a track that feeds plug-in bus routes.
+    route_tap: Option<RouteTap>,
     id: TrackId,
     kind: TrackKind,
     clips: Vec<CompiledClip>,
@@ -2692,46 +3181,11 @@ impl CompiledTrack {
         }
         if !self.instrument_processors.is_empty() {
             let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
-            if previous.checked_add(1) != Some(source_sample) {
-                for &processor in &self.instrument_processors {
-                    self.processors[processor].reset_instrument();
-                }
-                self.for_each_controller_chase(source_sample, |kind| {
-                    for &processor in &self.instrument_processors {
-                        self.processors[processor].midi_event(kind);
-                    }
-                });
-                if note_chase_enabled {
-                    for note in &self.midi_notes {
-                        if note.active_at(source_sample) {
-                            for &processor in &self.instrument_processors {
-                                self.processors[processor].note_on(note.key, note.velocity);
-                            }
-                        }
-                    }
-                }
-            }
-            for event in &self.midi_events {
-                if event.event_at(source_sample) {
-                    for &processor in &self.instrument_processors {
-                        self.processors[processor].midi_event(event.kind);
-                    }
-                }
-            }
-            for note in &self.midi_notes {
-                if note.note_off_at(source_sample) {
-                    for &processor in &self.instrument_processors {
-                        self.processors[processor].note_off(note.key);
-                    }
-                }
-            }
-            for note in &self.midi_notes {
-                if note.note_on_at(source_sample) {
-                    for &processor in &self.instrument_processors {
-                        self.processors[processor].note_on(note.key, note.velocity);
-                    }
-                }
-            }
+            self.dispatch_builtin_midi(
+                source_sample,
+                note_chase_enabled,
+                previous.checked_add(1) != Some(source_sample),
+            );
         } else {
             for note in &self.midi_notes {
                 note.render_sample(
@@ -2761,6 +3215,143 @@ impl CompiledTrack {
         }
         *left += track_left;
         *right += track_right;
+    }
+
+    /// Sends timeline MIDI at `source_sample` to built-in instruments.
+    fn dispatch_builtin_midi(
+        &self,
+        source_sample: i64,
+        note_chase_enabled: bool,
+        discontinuous: bool,
+    ) {
+        if discontinuous {
+            for &processor in &self.instrument_processors {
+                self.processors[processor].reset_instrument();
+            }
+            self.for_each_controller_chase(source_sample, |kind| {
+                for &processor in &self.instrument_processors {
+                    self.processors[processor].midi_event(kind);
+                }
+            });
+            if note_chase_enabled {
+                for note in &self.midi_notes {
+                    if note.active_at(source_sample) {
+                        for &processor in &self.instrument_processors {
+                            self.processors[processor].note_on(note.key, note.velocity);
+                        }
+                    }
+                }
+            }
+        }
+        for event in &self.midi_events {
+            if event.event_at(source_sample) {
+                for &processor in &self.instrument_processors {
+                    self.processors[processor].midi_event(event.kind);
+                }
+            }
+        }
+        for note in &self.midi_notes {
+            if note.note_off_at(source_sample) {
+                for &processor in &self.instrument_processors {
+                    self.processors[processor].note_off(note.key);
+                }
+            }
+        }
+        for note in &self.midi_notes {
+            if note.note_on_at(source_sample) {
+                for &processor in &self.instrument_processors {
+                    self.processors[processor].note_on(note.key, note.velocity);
+                }
+            }
+        }
+    }
+
+    /// Renders one source frame of a staged track into its plane.
+    ///
+    /// Sources, MIDI and the built-ins before the first sandbox run per sample,
+    /// exactly like an unstaged track; the rest of the chain runs per block in
+    /// [`CompiledGraph::run_stages`].
+    fn render_staged_source_sample(
+        &self,
+        staged: &StagedChain,
+        timeline_sample: i64,
+        frame_offset: usize,
+        tempo: f64,
+        note_chase_enabled: bool,
+    ) {
+        // Mute and solo silence a track at the mix point, never at its chain
+        // input, so the chain stays tied to the timeline (phase 0086).
+        let mut left = 0.0;
+        let mut right = 0.0;
+        let source_sample = timeline_sample
+            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
+        let discontinuous =
+            if self.instrument_processors.is_empty() && self.external_midi_processors.is_empty() {
+                false
+            } else {
+                let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
+                previous.checked_add(1) != Some(source_sample)
+            };
+        self.queue_external_midi_events_at(
+            source_sample,
+            frame_offset,
+            note_chase_enabled,
+            discontinuous,
+        );
+        for clip in &self.clips {
+            clip.render_sample(source_sample, &mut left, &mut right);
+        }
+        if !self.instrument_processors.is_empty() {
+            self.dispatch_builtin_midi(source_sample, note_chase_enabled, discontinuous);
+        } else if !self.has_external_instrument {
+            for note in &self.midi_notes {
+                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+            }
+        }
+        for lane in self
+            .automation
+            .iter()
+            .filter(|lane| lane.processor < staged.first_foreign)
+        {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(None, &lane.parameter, value, 0);
+            }
+        }
+        self.apply_staged_foreign_automation(staged, timeline_sample, frame_offset);
+        for processor in &self.processors[..staged.first_foreign] {
+            if processor.is_bypassed() {
+                continue;
+            }
+            processor.set_tempo(tempo);
+            processor.process_frame(&mut left, &mut right);
+        }
+        crate::bus_stage::store(&staged.plane_left, frame_offset, left);
+        crate::bus_stage::store(&staged.plane_right, frame_offset, right);
+    }
+
+    /// Queues automation for this frame to the sandboxes of a staged chain.
+    fn apply_staged_foreign_automation(
+        &self,
+        staged: &StagedChain,
+        timeline_sample: i64,
+        frame_offset: usize,
+    ) {
+        for lane in self.automation.iter().filter(|lane| {
+            lane.processor >= staged.first_foreign
+                && matches!(
+                    self.processors[lane.processor].processor,
+                    CompiledProcessorKind::SandboxGain(_)
+                )
+        }) {
+            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
+                self.processors[lane.processor].set_parameter_rt(
+                    None,
+                    &lane.parameter,
+                    value,
+                    frame_offset as u32,
+                );
+            }
+        }
     }
 
     fn process_input_sample_pre_fader(
@@ -2809,29 +3400,6 @@ impl CompiledTrack {
         let _ = chain.set_input_frame(frame_offset, left, right);
     }
 
-    fn set_sandbox_input_sample(
-        &self,
-        timeline_sample: i64,
-        frame_offset: usize,
-        left: f32,
-        right: f32,
-    ) {
-        let Some(chain) = self.sandbox_gain_chain() else {
-            return;
-        };
-        for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                self.processors[lane.processor].set_parameter_rt(
-                    self.hosted_chain.as_ref(),
-                    &lane.parameter,
-                    value,
-                    frame_offset as u32,
-                );
-            }
-        }
-        let _ = chain.set_input_frame(frame_offset, left, right);
-    }
-
     fn render_hosted_input_sample(
         &self,
         timeline_sample: i64,
@@ -2867,62 +3435,6 @@ impl CompiledTrack {
         let _ = chain.set_input_frame(frame_offset, left, right);
     }
 
-    fn has_sandbox_gain(&self) -> bool {
-        self.sandbox_gain_chain().is_some()
-    }
-
-    fn sandbox_gain_chain(&self) -> Option<&SandboxGainChain> {
-        self.processors.iter().find_map(|processor| {
-            if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
-                Some(chain.as_ref())
-            } else {
-                None
-            }
-        })
-    }
-
-    fn render_sandbox_input_sample(
-        &self,
-        timeline_sample: i64,
-        frame_offset: usize,
-        note_chase_enabled: bool,
-    ) {
-        // Mute and solo silence a track at the mix point, never at its chain input:
-        // the effect chain keeps running so the DSP state stays tied to the timeline
-        // position and unmuting resumes with current audio. The built-in and hosted
-        // paths always worked this way; the sandbox path used to return early here,
-        // which made the audible result of the same mute depend on the plug-in
-        // backend and left the child's pipeline holding pre-mute audio (phase 0086,
-        // audit finding 4).
-        let Some(chain) = self.sandbox_gain_chain() else {
-            return;
-        };
-        let mut left = 0.0;
-        let mut right = 0.0;
-        let source_sample = timeline_sample
-            .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
-        for clip in &self.clips {
-            clip.render_sample(source_sample, &mut left, &mut right);
-        }
-        if !self.has_external_instrument {
-            for note in &self.midi_notes {
-                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
-            }
-        }
-        for lane in &self.automation {
-            if let Some(value) = lane.rendered_value(timeline_sample.max(0) as u64) {
-                self.processors[lane.processor].set_parameter_rt(
-                    self.hosted_chain.as_ref(),
-                    &lane.parameter,
-                    value,
-                    frame_offset as u32,
-                );
-            }
-        }
-        let _ = chain.set_input_frame(frame_offset, left, right);
-    }
-
     fn queue_external_midi_events(
         &self,
         source_sample: i64,
@@ -2932,9 +3444,27 @@ impl CompiledTrack {
         if self.external_midi_processors.is_empty() {
             return;
         }
-        let sample_offset = frame_offset as u32;
         let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
-        if previous.checked_add(1) != Some(source_sample) {
+        self.queue_external_midi_events_at(
+            source_sample,
+            frame_offset,
+            note_chase_enabled,
+            previous.checked_add(1) != Some(source_sample),
+        );
+    }
+
+    fn queue_external_midi_events_at(
+        &self,
+        source_sample: i64,
+        frame_offset: usize,
+        note_chase_enabled: bool,
+        discontinuous: bool,
+    ) {
+        if self.external_midi_processors.is_empty() {
+            return;
+        }
+        let sample_offset = frame_offset as u32;
+        if discontinuous {
             for (index, note) in self.midi_notes.iter().enumerate() {
                 if self.midi_notes[..index]
                     .iter()
@@ -3124,9 +3654,12 @@ impl BuiltinProcessorPool {
         &self,
         effect: &float_core::EffectInstance,
         sample_rate: u32,
+        block_frames: usize,
     ) -> Option<Arc<SandboxGainChain>> {
         let entry = self.foreign.get(&effect.id())?;
-        (entry.effect == *effect && entry.sample_rate == sample_rate)
+        (entry.effect == *effect
+            && entry.sample_rate == sample_rate
+            && entry.processor.block_frames() == block_frames)
             .then(|| Arc::clone(&entry.processor))
     }
 
@@ -3243,14 +3776,6 @@ enum CompiledProcessorKind {
         chain_index: usize,
         kind: HostedProcessorKind,
     },
-}
-
-fn process_sandbox_block(chain: &SandboxGainChain, frames: usize, offline: bool) {
-    if offline {
-        let _ = chain.process_block_offline(frames);
-    } else {
-        let _ = chain.process_block_rt(frames);
-    }
 }
 
 fn midi_event_bytes(kind: MidiEventKind) -> [u8; 3] {
@@ -3690,6 +4215,358 @@ fn cubic_ease(t: f64, tension: f64) -> f64 {
         1.0 - inverse * inverse * inverse
     };
     t + (cubic - t) * weight
+}
+
+/// A track chain split into per-sample built-in runs and block-staged sandboxes.
+///
+/// Processors before the first sandbox keep running inside the per-sample source
+/// render, exactly as on an unstaged track. Everything from the first sandbox on
+/// runs once per block in declaration order, so a second foreign instance or a
+/// built-in after a foreign one is processed rather than skipped.
+struct StagedChain {
+    /// Processor index of the first sandboxed plug-in.
+    first_foreign: usize,
+    segments: Vec<StageSegment>,
+    plane_left: Vec<AtomicU32>,
+    plane_right: Vec<AtomicU32>,
+}
+
+enum StageSegment {
+    /// Built-in processors `start..end`, run per sample.
+    BuiltIn { start: usize, end: usize },
+    /// One sandboxed plug-in instance.
+    Foreign(ForeignStage),
+}
+
+/// Pre-allocated bus buffers and latency FIFOs for one sandboxed instance.
+struct ForeignStage {
+    processor: usize,
+    chain: Arc<SandboxGainChain>,
+    /// Active input buses in descriptor order.
+    inputs: Vec<float_plugin_sandbox::SandboxBusBuffer>,
+    /// Active output buses in descriptor order, as returned by the sandbox.
+    outputs: Vec<float_plugin_sandbox::SandboxBusBuffer>,
+    /// Outputs after the fixed-latency FIFO, aligned with the current block.
+    aligned: Vec<float_plugin_sandbox::SandboxBusBuffer>,
+    fifos: Vec<[crate::bus_stage::LatencyFifo; 2]>,
+    /// Main input of the previous call, used as a latency-aligned dry signal
+    /// whenever the sandbox cannot supply that block.
+    previous_left: Vec<AtomicU32>,
+    previous_right: Vec<AtomicU32>,
+    main_input: Option<usize>,
+    main_output: Option<usize>,
+}
+
+/// Sum of non-bypassed processor latencies before processor index `end`.
+fn chain_prefix_latency(track: &CompiledTrack, end: usize) -> u32 {
+    track.processors[..end.min(track.processors.len())]
+        .iter()
+        .filter(|processor| !processor.is_bypassed())
+        .map(CompiledProcessor::latency_samples)
+        .sum()
+}
+
+fn build_staged_chain(
+    processors: &[CompiledProcessor],
+    block_frames: usize,
+) -> Option<StagedChain> {
+    let first_foreign = processors.iter().position(|processor| {
+        matches!(processor.processor, CompiledProcessorKind::SandboxGain(_))
+    })?;
+    let mut segments = Vec::new();
+    let mut builtin_start = None;
+    for (index, processor) in processors.iter().enumerate().skip(first_foreign) {
+        match &processor.processor {
+            CompiledProcessorKind::SandboxGain(chain) => {
+                if let Some(start) = builtin_start.take() {
+                    segments.push(StageSegment::BuiltIn { start, end: index });
+                }
+                segments.push(StageSegment::Foreign(ForeignStage::new(
+                    index,
+                    Arc::clone(chain),
+                    block_frames,
+                )));
+            }
+            // Retained CLAP chains never share a track with sandboxes: a mixed
+            // chain is compiled without its CLAP effects.
+            CompiledProcessorKind::BuiltIn(_) | CompiledProcessorKind::Hosted { .. } => {
+                builtin_start.get_or_insert(index);
+            }
+        }
+    }
+    if let Some(start) = builtin_start {
+        segments.push(StageSegment::BuiltIn {
+            start,
+            end: processors.len(),
+        });
+    }
+    Some(StagedChain {
+        first_foreign,
+        segments,
+        plane_left: crate::bus_stage::atomic_channel(block_frames),
+        plane_right: crate::bus_stage::atomic_channel(block_frames),
+    })
+}
+
+impl ForeignStage {
+    fn new(processor: usize, chain: Arc<SandboxGainChain>, block_frames: usize) -> Self {
+        use float_plugin_sandbox::SandboxBusBuffer;
+        let frames = block_frames.max(chain.block_frames());
+        let delay = chain.block_frames();
+        let active_inputs = chain
+            .input_bus_descriptors()
+            .iter()
+            .filter(|bus| bus.active)
+            .collect::<Vec<_>>();
+        let active_outputs = chain
+            .output_bus_descriptors()
+            .iter()
+            .filter(|bus| bus.active)
+            .collect::<Vec<_>>();
+        let buffers = |buses: &[&float_plugin_sandbox::SandboxBusDescriptor]| {
+            buses
+                .iter()
+                .map(|bus| SandboxBusBuffer::new(bus.index, bus.channels, frames))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            processor,
+            inputs: buffers(&active_inputs),
+            outputs: buffers(&active_outputs),
+            aligned: buffers(&active_outputs),
+            fifos: active_outputs
+                .iter()
+                .map(|_| {
+                    [
+                        crate::bus_stage::LatencyFifo::new(delay),
+                        crate::bus_stage::LatencyFifo::new(delay),
+                    ]
+                })
+                .collect(),
+            previous_left: crate::bus_stage::atomic_channel(frames),
+            previous_right: crate::bus_stage::atomic_channel(frames),
+            main_input: active_inputs
+                .iter()
+                .position(|bus| bus.role == SandboxBusRole::Main),
+            main_output: active_outputs
+                .iter()
+                .position(|bus| bus.role == SandboxBusRole::Main),
+            chain,
+        }
+    }
+}
+
+/// Undelayed frames of a route source track and the delays that align its output.
+struct RouteTap {
+    pre_fader: Vec<AtomicStereoSample>,
+    post_fader: Vec<AtomicStereoSample>,
+    pre_delay: crate::bus_stage::RouteDelay,
+    post_delay: crate::bus_stage::RouteDelay,
+}
+
+impl RouteTap {
+    fn new() -> Self {
+        let frames = || {
+            (0..MAX_HOSTED_BLOCK_FRAMES)
+                .map(|_| AtomicStereoSample::default())
+                .collect()
+        };
+        let max = crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES;
+        Self {
+            pre_fader: frames(),
+            post_fader: frames(),
+            pre_delay: crate::bus_stage::RouteDelay::new(max),
+            post_delay: crate::bus_stage::RouteDelay::new(max),
+        }
+    }
+}
+
+/// Where a plug-in bus route reads its signal.
+#[derive(Clone, Copy)]
+enum RouteSource {
+    /// The source track's pre- or post-fader output.
+    TrackOutput { pre_fader: bool },
+    /// One aligned output bus of a staged sandbox.
+    Stage {
+        segment: usize,
+        output: usize,
+        processor: usize,
+    },
+}
+
+/// Where a plug-in bus route delivers its signal.
+#[derive(Clone, Copy)]
+enum RouteDestination {
+    /// The destination bus track's own input.
+    TrackInput,
+    /// One input bus of a staged sandbox.
+    Stage {
+        segment: usize,
+        input: usize,
+        processor: usize,
+    },
+}
+
+/// A send with at least one plug-in bus endpoint, resolved to buffer positions.
+struct CompiledPortRoute {
+    source_track: usize,
+    source: RouteSource,
+    destination_track: usize,
+    destination: RouteDestination,
+    gain: f32,
+    enabled: bool,
+    channel_mode: PluginBusChannelMode,
+    delay: crate::bus_stage::RouteDelay,
+    /// Set when the destination precedes the source in time and cannot be aligned.
+    uncompensated: AtomicBool,
+    /// Instance named by the warning emitted for this route.
+    warning_instance: InstanceId,
+}
+
+/// Resolves sends with plug-in bus endpoints against the compiled stages.
+///
+/// A route whose instance was not instantiated, is not a sandboxed plug-in, or
+/// names an inactive or absent bus is dropped with `plugin_bus_route_unavailable`
+/// instead of failing the graph, so a degraded project keeps playing.
+fn compile_port_routes(
+    project: &Project,
+    tracks: &[CompiledTrack],
+    warnings: &mut Vec<GraphCompileWarning>,
+) -> Vec<CompiledPortRoute> {
+    let mut routes = Vec::new();
+    for send in project
+        .mixer()
+        .sends()
+        .iter()
+        .filter(|send| send.source_output.is_some() || send.destination_input.is_some())
+    {
+        let warning_instance = send
+            .source_output
+            .as_ref()
+            .or(send.destination_input.as_ref())
+            .map(|port| port.instance)
+            .expect("filtered to routes with a plug-in endpoint");
+        let (Some(source_track), Some(destination_track)) = (
+            tracks.iter().position(|track| track.id == send.source),
+            tracks.iter().position(|track| track.id == send.destination),
+        ) else {
+            continue;
+        };
+        let routable_source = matches!(
+            tracks[source_track].kind,
+            TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+        );
+        let routable_destination = match send.destination_input {
+            Some(_) => matches!(
+                tracks[destination_track].kind,
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+            ),
+            None => tracks[destination_track].kind == TrackKind::Bus,
+        };
+        let source = match &send.source_output {
+            None => Some((
+                RouteSource::TrackOutput {
+                    pre_fader: send.pre_fader,
+                },
+                2,
+            )),
+            Some(port) => find_stage_bus(&tracks[source_track], port, false).map(
+                |(segment, output, processor, channels)| {
+                    (
+                        RouteSource::Stage {
+                            segment,
+                            output,
+                            processor,
+                        },
+                        channels,
+                    )
+                },
+            ),
+        };
+        let destination = match &send.destination_input {
+            None => Some((RouteDestination::TrackInput, 2)),
+            Some(port) => find_stage_bus(&tracks[destination_track], port, true).map(
+                |(segment, input, processor, channels)| {
+                    (
+                        RouteDestination::Stage {
+                            segment,
+                            input,
+                            processor,
+                        },
+                        channels,
+                    )
+                },
+            ),
+        };
+        let (
+            true,
+            true,
+            Some((source, source_channels)),
+            Some((destination, destination_channels)),
+        ) = (routable_source, routable_destination, source, destination)
+        else {
+            warnings.push(GraphCompileWarning {
+                code: "plugin_bus_route_unavailable",
+                instance_id: warning_instance,
+            });
+            continue;
+        };
+        let Ok(channel_mode) = channel_mode_for(source_channels, destination_channels) else {
+            warnings.push(GraphCompileWarning {
+                code: "plugin_bus_route_unavailable",
+                instance_id: warning_instance,
+            });
+            continue;
+        };
+        routes.push(CompiledPortRoute {
+            source_track,
+            source,
+            destination_track,
+            destination,
+            gain: db_to_gain(send.gain.get()),
+            enabled: send.enabled,
+            channel_mode,
+            delay: crate::bus_stage::RouteDelay::new(
+                crate::bus_stage::RouteDelay::MAX_DELAY_FRAMES,
+            ),
+            uncompensated: AtomicBool::new(false),
+            warning_instance,
+        });
+    }
+    routes
+}
+
+/// Finds `(segment, bus position, processor, channels)` for an active stage bus.
+fn find_stage_bus(
+    track: &CompiledTrack,
+    port: &PluginBusPort,
+    input: bool,
+) -> Option<(usize, usize, usize, u32)> {
+    let staged = track.staged.as_ref()?;
+    staged
+        .segments
+        .iter()
+        .enumerate()
+        .find_map(|(segment, stage)| {
+            let StageSegment::Foreign(stage) = stage else {
+                return None;
+            };
+            if track.processors[stage.processor].instance_id != port.instance {
+                return None;
+            }
+            let buses = if input { &stage.inputs } else { &stage.aligned };
+            buses
+                .iter()
+                .position(|bus| bus.index() == port.bus)
+                .map(|position| {
+                    (
+                        segment,
+                        position,
+                        stage.processor,
+                        buses[position].channels(),
+                    )
+                })
+        })
 }
 
 struct CompiledSend {

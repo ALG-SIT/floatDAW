@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod bus_stage;
 mod capture;
 mod event;
 mod graph;
