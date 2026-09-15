@@ -20,7 +20,9 @@ use float_plugin_sandbox::{PluginHealth, SandboxBusRole, SandboxGainChain, Sandb
 use thiserror::Error;
 
 use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
-use crate::{GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot};
+use crate::{
+    GainReductionSnapshot, InstanceMeterSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot,
+};
 
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_PLUGIN_BUS_BUFFER_FRAMES: usize = 4_096;
@@ -886,6 +888,8 @@ impl GraphCompiler {
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(chain),
+                        meter: None,
+                        previewed: AtomicBool::new(false),
                     });
                     continue;
                 }
@@ -933,6 +937,8 @@ impl GraphCompiler {
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: std::sync::atomic::AtomicU32::new(0),
                         processor: CompiledProcessorKind::Hosted { chain_index, kind },
+                        meter: None,
+                        previewed: AtomicBool::new(false),
                     });
                     continue;
                 }
@@ -994,6 +1000,8 @@ impl GraphCompiler {
                                 block_frames,
                             )),
                             processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
+                            meter: None,
+                            previewed: AtomicBool::new(false),
                         };
                         let mut valid = true;
                         for (parameter, value) in effect.params() {
@@ -1059,6 +1067,8 @@ impl GraphCompiler {
                             effect.latency_samples().saturating_add(block_frames as u32),
                         ),
                         processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
+                        meter: None,
+                        previewed: AtomicBool::new(false),
                     };
                     let mut valid = true;
                     for (parameter, value) in effect.params() {
@@ -1107,6 +1117,8 @@ impl GraphCompiler {
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
                         processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
+                        meter: None,
+                        previewed: AtomicBool::new(false),
                     };
                     let mut valid = true;
                     for (parameter, value) in effect.params() {
@@ -1179,6 +1191,11 @@ impl GraphCompiler {
                             bypassed: AtomicBool::new(!effect.enabled()),
                             latency_samples: std::sync::atomic::AtomicU32::new(latency_samples),
                             processor: CompiledProcessorKind::BuiltIn(processor),
+                            meter: Some(Arc::new(crate::metering::InstanceMeterTap::new(
+                                project.meta().sample_rate(),
+                                effect.plugin_id().id == "float.eq",
+                            ))),
+                            previewed: AtomicBool::new(false),
                         });
                     }
                     Err(float_plugin::PluginError::InvalidState) => {
@@ -1791,7 +1808,9 @@ impl CompiledGraph {
         let mut entries = HashMap::new();
         for track in &self.tracks {
             for processor in &track.processors {
-                if let CompiledProcessorKind::BuiltIn(builtin) = &processor.processor {
+                if let CompiledProcessorKind::BuiltIn(builtin) = &processor.processor
+                    && !processor.previewed.load(Ordering::Acquire)
+                {
                     entries.insert(
                         processor.instance_id,
                         PooledProcessor {
@@ -2339,21 +2358,78 @@ impl CompiledGraph {
         let mut meters = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
-                let Some(gain) = processor.take_gain_reduction() else {
+                let Some(gain) =
+                    processor.take_gain_reduction(crate::metering::GainReductionReader::Mixer)
+                else {
                     continue;
-                };
-                let gain_reduction_db = if gain <= 0.0 {
-                    120.0
-                } else {
-                    (-20.0 * gain.log10()).clamp(0.0, 120.0)
                 };
                 meters.push(GainReductionSnapshot {
                     instance_id: processor.instance_id,
-                    gain_reduction_db,
+                    gain_reduction_db: crate::metering::gain_to_reduction_db(gain),
                 });
             }
         }
         meters
+    }
+
+    /// Reads one built-in instance's editor meters without disturbing mixer readers.
+    ///
+    /// Returns `None` when the instance is absent from this graph or is not a
+    /// built-in processor with a meter tap.
+    pub fn instance_meters(&self, instance: InstanceId) -> Option<InstanceMeterSnapshot> {
+        let processor = self
+            .tracks
+            .iter()
+            .flat_map(|track| track.processors.iter())
+            .find(|processor| processor.instance_id == instance)?;
+        let meter = processor.meter.as_ref()?;
+        let gain_reduction_db = processor
+            .take_gain_reduction(crate::metering::GainReductionReader::Editor)
+            .map(crate::metering::gain_to_reduction_db);
+        Some(meter.snapshot(instance, gain_reduction_db))
+    }
+
+    /// Writes an uncommitted built-in parameter value for audition during an editor gesture.
+    ///
+    /// Refuses (returns false) when the instance is not a built-in processor in this
+    /// graph, the value is rejected by the processor, the parameter changes latency
+    /// (which would need PDC re-resolution per gesture step), or an automation lane
+    /// drives the parameter. A previewed processor is never adopted by the next
+    /// compile, so an abandoned preview cannot outlive a graph rebuild.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+        value: f64,
+    ) -> bool {
+        for track in &self.tracks {
+            let Some(index) = track
+                .processors
+                .iter()
+                .position(|candidate| candidate.instance_id == instance)
+            else {
+                continue;
+            };
+            let processor = &track.processors[index];
+            if !matches!(processor.processor, CompiledProcessorKind::BuiltIn(_))
+                || processor.parameter_affects_latency(parameter)
+                || track
+                    .automation
+                    .iter()
+                    .any(|lane| lane.processor == index && lane.parameter == parameter)
+            {
+                return false;
+            }
+            processor.previewed.store(true, Ordering::Release);
+            if !processor.set_parameter_rt(None, parameter, value, 0) {
+                return false;
+            }
+            if processor.parameter_requires_output_transition(parameter) {
+                self.parameter_revision.fetch_add(1, Ordering::AcqRel);
+            }
+            return true;
+        }
+        false
     }
 
     pub(crate) fn capture_master_output(&self, output: &[f32]) {
@@ -3694,6 +3770,11 @@ impl BuiltinProcessorPool {
         .then(|| Arc::clone(&entry.processor))
     }
 
+    /// Returns whether a built-in processor for `instance` is offered for adoption.
+    pub fn offers_builtin(&self, instance: InstanceId) -> bool {
+        self.entries.contains_key(&instance)
+    }
+
     /// Returns true when nothing can be adopted from this pool.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.foreign.is_empty()
@@ -3712,6 +3793,11 @@ struct CompiledProcessor {
     /// every toggle (phase 0086).
     bypassed: AtomicBool,
     processor: CompiledProcessorKind,
+    /// Editor metering captured around built-in processing; `None` for hosted processors.
+    meter: Option<Arc<crate::metering::InstanceMeterTap>>,
+    /// Set when an editor preview wrote a value the committed project does not hold,
+    /// so the next compile rebuilds this processor instead of adopting it.
+    previewed: AtomicBool,
 }
 
 fn for_each_controller_chase(
@@ -4060,17 +4146,35 @@ impl CompiledProcessor {
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
         match &self.processor {
-            CompiledProcessorKind::BuiltIn(processor) => processor.process_frame(left, right),
+            CompiledProcessorKind::BuiltIn(processor) => {
+                if let Some(meter) = &self.meter {
+                    meter.capture_input(*left, *right);
+                    processor.process_frame(left, right);
+                    meter.capture_output(*left, *right);
+                } else {
+                    processor.process_frame(left, right);
+                }
+            }
             CompiledProcessorKind::SandboxGain(_) => {}
             CompiledProcessorKind::Hosted { .. } => {}
         }
     }
 
-    fn take_gain_reduction(&self) -> Option<f32> {
-        match &self.processor {
-            CompiledProcessorKind::BuiltIn(processor) => processor.take_gain_reduction(),
-            CompiledProcessorKind::SandboxGain(_) | CompiledProcessorKind::Hosted { .. } => None,
-        }
+    /// Drains the processor into every reader's hold, then takes `reader`'s share.
+    fn take_gain_reduction(&self, reader: crate::metering::GainReductionReader) -> Option<f32> {
+        let gain = match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => processor.take_gain_reduction()?,
+            CompiledProcessorKind::SandboxGain(_) | CompiledProcessorKind::Hosted { .. } => {
+                return None;
+            }
+        };
+        Some(match &self.meter {
+            Some(meter) => {
+                meter.fold_gain_reduction(gain);
+                meter.take_gain_reduction(reader)
+            }
+            None => gain,
+        })
     }
 }
 

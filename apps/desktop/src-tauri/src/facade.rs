@@ -2654,7 +2654,106 @@ pub struct PluginEditorState {
     pub parameters: Vec<PluginEditorParameter>,
 }
 
+/// Highest analyzer frequency sent to an editor; bins above it are not drawable.
+const EDITOR_SPECTRUM_MAX_HZ: f32 = 20_000.0;
+
+/// Live metering for one detached built-in device editor.
+///
+/// Every level is optional: hosted processors, instances missing from the live
+/// graph and non-dynamics devices simply omit what they cannot measure.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PluginEditorMeters {
+    /// Stable instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Frames processed so far; an unchanged value means the display is idle.
+    pub processed_frames: u64,
+    /// Strongest input sample since the previous editor read, in dBFS.
+    pub input_peak_db: Option<f32>,
+    /// Strongest output sample since the previous editor read, in dBFS.
+    pub output_peak_db: Option<f32>,
+    /// Positive gain reduction in dB for compressor, limiter and gate devices.
+    pub gain_reduction_db: Option<f32>,
+    /// Pre/post analyzer data for spectral devices.
+    pub spectrum: Option<PluginEditorSpectrum>,
+}
+
+/// Compact pre/post spectrum, rounded to 0.1 dB and truncated at 20 kHz.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PluginEditorSpectrum {
+    /// Frequency spacing between adjacent bins, starting at DC.
+    pub bin_hz: f32,
+    /// Input magnitudes in dBFS.
+    pub input_db: Vec<f32>,
+    /// Output magnitudes in dBFS.
+    pub output_db: Vec<f32>,
+}
+
+fn compact_spectrum(spectrum: &float_engine::MasterSpectrumSnapshot) -> Vec<f32> {
+    let bins = ((EDITOR_SPECTRUM_MAX_HZ / spectrum.bin_hz.max(f32::EPSILON)).ceil() as usize + 1)
+        .min(spectrum.magnitudes_db.len());
+    spectrum.magnitudes_db[..bins]
+        .iter()
+        .map(|db| (db * 10.0).round() / 10.0)
+        .collect()
+}
+
 impl DesktopFacade {
+    /// Reads live meters for one instance without disturbing mixer gain-reduction meters.
+    pub fn plugin_editor_meters(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<PluginEditorMeters, String> {
+        // Resolve the instance first so a removed editor target reports "not found".
+        self.plugin_editor_state(instance)?;
+        let snapshot = self
+            .service
+            .query_instance_meters(instance)
+            .map_err(|e| e.to_string())?;
+        let Some(snapshot) = snapshot else {
+            return Ok(PluginEditorMeters {
+                instance_id: instance,
+                processed_frames: 0,
+                input_peak_db: None,
+                output_peak_db: None,
+                gain_reduction_db: None,
+                spectrum: None,
+            });
+        };
+        let spectrum = snapshot
+            .input_spectrum
+            .as_ref()
+            .zip(snapshot.output_spectrum.as_ref())
+            .map(|(input, output)| PluginEditorSpectrum {
+                bin_hz: output.bin_hz,
+                input_db: compact_spectrum(input),
+                output_db: compact_spectrum(output),
+            });
+        Ok(PluginEditorMeters {
+            instance_id: instance,
+            processed_frames: snapshot.processed_frames,
+            input_peak_db: Some(snapshot.input_peak_db),
+            output_peak_db: Some(snapshot.output_peak_db),
+            gain_reduction_db: snapshot.gain_reduction_db,
+            spectrum,
+        })
+    }
+
+    /// Auditions a built-in parameter mid-gesture without touching project state.
+    ///
+    /// Returns `Ok(false)` when the engine refuses the preview (hosted processor,
+    /// latency-changing or automated parameter, out-of-range value); the gesture's
+    /// final commit still goes through `set_plugin_editor_parameters`.
+    pub fn preview_plugin_editor_parameter(
+        &self,
+        instance: float_core::InstanceId,
+        param_id: String,
+        value: f64,
+    ) -> Result<bool, String> {
+        self.service
+            .preview_effect_parameter(instance, param_id, value)
+            .map_err(|e| e.to_string())
+    }
+
     /// Returns the live native editor handle, if this is an available foreign processor.
     pub fn native_plugin_editor(
         &self,

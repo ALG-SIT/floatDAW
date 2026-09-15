@@ -131,26 +131,73 @@ struct EnergySlot {
 struct MeterAnalyzer {
     energy_read_sequence: u64,
     energies_100ms: VecDeque<f64>,
-    fft: std::sync::Arc<dyn RealToComplex<f32>>,
-    fft_input: Vec<f32>,
-    fft_output: Vec<realfft::num_complex::Complex32>,
-    fft_scratch: Vec<realfft::num_complex::Complex32>,
+    spectrum: SpectrumFft,
 }
 
 impl MeterAnalyzer {
     fn new() -> Self {
-        let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(MASTER_SPECTRUM_FFT_SIZE);
-        let fft_input = fft.make_input_vec();
-        let fft_output = fft.make_output_vec();
-        let fft_scratch = fft.make_scratch_vec();
         Self {
             energy_read_sequence: 0,
             energies_100ms: VecDeque::with_capacity(30),
+            spectrum: SpectrumFft::new(),
+        }
+    }
+}
+
+/// Service-side FFT plan and buffers for one fixed-size spectrum.
+struct SpectrumFft {
+    fft: std::sync::Arc<dyn RealToComplex<f32>>,
+    input: Vec<f32>,
+    output: Vec<realfft::num_complex::Complex32>,
+    scratch: Vec<realfft::num_complex::Complex32>,
+}
+
+impl SpectrumFft {
+    fn new() -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(MASTER_SPECTRUM_FFT_SIZE);
+        Self {
+            input: fft.make_input_vec(),
+            output: fft.make_output_vec(),
+            scratch: fft.make_scratch_vec(),
             fft,
-            fft_input,
-            fft_output,
-            fft_scratch,
+        }
+    }
+
+    /// Hann-windows the newest mono-summed frames and returns dBFS bin magnitudes.
+    fn analyze(&mut self, samples: &[(f32, f32)], sample_rate: u32) -> MasterSpectrumSnapshot {
+        let sample_offset = MASTER_SPECTRUM_FFT_SIZE.saturating_sub(samples.len());
+        self.input.fill(0.0);
+        let denominator = (MASTER_SPECTRUM_FFT_SIZE - 1) as f32;
+        for (index, &(left, right)) in samples.iter().enumerate() {
+            let window_index = sample_offset + index;
+            let window =
+                0.5 - 0.5 * (2.0 * std::f32::consts::PI * window_index as f32 / denominator).cos();
+            self.input[window_index] = (left + right) * 0.5 * window;
+        }
+        self.fft
+            .process_with_scratch(&mut self.input, &mut self.output, &mut self.scratch)
+            .expect("pre-sized spectrum FFT buffers must remain valid");
+        let coherent_sum = (MASTER_SPECTRUM_FFT_SIZE as f32 - 1.0) * 0.5;
+        let last_bin = self.output.len() - 1;
+        let magnitudes_db = self
+            .output
+            .iter()
+            .enumerate()
+            .map(|(bin, value)| {
+                let scale = if bin == 0 || bin == last_bin {
+                    1.0
+                } else {
+                    2.0
+                };
+                amplitude_to_db(f64::from(scale * value.norm() / coherent_sum)) as f32
+            })
+            .collect();
+        MasterSpectrumSnapshot {
+            sample_rate,
+            fft_size: MASTER_SPECTRUM_FFT_SIZE,
+            bin_hz: sample_rate as f32 / MASTER_SPECTRUM_FFT_SIZE as f32,
+            magnitudes_db,
         }
     }
 }
@@ -272,45 +319,7 @@ impl MasterMeter {
             .analyzer
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let sample_offset = MASTER_SPECTRUM_FFT_SIZE.saturating_sub(samples.len());
-        analyzer.fft_input.fill(0.0);
-        let denominator = (MASTER_SPECTRUM_FFT_SIZE - 1) as f32;
-        for (index, &(left, right)) in samples.iter().enumerate() {
-            let window_index = sample_offset + index;
-            let window =
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * window_index as f32 / denominator).cos();
-            analyzer.fft_input[window_index] = (left + right) * 0.5 * window;
-        }
-        let MeterAnalyzer {
-            fft,
-            fft_input,
-            fft_output,
-            fft_scratch,
-            ..
-        } = &mut *analyzer;
-        fft.process_with_scratch(fft_input, fft_output, fft_scratch)
-            .expect("pre-sized master FFT buffers must remain valid");
-        let coherent_sum = (MASTER_SPECTRUM_FFT_SIZE as f32 - 1.0) * 0.5;
-        let last_bin = analyzer.fft_output.len() - 1;
-        let magnitudes_db = analyzer
-            .fft_output
-            .iter()
-            .enumerate()
-            .map(|(bin, value)| {
-                let scale = if bin == 0 || bin == last_bin {
-                    1.0
-                } else {
-                    2.0
-                };
-                amplitude_to_db(f64::from(scale * value.norm() / coherent_sum)) as f32
-            })
-            .collect();
-        MasterSpectrumSnapshot {
-            sample_rate: self.sample_rate,
-            fft_size: MASTER_SPECTRUM_FFT_SIZE,
-            bin_hz: self.sample_rate as f32 / MASTER_SPECTRUM_FFT_SIZE as f32,
-            magnitudes_db,
-        }
+        analyzer.spectrum.analyze(&samples, self.sample_rate)
     }
 
     fn refresh_energies(&self, analyzer: &mut MeterAnalyzer) {
@@ -427,25 +436,225 @@ impl MasterMeter {
     }
 
     fn latest_samples(&self) -> Vec<(f32, f32)> {
-        for _ in 0..3 {
-            let end = self.sample_write_sequence.load(Ordering::Acquire);
-            let count = usize::try_from(end.min(self.sample_ring.len() as u64)).unwrap_or(0);
-            let start = end.saturating_sub(count as u64);
-            let mut samples = Vec::with_capacity(count);
-            for sequence in start..end {
-                let packed = self.sample_ring[sequence as usize % self.sample_ring.len()]
-                    .load(Ordering::Acquire);
-                samples.push((
-                    f32::from_bits(packed as u32),
-                    f32::from_bits((packed >> 32) as u32),
-                ));
-            }
-            if self.sample_write_sequence.load(Ordering::Acquire) == end {
-                return samples;
+        read_sample_ring(&self.sample_ring, &self.sample_write_sequence)
+    }
+}
+
+/// Live levels, gain reduction and spectra for one built-in effect instance.
+///
+/// Read by detached device editors. `processed_frames` stops advancing while the
+/// instance is bypassed or the transport is idle, so a reader can tell a frozen
+/// display from a live one without the engine keeping per-reader state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InstanceMeterSnapshot {
+    /// Stable effect instance identifier.
+    pub instance_id: InstanceId,
+    /// Frames this instance processed in the live graph; wraps on overflow.
+    pub processed_frames: u64,
+    /// Strongest input sample since the previous editor read, in dBFS.
+    pub input_peak_db: f32,
+    /// Strongest output sample since the previous editor read, in dBFS.
+    pub output_peak_db: f32,
+    /// Positive gain reduction for dynamics processors; `None` for other devices.
+    pub gain_reduction_db: Option<f32>,
+    /// Spectrum entering the processor, captured only for spectral devices.
+    pub input_spectrum: Option<MasterSpectrumSnapshot>,
+    /// Spectrum leaving the processor, captured only for spectral devices.
+    pub output_spectrum: Option<MasterSpectrumSnapshot>,
+}
+
+/// Service-side reader of the gain-reduction peaks drained from a processor.
+///
+/// A processor only keeps one "strongest reduction since the last take" value.
+/// Mixer meters and a detached editor poll independently, so each reader owns a
+/// hold here and neither steals the other's peaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GainReductionReader {
+    Mixer = 0,
+    Editor = 1,
+}
+
+/// Preallocated per-instance capture written by the RT thread around `process_frame`.
+///
+/// RT writes are fixed-size atomic stores only. FFT buffers are planned lazily on
+/// the Service thread the first time a spectrum is requested.
+pub(crate) struct InstanceMeterTap {
+    sample_rate: u32,
+    processed_frames: AtomicU64,
+    input_peak_bits: AtomicU32,
+    output_peak_bits: AtomicU32,
+    gain_reduction_holds: [AtomicU32; 2],
+    spectrum_rings: Option<[Box<[AtomicU64]>; 2]>,
+    analyzer: Mutex<Option<SpectrumFft>>,
+}
+
+impl InstanceMeterTap {
+    /// Allocates a tap; `spectral` additionally retains input and output sample rings.
+    pub(crate) fn new(sample_rate: u32, spectral: bool) -> Self {
+        let ring = || -> Box<[AtomicU64]> {
+            (0..MASTER_SPECTRUM_FFT_SIZE)
+                .map(|_| AtomicU64::new(0))
+                .collect()
+        };
+        Self {
+            sample_rate: sample_rate.max(1),
+            processed_frames: AtomicU64::new(0),
+            input_peak_bits: AtomicU32::new(0),
+            output_peak_bits: AtomicU32::new(0),
+            gain_reduction_holds: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
+            spectrum_rings: spectral.then(|| [ring(), ring()]),
+            analyzer: Mutex::new(None),
+        }
+    }
+
+    /// Records one frame before the processor runs. RT-safe.
+    pub(crate) fn capture_input(&self, left: f32, right: f32) {
+        atomic_max_f32(&self.input_peak_bits, finite_peak(left, right));
+        if let Some([input, _]) = &self.spectrum_rings {
+            let sequence = self.processed_frames.load(Ordering::Relaxed);
+            input[sequence as usize & (input.len() - 1)]
+                .store(pack(left, right), Ordering::Relaxed);
+        }
+    }
+
+    /// Records the processed frame and publishes it. RT-safe.
+    pub(crate) fn capture_output(&self, left: f32, right: f32) {
+        atomic_max_f32(&self.output_peak_bits, finite_peak(left, right));
+        let sequence = self.processed_frames.load(Ordering::Relaxed);
+        if let Some([_, output]) = &self.spectrum_rings {
+            output[sequence as usize & (output.len() - 1)]
+                .store(pack(left, right), Ordering::Relaxed);
+        }
+        self.processed_frames
+            .store(sequence.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Folds a linear gain drained from the processor into every reader's hold.
+    pub(crate) fn fold_gain_reduction(&self, gain: f32) {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for hold in &self.gain_reduction_holds {
+            let mut current = hold.load(Ordering::Relaxed);
+            while gain < f32::from_bits(current) {
+                match hold.compare_exchange_weak(
+                    current,
+                    gain.to_bits(),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => current = actual,
+                }
             }
         }
-        Vec::new()
     }
+
+    /// Takes one reader's strongest linear gain since that reader's previous take.
+    pub(crate) fn take_gain_reduction(&self, reader: GainReductionReader) -> f32 {
+        f32::from_bits(
+            self.gain_reduction_holds[reader as usize].swap(1.0_f32.to_bits(), Ordering::AcqRel),
+        )
+    }
+
+    /// Builds an editor snapshot, draining the editor's peak holds.
+    pub(crate) fn snapshot(
+        &self,
+        instance_id: InstanceId,
+        gain_reduction_db: Option<f32>,
+    ) -> InstanceMeterSnapshot {
+        let (input_spectrum, output_spectrum) = match &self.spectrum_rings {
+            Some([input, output]) => {
+                let (input_samples, output_samples) = self.latest_ring_pair(input, output);
+                let mut analyzer = self
+                    .analyzer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let analyzer = analyzer.get_or_insert_with(SpectrumFft::new);
+                (
+                    Some(analyzer.analyze(&input_samples, self.sample_rate)),
+                    Some(analyzer.analyze(&output_samples, self.sample_rate)),
+                )
+            }
+            None => (None, None),
+        };
+        InstanceMeterSnapshot {
+            instance_id,
+            processed_frames: self.processed_frames.load(Ordering::Acquire),
+            input_peak_db: amplitude_to_db(f64::from(f32::from_bits(
+                self.input_peak_bits.swap(0, Ordering::AcqRel),
+            ))) as f32,
+            output_peak_db: amplitude_to_db(f64::from(f32::from_bits(
+                self.output_peak_bits.swap(0, Ordering::AcqRel),
+            ))) as f32,
+            gain_reduction_db,
+            input_spectrum,
+            output_spectrum,
+        }
+    }
+
+    fn latest_ring_pair(
+        &self,
+        input: &[AtomicU64],
+        output: &[AtomicU64],
+    ) -> (Vec<StereoFrame>, Vec<StereoFrame>) {
+        for _ in 0..3 {
+            let end = self.processed_frames.load(Ordering::Acquire);
+            let input_samples = read_ring_until(input, end);
+            let output_samples = read_ring_until(output, end);
+            if self.processed_frames.load(Ordering::Acquire) == end {
+                return (input_samples, output_samples);
+            }
+        }
+        (Vec::new(), Vec::new())
+    }
+}
+
+type StereoFrame = (f32, f32);
+
+/// Converts a linear gain drained from a processor into positive reduction decibels.
+pub(crate) fn gain_to_reduction_db(gain: f32) -> f32 {
+    if gain <= 0.0 {
+        120.0
+    } else {
+        (-20.0 * gain.log10()).clamp(0.0, 120.0)
+    }
+}
+
+fn finite_peak(left: f32, right: f32) -> f32 {
+    let peak = left.abs().max(right.abs());
+    if peak.is_finite() { peak } else { 0.0 }
+}
+
+fn pack(left: f32, right: f32) -> u64 {
+    u64::from(left.to_bits()) | (u64::from(right.to_bits()) << 32)
+}
+
+fn read_ring_until(ring: &[AtomicU64], end: u64) -> Vec<(f32, f32)> {
+    let count = usize::try_from(end.min(ring.len() as u64)).unwrap_or(0);
+    let start = end.saturating_sub(count as u64);
+    (start..end)
+        .map(|sequence| {
+            let packed = ring[sequence as usize % ring.len()].load(Ordering::Acquire);
+            (
+                f32::from_bits(packed as u32),
+                f32::from_bits((packed >> 32) as u32),
+            )
+        })
+        .collect()
+}
+
+fn read_sample_ring(ring: &[AtomicU64], write_sequence: &AtomicU64) -> Vec<(f32, f32)> {
+    for _ in 0..3 {
+        let end = write_sequence.load(Ordering::Acquire);
+        let samples = read_ring_until(ring, end);
+        if write_sequence.load(Ordering::Acquire) == end {
+            return samples;
+        }
+    }
+    Vec::new()
 }
 
 fn window_loudness(energies: &[f64], blocks: usize) -> f64 {
@@ -585,5 +794,76 @@ mod tests {
         }
         let expected = energy_to_lufs(energy);
         assert!((meter.integrated_loudness() - expected).abs() < 0.001);
+    }
+
+    fn sine_frames(frequency: f32, amplitude: f32, frames: usize) -> Vec<(f32, f32)> {
+        (0..frames)
+            .map(|frame| {
+                let value = amplitude
+                    * (2.0 * std::f32::consts::PI * frequency * frame as f32 / 48_000.0).sin();
+                (value, value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn instance_tap_reports_input_and_output_spectra_independently() {
+        let tap = InstanceMeterTap::new(48_000, true);
+        for (left, right) in sine_frames(1_000.0, 0.5, MASTER_SPECTRUM_FFT_SIZE) {
+            tap.capture_input(left, right);
+            tap.capture_output(left * 0.25, right * 0.25);
+        }
+        let snapshot = tap.snapshot(InstanceId::from_uuid(uuid::Uuid::from_u128(1)), None);
+        let peak_bin = |spectrum: &MasterSpectrumSnapshot| {
+            let (bin, db) = spectrum
+                .magnitudes_db
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .expect("spectrum has bins");
+            (bin as f32 * spectrum.bin_hz, *db)
+        };
+        let (input_hz, input_db) = peak_bin(snapshot.input_spectrum.as_ref().expect("spectral"));
+        let (output_hz, output_db) = peak_bin(snapshot.output_spectrum.as_ref().expect("spectral"));
+        assert!((input_hz - 1_000.0).abs() < 50.0, "{input_hz}");
+        assert!((output_hz - 1_000.0).abs() < 50.0, "{output_hz}");
+        // 0.25 linear is about -12 dB.
+        assert!(
+            (input_db - output_db - 12.0).abs() < 1.0,
+            "{input_db} {output_db}"
+        );
+        assert!((snapshot.input_peak_db - -6.0).abs() < 0.2);
+        assert!((snapshot.output_peak_db - -18.0).abs() < 0.2);
+        assert_eq!(snapshot.processed_frames, MASTER_SPECTRUM_FFT_SIZE as u64);
+    }
+
+    #[test]
+    fn instance_tap_peaks_drain_and_non_spectral_taps_skip_fft() {
+        let tap = InstanceMeterTap::new(48_000, false);
+        tap.capture_input(0.5, -1.0);
+        tap.capture_output(f32::NAN, 0.25);
+        let first = tap.snapshot(InstanceId::from_uuid(uuid::Uuid::from_u128(1)), Some(3.0));
+        assert!(first.input_peak_db.abs() < 0.01);
+        assert!((first.output_peak_db - -12.04).abs() < 0.05);
+        assert!(first.input_spectrum.is_none() && first.output_spectrum.is_none());
+        assert_eq!(first.gain_reduction_db, Some(3.0));
+        let second = tap.snapshot(InstanceId::from_uuid(uuid::Uuid::from_u128(1)), None);
+        assert_eq!(second.input_peak_db, LUFS_FLOOR as f32);
+        assert_eq!(second.processed_frames, 1);
+    }
+
+    #[test]
+    fn gain_reduction_readers_do_not_steal_each_others_peaks() {
+        let tap = InstanceMeterTap::new(48_000, false);
+        tap.fold_gain_reduction(0.5);
+        assert_eq!(tap.take_gain_reduction(GainReductionReader::Mixer), 0.5);
+        assert_eq!(tap.take_gain_reduction(GainReductionReader::Mixer), 1.0);
+        tap.fold_gain_reduction(0.8);
+        assert_eq!(tap.take_gain_reduction(GainReductionReader::Editor), 0.5);
+        assert_eq!(tap.take_gain_reduction(GainReductionReader::Mixer), 0.8);
+        tap.fold_gain_reduction(f32::NAN);
+        assert_eq!(tap.take_gain_reduction(GainReductionReader::Editor), 1.0);
+        assert!((gain_to_reduction_db(0.5) - 6.02).abs() < 0.01);
+        assert_eq!(gain_to_reduction_db(0.0), 120.0);
     }
 }

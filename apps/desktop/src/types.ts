@@ -891,6 +891,19 @@ export interface PluginEditorState {
   parameters: PluginEditorParameter[];
 }
 
+/** Live meters for one detached built-in device editor (`get_plugin_editor_meters`). */
+export interface PluginEditorMeters {
+  instance_id: string;
+  /** Frames processed so far; unchanged between reads means the display is idle. */
+  processed_frames: number;
+  input_peak_db: number | null;
+  output_peak_db: number | null;
+  /** Positive gain reduction for compressor, limiter and gate devices. */
+  gain_reduction_db: number | null;
+  /** Pre/post analyzer bins from DC to 20 kHz, spectral devices only. */
+  spectrum: { bin_hz: number; input_db: number[]; output_db: number[] } | null;
+}
+
 export interface OpenPluginEditorResult {
   kind: "generic" | "native";
   window_label: string | null;

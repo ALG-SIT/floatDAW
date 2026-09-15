@@ -1704,6 +1704,32 @@ pub async fn get_plugin_editor_state(
     state.facade.plugin_editor_state(instance_id)
 }
 
+/// Reads live levels, gain reduction and analyzer data for the editor's own instance.
+#[tauri::command]
+pub async fn get_plugin_editor_meters(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::facade::PluginEditorMeters, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state.facade.plugin_editor_meters(instance_id)
+}
+
+/// Auditions a built-in parameter mid-gesture; project state changes only on commit.
+#[tauri::command]
+pub async fn preview_plugin_editor_parameter(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    param_id: String,
+    value: f64,
+) -> Result<bool, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .preview_plugin_editor_parameter(instance_id, param_id, value)
+}
+
 /// Writes one parameter gesture through CommandBus and a revision fence.
 #[tauri::command]
 pub async fn set_plugin_editor_parameter(

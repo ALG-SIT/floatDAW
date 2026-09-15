@@ -54,6 +54,37 @@ validated before commit and saved with the project. Cycles and unsupported layou
 are rejected atomically. Extra output and sidechain paths participate in latency
 compensation. Graph allocation/destruction and bus negotiation stay off RT.
 
+## Built-in device editors (addendum, 2026-09-15)
+
+Detached editors for Float's built-in processors draw each device as an instrument
+panel instead of a generic knob grid: the EQ shows its exact crossover response with
+pre/post analyzer traces and draggable bands; the compressor, limiter and gate draw
+their transfer or level history with draggable threshold/ceiling, live input and
+gain-reduction meters (including an analogue-style GR needle); the saturator,
+chorus, delay, reverb and synth draw their transfer curve, modulation, echo pattern,
+decay or ADSR/filter response. Curves are computed from the same formulas as the
+DSP. A layout is used only when the instance reports every parameter it binds;
+otherwise the generic grid remains.
+
+Gestures keep the CommandBus boundary. Pointer or key movement calls
+`preview_plugin_editor_parameter`, which writes live-graph atomics only (no revision,
+history or project change). Release commits once through
+`set_plugin_editor_parameter(s)` with the revision fence; multi-parameter points
+(e.g. decay+sustain) are one atomic transaction and one Undo step. Escape, pointer
+cancel and rejected commits preview the committed value again. The engine refuses
+previews for non-built-in processors, out-of-catalog values, latency-changing
+parameters (limiter lookahead) and automated parameters. A previewed processor is
+never adopted by the next compile, so an abandoned preview cannot survive a rebuild.
+
+`get_plugin_editor_meters` reads an instance tap captured around built-in
+`process_frame` with fixed atomic storage: input/output peak holds, a processed-frame
+counter (used to show an idle state), and for the EQ only, pre/post 2048-sample rings
+analysed on the Service thread and sent truncated to 20 kHz at 0.1 dB. Gain
+reduction drained from a processor is folded into separate mixer and editor holds,
+so the mixer meters and an open editor no longer steal each other's peaks. Both
+commands are instance-scoped by the editor window label and granted to
+`plugin-editor-*` windows in addition to the main window.
+
 ## UX and verification
 
 Use existing design tokens and localization. Follow apple-design, emil-design-eng

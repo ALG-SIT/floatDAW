@@ -577,6 +577,44 @@ impl EngineService {
         self.runtime.take_gain_reduction_meters()
     }
 
+    /// Reads one built-in instance's editor meters; `None` when it has no live tap.
+    pub fn instance_meters(&self, instance: InstanceId) -> Option<crate::InstanceMeterSnapshot> {
+        self.runtime.instance_meters(instance)
+    }
+
+    /// Auditions a built-in effect parameter without CommandBus, revision or history.
+    ///
+    /// The value must lie inside the parameter's catalog range. Latency-changing and
+    /// automated parameters are refused. Callers finish every gesture by committing
+    /// through CommandBus or by previewing the committed value again.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+        value: f64,
+    ) -> bool {
+        let Some(effect) = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+        else {
+            return false;
+        };
+        if effect.plugin_id().backend != PluginBackendKind::BuiltIn || !value.is_finite() {
+            return false;
+        }
+        let in_range = float_core::builtin_effect_parameters(&effect.plugin_id().id)
+            .and_then(|catalog| catalog.iter().find(|metadata| metadata.id == parameter))
+            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+        in_range
+            && self
+                .runtime
+                .preview_effect_parameter(instance, parameter, value)
+    }
+
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
     pub fn apply_batch(
         &mut self,
@@ -1598,6 +1636,16 @@ enum ServiceRequest {
         value: TrackParam,
         response: mpsc::SyncSender<bool>,
     },
+    PreviewEffectParameter {
+        instance: InstanceId,
+        parameter: String,
+        value: f64,
+        response: mpsc::SyncSender<bool>,
+    },
+    QueryInstanceMeters {
+        instance: InstanceId,
+        response: mpsc::SyncSender<Option<crate::InstanceMeterSnapshot>>,
+    },
     ApplyAtRevision {
         batch: Batch,
         expected_revision: ProjectRevision,
@@ -2200,6 +2248,41 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Reads one built-in instance's editor meters without draining mixer readers.
+    pub fn query_instance_meters(
+        &self,
+        instance: InstanceId,
+    ) -> Result<Option<crate::InstanceMeterSnapshot>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryInstanceMeters { instance, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Auditions a built-in effect parameter without revision, history, draft, or publish work.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: String,
+        value: f64,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PreviewEffectParameter {
+                instance,
+                parameter,
+                value,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Drains peak gain reduction for built-in compressor, limiter, and gate instances.
     pub fn query_gain_reduction_meters(
         &self,
@@ -2435,6 +2518,18 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.preview_track_param(track, &value));
+            }
+            ServiceRequest::PreviewEffectParameter {
+                instance,
+                parameter,
+                value,
+                response,
+            } => {
+                let _ =
+                    response.send(service.preview_effect_parameter(instance, &parameter, value));
+            }
+            ServiceRequest::QueryInstanceMeters { instance, response } => {
+                let _ = response.send(service.instance_meters(instance));
             }
             ServiceRequest::ApplyAtRevision {
                 batch,

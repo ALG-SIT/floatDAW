@@ -7,6 +7,8 @@
   ],
   "permissions": [
     "allow-get-plugin-editor-state",
+    "allow-get-plugin-editor-meters",
+    "allow-preview-plugin-editor-parameter",
     "allow-set-plugin-editor-parameter",
     "allow-set-plugin-editor-parameters",
     "allow-close-plugin-editor",

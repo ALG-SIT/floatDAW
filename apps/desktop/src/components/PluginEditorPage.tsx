@@ -5,13 +5,16 @@ import type { MessageKey } from "../locales/en";
 import type { PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
-import { SynthDevice, SYNTH_WAVEFORMS, type SynthPreset } from "./SynthDevice";
+import { SYNTH_WAVEFORMS } from "./SynthDevice";
+import { BuiltinDeviceHost, resolveBuiltinDevice } from "./devices/BuiltinDeviceHost";
 import "../plugin-editor.css";
 
 export interface PluginEditorPageProps {
   instanceId: string;
   /** Testing override to customize sequential poll interval (defaults to 500ms) */
   pollIntervalMs?: number;
+  /** Live device meter poll interval; 0 disables metering (defaults to 50ms) */
+  meterIntervalMs?: number;
 }
 
 /** Detects only exact plugin instance not found errors, rejecting generic transport/404 failures */
@@ -131,6 +134,7 @@ export function sanitizeUnit(unit: string | null | undefined): string | null {
 export function PluginEditorPage({
   instanceId,
   pollIntervalMs = 500,
+  meterIntervalMs = 50,
 }: PluginEditorPageProps) {
   const { t } = useI18n();
 
@@ -275,9 +279,9 @@ export function PluginEditorPage({
     [instanceId, t],
   );
 
-  // set_plugin_editor_parameters を介して単一のIPC呼び出しでインスタンススコープのプリセットをアトミックに適用
-  const handleApplyPreset = useCallback(
-    async (preset: SynthPreset): Promise<boolean> => {
+  // set_plugin_editor_parameters を介して単一のIPC呼び出しでインスタンススコープの複数値をアトミックに適用
+  const handleApplyValues = useCallback(
+    async (values: Record<string, number>): Promise<boolean> => {
       inFlightCommitRef.current = true;
       const baseRevision = currentRevisionRef.current;
 
@@ -286,7 +290,7 @@ export function PluginEditorPage({
           "set_plugin_editor_parameters",
           {
             instanceId,
-            parameters: preset.values,
+            parameters: values,
             baseRevision,
           },
         );
@@ -311,6 +315,23 @@ export function PluginEditorPage({
       }
     },
     [instanceId, t],
+  );
+
+  // One gesture is one CommandBus transaction: single values keep the single-parameter command.
+  const handleDeviceCommit = useCallback(
+    (values: Record<string, number>): Promise<boolean> => {
+      const entries = Object.entries(values);
+      if (entries.length === 1) return handleParamCommit(entries[0][0], entries[0][1]);
+      return handleApplyValues(values);
+    },
+    [handleApplyValues, handleParamCommit],
+  );
+
+  // Mid-gesture audition only; the engine refuses what it cannot preview and the commit stays authoritative.
+  const handleDevicePreview = useCallback(
+    (paramId: string, value: number) =>
+      invoke<boolean>("preview_plugin_editor_parameter", { instanceId, paramId, value }),
+    [instanceId],
   );
 
   const handleCloseWindow = useCallback(async () => {
@@ -386,9 +407,10 @@ export function PluginEditorPage({
     state.name,
     t,
   );
-  const isFloatSynth = isExactBuiltinSynth(
+  const device = resolveBuiltinDevice(
     state.plugin_id.backend,
     state.plugin_id.id,
+    state.parameters,
   );
 
   return (
@@ -437,13 +459,16 @@ export function PluginEditorPage({
         </div>
       )}
 
-      <div className="plugin-editor-body">
-        {isFloatSynth ? (
-          <SynthDevice
-            params={paramsMap}
+      <div className={`plugin-editor-body ${device ? "has-device" : ""}`}>
+        {device ? (
+          <BuiltinDeviceHost
             instanceId={state.instance_id}
-            onCommitParam={handleParamCommit}
-            onApplyPreset={handleApplyPreset}
+            device={device}
+            enabled={state.enabled}
+            parameters={state.parameters}
+            onCommit={handleDeviceCommit}
+            onPreview={handleDevicePreview}
+            meterIntervalMs={meterIntervalMs}
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">

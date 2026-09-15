@@ -11,8 +11,8 @@ use crate::event::{RtEventReceiver, RtEventSender, event_queue};
 use crate::transport::{TransportState, transport_pair};
 use crate::{
     CallbackTimingProbe, CallbackTimingSummary, CompiledGraph, DeadlineWorkerPool,
-    GainReductionSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot, PluginHealthSnapshot,
-    RtCallback, TransportControl, WorkerPoolConfig,
+    GainReductionSnapshot, InstanceMeterSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot,
+    PluginHealthSnapshot, RtCallback, TransportControl, WorkerPoolConfig,
 };
 use float_core::{BeatTick, InstanceId, Project, SampleTime, TrackId};
 
@@ -184,6 +184,16 @@ impl GraphRuntime {
 
     fn take_gain_reduction_meters(&self) -> Vec<GainReductionSnapshot> {
         self.current.get().take_gain_reduction_meters()
+    }
+
+    fn instance_meters(&self, instance: InstanceId) -> Option<InstanceMeterSnapshot> {
+        self.current.get().instance_meters(instance)
+    }
+
+    fn preview_effect_parameter(&self, instance: InstanceId, parameter: &str, value: f64) -> bool {
+        self.current
+            .get()
+            .preview_effect_parameter(instance, parameter, value)
     }
 
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -489,6 +499,22 @@ impl PlaybackRuntime {
     /// Drains peak gain reduction for built-in dynamics instances.
     pub fn take_gain_reduction_meters(&self) -> Vec<GainReductionSnapshot> {
         self.graph.take_gain_reduction_meters()
+    }
+
+    /// Reads one built-in instance's editor meters from the live graph.
+    pub fn instance_meters(&self, instance: InstanceId) -> Option<InstanceMeterSnapshot> {
+        self.graph.instance_meters(instance)
+    }
+
+    /// Auditions an uncommitted built-in parameter value in the live graph.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+        value: f64,
+    ) -> bool {
+        self.graph
+            .preview_effect_parameter(instance, parameter, value)
     }
 
     /// Kills one sandbox child process for crash-containment regression tests.

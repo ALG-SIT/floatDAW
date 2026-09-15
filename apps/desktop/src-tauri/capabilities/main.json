@@ -88,6 +88,8 @@
     "allow-open-plugin-editor",
     "allow-close-plugin-editor",
     "allow-get-plugin-editor-state",
+    "allow-get-plugin-editor-meters",
+    "allow-preview-plugin-editor-parameter",
     "allow-set-plugin-editor-parameter",
     "allow-set-plugin-editor-parameters",
     "allow-get-plugin-catalog",

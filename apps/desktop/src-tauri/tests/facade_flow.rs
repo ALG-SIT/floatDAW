@@ -576,6 +576,74 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
     );
 }
 
+#[test]
+fn detached_device_editor_reads_meters_and_previews_without_committing() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let eq = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    let comp = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add devices",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Vox".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: eq,
+                    plugin_id: "builtin:float.eq".into(),
+                    at: 0,
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: comp,
+                    plugin_id: "builtin:float.comp".into(),
+                    at: 1,
+                }),
+            ],
+        ))
+        .unwrap();
+    let eq_meters = facade.plugin_editor_meters(eq).unwrap();
+    assert_eq!(eq_meters.instance_id, eq);
+    let spectrum = eq_meters
+        .spectrum
+        .expect("EQ editor receives analyzer data");
+    assert_eq!(spectrum.input_db.len(), spectrum.output_db.len());
+    assert!((spectrum.input_db.len() as f32 - 1.0) * spectrum.bin_hz >= 20_000.0);
+    assert!((spectrum.input_db.len() as f32 - 2.0) * spectrum.bin_hz < 20_000.0);
+    let comp_meters = facade.plugin_editor_meters(comp).unwrap();
+    assert!(comp_meters.spectrum.is_none());
+    assert_eq!(comp_meters.gain_reduction_db, Some(0.0));
+
+    let before = facade.plugin_editor_state(eq).unwrap();
+    assert!(
+        facade
+            .preview_plugin_editor_parameter(eq, "low_gain_db".into(), -6.0)
+            .unwrap()
+    );
+    assert!(
+        !facade
+            .preview_plugin_editor_parameter(eq, "low_gain_db".into(), 60.0)
+            .unwrap()
+    );
+    let after = facade.plugin_editor_state(eq).unwrap();
+    assert_eq!(after.revision, before.revision, "previews never commit");
+    assert_eq!(
+        serde_json::to_value(after.parameters).unwrap(),
+        serde_json::to_value(before.parameters).unwrap()
+    );
+    let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    assert!(facade.plugin_editor_meters(missing).is_err());
+    assert!(
+        !facade
+            .preview_plugin_editor_parameter(missing, "mix".into(), 0.5)
+            .unwrap()
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires the Apple AU LowPass component and a freshly built float-plugin-host"]

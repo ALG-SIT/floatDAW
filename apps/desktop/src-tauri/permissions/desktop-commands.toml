@@ -406,6 +406,16 @@ description = "Allow get_plugin_editor_state within its validated instance scope
 commands.allow = ["get_plugin_editor_state"]
 
 [[permission]]
+identifier = "allow-get-plugin-editor-meters"
+description = "Allow get_plugin_editor_meters within its validated instance scope."
+commands.allow = ["get_plugin_editor_meters"]
+
+[[permission]]
+identifier = "allow-preview-plugin-editor-parameter"
+description = "Allow preview_plugin_editor_parameter within its validated instance scope."
+commands.allow = ["preview_plugin_editor_parameter"]
+
+[[permission]]
 identifier = "allow-set-plugin-editor-parameter"
 description = "Allow set_plugin_editor_parameter within its validated instance scope."
 commands.allow = ["set_plugin_editor_parameter"]

@@ -42,6 +42,7 @@ pub(crate) fn open(
         });
     }
     let label = label(instance);
+    let builtin = state.plugin_id.backend == float_core::PluginBackendKind::BuiltIn;
     if let Some(window) = app.get_webview_window(&label) {
         window
             .show()
@@ -58,7 +59,11 @@ pub(crate) fn open(
             ),
         )
         .title(format!("{} — Float DAW", state.name))
-        .inner_size(620.0, 520.0)
+        // Built-in devices draw a display, meters and a control row side by side.
+        .inner_size(
+            if builtin { 780.0 } else { 620.0 },
+            if builtin { 600.0 } else { 520.0 },
+        )
         .min_inner_size(360.0, 280.0)
         .build()
         .map_err(|_| "plugin editor could not be opened")?;

@@ -229,6 +229,8 @@ pub const METHODS: &[&str] = &[
     "open_plugin_editor",
     "close_plugin_editor",
     "get_plugin_editor_state",
+    "get_plugin_editor_meters",
+    "preview_plugin_editor_parameter",
     "set_plugin_editor_parameter",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
@@ -352,6 +354,8 @@ fn method_params() -> Value {
         "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
         "list_project_templates":[],
         "get_plugin_editor_state":["instance_id"],
+        "get_plugin_editor_meters":["instance_id"],
+        "preview_plugin_editor_parameter":["instance_id","param_id","value"],
         "set_plugin_editor_parameters":["instance_id","parameters","base_revision"],
         "set_plugin_editor_parameter":["instance_id","param_id","value","base_revision"],
         "open_plugin_editor":["instance_id"], "close_plugin_editor":["instance_id"],
@@ -395,6 +399,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             "native editor windows require the desktop shell",
         )),
         "get_plugin_editor_state" => ok(facade.plugin_editor_state(param(params, "instance_id")?)?),
+        "get_plugin_editor_meters" => {
+            ok(facade.plugin_editor_meters(param(params, "instance_id")?)?)
+        }
+        "preview_plugin_editor_parameter" => ok(facade.preview_plugin_editor_parameter(
+            param(params, "instance_id")?,
+            param(params, "param_id")?,
+            param(params, "value")?,
+        )?),
         "set_plugin_editor_parameters" => ok(facade.set_plugin_editor_parameters(
             param(params, "instance_id")?,
             param(params, "parameters")?,
