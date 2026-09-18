@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { runImportJob, type ImportProgressPayload } from "./importJob";
+import { IMPORT_CANCELLED_MARKER, runImportJob, type ImportProgressPayload } from "./importJob";
 
 type Handler = (event: { payload: ImportProgressPayload }) => void;
 
@@ -152,7 +152,7 @@ describe("runImportJob", () => {
         startSample: 0,
         jobId: "job-5",
       }),
-    ).rejects.toThrow("Import cancelled");
+    ).rejects.toThrow(IMPORT_CANCELLED_MARKER);
     expect(backend.handlerCount()).toBe(0);
   });
 

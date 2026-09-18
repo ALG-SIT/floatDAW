@@ -1,0 +1,545 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useI18n } from "../i18n";
+import type { MessageKey } from "../locales/en";
+import type { PluginEditorState } from "../types";
+import EffectParamSlider from "./EffectParamSlider";
+import { Icon } from "./Icon";
+import { SYNTH_WAVEFORMS } from "./SynthDevice";
+import { BuiltinDeviceHost, resolveBuiltinDevice } from "./devices/BuiltinDeviceHost";
+import "../plugin-editor.css";
+
+export interface PluginEditorPageProps {
+  instanceId: string;
+  /** Testing override to customize sequential poll interval (defaults to 500ms) */
+  pollIntervalMs?: number;
+  /** Live device meter poll interval; 0 disables metering (defaults to 50ms) */
+  meterIntervalMs?: number;
+}
+
+/** Detects only exact plugin instance not found errors, rejecting generic transport/404 failures */
+export function isExactPluginNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes("instance not found") ||
+    msg.includes("plugin instance not found") ||
+    msg.includes("is not present in") ||
+    msg.includes("not found in project")
+  );
+}
+
+/** Check if backend kind is exact built-in */
+export function isExactBuiltin(backend: string): boolean {
+  const lower = (backend || "").toLowerCase();
+  return lower === "builtin" || lower === "built_in";
+}
+
+/** Check if plugin is the exact built-in float synth */
+export function isExactBuiltinSynth(backend: string, pluginId: string): boolean {
+  if (!isExactBuiltin(backend)) return false;
+  const rawId = (pluginId || "").toLowerCase();
+  return rawId === "float.synth" || rawId === "builtin:float.synth";
+}
+
+const BUILTIN_EFFECT_I18N_KEYS: Record<string, MessageKey> = {
+  "float.eq": "effect.eq.name",
+  "float.comp": "effect.comp.name",
+  "float.delay": "effect.delay.name",
+  "float.reverb": "effect.reverb.name",
+  "float.limiter": "effect.limiter.name",
+  "float.saturator": "effect.saturator.name",
+  "float.chorus": "effect.chorus.name",
+  "float.gate": "effect.gate.name",
+};
+
+const BUILTIN_PARAM_I18N_KEYS: Record<string, MessageKey> = {
+  attack_ms: "synth.attack",
+  decay_ms: "synth.decay",
+  sustain: "synth.sustain",
+  release_ms: "synth.release",
+  filter_cutoff_hz: "synth.cutoff",
+  filter_resonance: "synth.resonance",
+  filter_env_amount: "synth.filterEnv",
+  velocity_sensitivity: "synth.velocity",
+  gain_db: "synth.gain",
+  waveform: "synth.waveform",
+};
+
+/** Get localized or cleanly formatted backend label */
+export function getBackendLabel(
+  backend: string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string {
+  if (isExactBuiltin(backend)) {
+    const val = t("plugins.backendBuiltin");
+    return val && val !== "plugins.backendBuiltin" ? val : "Built-in";
+  }
+  const lower = (backend || "").toLowerCase();
+  if (lower === "vst3") return "VST3";
+  if (lower === "au") return "AU";
+  if (lower === "clap") return "CLAP";
+  return backend.toUpperCase();
+}
+
+/** Get localized plugin display name, requiring exact backend builtin for built-in effects/synth */
+export function getPluginDisplayName(
+  backend: string,
+  id: string,
+  name: string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string {
+  if (isExactBuiltinSynth(backend, id)) {
+    return t("synth.title");
+  }
+
+  if (isExactBuiltin(backend)) {
+    const rawKey = (id || "").toLowerCase().replace(/^builtin:/, "");
+    const key = BUILTIN_EFFECT_I18N_KEYS[rawKey];
+    if (key) {
+      return t(key);
+    }
+  }
+
+  return name || id;
+}
+
+/** Get localized parameter label for built-in audio effects and synth */
+export function getParamDisplayName(
+  backend: string,
+  pluginId: string,
+  paramId: string,
+  paramName: string,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string {
+  if (isExactBuiltin(backend)) {
+    const key = BUILTIN_PARAM_I18N_KEYS[paramId];
+    if (key) {
+      return t(key);
+    }
+  }
+  return paramName || paramId;
+}
+
+/** Filter internal units like "normalized" or "choice" */
+export function sanitizeUnit(unit: string | null | undefined): string | null {
+  if (!unit) return null;
+  const lower = unit.trim().toLowerCase();
+  if (["normalized", "choice", "numeric", "none", "raw"].includes(lower)) {
+    return null;
+  }
+  return unit.trim();
+}
+
+export function PluginEditorPage({
+  instanceId,
+  pollIntervalMs = 500,
+  meterIntervalMs = 50,
+}: PluginEditorPageProps) {
+  const { t } = useI18n();
+
+  const [state, setState] = useState<PluginEditorState | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [isClosed, setIsClosed] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const isClosedRef = useRef(false);
+  const inFlightPollRef = useRef(false);
+  const inFlightCommitRef = useRef(false);
+  const currentRevisionRef = useRef<number>(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  // Use a stable ref for pollState to eliminate the circular closure dependency with scheduleNextPoll
+  const pollStateRef = useRef<() => Promise<void>>(async () => {});
+
+  const scheduleNextPoll = useCallback(() => {
+    if (isClosedRef.current) return;
+    clearTimer();
+    timerRef.current = setTimeout(() => {
+      void pollStateRef.current();
+    }, pollIntervalMs);
+  }, [pollIntervalMs, clearTimer]);
+
+  const pollState = useCallback(async () => {
+    if (isClosedRef.current || inFlightPollRef.current) return;
+
+    inFlightPollRef.current = true;
+    try {
+      const res = await invoke<PluginEditorState>("get_plugin_editor_state", {
+        instanceId,
+      });
+
+      if (isClosedRef.current) return;
+
+      if (!res || !res.instance_id) {
+        isClosedRef.current = true;
+        setIsClosed(true);
+        clearTimer();
+        return;
+      }
+
+      // Revision reconciliation: discard older revisions from previous polls
+      if (res.revision < currentRevisionRef.current) {
+        return;
+      }
+
+      // Protect in-flight commit: do not overwrite local pending updates with background poll
+      if (!inFlightCommitRef.current) {
+        currentRevisionRef.current = res.revision;
+        setState(res);
+      }
+    } catch (err) {
+      if (isClosedRef.current) return;
+      // Only transition to closed state on exact plugin instance not found
+      if (isExactPluginNotFoundError(err)) {
+        isClosedRef.current = true;
+        setIsClosed(true);
+        clearTimer();
+        return;
+      }
+      // Generic transport failures (e.g. temporary network/IPC hiccup) do NOT close the state.
+      // Next poll will retry.
+    } finally {
+      inFlightPollRef.current = false;
+      setLoading(false);
+      if (!isClosedRef.current) {
+        scheduleNextPoll();
+      }
+    }
+  }, [instanceId, clearTimer, scheduleNextPoll]);
+
+  // Keep pollStateRef synchronized with the latest pollState callback
+  useEffect(() => {
+    pollStateRef.current = pollState;
+  }, [pollState]);
+
+  // Initial fetch and cleanup on unmount
+  useEffect(() => {
+    isClosedRef.current = false;
+    currentRevisionRef.current = 0;
+    setLoading(true);
+    setIsClosed(false);
+    setErrorMessage(null);
+
+    void pollState();
+
+    return () => {
+      isClosedRef.current = true;
+      clearTimer();
+      // NOTE: Unmount must NOT invoke close_plugin_editor!
+      // React StrictMode intentionally mounts/unmounts/remounts effects,
+      // and closing the native window during effect cleanup is a bug.
+      // Only explicit close requests or OS-level window destruction close the window.
+    };
+  }, [instanceId, clearTimer, pollState]);
+
+  // Handle parameter commit with optimistic update and visible rollback on rejection
+  const handleParamCommit = useCallback(
+    async (paramId: string, nextValue: number): Promise<boolean> => {
+      inFlightCommitRef.current = true;
+      const baseRevision = currentRevisionRef.current;
+
+      try {
+        const updatedState = await invoke<PluginEditorState>(
+          "set_plugin_editor_parameter",
+          {
+            instanceId,
+            paramId,
+            value: nextValue,
+            baseRevision,
+          },
+        );
+
+        if (updatedState && typeof updatedState.revision === "number") {
+          currentRevisionRef.current = updatedState.revision;
+          setState(updatedState);
+        }
+        setErrorMessage(null);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(
+          msg && !msg.toLowerCase().includes("failed")
+            ? `${t("pluginEditor.errorRollback")} (${msg})`
+            : t("pluginEditor.errorRollback"),
+        );
+        // Returning false causes slider to rollback to its last committed value
+        return false;
+      } finally {
+        inFlightCommitRef.current = false;
+      }
+    },
+    [instanceId, t],
+  );
+
+  // set_plugin_editor_parameters を介して単一のIPC呼び出しでインスタンススコープの複数値をアトミックに適用
+  const handleApplyValues = useCallback(
+    async (values: Record<string, number>): Promise<boolean> => {
+      inFlightCommitRef.current = true;
+      const baseRevision = currentRevisionRef.current;
+
+      try {
+        const updatedState = await invoke<PluginEditorState>(
+          "set_plugin_editor_parameters",
+          {
+            instanceId,
+            parameters: values,
+            baseRevision,
+          },
+        );
+
+        if (updatedState && typeof updatedState.revision === "number") {
+          currentRevisionRef.current = updatedState.revision;
+          setState(updatedState);
+        }
+        setErrorMessage(null);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setErrorMessage(
+          msg && !msg.toLowerCase().includes("failed")
+            ? `${t("pluginEditor.errorRollback")} (${msg})`
+            : t("pluginEditor.errorRollback"),
+        );
+        // リジェクト時は state を更新せず既存の値をそのまま保持
+        return false;
+      } finally {
+        inFlightCommitRef.current = false;
+      }
+    },
+    [instanceId, t],
+  );
+
+  // One gesture is one CommandBus transaction: single values keep the single-parameter command.
+  const handleDeviceCommit = useCallback(
+    (values: Record<string, number>): Promise<boolean> => {
+      const entries = Object.entries(values);
+      if (entries.length === 1) return handleParamCommit(entries[0][0], entries[0][1]);
+      return handleApplyValues(values);
+    },
+    [handleApplyValues, handleParamCommit],
+  );
+
+  // Mid-gesture audition only; the engine refuses what it cannot preview and the commit stays authoritative.
+  const handleDevicePreview = useCallback(
+    (paramId: string, value: number) =>
+      invoke<boolean>("preview_plugin_editor_parameter", { instanceId, paramId, value }),
+    [instanceId],
+  );
+
+  const handleCloseWindow = useCallback(async () => {
+    isClosedRef.current = true;
+    clearTimer();
+
+    try {
+      await invoke("close_plugin_editor", {
+        instanceId,
+      });
+    } catch {
+      // Best-effort
+    }
+
+    try {
+      const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+      await getCurrentWebviewWindow().close();
+    } catch {
+      if (typeof window !== "undefined" && typeof window.close === "function") {
+        window.close();
+      }
+    }
+  }, [instanceId, clearTimer]);
+
+  const paramsMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    if (state?.parameters) {
+      for (const p of state.parameters) {
+        map[p.id] = p.value;
+      }
+    }
+    return map;
+  }, [state]);
+
+  if (loading && !state && !isClosed) {
+    return (
+      <div className="plugin-editor-container plugin-editor-loading">
+        <div className="plugin-editor-spinner" />
+        <p>{t("pluginEditor.loading")}</p>
+      </div>
+    );
+  }
+
+  if (isClosed || !state) {
+    return (
+      <main
+        className="plugin-editor-container plugin-editor-closed"
+        role="status"
+        aria-live="polite"
+      >
+        <div className="plugin-editor-closed-card">
+          <div className="plugin-editor-closed-icon">
+            <Icon name="alert" size={32} />
+          </div>
+          <h2>{t("pluginEditor.notFoundTitle")}</h2>
+          <p>{t("pluginEditor.notFoundDesc")}</p>
+          <button
+            type="button"
+            className="plugin-editor-close-btn"
+            onClick={handleCloseWindow}
+          >
+            {t("pluginEditor.closeWindow")}
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  const backendLabel = getBackendLabel(state.plugin_id.backend, t);
+  const displayName = getPluginDisplayName(
+    state.plugin_id.backend,
+    state.plugin_id.id,
+    state.name,
+    t,
+  );
+  const device = resolveBuiltinDevice(
+    state.plugin_id.backend,
+    state.plugin_id.id,
+    state.parameters,
+  );
+
+  return (
+    <main className="plugin-editor-container">
+      <header className="plugin-editor-header">
+        <div className="plugin-editor-identity">
+          <span className="plugin-editor-backend-badge">
+            {backendLabel}
+          </span>
+          <h1 className="plugin-editor-title">{displayName}</h1>
+          <span
+            className={`plugin-editor-status-badge ${
+              state.enabled ? "enabled" : "bypassed"
+            }`}
+          >
+            {state.enabled
+              ? t("pluginEditor.enabled")
+              : t("pluginEditor.bypassed")}
+          </span>
+        </div>
+        <div className="plugin-editor-header-actions">
+          <button
+            type="button"
+            className="plugin-editor-header-close-btn"
+            onClick={handleCloseWindow}
+            aria-label={t("pluginEditor.closeWindow")}
+            title={t("pluginEditor.closeWindow")}
+          >
+            ✕
+          </button>
+        </div>
+      </header>
+
+      {errorMessage && (
+        <div className="plugin-editor-error-banner" role="alert">
+          <Icon name="alert" />
+          <span className="plugin-editor-error-text">{errorMessage}</span>
+          <button
+            type="button"
+            className="plugin-editor-error-dismiss"
+            onClick={() => setErrorMessage(null)}
+            aria-label={t("pluginEditor.dismissError")}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      <div className={`plugin-editor-body ${device ? "has-device" : ""}`}>
+        {device ? (
+          <BuiltinDeviceHost
+            instanceId={state.instance_id}
+            device={device}
+            enabled={state.enabled}
+            parameters={state.parameters}
+            onCommit={handleDeviceCommit}
+            onPreview={handleDevicePreview}
+            meterIntervalMs={meterIntervalMs}
+          />
+        ) : state.parameters.length === 0 ? (
+          <p className="plugin-editor-no-params">
+            {t("pluginEditor.noParameters")}
+          </p>
+        ) : (
+          <div className="plugin-editor-param-grid">
+            {state.parameters.map((param) => {
+              const label = getParamDisplayName(
+                state.plugin_id.backend,
+                state.plugin_id.id,
+                param.id,
+                param.name,
+                t,
+              );
+              const cleanUnit = sanitizeUnit(param.unit);
+
+              // Only exact built-in waveform parameters render as radio buttons
+              if (isExactBuiltin(state.plugin_id.backend) && param.id === "waveform") {
+                const currentWaveformIndex = Math.round(param.value);
+                return (
+                  <div key={param.id} className="plugin-editor-param-item plugin-editor-waveform-item">
+                    <span className="plugin-editor-param-label">{label}</span>
+                    <div
+                      className="synth-waveforms"
+                      role="radiogroup"
+                      aria-label={label}
+                    >
+                      {SYNTH_WAVEFORMS.map((waveform, index) => {
+                        const isSelected = currentWaveformIndex === index;
+                        return (
+                          <button
+                            key={waveform}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            className={isSelected ? "active" : ""}
+                            onClick={() => void handleParamCommit(param.id, index)}
+                          >
+                            {t(`synth.waveform.${waveform}`)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div key={param.id} className="plugin-editor-param-item">
+                  <EffectParamSlider
+                    name={label}
+                    paramId={param.id}
+                    minimum={param.minimum}
+                    maximum={param.maximum}
+                    defaultValue={param.default_value}
+                    value={param.value}
+                    step="0.01"
+                    onCommit={handleParamCommit}
+                  />
+                  {cleanUnit && (
+                    <span className="plugin-editor-param-unit">{cleanUnit}</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </main>
+  );
+}
+
+export default PluginEditorPage;

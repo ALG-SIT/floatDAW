@@ -30,7 +30,12 @@ import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
-import { resolveLanguage, useI18n } from "./i18n";
+import { SaveTemplateModal } from "./components/SaveTemplateModal";
+import { TrackSends } from "./components/TrackSends";
+import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
+export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
+import { formatMessage, resolveLanguage, useI18n } from "./i18n";
+import type { MessageKey } from "./locales/en";
 
 export interface ChatMessage {
   id: string;
@@ -60,7 +65,12 @@ import { ResyncCoordinator } from "./resync";
 import type { DesktopState as DesktopStateType } from "./types";
 import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
 import { registerAutomationSource } from "./automationHooks";
-import { runImportJob, type ImportProgressPayload } from "./importJob";
+import {
+  runImportJob,
+  IMPORT_FAILED_MARKER,
+  IMPORT_CANCELLED_MARKER,
+  type ImportProgressPayload,
+} from "./importJob";
 import type {
   Batch,
   ClipDetail,
@@ -89,8 +99,15 @@ import type {
   GainReductionView,
   MasterSpectrumView,
   LoopEntry,
+  PluginCatalogEntry,
+  PluginBusLayout,
+  PluginBusPort,
+  SendRoute,
 } from "./types";
 import { formatMusicalTick } from "./renderer";
+
+type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
+const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -389,20 +406,25 @@ export interface EffectParameterView {
   value: number;
 }
 
+const TRACK_PARAM_LABEL_KEYS: Record<string, MessageKey> = {
+  volume: "contextInspector.track.volumeLabel",
+  pan: "contextInspector.track.panLabel",
+  mute: "contextInspector.track.muteLabel",
+  solo: "contextInspector.track.soloLabel",
+};
+
 function makeSetTrackCommand(
   track: string,
   value: TrackParamValue,
   trackName?: string,
+  t: TranslateFn = defaultT,
 ): Batch {
-  const paramLabel: Record<string, string> = {
-    volume: "音量",
-    pan: "パン",
-    mute: "ミュート",
-    solo: "ソロ",
-  };
-  const suffix = trackName ? `「${trackName}」の` : "";
+  const paramKey = TRACK_PARAM_LABEL_KEYS[value.type];
+  const paramLabel = paramKey ? t(paramKey) : value.type;
   return {
-    label: `${suffix}${paramLabel[value.type] ?? value.type}を変更`,
+    label: trackName
+      ? t("cmd.setTrackParamNamed", { param: paramLabel, track: trackName })
+      : t("cmd.setTrackParam", { param: paramLabel }),
     commands: [{ kind: "set_track_param", payload: { track, value } }],
   };
 }
@@ -444,9 +466,10 @@ export function makeSetEffectParamCommand(
   effect: TrackDetail["effects"][number],
   paramId: string,
   value: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: `Set ${effect.plugin_id.id} ${paramId}`,
+    label: t("cmd.setEffectParam", { effect: effect.plugin_id.id, param: paramId }),
     commands: [
       {
         kind: "set_effect_param",
@@ -472,10 +495,59 @@ export function makeInsertBuiltinEffectCommand(
   pluginId: string,
   instanceId: string,
   at: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: `エフェクト「${pluginId}」を追加`,
+    label: t("cmd.addEffect", { name: pluginId }),
     commands: [{ kind: "insert_effect", payload: { track: trackId, instance: instanceId, plugin_id: `builtin:${pluginId}`, at } }],
+  };
+}
+
+export function makeInsertPluginCommand(
+  trackId: string,
+  pluginId: string,
+  instanceId: string,
+  at: number,
+  pluginName?: string,
+  t: TranslateFn = defaultT,
+): Batch {
+  return {
+    label: t("cmd.addPlugin", { name: pluginName || pluginId }),
+    commands: [
+      {
+        kind: "insert_effect",
+        payload: {
+          track: trackId,
+          instance: instanceId,
+          plugin_id: pluginId,
+          at,
+        },
+      },
+    ],
+  };
+}
+
+export function makeAddMidiTrackWithInstrumentCommand(
+  trackId: string,
+  name: string,
+  instrumentPluginId: string,
+  instanceId: string,
+  t: TranslateFn = defaultT,
+): Batch {
+  return {
+    label: t("cmd.addMidiTrackWithInstrument", { name, instrument: instrumentPluginId }),
+    commands: [
+      { kind: "add_track", payload: { id: trackId, kind: "midi", name } },
+      {
+        kind: "insert_effect",
+        payload: {
+          track: trackId,
+          instance: instanceId,
+          plugin_id: instrumentPluginId,
+          at: 0,
+        },
+      },
+    ],
   };
 }
 
@@ -499,9 +571,10 @@ export function makeAddMidiTrackWithSynthCommand(
   trackId: string,
   name: string,
   synthInstanceId: string,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: `MIDIトラック「${name}」を追加（シンセ付き）`,
+    label: t("cmd.addMidiTrackWithSynth", { name }),
     commands: [
       { kind: "add_track", payload: { id: trackId, kind: "midi", name } },
       {
@@ -517,33 +590,13 @@ export function makeAddMidiTrackWithSynthCommand(
   };
 }
 
-const SYNTH_DEFAULTS: Record<string, number> = {
-  waveform: 2,
-  attack_ms: 10,
-  decay_ms: 180,
-  sustain: 0.7,
-  release_ms: 350,
-  filter_cutoff_hz: 8000,
-  filter_resonance: 0.1,
-  filter_env_amount: 0.25,
-  velocity_sensitivity: 0.8,
-  gain_db: -12,
-};
-
-export const SYNTH_PRESETS = [
-  { id: "lead", values: { waveform: 2, attack_ms: 5, decay_ms: 120, sustain: 0.62, release_ms: 140, filter_cutoff_hz: 6500, filter_resonance: 0.32, filter_env_amount: 0.48, velocity_sensitivity: 0.75, gain_db: -13 } },
-  { id: "bass", values: { waveform: 3, attack_ms: 3, decay_ms: 180, sustain: 0.68, release_ms: 120, filter_cutoff_hz: 620, filter_resonance: 0.28, filter_env_amount: 0.62, velocity_sensitivity: 0.65, gain_db: -10 } },
-  { id: "pad", values: { waveform: 1, attack_ms: 850, decay_ms: 1200, sustain: 0.82, release_ms: 2400, filter_cutoff_hz: 3400, filter_resonance: 0.14, filter_env_amount: 0.3, velocity_sensitivity: 0.55, gain_db: -15 } },
-  { id: "pluck", values: { waveform: 2, attack_ms: 1, decay_ms: 145, sustain: 0.08, release_ms: 110, filter_cutoff_hz: 2400, filter_resonance: 0.36, filter_env_amount: 0.9, velocity_sensitivity: 0.9, gain_db: -11 } },
-  { id: "keys", values: { waveform: 0, attack_ms: 8, decay_ms: 420, sustain: 0.48, release_ms: 680, filter_cutoff_hz: 7200, filter_resonance: 0.08, filter_env_amount: 0.18, velocity_sensitivity: 0.95, gain_db: -9 } },
-] as const;
-
 export function makeSynthPresetCommand(
   effect: TrackDetail["effects"][number],
   preset: (typeof SYNTH_PRESETS)[number],
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: `Load Float Synth ${preset.id} preset`,
+    label: t("cmd.loadSynthPreset", { preset: preset.id }),
     commands: Object.entries(preset.values).map(([paramId, value]) => ({
       kind: "set_effect_param" as const,
       payload: { instance: effect.id, param_id: paramId, value },
@@ -551,69 +604,33 @@ export function makeSynthPresetCommand(
   };
 }
 
-function SynthDevice({
-  effect,
-  onApplyBatch,
-}: {
-  effect: TrackDetail["effects"][number];
-  onApplyBatch: (batch: Batch) => Promise<boolean>;
-}) {
-  const { t } = useI18n();
-  const value = (id: string) => effect.params[id] ?? SYNTH_DEFAULTS[id];
-  const controls = [
-    { id: "attack_ms", label: t("synth.attack"), min: 0.1, max: 5000, logarithmic: true },
-    { id: "decay_ms", label: t("synth.decay"), min: 1, max: 5000, logarithmic: true },
-    { id: "sustain", label: t("synth.sustain"), min: 0, max: 1 },
-    { id: "release_ms", label: t("synth.release"), min: 1, max: 10000, logarithmic: true },
-    { id: "filter_cutoff_hz", label: t("synth.cutoff"), min: 20, max: 20000, logarithmic: true },
-    { id: "filter_resonance", label: t("synth.resonance"), min: 0, max: 1 },
-    { id: "filter_env_amount", label: t("synth.filterEnv"), min: -1, max: 1 },
-    { id: "velocity_sensitivity", label: t("synth.velocity"), min: 0, max: 1 },
-    { id: "gain_db", label: t("synth.gain"), min: -60, max: 12 },
-  ];
-  const waveforms = ["sine", "triangle", "saw", "square"] as const;
-  return <div className="synth-editor">
-    <div className="synth-section">
-      <span>{t("synth.waveform")}</span>
-      <div className="synth-waveforms">{waveforms.map((waveform, index) => <button key={waveform} className={value("waveform") === index ? "active" : ""} onClick={() => onApplyBatch(makeSetEffectParamCommand(effect, "waveform", index))}>{t(`synth.waveform.${waveform}`)}</button>)}</div>
-    </div>
-    <div className="synth-presets"><span>{t("synth.presets")}</span>{SYNTH_PRESETS.map(preset => <button key={preset.id} onClick={() => onApplyBatch(makeSynthPresetCommand(effect, preset))}>{t(`synth.preset.${preset.id}`)}</button>)}</div>
-    <div className="synth-controls">{controls.map(control => {
-      return <EffectParamSlider key={`${effect.id}:${control.id}`} name={control.label} paramId={control.id}
-        minimum={control.min} maximum={control.max} step={control.logarithmic ? 0.1 : 0.01}
-        value={value(control.id)} defaultValue={SYNTH_DEFAULTS[control.id]} logarithmic={control.logarithmic}
-        onCommit={(id, next) => onApplyBatch(makeSetEffectParamCommand(effect, id, next))} />;
-    })}</div>
-  </div>;
-}
-
 const PIANO_ROLL_TICK_STEP = 240_000;
 const PIANO_ROLL_DEFAULT_LEN = 480_000;
 
-export function makeAddNoteCommand(clipId: string, note: MidiNote): Batch {
+export function makeAddNoteCommand(clipId: string, note: MidiNote, t: TranslateFn = defaultT): Batch {
   return {
-    label: "MIDIノートを追加",
+    label: t("cmd.addMidiNote"),
     commands: [{ kind: "add_notes", payload: { clip: clipId, notes: [note] } }],
   };
 }
 
-export function makeDeleteNoteCommand(clipId: string, note: MidiNote): Batch {
+export function makeDeleteNoteCommand(clipId: string, note: MidiNote, t: TranslateFn = defaultT): Batch {
   return {
-    label: "MIDIノートを削除",
+    label: t("cmd.deleteMidiNoteSingle"),
     commands: [{ kind: "delete_notes", payload: { clip: clipId, notes: [note] } }],
   };
 }
 
-export function makeMoveNoteCommand(clipId: string, note: MidiNote, start: number): Batch {
+export function makeMoveNoteCommand(clipId: string, note: MidiNote, start: number, t: TranslateFn = defaultT): Batch {
   return {
-    label: "MIDIノートを移動",
+    label: t("cmd.moveMidiNoteSingle"),
     commands: [{ kind: "move_notes", payload: { clip: clipId, from: [note], start } }],
   };
 }
 
-export function makeResizeNoteCommand(clipId: string, note: MidiNote, len: number): Batch {
+export function makeResizeNoteCommand(clipId: string, note: MidiNote, len: number, t: TranslateFn = defaultT): Batch {
   return {
-    label: "MIDIノートの長さを変更",
+    label: t("cmd.resizeMidiNoteSingle"),
     commands: [{ kind: "resize_notes", payload: { clip: clipId, from: [note], len } }],
   };
 }
@@ -622,9 +639,10 @@ export function makeSetNoteVelocityCommand(
   clipId: string,
   note: MidiNote,
   velocity: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: "MIDIベロシティを設定",
+    label: t("cmd.setMidiVelocity"),
     commands: [
       { kind: "set_note_velocity", payload: { clip: clipId, from: [note], velocity } },
     ],
@@ -636,9 +654,10 @@ export function makeQuantizeNotesCommand(
   notes: MidiNote[],
   grid: number,
   strength: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: "MIDIノートをクオンタイズ",
+    label: t("cmd.quantizeMidiNotes"),
     commands: [
       {
         kind: "quantize_notes",
@@ -652,9 +671,10 @@ export function makeTransposeNotesCommand(
   clipId: string,
   notes: MidiNote[],
   semitones: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: `MIDIノートを${semitones >= 0 ? "+" : ""}${semitones}半音転調`,
+    label: t("cmd.transposeMidiNotesBy", { semitones: `${semitones >= 0 ? "+" : ""}${semitones}` }),
     commands: [
       {
         kind: "transpose_notes",
@@ -670,9 +690,10 @@ export function makeHumanizeNotesCommand(
   timingRange: number,
   velocityRange: number,
   seed: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: "MIDIノートをヒューマナイズ",
+    label: t("cmd.humanizeMidiNotes"),
     commands: [
       {
         kind: "humanize_notes",
@@ -691,9 +712,10 @@ export function makeHumanizeNotesCommand(
 export function makeLegatoNotesCommand(
   clipId: string,
   notes: MidiNote[],
+  t: TranslateFn = defaultT,
 ): Batch {
   return {
-    label: "MIDIノートをレガートに整形",
+    label: t("cmd.legatoMidiNotes"),
     commands: [
       {
         kind: "legato_notes",
@@ -758,7 +780,7 @@ function ClipInspector({
   const commitGain = async (next = gain) => {
     if (next !== clip.gain_db) {
       const applied = await onApplyBatch({
-        label: "Set clip gain",
+        label: t("cmd.setClipGain"),
         commands: [
           { kind: "set_clip_gain", payload: { clip: clip.clip_id, gain: next } },
         ],
@@ -770,7 +792,7 @@ function ClipInspector({
     const ms = edge === "start" ? fadeInMs : fadeOutMs;
     const curve = edge === "start" ? fadeInCurve : fadeOutCurve;
     onApplyBatch({
-      label: edge === "start" ? "Set fade in" : "Set fade out",
+      label: edge === "start" ? t("cmd.setFadeIn") : t("cmd.setFadeOut"),
       commands: [
         {
           kind: "set_fade",
@@ -879,7 +901,7 @@ function ClipInspector({
               onChange={(event) => setStretchFactor(Number(event.target.value))} />
           </label>
           <button disabled={busy || !Number.isFinite(stretchFactor) || stretchFactor <= 0} onClick={() => onApplyBatch({
-            label: "Set clip stretch",
+            label: t("cmd.setClipStretch"),
             commands: [{ kind: "set_clip_stretch", payload: {
               clip_id: clip.clip_id,
               mode: stretchMode === "rate"
@@ -894,13 +916,13 @@ function ClipInspector({
               disabled={busy} onChange={(event) => setPitchSemitones(Number(event.target.value))} />
           </label>
           <button disabled={busy || !Number.isFinite(pitchSemitones) || pitchSemitones < -24 || pitchSemitones > 24}
-            onClick={() => onApplyBatch({ label: "Set clip pitch", commands: [{ kind: "set_clip_pitch",
+            onClick={() => onApplyBatch({ label: t("cmd.setClipPitch"), commands: [{ kind: "set_clip_pitch",
               payload: { clip: clip.clip_id, semitones: pitchSemitones } }] })}>
             {t("clip.applyPitch")}
           </button>
           <label>
             <input type="checkbox" checked={audioContent?.looped ?? false} disabled={busy}
-              onChange={(event) => onApplyBatch({ label: "Set clip loop", commands: [{ kind: "set_clip_loop",
+              onChange={(event) => onApplyBatch({ label: t("cmd.setClipLoop"), commands: [{ kind: "set_clip_loop",
                 payload: { clip: clip.clip_id, looped: event.target.checked } }] })} />
             <span>{t("clip.loopSource")}</span>
           </label>
@@ -929,7 +951,7 @@ function ClipInspector({
                 if (maxVal > 0.0001) {
                   const targetDb = 20 * Math.log10(1.0 / maxVal);
                   onApplyBatch({
-                    label: "Normalize clip",
+                    label: t("cmd.normalizeClip"),
                     commands: [
                       {
                         kind: "set_clip_gain",
@@ -1043,6 +1065,10 @@ export default function App() {
   const backend = ui.backend ?? ui.project?.backend;
   const [mixDraft, setMixDraft] = useState<Record<string, Partial<{ gain: number; pan: number }>>>({});
   const [sendsDraft, setSendsDraft] = useState<Record<string, number>>({});
+  const [pluginBusLayouts, setPluginBusLayouts] = useState<PluginBusLayout[]>([]);
+  const layoutsRequest = useRef(0);
+  const [layoutsLoading, setLayoutsLoading] = useState(false);
+  const [layoutsError, setLayoutsError] = useState<string | null>(null);
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
   const [snapMode, setSnapMode] = useState<SnapMode>("off");
@@ -1421,6 +1447,36 @@ export default function App() {
     void fetchMcpUrl();
   }, []);
 
+  const layoutsProjectPath = ui.project?.project_path;
+  const layoutsRevision = ui.project?.revision;
+  const refreshPluginBusLayouts = useCallback(async () => {
+    const request = ++layoutsRequest.current;
+    if (layoutsProjectPath === undefined) {
+      setPluginBusLayouts([]);
+      setLayoutsLoading(false);
+      setLayoutsError(null);
+      return;
+    }
+    setLayoutsLoading(true);
+    setLayoutsError(null);
+    try {
+      const layouts = await invoke<PluginBusLayout[]>("get_plugin_bus_layouts");
+      if (request !== layoutsRequest.current) return;
+      setPluginBusLayouts(layouts);
+    } catch {
+      if (request !== layoutsRequest.current) return;
+      setPluginBusLayouts([]);
+      setLayoutsError("unavailable");
+    } finally {
+      if (request === layoutsRequest.current) setLayoutsLoading(false);
+    }
+  }, [layoutsProjectPath, layoutsRevision]);
+
+  useEffect(() => {
+    void refreshPluginBusLayouts();
+    return () => { ++layoutsRequest.current; };
+  }, [refreshPluginBusLayouts]);
+
   useEffect(() => {
     registerAutomationSource(() => ({
       project: ui.project,
@@ -1590,7 +1646,11 @@ export default function App() {
           // multi-file import shows finished clips as they arrive.
           if (!frontendDeliveryFrozen()) await refresh();
         } catch (error) {
-          throw new Error(`${fileName}: ${errorMessage(error)}`);
+          const message =
+            error instanceof Error && error.message === IMPORT_FAILED_MARKER ? t("importJob.failed")
+            : error instanceof Error && error.message === IMPORT_CANCELLED_MARKER ? t("importJob.cancelled")
+            : errorMessage(error);
+          throw new Error(`${fileName}: ${message}`);
         }
       }
     } catch (error) {
@@ -1621,6 +1681,8 @@ export default function App() {
   );
 
   const [isSaving, setIsSaving] = useState(false);
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
     if (saveGateRef.current) return;
@@ -1642,7 +1704,7 @@ export default function App() {
   const addAudioTrack = useCallback(async () => {
     const id = crypto.randomUUID();
     const name = `Audio ${tracks.length + 1}`;
-    if (await applyBatch({ label: `オーディオトラック「${name}」を追加`, commands: [{ kind: "add_track", payload: { id, kind: "audio", name } }] })) {
+    if (await applyBatch({ label: t("cmd.addAudioTrackNamed", { name }), commands: [{ kind: "add_track", payload: { id, kind: "audio", name } }] })) {
       setSelectedTrackId(id);
     }
   }, [applyBatch, tracks.length]);
@@ -1651,7 +1713,7 @@ export default function App() {
     const id = crypto.randomUUID();
     const name = `Audio ${tracks.length + 1}`;
     const created = await applyBatch({
-      label: `録音用トラック「${name}」を追加`,
+      label: t("cmd.addRecordingTrackNamed", { name }),
       commands: [{ kind: "add_track", payload: { id, kind: "audio", name } }],
     });
     if (!created) return;
@@ -1687,7 +1749,7 @@ export default function App() {
 
   const addMidiTrack = useCallback(async () => {
     const id = crypto.randomUUID();
-    if (await applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID()))) {
+    if (await applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID(), t))) {
       setSelectedTrackId(id);
     }
   }, [applyBatch, tracks.length]);
@@ -1738,7 +1800,7 @@ export default function App() {
       return;
     }
     void applyBatch({
-      label: transport.loop_enabled ? "Disable loop" : "Enable loop",
+      label: transport.loop_enabled ? t("cmd.disableLoop") : t("cmd.enableLoop"),
       commands: [{
         kind: "set_loop_region",
         payload: {
@@ -1864,6 +1926,67 @@ export default function App() {
       }
     },
     [refresh, t],
+  );
+
+  const handleOpenPluginEditor = useCallback(async (instanceId: string) => {
+    try {
+      await invoke("open_plugin_editor", { instanceId });
+    } catch (error) {
+      console.error("Failed to open plugin editor:", error);
+    }
+  }, []);
+
+  const handleInsertPluginFromCatalog = useCallback(
+    (plugin: PluginCatalogEntry) => {
+      const currentSelectedTrack = tracks.find((track) => track.track_id === selectedTrackId) ?? null;
+      const instanceId = crypto.randomUUID();
+
+      if (plugin.role === "instrument") {
+        if (currentSelectedTrack && currentSelectedTrack.kind === "midi") {
+          const at = currentSelectedTrack.effects.length;
+          void applyBatch(
+            makeInsertPluginCommand(
+              currentSelectedTrack.track_id,
+              plugin.id,
+              instanceId,
+              at,
+              plugin.name,
+              t,
+            ),
+          );
+        } else {
+          // If no track or selected track is audio/bus, add a new MIDI track with this exact instrument
+          const newTrackId = crypto.randomUUID();
+          void applyBatch(
+            makeAddMidiTrackWithInstrumentCommand(
+              newTrackId,
+              plugin.name || `MIDI ${tracks.length + 1}`,
+              plugin.id,
+              instanceId,
+              t,
+            ),
+          );
+        }
+      } else {
+        const targetTrack = currentSelectedTrack || tracks[0];
+        if (targetTrack) {
+          const at = targetTrack.effects.length;
+          void applyBatch(
+            makeInsertPluginCommand(
+              targetTrack.track_id,
+              plugin.id,
+              instanceId,
+              at,
+              plugin.name,
+              t,
+            ),
+          );
+        }
+      }
+
+      setShowSettings(false);
+    },
+    [selectedTrackId, tracks, applyBatch],
   );
 
   useEffect(() => {
@@ -2113,7 +2236,7 @@ export default function App() {
         event.preventDefault();
         const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
         if (selectedTrack) {
-          void applyBatch(makeSetTrackCommand(selectedTrack.track_id, { type: "mute", value: !selectedTrack.mute }, selectedTrack.name), "keyboard", "command.set_track_param", ui.project?.revision);
+          void applyBatch(makeSetTrackCommand(selectedTrack.track_id, { type: "mute", value: !selectedTrack.mute }, selectedTrack.name, t), "keyboard", "command.set_track_param", ui.project?.revision);
         }
         return;
       }
@@ -2251,7 +2374,7 @@ export default function App() {
     const pending = pendingMix[track.track_id];
     const value = nextValue ?? (type === "volume" ? pending.gain : pending.pan);
     void trackPreview(track.track_id, type).commit(async () => {
-      const applied = await applyBatch(makeSetTrackCommand(track.track_id, { type, value }, track.name));
+      const applied = await applyBatch(makeSetTrackCommand(track.track_id, { type, value }, track.name, t));
       // A finished gesture must stop masking authoritative state, including Undo.
       // Keep a newer gesture (or the other parameter) if it arrived while committing.
       clearMixDraft(track.track_id, type, value);
@@ -2282,14 +2405,22 @@ export default function App() {
     }));
   };
 
-  const commitSendGain = (source: string, destination: string, gain: number, enabled: boolean, pre_fader: boolean) => {
+  const commitSendGain = (
+    source: string,
+    destination: string,
+    gain: number,
+    enabled: boolean,
+    pre_fader: boolean,
+    source_output?: PluginBusPort | null,
+    destination_input?: PluginBusPort | null,
+  ) => {
     setSendsDraft(current => {
       const next = { ...current };
       delete next[`${source}:${destination}`];
       return next;
     });
     void applyBatch({
-      label: "Set send gain",
+      label: t("cmd.setSendGain"),
       commands: [{
         kind: "upsert_send",
         payload: {
@@ -2298,8 +2429,10 @@ export default function App() {
           gain,
           enabled,
           pre_fader,
-        }
-      }]
+          source_output: source_output ?? null,
+          destination_input: destination_input ?? null,
+        },
+      }],
     });
   };
 
@@ -2308,6 +2441,100 @@ export default function App() {
       const next = { ...current };
       delete next[`${source}:${destination}`];
       return next;
+    });
+  };
+
+  const toggleSendPreFader = (send: SendRoute) => {
+    void applyBatch({
+      label: t("cmd.toggleSendPreFader"),
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: send.enabled,
+          pre_fader: !send.pre_fader,
+          source_output: send.source_output ?? null,
+          destination_input: send.destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const toggleSendEnabled = (send: SendRoute) => {
+    void applyBatch({
+      label: t("cmd.toggleSendEnable"),
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: !send.enabled,
+          pre_fader: send.pre_fader,
+          source_output: send.source_output ?? null,
+          destination_input: send.destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const removeSendRoute = (send: SendRoute) => {
+    void applyBatch({
+      label: t("cmd.removeSend"),
+      commands: [{
+        kind: "remove_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+        },
+      }],
+    });
+  };
+
+  const addSendRoute = (
+    source: string,
+    destination: string,
+    destination_input?: PluginBusPort | null,
+    source_output?: PluginBusPort | null,
+  ) => {
+    void applyBatch({
+      label: t("cmd.addSend"),
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source,
+          destination,
+          gain: 0,
+          enabled: true,
+          pre_fader: false,
+          source_output: source_output ?? null,
+          destination_input: destination_input ?? null,
+        },
+      }],
+    });
+  };
+
+  const updateSendRoute = (
+    send: SendRoute,
+    newSourceOutput?: PluginBusPort | null,
+    newDestinationInput?: PluginBusPort | null,
+  ) => {
+    void applyBatch({
+      label: t("cmd.updateSendRoute"),
+      commands: [{
+        kind: "upsert_send",
+        payload: {
+          source: send.source,
+          destination: send.destination,
+          gain: send.gain,
+          enabled: send.enabled,
+          pre_fader: send.pre_fader,
+          source_output: newSourceOutput !== undefined ? newSourceOutput : (send.source_output ?? null),
+          destination_input: newDestinationInput !== undefined ? newDestinationInput : (send.destination_input ?? null),
+        },
+      }],
     });
   };
 
@@ -2321,14 +2548,14 @@ export default function App() {
   const startBeatProject = async () => {
     setShowProjectStart(false);
     const trackId = crypto.randomUUID();
-    const created = await applyBatch(makeAddMidiTrackWithSynthCommand(trackId, "Beat", crypto.randomUUID()), "ui", "project.start_beat", ui.project?.revision);
+    const created = await applyBatch(makeAddMidiTrackWithSynthCommand(trackId, "Beat", crypto.randomUUID(), t), "ui", "project.start_beat", ui.project?.revision);
     if (created) await createMidiClip(trackId, 0);
   };
 
   const startGuidedTemplate = async () => {
     setShowProjectStart(false);
     const trackId = crypto.randomUUID();
-    const created = await applyBatch(makeAddMidiTrackWithSynthCommand(trackId, t("projectStart.guideTrack"), crypto.randomUUID()), "ui", "project.start_guided", ui.project?.revision);
+    const created = await applyBatch(makeAddMidiTrackWithSynthCommand(trackId, t("projectStart.guideTrack"), crypto.randomUUID(), t), "ui", "project.start_guided", ui.project?.revision);
     if (!created) return;
     await createMidiClip(trackId, 0);
     await applyBatch({
@@ -2509,29 +2736,30 @@ export default function App() {
     ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
     : recentFiles;
   const paletteCommands = [
-    { label: "Import audio", icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
-    { label: "Add audio track", icon: "audio" as const, action: () => void addAudioTrack() },
-    { label: "Add MIDI track", icon: "instrument" as const, action: () => void addMidiTrack() },
-    ...(selectedTrack?.kind === "midi" ? [{ label: "Create MIDI clip", icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
-    { label: "Save project", icon: "save" as const, action: () => void saveProject() },
-    { label: "Ask Partner about selection", icon: "partner" as const, action: () => revealContextPanel("partner") },
-    { label: browserOpen ? "Hide Library Browser" : "Show Library Browser", icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
+    { label: t("cmd.importAudio"), icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
+    { label: t("cmd.addAudioTrack"), icon: "audio" as const, action: () => void addAudioTrack() },
+    { label: t("cmd.addMidiTrackAction"), icon: "instrument" as const, action: () => void addMidiTrack() },
+    ...(selectedTrack?.kind === "midi" ? [{ label: t("cmd.createMidiClip"), icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
+    { label: t("cmd.saveProject"), icon: "save" as const, action: () => void saveProject() },
+    { label: t("app.saveAsTemplate"), icon: "template" as const, action: () => setShowSaveTemplate(true) },
+    { label: t("cmd.askPartnerAboutSelection"), icon: "partner" as const, action: () => revealContextPanel("partner") },
+    { label: browserOpen ? t("cmd.hideLibraryBrowser") : t("cmd.showLibraryBrowser"), icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
   ];
-  const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: `Rename ${track.name}`, commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
+  const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
     effect: TrackDetail["effects"][number],
     paramId: string,
     value: number,
   ): Promise<boolean> => {
-    return applyBatch(makeSetEffectParamCommand(effect, paramId, value));
+    return applyBatch(makeSetEffectParamCommand(effect, paramId, value, t));
   };
 
   if (!ui.project) {
     return (
       <main className="loading">
         <h1>Float DAW</h1>
-        <p>{ui.error ?? "Opening project…"}</p>
+        <p>{ui.error ?? t("app.openingProject")}</p>
         {ui.error && (
           <button onClick={() => window.location.reload()} className="retry-button" style={{ marginTop: "16px", padding: "8px 16px" }}>
             {t("error.retry")}
@@ -2583,7 +2811,7 @@ export default function App() {
             <kbd>⌘F</kbd>
           </label>
         </div>
-        <nav className="browser-tabs" aria-label="Browser categories">
+        <nav className="browser-tabs" aria-label={t("browser.categoriesAriaLabel")}>
           <button className="active">{t("browser.add")}</button><button>{t("browser.tabProject")}</button><button onClick={() => void addLoopFolder()}>{t("browser.loops")}</button>
         </nav>
         <div className="browser-tree">
@@ -2627,7 +2855,7 @@ export default function App() {
               <small>{t("browser.recentMediaDetail")}</small>
             </span>
           </button>
-          <button className="tree-item" disabled title="Coming soon">
+          <button className="tree-item" disabled title={t("ui.comingSoon")}>
             <i style={{ background: "transparent" }} />
             <span>
               <strong title={t("browser.favorites")}>{t("browser.favorites")}</strong>
@@ -2757,7 +2985,7 @@ export default function App() {
                   }}
                   style={{ width: "100%", padding: "6px 8px", fontSize: "11px", cursor: "pointer", background: "var(--warning-soft)", border: "none", color: "var(--text-primary)", fontWeight: "bold", borderRadius: "3px" }}
                 >
-                  Import to Track
+                  {t("app.importToTrack")}
                 </button>
               </div>
             )}
@@ -2803,6 +3031,14 @@ export default function App() {
               className="save-project-button" aria-busy={isSaving}
             >
               {t("app.save")}
+            </button>
+            <button
+              disabled={ui.busy || isSaving}
+              onClick={() => setShowSaveTemplate(true)}
+              className="save-template-button"
+              title={t("app.saveAsTemplate")}
+            >
+              {t("app.saveAsTemplate")}
             </button>
             <button
               className="settings-button"
@@ -2897,7 +3133,7 @@ export default function App() {
                 const bpm = Number((event.target as HTMLInputElement).value);
                 if (Number.isFinite(bpm) && bpm > 0 && bpm !== ui.project?.tempo_bpm) {
                   void applyBatch({
-                    label: `Set tempo ${bpm} BPM`,
+                    label: t("cmd.setTempoBpm", { bpm }),
                     commands: [{ kind: "set_tempo", payload: { bpm, at: null } }],
                   });
                 }
@@ -2949,7 +3185,7 @@ export default function App() {
               const bpm = Number(bpmText);
               if (!Number.isFinite(beat) || beat <= 0 || !Number.isFinite(bpm) || bpm <= 0) return;
               void applyBatch({
-                label: `Add tempo ${bpm} BPM`,
+                label: t("cmd.addTempoBpm", { bpm }),
                 commands: [{ kind: "add_tempo_change", payload: {
                   id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm,
                 } }],
@@ -2960,13 +3196,13 @@ export default function App() {
             <span className="tempo-map-entry" key={change.id}>
               <button
                 disabled={ui.busy}
-                title="Edit BPM"
+                title={t("tempomap.editBpmTitle")}
                 onClick={() => {
                   const value = window.prompt(t("tempomap.promptTempo"), String(change.bpm));
                   if (value === null) return;
                   const bpm = Number(value);
                   if (Number.isFinite(bpm) && bpm > 0) void applyBatch({
-                    label: `Set tempo ${bpm} BPM`,
+                    label: t("cmd.setTempoBpm", { bpm }),
                     commands: [{ kind: "set_tempo_change_bpm", payload: { id: change.id, bpm } }],
                   });
                 }}
@@ -2976,14 +3212,14 @@ export default function App() {
                 if (value === null) return;
                 const beat = Number(value);
                 if (Number.isFinite(beat) && beat > 0) void applyBatch({
-                  label: "Move tempo change",
+                  label: t("cmd.moveTempoChange"),
                   commands: [{ kind: "move_tempo_change", payload: {
                     id: change.id, position: Math.round(beat * 960_000),
                   } }],
                 });
               }}>{t("tempomap.move")}</button>}
               {index > 0 && <button disabled={ui.busy} onClick={() => void applyBatch({
-                label: "Delete tempo change",
+                label: t("cmd.deleteTempoChange"),
                 commands: [{ kind: "delete_tempo_change", payload: { id: change.id } }],
               })}>{t("tempomap.delete")}</button>}
             </span>
@@ -2994,7 +3230,7 @@ export default function App() {
 
         <section className="timeline-section">
           <SectionNavigator project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} busy={ui.busy}
-            onAdd={name => applyBatch({ label: `Add section ${name}`, commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />
+            onAdd={name => applyBatch({ label: t("cmd.addSectionNamed", { name }), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name, position: { type: "absolute", start: transport?.position_sample ?? 0 } } }] })} />
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
@@ -3031,14 +3267,14 @@ export default function App() {
                   onMixChange={(type, value) => previewMix(track, type, value)}
                   onCommit={(type, value) => commitMix(track, type, value)}
                   onCancel={type => cancelMix(track, type)}
-                  onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue, track.name))}
+                  onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue, track.name, t))}
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => {
                     if (window.confirm(t("confirm.deleteTrack", { name: track.name }))) {
-                      void run(() => invoke("confirm_destructive", { batch: { label: `Delete ${track.name}`, commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }));
+                      void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }));
                     }
                   }}
-                  onReorder={toIndex => void applyBatch({ label: `Reorder ${track.name}`, commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })}
+                  onReorder={toIndex => void applyBatch({ label: t("cmd.reorderTrackNamed", { track: track.name }), commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })}
                   customColor={trackColors[track.track_id]}
                   onColorChange={color => handleTrackColorChange(track.track_id, color)}
                   expanded={expandedTrackIds.has(track.track_id)}
@@ -3053,7 +3289,7 @@ export default function App() {
                   parameterMetadata={parameterMetadata}
                   onAddAutomationLane={(instanceId, paramId, defaultValue) => {
                     void applyBatch({
-                      label: "Add automation lane",
+                      label: t("cmd.addAutomationLane"),
                       commands: [
                         {
                           kind: "add_automation_point",
@@ -3068,7 +3304,7 @@ export default function App() {
                   }}
                   onClearAutomation={(instanceId, paramId) => {
                     void applyBatch({
-                      label: "Clear automation",
+                      label: t("cmd.clearAutomation"),
                       commands: [
                         {
                           kind: "clear_automation",
@@ -3147,7 +3383,7 @@ export default function App() {
           aria-valuemin={200}
           aria-valuemax={Math.max(200, windowHeight - 300)}
           aria-valuenow={bottomHeight}
-          aria-label="Mixer and Editor panel height resizer"
+          aria-label={t("layout.resizerMixerEditor")}
           className="resizer-bottom"
           hidden={!detailVisible}
           onPointerDown={handleBottomPointerDown}
@@ -3162,7 +3398,7 @@ export default function App() {
             <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
             <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
           </div>}
-          <nav className="deck-tabs" role="tablist" aria-label="Editor detail panels">
+          <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
             {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
           </nav>
           {bottomTab === "mixer" && <div className="mixer-strips">
@@ -3183,132 +3419,27 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name))}>S</button></div>
+              <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}>S</button></div>
               {track.kind !== "master" && (
-                <div className="mixer-sends">
-                  <span className="sends-title">{t("track.sends")}</span>
-                  <div className="sends-list">
-                    {(ui.project?.sends || []).filter(s => s.source === track.track_id).map(send => {
-                      const destTrack = tracks.find(t => t.track_id === send.destination);
-                      const key = `${send.source}:${send.destination}`;
-                      const gainValue = sendsDraft[key] ?? send.gain;
-                      return (
-                        <div key={send.destination} className="mixer-send-item">
-                          <span className="send-dest-name">{destTrack?.name ?? send.destination}</span>
-                          <div className="send-controls">
-                            <Knob
-                              value={gainValue}
-                              min={-60}
-                              max={6}
-                              defaultValue={0}
-                              label="Gain"
-                              onChange={gain => previewSendGain(track.track_id, send.destination, gain)}
-                              onCommit={value => commitSendGain(track.track_id, send.destination, value, send.enabled, send.pre_fader)}
-                              onCancel={() => cancelSendGain(track.track_id, send.destination)}
-                            />
-                            <button
-                              className={`send-pre-toggle ${send.pre_fader ? "active" : ""}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Toggle send pre-fader",
-                                  commands: [{
-                                    kind: "upsert_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination,
-                                      gain: send.gain,
-                                      enabled: send.enabled,
-                                      pre_fader: !send.pre_fader
-                                    }
-                                  }]
-                                });
-                              }}
-                              title={t("track.prePost")}
-                            >
-                              {send.pre_fader ? "PRE" : "POST"}
-                            </button>
-                            <button
-                              className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Toggle send enable",
-                                  commands: [{
-                                    kind: "upsert_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination,
-                                      gain: send.gain,
-                                      enabled: !send.enabled,
-                                      pre_fader: send.pre_fader
-                                    }
-                                  }]
-                                });
-                              }}
-                            >
-                              {send.enabled ? "On" : "Off"}
-                            </button>
-                            <button
-                              className="send-remove-btn" aria-label={t("track.removeSend")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void applyBatch({
-                                  label: "Remove send",
-                                  commands: [{
-                                    kind: "remove_send",
-                                    payload: {
-                                      source: track.track_id,
-                                      destination: send.destination
-                                    }
-                                  }]
-                                });
-                              }}
-                              title={t("track.removeSend")}
-                            >
-                              <Icon name="close" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="add-send-wrapper">
-                    <select
-                      className="add-send-select"
-                      onClick={e => e.stopPropagation()}
-                      onChange={e => {
-                        e.stopPropagation();
-                        const dest = e.target.value;
-                        if (dest) {
-                          void applyBatch({
-                            label: "Add send",
-                            commands: [{
-                              kind: "upsert_send",
-                              payload: {
-                                source: track.track_id,
-                                destination: dest,
-                                gain: 0,
-                                enabled: true,
-                                pre_fader: false
-                              }
-                            }]
-                          });
-                          e.target.value = "";
-                        }
-                      }}
-                    >
-                      <option value="">{t("track.addSend")}</option>
-                      {tracks
-                        .filter(t => t.kind === "bus" && t.track_id !== track.track_id)
-                        .map(t => (
-                          <option key={t.track_id} value={t.track_id}>
-                            {t.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                </div>
+                <TrackSends
+                  track={track}
+                  tracks={tracks}
+                  sends={ui.project?.sends || []}
+                  sendsDraft={sendsDraft}
+                  layouts={pluginBusLayouts}
+                  layoutsLoading={layoutsLoading}
+                  layoutsError={layoutsError}
+                  onRefreshLayouts={refreshPluginBusLayouts}
+                  variant="mixer"
+                  onPreviewGain={previewSendGain}
+                  onCommitGain={commitSendGain}
+                  onCancelGain={cancelSendGain}
+                  onTogglePreFader={toggleSendPreFader}
+                  onToggleEnabled={toggleSendEnabled}
+                  onRemoveSend={removeSendRoute}
+                  onAddSend={addSendRoute}
+                  onUpdateSendRoute={updateSendRoute}
+                />
               )}
             </article>)}
           </div>}
@@ -3317,7 +3448,7 @@ export default function App() {
               <div className="real-device-chain">
                 <div className="effect-add">
                   <button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>
-                  {effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}
+                  {effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length, t)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}
                 </div>
                 {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
                   const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
@@ -3325,7 +3456,7 @@ export default function App() {
                     const reordered = [...selectedTrack.effects];
                     const [item] = reordered.splice(index, 1);
                     reordered.splice(index + offset, 0, item);
-                    void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, `Move ${effect.plugin_id.id}`));
+                    void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: effect.plugin_id.id })));
                   };
                   
                   const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
@@ -3340,12 +3471,21 @@ export default function App() {
                             : effect.plugin_id.id)}
                       </strong>
                       <div className="device-actions">
+                        <button
+                          type="button"
+                          className="btn-open-plugin-editor"
+                          onClick={() => void handleOpenPluginEditor(effect.id)}
+                          aria-label={t("pluginEditor.openInWindow")}
+                          title={t("pluginEditor.openInWindow")}
+                        >
+                          {t("pluginEditor.openInWindow")}
+                        </button>
                         <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
                         <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
-                        <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), `Remove ${effect.plugin_id.id}`))}>{t("device.remove")}</button>
+                        <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}>{t("device.remove")}</button>
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
-                      <button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: `${effect.enabled ? "Bypass" : "Enable"} ${effect.plugin_id.id}`, commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
+                      <button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
                       {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}
                       
                       {isDynamics && (
@@ -3353,7 +3493,12 @@ export default function App() {
                       )}
 
                       {effect.plugin_id.id === "float.synth" ? (
-                        <SynthDevice effect={effect} onApplyBatch={batch => applyBatch(batch)} />
+                        <SynthDevice
+                          params={effect.params}
+                          instanceId={effect.id}
+                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
+                          onApplyPreset={(preset) => void applyBatch(makeSynthPresetCommand(effect, preset, t))}
+                        />
                       ) : (
                         <div className="effect-param-grid">
                           {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (
@@ -3375,117 +3520,25 @@ export default function App() {
                 })}
               </div>
               {selectedTrack.kind !== "master" && (
-                <div className="device-sends-panel">
-                  <h3>{t("track.sends")}</h3>
-                  <div className="device-sends-list">
-                    {(ui.project?.sends || []).filter(s => s.source === selectedTrack.track_id).map(send => {
-                      const destTrack = tracks.find(t => t.track_id === send.destination);
-                      const key = `${send.source}:${send.destination}`;
-                      const gainValue = sendsDraft[key] ?? send.gain;
-                      return (
-                        <div key={send.destination} className="device-send-item">
-                          <span className="send-dest-name">{destTrack?.name ?? send.destination}</span>
-                          <div className="send-controls">
-                            <Knob
-                              value={gainValue}
-                              min={-60}
-                              max={6}
-                              defaultValue={0}
-                              label="Gain"
-                              onChange={gain => previewSendGain(selectedTrack.track_id, send.destination, gain)}
-                              onCommit={value => commitSendGain(selectedTrack.track_id, send.destination, value, send.enabled, send.pre_fader)}
-                              onCancel={() => cancelSendGain(selectedTrack.track_id, send.destination)}
-                            />
-                            <button
-                              className={`send-pre-toggle ${send.pre_fader ? "active" : ""}`}
-                              onClick={() => void applyBatch({
-                                label: "Toggle send pre-fader",
-                                commands: [{
-                                  kind: "upsert_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination,
-                                    gain: send.gain,
-                                    enabled: send.enabled,
-                                    pre_fader: !send.pre_fader
-                                  }
-                                }]
-                              })}
-                            >
-                              {send.pre_fader ? "PRE" : "POST"}
-                            </button>
-                            <button
-                              className={`send-enable-toggle ${send.enabled ? "active" : ""}`}
-                              onClick={() => void applyBatch({
-                                label: "Toggle send enable",
-                                commands: [{
-                                  kind: "upsert_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination,
-                                    gain: send.gain,
-                                    enabled: !send.enabled,
-                                    pre_fader: send.pre_fader
-                                  }
-                                }]
-                              })}
-                            >
-                              {send.enabled ? "On" : "Off"}
-                            </button>
-                            <button
-                              className="send-remove-btn"
-                              onClick={() => void applyBatch({
-                                label: "Remove send",
-                                commands: [{
-                                  kind: "remove_send",
-                                  payload: {
-                                    source: selectedTrack.track_id,
-                                    destination: send.destination
-                                  }
-                                }]
-                              })}
-                            >
-                              <Icon name="close" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <div className="device-add-send-wrapper">
-                    <select
-                      className="add-send-select"
-                      onChange={e => {
-                        const dest = e.target.value;
-                        if (dest) {
-                          void applyBatch({
-                            label: "Add send",
-                            commands: [{
-                              kind: "upsert_send",
-                              payload: {
-                                source: selectedTrack.track_id,
-                                destination: dest,
-                                gain: 0,
-                                enabled: true,
-                                pre_fader: false
-                              }
-                            }]
-                          });
-                          e.target.value = "";
-                        }
-                      }}
-                    >
-                      <option value="">{t("track.addSend")}</option>
-                      {tracks
-                        .filter(t => t.kind === "bus" && t.track_id !== selectedTrack.track_id)
-                        .map(t => (
-                          <option key={t.track_id} value={t.track_id}>
-                            {t.name}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                </div>
+                <TrackSends
+                  track={selectedTrack}
+                  tracks={tracks}
+                  sends={ui.project?.sends || []}
+                  sendsDraft={sendsDraft}
+                  layouts={pluginBusLayouts}
+                  layoutsLoading={layoutsLoading}
+                  layoutsError={layoutsError}
+                  onRefreshLayouts={refreshPluginBusLayouts}
+                  variant="device"
+                  onPreviewGain={previewSendGain}
+                  onCommitGain={commitSendGain}
+                  onCancelGain={cancelSendGain}
+                  onTogglePreFader={toggleSendPreFader}
+                  onToggleEnabled={toggleSendEnabled}
+                  onRemoveSend={removeSendRoute}
+                  onAddSend={addSendRoute}
+                  onUpdateSendRoute={updateSendRoute}
+                />
               )}
             </div>
           ))}
@@ -3527,34 +3580,34 @@ export default function App() {
 
       <aside className="ai-pane" aria-label={t("inspector.askPartner")} hidden={!contextOpen}>
         <div className="context-header">
-          <div><span className="eyebrow">CONTEXT</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
+          <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
           <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
-        <nav className="context-tabs" role="tablist" aria-label="Context panels">
+        <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")}>
           {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
         </nav>
         {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel">
           <div className="semantic-panel">
             <div className="section-heading">
               <div>
-                <h2>Semantic</h2>
-                <span>{semanticSummary?.semantic_available ? "available" : "unavailable"}</span>
+                <h2>{t("context.semanticTitle")}</h2>
+                <span>{semanticSummary?.semantic_available ? t("context.available") : t("context.unavailable")}</span>
               </div>
             </div>
             <div className="semantic-row">
-              <strong>Similar</strong>
-              <span>{semanticSummary?.similarity.matches.length ?? 0} matches</span>
+              <strong>{t("context.similarTitle")}</strong>
+              <span>{t("context.matchesCount", { count: semanticSummary?.similarity.matches.length ?? 0 })}</span>
             </div>
             <div className="semantic-row">
-              <strong>Proposal spacing</strong>
+              <strong>{t("context.proposalSpacing")}</strong>
               <span>
                 {semanticSummary?.diversification.proposals
                   .map((proposal) =>
                     proposal.nearest_distance === null
-                      ? "n/a"
+                      ? t("common.na")
                       : proposal.nearest_distance.toFixed(3),
                   )
-                  .join(" · ") || "n/a"}
+                  .join(" · ") || t("common.na")}
               </span>
             </div>
           </div>
@@ -3733,7 +3786,7 @@ export default function App() {
                   )}
                   {draft.semantic_distance && (
                     <div className="semantic-chip">
-                      {t("partner.semanticSpacing", { distance: draft.semantic_distance.nearest_distance === null ? "n/a" : draft.semantic_distance.nearest_distance.toFixed(3) })}
+                      {t("partner.semanticSpacing", { distance: draft.semantic_distance.nearest_distance === null ? t("common.na") : draft.semantic_distance.nearest_distance.toFixed(3) })}
                     </div>
                   )}
                   <ul>
@@ -3751,9 +3804,9 @@ export default function App() {
                       )}
                       <span>
                         Δ LUFS{" "}
-                        {previews[draft.draft_id].delta.integrated_lufs?.toFixed(2) ?? "n/a"} ·
+                        {previews[draft.draft_id].delta.integrated_lufs?.toFixed(2) ?? t("common.na")} ·
                         Δ Peak{" "}
-                        {previews[draft.draft_id].delta.true_peak_dbtp?.toFixed(2) ?? "n/a"} dB
+                        {previews[draft.draft_id].delta.true_peak_dbtp?.toFixed(2) ?? t("common.na")} dB
                       </span>
                     </div>
                   )}
@@ -3772,16 +3825,16 @@ export default function App() {
                         <tbody>
                           <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
                             <td style={{ padding: "4px" }}>{t("partner.metricLoudness")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
                             <td style={{ textAlign: "right", padding: "4px", color: ((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "green" : "red" }}>
                               {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
                             </td>
                           </tr>
                           <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
                             <td style={{ padding: "4px" }}>{t("partner.metricCentroid")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? "n/a"}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
                             <td style={{ textAlign: "right", padding: "4px" }}>
                               {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
                             </td>
@@ -3823,14 +3876,14 @@ export default function App() {
                       />
                       <button
                         onClick={() => {
-                          const feedback = refineFeedback[draft.draft_id] || "精錬指示";
+                          const feedback = refineFeedback[draft.draft_id] || t("cmd.refineFeedbackDefault");
                           const routing = refineRouting[draft.draft_id] ?? "adjust";
                           void run(async () => {
                             await invoke("refine_draft", {
                               parentDraftId: draft.draft_id,
                               routing,
                               batchDelta: {
-                                label: `Refine: ${feedback}`,
+                                label: t("cmd.refineFeedback", { feedback }),
                                 commands: []
                               },
                               rationaleRef: feedback
@@ -4059,7 +4112,7 @@ export default function App() {
                 </div>
                 <small>
                   {t("history.changesCount", { count: entry.diff_summary.change_count })} ·{" "}
-                  {entry.diff_summary.operations.join(", ")} · Snapshot {entry.base_snapshot_id} → {entry.resulting_snapshot_id} · Undo: {entry.undo_label}
+                  {entry.diff_summary.operations.join(", ")} · {t("history.snapshotArrow", { from: entry.base_snapshot_id, to: entry.resulting_snapshot_id })} · {t("history.undoLabel", { label: entry.undo_label })}
                 </small>
               </article>
             ))}
@@ -4100,6 +4153,14 @@ export default function App() {
         <div className="session-notices">
         {ui.project.load_notice && (
           <div className="notice">{ui.project.load_notice}</div>
+        )}
+        {templateNotice && (
+          <div className="notice" role="status">
+            <span>{templateNotice}</span>
+            <button onClick={() => setTemplateNotice(null)} aria-label={t("error.dismiss")}>
+              <Icon name="close" />
+            </button>
+          </div>
         )}
         {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
         {syncBanner === "stale" && (
@@ -4170,7 +4231,7 @@ export default function App() {
                   type="text"
                   value={exportConfig.output_path}
                   onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
-                  placeholder="/path/to/output.wav"
+                  placeholder={t("export.outputPathPlaceholder")}
                   disabled={isExporting}
                 />
                 <button
@@ -4181,7 +4242,7 @@ export default function App() {
                       const res = await invoke<string | null>("plugin:dialog|save", {
                         options: {
                           title: t("export.selectPath"),
-                          filters: [{ name: "WAV Audio", extensions: ["wav"] }]
+                          filters: [{ name: t("export.wavAudioFilter"), extensions: ["wav"] }]
                         }
                       });
                       if (res) {
@@ -4351,6 +4412,16 @@ export default function App() {
             });
           }}
           onClose={() => setShowSettings(false)}
+          onInsertPlugin={handleInsertPluginFromCatalog}
+        />
+      )}
+      {showSaveTemplate && (
+        <SaveTemplateModal
+          onClose={() => setShowSaveTemplate(false)}
+          onSaved={(entry) => {
+            setTemplateNotice(`${t("template.saved")}: ${entry.name}`);
+            setTimeout(() => setTemplateNotice(null), 5000);
+          }}
         />
       )}
       {showShortcutsHelp && (

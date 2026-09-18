@@ -1,24 +1,99 @@
-import { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { en } from "./locales/en";
 import type { MessageKey } from "./locales/en";
+import { fr } from "./locales/fr";
 import { ja } from "./locales/ja";
 import { ko } from "./locales/ko";
+import { pt } from "./locales/pt";
+import { es } from "./locales/es";
+import { da } from "./locales/da";
+import { nl } from "./locales/nl";
 import { de } from "./locales/de";
+import { it } from "./locales/it";
+import { nb } from "./locales/nb";
+import { sv } from "./locales/sv";
+import { tr } from "./locales/tr";
+import { vi } from "./locales/vi";
+import { zhHans } from "./locales/zh-Hans";
+import { zhHant } from "./locales/zh-Hant";
+import type { AppSettings } from "./types";
 
-/** Supported UI languages. */
-export type Language = "en" | "ja" | "ko" | "de";
+/** Supported UI languages as BCP 47 tags, usable directly with `Intl` APIs. */
+export type Language =
+  | "en"
+  | "fr"
+  | "ja"
+  | "ko"
+  | "pt"
+  | "es"
+  | "da"
+  | "nl"
+  | "de"
+  | "it"
+  | "nb"
+  | "sv"
+  | "tr"
+  | "vi"
+  | "zh-Hans"
+  | "zh-Hant";
 
-const dictionaries: Record<Language, Record<MessageKey, string>> = { en, ja, ko, de };
+const dictionaries: Record<Language, Record<MessageKey, string>> = {
+  en,
+  fr,
+  ja,
+  ko,
+  pt,
+  es,
+  da,
+  nl,
+  de,
+  it,
+  nb,
+  sv,
+  tr,
+  vi,
+  "zh-Hans": zhHans,
+  "zh-Hant": zhHant,
+};
 
-/** Resolves a stored or OS locale string to a supported language. */
+/** Language choices in display order, each labelled with its own name (autonym). */
+export const LANGUAGE_OPTIONS: ReadonlyArray<{ code: Language; nativeName: string }> = [
+  { code: "en", nativeName: "English" },
+  { code: "fr", nativeName: "Français" },
+  { code: "ja", nativeName: "日本語" },
+  { code: "ko", nativeName: "한국어" },
+  { code: "pt", nativeName: "Português" },
+  { code: "es", nativeName: "Español" },
+  { code: "da", nativeName: "Dansk" },
+  { code: "nl", nativeName: "Nederlands" },
+  { code: "de", nativeName: "Deutsch" },
+  { code: "it", nativeName: "Italiano" },
+  { code: "nb", nativeName: "Norsk" },
+  { code: "sv", nativeName: "Svenska" },
+  { code: "tr", nativeName: "Türkçe" },
+  { code: "vi", nativeName: "Tiếng Việt" },
+  { code: "zh-Hans", nativeName: "简体中文" },
+  { code: "zh-Hant", nativeName: "繁體中文" },
+];
+
+/** Returns the dictionary for a language (exposed for completeness tests). */
+export function dictionaryFor(language: Language): Record<MessageKey, string> {
+  return dictionaries[language];
+}
+
+/** Resolves a stored or OS locale string (e.g. `pt-BR`, `zh_TW.UTF-8`) to a supported language. */
 export function resolveLanguage(locale: string | null | undefined): Language {
   const source = locale ?? (typeof navigator !== "undefined" ? navigator.language : "en");
-  const normalized = source.toLowerCase();
-  if (normalized.startsWith("ja")) return "ja";
-  if (normalized.startsWith("ko")) return "ko";
-  if (normalized.startsWith("de")) return "de";
-  return "en";
+  const subtags = source.toLowerCase().split(/[.@]/)[0].split(/[-_]/);
+  const primary = subtags[0];
+  if (primary === "zh") {
+    const traditional = subtags.slice(1).some((tag) => ["hant", "tw", "hk", "mo"].includes(tag));
+    return traditional ? "zh-Hant" : "zh-Hans";
+  }
+  if (primary === "no" || primary === "nn" || primary === "nb") return "nb";
+  const direct = LANGUAGE_OPTIONS.find((option) => option.code === primary);
+  return direct ? direct.code : "en";
 }
 
 /** Interpolates {name} placeholders in a dictionary message. */
@@ -56,12 +131,44 @@ export function I18nProvider({
   children: ReactNode;
   initialLanguage?: Language;
 }) {
-  const [language, setLanguage] = useState<Language>(initialLanguage ?? resolveLanguage(null));
+  const [language, setLanguageState] = useState<Language>(initialLanguage ?? resolveLanguage(null));
+  const userChangedRef = useRef(false);
+
+  const setLanguage = useCallback((newLang: Language) => {
+    userChangedRef.current = true;
+    setLanguageState(newLang);
+  }, []);
+
+  useEffect(() => {
+    if (initialLanguage) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        const loaded = await invoke<AppSettings>("get_app_settings");
+        if (!cancelled && !userChangedRef.current && loaded?.general?.language) {
+          setLanguageState(resolveLanguage(loaded.general.language));
+        }
+      } catch {
+        // Backend unavailable (e.g. test environment or startup)
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialLanguage]);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") document.documentElement.lang = language;
+  }, [language]);
+
   const t = useCallback(
     (key: MessageKey, vars?: Record<string, string | number>) => formatMessage(language, key, vars),
     [language],
   );
-  const value = useMemo(() => ({ language, setLanguage, t }), [language, t]);
+  const value = useMemo(() => ({ language, setLanguage, t }), [language, setLanguage, t]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

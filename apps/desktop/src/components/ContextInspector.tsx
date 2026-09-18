@@ -2,7 +2,8 @@ import Knob from "./Knob";
 import { Icon } from "./Icon";
 import { useEffect, useState, useRef } from "react";
 import { formatTickDuration, formatTickPosition } from "../renderer";
-import { useI18n } from "../i18n";
+import { useI18n, formatMessage } from "../i18n";
+import type { MessageKey } from "../locales/en";
 import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
 
 // ---- helper ----------------------------------------------------------------
@@ -82,7 +83,7 @@ function TrackPanel({
 
   const commitAbstract = async (control: AbstractControl, value: number) => {
     try {
-      const applied = await onApplyBatch(buildAbstractTrackBatch(track, control, value));
+      const applied = await onApplyBatch(buildAbstractTrackBatch(track, control, value, t));
       if (applied === false && currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
     } catch {
       if (currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
@@ -186,25 +187,25 @@ function TrackPanel({
         <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
       </dl>
 
-      <div className="ci-abstract-controls" aria-label="Sound character">
-        <div className="ci-mode-row" role="tablist" aria-label="Inspector detail level">
-          <button role="tab" aria-selected={!detailOpen} className={!detailOpen ? "active" : ""} onClick={() => setDetailOpen(false)}>Basic</button>
-          <button role="tab" aria-selected={detailOpen} className={detailOpen ? "active" : ""} onClick={() => setDetailOpen(true)}>Detail</button>
+      <div className="ci-abstract-controls" aria-label={t("contextInspector.soundCharacterAriaLabel")}>
+        <div className="ci-mode-row" role="tablist" aria-label={t("contextInspector.detailLevelAriaLabel")}>
+          <button role="tab" aria-selected={!detailOpen} className={!detailOpen ? "active" : ""} onClick={() => setDetailOpen(false)}>{t("contextInspector.tabBasic")}</button>
+          <button role="tab" aria-selected={detailOpen} className={detailOpen ? "active" : ""} onClick={() => setDetailOpen(true)}>{t("contextInspector.tabDetail")}</button>
         </div>
         {!detailOpen ? ((["presence", "brightness", "width", "space"] as const).map((control) => (
           <div className="ci-abstract-knob" key={control}>
-            <span>{abstractControlLabel(control, terminologyMode)}</span>
-            <Knob label={abstractControlLabel(control, terminologyMode)} value={abstractValues[control]} min={0} max={1} step={0.01} defaultValue={0.5}
+            <span>{abstractControlLabel(control, terminologyMode, t)}</span>
+            <Knob label={abstractControlLabel(control, terminologyMode, t)} value={abstractValues[control]} min={0} max={1} step={0.01} defaultValue={0.5}
               disabled={busy} format={value => `${Math.round(value * 100)}%`}
               onChange={value => setAbstractValues(current => ({ ...current, [control]: value }))}
               onCommit={value => commitAbstract(control, value)} onCancel={() => setAbstractValues(abstractValuesForTrack(track))} />
           </div>
         ))) : (
           <div className="ci-technical-map">
-            <p><strong>Presence</strong><span>EQ mid gain + Compressor threshold</span></p>
-            <p><strong>Brightness</strong><span>EQ high gain</span></p>
-            <p><strong>Width</strong><span>Reverb width</span></p>
-            <p><strong>Space</strong><span>Reverb room size + mix</span></p>
+            <p><strong>{t("contextInspector.labelPresence")}</strong><span>{t("contextInspector.descPresence")}</span></p>
+            <p><strong>{t("contextInspector.labelBrightness")}</strong><span>{t("contextInspector.descBrightness")}</span></p>
+            <p><strong>{t("contextInspector.labelWidth")}</strong><span>{t("contextInspector.descWidth")}</span></p>
+            <p><strong>{t("contextInspector.labelSpace")}</strong><span>{t("contextInspector.descSpace")}</span></p>
             <button className="ci-link-btn" onClick={onShowDeviceChain}>{t("contextInspector.track.showDetail")}</button>
           </div>
         )}
@@ -413,23 +414,27 @@ export function ContextInspector({
 
 export type AbstractControl = "presence" | "brightness" | "width" | "space";
 
+type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
+const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
+
 export function abstractControlLabel(
   control: AbstractControl,
   terminologyMode: "friendly" | "technical",
+  t: TranslateFn = defaultT,
 ): string {
-  const friendly: Record<AbstractControl, string> = {
-    presence: "Bring forward",
-    brightness: "Brightness",
-    width: "Width",
-    space: "Space",
+  const friendly: Record<AbstractControl, MessageKey> = {
+    presence: "contextInspector.friendlyPresence",
+    brightness: "contextInspector.labelBrightness",
+    width: "contextInspector.labelWidth",
+    space: "contextInspector.labelSpace",
   };
-  const technical: Record<AbstractControl, string> = {
-    presence: "EQ mid + Compressor",
-    brightness: "EQ high gain",
-    width: "Reverb width",
-    space: "Reverb room + mix",
+  const technical: Record<AbstractControl, MessageKey> = {
+    presence: "contextInspector.technicalPresence",
+    brightness: "contextInspector.descBrightness",
+    width: "contextInspector.descWidth",
+    space: "contextInspector.technicalSpace",
   };
-  return (terminologyMode === "technical" ? technical : friendly)[control];
+  return t((terminologyMode === "technical" ? technical : friendly)[control]);
 }
 
 /// Wet/dry balance Space applies for one normalized room size.
@@ -466,6 +471,7 @@ export function buildAbstractTrackBatch(
   track: TrackDetail,
   control: AbstractControl,
   rawValue: number,
+  t: TranslateFn = defaultT,
 ): Batch {
   const value = Math.max(0, Math.min(1, rawValue));
   const commands: Command[] = [];
@@ -520,7 +526,7 @@ export function buildAbstractTrackBatch(
   }
 
   return {
-    label: `${abstractControlLabel(control, "friendly")}: ${Math.round(value * 100)}%`,
+    label: t("contextInspector.setAbstractControl", { control: abstractControlLabel(control, "friendly", t), value: Math.round(value * 100) }),
     commands,
   };
 }

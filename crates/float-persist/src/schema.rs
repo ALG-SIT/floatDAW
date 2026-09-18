@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
 const ROUTING_SCHEMA_VERSION: u32 = 3;

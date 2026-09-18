@@ -12,8 +12,8 @@ use float_core::{
     CommandKind, CommandPolicy, CurveShape, Db, DurationValue, EffectInstance, Fade, FadeCurve,
     InsertEffect, InstanceId, LoadPluginPreset, MediaAsset, MediaId, MediaStorageMode,
     MidiClipContent, MidiEvent, MidiEventKind, MixerState, Note, Pan, PermissionLevel,
-    PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime, SendRoute,
-    SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam, SetLoopRegion,
+    PluginBackendKind, PluginBusPort, PluginId, Project, ProjectId, ProjectMeta, SampleTime,
+    SendRoute, SetAutomationCurve, SetCrossfade, SetEffectEnabled, SetEffectParam, SetLoopRegion,
     SetTrackParam, StretchMode, TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState,
     TrackParam,
 };
@@ -232,6 +232,61 @@ fn builtin_effect(id: u128, plugin_id: &str, parameters: &[(&str, f64)]) -> Effe
 }
 
 #[test]
+/// A route naming a bus on a built-in effect cannot be honoured: built-ins expose
+/// no negotiated buses. Only that route is dropped, with a warning, so the
+/// project keeps playing instead of failing the whole graph (task 0089).
+fn graph_compiler_drops_plugin_bus_route_without_negotiated_bus() {
+    let source_id = track_id(70_001);
+    let bus_id = track_id(70_002);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(70_003));
+    let source = Track::from_parts(
+        source_id,
+        TrackKind::Audio,
+        "source",
+        Vec::new(),
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.eq".to_owned(),
+            },
+            "slot",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project_with_mixer(
+        vec![source, Track::new(bus_id, TrackKind::Bus, "bus")],
+        MixerState::with_sends(
+            None,
+            vec![SendRoute {
+                source: source_id,
+                destination: bus_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: Some(PluginBusPort { instance, bus: 1 }),
+                destination_input: None,
+            }],
+        ),
+        &[],
+    );
+    let graph = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 1)
+        .expect("an unresolvable bus route must not fail the graph");
+    assert!(
+        graph
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_bus_route_unavailable"
+                && warning.instance_id == instance),
+        "{:?}",
+        graph.warnings()
+    );
+}
+
+#[test]
 fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_return() {
     let media = media_id(61_001);
     let mut impulse = vec![0.0_f32; 96];
@@ -263,6 +318,8 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],
@@ -319,6 +376,8 @@ fn sends_reuse_the_single_stateful_source_render_and_bus_chain_processes_the_ret
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],
@@ -371,6 +430,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
                 },
                 SendRoute {
                     source: bus_a_id,
@@ -378,6 +439,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader: false,
+                    source_output: None,
+                    destination_input: None,
                 },
             ],
         ),
@@ -402,6 +465,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                     gain: Db::UNITY,
                     enabled: true,
                     pre_fader,
+                    source_output: None,
+                    destination_input: None,
                 }],
             ),
             &[media],
@@ -435,6 +500,8 @@ fn bus_sends_follow_topological_order_and_pre_fader_bypasses_source_mix() {
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: true,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         &[media],
@@ -1558,6 +1625,154 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
     let (rt, service) = render_sandbox(service, 0, 2, 128);
     assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+/// Returns the SDK instrument example bundle, or skips with an explicit reason.
+fn sdk_instrument_bundle_or_skip(test_name: &str) -> Option<std::path::PathBuf> {
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let host = std::env::var_os("FLOAT_PLUGIN_HOST")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| workspace_root.join("target/debug/float-plugin-host"));
+    let bundle = std::env::var_os("FLOAT_VST3_SYNTH_BUNDLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            workspace_root.join("target/vst3sdk-xcode/VST3/Release/note-expression-synth.vst3")
+        });
+    let message = if !host.is_file() {
+        "FLOAT_PLUGIN_HOST is unset and target/debug/float-plugin-host is missing"
+    } else if !bundle.exists() {
+        "NoteExpressionSynth bundle is missing; set FLOAT_VST3_SYNTH_BUNDLE or build ADR-0029 target/vst3sdk-xcode"
+    } else {
+        return Some(bundle);
+    };
+    if std::env::var_os(FLOAT_REQUIRE_VST3_SDK_ENV).is_some() {
+        panic!("{test_name} requires an SDK-backed VST3 instrument: {message}");
+    }
+    eprintln!("skipping {test_name}: {message}");
+    None
+}
+
+/// A foreign instrument must be playable from a MIDI clip, not just an effect.
+///
+/// The VST3 graph path only recognised the AGain example, so no instrument
+/// could reach the graph at all. With identifiers resolved generally, a MIDI
+/// track's notes have to arrive at the sandboxed plug-in through the same
+/// sample-offset queue the hosted CLAP path uses, and its audio has to reach
+/// the mix even though the track feeds the chain silence.
+#[test]
+fn a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph() {
+    let _guard = sandbox_child_test_guard();
+    let Some(bundle) = sdk_instrument_bundle_or_skip(
+        "a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph",
+    ) else {
+        return;
+    };
+    // A bundle path is one of the identifier forms resolution accepts, so this
+    // covers the general path without depending on a populated scan cache.
+    let effect = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_061)),
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: bundle.to_string_lossy().into_owned(),
+        },
+        "vst3-instrument",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(7_060),
+        TrackKind::Midi,
+        "VST3 instrument",
+        vec![midi_clip(
+            7_060,
+            0,
+            1_920,
+            vec![midi_note(0, 1_920, 69, 100)],
+        )],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[])),
+        media_map(&[]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 4_096).unwrap();
+    assert!(
+        rendered.warnings.is_empty(),
+        "instrument did not instantiate: {:?}",
+        rendered.warnings
+    );
+    // Proof that a live child is doing the work: a bypassed or missing plug-in
+    // would report Unavailable here and the audio below would be the built-in
+    // MIDI preview tone instead.
+    let snapshot = service.snapshot();
+    let health = snapshot.plugin_health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert_eq!(
+        health[0].health,
+        float_plugin_sandbox::PluginHealth::Available
+    );
+    assert!(
+        rendered.samples.iter().any(|sample| *sample != 0.0),
+        "a held MIDI note produced silence through the sandboxed instrument"
+    );
+    assert!(rendered.samples.iter().all(|sample| sample.is_finite()));
+    service.shutdown().unwrap();
+}
+
+/// A MIDI track whose chain is only an effect keeps its own preview tone.
+///
+/// The graph used to silence the built-in tone whenever any sandboxed plug-in
+/// sat in the chain, on the assumption that it would produce the sound. A VST3
+/// effect declares an event input bus for controller mapping, so AGain looked
+/// like an instrument and the track went silent.
+#[test]
+fn a_midi_track_with_a_foreign_effect_still_renders_its_preview_tone() {
+    let _guard = sandbox_child_test_guard();
+    if !configure_sdk_again_or_skip(
+        "a_midi_track_with_a_foreign_effect_still_renders_its_preview_tone",
+    ) {
+        return;
+    }
+    let mut effect = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_071)),
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: "dev.steinberg.again".to_owned(),
+        },
+        "sdk-again-on-midi",
+        0,
+    );
+    effect.set_param("gain".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(7_070),
+        TrackKind::Midi,
+        "MIDI through AGain",
+        vec![midi_clip(
+            7_070,
+            0,
+            1_920,
+            vec![midi_note(0, 1_920, 69, 100)],
+        )],
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let service = EngineService::new(
+        CommandBus::new(build_project(vec![track], &[])),
+        media_map(&[]),
+        64,
+    )
+    .unwrap();
+    let rendered = service.render_current(0, 4_096).unwrap();
+    assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+    assert!(
+        rendered.samples.iter().any(|sample| *sample != 0.0),
+        "the preview tone was swallowed by an effect that generates nothing"
+    );
     service.shutdown().unwrap();
 }
 
@@ -4569,4 +4784,45 @@ fn midi_note_rendering_is_bit_exact_with_legacy_formula_across_all_keys_and_samp
             }
         }
     }
+}
+
+#[test]
+fn app_disabled_plugin_is_bypassed_before_instantiation_without_changing_project_state() {
+    let media = media_id(71_001);
+    let instance = InstanceId::from_uuid(Uuid::from_u128(71_002));
+    let track = Track::from_parts(
+        track_id(71_001),
+        TrackKind::Audio,
+        "Excluded plugin",
+        vec![audio_clip(71_001, media, 0, 0, 16)],
+        vec![EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "this-plugin-must-never-load".into(),
+            },
+            "excluded",
+            0,
+        )],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[media]);
+    let original = project.clone();
+    let source = [0.25_f32; 16];
+    let directory = tempfile::tempdir().unwrap();
+    let service = EngineService::new_with_plugin_exclusions(
+        CommandBus::new(project),
+        media_map(&[(media, 1, &source)]),
+        256,
+        directory.path(),
+        vec!["vst3:this-plugin-must-never-load".into()],
+    )
+    .unwrap();
+    let offline = service.render_current(0, 16).unwrap();
+    assert_samples_bit_exact(&offline.samples, &stereo(&source));
+    assert_eq!(offline.warnings.len(), 1);
+    assert_eq!(offline.warnings[0].code, "plugin_unavailable");
+    assert_eq!(service.snapshot().project(), &original);
+    service.shutdown().unwrap();
 }

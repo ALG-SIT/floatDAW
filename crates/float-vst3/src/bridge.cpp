@@ -12,11 +12,14 @@
 #include "pluginterfaces/vst/vstspeaker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <array>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(FLOAT_VST3_MACOS)
@@ -27,6 +30,34 @@
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
+
+static constexpr int32_t kMaxAudioBuses = 16;
+
+struct FloatVst3BusInfo {
+    int32_t index;
+    char name[128];
+    int32_t channels;
+    int32_t role;
+    int32_t is_main;
+    int32_t is_sidechain;
+    int32_t active;
+    int32_t supports_mono;
+    int32_t supports_stereo;
+};
+
+struct FloatVst3InputBus {
+    int32_t channels;
+    const float* left;
+    const float* right;
+};
+
+struct FloatVst3OutputBus {
+    int32_t channels;
+    float* left;
+    float* right;
+};
+
+extern "C" void copy_tchar_to_utf8(const TChar* src, char* dst, size_t dst_len);
 
 namespace {
 
@@ -48,7 +79,9 @@ void release_if(T*& ptr) {
 class MemoryStateStream final : public IBStream {
 public:
     explicit MemoryStateStream(const uint8_t* bytes = nullptr, size_t len = 0)
-        : data(bytes, bytes + len) {}
+    {
+        if (bytes && len > 0) data.assign(bytes, bytes + len);
+    }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IBStream::iid) ||
@@ -69,6 +102,8 @@ public:
         return next;
     }
     tresult PLUGIN_API read(void* buffer, int32 num_bytes, int32* read_bytes) override {
+        if (read_bytes) *read_bytes = 0;
+        if (num_bytes < 0 || (!buffer && num_bytes > 0)) return kInvalidArgument;
         auto available = cursor < data.size() ? data.size() - cursor : 0;
         auto count = std::min<size_t>(available, std::max<int32>(0, num_bytes));
         if (count > 0) {
@@ -78,7 +113,10 @@ public:
         if (read_bytes) {
             *read_bytes = static_cast<int32>(count);
         }
-        return count == static_cast<size_t>(num_bytes) ? kResultOk : kResultFalse;
+        // IBStream reports a successful short read using numBytesRead, as the
+        // SDK MemoryStream does. Returning false discards the final partial
+        // chunk in JUCE's stream reader and corrupts otherwise valid presets.
+        return kResultOk;
     }
     tresult PLUGIN_API write(void* buffer, int32 num_bytes, int32* written_bytes) override {
         auto count = static_cast<size_t>(std::max<int32>(0, num_bytes));
@@ -135,10 +173,14 @@ public:
     ParamValue value;
 };
 
+static constexpr int32_t kMaxParameterQueues = 256;
+static constexpr int32_t kMaxParameterPoints = 256;
+
 class ParamValueQueue final : public IParamValueQueue {
 public:
     ParamID parameter_id {0};
-    std::vector<ParamPoint> points;
+    ParamPoint points[kMaxParameterPoints] {};
+    int32_t point_count {0};
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
         if (FUnknownPrivate::iidEqual(iid, IParamValueQueue::iid) ||
@@ -153,9 +195,9 @@ public:
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
     ParamID PLUGIN_API getParameterId() override { return parameter_id; }
-    int32 PLUGIN_API getPointCount() override { return static_cast<int32>(points.size()); }
+    int32 PLUGIN_API getPointCount() override { return point_count; }
     tresult PLUGIN_API getPoint(int32 index, int32& sample_offset, ParamValue& out) override {
-        if (index < 0 || index >= static_cast<int32>(points.size())) {
+        if (index < 0 || index >= point_count) {
             return kResultFalse;
         }
         sample_offset = points[index].sample_offset;
@@ -163,34 +205,32 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API addPoint(int32 sample_offset, ParamValue in, int32& index) override {
-        ParamPoint pt { sample_offset, in };
-        points.push_back(pt);
-        index = static_cast<int32>(points.size()) - 1;
+        if (point_count >= kMaxParameterPoints) {
+            return kOutOfMemory;
+        }
+        points[point_count] = ParamPoint {sample_offset, in};
+        index = point_count++;
         return kResultOk;
     }
 };
 
 class ParameterChanges final : public IParameterChanges {
 public:
-    std::vector<ParamValueQueue> queues;
+    std::array<ParamValueQueue, kMaxParameterQueues> queues {};
+    int32_t queue_count {0};
 
     void clear() {
-        queues.clear();
+        queue_count = 0;
     }
 
     void add_change(ParamID id, int32_t sample_offset, ParamValue value) {
-        for (auto& q : queues) {
-            if (q.parameter_id == id) {
-                ParamPoint pt { sample_offset, value };
-                q.points.push_back(pt);
-                return;
-            }
+        int32 index = -1;
+        auto* queue = addParameterData(id, index);
+        if (!queue) {
+            return;
         }
-        ParamValueQueue q;
-        q.parameter_id = id;
-        ParamPoint pt { sample_offset, value };
-        q.points.push_back(pt);
-        queues.push_back(q);
+        int32 point_index = -1;
+        (void)queue->addPoint(sample_offset, value, point_index);
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -205,26 +245,39 @@ public:
     }
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
-    int32 PLUGIN_API getParameterCount() override { return static_cast<int32>(queues.size()); }
+    int32 PLUGIN_API getParameterCount() override { return queue_count; }
     IParamValueQueue* PLUGIN_API getParameterData(int32 index) override {
-        if (index < 0 || index >= static_cast<int32>(queues.size())) {
+        if (index < 0 || index >= queue_count) {
             return nullptr;
         }
         return &queues[index];
     }
     IParamValueQueue* PLUGIN_API addParameterData(const ParamID& id, int32& index) override {
-        for (size_t i = 0; i < queues.size(); ++i) {
-            if (queues[i].parameter_id == id) {
-                index = static_cast<int32>(i);
-                return &queues[i];
+        for (int32 queue_index = 0; queue_index < queue_count; ++queue_index) {
+            auto& q = queues[queue_index];
+            if (q.parameter_id == id) {
+                index = queue_index;
+                return &q;
             }
         }
-        ParamValueQueue q;
-        q.parameter_id = id;
-        queues.push_back(q);
-        index = static_cast<int32>(queues.size()) - 1;
-        return &queues[index];
+        if (queue_count >= kMaxParameterQueues) {
+            index = -1;
+            return nullptr;
+        }
+        auto& queue = queues[queue_count];
+        queue.parameter_id = id;
+        queue.point_count = 0;
+        index = queue_count++;
+        return &queue;
     }
+};
+
+static constexpr uint32_t kOutputParameterQueueCapacity = 256;
+
+struct OutputParameterSlot {
+    std::atomic<uint64_t> sequence {0};
+    std::atomic<uint32_t> parameter_id {0};
+    std::atomic<uint64_t> value_bits {0};
 };
 
 struct LoadedModule {
@@ -317,6 +370,8 @@ struct LoadedModule {
     }
 };
 
+using EditorEventCallback = void (*)(void*, uint32_t, uint32_t, double, uint64_t);
+
 class FloatComponentHandler final : public IComponentHandler {
 public:
     explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
@@ -324,6 +379,15 @@ public:
 
     void set_restart_flags(std::atomic<uint32_t>* flags) {
         restart_flags = flags;
+    }
+
+    void set_editor_event_sink(void* context, EditorEventCallback callback) {
+        editor_context = context;
+        editor_callback = callback;
+    }
+
+    void set_editor_callbacks_suppressed(bool suppressed) {
+        suppress_editor_callbacks.store(suppressed, std::memory_order_release);
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -339,11 +403,32 @@ public:
     uint32 PLUGIN_API addRef() override { return 1000; }
     uint32 PLUGIN_API release() override { return 1000; }
 
-    tresult PLUGIN_API beginEdit(ParamID) override { return kResultOk; }
-    tresult PLUGIN_API performEdit(ParamID, ParamValue) override {
+    tresult PLUGIN_API beginEdit(ParamID parameter) override {
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            auto *slot = gesture_slot(parameter, true);
+            const uint64_t gesture = slot ? (slot->gesture = next_gesture++) : 0;
+            editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
+                            gesture);
+        }
         return kResultOk;
     }
-    tresult PLUGIN_API endEdit(ParamID) override { return kResultOk; }
+    tresult PLUGIN_API performEdit(ParamID parameter, ParamValue value) override {
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            const auto *slot = gesture_slot(parameter, false);
+            editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
+                            slot ? slot->gesture : 0);
+        }
+        return kResultOk;
+    }
+    tresult PLUGIN_API endEdit(ParamID parameter) override {
+        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+            const auto *slot = gesture_slot(parameter, false);
+            editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
+                            slot ? slot->gesture : 0);
+        }
+        if (auto *slot = gesture_slot(parameter, false)) slot->active = false;
+        return kResultOk;
+    }
     tresult PLUGIN_API restartComponent(int32 flags) override {
         if (restart_flags) {
             restart_flags->fetch_or(flags);
@@ -352,7 +437,37 @@ public:
     }
 
 private:
+    struct GestureSlot {
+        ParamID parameter {kNoParamId};
+        uint64_t gesture {0};
+        bool active {false};
+    };
+
+    GestureSlot* gesture_slot(ParamID parameter, bool activate) {
+        for (auto &slot : gestures) {
+            if (slot.active && slot.parameter == parameter) return &slot;
+        }
+        if (!activate) return nullptr;
+        for (auto &slot : gestures) {
+            if (!slot.active) {
+                slot.parameter = parameter;
+                slot.active = true;
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    const GestureSlot* gesture_slot(ParamID parameter, bool activate) const {
+        return const_cast<FloatComponentHandler *>(this)->gesture_slot(parameter, activate);
+    }
+
     std::atomic<uint32_t>* restart_flags {nullptr};
+    void* editor_context {nullptr};
+    EditorEventCallback editor_callback {nullptr};
+    std::atomic<bool> suppress_editor_callbacks {false};
+    uint64_t next_gesture {1};
+    std::array<GestureSlot, 32> gestures {};
 };
 
 struct FloatVst3Handle {
@@ -364,6 +479,10 @@ struct FloatVst3Handle {
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
+    std::array<OutputParameterSlot, kOutputParameterQueueCapacity> output_parameter_queue {};
+    std::atomic<uint64_t> output_parameter_write_sequence {0};
+    std::atomic<uint64_t> output_parameter_read_sequence {0};
+    std::atomic<uint64_t> output_parameter_overflow_count {0};
     ParamID midi_mapping[kCountCtrlNumber] {};
     class InputEvents final : public IEventList {
     public:
@@ -396,12 +515,16 @@ struct FloatVst3Handle {
         int32 count {0};
     } input_events;
     ProcessContext context {};
-    AudioBusBuffers input_bus {};
-    AudioBusBuffers output_bus {};
-    Sample32* inputs[2] {};
-    Sample32* outputs[2] {};
+    AudioBusBuffers input_buses[kMaxAudioBuses] {};
+    AudioBusBuffers output_buses[kMaxAudioBuses] {};
+    Sample32* input_channels[kMaxAudioBuses][2] {};
+    Sample32* output_channels[kMaxAudioBuses][2] {};
     float last_gain {1.0f};
     uint32_t latency {0};
+    int32 audio_input_buses {0};
+    int32 audio_output_buses {0};
+    FloatVst3BusInfo input_bus_info[kMaxAudioBuses] {};
+    FloatVst3BusInfo output_bus_info[kMaxAudioBuses] {};
     std::atomic<uint32_t>* restart_flags {nullptr};
     FloatComponentHandler handler;
 
@@ -431,9 +554,73 @@ struct FloatVst3Handle {
     }
 };
 
-bool create_component(FloatVst3Handle& handle, std::string& error) {
+bool publish_output_parameter_change(FloatVst3Handle& handle, ParamID parameter_id,
+                                     ParamValue value) {
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    uint64_t value_bits = 0;
+    static_assert(sizeof(value_bits) == sizeof(value));
+    std::memcpy(&value_bits, &value, sizeof(value_bits));
+    // The processing callback is the sole producer. Reserve only when the
+    // consumer has released space; an unread slot is never overwritten.
+    const uint64_t previous =
+        handle.output_parameter_write_sequence.load(std::memory_order_relaxed);
+    const uint64_t read =
+        handle.output_parameter_read_sequence.load(std::memory_order_acquire);
+    if (previous - read >= kOutputParameterQueueCapacity) {
+        handle.output_parameter_overflow_count.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const uint64_t sequence = previous + 1;
+    auto& slot = handle.output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+    // The write-sequence release publishes the slot contents to the child
+    // main-thread consumer. The slot sequence is a second integrity check.
+    slot.parameter_id.store(parameter_id, std::memory_order_relaxed);
+    slot.value_bits.store(value_bits, std::memory_order_relaxed);
+    slot.sequence.store(sequence, std::memory_order_release);
+    handle.output_parameter_write_sequence.store(sequence, std::memory_order_release);
+    return true;
+}
+
+void publish_output_parameter_changes(FloatVst3Handle& handle) {
+    const int32 count = handle.output_params.getParameterCount();
+    for (int32 index = 0; index < count; ++index) {
+        auto* queue = handle.output_params.getParameterData(index);
+        if (!queue) {
+            continue;
+        }
+        const int32 point_count = queue->getPointCount();
+        if (point_count <= 0) {
+            continue;
+        }
+        int32 sample_offset = 0;
+        ParamValue value = 0.0;
+        if (queue->getPoint(point_count - 1, sample_offset, value) == kResultOk) {
+            (void)publish_output_parameter_change(handle, queue->getParameterId(), value);
+        }
+    }
+}
+
+void cid_to_hex(const TUID cid, char* out) {
+    static const char* digits = "0123456789ABCDEF";
+    for (int i = 0; i < 16; ++i) {
+        const auto byte = static_cast<unsigned char>(cid[i]);
+        out[i * 2] = digits[(byte >> 4) & 0xF];
+        out[i * 2 + 1] = digits[byte & 0xF];
+    }
+    out[32] = '\0';
+}
+
+/// Instantiates one Audio Module Class, selecting by class id when one is given.
+///
+/// A bundle can export several components. Taking the first one silently bound
+/// a project to whichever class the vendor happened to list first, so a
+/// scanned class id is honoured when the caller has one.
+bool create_component(FloatVst3Handle& handle, const char* class_id, std::string& error) {
     auto count = handle.module.factory->countClasses();
     PClassInfo info {};
+    char hex[33] {};
     for (int32 i = 0; i < count; ++i) {
         if (handle.module.factory->getClassInfo(i, &info) != kResultOk) {
             continue;
@@ -441,13 +628,21 @@ bool create_component(FloatVst3Handle& handle, std::string& error) {
         if (std::strcmp(info.category, kVstAudioEffectClass) != 0) {
             continue;
         }
+        if (class_id && class_id[0] != '\0') {
+            cid_to_hex(info.cid, hex);
+            if (std::strcmp(hex, class_id) != 0) {
+                continue;
+            }
+        }
         if (handle.module.factory->createInstance(info.cid, IComponent::iid,
                                                   reinterpret_cast<void**>(&handle.component)) ==
             kResultOk) {
             return true;
         }
     }
-    error = "no Audio Module Class component could be instantiated";
+    error = class_id && class_id[0] != '\0'
+                ? std::string("no Audio Module Class matched class id ") + class_id
+                : std::string("no Audio Module Class component could be instantiated");
     return false;
 }
 
@@ -472,6 +667,44 @@ bool decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
         return true;
     }
     return false;
+}
+
+bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
+    handle.audio_input_buses = handle.component->getBusCount(kAudio, kInput);
+    handle.audio_output_buses = handle.component->getBusCount(kAudio, kOutput);
+    if (handle.audio_input_buses < 0 || handle.audio_output_buses < 0 ||
+        handle.audio_input_buses > kMaxAudioBuses || handle.audio_output_buses > kMaxAudioBuses) {
+        error = "component declares too many audio buses";
+        return false;
+    }
+    for (int32 direction = 0; direction < 2; ++direction) {
+        const auto bus_direction = direction == 0 ? kInput : kOutput;
+        const int32 count = direction == 0 ? handle.audio_input_buses : handle.audio_output_buses;
+        auto* entries = direction == 0 ? handle.input_bus_info : handle.output_bus_info;
+        for (int32 index = 0; index < count; ++index) {
+            BusInfo info {};
+            if (handle.component->getBusInfo(kAudio, bus_direction, index, info) != kResultOk) {
+                error = "IComponent::getBusInfo failed";
+                return false;
+            }
+            if (info.channelCount != 1 && info.channelCount != 2) {
+                error = "VST3 audio bus has unsupported channel width";
+                return false;
+            }
+            auto& entry = entries[index];
+            std::memset(&entry, 0, sizeof(entry));
+            entry.index = index;
+            copy_tchar_to_utf8(info.name, entry.name, sizeof(entry.name));
+            entry.channels = info.channelCount;
+            entry.is_main = info.busType == kMain ? 1 : 0;
+            entry.is_sidechain = direction == 0 && info.busType == kAux ? 1 : 0;
+            entry.role = entry.is_sidechain ? 1 : (direction == 1 && info.busType == kAux ? 2 : 0);
+            entry.active = 0;
+            entry.supports_mono = 1;
+            entry.supports_stereo = 1;
+        }
+    }
+    return true;
 }
 
 bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
@@ -519,11 +752,45 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         }
     }
 
-    SpeakerArrangement inputs[] = {SpeakerArr::kStereo};
-    SpeakerArrangement outputs[] = {SpeakerArr::kStereo};
-    handle.processor->setBusArrangements(inputs, 1, outputs, 1);
-    handle.component->activateBus(kAudio, kInput, 0, true);
-    handle.component->activateBus(kAudio, kOutput, 0, true);
+    // An instrument reports no audio input bus. Activating bus 0 of a bus list
+    // that has no entries is what made SDK-backed instrument hosting impossible.
+    if (!fill_audio_bus_info(handle, error)) {
+        return false;
+    }
+    const int32 event_input_buses = handle.component->getBusCount(kEvent, kInput);
+    SpeakerArrangement inputs[kMaxAudioBuses] {};
+    SpeakerArrangement outputs[kMaxAudioBuses] {};
+    for (int32 bus = 0; bus < handle.audio_input_buses; ++bus) {
+        inputs[bus] = handle.input_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    for (int32 bus = 0; bus < handle.audio_output_buses; ++bus) {
+        outputs[bus] = handle.output_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    if (handle.processor->setBusArrangements(
+            handle.audio_input_buses ? inputs : nullptr, handle.audio_input_buses,
+            handle.audio_output_buses ? outputs : nullptr, handle.audio_output_buses) != kResultOk) {
+        error = "VST3 rejected its reported audio bus arrangements";
+        return false;
+    }
+    for (int32 bus = 0; bus < handle.audio_input_buses; ++bus) {
+        if (handle.component->activateBus(kAudio, kInput, bus, true) != kResultOk) {
+            error = "VST3 input bus activation failed";
+            return false;
+        }
+        handle.input_bus_info[bus].active = 1;
+    }
+    for (int32 bus = 0; bus < handle.audio_output_buses; ++bus) {
+        if (handle.component->activateBus(kAudio, kOutput, bus, true) != kResultOk) {
+            error = "VST3 output bus activation failed";
+            return false;
+        }
+        handle.output_bus_info[bus].active = 1;
+    }
+    // Note and controller events only reach a plug-in through an active event
+    // bus; without this an instrument received an empty event list every block.
+    for (int32 bus = 0; bus < event_input_buses; ++bus) {
+        handle.component->activateBus(kEvent, kInput, bus, true);
+    }
 
     ProcessSetup setup {};
     setup.processMode = kRealtime;
@@ -552,17 +819,88 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
 
 extern "C" {
 
+// Boundary regression for readers that request fixed chunks through IBStream.
+int32_t float_vst3_state_stream_contract() {
+    const uint8_t source[] {1, 2, 3, 4, 5};
+    MemoryStateStream stream(source, sizeof(source));
+    uint8_t chunk[4] {};
+    int32 count = -1;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 4 || chunk[3] != 4) return 0;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 1 || chunk[0] != 5) return 0;
+    if (stream.read(chunk, 4, &count) != kResultOk || count != 0) return 0;
+    if (stream.read(nullptr, 1, &count) != kInvalidArgument || count != 0) return 0;
+    if (stream.read(chunk, -1, &count) != kInvalidArgument || count != 0) return 0;
+    if (stream.seek(0, IBStream::kIBSeekSet, nullptr) != kResultOk) return 0;
+    return stream.read(chunk, 4, &count) == kResultOk && count == 4 && chunk[0] == 1;
+}
+
+
 struct FloatVst3StateBytes {
     uint8_t* ptr;
     size_t len;
 };
 
-FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
-                                   uint32_t* restart_flags, char* error, size_t error_len) {
+struct FloatVst3ClassInfo {
+    char cid[33];
+    char name[128];
+    char vendor[128];
+    char subcategories[128];
+};
+
+int32_t float_vst3_scan_bundle(const char* bundle_path, FloatVst3ClassInfo* out, int32_t capacity,
+                               char* error, size_t error_len) {
+    if (!bundle_path || !out || capacity <= 0) {
+        set_error(error, error_len, "invalid scan arguments");
+        return -1;
+    }
+    LoadedModule module;
+    std::string message;
+    if (!module.load(bundle_path, message)) {
+        set_error(error, error_len, message);
+        return -1;
+    }
+    set_error(error, error_len, "");
+    int32_t found = 0;
+    const auto count = module.factory->countClasses();
+    PClassInfo info {};
+    IPluginFactory2* factory2 = nullptr;
+    module.factory->queryInterface(IPluginFactory2::iid, reinterpret_cast<void**>(&factory2));
+    for (int32 i = 0; i < count && found < capacity; ++i) {
+        if (module.factory->getClassInfo(i, &info) != kResultOk) {
+            continue;
+        }
+        if (std::strcmp(info.category, kVstAudioEffectClass) != 0) {
+            continue;
+        }
+        auto& entry = out[found];
+        std::memset(&entry, 0, sizeof(entry));
+        cid_to_hex(info.cid, entry.cid);
+        std::snprintf(entry.name, sizeof(entry.name), "%s", info.name);
+        // Sub-categories are only in PClassInfo2, and they are the only place a
+        // factory says whether a class is an instrument or an effect.
+        PClassInfo2 info2 {};
+        if (factory2 && factory2->getClassInfo2(i, &info2) == kResultOk) {
+            std::snprintf(entry.vendor, sizeof(entry.vendor), "%s", info2.vendor);
+            std::snprintf(entry.subcategories, sizeof(entry.subcategories), "%s",
+                          info2.subCategories);
+            if (info2.name[0] != '\0') {
+                std::snprintf(entry.name, sizeof(entry.name), "%s", info2.name);
+            }
+        }
+        ++found;
+    }
+    release_if(factory2);
+    return found;
+}
+
+FloatVst3Handle* float_vst3_create_class(const char* bundle_path, const char* class_id,
+                                         double sample_rate, int32_t max_block,
+                                         uint32_t* restart_flags, char* error, size_t error_len) {
     auto handle = new FloatVst3Handle();
     handle->restart_flags = reinterpret_cast<std::atomic<uint32_t>*>(restart_flags);
     std::string message;
-    if (!handle->module.load(bundle_path, message) || !create_component(*handle, message) ||
+    if (!handle->module.load(bundle_path, message) ||
+        !create_component(*handle, class_id, message) ||
         !initialize(*handle, sample_rate, max_block, message)) {
         set_error(error, error_len, message);
         delete handle;
@@ -572,26 +910,218 @@ FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, 
     return handle;
 }
 
+FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
+                                   uint32_t* restart_flags, char* error, size_t error_len) {
+    return float_vst3_create_class(bundle_path, nullptr, sample_rate, max_block, restart_flags,
+                                   error, error_len);
+}
+
+int32_t float_vst3_audio_input_bus_count(FloatVst3Handle* handle) {
+    return handle ? handle->audio_input_buses : 0;
+}
+
+int32_t float_vst3_event_input_bus_count(FloatVst3Handle* handle) {
+    if (!handle || !handle->component) return 0;
+    return handle->component->getBusCount(kEvent, kInput);
+}
+
+int32_t float_vst3_get_audio_bus_info(FloatVst3Handle* handle, FloatVst3BusInfo* inputs,
+                                      int32_t input_capacity, FloatVst3BusInfo* outputs,
+                                      int32_t output_capacity) {
+    if (!handle || !inputs || !outputs || input_capacity < handle->audio_input_buses ||
+        output_capacity < handle->audio_output_buses) {
+        return -1;
+    }
+    std::memcpy(inputs, handle->input_bus_info,
+                sizeof(FloatVst3BusInfo) * handle->audio_input_buses);
+    std::memcpy(outputs, handle->output_bus_info,
+                sizeof(FloatVst3BusInfo) * handle->audio_output_buses);
+    return handle->audio_input_buses | (handle->audio_output_buses << 16);
+}
+
+int32_t float_vst3_negotiate_bus_layout(FloatVst3Handle* handle, const int32_t* input_channels,
+                                        int32_t input_count, const int32_t* output_channels,
+                                        int32_t output_count) {
+    if (!handle || input_count != handle->audio_input_buses ||
+        output_count != handle->audio_output_buses ||
+        (input_count > 0 && !input_channels) || (output_count > 0 && !output_channels)) {
+        return 0;
+    }
+    SpeakerArrangement inputs[kMaxAudioBuses] {};
+    SpeakerArrangement outputs[kMaxAudioBuses] {};
+    for (int32_t i = 0; i < input_count; ++i) {
+        if (input_channels[i] != 1 && input_channels[i] != 2) return 0;
+        inputs[i] = input_channels[i] == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    for (int32_t i = 0; i < output_count; ++i) {
+        if (output_channels[i] != 1 && output_channels[i] != 2) return 0;
+        outputs[i] = output_channels[i] == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    }
+    if (handle->processor->setBusArrangements(
+            input_count ? inputs : nullptr, input_count,
+            output_count ? outputs : nullptr, output_count) != kResultOk) {
+        return 0;
+    }
+    for (int32_t i = 0; i < input_count; ++i) handle->input_bus_info[i].channels = input_channels[i];
+    for (int32_t i = 0; i < output_count; ++i) handle->output_bus_info[i].channels = output_channels[i];
+    return 1;
+}
+
 void float_vst3_destroy(FloatVst3Handle* handle) {
     delete handle;
+}
+
+void float_vst3_set_editor_event_sink(FloatVst3Handle* handle, void* context,
+                                      EditorEventCallback callback) {
+    if (handle) {
+        handle->handler.set_editor_event_sink(context, callback);
+    }
 }
 
 uint32_t float_vst3_latency_samples(FloatVst3Handle* handle) {
     return handle ? handle->latency : 0;
 }
 
+int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
+    if (!handle) {
+        return -1;
+    }
+    const uint64_t published =
+        handle->output_parameter_write_sequence.load(std::memory_order_acquire);
+    if (!handle->controller) {
+        // Headless components may legitimately have no edit controller. Consume
+        // the bounded queue so a later controller attach cannot replay stale data.
+        handle->output_parameter_read_sequence.store(published, std::memory_order_release);
+        return 0;
+    }
+    const uint64_t read = handle->output_parameter_read_sequence.load(std::memory_order_relaxed);
+    const uint64_t first = read + 1;
+    int32_t drained = 0;
+    bool failed = false;
+    handle->handler.set_editor_callbacks_suppressed(true);
+    for (uint64_t sequence = first; sequence <= published; ++sequence) {
+        auto& slot = handle->output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+        if (slot.sequence.load(std::memory_order_acquire) != sequence) {
+            continue;
+        }
+        const auto parameter_id = slot.parameter_id.load(std::memory_order_relaxed);
+        const auto value_bits = slot.value_bits.load(std::memory_order_relaxed);
+        if (slot.sequence.load(std::memory_order_acquire) != sequence) {
+            // A producer may have wrapped the ring while this consumer was
+            // draining. Never apply a partially replaced slot.
+            continue;
+        }
+        ParamValue value = 0.0;
+        static_assert(sizeof(value_bits) == sizeof(value));
+        std::memcpy(&value, &value_bits, sizeof(value));
+        if (handle->controller->setParamNormalized(parameter_id, value) != kResultOk) {
+            failed = true;
+        } else {
+            ++drained;
+        }
+    }
+    handle->handler.set_editor_callbacks_suppressed(false);
+    handle->output_parameter_read_sequence.store(published, std::memory_order_release);
+    return failed ? -1 : drained;
+}
+
+uint64_t float_vst3_output_parameter_change_overflow_count(FloatVst3Handle* handle) {
+    return handle ? handle->output_parameter_overflow_count.load(std::memory_order_acquire) : 0;
+}
+
+// Test-only boundary probe. It exercises the same production publisher and
+// cursors from concurrent producer/consumer threads, including full-queue
+// refusal. The Rust test declaration is cfg-gated, so this is not part of the
+// public adapter API.
+int32_t float_vst3_test_output_parameter_queue() {
+    constexpr uint64_t kStressCount = 4096;
+    auto* handle = new FloatVst3Handle();
+    std::atomic<bool> producer_done {false};
+    std::atomic<bool> valid {true};
+    std::atomic<uint64_t> consumed {0};
+    std::thread consumer([&] {
+        uint64_t read = 0;
+        while (!producer_done.load(std::memory_order_acquire) ||
+               read < handle->output_parameter_write_sequence.load(std::memory_order_acquire)) {
+            const uint64_t published =
+                handle->output_parameter_write_sequence.load(std::memory_order_acquire);
+            while (read < published) {
+                const uint64_t sequence = ++read;
+                auto& slot = handle->output_parameter_queue[sequence % kOutputParameterQueueCapacity];
+                if (slot.sequence.load(std::memory_order_acquire) != sequence ||
+                    slot.parameter_id.load(std::memory_order_relaxed) != sequence) {
+                    valid.store(false, std::memory_order_release);
+                    break;
+                }
+                uint64_t value_bits = slot.value_bits.load(std::memory_order_relaxed);
+                ParamValue value = 0.0;
+                std::memcpy(&value, &value_bits, sizeof(value));
+                if (value != static_cast<ParamValue>(sequence)) {
+                    valid.store(false, std::memory_order_release);
+                    break;
+                }
+                consumed.fetch_add(1, std::memory_order_relaxed);
+                handle->output_parameter_read_sequence.store(read, std::memory_order_release);
+            }
+            if (read == published) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    for (uint64_t sequence = 1; sequence <= kStressCount; ++sequence) {
+        while (handle->output_parameter_write_sequence.load(std::memory_order_relaxed) -
+                   handle->output_parameter_read_sequence.load(std::memory_order_acquire) >=
+               kOutputParameterQueueCapacity) {
+            std::this_thread::yield();
+        }
+        if (!publish_output_parameter_change(*handle, static_cast<ParamID>(sequence),
+                                             static_cast<ParamValue>(sequence))) {
+            valid.store(false, std::memory_order_release);
+            break;
+        }
+    }
+    producer_done.store(true, std::memory_order_release);
+    consumer.join();
+    const bool stress_ok = valid.load(std::memory_order_acquire) &&
+                           consumed.load(std::memory_order_acquire) == kStressCount &&
+                           handle->output_parameter_overflow_count.load(std::memory_order_acquire) == 0;
+    delete handle;
+    if (!stress_ok) {
+        return 0;
+    }
+
+    auto* full = new FloatVst3Handle();
+    for (uint64_t sequence = 1; sequence <= kOutputParameterQueueCapacity; ++sequence) {
+        if (!publish_output_parameter_change(*full, static_cast<ParamID>(sequence),
+                                             static_cast<ParamValue>(sequence))) {
+            delete full;
+            return 0;
+        }
+    }
+    const bool rejected =
+        !publish_output_parameter_change(*full, static_cast<ParamID>(kOutputParameterQueueCapacity + 1),
+                                         static_cast<ParamValue>(kOutputParameterQueueCapacity + 1));
+    const bool full_ok = rejected &&
+                         full->output_parameter_write_sequence.load(std::memory_order_acquire) ==
+                             kOutputParameterQueueCapacity &&
+                         full->output_parameter_overflow_count.load(std::memory_order_acquire) == 1;
+    delete full;
+    return full_ok ? 1 : 0;
+}
+
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
     if (handle->processor) {
-        handle->processor->setProcessing(false);
+        if (handle->processor->setProcessing(false) != kResultOk) return 0;
     }
     if (handle->component) {
-        handle->component->setActive(false);
-        handle->component->setActive(true);
+        if (handle->component->setActive(false) != kResultOk ||
+            handle->component->setActive(true) != kResultOk) return 0;
     }
     if (handle->processor) {
         auto processing_result = handle->processor->setProcessing(true);
-        (void)processing_result;
+        if (processing_result != kResultOk && processing_result != kNotImplemented) return 0;
         handle->latency = handle->processor->getLatencySamples();
     }
     return 1;
@@ -688,12 +1218,31 @@ int32_t float_vst3_set_param(FloatVst3Handle* handle, uint32_t param_id, double 
     if (!handle) {
         return 0;
     }
-    if (handle->controller) {
-        handle->controller->setParamNormalized(param_id, normalized);
-    }
     handle->last_gain = static_cast<float>(normalized);
     handle->input_params.add_change(param_id, 0, normalized);
     return 1;
+}
+
+int32_t float_vst3_restore_param(FloatVst3Handle* handle, uint32_t param_id, double normalized) {
+    if (!handle || !std::isfinite(normalized)) {
+        return 0;
+    }
+    normalized = std::clamp(normalized, 0.0, 1.0);
+    handle->last_gain = static_cast<float>(normalized);
+    handle->input_params.add_change(param_id, 0, normalized);
+    return 1;
+}
+
+int32_t float_vst3_restore_controller_param(FloatVst3Handle* handle, uint32_t param_id,
+                                             double normalized) {
+    if (!handle || !handle->controller || !std::isfinite(normalized)) {
+        return 0;
+    }
+    normalized = std::clamp(normalized, 0.0, 1.0);
+    handle->handler.set_editor_callbacks_suppressed(true);
+    const auto result = handle->controller->setParamNormalized(param_id, normalized);
+    handle->handler.set_editor_callbacks_suppressed(false);
+    return result == kResultOk ? 1 : 0;
 }
 
 void float_vst3_clear_note_events(FloatVst3Handle* handle) {
@@ -748,22 +1297,35 @@ int32_t float_vst3_decode_midi_controller(uint8_t status, uint8_t data1, uint8_t
     return 1;
 }
 
-int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
-                           float* out_l, float* out_r, int32_t frames) {
-    if (!handle || frames < 0) {
-        return 0;
+int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBus* inputs,
+                                 int32_t input_count, const FloatVst3OutputBus* outputs,
+                                 int32_t output_count, int32_t frames) {
+    if (!handle || frames < 0 || input_count != handle->audio_input_buses ||
+        output_count != handle->audio_output_buses ||
+        (input_count > 0 && !inputs) || (output_count > 0 && !outputs)) return 0;
+    for (int32_t bus = 0; bus < input_count; ++bus) {
+        if (inputs[bus].channels != handle->input_bus_info[bus].channels ||
+            inputs[bus].channels < 1 || inputs[bus].channels > 2) return 0;
+        auto& target = handle->input_buses[bus];
+        auto& channels = handle->input_channels[bus];
+        channels[0] = const_cast<float*>(inputs[bus].left);
+        channels[1] = const_cast<float*>(inputs[bus].right);
+        target.numChannels = inputs[bus].channels;
+        target.channelBuffers32 = channels;
+        target.silenceFlags = (channels[0] ? 0ULL : 1ULL) | (channels[1] ? 0ULL : 2ULL);
     }
-    handle->inputs[0] = const_cast<float*>(in_l);
-    handle->inputs[1] = const_cast<float*>(in_r);
-    handle->outputs[0] = out_l;
-    handle->outputs[1] = out_r;
-    handle->input_bus.numChannels = 2;
-    handle->input_bus.silenceFlags = 0;
-    handle->input_bus.channelBuffers32 = handle->inputs;
-    handle->output_bus.numChannels = 2;
-    handle->output_bus.silenceFlags = 0;
-    handle->output_bus.channelBuffers32 = handle->outputs;
-
+    for (int32_t bus = 0; bus < output_count; ++bus) {
+        if (outputs[bus].channels != handle->output_bus_info[bus].channels ||
+            outputs[bus].channels < 1 || outputs[bus].channels > 2 || !outputs[bus].left ||
+            (outputs[bus].channels == 2 && !outputs[bus].right)) return 0;
+        auto& target = handle->output_buses[bus];
+        auto& channels = handle->output_channels[bus];
+        channels[0] = outputs[bus].left;
+        channels[1] = outputs[bus].right;
+        target.numChannels = outputs[bus].channels;
+        target.channelBuffers32 = channels;
+        target.silenceFlags = 0;
+    }
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     handle->context.systemTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
     handle->context.projectTimeSamples += frames;
@@ -773,10 +1335,10 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     data.processMode = kRealtime;
     data.symbolicSampleSize = kSample32;
     data.numSamples = frames;
-    data.numInputs = 1;
-    data.numOutputs = 1;
-    data.inputs = &handle->input_bus;
-    data.outputs = &handle->output_bus;
+    data.numInputs = input_count;
+    data.numOutputs = output_count;
+    data.inputs = input_count > 0 ? handle->input_buses : nullptr;
+    data.outputs = output_count > 0 ? handle->output_buses : nullptr;
     data.inputParameterChanges = &handle->input_params;
     data.outputParameterChanges = &handle->output_params;
     data.inputEvents = &handle->input_events;
@@ -785,25 +1347,41 @@ int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const flo
     handle->input_params.clear();
     handle->input_events.clear();
 
-    if (result == kResultOk && handle->controller) {
-        int32_t num_params = handle->output_params.getParameterCount();
-        for (int32_t i = 0; i < num_params; ++i) {
-            if (auto* queue = handle->output_params.getParameterData(i)) {
-                ParamID id = queue->getParameterId();
-                int32_t num_points = queue->getPointCount();
-                if (num_points > 0) {
-                    ParamValue valueNormalized = 0;
-                    int32_t sampleOffset = 0;
-                    if (queue->getPoint(num_points - 1, sampleOffset, valueNormalized) == kResultOk) {
-                        handle->controller->setParamNormalized(id, valueNormalized);
-                    }
-                }
-            }
-        }
-    }
+    publish_output_parameter_changes(*handle);
     handle->output_params.clear();
 
     return result == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_process(FloatVst3Handle* handle, const float* in_l, const float* in_r,
+                           float* out_l, float* out_r, int32_t frames) {
+    if (!handle || handle->audio_input_buses > 1 || handle->audio_output_buses > 1) return 0;
+    if (handle->audio_output_buses != 1) return 0;
+    const int32_t input_channels = handle->audio_input_buses
+                                       ? handle->input_bus_info[0].channels
+                                       : 0;
+    const int32_t output_channels = handle->output_bus_info[0].channels;
+    FloatVst3InputBus input {
+        input_channels,
+        in_l,
+        input_channels == 2 ? in_r : nullptr,
+    };
+    FloatVst3OutputBus output {
+        output_channels,
+        out_l,
+        output_channels == 2 ? out_r : nullptr,
+    };
+    const auto ok = float_vst3_process_buses(
+        handle,
+        handle->audio_input_buses ? &input : nullptr,
+        handle->audio_input_buses,
+        &output,
+        handle->audio_output_buses,
+        frames);
+    if (ok == 1 && output_channels == 1 && out_r && out_l) {
+        for (int32_t frame = 0; frame < frames; ++frame) out_r[frame] = out_l[frame];
+    }
+    return ok;
 }
 
 FloatVst3StateBytes float_vst3_get_state(FloatVst3Handle* handle) {
@@ -828,18 +1406,31 @@ FloatVst3StateBytes float_vst3_get_state(FloatVst3Handle* handle) {
     return result;
 }
 
+int32_t float_vst3_set_component_state(FloatVst3Handle*, const uint8_t*, size_t);
+int32_t float_vst3_set_controller_state(FloatVst3Handle*, const uint8_t*, size_t);
+
 int32_t float_vst3_set_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
-    if (!handle || !handle->component) {
-        return 0;
-    }
+    if (float_vst3_set_component_state(handle, bytes, len) == 0) return 0;
+    return !handle || !handle->controller || float_vst3_set_controller_state(handle, bytes, len) == 1;
+}
+
+int32_t float_vst3_set_component_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
+    if (!handle || !handle->component) return 0;
     auto* stream = new MemoryStateStream(bytes, len);
-    auto result = handle->component->setState(stream);
-    if (result == kResultOk && handle->controller) {
-        stream->seek(0, IBStream::kIBSeekSet, nullptr);
-        handle->controller->setComponentState(stream);
-    }
+    const auto result = handle->component->setState(stream);
     stream->release();
     return result == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_set_controller_state(FloatVst3Handle* handle, const uint8_t* bytes, size_t len) {
+    if (!handle || !handle->controller) return 0;
+    auto* stream = new MemoryStateStream(bytes, len);
+    const auto result = handle->controller->setComponentState(stream);
+    stream->release();
+    // The SDK base controller and older JUCE controllers return NotImplemented.
+    // Component state has already restored the processor; an optional controller
+    // implementation must not turn that success into unavailable audio.
+    return result == kResultOk || result == kNotImplemented ? 1 : 0;
 }
 
 void float_vst3_free_bytes(uint8_t* ptr) { std::free(ptr); }
@@ -877,7 +1468,7 @@ int32_t float_vst3_view_on_size(IPlugView* view, int32_t width, int32_t height) 
     return view->onSize(&rect) == kResultOk ? 1 : 0;
 }
 
-int32_t float_vst3_view_attached(IPlugView* view, void* parent, const char* platform_type) {
+int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const char* platform_type) {
     if (!view) return 0;
     FIDString type = kPlatformTypeHWND;
     if (platform_type && std::strcmp(platform_type, "NSView") == 0) {

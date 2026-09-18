@@ -757,16 +757,33 @@ impl ToolApi {
         }
         for (instance_id, params) in snapshot.plugin_parameters() {
             let instance_str = instance_id.as_uuid().to_string();
+            let au = snapshot
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == *instance_id)
+                .is_some_and(|effect| {
+                    effect.plugin_id().backend == float_core::PluginBackendKind::Au
+                });
             for param in params {
                 list.push(ParameterMetadata {
-                    id: format!("{}:vst3:{}", instance_str, param.id),
+                    id: if au {
+                        format!("{}:{}", instance_str, param.id)
+                    } else {
+                        format!("{}:vst3:{}", instance_str, param.id)
+                    },
                     name: format!("{} ({})", param.name, instance_str),
-                    unit: "normalized".to_owned(),
-                    minimum: 0.0,
-                    maximum: 1.0,
+                    unit: if au {
+                        param.unit.clone()
+                    } else {
+                        "normalized".to_owned()
+                    },
+                    minimum: if au { param.min_plain } else { 0.0 },
+                    maximum: if au { param.max_plain } else { 1.0 },
                     default_value: param.default_value,
                     description: format!(
-                        "VST3 parameter {} on effect instance {}. Default is {}.",
+                        "Plugin parameter {} on instance {}. Default is {}.",
                         param.id, instance_str, param.default_value
                     ),
                 });

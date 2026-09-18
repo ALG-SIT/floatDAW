@@ -121,6 +121,7 @@ pub struct AutomationContext {
     mirror_sink: Option<Arc<dyn DynEventSink>>,
     ai_provider: Arc<dyn crate::ai_provider::AiProvider>,
     ai_registry: crate::ai_provider::AiRequestRegistry,
+    catalog: crate::plugin_catalog::PluginCatalogManager,
 }
 
 impl AutomationContext {
@@ -220,8 +221,28 @@ pub const METHODS: &[&str] = &[
     "wait_transport",
     // Tauri command mirror (kept in sync by automation_contract.rs)
     "wait_until_ready",
+    "get_startup_state",
+    "list_project_templates",
+    "create_startup_from_template",
+    "create_project_from_template",
+    "save_project_template",
+    "open_plugin_editor",
+    "close_plugin_editor",
+    "get_plugin_editor_state",
+    "get_plugin_editor_meters",
+    "preview_plugin_editor_parameter",
+    "set_plugin_editor_parameter",
+    "set_plugin_editor_parameters",
+    "get_plugin_catalog",
+    "start_plugin_scan",
+    "get_plugin_scan_status",
+    "set_plugin_preferences",
+    "choose_startup_project",
+    "get_recent_projects",
+    "remove_recent_project",
     "apply_batch",
     "query_state",
+    "get_plugin_bus_layouts",
     "transport_control",
     "save_project",
     "undo",
@@ -327,7 +348,22 @@ fn method_params() -> Value {
         "import_media_new_track":["path","start_sample","job_id"], "export_audio":["config"], "cancel_export":[],
         "create_midi_clip":["track_id","clip_id","start_sample","bars"],
         "relink_missing_media":["media_id","path"],
-        "inject_midi":["events"]
+        "inject_midi":["events"],
+        "get_startup_state":[], "get_recent_projects":[],
+        "get_plugin_bus_layouts":[],
+        "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
+        "list_project_templates":[],
+        "get_plugin_editor_state":["instance_id"],
+        "get_plugin_editor_meters":["instance_id"],
+        "preview_plugin_editor_parameter":["instance_id","param_id","value"],
+        "set_plugin_editor_parameters":["instance_id","parameters","base_revision"],
+        "set_plugin_editor_parameter":["instance_id","param_id","value","base_revision"],
+        "open_plugin_editor":["instance_id"], "close_plugin_editor":["instance_id"],
+        "create_startup_from_template":["template_id","path?"],
+        "create_project_from_template":["template_id","path"],
+        "save_project_template":["name","description"],
+        "get_plugin_catalog":[], "start_plugin_scan":[],
+        "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
     })
 }
 
@@ -352,6 +388,105 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(json!({ "shutting_down": true }))
         }
         "wait_until_ready" => ok(Value::Null),
+        "get_startup_state" => ok(crate::StartupState {
+            phase: crate::StartupPhase::Ready,
+            error: None,
+        }),
+        "choose_startup_project" => Err(RpcError::new(
+            "startup hub is no longer active after project runtime is ready",
+        )),
+        "open_plugin_editor" | "close_plugin_editor" => Err(RpcError::new(
+            "native editor windows require the desktop shell",
+        )),
+        "get_plugin_editor_state" => ok(facade.plugin_editor_state(param(params, "instance_id")?)?),
+        "get_plugin_editor_meters" => {
+            ok(facade.plugin_editor_meters(param(params, "instance_id")?)?)
+        }
+        "preview_plugin_editor_parameter" => ok(facade.preview_plugin_editor_parameter(
+            param(params, "instance_id")?,
+            param(params, "param_id")?,
+            param(params, "value")?,
+        )?),
+        "set_plugin_editor_parameters" => ok(facade.set_plugin_editor_parameters(
+            param(params, "instance_id")?,
+            param(params, "parameters")?,
+            param(params, "base_revision")?,
+        )?),
+        "set_plugin_editor_parameter" => ok(facade.set_plugin_editor_parameter(
+            param(params, "instance_id")?,
+            param(params, "param_id")?,
+            param(params, "value")?,
+            param(params, "base_revision")?,
+        )?),
+        "list_project_templates" => ok(float_tools::list_project_templates(&ctx.config_dir)?),
+        "create_startup_from_template" => Err(RpcError::new(
+            "startup hub is not active; use create_project_from_template to create a separate project copy",
+        )),
+        "create_project_from_template" => {
+            let id: String = param(params, "template_id")?;
+            let path: PathBuf = param(params, "path")?;
+            float_tools::create_project_from_template(
+                &ctx.config_dir,
+                &id,
+                &path,
+                crate::headless::APP_VERSION,
+            )?;
+            ok(json!({"path": path}))
+        }
+        "save_project_template" => ok(crate::commands::save_template_snapshot(
+            &ctx.runtime,
+            &ctx.config_dir,
+            &param::<String>(params, "name")?,
+            &param_opt::<String>(params, "description")?.unwrap_or_default(),
+        )?),
+        "get_plugin_catalog" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ctx.catalog
+                .restore_cache(&ctx.config_dir, &settings.plugins.disabled)?;
+            ok(ctx.catalog.snapshot())
+        }
+        "get_plugin_scan_status" => ok(ctx.catalog.snapshot().status),
+        "start_plugin_scan" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ctx.catalog
+                .restore_cache(&ctx.config_dir, &settings.plugins.disabled)?;
+            ctx.catalog.start_scan(&settings.plugins)?;
+            ok(ctx.catalog.snapshot().status)
+        }
+        "set_plugin_preferences" => {
+            let preferences: crate::settings::PluginSettings = param(params, "preferences")?;
+            let settings_path = ctx.settings_path();
+            let mut settings = crate::settings::load_settings(&settings_path)?;
+            settings.plugins = preferences;
+            ctx.catalog.apply_disabled(&settings.plugins.disabled)?;
+            crate::settings::save_settings(&settings_path, &settings)?;
+            ok(Value::Null)
+        }
+        "get_recent_projects" => {
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            ok(settings
+                .recent_projects
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "path": entry.path,
+                        "name": entry.name,
+                        "last_opened_unix": entry.last_opened_unix,
+                        "available": entry.path.exists(),
+                    })
+                })
+                .collect::<Vec<_>>())
+        }
+        "remove_recent_project" => {
+            let path: String = param(params, "path")?;
+            let settings_path = ctx.settings_path();
+            let mut settings = crate::settings::load_settings(&settings_path)?;
+            settings
+                .recent_projects
+                .retain(|entry| entry.path.to_string_lossy() != path);
+            crate::settings::save_settings(&settings_path, &settings)?;
+            ok(Value::Null)
+        }
         "capture_start" => {
             let path: PathBuf = param(params, "path")?;
             let sample_rate: Option<u32> = param_opt(params, "sample_rate")?;
@@ -477,6 +612,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             )?)
         }
         "query_state" => ok(facade.query_state()?),
+        "get_plugin_bus_layouts" => ok(facade.query_plugin_bus_layouts()?),
         "transport_control" => {
             let action: TransportAction = param(params, "action")?;
             ok(facade.transport_control(action)?)
@@ -898,6 +1034,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
         });
         let http = match config.http_port {
             Some(port) => Some(AutomationHttpServer::start(
@@ -971,6 +1108,7 @@ impl AutomationServer {
             mirror_sink: config.mirror_sink.clone(),
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
         });
         let http = AutomationHttpServer::start(
             Arc::clone(&ctx),

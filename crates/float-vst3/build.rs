@@ -4,6 +4,12 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(float_vst3_sdk_bridge)");
+    // These must be declared before the early returns below: a run that finds no
+    // SDK emits no rerun-if-env-changed at all, so cargo kept the stub build even
+    // after STEINBERG_VST3_SDK_DIR was set, and SDK-gated tests silently stayed
+    // on the unavailable path.
+    println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
+    println!("cargo:rerun-if-changed=src/bridge.cpp");
 
     let sdk = std::env::var_os("STEINBERG_VST3_SDK_DIR")
         .map(PathBuf::from)
@@ -37,6 +43,4 @@ fn main() {
     }
     build.compile("float_vst3_bridge");
     println!("cargo:rustc-cfg=float_vst3_sdk_bridge");
-    println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
-    println!("cargo:rerun-if-changed=src/bridge.cpp");
 }

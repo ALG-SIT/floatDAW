@@ -25,6 +25,11 @@ export type ImportProgressPayload = {
 /** Terminal stages, after which no further events arrive for a job. */
 const TERMINAL_STAGES = new Set(["done", "failed", "cancelled"]);
 
+/** Internal marker strings for errors this module cannot localize itself; the caller (which has
+ * access to `t`) is expected to translate them before display. */
+export const IMPORT_FAILED_MARKER = "__import_failed__";
+export const IMPORT_CANCELLED_MARKER = "__import_cancelled__";
+
 /** Injectable environment, so tests can drive the protocol without Tauri. */
 export type ImportJobDeps = {
   invoke: (command: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -77,8 +82,8 @@ export async function runImportJob(
     deps.onProgress?.(payload);
     if (!TERMINAL_STAGES.has(payload.stage)) return;
     if (payload.stage === "done") finish("done");
-    else if (payload.stage === "failed") finish(new Error(payload.error || "Import failed"));
-    else finish(new Error("Import cancelled"));
+    else if (payload.stage === "failed") finish(new Error(payload.error || IMPORT_FAILED_MARKER));
+    else finish(new Error(IMPORT_CANCELLED_MARKER));
   });
 
   try {

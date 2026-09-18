@@ -45,6 +45,203 @@ pub async fn wait_until_ready(app: tauri::AppHandle) -> Result<(), String> {
     Err("desktop runtime did not become ready before timeout".to_owned())
 }
 
+/// Returns the project hub/loading/ready state before a project runtime exists.
+#[tauri::command]
+pub async fn get_startup_state(
+    state: State<'_, std::sync::Arc<crate::LaunchDocument>>,
+) -> Result<crate::StartupState, String> {
+    Ok(state.state())
+}
+
+/// Selects a project for the startup worker. The native picker is used only when no path is supplied.
+#[tauri::command]
+pub async fn choose_startup_project(
+    app: tauri::AppHandle,
+    state: State<'_, std::sync::Arc<crate::LaunchDocument>>,
+    kind: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    let kind = match kind.as_str() {
+        "new" => crate::StartupProjectKind::New,
+        "open" => crate::StartupProjectKind::Open,
+        _ => return Err("kind must be new or open".to_owned()),
+    };
+    let path = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let selected = match kind {
+            crate::StartupProjectKind::New => app
+                .dialog()
+                .file()
+                .set_title("Create Float DAW Project")
+                .set_file_name("Untitled.floatproj")
+                .add_filter("Float DAW Project", &["floatproj"])
+                .blocking_save_file(),
+            crate::StartupProjectKind::Open => app
+                .dialog()
+                .file()
+                .set_title("Open Float DAW Project")
+                .add_filter("Float DAW Project", &["floatproj"])
+                .blocking_pick_file(),
+        };
+        let Some(selected) = selected else {
+            return Ok(());
+        };
+        selected.into_path().map_err(error_string)?
+    };
+    let mut path = path;
+    if matches!(kind, crate::StartupProjectKind::New)
+        && path
+            .extension()
+            .is_none_or(|extension| extension != "floatproj")
+    {
+        path.set_extension("floatproj");
+    }
+    state.choose(path, kind).map_err(|error| error.to_owned())
+}
+
+/// Lists projects remembered by the startup hub, including availability.
+#[tauri::command]
+pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    Ok(settings
+        .recent_projects
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "path": entry.path,
+                "name": entry.name,
+                "last_opened_unix": entry.last_opened_unix,
+                "available": entry.path.exists(),
+            })
+        })
+        .collect())
+}
+
+/// Removes one path from the startup hub's recent-project list.
+#[tauri::command]
+pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&settings_path)?;
+    settings
+        .recent_projects
+        .retain(|entry| entry.path.to_string_lossy() != path);
+    crate::settings::save_settings(&settings_path, &settings)
+}
+
+/// Lists immutable factory starting points and the user's saved templates.
+#[tauri::command]
+pub async fn list_project_templates(
+    app: tauri::AppHandle,
+) -> Result<Vec<float_tools::ProjectTemplateEntry>, String> {
+    float_tools::list_project_templates(&crate::config_dir_for_app(&app)?).map_err(error_string)
+}
+
+/// Creates a template copy at a new destination and submits it to the startup worker.
+#[tauri::command]
+pub async fn create_startup_from_template(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<crate::LaunchDocument>>,
+    template_id: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    if !matches!(
+        state.state().phase,
+        crate::StartupPhase::Hub | crate::StartupPhase::Error
+    ) {
+        return Err("return to the project home before creating a project".into());
+    }
+    let mut destination = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let selected = app
+            .dialog()
+            .file()
+            .set_title("Create project from template")
+            .set_file_name("Untitled.floatproj")
+            .add_filter("Float DAW Project", &["floatproj"])
+            .blocking_save_file();
+        let Some(selected) = selected else {
+            return Ok(());
+        };
+        selected.into_path().map_err(error_string)?
+    };
+    if destination.extension().is_none_or(|ext| ext != "floatproj") {
+        destination.set_extension("floatproj");
+    }
+    let config = crate::config_dir_for_app(&app)?;
+    let version = app.package_info().version.to_string();
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.prepare_project(destination.clone(), || {
+            float_tools::create_project_from_template(&config, &template_id, &destination, &version)
+                .map(|_| ())
+                .map_err(error_string)
+        })
+    })
+    .await
+    .map_err(|_| "template creation could not finish".to_owned())?
+}
+
+/// Creates a separate project copy without changing the currently open project.
+#[tauri::command]
+pub async fn create_project_from_template(
+    app: tauri::AppHandle,
+    template_id: String,
+    path: std::path::PathBuf,
+) -> Result<serde_json::Value, String> {
+    float_tools::create_project_from_template(
+        &crate::config_dir_for_app(&app)?,
+        &template_id,
+        &path,
+        crate::headless::APP_VERSION,
+    )
+    .map_err(error_string)?;
+    Ok(serde_json::json!({"path": path}))
+}
+
+/// Captures and saves the current project before making a self-contained user template.
+#[tauri::command]
+pub async fn save_project_template(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    name: String,
+    description: String,
+) -> Result<float_tools::ProjectTemplateEntry, String> {
+    save_template_snapshot(
+        &state,
+        &crate::config_dir_for_app(&app)?,
+        &name,
+        &description,
+    )
+}
+
+pub(crate) fn save_template_snapshot(
+    runtime: &DesktopRuntime,
+    config_dir: &std::path::Path,
+    name: &str,
+    description: &str,
+) -> Result<float_tools::ProjectTemplateEntry, String> {
+    // Engine save captures external plugin state through its CommandBus before
+    // persistence. Loading this committed generation avoids a later edit racing
+    // between snapshot acquisition and state-blob capture.
+    runtime.facade.save_project().map_err(error_string)?;
+    let loaded = float_persist::load_project(runtime.facade.project_dir())
+        .into_loaded()
+        .ok_or_else(|| "the saved project could not be read".to_owned())?;
+    float_tools::save_project_template(
+        config_dir,
+        runtime.facade.project_dir(),
+        loaded.project(),
+        name,
+        description,
+        crate::headless::APP_VERSION,
+    )
+    .map_err(error_string)
+}
+
 #[tauri::command]
 pub async fn approve_http_grant(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -121,6 +318,18 @@ pub async fn query_state(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopStateView, String> {
     state.facade.query_state().map_err(error_string)
+}
+
+/// Returns live negotiated audio bus layouts for hosted plug-ins.
+#[tauri::command]
+pub async fn get_plugin_bus_layouts(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<Vec<crate::facade::PluginBusLayoutView>, String> {
+    let facade = state.facade.clone();
+    tauri::async_runtime::spawn_blocking(move || facade.query_plugin_bus_layouts())
+        .await
+        .map_err(|_| "plugin bus layout query worker failed".to_owned())?
+        .map_err(error_string)
 }
 
 #[tauri::command]
@@ -617,10 +826,11 @@ pub async fn consolidate_clips(
 }
 
 #[tauri::command]
-pub async fn recording_inputs(
-    state: State<'_, Arc<DesktopRuntime>>,
-) -> Result<Vec<float_engine::InputDeviceInfo>, String> {
-    state.facade.recording_inputs().map_err(error_string)
+pub async fn recording_inputs() -> Result<Vec<float_engine::InputDeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(crate::facade::available_recording_inputs)
+        .await
+        .map_err(|_| "input device discovery failed".to_owned())?
+        .map_err(error_string)
 }
 
 #[tauri::command]
@@ -667,7 +877,7 @@ pub const fn event_name() -> &'static str {
 pub async fn get_app_settings(
     app: tauri::AppHandle,
 ) -> Result<crate::settings::AppSettings, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     crate::settings::load_settings(&path)
 }
@@ -675,18 +885,26 @@ pub async fn get_app_settings(
 #[tauri::command]
 pub async fn set_app_settings(
     app: tauri::AppHandle,
-    state: State<'_, Arc<DesktopRuntime>>,
-    settings: crate::settings::AppSettings,
+    mut settings: crate::settings::AppSettings,
     apply_audio: bool,
 ) -> Result<(), String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
+
+    // Recent projects are owned by the startup lifecycle. Preserve them when an older UI
+    // settings snapshot is saved so opening a project cannot be lost by a stale write.
+    if let Ok(current) = crate::settings::load_settings(&path) {
+        settings.recent_projects = current.recent_projects;
+        settings.plugins = current.plugins;
+    }
 
     if !apply_audio {
         return crate::settings::save_settings(&path, &settings);
     }
 
-    if let Some(audio_host) = state.audio.lock().map_err(|e| e.to_string())?.as_ref() {
+    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>()
+        && let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref()
+    {
         let sample_rate = settings.audio.sample_rate.unwrap_or(44100);
         let buffer_size = settings.audio.buffer_size.unwrap_or(256);
         let device_id = settings.audio.output_device.clone();
@@ -694,24 +912,77 @@ pub async fn set_app_settings(
         audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
     }
 
-    let metronome_enabled = state
-        .facade
-        .query_state()
-        .map(|s| s.transport.metronome_enabled)
-        .unwrap_or(false);
-    state
-        .facade
-        .set_metronome(metronome_enabled, settings.audio.metronome_volume)
-        .map_err(|e| e.to_string())?;
+    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
+        let metronome_enabled = runtime
+            .facade
+            .query_state()
+            .map(|s| s.transport.metronome_enabled)
+            .unwrap_or(false);
+        runtime
+            .facade
+            .set_metronome(metronome_enabled, settings.audio.metronome_volume)
+            .map_err(|e| e.to_string())?;
+    }
 
     crate::settings::save_settings(&path, &settings)
+}
+
+/// Returns the app-level plug-in catalog and scan status without a project runtime.
+#[tauri::command]
+pub async fn get_plugin_catalog(
+    app: tauri::AppHandle,
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginCatalogSnapshot, String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+    state.restore_cache(&config_dir, &settings.plugins.disabled)?;
+    Ok(state.snapshot())
+}
+
+/// Starts an isolated, non-RT plug-in discovery pass using saved app preferences.
+#[tauri::command]
+pub async fn start_plugin_scan(
+    app: tauri::AppHandle,
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
+    let settings =
+        crate::settings::load_settings(&crate::config_dir_for_app(&app)?.join("settings.json"))?;
+    state.restore_cache(
+        &crate::config_dir_for_app(&app)?,
+        &settings.plugins.disabled,
+    )?;
+    state.start_scan(&settings.plugins)?;
+    Ok(state.snapshot().status)
+}
+
+/// Returns only the current plug-in scan status.
+#[tauri::command]
+pub async fn get_plugin_scan_status(
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
+    Ok(state.snapshot().status)
+}
+
+/// Persists projectless plug-in paths and disabled identifiers in app settings.
+#[tauri::command]
+pub async fn set_plugin_preferences(
+    app: tauri::AppHandle,
+    state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
+    preferences: crate::settings::PluginSettings,
+) -> Result<(), String> {
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings_path = config_dir.join("settings.json");
+    let mut settings = crate::settings::load_settings(&settings_path)?;
+    settings.plugins = preferences;
+    state.apply_disabled(&settings.plugins.disabled)?;
+    crate::settings::save_settings(&settings_path, &settings)
 }
 
 #[tauri::command]
 pub async fn list_loop_library(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
     Ok(crate::settings::index_loop_library(&settings))
 }
@@ -721,7 +992,7 @@ pub async fn add_loop_folder(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
     let selected = app.dialog().file().blocking_pick_folder();
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&path)?;
     if let Some(selected) = selected {
@@ -739,7 +1010,7 @@ pub async fn remove_loop_folder(
     app: tauri::AppHandle,
     folder: String,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let config_dir = crate::config_dir_for_app(&app)?;
     let path = config_dir.join("settings.json");
     let mut settings = crate::settings::load_settings(&path)?;
     settings
@@ -1146,7 +1417,7 @@ pub async fn chat_ai(
     scope_clip_id: Option<String>,
 ) -> Result<ChatAiResult, String> {
     if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let config_dir = crate::config_dir_for_app(&app)?;
         let settings_path = config_dir.join("settings.json");
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
@@ -1185,7 +1456,7 @@ pub async fn test_ai_provider(
     timeout_seconds: Option<u32>,
 ) -> Result<String, String> {
     if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+        let config_dir = crate::config_dir_for_app(&app)?;
         let settings_path = config_dir.join("settings.json");
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
@@ -1390,4 +1661,102 @@ mod tests {
         assert!(context.contains("add_track"));
         assert!(context.contains("risk="));
     }
+}
+
+/// Opens or focuses a detached editor for the existing processor instance.
+#[tauri::command]
+pub async fn open_plugin_editor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::plugin_editors::EditorOpened, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let facade = state.facade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::plugin_editors::open(&app, &facade, instance_id)
+    })
+    .await
+    .map_err(|_| "plugin editor task failed".to_owned())?
+}
+
+/// Closes the editor without removing or bypassing the processor.
+#[tauri::command]
+pub async fn close_plugin_editor(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    instance_id: float_core::InstanceId,
+) -> Result<(), String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    tauri::async_runtime::spawn_blocking(move || crate::plugin_editors::close(&app, instance_id))
+        .await
+        .map_err(|_| "plugin editor task failed".to_owned())?
+}
+
+/// Reads one coherent instance-scoped editor snapshot.
+#[tauri::command]
+pub async fn get_plugin_editor_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state.facade.plugin_editor_state(instance_id)
+}
+
+/// Reads live levels, gain reduction and analyzer data for the editor's own instance.
+#[tauri::command]
+pub async fn get_plugin_editor_meters(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<crate::facade::PluginEditorMeters, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state.facade.plugin_editor_meters(instance_id)
+}
+
+/// Auditions a built-in parameter mid-gesture; project state changes only on commit.
+#[tauri::command]
+pub async fn preview_plugin_editor_parameter(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    param_id: String,
+    value: f64,
+) -> Result<bool, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .preview_plugin_editor_parameter(instance_id, param_id, value)
+}
+
+/// Writes one parameter gesture through CommandBus and a revision fence.
+#[tauri::command]
+pub async fn set_plugin_editor_parameter(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    param_id: String,
+    value: f64,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
+}
+
+/// Applies an instance-scoped preset atomically with a revision fence.
+#[tauri::command]
+pub async fn set_plugin_editor_parameters(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    parameters: std::collections::BTreeMap<String, f64>,
+    base_revision: u64,
+) -> Result<crate::facade::PluginEditorState, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .set_plugin_editor_parameters(instance_id, parameters, base_revision)
 }

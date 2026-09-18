@@ -451,6 +451,8 @@ fn schema_two_send_without_pre_fader_migrates_bit_exactly_to_post_fader() {
                 gain: Db::new(-7.125).unwrap(),
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         base.pool().to_vec(),

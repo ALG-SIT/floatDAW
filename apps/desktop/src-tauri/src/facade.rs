@@ -140,6 +140,171 @@ pub struct TrackMeterView {
     pub peak_r: f32,
 }
 
+/// One live negotiated audio bus exposed to the desktop UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginBusEndpointView {
+    /// Zero-based bus index.
+    pub index: u32,
+    /// Host-visible bus name.
+    pub name: String,
+    /// Negotiated channel count.
+    pub channels: u32,
+    /// Whether this bus is active in the live graph.
+    pub active: bool,
+    /// Whether this is the primary program bus.
+    pub main: bool,
+    /// Whether this input is a sidechain.
+    pub sidechain: bool,
+}
+
+/// Live bus layout for one persisted plug-in instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginBusLayoutView {
+    /// Stable plug-in instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Track containing the plug-in chain slot.
+    pub track_id: TrackId,
+    /// Backend-qualified plug-in identifier.
+    pub plugin_name: String,
+    /// Live audio input buses, including sidechains.
+    pub inputs: Vec<PluginBusEndpointView>,
+    /// Live audio output buses, including auxiliary outputs.
+    pub outputs: Vec<PluginBusEndpointView>,
+    /// Live plug-in latency in samples.
+    pub latency_samples: u32,
+}
+
+fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
+    let identifier = plugin_id.id.as_str();
+    if plugin_id.backend == float_core::PluginBackendKind::BuiltIn {
+        return identifier
+            .strip_prefix("builtin:")
+            .unwrap_or(identifier)
+            .rsplit(':')
+            .next()
+            .unwrap_or(identifier)
+            .to_owned();
+    }
+    // Native identifiers may contain an absolute bundle path. Keep only its final
+    // file stem; if the provider uses an opaque identifier, expose the backend label.
+    if identifier.contains('/') || identifier.contains('\\') {
+        let normalized = identifier.replace('\\', "/");
+        if let Some(stem) = Path::new(&normalized)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            && !stem.is_empty()
+        {
+            return stem.to_owned();
+        }
+    }
+    match plugin_id.backend {
+        float_core::PluginBackendKind::Au => "Audio Unit".to_owned(),
+        float_core::PluginBackendKind::Vst3 => "VST3 plug-in".to_owned(),
+        float_core::PluginBackendKind::Clap => "CLAP plug-in".to_owned(),
+        float_core::PluginBackendKind::BuiltIn => unreachable!("handled above"),
+    }
+}
+
+fn plugin_bus_layout_views(
+    snapshot: &float_engine::PluginBusLayoutSnapshot,
+) -> Vec<PluginBusLayoutView> {
+    let mut layouts = Vec::new();
+    for track in snapshot.tracks() {
+        for effect in &track.effects {
+            let Some(descriptor) = snapshot.descriptors().get(&effect.instance_id) else {
+                // A missing live descriptor means the instance is unavailable or
+                // bypassed; exposing a guessed bus would misrepresent routing.
+                continue;
+            };
+            let endpoint = |bus: &float_engine::PluginBusInfo| PluginBusEndpointView {
+                index: bus.index,
+                name: bus.name.clone(),
+                channels: bus.channels,
+                active: bus.active,
+                main: bus.is_main,
+                sidechain: bus.is_sidechain,
+            };
+            layouts.push(PluginBusLayoutView {
+                instance_id: effect.instance_id,
+                track_id: track.track_id,
+                plugin_name: friendly_plugin_name(&effect.plugin_id),
+                inputs: descriptor.inputs.iter().map(endpoint).collect(),
+                outputs: descriptor.outputs.iter().map(endpoint).collect(),
+                latency_samples: descriptor.latency_samples,
+            });
+        }
+    }
+    layouts
+}
+
+#[cfg(test)]
+mod plugin_bus_layout_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn joins_nonempty_live_descriptor_without_exposing_provider_path() {
+        let instance_id = float_core::InstanceId::from_uuid(Uuid::new_v4());
+        let track_id = TrackId::from_uuid(Uuid::new_v4());
+        let snapshot = float_engine::PluginBusLayoutSnapshot::from_parts(
+            vec![float_engine::PluginBusTrackProjection {
+                track_id,
+                effects: vec![float_engine::PluginBusEffectProjection {
+                    instance_id,
+                    plugin_id: float_core::PluginId {
+                        backend: float_core::PluginBackendKind::Vst3,
+                        id: "/private/plug-ins/Example.vst3".to_owned(),
+                    },
+                }],
+            }],
+            float_core::ProjectRevision::new(12),
+            HashMap::from([(
+                instance_id,
+                float_engine::PluginBusDescriptor {
+                    inputs: vec![float_engine::PluginBusInfo {
+                        index: 0,
+                        channels: 2,
+                        name: "Main In".to_owned(),
+                        role: float_engine::PluginBusRole::Main,
+                        active: true,
+                        is_main: true,
+                        is_sidechain: false,
+                        supports_mono: true,
+                        supports_stereo: true,
+                    }],
+                    outputs: vec![float_engine::PluginBusInfo {
+                        index: 1,
+                        channels: 1,
+                        name: "Aux Out".to_owned(),
+                        role: float_engine::PluginBusRole::Auxiliary,
+                        active: true,
+                        is_main: false,
+                        is_sidechain: false,
+                        supports_mono: true,
+                        supports_stereo: false,
+                    }],
+                    latency_samples: 37,
+                },
+            )]),
+        );
+
+        let layouts = plugin_bus_layout_views(&snapshot);
+        assert_eq!(layouts.len(), 1);
+        let layout = &layouts[0];
+        assert_eq!(layout.instance_id, instance_id);
+        assert_eq!(layout.track_id, track_id);
+        assert_eq!(layout.plugin_name, "Example");
+        assert_eq!(layout.inputs[0].index, 0);
+        assert_eq!(layout.inputs[0].name, "Main In");
+        assert_eq!(layout.outputs[0].channels, 1);
+        assert!(!layout.outputs[0].main);
+        assert_eq!(layout.latency_samples, 37);
+        let encoded = serde_json::to_string(layout).unwrap();
+        assert!(!encoded.contains("/private/plug-ins"));
+        assert_eq!(plugin_bus_layout_views(&snapshot), layouts);
+    }
+}
+
 /// Master loudness and true-peak values calculated outside the RT callback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MasterMeterView {
@@ -592,6 +757,15 @@ impl DesktopFacade {
         })
     }
 
+    /// Returns live plug-in bus layouts joined with the committed track chains.
+    ///
+    /// The Service request captures both sources on its own thread, so a returned
+    /// revision cannot pair an older project chain with a newer graph descriptor.
+    pub fn query_plugin_bus_layouts(&self) -> Result<Vec<PluginBusLayoutView>, DesktopError> {
+        let snapshot = self.service.query_plugin_bus_layouts()?;
+        Ok(plugin_bus_layout_views(&snapshot))
+    }
+
     /// Captures the small immutable project projection needed by the transport event stream.
     /// Refresh it after a committed revision, not on every transport tick.
     pub(crate) fn ui_event_projection(&self) -> Result<UiEventProjection, DesktopError> {
@@ -616,30 +790,7 @@ impl DesktopFacade {
 
     /// Lists audio and MIDI input sources for track-header selectors.
     pub fn recording_inputs(&self) -> Result<Vec<InputDeviceInfo>, DesktopError> {
-        let mut devices = CpalBackend::new()
-            .enumerate_input_devices()
-            .unwrap_or_default();
-        devices.extend(
-            float_engine::enumerate_midi_inputs()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(id, name)| InputDeviceInfo {
-                    id,
-                    name,
-                    is_default: false,
-                }),
-        );
-        devices.push(InputDeviceInfo {
-            id: "midi-inject".to_owned(),
-            name: "Injected MIDI (automation)".to_owned(),
-            is_default: false,
-        });
-        devices.push(InputDeviceInfo {
-            id: "file:<path>".to_owned(),
-            name: "WAV file input (automation; replace <path>)".to_owned(),
-            is_default: false,
-        });
-        Ok(devices)
+        available_recording_inputs()
     }
 
     /// Changes transient arm/input/count-in state without creating Command history.
@@ -2465,4 +2616,290 @@ fn run_import_job<S, F>(
 
     // Must be the last statement: the manager reaps and joins this thread once the flag is set.
     finished.store(true, Ordering::SeqCst);
+}
+
+/// One committed, instance-scoped parameter shown in a detached editor.
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginEditorParameter {
+    /// Provider parameter identifier accepted by CommandBus.
+    pub id: String,
+    /// Human-readable parameter name.
+    pub name: String,
+    /// Display unit.
+    pub unit: String,
+    /// Minimum accepted value.
+    pub minimum: f64,
+    /// Maximum accepted value.
+    pub maximum: f64,
+    /// Initial value when the project has no override.
+    pub default_value: f64,
+    /// Committed value.
+    pub value: f64,
+}
+
+/// Small coherent projection for a detached plugin editor.
+#[derive(Clone, Debug, Serialize)]
+pub struct PluginEditorState {
+    /// Stable instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Processor name.
+    pub name: String,
+    /// Backend-qualified processor identifier.
+    pub plugin_id: float_core::PluginId,
+    /// Whether this processor is enabled.
+    pub enabled: bool,
+    /// Revision of every project-derived field in this response.
+    pub revision: u64,
+    /// Editable parameters for this instance only.
+    pub parameters: Vec<PluginEditorParameter>,
+}
+
+/// Highest analyzer frequency sent to an editor; bins above it are not drawable.
+const EDITOR_SPECTRUM_MAX_HZ: f32 = 20_000.0;
+
+/// Live metering for one detached built-in device editor.
+///
+/// Every level is optional: hosted processors, instances missing from the live
+/// graph and non-dynamics devices simply omit what they cannot measure.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PluginEditorMeters {
+    /// Stable instance identifier.
+    pub instance_id: float_core::InstanceId,
+    /// Frames processed so far; an unchanged value means the display is idle.
+    pub processed_frames: u64,
+    /// Strongest input sample since the previous editor read, in dBFS.
+    pub input_peak_db: Option<f32>,
+    /// Strongest output sample since the previous editor read, in dBFS.
+    pub output_peak_db: Option<f32>,
+    /// Positive gain reduction in dB for compressor, limiter and gate devices.
+    pub gain_reduction_db: Option<f32>,
+    /// Pre/post analyzer data for spectral devices.
+    pub spectrum: Option<PluginEditorSpectrum>,
+}
+
+/// Compact pre/post spectrum, rounded to 0.1 dB and truncated at 20 kHz.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PluginEditorSpectrum {
+    /// Frequency spacing between adjacent bins, starting at DC.
+    pub bin_hz: f32,
+    /// Input magnitudes in dBFS.
+    pub input_db: Vec<f32>,
+    /// Output magnitudes in dBFS.
+    pub output_db: Vec<f32>,
+}
+
+fn compact_spectrum(spectrum: &float_engine::MasterSpectrumSnapshot) -> Vec<f32> {
+    let bins = ((EDITOR_SPECTRUM_MAX_HZ / spectrum.bin_hz.max(f32::EPSILON)).ceil() as usize + 1)
+        .min(spectrum.magnitudes_db.len());
+    spectrum.magnitudes_db[..bins]
+        .iter()
+        .map(|db| (db * 10.0).round() / 10.0)
+        .collect()
+}
+
+impl DesktopFacade {
+    /// Reads live meters for one instance without disturbing mixer gain-reduction meters.
+    pub fn plugin_editor_meters(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<PluginEditorMeters, String> {
+        // Resolve the instance first so a removed editor target reports "not found".
+        self.plugin_editor_state(instance)?;
+        let snapshot = self
+            .service
+            .query_instance_meters(instance)
+            .map_err(|e| e.to_string())?;
+        let Some(snapshot) = snapshot else {
+            return Ok(PluginEditorMeters {
+                instance_id: instance,
+                processed_frames: 0,
+                input_peak_db: None,
+                output_peak_db: None,
+                gain_reduction_db: None,
+                spectrum: None,
+            });
+        };
+        let spectrum = snapshot
+            .input_spectrum
+            .as_ref()
+            .zip(snapshot.output_spectrum.as_ref())
+            .map(|(input, output)| PluginEditorSpectrum {
+                bin_hz: output.bin_hz,
+                input_db: compact_spectrum(input),
+                output_db: compact_spectrum(output),
+            });
+        Ok(PluginEditorMeters {
+            instance_id: instance,
+            processed_frames: snapshot.processed_frames,
+            input_peak_db: Some(snapshot.input_peak_db),
+            output_peak_db: Some(snapshot.output_peak_db),
+            gain_reduction_db: snapshot.gain_reduction_db,
+            spectrum,
+        })
+    }
+
+    /// Auditions a built-in parameter mid-gesture without touching project state.
+    ///
+    /// Returns `Ok(false)` when the engine refuses the preview (hosted processor,
+    /// latency-changing or automated parameter, out-of-range value); the gesture's
+    /// final commit still goes through `set_plugin_editor_parameters`.
+    pub fn preview_plugin_editor_parameter(
+        &self,
+        instance: float_core::InstanceId,
+        param_id: String,
+        value: f64,
+    ) -> Result<bool, String> {
+        self.service
+            .preview_effect_parameter(instance, param_id, value)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Returns the live native editor handle, if this is an available foreign processor.
+    pub fn native_plugin_editor(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<Option<float_engine::NativePluginEditor>, String> {
+        self.service
+            .native_plugin_editor(instance)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reads one instance from one immutable engine snapshot.
+    pub fn plugin_editor_state(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<PluginEditorState, String> {
+        let snapshot = self.service.snapshot().map_err(|e| e.to_string())?;
+        let effect = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .ok_or_else(|| "plugin instance not found".to_owned())?;
+        let mut parameters = Vec::new();
+        if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
+            if let Some(metadata) = float_core::builtin_effect_parameters(&effect.plugin_id().id) {
+                parameters.extend(metadata.iter().map(|p| PluginEditorParameter {
+                    id: p.id.to_owned(),
+                    name: p.name.to_owned(),
+                    unit: p.unit.to_owned(),
+                    minimum: p.min,
+                    maximum: p.max,
+                    default_value: p.default,
+                    value: effect.params().get(p.id).copied().unwrap_or(p.default),
+                }));
+            }
+        } else if let Some(metadata) = snapshot.plugin_parameters().get(&instance) {
+            let au = effect.plugin_id().backend == float_core::PluginBackendKind::Au;
+            parameters.extend(metadata.iter().map(|p| {
+                let id = if au {
+                    p.id.to_string()
+                } else {
+                    format!("vst3:{}", p.id)
+                };
+                PluginEditorParameter {
+                    value: effect.params().get(&id).copied().unwrap_or(p.default_value),
+                    id,
+                    name: p.name.clone(),
+                    unit: if au {
+                        p.unit.clone()
+                    } else {
+                        "normalized".to_owned()
+                    },
+                    minimum: if au { p.min_plain } else { 0.0 },
+                    maximum: if au { p.max_plain } else { 1.0 },
+                    default_value: p.default_value,
+                }
+            }));
+        }
+        Ok(PluginEditorState {
+            instance_id: instance,
+            name: effect.plugin_id().id.clone(),
+            plugin_id: effect.plugin_id().clone(),
+            enabled: effect.enabled(),
+            revision: snapshot.revision().get(),
+            parameters,
+        })
+    }
+
+    /// Commits one validated parameter gesture with a revision fence.
+    pub fn set_plugin_editor_parameter(
+        &self,
+        instance: float_core::InstanceId,
+        param_id: String,
+        value: f64,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
+        self.set_plugin_editor_parameters(
+            instance,
+            [(param_id, value)].into_iter().collect(),
+            base_revision,
+        )
+    }
+
+    /// Applies a preset as one validated, revision-fenced CommandBus transaction.
+    pub fn set_plugin_editor_parameters(
+        &self,
+        instance: float_core::InstanceId,
+        parameters: std::collections::BTreeMap<String, f64>,
+        base_revision: u64,
+    ) -> Result<PluginEditorState, String> {
+        let before = self.plugin_editor_state(instance)?;
+        if parameters.is_empty() || parameters.len() > before.parameters.len() {
+            return Err("plugin parameter selection is empty or too large".to_owned());
+        }
+        let mut commands = Vec::with_capacity(parameters.len());
+        for (param_id, value) in parameters {
+            let parameter = before
+                .parameters
+                .iter()
+                .find(|p| p.id == param_id)
+                .ok_or_else(|| "plugin parameter not found".to_owned())?;
+            if !value.is_finite() || value < parameter.minimum || value > parameter.maximum {
+                return Err("plugin parameter value is outside its range".to_owned());
+            }
+            commands.push(Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id,
+                value,
+            }));
+        }
+        self.apply_batch_with_metadata(
+            Batch::new("Adjust plugin parameters", commands),
+            ActionSource::Ui,
+            None,
+            Some(base_revision),
+        )
+        .map_err(|e| e.to_string())?;
+        self.plugin_editor_state(instance)
+    }
+}
+
+/// Enumerates input sources without constructing or requiring a project runtime.
+pub(crate) fn available_recording_inputs() -> Result<Vec<InputDeviceInfo>, DesktopError> {
+    let mut devices = CpalBackend::new()
+        .enumerate_input_devices()
+        .unwrap_or_default();
+    devices.extend(
+        float_engine::enumerate_midi_inputs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| InputDeviceInfo {
+                id,
+                name,
+                is_default: false,
+            }),
+    );
+    devices.push(InputDeviceInfo {
+        id: "midi-inject".to_owned(),
+        name: "Injected MIDI (automation)".to_owned(),
+        is_default: false,
+    });
+    devices.push(InputDeviceInfo {
+        id: "file:<path>".to_owned(),
+        name: "WAV file input (automation; replace <path>)".to_owned(),
+        is_default: false,
+    });
+    Ok(devices)
 }

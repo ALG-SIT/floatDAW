@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod bus_stage;
 mod capture;
 mod event;
 mod graph;
@@ -29,3 +30,8 @@ pub use service::*;
 pub use timing::*;
 pub use transport::*;
 pub use worker_pool::*;
+
+mod plugin_editor;
+pub use plugin_editor::{
+    NativePluginEditor, SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,
+};

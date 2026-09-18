@@ -200,6 +200,65 @@ pub struct EngineSnapshot {
         std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>,
 }
 
+/// Atomic Service-thread read of the committed project and the currently published
+/// live graph's negotiated plug-in bus descriptors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusLayoutSnapshot {
+    tracks: Vec<PluginBusTrackProjection>,
+    revision: ProjectRevision,
+    descriptors: std::collections::HashMap<InstanceId, crate::PluginBusDescriptor>,
+}
+
+/// Small Service-side projection of one project track for bus metadata joins.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusTrackProjection {
+    /// Stable track identifier.
+    pub track_id: TrackId,
+    /// Ordered plug-in instances in this track's chain.
+    pub effects: Vec<PluginBusEffectProjection>,
+}
+
+/// Small Service-side projection of one persisted plug-in chain slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginBusEffectProjection {
+    /// Stable plug-in instance identifier.
+    pub instance_id: InstanceId,
+    /// Backend and provider identifier used for a friendly UI label.
+    pub plugin_id: float_core::PluginId,
+}
+
+impl PluginBusLayoutSnapshot {
+    /// Returns the projected track chains that own the plug-in instances.
+    pub fn tracks(&self) -> &[PluginBusTrackProjection] {
+        &self.tracks
+    }
+
+    /// Returns the revision paired with the project and live descriptors.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.revision
+    }
+
+    /// Returns descriptors captured from the live published graph.
+    pub const fn descriptors(
+        &self,
+    ) -> &std::collections::HashMap<InstanceId, crate::PluginBusDescriptor> {
+        &self.descriptors
+    }
+
+    /// Builds a layout snapshot from small project and live-graph projections.
+    pub fn from_parts(
+        tracks: Vec<PluginBusTrackProjection>,
+        revision: ProjectRevision,
+        descriptors: std::collections::HashMap<InstanceId, crate::PluginBusDescriptor>,
+    ) -> Self {
+        Self {
+            tracks,
+            revision,
+            descriptors,
+        }
+    }
+}
+
 impl EngineSnapshot {
     /// Returns the current immutable project snapshot.
     pub const fn project(&self) -> &Project {
@@ -309,8 +368,20 @@ impl EngineService {
         event_capacity: usize,
         project_dir: impl Into<PathBuf>,
     ) -> Result<Self, EngineServiceError> {
+        Self::new_with_plugin_exclusions(bus, media, event_capacity, project_dir, Vec::new())
+    }
+
+    /// Constructs a project runtime without loading app-disabled plugin identifiers.
+    pub fn new_with_plugin_exclusions(
+        bus: CommandBus,
+        media: PlaybackMedia,
+        event_capacity: usize,
+        project_dir: impl Into<PathBuf>,
+        disabled_plugins: Vec<String>,
+    ) -> Result<Self, EngineServiceError> {
         let project_dir = project_dir.into();
-        let compiler = GraphCompiler::with_project_dir(project_dir.clone());
+        let compiler = GraphCompiler::with_project_dir(project_dir.clone())
+            .with_disabled_plugins(disabled_plugins);
         let initial = compiler.compile(bus.project(), &media, 0)?;
         let peaks = media
             .iter()
@@ -416,6 +487,32 @@ impl EngineService {
         }
     }
 
+    /// Captures the project chain and live graph bus metadata on the Service thread.
+    pub fn plugin_bus_layout_snapshot(&self) -> PluginBusLayoutSnapshot {
+        let tracks = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .map(|track| PluginBusTrackProjection {
+                track_id: track.id(),
+                effects: track
+                    .chain()
+                    .iter()
+                    .map(|effect| PluginBusEffectProjection {
+                        instance_id: effect.id(),
+                        plugin_id: effect.plugin_id().clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        PluginBusLayoutSnapshot {
+            tracks,
+            revision: self.bus.revision(),
+            descriptors: self.runtime.plugin_bus_descriptors(),
+        }
+    }
+
     /// Phase 3.5: directly records a preference event to an intent's log.
     pub fn record_preference(
         &mut self,
@@ -478,6 +575,44 @@ impl EngineService {
     /// Drains accumulated built-in dynamics gain reduction.
     pub fn take_gain_reduction_meters(&self) -> Vec<crate::GainReductionSnapshot> {
         self.runtime.take_gain_reduction_meters()
+    }
+
+    /// Reads one built-in instance's editor meters; `None` when it has no live tap.
+    pub fn instance_meters(&self, instance: InstanceId) -> Option<crate::InstanceMeterSnapshot> {
+        self.runtime.instance_meters(instance)
+    }
+
+    /// Auditions a built-in effect parameter without CommandBus, revision or history.
+    ///
+    /// The value must lie inside the parameter's catalog range. Latency-changing and
+    /// automated parameters are refused. Callers finish every gesture by committing
+    /// through CommandBus or by previewing the committed value again.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: &str,
+        value: f64,
+    ) -> bool {
+        let Some(effect) = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+        else {
+            return false;
+        };
+        if effect.plugin_id().backend != PluginBackendKind::BuiltIn || !value.is_finite() {
+            return false;
+        }
+        let in_range = float_core::builtin_effect_parameters(&effect.plugin_id().id)
+            .and_then(|catalog| catalog.iter().find(|metadata| metadata.id == parameter))
+            .is_some_and(|metadata| (metadata.min..=metadata.max).contains(&value));
+        in_range
+            && self
+                .runtime
+                .preview_effect_parameter(instance, parameter, value)
     }
 
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
@@ -1074,6 +1209,31 @@ impl EngineService {
         true
     }
 
+    /// Matches sandboxed plug-in transport blocks to the audio device buffer.
+    ///
+    /// A sandbox returns each call's audio on the next call, so a render longer
+    /// than the graph's block reaches a child that has not had a callback period
+    /// to process its first part. Call this whenever the device buffer size is
+    /// known or changes. Live sandbox instances are adopted, so native editor
+    /// state is kept; only the graph's latency FIFOs are rebuilt. Returns whether
+    /// a new graph was published.
+    pub fn set_plugin_block_frames(&mut self, frames: usize) -> Result<bool, EngineServiceError> {
+        let compiler = self.compiler.clone().with_max_block_frames(frames);
+        if compiler.max_block_frames() == self.compiler.max_block_frames() {
+            return Ok(false);
+        }
+        let graph = compiler.compile_reusing(
+            self.bus.project(),
+            &self.media,
+            self.next_generation,
+            &self.runtime.builtin_processor_pool(self.bus.project()),
+        )?;
+        self.compiler = compiler;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(true)
+    }
+
     /// Applies one snapshot undo only after the candidate graph compiles.
     pub fn undo(
         &mut self,
@@ -1442,8 +1602,15 @@ enum ServiceRequest {
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
+    QueryPluginBusLayouts {
+        response: mpsc::SyncSender<PluginBusLayoutSnapshot>,
+    },
     QueryPluginHealth {
         response: mpsc::SyncSender<Vec<PluginHealthSnapshot>>,
+    },
+    SetPluginBlockFrames {
+        frames: usize,
+        response: mpsc::SyncSender<Result<bool, EngineServiceError>>,
     },
     QueryMasterMeter {
         response: mpsc::SyncSender<crate::MasterMeterSnapshot>,
@@ -1468,6 +1635,16 @@ enum ServiceRequest {
         track: TrackId,
         value: TrackParam,
         response: mpsc::SyncSender<bool>,
+    },
+    PreviewEffectParameter {
+        instance: InstanceId,
+        parameter: String,
+        value: f64,
+        response: mpsc::SyncSender<bool>,
+    },
+    QueryInstanceMeters {
+        instance: InstanceId,
+        response: mpsc::SyncSender<Option<crate::InstanceMeterSnapshot>>,
     },
     ApplyAtRevision {
         batch: Batch,
@@ -1556,6 +1733,10 @@ enum ServiceRequest {
     RecordCallbackTiming {
         timing: crate::CallbackTimingSummary,
         response: mpsc::SyncSender<()>,
+    },
+    NativePluginEditor {
+        instance: InstanceId,
+        response: mpsc::SyncSender<Option<crate::NativePluginEditor>>,
     },
     ReinstantiatePlugins {
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
@@ -1646,6 +1827,19 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Returns one atomic project/live-graph plug-in bus layout snapshot.
+    pub fn query_plugin_bus_layouts(
+        &self,
+    ) -> Result<PluginBusLayoutSnapshot, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryPluginBusLayouts { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Returns only the live plug-in health projection without cloning project history or
     /// dynamic parameter metadata. This is suitable for low-frequency UI health polling.
     pub fn query_plugin_health(
@@ -1654,6 +1848,22 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::QueryPluginHealth { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Matches sandboxed plug-in transport blocks to the audio device buffer.
+    ///
+    /// See [`EngineService::set_plugin_block_frames`].
+    pub fn set_plugin_block_frames(
+        &self,
+        frames: usize,
+    ) -> Result<Result<bool, EngineServiceError>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SetPluginBlockFrames { frames, response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -2038,6 +2248,41 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Reads one built-in instance's editor meters without draining mixer readers.
+    pub fn query_instance_meters(
+        &self,
+        instance: InstanceId,
+    ) -> Result<Option<crate::InstanceMeterSnapshot>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryInstanceMeters { instance, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Auditions a built-in effect parameter without revision, history, draft, or publish work.
+    pub fn preview_effect_parameter(
+        &self,
+        instance: InstanceId,
+        parameter: String,
+        value: f64,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PreviewEffectParameter {
+                instance,
+                parameter,
+                value,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Drains peak gain reduction for built-in compressor, limiter, and gate instances.
     pub fn query_gain_reduction_meters(
         &self,
@@ -2139,6 +2384,20 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)
     }
 
+    /// Gets a native view control handle without creating another processor.
+    pub fn native_plugin_editor(
+        &self,
+        instance: InstanceId,
+    ) -> Result<Option<crate::NativePluginEditor>, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::NativePluginEditor { instance, response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
     /// Recompiles and republishes the current project without a project edit.
     pub fn reinstantiate_plugins(&self) -> Result<ProjectRevision, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
@@ -2230,8 +2489,14 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
             }
+            ServiceRequest::QueryPluginBusLayouts { response } => {
+                let _ = response.send(service.plugin_bus_layout_snapshot());
+            }
             ServiceRequest::QueryPluginHealth { response } => {
                 let _ = response.send(service.runtime.plugin_health());
+            }
+            ServiceRequest::SetPluginBlockFrames { frames, response } => {
+                let _ = response.send(service.set_plugin_block_frames(frames));
             }
             ServiceRequest::Propose {
                 batch,
@@ -2253,6 +2518,18 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 response,
             } => {
                 let _ = response.send(service.preview_track_param(track, &value));
+            }
+            ServiceRequest::PreviewEffectParameter {
+                instance,
+                parameter,
+                value,
+                response,
+            } => {
+                let _ =
+                    response.send(service.preview_effect_parameter(instance, &parameter, value));
+            }
+            ServiceRequest::QueryInstanceMeters { instance, response } => {
+                let _ = response.send(service.instance_meters(instance));
             }
             ServiceRequest::ApplyAtRevision {
                 batch,
@@ -2392,6 +2669,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::RecordCallbackTiming { timing, response } => {
                 service.record_callback_timing(timing);
                 let _ = response.send(());
+            }
+            ServiceRequest::NativePluginEditor { instance, response } => {
+                let _ = response.send(service.runtime.native_plugin_editor(instance));
             }
             ServiceRequest::ReinstantiatePlugins { response } => {
                 let _ = response.send(service.reinstantiate_plugins());

@@ -11,6 +11,7 @@ mod mcp;
 mod metrics;
 mod project;
 mod schema;
+mod templates;
 
 pub use api::*;
 pub use bridge::*;
@@ -20,3 +21,4 @@ pub use mcp::*;
 pub use metrics::*;
 pub use project::*;
 pub use schema::*;
+pub use templates::*;

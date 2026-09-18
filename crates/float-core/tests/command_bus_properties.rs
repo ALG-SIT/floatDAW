@@ -5,14 +5,15 @@ use float_core::{
     ApplyBatchResult, ApplyContext, AudioClipContent, Batch, BeatTick, Clip, ClipContent,
     ClipExtent, ClipFades, ClipId, ClipPlacement, Command, CommandBus, CommandError, CommandImpl,
     CommandKind, CommandPolicy, CreativeIntentId, CurveShape, Db, DeleteClip, DeleteMidiEvents,
-    DeleteNotes, DeleteTrack, DurationValue, Edge, Fade, FadeCurve, IntentScope, IntentStatement,
-    MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent, MidiEventKind, MixerState,
-    MoveClip, MoveMidiEvents, MoveNotes, Note, PermissionLevel, Project, ProjectId, ProjectMeta,
-    RefineRouting, RenameTrack, ReorderTrack, ResizeNotes, SampleTime, SetAutomationCurve,
-    SetClipGain, SetClipTimebase, SetCreativeIntent, SetCreativeIntentVector, SetFade,
-    SetLoopRegion, SetMidiEventValue, SetNoteVelocity, SetTempo, SetTrackParam, SplitClip,
-    StateBlobRef, StretchMode, TimeBase, TimeSignature, Timestamp, Track, TrackId, TrackKind,
-    TrackMixState, TrackParam, TrimClip, UpsertSend,
+    DeleteNotes, DeleteTrack, DurationValue, Edge, Fade, FadeCurve, InsertEffect, IntentScope,
+    IntentStatement, MediaAsset, MediaId, MediaStorageMode, MidiClipContent, MidiEvent,
+    MidiEventKind, MixerState, MoveClip, MoveMidiEvents, MoveNotes, Note, PermissionLevel,
+    PluginBusPort, Project, ProjectId, ProjectMeta, RefineRouting, RenameTrack, ReorderTrack,
+    ReplacePluginChain, ResizeNotes, SampleTime, SetAutomationCurve, SetClipGain, SetClipTimebase,
+    SetCreativeIntent, SetCreativeIntentVector, SetFade, SetLoopRegion, SetMidiEventValue,
+    SetNoteVelocity, SetTempo, SetTrackParam, SplitClip, StateBlobRef, StretchMode, TimeBase,
+    TimeSignature, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam, TrimClip,
+    UpsertSend,
 };
 use proptest::prelude::*;
 use uuid::Uuid;
@@ -130,6 +131,8 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
                 gain: Db::UNITY,
                 enabled: true,
                 pre_fader: false,
+                source_output: None,
+                destination_input: None,
             }],
         ),
         vec![media_asset()],
@@ -141,6 +144,8 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
         gain: Db::UNITY,
         enabled: true,
         pre_fader: false,
+        source_output: None,
+        destination_input: None,
     };
 
     assert!(matches!(
@@ -152,6 +157,101 @@ fn bus_send_cycle_is_rejected_during_command_validation() {
     legacy_json.as_object_mut().unwrap().remove("pre_fader");
     let legacy: UpsertSend = serde_json::from_value(legacy_json).unwrap();
     assert!(!legacy.pre_fader);
+    assert!(legacy.source_output.is_none());
+    assert!(legacy.destination_input.is_none());
+}
+
+#[test]
+fn endpoint_only_send_update_is_present_in_structured_diff() {
+    let source = Track::new(track_id(66_001), TrackKind::Audio, "Source");
+    let destination = Track::new(track_id(66_002), TrackKind::Bus, "Bus");
+    let mut bus = CommandBus::new(project(vec![source, destination]));
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(66_003));
+    bus.apply_batch(
+        Batch::new(
+            "Insert source effect",
+            vec![Command::InsertEffect(InsertEffect {
+                track: track_id(66_001),
+                instance,
+                plugin_id: "builtin:float.eq".to_owned(),
+                at: 0,
+            })],
+        ),
+        user_context(1, permissive_policy(8)),
+    )
+    .unwrap();
+
+    let command = Command::UpsertSend(UpsertSend {
+        source: track_id(66_001),
+        destination: track_id(66_002),
+        gain: Db::UNITY,
+        enabled: true,
+        pre_fader: false,
+        source_output: Some(PluginBusPort { instance, bus: 1 }),
+        destination_input: None,
+    });
+    let diff = command.describe(bus.project());
+    assert_eq!(diff.changes().len(), 1);
+    assert!(matches!(
+        diff.changes()[0].after,
+        Some(float_core::DiffValue::SendRoute(ref route))
+            if route.source_output == Some(PluginBusPort { instance, bus: 1 })
+    ));
+}
+
+#[test]
+fn track_and_chain_removal_cannot_leave_plugin_bus_send_references() {
+    let source_id = track_id(67_001);
+    let destination_id = track_id(67_002);
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(67_003));
+    let source = Track::new(source_id, TrackKind::Audio, "Source");
+    let destination = Track::new(destination_id, TrackKind::Bus, "Bus");
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            project_id(67_000),
+            48_000,
+            float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        vec![source, destination],
+        MixerState::with_sends(
+            None,
+            vec![float_core::SendRoute {
+                source: source_id,
+                destination: destination_id,
+                gain: Db::UNITY,
+                enabled: true,
+                pre_fader: false,
+                source_output: Some(PluginBusPort { instance, bus: 0 }),
+                destination_input: None,
+            }],
+        ),
+        vec![media_asset()],
+    )
+    .unwrap();
+    let mut bus = CommandBus::new(project);
+    let replacement = Command::ReplacePluginChain(ReplacePluginChain {
+        track: source_id,
+        plugin_ids: Vec::new(),
+    });
+    assert!(matches!(
+        replacement.validate(bus.project()),
+        Err(CommandError::RoutingViolation(message))
+            if message.contains("instance removed")
+    ));
+    assert!(bus.project().mixer().sends()[0].source_output.is_some());
+
+    bus.apply_batch(
+        Batch::new(
+            "Delete source",
+            vec![Command::DeleteTrack(DeleteTrack { track: source_id })],
+        ),
+        user_context(2, permissive_policy(8)).with_confirmation(true),
+    )
+    .unwrap();
+    assert!(bus.project().mixer().sends().is_empty());
 }
 
 fn audio_clip(id: u128, sample: i64, length: i64) -> Clip {
@@ -1776,4 +1876,45 @@ fn reorder_track_has_diff_and_undo_redo() {
     assert_eq!(bus.project().tracks()[0].id(), track_id(2));
     assert_eq!(bus.project().tracks()[1].id(), track_id(3));
     assert_eq!(bus.project().tracks()[2].id(), track_id(1));
+}
+
+#[test]
+fn explicit_plugin_input_can_target_an_audio_track_without_allowing_implicit_audio_sends() {
+    let source = track_id(69_001);
+    let destination = track_id(69_002);
+    let instance = float_core::InstanceId::from_uuid(Uuid::from_u128(69_003));
+    let mut bus = CommandBus::new(project(vec![
+        Track::new(source, TrackKind::Audio, "Trigger"),
+        Track::new(destination, TrackKind::Audio, "Receiver"),
+    ]));
+    bus.apply_batch(
+        Batch::new(
+            "Insert receiver",
+            vec![Command::InsertEffect(InsertEffect {
+                track: destination,
+                instance,
+                plugin_id: "builtin:float.comp".to_owned(),
+                at: 0,
+            })],
+        ),
+        user_context(1, permissive_policy(8)),
+    )
+    .unwrap();
+    let mut send = UpsertSend {
+        source,
+        destination,
+        gain: Db::UNITY,
+        enabled: true,
+        pre_fader: false,
+        source_output: None,
+        destination_input: None,
+    };
+    assert!(send.validate(bus.project()).is_err());
+    send.destination_input = Some(PluginBusPort { instance, bus: 1 });
+    assert!(send.validate(bus.project()).is_ok());
+    send.destination_input = Some(PluginBusPort {
+        instance: float_core::InstanceId::from_uuid(Uuid::from_u128(69_004)),
+        bus: 1,
+    });
+    assert!(send.validate(bus.project()).is_err());
 }

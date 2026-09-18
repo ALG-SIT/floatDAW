@@ -190,12 +190,37 @@ export interface MasterSpectrumView {
 }
 
 
+export interface PluginBusPort {
+  instance: string;
+  bus: number;
+}
+
 export interface SendRoute {
   source: string;
   destination: string;
   gain: number;
   enabled: boolean;
   pre_fader: boolean;
+  source_output?: PluginBusPort | null;
+  destination_input?: PluginBusPort | null;
+}
+
+export interface PluginBusInfo {
+  index: number;
+  name: string;
+  channels: number;
+  active: boolean;
+  main: boolean;
+  sidechain: boolean;
+}
+
+export interface PluginBusLayout {
+  instance_id: string;
+  track_id: string;
+  plugin_name: string;
+  inputs: PluginBusInfo[];
+  outputs: PluginBusInfo[];
+  latency_samples: number;
 }
 
 
@@ -310,6 +335,7 @@ export interface AppSettings {
     metronome_volume: number;
   };
   library: { loop_folders: string[] };
+  plugins?: PluginSettings;
   ai?: {
     provider: "ollama" | "lm_studio" | "gemini" | null;
     endpoint: string | null;
@@ -739,6 +765,8 @@ export type Command =
         gain: number;
         enabled: boolean;
         pre_fader: boolean;
+        source_output?: PluginBusPort | null;
+        destination_input?: PluginBusPort | null;
       };
     }
   | {
@@ -790,3 +818,138 @@ export interface ExportProgress {
   warnings: string[];
   degraded: boolean;
 }
+
+// --- Startup Hub contract types ---
+
+export type StartupPhase = "hub" | "loading" | "ready" | "error";
+
+export interface StartupState {
+  phase: StartupPhase;
+  error: string | null;
+}
+
+export interface StartupProjectChoice {
+  kind: "new" | "open";
+  path?: string;
+}
+
+export interface RecentProject {
+  path: string;
+  name: string;
+  last_opened_unix: number;
+  available: boolean;
+}
+
+export interface TemplateItem {
+  id: string;
+  name: string;
+  description: string;
+  category?: "music" | "recording" | "beat" | "empty";
+  bpm?: number;
+  tracks?: number;
+  badge?: string;
+}
+
+export interface SampleProjectItem {
+  id: string;
+  name: string;
+  author?: string;
+  description: string;
+  genre?: string;
+  path?: string;
+  available?: boolean;
+}
+
+export interface ProjectTemplateEntry {
+  id: string;
+  name: string;
+  description: string;
+  factory_key: string | null;
+  kind: "template" | "sample";
+  user_created: boolean;
+  required_plugins: string[];
+}
+
+// --- Standalone Plugin Editor contract types ---
+
+export interface PluginEditorParameter {
+  id: string;
+  name: string;
+  unit: string;
+  minimum: number;
+  maximum: number;
+  default_value: number;
+  value: number;
+}
+
+export interface PluginEditorState {
+  instance_id: string;
+  name: string;
+  plugin_id: { backend: string; id: string };
+  enabled: boolean;
+  revision: number;
+  parameters: PluginEditorParameter[];
+}
+
+/** Live meters for one detached built-in device editor (`get_plugin_editor_meters`). */
+export interface PluginEditorMeters {
+  instance_id: string;
+  /** Frames processed so far; unchanged between reads means the display is idle. */
+  processed_frames: number;
+  input_peak_db: number | null;
+  output_peak_db: number | null;
+  /** Positive gain reduction for compressor, limiter and gate devices. */
+  gain_reduction_db: number | null;
+  /** Pre/post analyzer bins from DC to 20 kHz, spectral devices only. */
+  spectrum: { bin_hz: number; input_db: number[]; output_db: number[] } | null;
+}
+
+export interface OpenPluginEditorResult {
+  kind: "generic" | "native";
+  window_label: string | null;
+}
+
+// --- Plugin Discovery and Settings contract types ---
+
+export interface PluginSettings {
+  vst3_paths: string[];
+  clap_paths: string[];
+  disabled: string[];
+}
+
+export type PluginBackendKind = "builtin" | "clap" | "vst3" | "au";
+export type PluginRole = "effect" | "instrument" | "midi";
+
+export interface PluginCatalogEntry {
+  /** Stable backend-qualified identifier (e.g. "builtin:float.synth", "vst3:FabFilter Pro-Q 3") */
+  id: string;
+  /** Backend discriminator */
+  backend: PluginBackendKind;
+  /** Display name */
+  name: string;
+  /** Role / capability */
+  role: PluginRole;
+  /** Whether the backend currently reports the plug-in as available */
+  available: boolean;
+  /** Whether the user has enabled this plug-in */
+  enabled: boolean;
+  /** Optional source bundle path */
+  bundle_path: string | null;
+  /** Optional availability reason or failure detail */
+  availability_reason?: string;
+}
+
+export type PluginScanPhase = "idle" | "scanning" | "ready" | "failed" | "timed_out";
+
+export interface PluginScanStatus {
+  phase: PluginScanPhase;
+  scan_id: number;
+  discovered: number;
+  error: string | null;
+}
+
+export interface PluginCatalogSnapshot {
+  plugins: PluginCatalogEntry[];
+  status: PluginScanStatus;
+}
+

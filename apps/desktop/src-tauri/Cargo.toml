@@ -47,6 +47,7 @@ experimental-webcontent-keepalive = []
 float-core = { path = "../../../crates/float-core" }
 float-engine = { path = "../../../crates/float-engine" }
 float-media = { path = "../../../crates/float-media" }
+float-plugin = { path = "../../../crates/float-plugin" }
 float-ml = { path = "../../../crates/float-ml" }
 float-persist = { path = "../../../crates/float-persist" }
 float-tools = { path = "../../../crates/float-tools" }

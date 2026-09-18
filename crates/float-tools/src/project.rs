@@ -118,6 +118,16 @@ pub fn open_project_service_from_plan(
     app_version: &str,
     plan: ProjectOpenPlan,
 ) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
+    open_project_service_with_plugin_exclusions(project_dir, app_version, plan, Vec::new())
+}
+
+/// Opens an approved project with app-level plugin exclusions applied before loading code.
+pub fn open_project_service_with_plugin_exclusions(
+    project_dir: impl AsRef<Path>,
+    app_version: &str,
+    plan: ProjectOpenPlan,
+    disabled_plugins: Vec<String>,
+) -> Result<(Arc<EngineServiceThread>, RtProcessor, ProjectOpenDecision), ProjectOpenError> {
     let project_dir = project_dir.as_ref();
     let (project, revision, decision) = match plan {
         ProjectOpenPlan::CreateNew => {
@@ -167,7 +177,13 @@ pub fn open_project_service_from_plan(
     }
 
     let bus = CommandBus::with_revision(project, revision);
-    let mut service = EngineService::new_with_project_dir(bus, playback_media, 256, project_dir)?;
+    let mut service = EngineService::new_with_plugin_exclusions(
+        bus,
+        playback_media,
+        256,
+        project_dir,
+        disabled_plugins,
+    )?;
     for (media_id, peaks) in peak_pyramids {
         service.install_peak_pyramid(media_id, peaks);
     }

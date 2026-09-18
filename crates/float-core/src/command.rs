@@ -12,10 +12,10 @@ use crate::{
     AutomationTimebase, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipModelError,
     ClipPlacement, CreativeIntent, CreativeIntentId, CurveShape, Db, DurationValue, EffectInstance,
     Fade, InstanceId, IntentScope, IntentStatement, Marker, MarkerId, MediaAsset, MediaId,
-    MeterChangeId, MeterMap, MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind, PluginId,
-    PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef, StretchMode, TempoChangeId,
-    TempoMap, TimeBase, TimeModelError, TimeSignature, Track, TrackId, TrackKind,
-    set_clip_timebase, track_accepts_clip,
+    MeterChangeId, MeterMap, MidiClipContent, MidiEvent, Note, Pan, PluginBackendKind,
+    PluginBusPort, PluginId, PreferenceEvent, Project, ProjectError, SendRoute, StateBlobRef,
+    StretchMode, TempoChangeId, TempoMap, TimeBase, TimeModelError, TimeSignature, Track, TrackId,
+    TrackKind, set_clip_timebase, track_accepts_clip,
 };
 
 /// v3 §3.2: command validation, dry-run, and availability failures.
@@ -1066,6 +1066,12 @@ pub struct UpsertSend {
     /// Whether the signal is tapped before source fader and mute.
     #[serde(default)]
     pub pre_fader: bool,
+    /// Optional source plugin output bus.
+    #[serde(default)]
+    pub source_output: Option<PluginBusPort>,
+    /// Optional destination plugin input bus.
+    #[serde(default)]
+    pub destination_input: Option<PluginBusPort>,
 }
 
 /// Removes one source-to-bus send.
@@ -1549,6 +1555,8 @@ pub enum DiffValue {
     MidiEvents(Vec<MidiEvent>),
     /// Full effect instance state.
     Effect(EffectInstance),
+    /// One mixer send route, including optional plugin bus endpoints.
+    SendRoute(SendRoute),
     /// One effect parameter value.
     EffectParam(f64),
     /// Full creative-intent state.
@@ -1913,6 +1921,9 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .position(|track| track.id() == command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
             project.tracks_mut().remove(index);
+            project.mixer_mut().sends_mut().retain(|route| {
+                route.source != command.track && route.destination != command.track
+            });
             if project.mixer().master_track() == Some(command.track) {
                 project.mixer_mut().set_master_track(None);
             }
@@ -2227,6 +2238,8 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 route.gain = command.gain;
                 route.enabled = command.enabled;
                 route.pre_fader = command.pre_fader;
+                route.source_output = command.source_output.clone();
+                route.destination_input = command.destination_input.clone();
             } else {
                 sends.push(SendRoute {
                     source: command.source,
@@ -2234,6 +2247,8 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                     gain: command.gain,
                     enabled: command.enabled,
                     pre_fader: command.pre_fader,
+                    source_output: command.source_output.clone(),
+                    destination_input: command.destination_input.clone(),
                 });
             }
         }
@@ -2959,6 +2974,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::ReplacePluginChain(command) => {
             require_track(project, command.track)?;
+            ensure_replaced_chain_ports_are_valid(project, command)?;
         }
         Command::AddAutomationPoint(command) => match parse_automation_target(&command.target)? {
             ParsedAutomationTarget::Plugin { instance, .. } => {
@@ -2983,12 +2999,20 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
             if !matches!(
                 source.kind(),
                 TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
-            ) || destination.kind() != TrackKind::Bus
+            ) || !(destination.kind() == TrackKind::Bus
+                || (command.destination_input.is_some()
+                    && matches!(destination.kind(), TrackKind::Audio | TrackKind::Midi)))
             {
                 return Err(CommandError::IncompatibleTrack {
                     track: command.destination,
                     kind: destination.kind(),
                 });
+            }
+            if let Some(port) = &command.source_output {
+                ensure_track_plugin_port(project, command.source, port)?;
+            }
+            if let Some(port) = &command.destination_input {
+                ensure_track_plugin_port(project, command.destination, port)?;
             }
             if send_update_creates_cycle(project, command) {
                 return Err(CommandError::RoutingViolation(
@@ -3078,6 +3102,52 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                     kind: TrackKind::Midi,
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_track_plugin_port(
+    project: &Project,
+    track_id: TrackId,
+    port: &PluginBusPort,
+) -> Result<(), CommandError> {
+    let track = require_track(project, track_id)?;
+    if track
+        .chain()
+        .iter()
+        .any(|effect| effect.id() == port.instance)
+    {
+        Ok(())
+    } else {
+        Err(CommandError::EffectNotFound(port.instance))
+    }
+}
+
+fn ensure_replaced_chain_ports_are_valid(
+    project: &Project,
+    command: &ReplacePluginChain,
+) -> Result<(), CommandError> {
+    let retained_instances: Vec<_> = command
+        .plugin_ids
+        .iter()
+        .enumerate()
+        .map(|(index, _)| derived_instance_id(command.track, index))
+        .collect();
+    for route in project.mixer().sends() {
+        let port = if route.source == command.track {
+            route.source_output.as_ref()
+        } else if route.destination == command.track {
+            route.destination_input.as_ref()
+        } else {
+            None
+        };
+        if let Some(port) = port
+            && !retained_instances.contains(&port.instance)
+        {
+            return Err(CommandError::RoutingViolation(
+                "plugin bus send references an instance removed by chain replacement".to_owned(),
+            ));
         }
     }
     Ok(())
@@ -3481,6 +3551,40 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .ok()
                 .cloned()
                 .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
+        Command::UpsertSend(command) => {
+            let route = |state: &Project| {
+                state
+                    .mixer()
+                    .sends()
+                    .iter()
+                    .find(|route| {
+                        route.source == command.source && route.destination == command.destination
+                    })
+                    .cloned()
+            };
+            DiffChange {
+                target: DiffTarget::Project,
+                operation: DiffOperation::Set,
+                before: route(project).map(DiffValue::SendRoute),
+                after: route(&after).map(DiffValue::SendRoute),
+                quantize_error_samples: None,
+            }
+        }
+        Command::RemoveSend(command) => DiffChange {
+            target: DiffTarget::Project,
+            operation: DiffOperation::Delete,
+            before: project
+                .mixer()
+                .sends()
+                .iter()
+                .find(|route| {
+                    route.source == command.source && route.destination == command.destination
+                })
+                .cloned()
+                .map(DiffValue::SendRoute),
+            after: None,
             quantize_error_samples: None,
         },
         Command::SetCreativeIntent(command) => DiffChange {

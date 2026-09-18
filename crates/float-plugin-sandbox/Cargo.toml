@@ -30,6 +30,9 @@ vst3-child = ["dep:float-vst3"]
 float-au = { path = "../float-au" }
 float-vst3 = { path = "../float-vst3" }
 
+[build-dependencies]
+cc = "1.2"
+
 [lints.rust]
 missing_docs = "warn"
 

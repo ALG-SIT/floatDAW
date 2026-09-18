@@ -1,0 +1,337 @@
+// @vitest-environment jsdom
+
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../../i18n";
+import { PluginEditorPage } from "../PluginEditorPage";
+import type { PluginEditorMeters, PluginEditorParameter, PluginEditorState } from "../../types";
+import { resolveBuiltinDevice } from "./BuiltinDeviceHost";
+import { createMergedPreview } from "./useDeviceController";
+
+// @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({ close: vi.fn() }),
+}));
+
+type Spec = [id: string, min: number, max: number, value: number];
+const param = ([id, minimum, maximum, value]: Spec): PluginEditorParameter => ({
+  id,
+  name: id,
+  unit: "",
+  minimum,
+  maximum,
+  default_value: value,
+  value,
+});
+
+const CATALOG: Record<string, Spec[]> = {
+  "float.eq": [["low_gain_db", -18, 18, 0], ["mid_gain_db", -18, 18, 0], ["mid_frequency_hz", 120, 8000, 1000], ["high_gain_db", -18, 18, 0]],
+  "float.comp": [["threshold_db", -60, 0, -18], ["ratio", 1, 20, 4], ["attack_ms", 0.1, 200, 10], ["release_ms", 5, 2000, 100], ["makeup_gain_db", -12, 24, 0]],
+  "float.limiter": [["ceiling_db", -24, 0, -1], ["release_ms", 10, 1000, 100], ["lookahead_ms", 1, 10, 5]],
+  "float.gate": [["threshold_db", -80, 0, -45], ["attack_ms", 0.1, 100, 2], ["hold_ms", 0, 1000, 50], ["release_ms", 5, 2000, 150]],
+  "float.saturator": [["drive_db", 0, 36, 0], ["output_trim_db", -36, 12, 0], ["mix", 0, 1, 1]],
+  "float.chorus": [["rate_hz", 0.05, 8, 0.8], ["depth_ms", 0.1, 20, 6], ["voices", 2, 3, 3], ["mix", 0, 1, 0.35]],
+  "float.delay": [["time_ms", 1, 2000, 375], ["sync", 0, 1, 0], ["division", 0, 11, 6], ["feedback", 0, 0.95, 0.35], ["ping_pong", 0, 1, 1], ["damping_hz", 500, 20000, 8000], ["mix", 0, 1, 0.3]],
+  "float.reverb": [["predelay_ms", 0, 200, 20], ["room_size", 0, 1, 0.65], ["damping", 0, 1, 0.35], ["width", 0, 1, 1], ["mix", 0, 1, 0.25]],
+  "float.synth": [["waveform", 0, 3, 2], ["attack_ms", 0.1, 5000, 10], ["decay_ms", 1, 5000, 180], ["sustain", 0, 1, 0.7], ["release_ms", 1, 10000, 350], ["filter_cutoff_hz", 20, 20000, 8000], ["filter_resonance", 0, 1, 0.1], ["filter_env_amount", -1, 1, 0.25], ["velocity_sensitivity", 0, 1, 0.8], ["gain_db", -60, 12, -12]],
+};
+
+const stateFor = (plugin: string, revision = 1): PluginEditorState => ({
+  instance_id: `inst-${plugin}`,
+  name: plugin,
+  plugin_id: { backend: "builtin", id: plugin },
+  enabled: true,
+  revision,
+  parameters: CATALOG[plugin].map(param),
+});
+
+function pointer(target: Element, type: string, clientX: number, clientY: number) {
+  target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0 }));
+}
+
+function sizeSvg(svg: Element) {
+  const [, , width, height] = (svg.getAttribute("viewBox") ?? "0 0 100 100").split(" ").map(Number);
+  svg.getBoundingClientRect = () => ({ left: 0, top: 0, width, height, right: width, bottom: height, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+}
+
+describe("built-in device editors", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  let state: PluginEditorState;
+  let meters: PluginEditorMeters | null;
+  let frames = 0;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    mockInvoke.mockReset();
+    meters = null;
+    frames = 0;
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "get_plugin_editor_state") return state;
+      if (cmd === "get_plugin_editor_meters") {
+        if (!meters) return null;
+        frames += 2048;
+        return { ...meters, processed_frames: frames };
+      }
+      if (cmd === "preview_plugin_editor_parameter") return true;
+      if (cmd === "set_plugin_editor_parameter") {
+        state = {
+          ...state,
+          revision: state.revision + 1,
+          parameters: state.parameters.map((p) => (p.id === args.paramId ? { ...p, value: args.value as number } : p)),
+        };
+        return state;
+      }
+      if (cmd === "set_plugin_editor_parameters") {
+        const values = args.parameters as Record<string, number>;
+        state = {
+          ...state,
+          revision: state.revision + 1,
+          parameters: state.parameters.map((p) => (p.id in values ? { ...p, value: values[p.id] } : p)),
+        };
+        return state;
+      }
+      return null;
+    });
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  const render = async (plugin: string, language: "en" | "ja" = "en") => {
+    state = stateFor(plugin);
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage={language}>
+          <PluginEditorPage instanceId={state.instance_id} />
+        </I18nProvider>,
+      );
+    });
+  };
+
+  const calls = (cmd: string) => mockInvoke.mock.calls.filter(([name]) => name === cmd).map(([, args]) => args);
+
+  it("chooses a graphical device only for exact built-ins that report the layout's parameters", () => {
+    const eq = CATALOG["float.eq"].map(param);
+    expect(resolveBuiltinDevice("builtin", "float.eq", eq)).not.toBeNull();
+    expect(resolveBuiltinDevice("builtin", "builtin:float.eq", eq)).not.toBeNull();
+    expect(resolveBuiltinDevice("vst3", "float.eq", eq)).toBeNull();
+    expect(resolveBuiltinDevice("builtin", "float.eq", eq.slice(1))).toBeNull();
+    expect(resolveBuiltinDevice("builtin", "float.unknown", eq)).toBeNull();
+    expect(resolveBuiltinDevice("builtin", "float.synth", [])).not.toBeNull();
+  });
+
+  it.each(Object.keys(CATALOG))("renders %s as a device with a display and bound knobs", async (plugin) => {
+    await render(plugin);
+    expect(container.querySelector("[data-testid='builtin-device']")).not.toBeNull();
+    expect(container.querySelector(".device-screen svg")).not.toBeNull();
+    expect(container.querySelectorAll(".device-knob input.knob").length).toBeGreaterThan(1);
+    expect(container.querySelector(".plugin-editor-param-grid")).toBeNull();
+  });
+
+  it("renders localized device labels", async () => {
+    await render("float.comp", "ja");
+    expect(container.textContent).toContain("スレッショルド");
+    expect(container.textContent).toContain("ゲインリダクション");
+  });
+
+  it("drags an EQ band: previews while moving and commits one command on release", async () => {
+    await render("float.eq");
+    const svg = container.querySelector("[data-testid='eq-display']")!;
+    sizeSvg(svg);
+    await act(async () => {
+      pointer(svg, "pointerdown", 60, 150);
+      pointer(svg, "pointermove", 60, 110);
+      await vi.advanceTimersByTimeAsync(40);
+      pointer(svg, "pointermove", 60, 90);
+    });
+    const node = container.querySelector("[data-band='low']")!;
+    expect(Number(node.getAttribute("aria-valuenow"))).toBeGreaterThan(4);
+    expect(calls("preview_plugin_editor_parameter").some((args) => (args as { paramId: string }).paramId === "low_gain_db")).toBe(true);
+    expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
+    await act(async () => {
+      pointer(svg, "pointerup", 60, 90);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number; baseRevision: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0]).toMatchObject({ paramId: "low_gain_db", baseRevision: 1 });
+    expect(commits[0].value).toBeGreaterThan(4);
+    expect(state.parameters.find((p) => p.id === "low_gain_db")!.value).toBe(commits[0].value);
+  });
+
+  it("drags the EQ split line sideways to move the mid/high frequency", async () => {
+    await render("float.eq");
+    const svg = container.querySelector("[data-testid='eq-display']")!;
+    sizeSvg(svg);
+    const splitX = Number(container.querySelector(".eq-split-handle line")!.getAttribute("x1"));
+    await act(async () => {
+      pointer(svg, "pointerdown", splitX, 150);
+      pointer(svg, "pointermove", splitX + 80, 150);
+      pointer(svg, "pointerup", splitX + 80, 150);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].paramId).toBe("mid_frequency_hz");
+    expect(commits[0].value).toBeGreaterThan(1500);
+  });
+
+  it("adjusts a focused EQ band from the keyboard with one commit per key release", async () => {
+    await render("float.eq");
+    const node = container.querySelector("[data-band='mid']") as SVGGElement;
+    await act(async () => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowUp", bubbles: true }));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0]).toMatchObject({ paramId: "mid_gain_db" });
+    expect(commits[0].value).toBeGreaterThan(0);
+  });
+
+  it("restores the committed sound and shows the rollback banner when a gesture is rejected", async () => {
+    await render("float.eq");
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "set_plugin_editor_parameter") throw new Error("stale revision");
+      return base(cmd, args);
+    });
+    const node = container.querySelector("[data-band='high']") as SVGGElement;
+    await act(async () => {
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      node.dispatchEvent(new KeyboardEvent("keyup", { key: "ArrowDown", bubbles: true }));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(container.querySelector(".plugin-editor-error-banner")?.textContent).toContain("stale revision");
+    expect(node.getAttribute("aria-valuenow")).toBe("0");
+    const previews = calls("preview_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(previews.at(-1)).toMatchObject({ paramId: "high_gain_db", value: 0 });
+  });
+
+  it("draws the live analyzer for the EQ and hides the idle hint while audio runs", async () => {
+    meters = {
+      instance_id: "inst-float.eq",
+      processed_frames: 0,
+      input_peak_db: -12,
+      output_peak_db: -9,
+      gain_reduction_db: null,
+      spectrum: { bin_hz: 23.4375, input_db: new Array(854).fill(-40), output_db: new Array(854).fill(-30) },
+    };
+    await render("float.eq");
+    expect(container.querySelector(".device-screen-idle")).not.toBeNull();
+    await act(async () => {
+      // The first idle read backs off to 250 ms before live polling resumes.
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    expect(container.querySelector("[data-testid='eq-analyzer-pre']")).not.toBeNull();
+    expect(container.querySelector("[data-testid='eq-analyzer-post']")).not.toBeNull();
+    expect(container.querySelector(".device-screen-idle")).toBeNull();
+    const output = container.querySelector(".device-meter[aria-label='Output']")!;
+    expect(Number(output.getAttribute("aria-valuenow"))).toBeGreaterThan(-12);
+  });
+
+  it("swings the compressor needle with gain reduction and marks the live input on the curve", async () => {
+    meters = {
+      instance_id: "inst-float.comp",
+      processed_frames: 0,
+      input_peak_db: -6,
+      output_peak_db: -14,
+      gain_reduction_db: 8,
+      spectrum: null,
+    };
+    await render("float.comp");
+    await act(async () => {
+      // The first idle read backs off to 250 ms before live polling resumes.
+      await vi.advanceTimersByTimeAsync(700);
+    });
+    const needle = container.querySelector(".device-needle[role='meter']")!;
+    expect(Number(needle.getAttribute("aria-valuenow"))).toBeCloseTo(8, 0);
+    expect(container.querySelector("[data-testid='comp-live-dot']")).not.toBeNull();
+  });
+
+  it("sets the compressor ratio by dragging the line above the threshold", async () => {
+    await render("float.comp");
+    const svg = container.querySelector("[data-testid='comp-display']")!;
+    sizeSvg(svg);
+    await act(async () => {
+      // Above the -18 dB knee and to its right: grab the upper segment.
+      pointer(svg, "pointerdown", 250, 100);
+      pointer(svg, "pointermove", 250, 40);
+      pointer(svg, "pointerup", 250, 40);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].paramId).toBe("ratio");
+    expect(commits[0].value).toBeLessThan(4);
+  });
+
+  it("switches the delay between free time and tempo-synced note lengths", async () => {
+    await render("float.delay");
+    expect(container.querySelector(".division-grid")).toBeNull();
+    expect(container.querySelector(".device-knob[data-param='time_ms']")).not.toBeNull();
+    const sync = container.querySelector("button[role='switch'][data-param='sync']") as HTMLButtonElement;
+    await act(async () => {
+      sync.click();
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    expect(calls("set_plugin_editor_parameter")).toEqual([expect.objectContaining({ paramId: "sync", value: 1 })]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(container.querySelectorAll(".division-grid button[role='radio']")).toHaveLength(12);
+    expect(container.querySelectorAll("[data-testid='delay-tap']").length).toBeGreaterThan(0);
+  });
+
+  it("moves the synth decay point as one atomic decay and sustain edit", async () => {
+    await render("float.synth");
+    const svg = container.querySelector("[data-testid='synth-envelope']")!;
+    sizeSvg(svg);
+    const handles = container.querySelectorAll("[data-testid='synth-envelope'] .device-handle circle");
+    const decay = handles[1];
+    const x = Number(decay.getAttribute("cx"));
+    const y = Number(decay.getAttribute("cy"));
+    await act(async () => {
+      pointer(svg, "pointerdown", x, y);
+      pointer(svg, "pointermove", x + 20, y + 30);
+      pointer(svg, "pointerup", x + 20, y + 30);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameters") as { parameters: Record<string, number> }[];
+    expect(commits).toHaveLength(1);
+    expect(Object.keys(commits[0].parameters).sort()).toEqual(["decay_ms", "sustain"]);
+    expect(commits[0].parameters.decay_ms).toBeGreaterThan(180);
+    expect(commits[0].parameters.sustain).toBeLessThan(0.7);
+    expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
+  });
+
+  it("merges pending previews per parameter so a restore is never dropped", async () => {
+    const sent: Record<string, number>[] = [];
+    const preview = createMergedPreview(async (values) => {
+      sent.push(values);
+    }, 30);
+    preview.push({ a: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    preview.push({ a: 2 });
+    preview.push({ b: 5 });
+    preview.push({ a: 0 });
+    await preview.flush();
+    expect(sent).toEqual([{ a: 1 }, { a: 0, b: 5 }]);
+  });
+});

@@ -21,6 +21,11 @@ description = "Allows the main editor to read the immutable desktop state view."
 commands.allow = ["query_state"]
 
 [[permission]]
+identifier = "allow-get-plugin-bus-layouts"
+description = "Allows the main editor to read live negotiated plug-in bus layouts."
+commands.allow = ["get_plugin_bus_layouts"]
+
+[[permission]]
 identifier = "allow-reinstantiate-plugins"
 description = "Allows the main editor to manually retry sandbox plug-in instantiation."
 commands.allow = ["reinstantiate_plugins"]
@@ -344,3 +349,98 @@ commands.allow = ["mcp_endpoint_info"]
 identifier = "allow-cancel-ai-request"
 description = "Allows cancelling an active AI partner request."
 commands.allow = ["cancel_ai_request"]
+
+[[permission]]
+identifier = "allow-get-startup-state"
+description = "Allows the trusted main window to use get startup state through the application service."
+commands.allow = ["get_startup_state"]
+
+[[permission]]
+identifier = "allow-choose-startup-project"
+description = "Allows the trusted main window to use choose startup project through the application service."
+commands.allow = ["choose_startup_project"]
+
+[[permission]]
+identifier = "allow-get-recent-projects"
+description = "Allows the trusted main window to use get recent projects through the application service."
+commands.allow = ["get_recent_projects"]
+
+[[permission]]
+identifier = "allow-remove-recent-project"
+description = "Allows the trusted main window to use remove recent project through the application service."
+commands.allow = ["remove_recent_project"]
+
+[[permission]]
+identifier = "allow-list-project-templates"
+description = "Allows the trusted main window to use list project templates through the application service."
+commands.allow = ["list_project_templates"]
+
+[[permission]]
+identifier = "allow-create-startup-from-template"
+description = "Allows the trusted main window to use create startup from template through the application service."
+commands.allow = ["create_startup_from_template"]
+
+[[permission]]
+identifier = "allow-create-project-from-template"
+description = "Allows the trusted main window to use create project from template through the application service."
+commands.allow = ["create_project_from_template"]
+
+[[permission]]
+identifier = "allow-save-project-template"
+description = "Allows the trusted main window to use save project template through the application service."
+commands.allow = ["save_project_template"]
+
+[[permission]]
+identifier = "allow-open-plugin-editor"
+description = "Allow open_plugin_editor within its validated instance scope."
+commands.allow = ["open_plugin_editor"]
+
+[[permission]]
+identifier = "allow-close-plugin-editor"
+description = "Allow close_plugin_editor within its validated instance scope."
+commands.allow = ["close_plugin_editor"]
+
+[[permission]]
+identifier = "allow-get-plugin-editor-state"
+description = "Allow get_plugin_editor_state within its validated instance scope."
+commands.allow = ["get_plugin_editor_state"]
+
+[[permission]]
+identifier = "allow-get-plugin-editor-meters"
+description = "Allow get_plugin_editor_meters within its validated instance scope."
+commands.allow = ["get_plugin_editor_meters"]
+
+[[permission]]
+identifier = "allow-preview-plugin-editor-parameter"
+description = "Allow preview_plugin_editor_parameter within its validated instance scope."
+commands.allow = ["preview_plugin_editor_parameter"]
+
+[[permission]]
+identifier = "allow-set-plugin-editor-parameter"
+description = "Allow set_plugin_editor_parameter within its validated instance scope."
+commands.allow = ["set_plugin_editor_parameter"]
+
+[[permission]]
+identifier = "allow-get-plugin-catalog"
+description = "Allows the trusted main window to read the projectless plugin catalog."
+commands.allow = ["get_plugin_catalog"]
+
+[[permission]]
+identifier = "allow-start-plugin-scan"
+description = "Allows the trusted main window to start a background plugin scan."
+commands.allow = ["start_plugin_scan"]
+
+[[permission]]
+identifier = "allow-get-plugin-scan-status"
+description = "Allows the trusted main window to read plugin scan progress."
+commands.allow = ["get_plugin_scan_status"]
+
+[[permission]]
+identifier = "allow-set-plugin-preferences"
+description = "Allows the trusted main window to persist projectless plugin preferences."
+commands.allow = ["set_plugin_preferences"]
+
+[[permission]]
+identifier = "allow-set-plugin-editor-parameters"
+description = "Apply an atomic preset within the validated instance scope."
+commands.allow = ["set_plugin_editor_parameters"]

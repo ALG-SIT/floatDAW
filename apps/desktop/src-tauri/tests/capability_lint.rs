@@ -6,6 +6,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "apply_batch",
     "preview_track_param",
     "query_state",
+    "get_plugin_bus_layouts",
     "reinstantiate_plugins",
     "subscribe_events",
     "import_media",
@@ -24,6 +25,25 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "query_gain_reduction_meters",
     "query_master_spectrum",
     "wait_until_ready",
+    "get_startup_state",
+    "choose_startup_project",
+    "get_recent_projects",
+    "remove_recent_project",
+    "list_project_templates",
+    "create_startup_from_template",
+    "create_project_from_template",
+    "save_project_template",
+    "open_plugin_editor",
+    "close_plugin_editor",
+    "get_plugin_editor_state",
+    "get_plugin_editor_meters",
+    "preview_plugin_editor_parameter",
+    "set_plugin_editor_parameter",
+    "set_plugin_editor_parameters",
+    "get_plugin_catalog",
+    "start_plugin_scan",
+    "get_plugin_scan_status",
+    "set_plugin_preferences",
     "transport_control",
     "list_drafts",
     "list_action_registry",
@@ -156,4 +176,32 @@ fn registered_commands_permissions_and_main_capability_match() {
             "permission missing for command {command}"
         );
     }
+}
+
+#[test]
+fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
+    let capability: serde_json::Value =
+        serde_json::from_str(include_str!("../capabilities/plugin-editor.json")).unwrap();
+    assert_eq!(
+        capability["windows"],
+        serde_json::json!(["plugin-editor-*"])
+    );
+    let granted: BTreeSet<&str> = capability["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "allow-get-plugin-editor-state",
+        "allow-get-plugin-editor-meters",
+        "allow-preview-plugin-editor-parameter",
+        "allow-set-plugin-editor-parameter",
+        "allow-set-plugin-editor-parameters",
+        "allow-close-plugin-editor",
+        "allow-get-app-settings",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(granted, expected);
 }

@@ -88,6 +88,18 @@ fn facade_apply_batch_revalidates_untrusted_webview_commands() {
 }
 
 #[test]
+fn plugin_bus_layout_query_is_read_only_and_uses_live_descriptors() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    assert!(facade.query_plugin_bus_layouts().unwrap().is_empty());
+
+    // The query is intentionally independent of the committed revision and cannot
+    // create a project change when no live native descriptor is present.
+    let before = facade.revision().unwrap();
+    let _ = facade.query_plugin_bus_layouts().unwrap();
+    assert_eq!(facade.revision().unwrap(), before);
+}
+
+#[test]
 fn facade_tracks_explicit_save_state_and_creates_empty_midi_clips() {
     let (_fixture, _temp, _service, facade, _drafts) = setup();
     assert!(!facade.query_state().unwrap().has_unsaved_changes);
@@ -431,4 +443,262 @@ fn frontend_split_clip_json_deserializes_at_the_tauri_core_boundary() {
         })
     );
     assert_eq!(serde_json::to_value(command).unwrap(), json);
+}
+
+#[test]
+fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add instrument",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Midi,
+                    name: "Keys".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "builtin:float.synth".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let before = facade.plugin_editor_state(instance).unwrap();
+    let original = before
+        .parameters
+        .iter()
+        .find(|p| p.id == "gain_db")
+        .unwrap()
+        .value;
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "gain_db".into(), f64::NAN, before.revision)
+            .is_err()
+    );
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "unknown".into(), 0.0, before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        facade.plugin_editor_state(instance).unwrap().revision,
+        before.revision
+    );
+    let changed = facade
+        .set_plugin_editor_parameter(instance, "gain_db".into(), -20.0, before.revision)
+        .unwrap();
+    assert_eq!(changed.revision, before.revision + 1);
+    assert_eq!(
+        changed
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        -20.0
+    );
+    assert!(
+        facade
+            .set_plugin_editor_parameter(instance, "gain_db".into(), -30.0, before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        facade.plugin_editor_state(instance).unwrap().revision,
+        changed.revision
+    );
+    facade.undo(false).unwrap();
+    assert_eq!(
+        facade
+            .plugin_editor_state(instance)
+            .unwrap()
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        original
+    );
+    let preset_before = facade.plugin_editor_state(instance).unwrap();
+    let invalid_preset = [("gain_db".into(), -12.0), ("attack_ms".into(), -1.0)]
+        .into_iter()
+        .collect();
+    assert!(
+        facade
+            .set_plugin_editor_parameters(instance, invalid_preset, preset_before.revision)
+            .is_err()
+    );
+    assert_eq!(
+        serde_json::to_value(facade.plugin_editor_state(instance).unwrap()).unwrap(),
+        serde_json::to_value(&preset_before).unwrap()
+    );
+    let preset = [("gain_db".into(), -12.0), ("attack_ms".into(), 25.0)]
+        .into_iter()
+        .collect();
+    let applied = facade
+        .set_plugin_editor_parameters(instance, preset, preset_before.revision)
+        .unwrap();
+    assert_eq!(applied.revision, preset_before.revision + 1);
+    assert_eq!(
+        applied
+            .parameters
+            .iter()
+            .find(|p| p.id == "gain_db")
+            .unwrap()
+            .value,
+        -12.0
+    );
+    assert_eq!(
+        applied
+            .parameters
+            .iter()
+            .find(|p| p.id == "attack_ms")
+            .unwrap()
+            .value,
+        25.0
+    );
+    facade.undo(false).unwrap();
+    let undone = facade.plugin_editor_state(instance).unwrap();
+    assert_eq!(
+        serde_json::to_value(undone.parameters).unwrap(),
+        serde_json::to_value(preset_before.parameters).unwrap()
+    );
+    let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    assert!(facade.plugin_editor_state(missing).is_err());
+    assert!(
+        facade
+            .set_plugin_editor_parameter(missing, "gain_db".into(), -20.0, changed.revision)
+            .is_err()
+    );
+}
+
+#[test]
+fn detached_device_editor_reads_meters_and_previews_without_committing() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let eq = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    let comp = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add devices",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Vox".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: eq,
+                    plugin_id: "builtin:float.eq".into(),
+                    at: 0,
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: comp,
+                    plugin_id: "builtin:float.comp".into(),
+                    at: 1,
+                }),
+            ],
+        ))
+        .unwrap();
+    let eq_meters = facade.plugin_editor_meters(eq).unwrap();
+    assert_eq!(eq_meters.instance_id, eq);
+    let spectrum = eq_meters
+        .spectrum
+        .expect("EQ editor receives analyzer data");
+    assert_eq!(spectrum.input_db.len(), spectrum.output_db.len());
+    assert!((spectrum.input_db.len() as f32 - 1.0) * spectrum.bin_hz >= 20_000.0);
+    assert!((spectrum.input_db.len() as f32 - 2.0) * spectrum.bin_hz < 20_000.0);
+    let comp_meters = facade.plugin_editor_meters(comp).unwrap();
+    assert!(comp_meters.spectrum.is_none());
+    assert_eq!(comp_meters.gain_reduction_db, Some(0.0));
+
+    let before = facade.plugin_editor_state(eq).unwrap();
+    assert!(
+        facade
+            .preview_plugin_editor_parameter(eq, "low_gain_db".into(), -6.0)
+            .unwrap()
+    );
+    assert!(
+        !facade
+            .preview_plugin_editor_parameter(eq, "low_gain_db".into(), 60.0)
+            .unwrap()
+    );
+    let after = facade.plugin_editor_state(eq).unwrap();
+    assert_eq!(after.revision, before.revision, "previews never commit");
+    assert_eq!(
+        serde_json::to_value(after.parameters).unwrap(),
+        serde_json::to_value(before.parameters).unwrap()
+    );
+    let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    assert!(facade.plugin_editor_meters(missing).is_err());
+    assert!(
+        !facade
+            .preview_plugin_editor_parameter(missing, "mix".into(), 0.5)
+            .unwrap()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Apple AU LowPass component and a freshly built float-plugin-host"]
+fn live_au_editor_and_tool_metadata_keep_display_domain_ranges() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    let instance = float_core::InstanceId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Add Apple low pass",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "AU".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance,
+                    plugin_id: "au:aufx:lpas:appl".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    let state = facade.plugin_editor_state(instance).unwrap();
+    assert!(
+        !state.parameters.is_empty(),
+        "AU must actually instantiate, not degrade"
+    );
+    let cutoff = state
+        .parameters
+        .iter()
+        .find(|p| p.maximum > 1000.0)
+        .expect("frequency parameter");
+    let metadata = facade.parameter_metadata().unwrap();
+    let meta_id = format!("{}:{}", instance.as_uuid(), cutoff.id);
+    let exposed = metadata
+        .iter()
+        .find(|p| p.id == meta_id)
+        .expect("AU numeric parameter ID");
+    assert_eq!(exposed.maximum, cutoff.maximum);
+    assert_eq!(exposed.minimum, cutoff.minimum);
+    let value = (cutoff.minimum + cutoff.maximum) * 0.5;
+    let after = facade
+        .set_plugin_editor_parameter(instance, cutoff.id.clone(), value, state.revision)
+        .unwrap();
+    assert_eq!(
+        after
+            .parameters
+            .iter()
+            .find(|p| p.id == cutoff.id)
+            .unwrap()
+            .value,
+        value
+    );
+    facade.save_project().unwrap();
 }

@@ -51,15 +51,15 @@ export default function MasterMeter() {
       </div>
 
       <div className="master-meter-bars">
-        <div className="lufs-bar-wrapper" title={`Momentary: ${formatDb(lufsM)}`}>
+        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_m")}: ${formatDb(lufsM)}`}>
           <span className="bar-label">M</span>
           <div className="lufs-bar-bg">
             <div className="lufs-bar-fill momentary" style={{ height: `${lufsToPct(lufsM)}%` }} />
-            <div className="lufs-target-line" style={{ bottom: `${targetLufsLine}%` }} title="Target: -14 LUFS" />
+            <div className="lufs-target-line" style={{ bottom: `${targetLufsLine}%` }} title={t("metering.target")} />
           </div>
         </div>
 
-        <div className="lufs-bar-wrapper" title={`Short-term: ${formatDb(lufsS)}`}>
+        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_s")}: ${formatDb(lufsS)}`}>
           <span className="bar-label">S</span>
           <div className="lufs-bar-bg">
             <div className="lufs-bar-fill shortterm" style={{ height: `${lufsToPct(lufsS)}%` }} />
@@ -67,7 +67,7 @@ export default function MasterMeter() {
           </div>
         </div>
 
-        <div className="lufs-bar-wrapper" title={`Integrated: ${formatDb(lufsI)}`}>
+        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_i")}: ${formatDb(lufsI)}`}>
           <span className="bar-label">I</span>
           <div className="lufs-bar-bg">
             <div className="lufs-bar-fill integrated" style={{ height: `${lufsToPct(lufsI)}%` }} />
