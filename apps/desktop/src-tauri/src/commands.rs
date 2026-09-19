@@ -1730,6 +1730,94 @@ pub async fn preview_plugin_editor_parameter(
         .preview_plugin_editor_parameter(instance_id, param_id, value)
 }
 
+/// Plays one note on a built-in instrument so the user can hear a pad or key.
+///
+/// A velocity of zero releases the note. This writes nothing to the project.
+#[tauri::command]
+pub async fn trigger_instrument_note(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    note: u8,
+    velocity: u8,
+) -> Result<bool, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .trigger_instrument_note(instance_id, note, velocity)
+}
+
+/// Loads one audio file into a media slot of a built-in instrument.
+///
+/// The import and the assignment commit together, so an interrupted load never
+/// leaves an asset in the pool that no pad plays.
+#[tauri::command]
+pub async fn load_instrument_sample(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    slot: u32,
+    path: String,
+) -> Result<CommitView, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let assignments = [(slot, std::path::PathBuf::from(path))];
+    state
+        .facade
+        .load_instrument_media(
+            instance_id,
+            &assignments,
+            &crate::factory_kit::neutral_pad_parameters(slot),
+            "Load sample",
+        )
+        .map_err(error_string)
+}
+
+/// Empties one media slot of a built-in instrument and restores its pad defaults.
+#[tauri::command]
+pub async fn clear_instrument_sample(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    slot: u32,
+) -> Result<CommitView, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    state
+        .facade
+        .clear_instrument_media(
+            instance_id,
+            slot,
+            &crate::factory_kit::synthetic_pad_parameters(slot),
+            "Clear sample",
+        )
+        .map_err(error_string)
+}
+
+/// Loads the bundled CC0 drum kit into a built-in drum instrument.
+#[tauri::command]
+pub async fn load_factory_drum_kit(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+) -> Result<CommitView, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let staged = crate::factory_kit::stage_drum_kit().map_err(error_string)?;
+    let parameters: Vec<(String, f64)> = staged
+        .assignments()
+        .iter()
+        .flat_map(|(slot, _)| crate::factory_kit::neutral_pad_parameters(*slot))
+        .collect();
+    let result = state.facade.load_instrument_media(
+        instance_id,
+        staged.assignments(),
+        &parameters,
+        "Load factory kit",
+    );
+    // The importer has copied every file by now; dropping the staging directory
+    // after the call keeps the sources alive for exactly as long as it needs them.
+    drop(staged);
+    result.map_err(error_string)
+}
+
 /// Writes one parameter gesture through CommandBus and a revision fence.
 #[tauri::command]
 pub async fn set_plugin_editor_parameter(

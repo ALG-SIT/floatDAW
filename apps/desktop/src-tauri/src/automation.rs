@@ -231,6 +231,10 @@ pub const METHODS: &[&str] = &[
     "get_plugin_editor_state",
     "get_plugin_editor_meters",
     "preview_plugin_editor_parameter",
+    "trigger_instrument_note",
+    "load_instrument_sample",
+    "load_factory_drum_kit",
+    "clear_instrument_sample",
     "set_plugin_editor_parameter",
     "set_plugin_editor_parameters",
     "get_plugin_catalog",
@@ -356,6 +360,10 @@ fn method_params() -> Value {
         "get_plugin_editor_state":["instance_id"],
         "get_plugin_editor_meters":["instance_id"],
         "preview_plugin_editor_parameter":["instance_id","param_id","value"],
+        "trigger_instrument_note":["instance_id","note","velocity"],
+        "load_instrument_sample":["instance_id","slot","path"],
+        "load_factory_drum_kit":["instance_id"],
+        "clear_instrument_sample":["instance_id","slot"],
         "set_plugin_editor_parameters":["instance_id","parameters","base_revision"],
         "set_plugin_editor_parameter":["instance_id","param_id","value","base_revision"],
         "open_plugin_editor":["instance_id"], "close_plugin_editor":["instance_id"],
@@ -407,6 +415,46 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             param(params, "param_id")?,
             param(params, "value")?,
         )?),
+        "trigger_instrument_note" => ok(facade.trigger_instrument_note(
+            param(params, "instance_id")?,
+            param(params, "note")?,
+            param(params, "velocity")?,
+        )?),
+        "load_instrument_sample" => {
+            let slot: u32 = param(params, "slot")?;
+            let path: String = param(params, "path")?;
+            ok(facade.load_instrument_media(
+                param(params, "instance_id")?,
+                &[(slot, std::path::PathBuf::from(path))],
+                &crate::factory_kit::neutral_pad_parameters(slot),
+                "Load sample",
+            )?)
+        }
+        "clear_instrument_sample" => {
+            let slot: u32 = param(params, "slot")?;
+            ok(facade.clear_instrument_media(
+                param(params, "instance_id")?,
+                slot,
+                &crate::factory_kit::synthetic_pad_parameters(slot),
+                "Clear sample",
+            )?)
+        }
+        "load_factory_drum_kit" => {
+            let staged = crate::factory_kit::stage_drum_kit().map_err(RpcError::from)?;
+            let parameters: Vec<(String, f64)> = staged
+                .assignments()
+                .iter()
+                .flat_map(|(slot, _)| crate::factory_kit::neutral_pad_parameters(*slot))
+                .collect();
+            let result = facade.load_instrument_media(
+                param(params, "instance_id")?,
+                staged.assignments(),
+                &parameters,
+                "Load factory kit",
+            );
+            drop(staged);
+            ok(result?)
+        }
         "set_plugin_editor_parameters" => ok(facade.set_plugin_editor_parameters(
             param(params, "instance_id")?,
             param(params, "parameters")?,

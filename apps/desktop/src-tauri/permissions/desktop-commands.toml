@@ -416,6 +416,26 @@ description = "Allow preview_plugin_editor_parameter within its validated instan
 commands.allow = ["preview_plugin_editor_parameter"]
 
 [[permission]]
+identifier = "allow-trigger-instrument-note"
+description = "Allow trigger_instrument_note within its validated instance scope."
+commands.allow = ["trigger_instrument_note"]
+
+[[permission]]
+identifier = "allow-load-instrument-sample"
+description = "Allow load_instrument_sample within its validated instance scope."
+commands.allow = ["load_instrument_sample"]
+
+[[permission]]
+identifier = "allow-load-factory-drum-kit"
+description = "Allow load_factory_drum_kit within its validated instance scope."
+commands.allow = ["load_factory_drum_kit"]
+
+[[permission]]
+identifier = "allow-clear-instrument-sample"
+description = "Allow clear_instrument_sample within its validated instance scope."
+commands.allow = ["clear_instrument_sample"]
+
+[[permission]]
 identifier = "allow-set-plugin-editor-parameter"
 description = "Allow set_plugin_editor_parameter within its validated instance scope."
 commands.allow = ["set_plugin_editor_parameter"]

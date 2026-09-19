@@ -518,6 +518,9 @@ pub enum DesktopError {
     /// Empty MIDI clips can only be created on MIDI tracks.
     #[error("MIDI clips can only be created on a MIDI track")]
     InvalidMidiClipTarget,
+    /// A sample load named no files to load.
+    #[error("no samples were given to load")]
+    NoSamplesToLoad,
     /// Empty MIDI clip length is deliberately bounded at the IPC boundary.
     #[error("MIDI clip bars must be between 1 and 64")]
     InvalidMidiClipBars,
@@ -1530,6 +1533,83 @@ impl DesktopFacade {
         Ok(CommitView::from(result))
     }
 
+    /// Imports WAVs and assigns each to one media slot of an instrument, atomically.
+    ///
+    /// ADR-0090: the assignment is a `SetPluginMedia` command, so it validates,
+    /// diffs and undoes like any other edit. `parameters` travels in the same
+    /// batch, which is what lets loading a sample also open the pad's envelope
+    /// in one undo step instead of two edits the user has to reason about.
+    pub fn load_instrument_media(
+        &self,
+        instance: float_core::InstanceId,
+        assignments: &[(u32, PathBuf)],
+        parameters: &[(String, f64)],
+        label: &str,
+    ) -> Result<CommitView, DesktopError> {
+        if assignments.is_empty() {
+            return Err(DesktopError::NoSamplesToLoad);
+        }
+        let snapshot = self.service.snapshot()?;
+        let importer =
+            MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
+        let mut imported = Vec::with_capacity(assignments.len());
+        let mut commands = Vec::new();
+        for (slot, path) in assignments {
+            let media_id = MediaId::from_uuid(Uuid::new_v4());
+            let media = importer.import_wav(path, media_id)?;
+            commands.push(Command::AddMediaAsset(AddMediaAsset {
+                asset: media.asset().clone(),
+            }));
+            commands.push(Command::SetPluginMedia(float_core::SetPluginMedia {
+                instance,
+                slot: *slot,
+                media: Some(media_id),
+            }));
+            imported.push(media);
+        }
+        for (param_id, value) in parameters {
+            commands.push(Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: param_id.clone(),
+                value: *value,
+            }));
+        }
+        let result = self.service.apply_imported_media_many(
+            imported,
+            Batch::new(label.to_owned(), commands),
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
+    /// Empties one media slot of an instrument and restores the given parameters.
+    ///
+    /// The restore travels in the same batch so clearing a sample is one undo
+    /// step that leaves the pad exactly as it was before the sample arrived.
+    pub fn clear_instrument_media(
+        &self,
+        instance: float_core::InstanceId,
+        slot: u32,
+        parameters: &[(String, f64)],
+        label: &str,
+    ) -> Result<CommitView, DesktopError> {
+        let mut commands = vec![Command::SetPluginMedia(float_core::SetPluginMedia {
+            instance,
+            slot,
+            media: None,
+        })];
+        for (param_id, value) in parameters {
+            commands.push(Command::SetEffectParam(float_core::SetEffectParam {
+                instance,
+                param_id: param_id.clone(),
+                value: *value,
+            }));
+        }
+        let result = self.service.apply_batch(
+            Batch::new(label.to_owned(), commands),
+            user_context(PermissionLevel::ExecuteSafe, false),
+        )?;
+        Ok(CommitView::from(result))
+    }
     /// Starts an import worker for `job_id`, registering it before the thread exists.
     ///
     /// `job_id` is supplied by the caller (ultimately the frontend) so a progress listener can
@@ -2652,6 +2732,33 @@ pub struct PluginEditorState {
     pub revision: u64,
     /// Editable parameters for this instance only.
     pub parameters: Vec<PluginEditorParameter>,
+    /// ADR-0090: media this instance plays, one entry per pad or zone.
+    pub media_slots: Vec<Option<PluginEditorMediaSlot>>,
+}
+
+/// One filled media slot of a sample-playing instrument, as an editor sees it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PluginEditorMediaSlot {
+    /// Pool asset the slot plays.
+    pub media_id: float_core::MediaId,
+    /// File name for display, without directories.
+    pub name: String,
+}
+
+/// Names a pool asset for display: the original file name when the project kept
+/// one, and the proxy's otherwise.
+fn media_display_name(asset: &float_core::MediaAsset) -> String {
+    if let Some(name) = asset.display_name() {
+        return name.to_owned();
+    }
+    // Imports before ADR-0090 recorded no name, and both refs are content
+    // hashes, so a short prefix is the most honest fallback available.
+    let reference = asset.original_ref().unwrap_or_else(|| asset.proxy_ref());
+    let stem = std::path::Path::new(reference)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(reference);
+    stem.chars().take(8).collect()
 }
 
 /// Highest analyzer frequency sent to an editor; bins above it are not drawable.
@@ -2754,6 +2861,21 @@ impl DesktopFacade {
             .map_err(|e| e.to_string())
     }
 
+    /// Plays one note on a built-in instrument for audition.
+    ///
+    /// A velocity of zero releases the note. Nothing reaches the project, so an
+    /// audition costs no revision, history entry or graph publish.
+    pub fn trigger_instrument_note(
+        &self,
+        instance: float_core::InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> Result<bool, String> {
+        self.service
+            .trigger_instrument_note(instance, note, velocity)
+            .map_err(|e| e.to_string())
+    }
+
     /// Returns the live native editor handle, if this is an available foreign processor.
     pub fn native_plugin_editor(
         &self,
@@ -2813,6 +2935,22 @@ impl DesktopFacade {
                 }
             }));
         }
+        let media_slots = effect
+            .media_slots()
+            .iter()
+            .map(|slot| {
+                let media_id = (*slot)?;
+                let asset = snapshot
+                    .project()
+                    .pool()
+                    .iter()
+                    .find(|asset| asset.id() == media_id)?;
+                Some(PluginEditorMediaSlot {
+                    media_id,
+                    name: media_display_name(asset),
+                })
+            })
+            .collect();
         Ok(PluginEditorState {
             instance_id: instance,
             name: effect.plugin_id().id.clone(),
@@ -2820,6 +2958,7 @@ impl DesktopFacade {
             enabled: effect.enabled(),
             revision: snapshot.revision().get(),
             parameters,
+            media_slots,
         })
     }
 

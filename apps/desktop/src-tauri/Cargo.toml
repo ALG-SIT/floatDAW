@@ -45,6 +45,7 @@ experimental-webcontent-keepalive = []
 
 [dependencies]
 float-core = { path = "../../../crates/float-core" }
+float-dsp = { path = "../../../crates/float-dsp" }
 float-engine = { path = "../../../crates/float-engine" }
 float-media = { path = "../../../crates/float-media" }
 float-plugin = { path = "../../../crates/float-plugin" }
@@ -57,6 +58,7 @@ serde_json.workspace = true
 schemars.workspace = true
 tauri = { version = "2.11.2", features = [] }
 tauri-plugin-dialog = "2.7.1"
+tempfile = "3.27"
 thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "time", "net", "sync"] }
 axum = "0.8"
@@ -97,6 +99,5 @@ zeroize = "=1.8.1"
 
 [dev-dependencies]
 hound.workspace = true
-tempfile = "3.27"
 toml = "1.1.2"
 tauri = { version = "2.11.2", features = ["test"] }

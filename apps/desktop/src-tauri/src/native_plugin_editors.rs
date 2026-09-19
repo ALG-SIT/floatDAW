@@ -329,6 +329,7 @@ mod tests {
             },
             enabled: true,
             revision: 7,
+            media_slots: Vec::new(),
             parameters: vec![PluginEditorParameter {
                 id: if backend == PluginBackendKind::Au {
                     "3".into()

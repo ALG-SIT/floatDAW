@@ -1376,6 +1376,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "float-core",
+ "float-dsp",
  "float-engine",
  "float-media",
  "float-ml",

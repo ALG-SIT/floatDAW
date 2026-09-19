@@ -15,6 +15,7 @@ mod commands;
 /// Backend event delivery abstraction.
 pub mod events;
 mod facade;
+mod factory_kit;
 /// Headless (no window, no Tauri) entry point.
 pub mod headless;
 /// Launch argument parsing.
@@ -810,6 +811,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::get_plugin_editor_state,
         commands::get_plugin_editor_meters,
         commands::preview_plugin_editor_parameter,
+        commands::trigger_instrument_note,
+        commands::load_instrument_sample,
+        commands::load_factory_drum_kit,
+        commands::clear_instrument_sample,
         commands::set_plugin_editor_parameter,
         commands::set_plugin_editor_parameters,
         commands::get_plugin_catalog,
@@ -903,6 +908,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::get_plugin_editor_state,
         commands::get_plugin_editor_meters,
         commands::preview_plugin_editor_parameter,
+        commands::trigger_instrument_note,
+        commands::load_instrument_sample,
+        commands::load_factory_drum_kit,
+        commands::clear_instrument_sample,
         commands::set_plugin_editor_parameter,
         commands::set_plugin_editor_parameters,
         commands::get_plugin_catalog,
