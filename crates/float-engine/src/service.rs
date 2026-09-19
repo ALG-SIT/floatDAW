@@ -615,6 +615,30 @@ impl EngineService {
                 .preview_effect_parameter(instance, parameter, value)
     }
 
+    /// Plays one note on a built-in instrument for audition, off the timeline.
+    ///
+    /// A velocity of zero releases the note. Nothing is written to the project,
+    /// so auditioning a pad costs no revision, history entry or publish.
+    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+        if note > 127 || velocity > 127 {
+            return false;
+        }
+        let Some(effect) = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+        else {
+            return false;
+        };
+        effect.plugin_id().backend == PluginBackendKind::BuiltIn
+            && self
+                .runtime
+                .trigger_instrument_note(instance, note, velocity)
+    }
+
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
     pub fn apply_batch(
         &mut self,
@@ -1181,6 +1205,40 @@ impl EngineService {
         }
     }
 
+    /// Registers several imported media and commits one caller-built batch atomically.
+    ///
+    /// Loading a whole kit is one edit to the user, so it has to be one commit:
+    /// importing each file separately would leave a half-loaded kit behind an
+    /// undo. If the batch is rejected, every buffer registered here is dropped.
+    pub fn apply_imported_media_many(
+        &mut self,
+        imported: Vec<ImportedMedia>,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        let media_ids: Vec<MediaId> = imported.iter().map(|media| media.asset().id()).collect();
+        for media in &imported {
+            let media_id = media.asset().id();
+            let pyramid = if let Some(peaks) = media.peaks() {
+                peaks.clone()
+            } else {
+                float_media::PeakPyramid::build_with_base(media.buffer(), 65536)
+            };
+            self.media.insert(media_id, media.buffer().clone());
+            self.peaks.insert(media_id, pyramid);
+        }
+        match self.apply_batch(batch, context) {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                for media_id in media_ids {
+                    self.media.remove(&media_id);
+                    self.peaks.remove(&media_id);
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Installs a peak pyramid only if it still describes the live media for `media_id`.
     ///
     /// Peak generation runs in the background and finishes long after the import that started
@@ -1642,6 +1700,12 @@ enum ServiceRequest {
         value: f64,
         response: mpsc::SyncSender<bool>,
     },
+    TriggerInstrumentNote {
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+        response: mpsc::SyncSender<bool>,
+    },
     QueryInstanceMeters {
         instance: InstanceId,
         response: mpsc::SyncSender<Option<crate::InstanceMeterSnapshot>>,
@@ -1660,7 +1724,15 @@ enum ServiceRequest {
         response: mpsc::SyncSender<Result<ImportedMedia, EngineServiceError>>,
     },
     ApplyImported {
-        imported: ImportedMedia,
+        // Boxed: an ImportedMedia is far larger than any other request payload,
+        // and every message in the channel would otherwise be sized for it.
+        imported: Box<ImportedMedia>,
+        batch: Batch,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
+    },
+    ApplyImportedMany {
+        imported: Vec<ImportedMedia>,
         batch: Batch,
         context: ApplyContext,
         response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
@@ -2034,6 +2106,27 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::ApplyImported {
+                imported: Box::new(imported),
+                batch,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Registers several imported media and commits one prevalidated batch.
+    pub fn apply_imported_media_many(
+        &self,
+        imported: Vec<ImportedMedia>,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::ApplyImportedMany {
                 imported,
                 batch,
                 context,
@@ -2275,6 +2368,27 @@ impl EngineServiceThread {
                 instance,
                 parameter,
                 value,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Plays one note on a built-in instrument for audition.
+    pub fn trigger_instrument_note(
+        &self,
+        instance: InstanceId,
+        note: u8,
+        velocity: u8,
+    ) -> Result<bool, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::TriggerInstrumentNote {
+                instance,
+                note,
+                velocity,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -2528,6 +2642,14 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 let _ =
                     response.send(service.preview_effect_parameter(instance, &parameter, value));
             }
+            ServiceRequest::TriggerInstrumentNote {
+                instance,
+                note,
+                velocity,
+                response,
+            } => {
+                let _ = response.send(service.trigger_instrument_note(instance, note, velocity));
+            }
             ServiceRequest::QueryInstanceMeters { instance, response } => {
                 let _ = response.send(service.instance_meters(instance));
             }
@@ -2558,7 +2680,15 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.apply_imported_media(imported, batch, context));
+                let _ = response.send(service.apply_imported_media(*imported, batch, context));
+            }
+            ServiceRequest::ApplyImportedMany {
+                imported,
+                batch,
+                context,
+                response,
+            } => {
+                let _ = response.send(service.apply_imported_media_many(imported, batch, context));
             }
             ServiceRequest::RegisterPeaks {
                 media_id,

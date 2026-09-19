@@ -2508,6 +2508,246 @@ fn midi_note_synth_callback_path_is_allocation_free() {
     service.shutdown().unwrap();
 }
 
+/// Builds a MIDI track whose only processor is the built-in drum kit.
+fn midi_drum_track(id: u128, clips: Vec<Clip>) -> Track {
+    Track::from_parts(
+        track_id(id),
+        TrackKind::Midi,
+        format!("Drums {id}"),
+        clips,
+        vec![builtin_effect(id + 1, "float.drums", &[])],
+        Vec::new(),
+        TrackMixState::default(),
+    )
+}
+
+fn peak_of(samples: &[f32]) -> f32 {
+    samples
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+}
+
+#[test]
+fn midi_builtin_drum_kit_voices_general_midi_notes_and_ignores_melodic_ones() {
+    // One kick, snare and closed hat: the notes a drum clip actually carries.
+    let kit = midi_drum_track(
+        7_130,
+        vec![midi_clip(
+            7_131,
+            0,
+            1_920_000,
+            vec![
+                midi_note(0, 120_000, 36, 110),
+                midi_note(480_000, 120_000, 38, 100),
+                midi_note(960_000, 120_000, 42, 80),
+            ],
+        )],
+    );
+    let service = build_service(build_project(vec![kit], &[]), HashMap::new());
+    let (output, service) = render(service, 0, 48, 256);
+    assert!(output.iter().all(|sample| sample.is_finite()));
+    assert!(
+        peak_of(&output) > 1.0e-3,
+        "the drum kit rendered no audio (peak {})",
+        peak_of(&output)
+    );
+    service.shutdown().unwrap();
+
+    // A melodic clip routed to the kit by mistake maps to no pad and stays silent.
+    let melodic = midi_drum_track(
+        7_140,
+        vec![midi_clip(
+            7_141,
+            0,
+            1_920_000,
+            vec![
+                midi_note(0, 960_000, 60, 110),
+                midi_note(0, 960_000, 67, 110),
+            ],
+        )],
+    );
+    let service = build_service(build_project(vec![melodic], &[]), HashMap::new());
+    let (output, service) = render(service, 0, 48, 256);
+    assert_eq!(peak_of(&output), 0.0);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn midi_builtin_drum_kit_keeps_ringing_after_its_note_ends() {
+    // A note barely longer than one tick: the pad must outlive it by its own decay.
+    let kit = midi_drum_track(
+        7_150,
+        vec![midi_clip(
+            7_151,
+            0,
+            1_920_000,
+            vec![midi_note(0, 1_000, 36, 120)],
+        )],
+    );
+    let service = build_service(build_project(vec![kit], &[]), HashMap::new());
+    // 24 blocks of 256 frames is 128 ms at 48 kHz, far past the note's own length.
+    let (output, service) = render(service, 0, 24, 256);
+    let tail = &output[output.len() - 512..];
+    assert!(
+        peak_of(tail) > 1.0e-3,
+        "the kick stopped with its note (tail peak {})",
+        peak_of(tail)
+    );
+    service.shutdown().unwrap();
+}
+
+/// Assigns pad media through the CommandBus, which is the only way a project
+/// ever acquires them.
+fn assign_pad_media(project: Project, instance: u128, slots: &[(u32, MediaId)]) -> Project {
+    let mut bus = CommandBus::new(project);
+    bus.apply_batch(
+        float_core::Batch::new(
+            "Assign pads",
+            slots
+                .iter()
+                .map(|(slot, media)| {
+                    float_core::Command::SetPluginMedia(float_core::SetPluginMedia {
+                        instance: InstanceId::from_uuid(Uuid::from_u128(instance)),
+                        slot: *slot,
+                        media: Some(*media),
+                    })
+                })
+                .collect(),
+        ),
+        float_core::ApplyContext::execute(
+            float_core::Actor::User,
+            float_core::Timestamp::new(1),
+            float_core::CommandPolicy::for_level(float_core::PermissionLevel::ExecuteSafe, 16),
+        ),
+    )
+    .expect("pad assignment commits");
+    bus.project().clone()
+}
+
+#[test]
+fn a_drum_pad_plays_its_assigned_sample_instead_of_synthesizing() {
+    let media = MediaId::from_uuid(Uuid::from_u128(7_160));
+    // A constant, obviously non-synthetic pad: a kick never renders a flat DC line.
+    let samples: Arc<[f32]> = Arc::from(vec![0.5_f32; 9_600]);
+    let mut playback = HashMap::new();
+    playback.insert(media, MediaBuffer::new(samples, 2, SAMPLE_RATE).unwrap());
+
+    let clip = midi_clip(7_161, 0, 1_920_000, vec![midi_note(0, 120_000, 36, 127)]);
+    let sampled = midi_drum_track(7_160, vec![clip.clone()]);
+    let project = assign_pad_media(
+        build_project(vec![sampled], &[media]),
+        7_161_u128,
+        &[(0, media)],
+    );
+    project.validate().expect("the assignment validates");
+
+    let service = build_service(project, playback.clone());
+    let (sampled_output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+
+    let synthesized = midi_drum_track(7_170, vec![clip]);
+    let service = build_service(build_project(vec![synthesized], &[]), HashMap::new());
+    let (synth_output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+
+    assert!(peak_of(&sampled_output) > 1.0e-3);
+    assert_ne!(sampled_output, synth_output);
+    // The constant sample stays at one level; the synthetic kick is a sine and
+    // sweeps through zero. Comparing quietest-to-loudest within one window is
+    // the clearest evidence that the pad played the file rather than an oscillator.
+    let window = sampled_output.len() - 512..sampled_output.len();
+    let flatness = |samples: &[f32]| {
+        let (quietest, loudest) = samples
+            .iter()
+            .fold((f32::INFINITY, 0.0_f32), |acc, sample| {
+                (acc.0.min(sample.abs()), acc.1.max(sample.abs()))
+            });
+        quietest / loudest
+    };
+    assert!(flatness(&sampled_output[window.clone()]) > 0.5);
+    assert!(flatness(&synth_output[window]) < 0.2);
+}
+
+#[test]
+fn a_pad_whose_sample_is_missing_falls_back_to_its_synthetic_voice() {
+    let media = MediaId::from_uuid(Uuid::from_u128(7_180));
+    let track = midi_drum_track(
+        7_180,
+        vec![midi_clip(
+            7_181,
+            0,
+            1_920_000,
+            vec![midi_note(0, 120_000, 36, 127)],
+        )],
+    );
+    // The pool knows the asset, but no buffer was loaded for it: exactly the
+    // state a project in recovery is in.
+    let project = assign_pad_media(
+        build_project(vec![track], &[media]),
+        7_181_u128,
+        &[(0, media)],
+    );
+    let compiled = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 0)
+        .unwrap();
+    assert!(
+        compiled
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_media_missing"),
+        "a missing sample must be reported"
+    );
+
+    let service = build_service(project, HashMap::new());
+    let (output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+    assert!(
+        peak_of(&output) > 1.0e-3,
+        "the pad should still synthesize rather than go silent"
+    );
+}
+
+#[test]
+fn a_stopped_transport_plays_an_audition_but_not_the_timeline() {
+    let kit = midi_drum_track(
+        7_190,
+        vec![midi_clip(
+            7_191,
+            0,
+            1_920_000,
+            vec![midi_note(0, 120_000, 36, 127)],
+        )],
+    );
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_191));
+    let mut service = build_service(build_project(vec![kit], &[]), HashMap::new());
+    service.transport().seek(0);
+    // Deliberately not playing: the clip's own kick must stay silent.
+    let rt = service.take_rt_processor().unwrap();
+    let mut backend = NullBackend::new();
+    let mut stream = backend
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 256), rt.into_callback())
+        .unwrap();
+
+    let mut output = vec![0.0_f32; 512];
+    stream.process_blocks(&mut output).unwrap();
+    assert_eq!(peak_of(&output), 0.0, "a stopped timeline must stay silent");
+
+    assert!(service.trigger_instrument_note(instance, 36, 120));
+    let mut audition = vec![0.0_f32; 4_096];
+    stream.process_blocks(&mut audition).unwrap();
+    assert!(
+        peak_of(&audition) > 1.0e-3,
+        "an auditioned pad must be heard with the transport stopped"
+    );
+
+    // Nothing was written to the project by auditioning.
+    assert!(service.trigger_instrument_note(instance, 60, 120));
+    let mut unmapped = vec![0.0_f32; 4_096];
+    stream.process_blocks(&mut unmapped).unwrap();
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
 #[test]
 fn midi_builtin_synth_is_bit_exact() {
     let track = midi_synth_track(

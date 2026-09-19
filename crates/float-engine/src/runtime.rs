@@ -196,6 +196,12 @@ impl GraphRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
+    fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+        self.current
+            .get()
+            .trigger_instrument_note(instance, note, velocity)
+    }
+
     fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
         let graph = self.current.get();
         graph.kill_sandbox_child_for_test(instance_id)
@@ -517,6 +523,11 @@ impl PlaybackRuntime {
             .preview_effect_parameter(instance, parameter, value)
     }
 
+    /// Plays one note on a built-in instrument for audition.
+    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+        self.graph.trigger_instrument_note(instance, note, velocity)
+    }
+
     /// Kills one sandbox child process for crash-containment regression tests.
     #[doc(hidden)]
     pub fn kill_sandbox_child_for_test(&self, instance_id: InstanceId) -> bool {
@@ -618,10 +629,7 @@ impl RtProcessor {
             output.fill(0.0);
             return;
         }
-        if !self.transport.playing() {
-            output.fill(0.0);
-            return;
-        }
+        let playing = self.transport.playing();
         let mut position = self.transport.position();
         let seek_epoch = self.transport.seek_epoch();
         let seek_changed = seek_epoch != self.active_seek_epoch;
@@ -655,6 +663,14 @@ impl RtProcessor {
             .as_ref()
             .expect("active graph was just installed");
         active.set_note_chase_enabled(self.transport.note_chase_enabled());
+        // Stopped is not silent. The timeline contributes nothing, but the graph
+        // still runs so an auditioned pad, a live note and a ringing tail are
+        // heard, and so a preview gesture is audible with the transport parked.
+        active.set_timeline_idle(!playing);
+        if !playing {
+            active.render_block(position, output, &mut self.events);
+            return;
+        }
         let declick_samples = active.declick_ramp_samples();
         let parameter_revision = active.parameter_revision();
         let parameter_changed = parameter_revision != self.active_parameter_revision;

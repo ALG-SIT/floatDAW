@@ -708,6 +708,40 @@ impl DisabledPluginBackends {
 }
 
 /// Whether an active lane drives a parameter of one effect on `track`.
+/// ADR-0090: resolves an instance's media slots into pad samples.
+///
+/// Returns the resolved slots and whether any assigned slot could not be
+/// satisfied. A slot the map cannot satisfy — missing, or a streaming proxy that
+/// could under-run under an audio callback — resolves to `None`, which leaves
+/// that pad on its synthetic voice rather than failing the whole graph.
+fn resolve_plugin_media(
+    effect: &float_core::EffectInstance,
+    media: &PlaybackMedia,
+) -> (Vec<Option<float_dsp::PadSample>>, bool) {
+    if effect.media_slots().is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut missing = false;
+    let resolved = effect
+        .media_slots()
+        .iter()
+        .map(|slot| {
+            let id = (*slot)?;
+            let buffer = media.get(&id).filter(|buffer| buffer.is_resident());
+            let sample = buffer.and_then(|buffer| {
+                float_dsp::PadSample::new(
+                    buffer.samples().into(),
+                    buffer.channels(),
+                    buffer.sample_rate(),
+                )
+            });
+            missing |= sample.is_none();
+            sample
+        })
+        .collect();
+    (resolved, missing)
+}
+
 fn has_active_plugin_automation(track: &float_core::Track, instance: InstanceId) -> bool {
     track.automation().iter().any(|lane| {
         lane.state() == &AutomationLaneState::Active
@@ -1137,14 +1171,24 @@ impl GraphCompiler {
                     }
                     continue;
                 }
+                // ADR-0090: a plug-in's media is resolved here, on the non-RT side,
+                // against the same map that feeds audio clip playback.
+                let (pad_media, missing_media) = resolve_plugin_media(effect, media);
+                if missing_media {
+                    warnings.push(GraphCompileWarning {
+                        code: "plugin_media_missing",
+                        instance_id: effect.id(),
+                    });
+                }
                 let processor = match effect.plugin_id().backend {
                     float_core::PluginBackendKind::BuiltIn => match state.as_deref() {
                         // A persisted state blob is the authority, so never adopt.
-                        Some(state) => RtPluginProcessor::builtin_from_state(
+                        Some(state) => RtPluginProcessor::builtin_from_state_with_media(
                             &effect.plugin_id().id,
                             project.meta().sample_rate(),
                             state,
                             effect.latency_samples(),
+                            &pad_media,
                         )
                         .map(Arc::new),
                         // An automated parameter is written from the lane below, and
@@ -1157,6 +1201,7 @@ impl GraphCompiler {
                                     &effect.plugin_id().id,
                                     project.meta().sample_rate(),
                                     effect.params(),
+                                    effect.media_slots(),
                                 )
                             })
                             .flatten()
@@ -1169,11 +1214,12 @@ impl GraphCompiler {
                             // Built with no parameters on purpose: they are applied
                             // leniently below, so one unknown id cannot fail
                             // instantiation and cost the whole effect.
-                            None => RtPluginProcessor::builtin(
+                            None => RtPluginProcessor::builtin_with_media(
                                 &effect.plugin_id().id,
                                 project.meta().sample_rate(),
                                 &BTreeMap::new(),
                                 effect.latency_samples(),
+                                &pad_media,
                             )
                             .map(Arc::new),
                         },
@@ -1619,6 +1665,7 @@ impl GraphCompiler {
             sample_rate,
             loop_region: project.loop_region(),
             note_chase_enabled: AtomicBool::new(true),
+            timeline_idle: AtomicBool::new(false),
             accent_click,
             normal_click,
         };
@@ -1678,6 +1725,10 @@ pub struct CompiledGraph {
     pub(crate) sample_rate: u32,
     pub(crate) loop_region: float_core::LoopRegion,
     note_chase_enabled: AtomicBool,
+    /// Set while the transport is stopped: the timeline contributes nothing but
+    /// instruments and effects keep running, so an auditioned note is heard and
+    /// a tail rings out instead of being cut off.
+    timeline_idle: AtomicBool,
     pub(crate) accent_click: Arc<Vec<f32>>,
     pub(crate) normal_click: Arc<Vec<f32>>,
 }
@@ -1795,8 +1846,10 @@ impl CompiledGraph {
     /// [`BuiltinProcessorPool`].
     pub fn builtin_processor_pool(&self, live_project: &Project) -> BuiltinProcessorPool {
         let mut live_params = HashMap::new();
+        let mut live_media = HashMap::new();
         for track in live_project.tracks() {
             for effect in track.chain().iter() {
+                live_media.insert(effect.id(), effect.media_slots().to_vec());
                 // A state blob and an automation lane both drive parameters that the
                 // project's map does not describe, so what the processor holds cannot
                 // be predicted from it.
@@ -1817,6 +1870,9 @@ impl CompiledGraph {
                             plugin_id: processor.plugin_id.clone(),
                             sample_rate: self.sample_rate,
                             live_params: live_params
+                                .remove(&processor.instance_id)
+                                .unwrap_or_default(),
+                            media_slots: live_media
                                 .remove(&processor.instance_id)
                                 .unwrap_or_default(),
                             processor: Arc::clone(builtin),
@@ -2311,6 +2367,11 @@ impl CompiledGraph {
         self.note_chase_enabled.store(enabled, Ordering::Relaxed);
     }
 
+    /// Silences the timeline's own contribution without stopping the graph.
+    pub(crate) fn set_timeline_idle(&self, idle: bool) {
+        self.timeline_idle.store(idle, Ordering::Relaxed);
+    }
+
     pub(crate) fn declick_ramp_samples(&self) -> u32 {
         mix_ramp_samples(self.sample_rate)
     }
@@ -2387,6 +2448,33 @@ impl CompiledGraph {
             .take_gain_reduction(crate::metering::GainReductionReader::Editor)
             .map(crate::metering::gain_to_reduction_db);
         Some(meter.snapshot(instance, gain_reduction_db))
+    }
+
+    /// Plays one note on a built-in instrument for audition, off the timeline.
+    ///
+    /// A velocity of zero releases the note, following the MIDI convention, so
+    /// one entry point serves both a drum pad's one-shot and a held key. Voice
+    /// state is atomic, so this is safe to call while the callback renders.
+    pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
+        for track in &self.tracks {
+            let Some(processor) = track
+                .processors
+                .iter()
+                .find(|candidate| candidate.instance_id == instance)
+            else {
+                continue;
+            };
+            if !processor.is_instrument() || processor.bypassed.load(Ordering::Acquire) {
+                return false;
+            }
+            if velocity == 0 {
+                processor.note_off(note);
+            } else {
+                processor.note_on(note, velocity);
+            }
+            return true;
+        }
+        false
     }
 
     /// Writes an uncommitted built-in parameter value for audition during an editor gesture.
@@ -2469,6 +2557,7 @@ impl CompiledGraph {
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
                     self.note_chase_enabled.load(Ordering::Relaxed),
+                    self.timeline_idle.load(Ordering::Relaxed),
                     &mut left,
                     &mut right,
                 );
@@ -2516,6 +2605,7 @@ impl CompiledGraph {
         event_base: usize,
     ) {
         let offline = events.is_none();
+        let idle = self.timeline_idle.load(Ordering::Relaxed);
         output.fill(0.0);
         let frames = output.len() / 2;
         assert!(
@@ -2565,6 +2655,7 @@ impl CompiledGraph {
                             timeline_sample,
                             frame_offset,
                             self.note_chase_enabled.load(Ordering::Relaxed),
+                            idle,
                         );
                     } else if let Some(staged) = &track.staged {
                         track.render_staged_source_sample(
@@ -2573,6 +2664,7 @@ impl CompiledGraph {
                             frame_offset,
                             tempo,
                             self.note_chase_enabled.load(Ordering::Relaxed),
+                            idle,
                         );
                     } else {
                         let mut left = 0.0;
@@ -2581,6 +2673,7 @@ impl CompiledGraph {
                             timeline_sample,
                             tempo,
                             self.note_chase_enabled.load(Ordering::Relaxed),
+                            idle,
                             &mut left,
                             &mut right,
                         );
@@ -3255,6 +3348,7 @@ impl CompiledTrack {
         timeline_sample: i64,
         tempo: f64,
         note_chase_enabled: bool,
+        idle: bool,
         left: &mut f32,
         right: &mut f32,
     ) {
@@ -3262,24 +3356,26 @@ impl CompiledTrack {
         let mut track_right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        for clip in &self.clips {
-            clip.render_sample(source_sample, &mut track_left, &mut track_right);
-        }
-        if !self.instrument_processors.is_empty() {
-            let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
-            self.dispatch_builtin_midi(
-                source_sample,
-                note_chase_enabled,
-                previous.checked_add(1) != Some(source_sample),
-            );
-        } else {
-            for note in &self.midi_notes {
-                note.render_sample(
+        if !idle {
+            for clip in &self.clips {
+                clip.render_sample(source_sample, &mut track_left, &mut track_right);
+            }
+            if !self.instrument_processors.is_empty() {
+                let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
+                self.dispatch_builtin_midi(
                     source_sample,
-                    self.sample_rate,
-                    &mut track_left,
-                    &mut track_right,
+                    note_chase_enabled,
+                    previous.checked_add(1) != Some(source_sample),
                 );
+            } else {
+                for note in &self.midi_notes {
+                    note.render_sample(
+                        source_sample,
+                        self.sample_rate,
+                        &mut track_left,
+                        &mut track_right,
+                    );
+                }
             }
         }
         for lane in &self.automation {
@@ -3364,6 +3460,7 @@ impl CompiledTrack {
         frame_offset: usize,
         tempo: f64,
         note_chase_enabled: bool,
+        idle: bool,
     ) {
         // Mute and solo silence a track at the mix point, never at its chain
         // input, so the chain stays tied to the timeline (phase 0086).
@@ -3371,27 +3468,30 @@ impl CompiledTrack {
         let mut right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        let discontinuous =
-            if self.instrument_processors.is_empty() && self.external_midi_processors.is_empty() {
+        if !idle {
+            let discontinuous = if self.instrument_processors.is_empty()
+                && self.external_midi_processors.is_empty()
+            {
                 false
             } else {
                 let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
                 previous.checked_add(1) != Some(source_sample)
             };
-        self.queue_external_midi_events_at(
-            source_sample,
-            frame_offset,
-            note_chase_enabled,
-            discontinuous,
-        );
-        for clip in &self.clips {
-            clip.render_sample(source_sample, &mut left, &mut right);
-        }
-        if !self.instrument_processors.is_empty() {
-            self.dispatch_builtin_midi(source_sample, note_chase_enabled, discontinuous);
-        } else if !self.has_external_instrument {
-            for note in &self.midi_notes {
-                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+            self.queue_external_midi_events_at(
+                source_sample,
+                frame_offset,
+                note_chase_enabled,
+                discontinuous,
+            );
+            for clip in &self.clips {
+                clip.render_sample(source_sample, &mut left, &mut right);
+            }
+            if !self.instrument_processors.is_empty() {
+                self.dispatch_builtin_midi(source_sample, note_chase_enabled, discontinuous);
+            } else if !self.has_external_instrument {
+                for note in &self.midi_notes {
+                    note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+                }
             }
         }
         for lane in self
@@ -3491,6 +3591,7 @@ impl CompiledTrack {
         timeline_sample: i64,
         frame_offset: usize,
         note_chase_enabled: bool,
+        idle: bool,
     ) {
         let Some(chain) = &self.hosted_chain else {
             return;
@@ -3499,13 +3600,15 @@ impl CompiledTrack {
         let mut right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
-        for clip in &self.clips {
-            clip.render_sample(source_sample, &mut left, &mut right);
-        }
-        if !self.has_external_instrument {
-            for note in &self.midi_notes {
-                note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+        if !idle {
+            self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
+            for clip in &self.clips {
+                clip.render_sample(source_sample, &mut left, &mut right);
+            }
+            if !self.has_external_instrument {
+                for note in &self.midi_notes {
+                    note.render_sample(source_sample, self.sample_rate, &mut left, &mut right);
+                }
             }
         }
         for lane in &self.automation {
@@ -3732,6 +3835,9 @@ struct PooledProcessor {
     sample_rate: u32,
     /// Parameters the processor holds, or `None` when they cannot be predicted.
     live_params: Option<BTreeMap<String, f64>>,
+    /// ADR-0090: media the processor was built with. A changed assignment means
+    /// a different instrument, so the processor cannot be adopted.
+    media_slots: Vec<Option<float_core::MediaId>>,
     processor: Arc<RtPluginProcessor>,
 }
 
@@ -3762,12 +3868,14 @@ impl BuiltinProcessorPool {
         plugin_id: &str,
         sample_rate: u32,
         params: &BTreeMap<String, f64>,
+        media_slots: &[Option<float_core::MediaId>],
     ) -> Option<Arc<RtPluginProcessor>> {
         let entry = self.entries.get(&instance)?;
         (entry.plugin_id == plugin_id
             && entry.sample_rate == sample_rate
-            && entry.live_params.as_ref() == Some(params))
-        .then(|| Arc::clone(&entry.processor))
+            && entry.live_params.as_ref() == Some(params)
+            && entry.media_slots == media_slots)
+            .then(|| Arc::clone(&entry.processor))
     }
 
     /// Returns whether a built-in processor for `instance` is offered for adoption.
