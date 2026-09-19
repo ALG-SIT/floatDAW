@@ -227,6 +227,8 @@ export const tr: Record<MessageKey, string> = {
   "device.retry": "Yeniden dene",
   "device.addEffect": "+ Efekt ekle",
   "device.effectBrowser": "Yerleşik efekt tarayıcısı",
+  "device.addInstrument": "+ Enstrüman ekle",
+  "device.instrumentBrowser": "Yerleşik enstrüman tarayıcısı",
   "device.remove": "Kaldır",
   "device.moveUp": "Efekti yukarı taşı",
   "device.moveDown": "Efekti aşağı taşı",

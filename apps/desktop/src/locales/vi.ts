@@ -227,6 +227,8 @@ export const vi: Record<MessageKey, string> = {
   "device.retry": "Thử lại",
   "device.addEffect": "+ Thêm hiệu ứng",
   "device.effectBrowser": "Trình duyệt hiệu ứng tích hợp",
+  "device.addInstrument": "+ Thêm nhạc cụ",
+  "device.instrumentBrowser": "Trình duyệt nhạc cụ tích hợp",
   "device.remove": "Gỡ bỏ",
   "device.moveUp": "Di chuyển hiệu ứng lên",
   "device.moveDown": "Di chuyển hiệu ứng xuống",

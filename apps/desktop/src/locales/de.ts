@@ -234,6 +234,8 @@ export const de: Record<MessageKey, string> = {
   "device.retry": "Wiederholen",
   "device.addEffect": "+ Effekt hinzufügen",
   "device.effectBrowser": "Browser für integrierte Effekte",
+  "device.addInstrument": "+ Instrument hinzufügen",
+  "device.instrumentBrowser": "Browser für integrierte Instrumente",
   "device.remove": "Entfernen",
   "device.moveUp": "Effekt nach oben verschieben",
   "device.moveDown": "Effekt nach unten verschieben",

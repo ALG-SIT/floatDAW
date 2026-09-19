@@ -227,6 +227,8 @@ export const zhHant: Record<MessageKey, string> = {
   "device.retry": "重試",
   "device.addEffect": "+ 加入效果",
   "device.effectBrowser": "內建效果瀏覽器",
+  "device.addInstrument": "+ 加入樂器",
+  "device.instrumentBrowser": "內建樂器瀏覽器",
   "device.remove": "移除",
   "device.moveUp": "將效果上移",
   "device.moveDown": "將效果下移",

@@ -11,6 +11,9 @@ import {
   BUILTIN_EFFECT_CATALOG,
   makeInsertBuiltinEffectCommand,
   makeReplaceEffectChainCommand,
+  isDestructiveBatch,
+  isInstrumentEffect,
+  DESTRUCTIVE_COMMAND_KINDS,
   makeAddMidiTrackWithSynthCommand,
   makeSynthPresetCommand,
   SYNTH_PRESETS,
@@ -35,6 +38,7 @@ import {
   buildStdioMcpConfig,
 } from "./App";
 import type {
+  Batch,
   ComparePreviewResult,
   Draft,
   EffectInstance,
@@ -490,5 +494,80 @@ describe("Side Panel Resizing calculations", () => {
     expect(result2.columns).toBe("0px 0px minmax(520px, 1fr) 1px 380px");
     expect(result2.showLeftResizer).toBe(false);
     expect(result2.showRightResizer).toBe(true);
+  });
+});
+
+describe("instrument and destructive batch helpers", () => {
+  it("identifies built-in instruments correctly", () => {
+    const synthEffect: EffectInstance = {
+      id: "inst-1",
+      plugin_id: { backend: "built_in", id: "float.synth" },
+      stable_slot_id: "synth",
+      state_ref: null,
+      latency_samples: 0,
+      enabled: true,
+      params: {},
+    };
+    const drumsEffect: EffectInstance = {
+      id: "inst-2",
+      plugin_id: { backend: "built_in", id: "float.drums" },
+      stable_slot_id: "drums",
+      state_ref: null,
+      latency_samples: 0,
+      enabled: true,
+      params: {},
+    };
+    const eqEffect: EffectInstance = {
+      id: "fx-1",
+      plugin_id: { backend: "built_in", id: "float.eq" },
+      stable_slot_id: "eq",
+      state_ref: null,
+      latency_samples: 0,
+      enabled: true,
+      params: {},
+    };
+
+    expect(isInstrumentEffect(synthEffect)).toBe(true);
+    expect(isInstrumentEffect(drumsEffect)).toBe(true);
+    expect(isInstrumentEffect(eqEffect)).toBe(false);
+  });
+
+  it("identifies destructive batches including replace_plugin_chain and delete_track", () => {
+    const dummyTrack = {
+      track_id: "tr-1",
+      effects: [],
+    } as unknown as TrackDetail;
+
+    // replace_plugin_chain used for effect/instrument removal and reorder
+    const replaceBatch = makeReplaceEffectChainCommand(dummyTrack, [], "Remove device");
+    expect(isDestructiveBatch(replaceBatch)).toBe(true);
+
+    const deleteTrackBatch: Batch = {
+      label: "Delete Track",
+      commands: [{ kind: "delete_track", payload: { track: "tr-1" } }],
+    };
+    expect(isDestructiveBatch(deleteTrackBatch)).toBe(true);
+
+    const deleteClipBatch: Batch = {
+      label: "Delete Clip",
+      commands: [{ kind: "delete_clip", payload: { clip: "cl-1" } }],
+    };
+    expect(isDestructiveBatch(deleteClipBatch)).toBe(true);
+
+    const removeSendBatch: Batch = {
+      label: "Remove Send",
+      commands: [{ kind: "remove_send", payload: { source: "a", destination: "b" } }],
+    };
+    expect(isDestructiveBatch(removeSendBatch)).toBe(true);
+
+    // Safe operations
+    const insertBatch = makeInsertBuiltinEffectCommand("tr-1", "float.eq", "inst-eq", 0);
+    expect(isDestructiveBatch(insertBatch)).toBe(false);
+
+    const addTrackBatch: Batch = {
+      label: "Add Track",
+      commands: [{ kind: "add_track", payload: { id: "tr-2", kind: "midi", name: "MIDI 2" } }],
+    };
+    expect(isDestructiveBatch(addTrackBatch)).toBe(false);
   });
 });

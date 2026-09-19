@@ -234,6 +234,8 @@ export const ko: Record<MessageKey, string> = {
   "device.retry": "재시도",
   "device.addEffect": "+ 이펙트 추가",
   "device.effectBrowser": "내장 이펙트 브라우저",
+  "device.addInstrument": "+ 악기 추가",
+  "device.instrumentBrowser": "내장 악기 브라우저",
   "device.remove": "제거",
   "device.moveUp": "이펙트 위로 이동",
   "device.moveDown": "이펙트 아래로 이동",

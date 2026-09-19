@@ -227,6 +227,8 @@ export const zhHans: Record<MessageKey, string> = {
   "device.retry": "重试",
   "device.addEffect": "+ 添加效果",
   "device.effectBrowser": "内置效果浏览器",
+  "device.addInstrument": "+ 添加乐器",
+  "device.instrumentBrowser": "内置乐器浏览器",
   "device.remove": "移除",
   "device.moveUp": "上移效果",
   "device.moveDown": "下移效果",

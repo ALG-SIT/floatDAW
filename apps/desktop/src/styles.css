@@ -2419,6 +2419,9 @@ p {
 .add-surface { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 5px 10px; }
 .add-surface button { display: flex; align-items: center; gap: 7px; min-width: 0; border: 1px solid var(--line); border-radius: 6px; padding: 8px; color: var(--text-primary); background: var(--surface-2); }
 .add-surface button span { color: var(--mint); }
+.add-surface .instrument-add { position: relative; }
+.add-surface .instrument-add > button { width: 100%; }
+.add-surface .instrument-browser { top: calc(100% + 4px); bottom: auto; left: 0; }
 .loop-library { display: grid; gap: 3px; padding: 0 5px 10px; max-height: 220px; overflow: auto; }
 .loop-library-empty { border: 1px dashed var(--line); border-radius: 6px; padding: 10px; color: var(--text-secondary); background: transparent; }
 .loop-entry { display: grid; grid-template-columns: 25px minmax(0, 1fr) 25px; align-items: center; gap: 5px; padding: 5px; border-radius: 5px; }

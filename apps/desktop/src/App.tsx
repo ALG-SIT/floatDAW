@@ -491,6 +491,30 @@ export const BUILTIN_EFFECT_CATALOG = [
   { id: "float.gate", key: "gate" },
 ] as const;
 
+export const BUILTIN_INSTRUMENT_CATALOG = [
+  { id: "float.synth", key: "synth" },
+  { id: "float.drums", key: "drums" },
+] as const;
+
+export function isInstrumentEffect(effect: TrackDetail["effects"][number]): boolean {
+  return effect.plugin_id.id === "float.synth" || effect.plugin_id.id === "float.drums";
+}
+
+export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
+  "delete_track",
+  "delete_clip",
+  "delete_marker",
+  "delete_tempo_change",
+  "delete_meter_change",
+  "replace_plugin_chain",
+  "clear_automation",
+  "remove_send",
+]);
+
+export function isDestructiveBatch(batch: Batch): boolean {
+  return batch.commands.some((c) => DESTRUCTIVE_COMMAND_KINDS.has(c.kind));
+}
+
 export function makeInsertBuiltinEffectCommand(
   trackId: string,
   pluginId: string,
@@ -1324,6 +1348,7 @@ export default function App() {
   }, [bottomTab, windowHeight]);
 
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
+  const [instrumentBrowserOpen, setInstrumentBrowserOpen] = useState(false);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -1676,8 +1701,10 @@ export default function App() {
   }, [importFiles, tracks]);
 
   const applyBatch = useCallback(
-    (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) =>
-      run(() => invoke("apply_batch", { batch, source, actionId, baseRevision })),
+    (batch: Batch, source: "ui" | "keyboard" | "midi" | "ai" | "mcp" | "macro" = "ui", actionId?: string, baseRevision?: number) => {
+      const command = isDestructiveBatch(batch) ? "confirm_destructive" : "apply_batch";
+      return run(() => invoke(command, { batch, source, actionId, baseRevision }));
+    },
     [run],
   );
 
@@ -1748,9 +1775,9 @@ export default function App() {
     }
   }, [revealContextPanel]);
 
-  const addMidiTrack = useCallback(async () => {
+  const addMidiTrack = useCallback(async (instrumentPluginId: string = "float.synth") => {
     const id = crypto.randomUUID();
-    if (await applyBatch(makeAddMidiTrackWithSynthCommand(id, `MIDI ${tracks.length + 1}`, crypto.randomUUID(), t))) {
+    if (await applyBatch(makeAddMidiTrackWithInstrumentCommand(id, `MIDI ${tracks.length + 1}`, `builtin:${instrumentPluginId}`, crypto.randomUUID(), t))) {
       setSelectedTrackId(id);
     }
   }, [applyBatch, tracks.length]);
@@ -2826,7 +2853,10 @@ export default function App() {
           <div className="add-surface" aria-label={t("browser.addToProject")}>
             <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
             <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
-            <button onClick={() => void addMidiTrack()}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
+            <div className="instrument-add">
+              <button onClick={() => setInstrumentBrowserOpen(open => !open)}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
+              {instrumentBrowserOpen && <div className="effect-browser instrument-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void addMidiTrack(item.id); setInstrumentBrowserOpen(false); }}><strong>{t(item.key === "synth" ? "synth.title" : "drums.title")}</strong></button>)}</div>}
+            </div>
             <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <p className="tree-label">{t("browser.loopLibrary")}</p>
@@ -3453,6 +3483,12 @@ export default function App() {
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
               <div className="real-device-chain">
+                {selectedTrack.kind === "midi" && !selectedTrack.effects.some(isInstrumentEffect) && (
+                  <div className="effect-add instrument-add">
+                    <button onClick={() => setInstrumentBrowserOpen(open => !open)}>{t("device.addInstrument")}</button>
+                    {instrumentBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), 0, t)); setInstrumentBrowserOpen(false); }}><strong>{t(item.key === "synth" ? "synth.title" : "drums.title")}</strong></button>)}</div>}
+                  </div>
+                )}
                 <div className="effect-add">
                   <button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>
                   {effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length, t)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}

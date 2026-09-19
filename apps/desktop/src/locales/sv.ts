@@ -227,6 +227,8 @@ export const sv: Record<MessageKey, string> = {
   "device.retry": "Försök igen",
   "device.addEffect": "+ Lägg till effekt",
   "device.effectBrowser": "Bläddrare för inbyggda effekter",
+  "device.addInstrument": "+ Lägg till instrument",
+  "device.instrumentBrowser": "Bläddrare för inbyggda instrument",
   "device.remove": "Ta bort",
   "device.moveUp": "Flytta effekten uppåt",
   "device.moveDown": "Flytta effekten nedåt",

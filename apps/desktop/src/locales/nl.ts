@@ -227,6 +227,8 @@ export const nl: Record<MessageKey, string> = {
   "device.retry": "Probeer opnieuw",
   "device.addEffect": "+ Effect toevoegen",
   "device.effectBrowser": "Browser voor ingebouwde effecten",
+  "device.addInstrument": "+ Instrument toevoegen",
+  "device.instrumentBrowser": "Browser voor ingebouwde instrumenten",
   "device.remove": "Verwijder",
   "device.moveUp": "Effect omhoog",
   "device.moveDown": "Effect omlaag",

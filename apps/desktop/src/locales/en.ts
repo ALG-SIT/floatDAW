@@ -245,6 +245,8 @@ export const en = {
   "device.retry": "Retry",
   "device.addEffect": "+ Add Effect",
   "device.effectBrowser": "Built-in effect browser",
+  "device.addInstrument": "+ Add Instrument",
+  "device.instrumentBrowser": "Built-in instrument browser",
   "device.remove": "Remove",
   "device.moveUp": "Move effect up",
   "device.moveDown": "Move effect down",

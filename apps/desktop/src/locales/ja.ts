@@ -234,6 +234,8 @@ export const ja: Record<MessageKey, string> = {
   "device.retry": "再試行",
   "device.addEffect": "+ エフェクトを追加",
   "device.effectBrowser": "内蔵エフェクトブラウザ",
+  "device.addInstrument": "+ 楽器を追加",
+  "device.instrumentBrowser": "内蔵楽器ブラウザ",
   "device.remove": "削除",
   "device.moveUp": "エフェクトを上へ移動",
   "device.moveDown": "エフェクトを下へ移動",

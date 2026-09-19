@@ -227,6 +227,8 @@ export const fr: Record<MessageKey, string> = {
   "device.retry": "Réessayer",
   "device.addEffect": "+ Ajouter un effet",
   "device.effectBrowser": "Navigateur d’effets intégrés",
+  "device.addInstrument": "+ Ajouter un instrument",
+  "device.instrumentBrowser": "Navigateur d’instruments intégrés",
   "device.remove": "Supprimer",
   "device.moveUp": "Monter l’effet",
   "device.moveDown": "Descendre l’effet",

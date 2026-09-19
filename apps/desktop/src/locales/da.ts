@@ -227,6 +227,8 @@ export const da: Record<MessageKey, string> = {
   "device.retry": "Prøv igen",
   "device.addEffect": "+ Tilføj effekt",
   "device.effectBrowser": "Browser til indbyggede effekter",
+  "device.addInstrument": "+ Tilføj instrument",
+  "device.instrumentBrowser": "Browser til indbyggede instrumenter",
   "device.remove": "Fjern",
   "device.moveUp": "Flyt effekt op",
   "device.moveDown": "Flyt effekt ned",

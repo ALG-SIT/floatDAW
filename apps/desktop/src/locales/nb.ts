@@ -227,6 +227,8 @@ export const nb: Record<MessageKey, string> = {
   "device.retry": "Prøv igjen",
   "device.addEffect": "+ Legg til effekt",
   "device.effectBrowser": "Utforsker for innebygde effekter",
+  "device.addInstrument": "+ Legg til instrument",
+  "device.instrumentBrowser": "Utforsker for innebygde instrumenter",
   "device.remove": "Fjern",
   "device.moveUp": "Flytt effekten opp",
   "device.moveDown": "Flytt effekten ned",
