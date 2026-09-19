@@ -63,6 +63,7 @@ describe("PluginEditorPage", () => {
     },
     enabled: true,
     revision: 1,
+    media_slots: [],
     parameters: [
       {
         id: "threshold",
@@ -146,6 +147,7 @@ describe("PluginEditorPage", () => {
         return {
           ...defaultState,
           revision: currentRev,
+          media_slots: [],
           parameters: [
             { ...defaultState.parameters[0], value: currentRev === 1 ? -18 : -24 },
             defaultState.parameters[1],
@@ -178,6 +180,7 @@ describe("PluginEditorPage", () => {
           return {
             ...defaultState,
             revision: 5,
+            media_slots: [],
             parameters: [
               { ...defaultState.parameters[0], value: -10 },
               defaultState.parameters[1],
@@ -188,6 +191,7 @@ describe("PluginEditorPage", () => {
         return {
           ...defaultState,
           revision: 3,
+          media_slots: [],
           parameters: [
             { ...defaultState.parameters[0], value: -40 },
             defaultState.parameters[1],
@@ -223,6 +227,7 @@ describe("PluginEditorPage", () => {
         return {
           ...defaultState,
           revision: 2,
+          media_slots: [],
           parameters: [
             { ...defaultState.parameters[0], value: -30 },
             defaultState.parameters[1],
@@ -305,6 +310,7 @@ describe("PluginEditorPage", () => {
       resolveSetParam!({
         ...defaultState,
         revision: 2,
+        media_slots: [],
         parameters: [
           { ...defaultState.parameters[0], value: -35 },
           defaultState.parameters[1],
@@ -374,6 +380,7 @@ describe("PluginEditorPage", () => {
         return {
           ...defaultState,
           revision: 2,
+          media_slots: [],
           parameters: [
             { ...defaultState.parameters[0], value: -25 },
             defaultState.parameters[1],
@@ -439,6 +446,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      media_slots: [],
       parameters: [
         {
           id: "waveform",
@@ -469,6 +477,7 @@ describe("PluginEditorPage", () => {
         return {
           ...synthState,
           revision: 2,
+          media_slots: [],
           parameters: synthState.parameters.map((p) =>
             p.id === args.paramId ? { ...p, value: args.value } : p,
           ),
@@ -523,6 +532,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 3,
+      media_slots: [],
       parameters: [
         {
           id: "waveform",
@@ -604,6 +614,7 @@ describe("PluginEditorPage", () => {
         return {
           ...synthState,
           revision: 4,
+          media_slots: [],
           parameters: synthState.parameters.map((p) =>
             p.id in presetValues ? { ...p, value: presetValues[p.id] } : p,
           ),
@@ -651,6 +662,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 3,
+      media_slots: [],
       parameters: [
         {
           id: "waveform",
@@ -713,6 +725,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      media_slots: [],
       parameters: [
         {
           id: "waveform",
@@ -755,6 +768,7 @@ describe("PluginEditorPage", () => {
       },
       enabled: true,
       revision: 1,
+      media_slots: [],
       parameters: [
         {
           id: "mix",

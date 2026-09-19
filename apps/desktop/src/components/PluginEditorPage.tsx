@@ -43,6 +43,7 @@ export function isExactBuiltinSynth(backend: string, pluginId: string): boolean 
 }
 
 const BUILTIN_EFFECT_I18N_KEYS: Record<string, MessageKey> = {
+  "float.drums": "drums.title",
   "float.eq": "effect.eq.name",
   "float.comp": "effect.comp.name",
   "float.delay": "effect.delay.name",
@@ -469,6 +470,8 @@ export function PluginEditorPage({
             onCommit={handleDeviceCommit}
             onPreview={handleDevicePreview}
             meterIntervalMs={meterIntervalMs}
+            mediaSlots={state.media_slots ?? []}
+            canLoadFiles={false}
           />
         ) : state.parameters.length === 0 ? (
           <p className="plugin-editor-no-params">

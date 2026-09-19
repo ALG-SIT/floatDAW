@@ -2758,3 +2758,21 @@ button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-o
 .piano-note-actions summary { cursor: pointer; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; white-space: nowrap; }
 .piano-note-actions summary:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 .piano-note-actions > .toolbar-right { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; padding: 8px; width: 300px; max-width: 70vw; background: var(--surface-2); border: 1px solid var(--info); border-radius: 6px; box-shadow: 0 6px 18px var(--shadow-color); }
+
+/* Drum kit in the device chain: a playing surface, not a parameter list. */
+.drum-rack { display:grid; gap:6px; }
+.drum-rack-pads { display:grid; grid-template-columns:repeat(2,1fr); gap:3px; }
+.drum-rack-pad {
+  position:relative; min-height:26px; padding:3px 6px 3px 2px; font-size:8.5px; line-height:1.1;
+  cursor:pointer; border:1px solid var(--line); border-radius:3px; color:var(--text-primary);
+  background:linear-gradient(to bottom,var(--surface-1),var(--surface-2)); touch-action:none;
+}
+.drum-rack-pad:hover { border-color:var(--accent); }
+/* A pad playing a sample carries a dot: a border tint alone is too quiet to read. */
+.drum-rack-pad.sampled::after {
+  content:""; position:absolute; top:3px; right:3px; width:4px; height:4px;
+  border-radius:50%; background:var(--info);
+}
+.drum-rack-pad.hit { background:#fff; color:#1b1d20; border-color:#fff; }
+.drum-rack-pad:focus-visible { outline:2px solid var(--info); outline-offset:1px; }
+.drum-rack-hint { display:block; color:var(--text-secondary); font-size:8px; line-height:1.3; }

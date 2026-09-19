@@ -882,6 +882,13 @@ export interface PluginEditorParameter {
   value: number;
 }
 
+/** One filled media slot of a sample-playing instrument (ADR-0090). */
+export interface PluginEditorMediaSlot {
+  media_id: string;
+  /** File name for display, without directories. */
+  name: string;
+}
+
 export interface PluginEditorState {
   instance_id: string;
   name: string;
@@ -889,6 +896,8 @@ export interface PluginEditorState {
   enabled: boolean;
   revision: number;
   parameters: PluginEditorParameter[];
+  /** Media the instance plays, one entry per pad or zone; null where empty. */
+  media_slots: (PluginEditorMediaSlot | null)[];
 }
 
 /** Live meters for one detached built-in device editor (`get_plugin_editor_meters`). */

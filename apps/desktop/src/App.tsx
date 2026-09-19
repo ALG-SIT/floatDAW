@@ -5,6 +5,7 @@ import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
+import DrumRackDevice from "./components/DrumRackDevice";
 import { startAsyncPoll } from "./asyncPoll";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
@@ -2548,7 +2549,13 @@ export default function App() {
   const startBeatProject = async () => {
     setShowProjectStart(false);
     const trackId = crypto.randomUUID();
-    const created = await applyBatch(makeAddMidiTrackWithSynthCommand(trackId, "Beat", crypto.randomUUID(), t), "ui", "project.start_beat", ui.project?.revision);
+    // A beat starts on the drum kit rather than the synth.
+    const created = await applyBatch(
+      makeAddMidiTrackWithInstrumentCommand(trackId, "Beat", "builtin:float.drums", crypto.randomUUID(), t),
+      "ui",
+      "project.start_beat",
+      ui.project?.revision,
+    );
     if (created) await createMidiClip(trackId, 0);
   };
 
@@ -3466,6 +3473,8 @@ export default function App() {
                       <strong>
                         {effect.plugin_id.id === "float.synth"
                           ? t("synth.title")
+                          : effect.plugin_id.id === "float.drums"
+                          ? t("drums.title")
                           : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)
                             ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`)
                             : effect.plugin_id.id)}
@@ -3492,7 +3501,14 @@ export default function App() {
                         <GainReductionMeter instanceId={effect.id} />
                       )}
 
-                      {effect.plugin_id.id === "float.synth" ? (
+                      {effect.plugin_id.id === "float.drums" ? (
+                        <DrumRackDevice
+                          instanceId={effect.id}
+                          params={effect.params}
+                          revision={ui.project?.revision ?? 0}
+                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
+                        />
+                      ) : effect.plugin_id.id === "float.synth" ? (
                         <SynthDevice
                           params={effect.params}
                           instanceId={effect.id}

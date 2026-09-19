@@ -31,7 +31,21 @@ const param = ([id, minimum, maximum, value]: Spec): PluginEditorParameter => ({
   value,
 });
 
+/** Mirrors `float_dsp::drum_synth::DRUM_PADS`: five controls under each pad's prefix. */
+const DRUM_PAD_IDS = ["kick", "snare", "clap", "closed_hat", "open_hat", "low_tom", "mid_tom", "high_tom"] as const;
+const DRUM_SPECS: Spec[] = [
+  ["gain_db", -60, 12, -6],
+  ...DRUM_PAD_IDS.flatMap((pad): Spec[] => [
+    [`${pad}_tune`, -24, 24, 0],
+    [`${pad}_decay_ms`, 10, 2000, 300],
+    [`${pad}_tone`, 0, 1, 0.5],
+    [`${pad}_gain_db`, -60, 12, 0],
+    [`${pad}_pan`, -1, 1, 0],
+  ]),
+];
+
 const CATALOG: Record<string, Spec[]> = {
+  "float.drums": DRUM_SPECS,
   "float.eq": [["low_gain_db", -18, 18, 0], ["mid_gain_db", -18, 18, 0], ["mid_frequency_hz", 120, 8000, 1000], ["high_gain_db", -18, 18, 0]],
   "float.comp": [["threshold_db", -60, 0, -18], ["ratio", 1, 20, 4], ["attack_ms", 0.1, 200, 10], ["release_ms", 5, 2000, 100], ["makeup_gain_db", -12, 24, 0]],
   "float.limiter": [["ceiling_db", -24, 0, -1], ["release_ms", 10, 1000, 100], ["lookahead_ms", 1, 10, 5]],
@@ -43,12 +57,13 @@ const CATALOG: Record<string, Spec[]> = {
   "float.synth": [["waveform", 0, 3, 2], ["attack_ms", 0.1, 5000, 10], ["decay_ms", 1, 5000, 180], ["sustain", 0, 1, 0.7], ["release_ms", 1, 10000, 350], ["filter_cutoff_hz", 20, 20000, 8000], ["filter_resonance", 0, 1, 0.1], ["filter_env_amount", -1, 1, 0.25], ["velocity_sensitivity", 0, 1, 0.8], ["gain_db", -60, 12, -12]],
 };
 
-const stateFor = (plugin: string, revision = 1): PluginEditorState => ({
+const stateFor = (plugin: string, revision = 1, mediaSlots: PluginEditorState["media_slots"] = []): PluginEditorState => ({
   instance_id: `inst-${plugin}`,
   name: plugin,
   plugin_id: { backend: "builtin", id: plugin },
   enabled: true,
   revision,
+  media_slots: mediaSlots,
   parameters: CATALOG[plugin].map(param),
 });
 
@@ -88,6 +103,7 @@ describe("built-in device editors", () => {
         state = {
           ...state,
           revision: state.revision + 1,
+          media_slots: [],
           parameters: state.parameters.map((p) => (p.id === args.paramId ? { ...p, value: args.value as number } : p)),
         };
         return state;
@@ -97,6 +113,7 @@ describe("built-in device editors", () => {
         state = {
           ...state,
           revision: state.revision + 1,
+          media_slots: [],
           parameters: state.parameters.map((p) => (p.id in values ? { ...p, value: values[p.id] } : p)),
         };
         return state;
@@ -111,8 +128,12 @@ describe("built-in device editors", () => {
     vi.useRealTimers();
   });
 
-  const render = async (plugin: string, language: "en" | "ja" = "en") => {
-    state = stateFor(plugin);
+  const render = async (
+    plugin: string,
+    language: "en" | "ja" = "en",
+    mediaSlots: PluginEditorState["media_slots"] = [],
+  ) => {
+    state = stateFor(plugin, 1, mediaSlots);
     await act(async () => {
       root.render(
         <I18nProvider initialLanguage={language}>
@@ -140,6 +161,80 @@ describe("built-in device editors", () => {
     expect(container.querySelector(".device-screen svg")).not.toBeNull();
     expect(container.querySelectorAll(".device-knob input.knob").length).toBeGreaterThan(1);
     expect(container.querySelector(".plugin-editor-param-grid")).toBeNull();
+  });
+
+  it("plays the pad it selects, with a velocity taken from where it was hit", async () => {
+    await render("float.drums");
+    expect(container.querySelector("[data-pad='kick'][data-active='true']")).not.toBeNull();
+    expect(container.querySelector(".device-knob[data-param='kick_decay_ms']")).not.toBeNull();
+
+    const openHat = container.querySelector("[data-pad-button='open_hat']") as HTMLButtonElement;
+    openHat.getBoundingClientRect = () =>
+      ({ left: 0, top: 100, width: 80, height: 40, right: 80, bottom: 140, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+    await act(async () => {
+      // Near the top of the pad: a hard hit.
+      pointer(openHat, "pointerdown", 40, 104);
+    });
+    const hard = calls("trigger_instrument_note") as { note: number; velocity: number }[];
+    expect(hard).toHaveLength(1);
+    expect(hard[0].note).toBe(46);
+    expect(hard[0].velocity).toBeGreaterThan(110);
+
+    // Hitting a pad also selects it, so its knobs come up.
+    expect(container.querySelector("[data-pad='open_hat'][data-active='true']")).not.toBeNull();
+    expect(container.querySelector(".device-knob[data-param='open_hat_decay_ms']")).not.toBeNull();
+    expect(container.querySelector(".device-knob[data-param='kick_decay_ms']")).toBeNull();
+
+    await act(async () => {
+      // Near the bottom of the same pad: a soft one.
+      pointer(openHat, "pointerdown", 40, 138);
+    });
+    const soft = calls("trigger_instrument_note") as { velocity: number }[];
+    expect(soft).toHaveLength(2);
+    expect(soft[1].velocity).toBeLessThan(soft[0].velocity);
+    // Auditioning must never write to the project.
+    expect(calls("set_plugin_editor_parameters")).toHaveLength(0);
+    expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
+  });
+
+  it("shows a pad as synthetic or sampled and offers the matching actions", async () => {
+    await render("float.drums");
+    expect(container.querySelector("[data-testid='drums-sample-name']")!.textContent).toBe("Synth");
+    // A detached editor may not reach an arbitrary file, so it offers no Load.
+    const labels = Array.from(container.querySelectorAll(".device-sample-strip button")).map((node) => node.textContent);
+    expect(labels).toEqual(["Clear", "Factory kit"]);
+    expect((container.querySelector(".device-sample-strip button") as HTMLButtonElement).disabled).toBe(true);
+
+  });
+
+  it("names the sample a pad plays and clears it in one command", async () => {
+    await render("float.drums", "en", [{ media_id: "m-1", name: "kick" }, null]);
+    expect(container.querySelector("[data-testid='drums-sample-name']")!.textContent).toBe("kick");
+    const clear = container.querySelector(".device-sample-strip button") as HTMLButtonElement;
+    expect(clear.disabled).toBe(false);
+
+    await act(async () => {
+      clear.click();
+    });
+    expect(calls("clear_instrument_sample")).toEqual([{ instanceId: "inst-float.drums", slot: 0 }]);
+  });
+
+  it("drags a drum pad to set its level and panning in one command", async () => {
+    await render("float.drums");
+    const svg = container.querySelector("[data-testid='drums-display']")!;
+    sizeSvg(svg);
+    // The snare owns the second of eight columns across a 640-wide viewport.
+    await act(async () => {
+      pointer(svg, "pointerdown", 120, 120);
+      pointer(svg, "pointermove", 140, 90);
+      pointer(svg, "pointerup", 140, 90);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameters") as { parameters: Record<string, number> }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].parameters.snare_gain_db).toBeGreaterThan(0);
+    expect(commits[0].parameters.snare_pan).toBeGreaterThan(0);
+    expect(container.querySelector("[data-pad='snare'][data-active='true']")).not.toBeNull();
   });
 
   it("renders localized device labels", async () => {
