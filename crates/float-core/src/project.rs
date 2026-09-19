@@ -875,6 +875,18 @@ pub fn builtin_effect_parameters(
     }
 }
 
+/// Returns whether the provider-defined plug-in identifier is a built-in instrument.
+pub fn is_builtin_instrument(plugin_id: &str) -> bool {
+    matches!(plugin_id, "float.synth" | "float.drums")
+}
+
+impl PluginId {
+    /// Returns whether this plug-in is a built-in instrument.
+    pub fn is_instrument(&self) -> bool {
+        self.backend == PluginBackendKind::BuiltIn && is_builtin_instrument(&self.id)
+    }
+}
+
 impl Default for PluginId {
     fn default() -> Self {
         Self {

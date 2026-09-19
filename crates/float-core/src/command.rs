@@ -113,6 +113,9 @@ pub enum CommandError {
         /// Current chain length.
         length: usize,
     },
+    /// A track cannot contain more than one instrument.
+    #[error("track {0:?} cannot contain multiple instruments")]
+    MultipleInstruments(TrackId),
     /// An effect instance identifier was already present.
     #[error("effect instance {0:?} already exists")]
     DuplicateEffect(InstanceId),
@@ -2166,6 +2169,14 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let track = project
                 .track_mut(command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
+            if plugin_id.is_instrument()
+                && track
+                    .chain()
+                    .iter()
+                    .any(|effect| effect.plugin_id().is_instrument())
+            {
+                return Err(CommandError::MultipleInstruments(command.track));
+            }
             let slot = next_effect_slot(command.track, track.chain());
             track.chain_mut().insert(
                 command.at,
@@ -2192,6 +2203,16 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let track = project
                 .track_mut(command.track)
                 .ok_or(CommandError::TrackNotFound(command.track))?;
+            let mut instrument_count = 0;
+            for plugin_id in &command.plugin_ids {
+                let parsed = parse_plugin_id(plugin_id)?;
+                if parsed.is_instrument() {
+                    instrument_count += 1;
+                    if instrument_count > 1 {
+                        return Err(CommandError::MultipleInstruments(command.track));
+                    }
+                }
+            }
             for lane in track
                 .automation_mut()
                 .iter_mut()
@@ -2576,8 +2597,16 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
             require_non_empty("preset reference", &command.preset_ref)?;
         }
         Command::ReplacePluginChain(command) => {
+            let mut instrument_count = 0;
             for plugin_id in &command.plugin_ids {
                 require_non_empty("plugin id", plugin_id)?;
+                let parsed = parse_plugin_id(plugin_id)?;
+                if parsed.is_instrument() {
+                    instrument_count += 1;
+                    if instrument_count > 1 {
+                        return Err(CommandError::MultipleInstruments(command.track));
+                    }
+                }
             }
         }
         Command::AddAutomationPoint(command) => {
