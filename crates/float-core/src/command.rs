@@ -18,6 +18,12 @@ use crate::{
     TrackKind, set_clip_timebase, track_accepts_clip,
 };
 
+/// ADR-0090: upper bound on a plug-in's media slots.
+///
+/// Large enough for a full sampler key map, small enough that a malformed
+/// command cannot make the project allocate an unbounded slot list.
+pub const MAX_PLUGIN_MEDIA_SLOTS: usize = 128;
+
 /// v3 §3.2: command validation, dry-run, and availability failures.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum CommandError {
@@ -119,6 +125,9 @@ pub enum CommandError {
     /// An automation target was not `instance-uuid:param-id`.
     #[error("automation target must use instance-uuid:param-id")]
     InvalidAutomationTarget,
+    /// ADR-0090: a plug-in media slot index was beyond the supported range.
+    #[error("plug-in media slot {0} is out of range (maximum {MAX_PLUGIN_MEDIA_SLOTS})")]
+    InvalidPluginMediaSlot(u32),
     /// A storage mode that keeps an original was set without an original reference.
     #[error("storage mode {mode:?} requires an original reference")]
     MissingOriginalRef {
@@ -357,6 +366,8 @@ pub enum CommandKind {
     SetEffectParam,
     /// Enable or disable an effect.
     SetEffectEnabled,
+    /// Assign or clear one media slot of a plug-in instance.
+    SetPluginMedia,
     /// Load effect state.
     LoadPluginPreset,
     /// Replace an effect chain.
@@ -445,6 +456,7 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::InsertEffect,
     CommandKind::SetEffectParam,
     CommandKind::SetEffectEnabled,
+    CommandKind::SetPluginMedia,
     CommandKind::LoadPluginPreset,
     CommandKind::ReplacePluginChain,
     CommandKind::AddAutomationPoint,
@@ -997,6 +1009,17 @@ pub struct SetEffectEnabled {
     pub enabled: bool,
 }
 
+/// ADR-0090: planned assignment of one media slot of a sample-playing instrument.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SetPluginMedia {
+    /// Effect instance that plays the media.
+    pub instance: InstanceId,
+    /// Zero-based slot, meaning one pad for a drum kit or one zone for a sampler.
+    pub slot: u32,
+    /// Media to play, or `None` to empty the slot.
+    pub media: Option<MediaId>,
+}
+
 /// v2 §3.2: planned preset load.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LoadPluginPreset {
@@ -1319,6 +1342,8 @@ pub enum Command {
     SetEffectParam(SetEffectParam),
     /// Planned effect enable edit.
     SetEffectEnabled(SetEffectEnabled),
+    /// Planned plug-in media slot assignment.
+    SetPluginMedia(SetPluginMedia),
     /// Planned preset load.
     LoadPluginPreset(LoadPluginPreset),
     /// Planned chain replacement.
@@ -1409,6 +1434,7 @@ enum PublishedCommandSchema {
     InsertEffect(InsertEffect),
     SetEffectParam(SetEffectParam),
     SetEffectEnabled(SetEffectEnabled),
+    SetPluginMedia(SetPluginMedia),
     LoadPluginPreset(LoadPluginPreset),
     ReplacePluginChain(ReplacePluginChain),
     AddAutomationPoint(AddAutomationPoint),
@@ -1745,6 +1771,7 @@ impl_command!(SetMidiEventValue, SetMidiEventValue, SetMidiEventValue);
 impl_command!(InsertEffect, InsertEffect, InsertEffect);
 impl_command!(SetEffectParam, SetEffectParam, SetEffectParam);
 impl_command!(SetEffectEnabled, SetEffectEnabled, SetEffectEnabled);
+impl_command!(SetPluginMedia, SetPluginMedia, SetPluginMedia);
 impl_command!(LoadPluginPreset, LoadPluginPreset, LoadPluginPreset);
 impl_command!(ReplacePluginChain, ReplacePluginChain, ReplacePluginChain);
 impl_command!(AddAutomationPoint, AddAutomationPoint, AddAutomationPoint);
@@ -2151,6 +2178,10 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         }
         Command::SetEffectEnabled(command) => {
             find_effect_mut(project, command.instance)?.set_enabled(command.enabled);
+        }
+        Command::SetPluginMedia(command) => {
+            find_effect_mut(project, command.instance)?
+                .set_media_slot(command.slot as usize, command.media);
         }
         Command::LoadPluginPreset(command) => {
             find_effect_mut(project, command.instance)?.set_state_ref(StateBlobRef {
@@ -2589,6 +2620,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         | Command::SetClipTimebase(_)
         | Command::DeleteClip(_)
         | Command::SetEffectEnabled(_)
+        | Command::SetPluginMedia(_)
         | Command::RemoveSend(_) => {}
         Command::UpsertSend(command) => {
             Db::new(command.gain.get())?;
@@ -2969,6 +3001,17 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         Command::SetEffectEnabled(command) => {
             find_effect(project, command.instance)?;
         }
+        Command::SetPluginMedia(command) => {
+            find_effect(project, command.instance)?;
+            if command.slot as usize >= MAX_PLUGIN_MEDIA_SLOTS {
+                return Err(CommandError::InvalidPluginMediaSlot(command.slot));
+            }
+            // A dangling reference is rejected here so the batch fails before it
+            // applies, rather than at the project invariant after a partial edit.
+            if let Some(media) = command.media {
+                require_media(project, media)?;
+            }
+        }
         Command::LoadPluginPreset(command) => {
             find_effect(project, command.instance)?;
         }
@@ -3232,6 +3275,7 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::InsertEffect(_) => CommandKind::InsertEffect,
         Command::SetEffectParam(_) => CommandKind::SetEffectParam,
         Command::SetEffectEnabled(_) => CommandKind::SetEffectEnabled,
+        Command::SetPluginMedia(_) => CommandKind::SetPluginMedia,
         Command::LoadPluginPreset(_) => CommandKind::LoadPluginPreset,
         Command::ReplacePluginChain(_) => CommandKind::ReplacePluginChain,
         Command::AddAutomationPoint(_) => CommandKind::AddAutomationPoint,
@@ -3540,6 +3584,19 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .map(DiffValue::EffectParam),
             quantize_error_samples: None,
         },
+        Command::SetPluginMedia(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Set,
+            before: find_effect(project, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            after: find_effect(&after, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
         Command::SetEffectEnabled(command) => DiffChange {
             target: DiffTarget::Effect(command.instance),
             operation: DiffOperation::Set,
@@ -3754,6 +3811,7 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         | Command::InsertEffect(_)
         | Command::SetEffectParam(_)
         | Command::SetEffectEnabled(_)
+        | Command::SetPluginMedia(_)
         | Command::SetCreativeIntent(_)
         | Command::SetCreativeIntentVector(_) => 1,
         Command::DeleteTrack(command) => project
@@ -4774,6 +4832,7 @@ impl CommandKind {
                 | CommandKind::SetClipGain
                 | CommandKind::SetEffectParam
                 | CommandKind::SetEffectEnabled
+                | CommandKind::SetPluginMedia
                 | CommandKind::LoadPluginPreset
                 | CommandKind::SetTempo
                 | CommandKind::SetTempoChangeBpm

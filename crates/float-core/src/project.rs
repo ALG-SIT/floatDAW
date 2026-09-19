@@ -110,6 +110,16 @@ pub enum ProjectError {
         /// Missing media asset.
         media: MediaId,
     },
+    /// ADR-0090: a plug-in instance referenced media outside the project pool.
+    #[error("effect {instance:?} slot {slot} references missing media {media:?}")]
+    MissingPluginMedia {
+        /// Instance with the invalid reference.
+        instance: InstanceId,
+        /// Slot carrying the invalid reference.
+        slot: usize,
+        /// Missing media asset.
+        media: MediaId,
+    },
     /// A MIDI clip used a non-musical placement or extent.
     #[error("MIDI clip {0:?} must use musical placement and extent")]
     InvalidMidiTimeDomain(ClipId),
@@ -854,6 +864,7 @@ pub fn builtin_effect_parameters(
         "float.eq" => Some(float_dsp::EQ_PARAMETERS),
         "float.comp" => Some(float_dsp::COMPRESSOR_PARAMETERS),
         "float.synth" => Some(float_dsp::SYNTH_PARAMETERS),
+        "float.drums" => Some(float_dsp::DRUM_PARAMETERS),
         "float.delay" => Some(float_dsp::DELAY_PARAMETERS),
         "float.reverb" => Some(float_dsp::REVERB_PARAMETERS),
         "float.limiter" => Some(float_dsp::LIMITER_PARAMETERS),
@@ -1049,6 +1060,13 @@ pub struct EffectInstance {
     latency_samples: u32,
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// ADR-0090: media this instance plays, one entry per pad or zone.
+    ///
+    /// Typed here rather than inside the opaque state blob so `Project::validate`
+    /// can reject a dangling reference, delayed GC can see it, and the AI can
+    /// address a slot with a command instead of rewriting a blob.
+    #[serde(default)]
+    media_slots: Vec<Option<MediaId>>,
 }
 
 const fn default_enabled() -> bool {
@@ -1084,6 +1102,7 @@ impl EffectInstance {
             state_ref: None,
             latency_samples,
             enabled: true,
+            media_slots: Vec::new(),
         }
     }
 
@@ -1122,6 +1141,19 @@ impl EffectInstance {
         self.enabled
     }
 
+    /// Returns the media this instance plays, one entry per pad or zone.
+    ///
+    /// An empty list means the instance plays no media at all; a `None` entry
+    /// means that one slot is empty while later slots may still be filled.
+    pub fn media_slots(&self) -> &[Option<MediaId>] {
+        &self.media_slots
+    }
+
+    /// Returns the media assigned to one slot, if any.
+    pub fn media_slot(&self, slot: usize) -> Option<MediaId> {
+        self.media_slots.get(slot).copied().flatten()
+    }
+
     /// Sets or replaces one persisted display-domain parameter value.
     pub fn set_param(&mut self, id: String, value: f64) {
         self.params.insert(id, value);
@@ -1133,6 +1165,29 @@ impl EffectInstance {
 
     pub(crate) fn set_state_ref(&mut self, state_ref: StateBlobRef) {
         self.state_ref = Some(state_ref);
+    }
+
+    /// Assigns or clears one media slot, growing the list only as far as needed.
+    ///
+    /// Clearing past the end is a no-op, and clearing the last filled slot trims
+    /// the trailing empties so two equal assignments compare equal.
+    pub(crate) fn set_media_slot(&mut self, slot: usize, media: Option<MediaId>) {
+        match media {
+            Some(media) => {
+                if self.media_slots.len() <= slot {
+                    self.media_slots.resize(slot + 1, None);
+                }
+                self.media_slots[slot] = Some(media);
+            }
+            None => {
+                if slot < self.media_slots.len() {
+                    self.media_slots[slot] = None;
+                    while self.media_slots.last().is_some_and(Option::is_none) {
+                        self.media_slots.pop();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1609,6 +1664,9 @@ pub struct MediaAsset {
     proxy_ref: String,
     hash: String,
     storage_mode: MediaStorageMode,
+    /// Name to show a person, kept because both refs are content hashes.
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 impl MediaAsset {
@@ -1626,7 +1684,24 @@ impl MediaAsset {
             proxy_ref: proxy_ref.into(),
             hash: hash.into(),
             storage_mode,
+            display_name: None,
         }
+    }
+
+    /// Records the name a person should see for this asset.
+    ///
+    /// Both stored references are content-addressed, so without this the only
+    /// name the UI could show is a hash.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
+        let display_name = display_name.into();
+        self.display_name = (!display_name.trim().is_empty()).then_some(display_name);
+        self
+    }
+
+    /// Returns the name to show a person, when one was recorded.
+    pub fn display_name(&self) -> Option<&str> {
+        self.display_name.as_deref()
     }
 
     /// Returns the media identifier.
@@ -2050,6 +2125,21 @@ impl Project {
         for (index, asset) in self.pool.iter().enumerate() {
             if self.pool[..index].iter().any(|other| other.id == asset.id) {
                 return Err(ProjectError::DuplicateMediaId(asset.id));
+            }
+        }
+
+        // ADR-0090: a plug-in's media reference is checked exactly like a clip's.
+        for effect in self.tracks.iter().flat_map(|track| track.chain.iter()) {
+            for (slot, media) in effect.media_slots().iter().enumerate() {
+                if let Some(media) = media
+                    && !self.pool.iter().any(|asset| asset.id == *media)
+                {
+                    return Err(ProjectError::MissingPluginMedia {
+                        instance: effect.id(),
+                        slot,
+                        media: *media,
+                    });
+                }
             }
         }
 

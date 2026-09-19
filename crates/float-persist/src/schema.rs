@@ -10,13 +10,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
 const ROUTING_SCHEMA_VERSION: u32 = 3;
 const CYCLE_SCHEMA_VERSION: u32 = 4;
 const AUTOMATION_SCHEMA_VERSION: u32 = 5;
 const MIDI_EXPRESSION_SCHEMA_VERSION: u32 = 6;
+/// The last version written before ADR-0090 added plug-in media slots. Projects
+/// at this version load unchanged: every instance simply has no slots.
+const PRE_PLUGIN_MEDIA_SCHEMA_VERSION: u32 = 8;
 
 fn supported_schema(version: u32) -> bool {
     matches!(
@@ -27,6 +30,7 @@ fn supported_schema(version: u32) -> bool {
             | CYCLE_SCHEMA_VERSION
             | AUTOMATION_SCHEMA_VERSION
             | MIDI_EXPRESSION_SCHEMA_VERSION
+            | PRE_PLUGIN_MEDIA_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }

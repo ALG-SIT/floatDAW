@@ -237,6 +237,7 @@ fn command_label(kind: CommandKind) -> &'static str {
         InsertEffect => "Add effect",
         SetEffectParam => "Adjust effect",
         SetEffectEnabled => "Enable effect",
+        SetPluginMedia => "Assign instrument sample",
         LoadPluginPreset => "Load effect preset",
         ReplacePluginChain => "Replace effects",
         AddAutomationPoint => "Add automation point",
@@ -293,7 +294,7 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | DeleteMidiEvents | MoveMidiEvents | SetMidiEventValue | DuplicateClip | SetClipMuted
         | SetClipColor | QuantizeNotes | TransposeNotes | HumanizeNotes | LegatoNotes
         | SetClipReversed => ActionScope::Clip,
-        InsertEffect | SetEffectParam | SetEffectEnabled | LoadPluginPreset
+        InsertEffect | SetEffectParam | SetEffectEnabled | SetPluginMedia | LoadPluginPreset
         | ReplacePluginChain | AddAutomationPoint | SetAutomationCurve | ClearAutomation => {
             ActionScope::Device
         }

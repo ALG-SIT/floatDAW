@@ -494,7 +494,7 @@ pub fn load_project(project_dir: impl AsRef<Path>) -> LoadOutcome {
     };
     if !matches!(
         manifest.schema_version,
-        1 | 2 | 3 | 4 | 5 | 6 | SCHEMA_VERSION
+        1 | 2 | 3 | 4 | 5 | 6 | 8 | SCHEMA_VERSION
     ) {
         return schema_recovery(manifest.schema_version);
     }

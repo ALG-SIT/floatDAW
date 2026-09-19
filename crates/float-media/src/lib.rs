@@ -214,6 +214,14 @@ impl MediaBuffer {
         }
     }
 
+    /// Returns whether every sample is already in memory.
+    ///
+    /// ADR-0090: a sampling instrument may only play a resident buffer, because
+    /// a streaming proxy can under-run inside the audio callback.
+    pub const fn is_resident(&self) -> bool {
+        matches!(self.storage, MediaStorage::Resident(_))
+    }
+
     /// Returns detected streaming underruns.
     pub fn underruns(&self) -> u64 {
         match &self.storage {
@@ -239,6 +247,19 @@ impl MediaBuffer {
             MediaStorage::Streaming(stream) => stream.frames() as usize,
         }
     }
+}
+
+/// Names an imported asset after the file it came from.
+///
+/// The project stores media under content-addressed names, so the source file's
+/// own name is the only human-readable one there will ever be; it is captured
+/// here, at the one moment it is still known.
+fn source_display_name(source: &Path) -> String {
+    source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Result of one v3 §10 audio import.
@@ -509,7 +530,8 @@ impl MediaImportService {
                     path_ref(&proxy_relative),
                     hash,
                     storage_mode,
-                );
+                )
+                .with_display_name(source_display_name(source));
                 return Ok(ImportedMedia {
                     asset,
                     buffer,
@@ -595,7 +617,8 @@ impl MediaImportService {
             path_ref(&proxy_relative),
             hash,
             storage_mode,
-        );
+        )
+        .with_display_name(source_display_name(source));
 
         Ok(ImportedMedia {
             asset,
