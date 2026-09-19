@@ -7,6 +7,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+mod drum_synth;
+
+pub use drum_synth::{
+    DRUM_DECAY_FULL_MS, DRUM_PAD_COUNT, DRUM_PARAMETERS, DrumSynth, PadSample, drum_pad_note,
+    drum_pad_parameter_prefix, drum_parameter_default,
+};
+
 /// WSOLA analysis settings used by graph construction and offline rendering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WsolaQuality {
