@@ -140,6 +140,10 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
   "{\"batch\":{\"label\":\"insert eq\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"11111111-1111-1111-1111-111111111111\",\"plugin_id\":\"builtin:float.eq\",\"at\":0}}]}}" >/dev/null
 FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
   "{\"batch\":{\"label\":\"insert reverb\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"22222222-2222-2222-2222-222222222222\",\"plugin_id\":\"builtin:float.reverb\",\"at\":1}}]}}" >/dev/null
+# The drum kit renders a pad grid rather than a slider column, so it is the one
+# card whose contents are laid out by the device itself: check it here too.
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
+  "{\"batch\":{\"label\":\"insert drums\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"33333333-3333-3333-3333-333333333333\",\"plugin_id\":\"builtin:float.drums\",\"at\":2}}]}}" >/dev/null
 
 # 4. Open Device Chain dock tab
 floatui eval '(() => {
