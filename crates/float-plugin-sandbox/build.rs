@@ -2,7 +2,9 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=src/native_editor.mm");
-    if cfg!(target_os = "macos") {
+    // Build scripts are compiled for the host, so `cfg!(target_os = ...)` reports
+    // the host OS. Use the target cargo is actually building for.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
             .cpp(true)
             .flag_if_supported("-fobjc-arc")

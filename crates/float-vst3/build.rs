@@ -11,6 +11,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
 
+    // Build scripts run on the host, so `cfg!(target_os = ...)` would report the
+    // host OS rather than the target cargo is building for.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // The C++ bridge only has macOS (CFBundle) and POSIX (dlopen) loader paths.
+    // Windows would need a LoadLibrary path plus the `Contents/x86_64-win`
+    // bundle layout; until that exists, degrade to the stub instead of emitting
+    // `-ldl`, which MSVC cannot link. See docs/windows_build.md.
+    if target_os == "windows" {
+        return;
+    }
+
     let sdk = std::env::var_os("STEINBERG_VST3_SDK_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -34,7 +46,7 @@ fn main() {
         .file(sdk.join("pluginterfaces/base/coreiids.cpp"))
         .file(sdk.join("pluginterfaces/base/funknown.cpp"))
         .file(sdk.join("public.sdk/source/vst/vstinitiids.cpp"));
-    if cfg!(target_os = "macos") {
+    if target_os == "macos" {
         build.define("FLOAT_VST3_MACOS", None);
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     } else {
