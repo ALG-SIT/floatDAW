@@ -46,8 +46,29 @@
         "exportedType": {
           "identifier": "com.floatdaw.project",
           "conformsTo": ["com.apple.package", "public.composite-content"]
-        }
+        },
+        "mimeType": "application/x-floatdaw-project"
       }
-    ]
+    ],
+    "targets": "all",
+    "publisher": "Float DAW",
+    "copyright": "Copyright (c) 2026 Float DAW",
+    "category": "Music",
+    "shortDescription": "A DAW where humans and AI share one editing language.",
+    "longDescription": "Float DAW is a desktop digital audio workstation whose UI and AI agents issue the same Command objects through a single validating CommandBus.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "allowDowngrades": true,
+      "nsis": {
+        "installMode": "both",
+        "languages": ["English", "Japanese"],
+        "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico",
+        "startMenuFolder": "Float DAW"
+      }
+    }
   }
 }

@@ -1,0 +1,83 @@
+<#
+.SYNOPSIS
+  Float DAW の Windows インストーラー（NSIS .exe / MSI）をローカルでビルドする。
+
+.DESCRIPTION
+  CI の Release workflow (.github/workflows/release.yml) と同じ手順をローカルで再現する。
+  Windows 上でのネイティブビルド専用。macOS / Linux からのクロスコンパイルは
+  aws-lc-sys と blake3 が MSVC ヘッダとアセンブラを要求するため成立しない
+  （docs/windows_build.md 参照）。
+
+.PARAMETER SkipInstall
+  npm ci を省略する。node_modules が最新であることが分かっている場合のみ。
+
+.PARAMETER DebugBundle
+  デバッグプロファイルでバンドルする。ビルドは速いが配布してはならない。
+
+.EXAMPLE
+  pwsh -File scripts/build_windows_installer.ps1
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipInstall,
+    [switch]$DebugBundle
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# $IsWindows は PowerShell 7 以降にしか無く、Strict モードの 5.1 では参照自体が失敗する。
+if ($env:OS -ne 'Windows_NT') {
+    throw 'This script builds Windows installers natively and must run on Windows.'
+}
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$desktop = Join-Path $repoRoot 'apps/desktop'
+
+function Assert-Command {
+    param([string]$Name, [string]$Hint)
+    if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
+        throw "$Name not found on PATH. $Hint"
+    }
+}
+
+Assert-Command -Name 'cargo' -Hint 'Install Rust via https://rustup.rs (MSVC toolchain).'
+Assert-Command -Name 'npm' -Hint 'Install Node.js 22 or newer.'
+
+# Tauri と aws-lc-sys は MSVC のリンカとヘッダを必要とする。link.exe が無い状態で
+# 走らせると、20 分以上コンパイルしてからリンク段階で落ちる。
+if (-not (Get-Command 'link.exe' -ErrorAction SilentlyContinue)) {
+    Write-Warning 'link.exe not on PATH. Run this from a "Developer PowerShell for VS" prompt, or install the Visual Studio "Desktop development with C++" workload.'
+}
+
+$targets = & rustup target list --installed
+if ($targets -notcontains 'x86_64-pc-windows-msvc') {
+    throw 'Rust target x86_64-pc-windows-msvc is not installed. Run: rustup target add x86_64-pc-windows-msvc'
+}
+
+Push-Location $desktop
+try {
+    if (-not $SkipInstall) {
+        # worktree 間で node_modules を共有しない規約に従い、必ず lockfile から入れ直す。
+        & npm ci
+        if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+    }
+
+    $bundleArgs = @('run', 'tauri', '--', 'build')
+    if ($DebugBundle) { $bundleArgs += '--debug' }
+    & npm @bundleArgs
+    if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
+}
+finally {
+    Pop-Location
+}
+
+# $profile は PowerShell の自動変数なので別名を使う。
+$profileName = if ($DebugBundle) { 'debug' } else { 'release' }
+# cargo workspace なので成果物は workspace ルートの target/ に出る。
+$bundleDir = Join-Path $repoRoot "target/$profileName/bundle"
+
+Write-Host ''
+Write-Host 'Installers:' -ForegroundColor Green
+Get-ChildItem -Path $bundleDir -Recurse -Include '*.exe', '*.msi' -ErrorAction SilentlyContinue |
+    ForEach-Object { Write-Host "  $($_.FullName)" }

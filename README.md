@@ -75,6 +75,12 @@ npm run tauri dev
 
 フロントエンドだけをブラウザで起動する場合は`apps/desktop`で`npm run dev`を実行します。Tauri IPCを必要とする機能はデスクトップ起動時に確認してください。
 
+## 配布用ビルド
+
+`apps/desktop`で`npm run bundle`（= `tauri build`）を実行すると、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。
+
+Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。
+
 ## テスト
 
 CI相当の基本チェックはリポジトリルートから次の順で実行します。

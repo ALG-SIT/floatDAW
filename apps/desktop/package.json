@@ -10,6 +10,7 @@
     "dev": "vite --host 127.0.0.1 --port 1420",
     "build": "tsc -b && vite build",
     "build:test": "tsc -b && vite build --mode test",
+    "bundle": "tauri build",
     "test": "vitest run",
     "test:ui": "playwright test",
     "test:ui:headed": "playwright test --headed",

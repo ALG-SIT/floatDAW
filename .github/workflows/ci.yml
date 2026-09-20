@@ -33,8 +33,12 @@ jobs:
           # キャッシュ書き込みは main のみ。PR は main のキャッシュを読むだけにして、
           # リポジトリ 10GB 上限の食い合い（= 追い出しでキャッシュが無効化される）を防ぐ。
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # 各プラットフォーム固有の分岐（automation の Unix socket / 名前付きパイプ、
+      # 共有メモリの VirtualLock、プラグイン探索パス）はここでしか検証されない。
+      # float-plugin{,-sandbox} の lib は float-desktop 経由で既にビルドされるので、
+      # 足しているのは補助バイナリ 2 本ぶんだけ。ステップは増やさない。
       - name: Check desktop and automation transports
-        run: cargo check -p float-desktop -p float-tools --bins
+        run: cargo check -p float-desktop -p float-tools -p float-plugin -p float-plugin-sandbox --bins
 
   test:
     runs-on: ubuntu-latest

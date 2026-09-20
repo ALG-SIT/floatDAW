@@ -1,0 +1,97 @@
+name: Release
+
+# Windows インストーラー専用。Actions の実行枠を使い切らないよう、
+# PR やブランチ push では回さず、タグ push か手動実行のときだけ起動する。
+#
+# macOS の .app / .dmg はこの workflow では作らない。macOS runner は
+# 課金レートが 10 倍で、同じものを手元の Mac の `npm run bundle` で
+# 生成できるため（docs/windows_build.md）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "ビルド成果物を GitHub Release（draft）へアップロードする"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    permissions:
+      # 既定の GITHUB_TOKEN は読み取り専用になり得る。draft リリースへの
+      # アップロードに書き込みが要る。
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-release
+          key: windows-x86_64
+          # リリースビルドのキャッシュは tag 実行でのみ書き戻す。
+          save-if: ${{ github.ref_type == 'tag' }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - run: npm ci
+        working-directory: apps/desktop
+
+      # bundle.targets = "all" がホストに対応する形式（NSIS の .exe と MSI）
+      # だけを選ぶ。`e2e` feature はテスト専用なので既定 feature のまま。
+      - name: Build installers
+        run: npm run tauri -- build
+        working-directory: apps/desktop
+
+      # 成果物は workspace ルートの target/ に出る。
+      # apps/desktop/src-tauri/target はそこへの symlink だが、Windows の
+      # git checkout では symlink が通常ファイルになるため経由しない。
+      - name: List bundle output
+        shell: bash
+        run: ls -R target/release/bundle
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: float-daw-windows-x86_64
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload to draft release
+        if: github.ref_type == 'tag' || inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+        run: |
+          set -euo pipefail
+          cd target/release/bundle
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --draft --title "$TAG" --notes "Automated build from ${{ github.sha }}."
+          # インストーラー名は productName 由来で空白を含む（"Float DAW_0.1.0_x64-setup.exe"）。
+          uploaded=0
+          while IFS= read -r file; do
+            gh release upload "$TAG" --clobber "$file"
+            uploaded=$((uploaded + 1))
+          done < <(find . -type f \( -name '*.exe' -o -name '*.msi' \))
+          if [ "$uploaded" -eq 0 ]; then
+            echo "no installer produced" >&2
+            exit 1
+          fi
