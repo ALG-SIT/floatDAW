@@ -751,12 +751,12 @@ export const de: Record<MessageKey, string> = {
   "factory.beat.desc": "Ein Bass- und Lead-Instrument bereit für MIDI.",
   "factory.mixing.name": "Abmischung",
   "factory.mixing.desc": "Vier Audiospuren mit integriertem EQ.",
-  "factory.pulse.name": "Neon Night",
-  "factory.pulse.desc": "Ein 24-taktiges Arrangement mit Synth-Drums, Bass, Akkorden und Lead.",
-  "factory.keys.name": "Abend-Keys",
-  "factory.keys.desc": "Eine achttaktige melodische Synth-Skizze.",
-  "factory.layers.name": "Drei Ebenen",
-  "factory.layers.desc": "Bass, Harmonie und Melodie mit integrierten Effekten.",
+  "factory.pulse.name": "Prism Afterglow",
+  "factory.pulse.desc": "Ein 32-taktiger Synthwave-Song mit acht Abschnitten, gesampelten Plucks und wechselnder Harmonik.",
+  "factory.keys.name": "Paper Constellations",
+  "factory.keys.desc": "Ein 32-taktiger Downtempo-Song mit gesampelten Tasten, synkopierten Drums und lyrischem Lead.",
+  "factory.layers.name": "Tidal Circuit",
+  "factory.layers.desc": "Ein 32-taktiger Broken-Beat-Song mit gesampelten Mallets, wechselnden Akkorden und vollem Effektmix.",
 
   // Template actions and UI
   "template.saveTitle": "Projekt als Vorlage speichern",

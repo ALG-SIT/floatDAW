@@ -785,12 +785,12 @@ export const ja: Record<MessageKey, string> = {
   "factory.beat.desc": "MIDI入力に対応したベースとリード音源。",
   "factory.mixing.name": "ミキシング",
   "factory.mixing.desc": "内蔵EQを備えた4つのオーディオトラック。",
-  "factory.pulse.name": "ネオン・ナイト",
-  "factory.pulse.desc": "シンセドラム、ベース、コード、リードで展開する24小節の楽曲。",
-  "factory.keys.name": "イブニングキーズ",
-  "factory.keys.desc": "8小節のメロディックなシンセスケッチ。",
-  "factory.layers.name": "3レイヤー",
-  "factory.layers.desc": "内蔵エフェクト付きのベース・ハーモニー・メロディ。",
+  "factory.pulse.name": "プリズム・アフターグロウ",
+  "factory.pulse.desc": "8つのセクション、サンプルプラック、変化するハーモニーで展開する32小節のシンセウェーブ。",
+  "factory.keys.name": "ペーパー・コンステレーションズ",
+  "factory.keys.desc": "サンプル鍵盤、シンコペーションするドラム、歌うようなリードを持つ32小節のダウンテンポ。",
+  "factory.layers.name": "タイダル・サーキット",
+  "factory.layers.desc": "サンプルマレット、移り変わるコード、作り込んだエフェクトミックスによる32小節のブロークンビート。",
 
   // Template actions and UI
   "template.saveTitle": "プロジェクトをテンプレートとして保存",

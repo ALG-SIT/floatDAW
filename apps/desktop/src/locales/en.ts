@@ -916,12 +916,12 @@ export const en = {
   "factory.beat.desc": "A bass and lead instrument ready for MIDI.",
   "factory.mixing.name": "Mixing",
   "factory.mixing.desc": "Four audio tracks with built-in EQ.",
-  "factory.pulse.name": "Neon night",
-  "factory.pulse.desc": "A 24-bar arrangement with synth drums, bass, chords and lead.",
-  "factory.keys.name": "Evening keys",
-  "factory.keys.desc": "An eight-bar melodic synth sketch.",
-  "factory.layers.name": "Three layers",
-  "factory.layers.desc": "Bass, harmony and melody with built-in effects.",
+  "factory.pulse.name": "Prism Afterglow",
+  "factory.pulse.desc": "A 32-bar synthwave song with eight sections, sampled plucks and evolving harmony.",
+  "factory.keys.name": "Paper Constellations",
+  "factory.keys.desc": "A 32-bar downtempo song with sampled keys, syncopated drums and a lyrical lead.",
+  "factory.layers.name": "Tidal Circuit",
+  "factory.layers.desc": "A 32-bar broken-beat song with sampled mallets, shifting chords and a full effects mix.",
 
   // Template actions and UI
   "template.saveTitle": "Save Project as Template",

@@ -751,12 +751,12 @@ export const ko: Record<MessageKey, string> = {
   "factory.beat.desc": "MIDI 준비가 된 베이스 및 리드 악기.",
   "factory.mixing.name": "믹싱",
   "factory.mixing.desc": "내장 EQ가 포함된 4개의 오디오 트랙.",
-  "factory.pulse.name": "네온 나이트",
-  "factory.pulse.desc": "신스 드럼, 베이스, 코드, 리드가 전개되는 24마디 편곡.",
-  "factory.keys.name": "이브닝 키즈",
-  "factory.keys.desc": "8마디의 멜로디 신스 스케치.",
-  "factory.layers.name": "세 개의 레이어",
-  "factory.layers.desc": "내장 이펙트가 적용된 베이스, 화음 및 멜로디.",
+  "factory.pulse.name": "프리즘 애프터글로우",
+  "factory.pulse.desc": "8개 섹션, 샘플 플럭, 변화하는 하모니로 전개되는 32마디 신스웨이브 곡.",
+  "factory.keys.name": "페이퍼 컨스텔레이션즈",
+  "factory.keys.desc": "샘플 건반, 싱코페이션 드럼, 서정적인 리드가 어우러진 32마디 다운템포 곡.",
+  "factory.layers.name": "타이달 서킷",
+  "factory.layers.desc": "샘플 말렛, 변화하는 코드, 완성된 이펙트 믹스를 갖춘 32마디 브로큰 비트 곡.",
 
   // Template actions and UI
   "template.saveTitle": "프로젝트를 템플릿으로 저장",
