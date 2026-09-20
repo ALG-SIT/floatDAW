@@ -410,10 +410,26 @@ fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, Strin
     })
 }
 
+/// Builds a CoreML-backed session.
+///
+/// `ModelFormat::MLProgram` is chosen over ORT's default `NeuralNetwork`. The
+/// legacy NeuralNetwork path runs Apple's deprecated `MLNeuralNetworkCompiler`,
+/// which SIGBUSes inside `Espresso::inner_product_kernel_cpu::get_biases()` on
+/// macOS 27.2 while compiling the MatMul+Add fusion that every model here uses.
+/// A native crash is not something `build_session_with_fallback` can catch —
+/// it kills the worker process, so the CPU fallback below never runs and the
+/// supervisor degrades ML permanently instead. MLProgram compiles the same
+/// graph without entering that compiler.
+///
+/// MLProgram needs macOS 13 or newer. On older systems the session fails to
+/// build and the caller falls back to CPU, which is the pre-existing behaviour.
 fn build_coreml_session(model_path: &Path) -> Result<Session, String> {
     Session::builder()
         .map_err(|error| error.to_string())?
-        .with_execution_providers([ep::CoreML::default().build().error_on_failure()])
+        .with_execution_providers([ep::CoreML::default()
+            .with_model_format(ep::coreml::ModelFormat::MLProgram)
+            .build()
+            .error_on_failure()])
         .map_err(|error| error.to_string())?
         .commit_from_file(model_path)
         .map_err(|error| error.to_string())
