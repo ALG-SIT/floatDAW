@@ -234,6 +234,7 @@ pub const METHODS: &[&str] = &[
     "trigger_instrument_note",
     "load_instrument_sample",
     "load_factory_drum_kit",
+    "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
     "set_plugin_editor_parameters",
@@ -363,6 +364,7 @@ fn method_params() -> Value {
         "trigger_instrument_note":["instance_id","note","velocity"],
         "load_instrument_sample":["instance_id","slot","path"],
         "load_factory_drum_kit":["instance_id"],
+        "load_factory_instrument":["instance_id","instrument_id"],
         "clear_instrument_sample":["instance_id","slot"],
         "set_plugin_editor_parameters":["instance_id","parameters","base_revision"],
         "set_plugin_editor_parameter":["instance_id","param_id","value","base_revision"],
@@ -426,7 +428,6 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(facade.load_instrument_media(
                 param(params, "instance_id")?,
                 &[(slot, std::path::PathBuf::from(path))],
-                &crate::factory_kit::neutral_pad_parameters(slot),
                 "Load sample",
             )?)
         }
@@ -435,22 +436,29 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             ok(facade.clear_instrument_media(
                 param(params, "instance_id")?,
                 slot,
-                &crate::factory_kit::synthetic_pad_parameters(slot),
                 "Clear sample",
             )?)
         }
         "load_factory_drum_kit" => {
             let staged = crate::factory_kit::stage_drum_kit().map_err(RpcError::from)?;
-            let parameters: Vec<(String, f64)> = staged
-                .assignments()
-                .iter()
-                .flat_map(|(slot, _)| crate::factory_kit::neutral_pad_parameters(*slot))
-                .collect();
             let result = facade.load_instrument_media(
                 param(params, "instance_id")?,
                 staged.assignments(),
-                &parameters,
                 "Load factory kit",
+            );
+            drop(staged);
+            ok(result?)
+        }
+        "load_factory_instrument" => {
+            let id: String = param(params, "instrument_id")?;
+            let staged = crate::factory_instruments::stage_factory_instrument(&id)
+                .map_err(RpcError::from)?;
+            let result = facade.load_instrument_zones(
+                param(params, "instance_id")?,
+                staged.assignments(),
+                staged.parameters(),
+                staged.clear_slots(),
+                staged.label(),
             );
             drop(staged);
             ok(result?)

@@ -548,6 +548,146 @@
   outline-offset: 2px;
 }
 
+/* ---------------------------------------------------------------------------
+ * Sampler: a key map instead of a list of ranges. Which zone answers a key is
+ * a rule the ear cannot check, so the keyboard is coloured by the zone that
+ * would sound it and the selected zone's range sits on a bar above it.
+ */
+
+.sampler-range { display: block; }
+
+.sampler-range-bar {
+  stroke-width: 6;
+  stroke-linecap: round;
+  opacity: 0.85;
+}
+
+.sampler-range-other {
+  stroke-width: 3;
+  stroke-linecap: round;
+  opacity: 0.4;
+}
+
+.sampler-keys { display: block; }
+
+.sampler-key.white .sampler-key-face { fill: #f6f2ec; stroke: #2a2d31; stroke-width: 0.6; }
+.sampler-key.black .sampler-key-face { fill: #23262a; stroke: #14171a; stroke-width: 0.6; }
+.sampler-key-zone { pointer-events: none; }
+.sampler-key-root { pointer-events: none; stroke: #fff; stroke-width: 1; }
+.sampler-key-hit { fill: transparent; cursor: pointer; }
+.sampler-key-hit:hover { fill: rgb(255 255 255 / 18%); }
+.sampler-key-hit:active { fill: rgb(255 255 255 / 34%); }
+
+.sampler-empty {
+  margin: 0;
+  padding: 8px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--device-handle, #fff4ec);
+  background: rgb(0 0 0 / 35%);
+}
+
+/* A zone chip carries its own colour so the chip, the bar and the keys agree. */
+.device-pad.sampler-zone {
+  border-left: 4px solid var(--zone-color, var(--line, #d5d0c8));
+  text-align: left;
+}
+
+.device-pad.sampler-zone.active {
+  background: linear-gradient(to bottom, var(--zone-color, #8f513d), color-mix(in srgb, var(--zone-color, #8f513d) 72%, #000));
+  border-color: var(--zone-color, #8f513d);
+  color: #fff;
+}
+
+/*
+ * Starter instruments. A sampler with nothing loaded makes no sound at all, so
+ * when it is empty this row is the loudest thing on the panel; once something
+ * is loaded it settles back into being one more control.
+ */
+.sampler-factory {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: var(--surface-1, #fbfaf8);
+  border: 1px solid var(--line, #d5d0c8);
+}
+
+.sampler-factory.inviting {
+  border-color: var(--accent, #8f513d);
+  background: color-mix(in srgb, var(--accent, #8f513d) 8%, var(--surface-1, #fbfaf8));
+}
+
+.sampler-factory button {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #d5d0c8);
+  background: var(--surface-0, #fff);
+  color: var(--text-primary, #292c30);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sampler-factory button:hover:not(:disabled) { border-color: var(--accent, #8f513d); }
+.sampler-factory button:disabled { opacity: 0.45; cursor: default; }
+
+.sampler-factory button:focus-visible {
+  outline: 2px solid var(--info, #365f8b);
+  outline-offset: 2px;
+}
+
+.sampler-factory-hint {
+  flex: 1 1 100%;
+  font-size: 10.5px;
+  color: var(--text-secondary, #62666b);
+}
+
+/* ---------------------------------------------------------------------------
+ * Sampler in the chain strip: what is loaded, and a way to hear it.
+ */
+
+.sampler-rack { display: grid; gap: 6px; }
+
+.sampler-rack-zones {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.sampler-rack-zone {
+  display: grid;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line, #d5d0c8);
+  border-left: 3px solid var(--zone-color, var(--line, #d5d0c8));
+  background: var(--surface-0, #fff);
+  color: var(--text-primary, #292c30);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sampler-rack-zone:disabled { opacity: 0.45; cursor: default; }
+.sampler-rack-zone.loaded:hover { border-color: var(--zone-color, #8f513d); }
+
+.sampler-rack-zone-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.sampler-rack-zone-note {
+  font-size: 9.5px;
+  color: var(--text-secondary, #62666b);
+  font-variant-numeric: tabular-nums;
+}
+
+.sampler-rack-hint { font-size: 10.5px; color: var(--text-secondary, #62666b); }
+
 /* Narrow windows: stack meters and displays instead of shrinking them to nothing. */
 @media (max-width: 620px) {
   .device-stage { flex-wrap: wrap; justify-content: center; }

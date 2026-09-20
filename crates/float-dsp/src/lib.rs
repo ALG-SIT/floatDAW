@@ -8,10 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod drum_synth;
+mod sampler;
 
 pub use drum_synth::{
     DRUM_DECAY_FULL_MS, DRUM_PAD_COUNT, DRUM_PARAMETERS, DrumSynth, PadSample, drum_pad_note,
     drum_pad_parameter_prefix, drum_parameter_default,
+};
+pub use sampler::{
+    SAMPLER_DEFAULT_ROOT_NOTE, SAMPLER_PARAMETERS, SAMPLER_VOICE_COUNT, SAMPLER_ZONE_COUNT,
+    SAMPLER_ZONE_IDS, Sampler, sampler_parameter_default, sampler_zone_parameter_prefix,
 };
 
 /// WSOLA analysis settings used by graph construction and offline rendering.

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   DELAY_DIVISIONS,
+  isBlackKey,
+  noteName,
+  samplerZoneForNote,
+  type SamplerZoneMapping,
   EQ_LOW_SPLIT_HZ,
   compressorOutputDb,
   compressorReductionDb,
@@ -107,5 +111,34 @@ describe("deviceMath", () => {
     expect(formatDb(3)).toBe("+3.0 dB");
     expect(formatDb(-0.01)).toBe("0.0 dB");
     expect(formatRatio(4)).toBe("4.0:1");
+  });
+  it("spells MIDI notes the way the piano roll does", () => {
+    expect(noteName(60)).toBe("C4");
+    expect(noteName(21)).toBe("A0");
+    expect(noteName(108)).toBe("C8");
+    expect(noteName(61)).toBe("C#4");
+    expect(isBlackKey(61)).toBe(true);
+    expect(isBlackKey(60)).toBe(false);
+  });
+
+  it("gives a note to the zone with the nearest root, breaking ties downwards", () => {
+    const zone = (rootNote: number, extra: Partial<SamplerZoneMapping> = {}): SamplerZoneMapping => ({
+      hasSample: true,
+      rootNote,
+      lowNote: 0,
+      highNote: 127,
+      ...extra,
+    });
+    const zones = [zone(48), zone(72)];
+    expect(samplerZoneForNote(zones, 50)).toBe(0);
+    expect(samplerZoneForNote(zones, 70)).toBe(1);
+    // Exactly between the two roots: the lower zone wins, every time.
+    expect(samplerZoneForNote(zones, 60)).toBe(0);
+
+    // A key range shuts a zone out even when its root is nearest.
+    expect(samplerZoneForNote([zone(48, { highNote: 55 }), zone(72)], 60)).toBe(1);
+    // An empty zone answers nothing: the sampler has no voice of its own.
+    expect(samplerZoneForNote([{ ...zone(60), hasSample: false }], 60)).toBeNull();
+    expect(samplerZoneForNote([], 60)).toBeNull();
   });
 });

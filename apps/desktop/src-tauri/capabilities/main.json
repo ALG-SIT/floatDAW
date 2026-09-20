@@ -93,6 +93,7 @@
     "allow-trigger-instrument-note",
     "allow-load-instrument-sample",
     "allow-load-factory-drum-kit",
+    "allow-load-factory-instrument",
     "allow-clear-instrument-sample",
     "allow-set-plugin-editor-parameter",
     "allow-set-plugin-editor-parameters",

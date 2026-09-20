@@ -74,8 +74,28 @@ impl PadSample {
         self.frames.len() / usize::from(self.channels)
     }
 
+    /// Returns the rate the sample was recorded at, which a player folds into
+    /// its own playback step rather than resampling the buffer.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Reads one interpolated stereo frame at a fractional position.
-    fn read(&self, position: f64) -> (f64, f64) {
+    pub(crate) fn read(&self, position: f64) -> (f64, f64) {
+        self.read_at(position, false)
+    }
+
+    /// Reads as [`Self::read`], but interpolating the last frame towards the
+    /// first rather than towards itself.
+    ///
+    /// A looping voice wraps to the start of the buffer, so that is where its
+    /// final frame's neighbour is; clamping instead leaves a step at the seam
+    /// which is heard as a click once per loop.
+    pub(crate) fn read_looped(&self, position: f64) -> (f64, f64) {
+        self.read_at(position, true)
+    }
+
+    fn read_at(&self, position: f64, wrap: bool) -> (f64, f64) {
         let channels = usize::from(self.channels);
         let count = self.frame_count();
         let base = position.floor();
@@ -83,7 +103,11 @@ impl PadSample {
         if index >= count {
             return (0.0, 0.0);
         }
-        let next = (index + 1).min(count - 1);
+        let next = if wrap {
+            (index + 1) % count
+        } else {
+            (index + 1).min(count - 1)
+        };
         let fraction = position - base;
         let read = |channel: usize| {
             let first = f64::from(self.frames[index * channels + channel]);

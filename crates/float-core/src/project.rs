@@ -865,6 +865,7 @@ pub fn builtin_effect_parameters(
         "float.comp" => Some(float_dsp::COMPRESSOR_PARAMETERS),
         "float.synth" => Some(float_dsp::SYNTH_PARAMETERS),
         "float.drums" => Some(float_dsp::DRUM_PARAMETERS),
+        "float.sampler" => Some(float_dsp::SAMPLER_PARAMETERS),
         "float.delay" => Some(float_dsp::DELAY_PARAMETERS),
         "float.reverb" => Some(float_dsp::REVERB_PARAMETERS),
         "float.limiter" => Some(float_dsp::LIMITER_PARAMETERS),
@@ -877,7 +878,7 @@ pub fn builtin_effect_parameters(
 
 /// Returns whether the provider-defined plug-in identifier is a built-in instrument.
 pub fn is_builtin_instrument(plugin_id: &str) -> bool {
-    matches!(plugin_id, "float.synth" | "float.drums")
+    matches!(plugin_id, "float.synth" | "float.drums" | "float.sampler")
 }
 
 impl PluginId {

@@ -91,11 +91,32 @@ pub(crate) fn stage_drum_kit() -> std::io::Result<StagedFactoryKit> {
     })
 }
 
+/// Returns the parameter values a newly loaded sample wants, for this plug-in.
+///
+/// Only the drum kit needs any: a pad's decay and tone describe its synthetic
+/// voice, so a loaded sample has to open them. A sampler zone's controls mean
+/// the same thing whether or not the zone holds a sample, so loading one
+/// changes nothing but the assignment.
+pub(crate) fn sample_loaded_parameters(plugin_id: &str, slot: u32) -> Vec<(String, f64)> {
+    match plugin_id {
+        "float.drums" => neutral_pad_parameters(slot),
+        _ => Vec::new(),
+    }
+}
+
+/// Returns the parameter values an emptied slot wants, for this plug-in.
+pub(crate) fn sample_cleared_parameters(plugin_id: &str, slot: u32) -> Vec<(String, f64)> {
+    match plugin_id {
+        "float.drums" => synthetic_pad_parameters(slot),
+        _ => Vec::new(),
+    }
+}
+
 /// Returns the parameter values that make a pad play its sample unaltered.
 ///
 /// A loaded sample should sound like the file: the envelope is opened fully and
 /// the tilt is centred, so the pad adds nothing of its own until the user asks.
-pub(crate) fn neutral_pad_parameters(slot: u32) -> Vec<(String, f64)> {
+fn neutral_pad_parameters(slot: u32) -> Vec<(String, f64)> {
     let Some(prefix) = float_dsp::drum_pad_parameter_prefix(slot as usize) else {
         return Vec::new();
     };
@@ -110,7 +131,7 @@ pub(crate) fn neutral_pad_parameters(slot: u32) -> Vec<(String, f64)> {
 ///
 /// Clearing a sample has to put the pad back where it started, not leave it on
 /// the neutral settings a loaded sample wanted.
-pub(crate) fn synthetic_pad_parameters(slot: u32) -> Vec<(String, f64)> {
+fn synthetic_pad_parameters(slot: u32) -> Vec<(String, f64)> {
     let Some(prefix) = float_dsp::drum_pad_parameter_prefix(slot as usize) else {
         return Vec::new();
     };
@@ -153,7 +174,10 @@ mod tests {
                 .expect("bundled sample imports");
             assert!(media.buffer().frames() > 0, "{path:?} decoded to nothing");
             assert!(media.buffer().is_resident());
-            assert!(!neutral_pad_parameters(*slot).is_empty());
+            assert!(!sample_loaded_parameters("float.drums", *slot).is_empty());
+            // Every other instrument keeps its own controls when a sample arrives.
+            assert!(sample_loaded_parameters("float.sampler", *slot).is_empty());
+            assert!(sample_cleared_parameters("float.sampler", *slot).is_empty());
             // Clearing must restore the pad, so the synthetic defaults have to
             // cover every parameter the neutral set changed.
             assert_eq!(

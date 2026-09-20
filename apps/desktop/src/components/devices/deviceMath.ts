@@ -252,3 +252,51 @@ export function synthFilterDb(frequencyHz: number, cutoffHz: number, resonance: 
 export const ENVELOPE_TIME_CURVE = 0.35;
 export const envelopeWidth = (ms: number, maxMs: number) => (clamp(ms, 0, maxMs) / maxMs) ** ENVELOPE_TIME_CURVE;
 export const envelopeMs = (width: number, maxMs: number) => clamp(width, 0, 1) ** (1 / ENVELOPE_TIME_CURVE) * maxMs;
+
+// ---------------------------------------------------------------------------
+// Sampler (float-dsp `Sampler`)
+
+const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
+/**
+ * MIDI note number as a note name, where 60 is C4.
+ *
+ * The piano roll spells notes the same way; this copy keeps the device editors
+ * from depending on the arrangement view.
+ */
+export function noteName(note: number): string {
+  const key = clamp(Math.round(note), 0, 127);
+  return `${NOTE_NAMES[key % 12]}${Math.floor(key / 12) - 1}`;
+}
+
+/** Whether a MIDI note is drawn as a black key. */
+export const isBlackKey = (note: number) => [1, 3, 6, 8, 10].includes(((note % 12) + 12) % 12);
+
+/** One sampler zone as the key map sees it. */
+export interface SamplerZoneMapping {
+  /** A zone with no sample answers nothing: the sampler has no voice of its own. */
+  hasSample: boolean;
+  rootNote: number;
+  lowNote: number;
+  highNote: number;
+}
+
+/**
+ * Index of the zone that sounds `note`, or null when no zone covers it.
+ *
+ * Mirrors `Sampler::zone_for_note`: among the zones whose key range contains
+ * the note, the nearest root wins, and a tie goes to the lower zone.
+ */
+export function samplerZoneForNote(zones: readonly SamplerZoneMapping[], note: number): number | null {
+  let best: number | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  zones.forEach((zone, index) => {
+    if (!zone.hasSample || note < zone.lowNote || note > zone.highNote) return;
+    const distance = Math.abs(zone.rootNote - note);
+    if (distance < bestDistance) {
+      best = index;
+      bestDistance = distance;
+    }
+  });
+  return best;
+}

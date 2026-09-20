@@ -1763,12 +1763,7 @@ pub async fn load_instrument_sample(
     let assignments = [(slot, std::path::PathBuf::from(path))];
     state
         .facade
-        .load_instrument_media(
-            instance_id,
-            &assignments,
-            &crate::factory_kit::neutral_pad_parameters(slot),
-            "Load sample",
-        )
+        .load_instrument_media(instance_id, &assignments, "Load sample")
         .map_err(error_string)
 }
 
@@ -1783,12 +1778,7 @@ pub async fn clear_instrument_sample(
     crate::plugin_editors::authorize(window.label(), instance_id)?;
     state
         .facade
-        .clear_instrument_media(
-            instance_id,
-            slot,
-            &crate::factory_kit::synthetic_pad_parameters(slot),
-            "Clear sample",
-        )
+        .clear_instrument_media(instance_id, slot, "Clear sample")
         .map_err(error_string)
 }
 
@@ -1801,19 +1791,40 @@ pub async fn load_factory_drum_kit(
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
     let staged = crate::factory_kit::stage_drum_kit().map_err(error_string)?;
-    let parameters: Vec<(String, f64)> = staged
-        .assignments()
-        .iter()
-        .flat_map(|(slot, _)| crate::factory_kit::neutral_pad_parameters(*slot))
-        .collect();
-    let result = state.facade.load_instrument_media(
-        instance_id,
-        staged.assignments(),
-        &parameters,
-        "Load factory kit",
-    );
+    let result =
+        state
+            .facade
+            .load_instrument_media(instance_id, staged.assignments(), "Load factory kit");
     // The importer has copied every file by now; dropping the staging directory
     // after the call keeps the sources alive for exactly as long as it needs them.
+    drop(staged);
+    result.map_err(error_string)
+}
+
+/// Loads one bundled CC0 starter instrument into a built-in sampler.
+///
+/// The whole instrument arrives in one batch: the sample, the zone it plays in,
+/// the zones it empties and the controls it sets. One undo puts back whatever
+/// the sampler held before.
+#[tauri::command]
+pub async fn load_factory_instrument(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: float_core::InstanceId,
+    instrument_id: String,
+) -> Result<CommitView, String> {
+    crate::plugin_editors::authorize(window.label(), instance_id)?;
+    let staged = crate::factory_instruments::stage_factory_instrument(&instrument_id)
+        .map_err(error_string)?;
+    let result = state.facade.load_instrument_zones(
+        instance_id,
+        staged.assignments(),
+        staged.parameters(),
+        staged.clear_slots(),
+        staged.label(),
+    );
+    // The importer has copied the file by now; dropping the staging directory
+    // after the call keeps the source alive for exactly as long as it needs it.
     drop(staged);
     result.map_err(error_string)
 }

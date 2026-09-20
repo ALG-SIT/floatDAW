@@ -1543,17 +1543,53 @@ impl DesktopFacade {
         &self,
         instance: float_core::InstanceId,
         assignments: &[(u32, PathBuf)],
+        label: &str,
+    ) -> Result<CommitView, DesktopError> {
+        self.load_instrument_zones(instance, assignments, &[], &[], label)
+    }
+
+    /// Imports samples, assigns them to slots, empties the slots in
+    /// `clear_slots` and applies `parameters`, all in one transaction.
+    ///
+    /// This is the general form: an instrument whose slots mean something to it
+    /// (a sampler loading a whole starter instrument) says which zones it does
+    /// not use and what its controls should be, so the whole change is one
+    /// undo step rather than a load followed by edits the user has to guess at.
+    pub fn load_instrument_zones(
+        &self,
+        instance: float_core::InstanceId,
+        assignments: &[(u32, PathBuf)],
         parameters: &[(String, f64)],
+        clear_slots: &[u32],
         label: &str,
     ) -> Result<CommitView, DesktopError> {
         if assignments.is_empty() {
             return Err(DesktopError::NoSamplesToLoad);
         }
         let snapshot = self.service.snapshot()?;
+        let plugin_id = instance_plugin_id(&snapshot, instance);
+        let mut parameters: Vec<(String, f64)> = assignments
+            .iter()
+            .flat_map(|(slot, _)| crate::factory_kit::sample_loaded_parameters(&plugin_id, *slot))
+            .chain(parameters.iter().cloned())
+            .collect();
+        // Deduplicate on the parameter id, keeping the caller's value: the
+        // instrument knows better than the generic rule what its slot means.
+        let mut seen = std::collections::HashSet::new();
+        parameters.reverse();
+        parameters.retain(|(id, _)| seen.insert(id.clone()));
+        parameters.reverse();
         let importer =
             MediaImportService::new(&self.project_dir, snapshot.project().meta().sample_rate());
         let mut imported = Vec::with_capacity(assignments.len());
         let mut commands = Vec::new();
+        for slot in clear_slots {
+            commands.push(Command::SetPluginMedia(float_core::SetPluginMedia {
+                instance,
+                slot: *slot,
+                media: None,
+            }));
+        }
         for (slot, path) in assignments {
             let media_id = MediaId::from_uuid(Uuid::new_v4());
             let media = importer.import_wav(path, media_id)?;
@@ -1567,7 +1603,7 @@ impl DesktopFacade {
             }));
             imported.push(media);
         }
-        for (param_id, value) in parameters {
+        for (param_id, value) in &parameters {
             commands.push(Command::SetEffectParam(float_core::SetEffectParam {
                 instance,
                 param_id: param_id.clone(),
@@ -1589,15 +1625,19 @@ impl DesktopFacade {
         &self,
         instance: float_core::InstanceId,
         slot: u32,
-        parameters: &[(String, f64)],
         label: &str,
     ) -> Result<CommitView, DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let parameters = crate::factory_kit::sample_cleared_parameters(
+            &instance_plugin_id(&snapshot, instance),
+            slot,
+        );
         let mut commands = vec![Command::SetPluginMedia(float_core::SetPluginMedia {
             instance,
             slot,
             media: None,
         })];
-        for (param_id, value) in parameters {
+        for (param_id, value) in &parameters {
             commands.push(Command::SetEffectParam(float_core::SetEffectParam {
                 instance,
                 param_id: param_id.clone(),
@@ -2743,6 +2783,25 @@ pub struct PluginEditorMediaSlot {
     pub media_id: float_core::MediaId,
     /// File name for display, without directories.
     pub name: String,
+}
+
+/// Returns the provider-defined plug-in id of one instance, or an empty string
+/// when the project holds no such instance.
+///
+/// Used to pick the parameter set a media assignment carries: what a slot means
+/// is the instrument's business, not the loader's.
+fn instance_plugin_id(
+    snapshot: &float_engine::EngineSnapshot,
+    instance: float_core::InstanceId,
+) -> String {
+    snapshot
+        .project()
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .find(|effect| effect.id() == instance)
+        .map(|effect| effect.plugin_id().id.clone())
+        .unwrap_or_default()
 }
 
 /// Names a pool asset for display: the original file name when the project kept

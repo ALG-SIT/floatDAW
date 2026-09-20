@@ -5,6 +5,7 @@ import { COMPRESSOR_PARAMS, CompressorDevice, GATE_PARAMS, GateDevice, LIMITER_P
 import { CHORUS_PARAMS, ChorusDevice, SATURATOR_PARAMS, SaturatorDevice } from "./ToneDevices";
 import { DELAY_PARAMS, DelayDevice, REVERB_PARAMS, ReverbDevice } from "./SpaceDevices";
 import { DRUM_PARAMS, DrumDevice } from "./DrumDevice";
+import { SAMPLER_PARAMS, SamplerDevice } from "./SamplerDevice";
 import { SynthEditorDevice } from "./SynthEditorDevice";
 import { useDeviceController, type ParamValues, type DeviceController } from "./useDeviceController";
 import { useEditorMeters, type DeviceMeters } from "./useEditorMeters";
@@ -45,6 +46,7 @@ const DEVICES: Record<string, DeviceEntry> = {
   // The synth editor supplies documented defaults for anything not reported.
   "float.synth": { required: [], component: SynthEditorDevice },
   "float.drums": { required: DRUM_PARAMS, component: DrumDevice },
+  "float.sampler": { required: SAMPLER_PARAMS, component: SamplerDevice },
 };
 
 /**

@@ -6,6 +6,7 @@ import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import DrumRackDevice from "./components/DrumRackDevice";
+import SamplerRackDevice from "./components/SamplerRackDevice";
 import { startAsyncPoll } from "./asyncPoll";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
@@ -494,10 +495,18 @@ export const BUILTIN_EFFECT_CATALOG = [
 export const BUILTIN_INSTRUMENT_CATALOG = [
   { id: "float.synth", key: "synth" },
   { id: "float.drums", key: "drums" },
+  { id: "float.sampler", key: "sampler" },
 ] as const;
 
+/** Title of one built-in instrument, keyed by its provider-defined id. */
+export const BUILTIN_INSTRUMENT_TITLES = {
+  "float.synth": "synth.title",
+  "float.drums": "drums.title",
+  "float.sampler": "sampler.title",
+} as const;
+
 export function isInstrumentEffect(effect: TrackDetail["effects"][number]): boolean {
-  return effect.plugin_id.id === "float.synth" || effect.plugin_id.id === "float.drums";
+  return effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES;
 }
 
 export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
@@ -3486,7 +3495,7 @@ export default function App() {
                 {selectedTrack.kind === "midi" && !selectedTrack.effects.some(isInstrumentEffect) && (
                   <div className="effect-add instrument-add">
                     <button onClick={() => setInstrumentBrowserOpen(open => !open)}>{t("device.addInstrument")}</button>
-                    {instrumentBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), 0, t)); setInstrumentBrowserOpen(false); }}><strong>{t(item.key === "synth" ? "synth.title" : "drums.title")}</strong></button>)}</div>}
+                    {instrumentBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), 0, t)); setInstrumentBrowserOpen(false); }}><strong>{t(BUILTIN_INSTRUMENT_TITLES[item.id])}</strong><small>{t(`instrument.${item.key}.description`)}</small></button>)}</div>}
                   </div>
                 )}
                 <div className="effect-add">
@@ -3507,10 +3516,8 @@ export default function App() {
                   return (
                     <article className="rack-device" key={effect.id}>
                       <strong>
-                        {effect.plugin_id.id === "float.synth"
-                          ? t("synth.title")
-                          : effect.plugin_id.id === "float.drums"
-                          ? t("drums.title")
+                        {effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES
+                          ? t(BUILTIN_INSTRUMENT_TITLES[effect.plugin_id.id as keyof typeof BUILTIN_INSTRUMENT_TITLES])
                           : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)
                             ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`)
                             : effect.plugin_id.id)}
@@ -3539,6 +3546,13 @@ export default function App() {
 
                       {effect.plugin_id.id === "float.drums" ? (
                         <DrumRackDevice
+                          instanceId={effect.id}
+                          params={effect.params}
+                          revision={ui.project?.revision ?? 0}
+                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
+                        />
+                      ) : effect.plugin_id.id === "float.sampler" ? (
+                        <SamplerRackDevice
                           instanceId={effect.id}
                           params={effect.params}
                           revision={ui.project?.revision ?? 0}

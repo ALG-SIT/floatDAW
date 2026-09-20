@@ -13,7 +13,8 @@ use float_dsp::{
     CHORUS_PARAMETERS, COMPRESSOR_PARAMETERS, Chorus, Compressor, DELAY_PARAMETERS,
     DRUM_PARAMETERS, DrumSynth, EQ_PARAMETERS, GATE_PARAMETERS, LIMITER_PARAMETERS, Limiter,
     NoiseGate, PadSample, ParameterMetadata, PolySynth, REVERB_PARAMETERS, Reverb,
-    SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Saturator, StereoDelay, StereoProcessor, ThreeBandEq,
+    SAMPLER_PARAMETERS, SATURATOR_PARAMETERS, SYNTH_PARAMETERS, Sampler, Saturator, StereoDelay,
+    StereoProcessor, ThreeBandEq,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -354,6 +355,8 @@ pub enum RtPluginProcessor {
     Synth(Box<PolySynth>),
     /// Float eight-pad synthetic drum kit.
     DrumSynth(Box<DrumSynth>),
+    /// Float eight-zone polyphonic sampler.
+    Sampler(Box<Sampler>),
     /// Float stereo feedback delay.
     StereoDelay(Box<StereoDelay>),
     /// Float Freeverb-style reverberator.
@@ -400,6 +403,10 @@ impl RtPluginProcessor {
             "float.drums" => Self::DrumSynth(Box::new(DrumSynth::with_samples(
                 sample_rate,
                 std::array::from_fn(|slot| media.get(slot).cloned().flatten()),
+            ))),
+            "float.sampler" => Self::Sampler(Box::new(Sampler::with_samples(
+                sample_rate,
+                std::array::from_fn(|zone| media.get(zone).cloned().flatten()),
             ))),
             "float.delay" => Self::StereoDelay(Box::new(StereoDelay::new(sample_rate))),
             "float.reverb" => Self::Reverb(Box::new(Reverb::new(sample_rate))),
@@ -503,6 +510,7 @@ impl RtPluginProcessor {
             Self::Compressor(processor) => processor.set_parameter(id, value),
             Self::Synth(processor) => processor.set_parameter(id, value),
             Self::DrumSynth(processor) => processor.set_parameter(id, value),
+            Self::Sampler(processor) => processor.set_parameter(id, value),
             Self::StereoDelay(processor) => processor.set_parameter(id, value),
             Self::Reverb(processor) => processor.set_parameter(id, value),
             Self::Limiter(processor) => processor.set_parameter(id, value),
@@ -522,6 +530,7 @@ impl RtPluginProcessor {
             Self::Compressor(_) => COMPRESSOR_PARAMETERS,
             Self::Synth(_) => SYNTH_PARAMETERS,
             Self::DrumSynth(_) => DRUM_PARAMETERS,
+            Self::Sampler(_) => SAMPLER_PARAMETERS,
             Self::StereoDelay(_) => DELAY_PARAMETERS,
             Self::Reverb(_) => REVERB_PARAMETERS,
             Self::Limiter(_) => LIMITER_PARAMETERS,
@@ -555,6 +564,7 @@ impl RtPluginProcessor {
             Self::Compressor(processor) => processor.process_frame(left, right),
             Self::Synth(processor) => processor.process_frame(left, right),
             Self::DrumSynth(processor) => processor.process_frame(left, right),
+            Self::Sampler(processor) => processor.process_frame(left, right),
             Self::StereoDelay(processor) => processor.process_frame(left, right),
             Self::Reverb(processor) => processor.process_frame(left, right),
             Self::Limiter(processor) => processor.process_frame(left, right),
@@ -567,7 +577,7 @@ impl RtPluginProcessor {
 
     /// Returns whether this processor accepts MIDI note events and generates audio.
     pub fn is_instrument(&self) -> bool {
-        matches!(self, Self::Synth(_) | Self::DrumSynth(_))
+        matches!(self, Self::Synth(_) | Self::DrumSynth(_) | Self::Sampler(_))
     }
 
     /// Starts one MIDI note when this processor is an instrument.
@@ -575,6 +585,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.note_on(note, velocity),
             Self::DrumSynth(processor) => processor.note_on(note, velocity),
+            Self::Sampler(processor) => processor.note_on(note, velocity),
             _ => {}
         }
     }
@@ -584,6 +595,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.note_off(note),
             Self::DrumSynth(processor) => processor.note_off(note),
+            Self::Sampler(processor) => processor.note_off(note),
             _ => {}
         }
     }
@@ -593,6 +605,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.pitch_bend(value),
             Self::DrumSynth(processor) => processor.pitch_bend(value),
+            Self::Sampler(processor) => processor.pitch_bend(value),
             _ => {}
         }
     }
@@ -602,6 +615,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.control_change(controller, value),
             Self::DrumSynth(processor) => processor.control_change(controller, value),
+            Self::Sampler(processor) => processor.control_change(controller, value),
             _ => {}
         }
     }
@@ -611,6 +625,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.channel_pressure(value),
             Self::DrumSynth(processor) => processor.channel_pressure(value),
+            Self::Sampler(processor) => processor.channel_pressure(value),
             _ => {}
         }
     }
@@ -620,6 +635,7 @@ impl RtPluginProcessor {
         match self {
             Self::Synth(processor) => processor.reset(),
             Self::DrumSynth(processor) => processor.reset(),
+            Self::Sampler(processor) => processor.reset(),
             _ => {}
         }
     }
@@ -895,6 +911,7 @@ impl PluginBackend for BuiltInBackend {
             "float.comp",
             "float.synth",
             "float.drums",
+            "float.sampler",
             "float.delay",
             "float.reverb",
             "float.limiter",
@@ -913,6 +930,7 @@ impl PluginBackend for BuiltInBackend {
                 "float.comp" => "Float Compressor",
                 "float.synth" => "Float Synth",
                 "float.drums" => "Float Drums",
+                "float.sampler" => "Float Sampler",
                 "float.delay" => "Float Stereo Delay",
                 "float.reverb" => "Float Reverb",
                 "float.limiter" => "Float Limiter",
@@ -922,7 +940,7 @@ impl PluginBackend for BuiltInBackend {
             }
             .to_owned(),
             stereo_audio_effect: true,
-            capability: if matches!(id, "float.synth" | "float.drums") {
+            capability: if matches!(id, "float.synth" | "float.drums" | "float.sampler") {
                 PluginCapability::Instrument
             } else {
                 PluginCapability::Effect
@@ -945,6 +963,7 @@ impl PluginBackend for BuiltInBackend {
             "float.comp" => Ok(Box::new(DspInstance::compressor(sample_rate))),
             "float.synth" => Ok(Box::new(DspInstance::synth(sample_rate))),
             "float.drums" => Ok(Box::new(DspInstance::drums(sample_rate))),
+            "float.sampler" => Ok(Box::new(DspInstance::sampler(sample_rate))),
             "float.delay" => Ok(Box::new(DspInstance::delay(sample_rate))),
             "float.reverb" => Ok(Box::new(DspInstance::reverb(sample_rate))),
             "float.limiter" => Ok(Box::new(DspInstance::limiter(sample_rate))),
@@ -961,6 +980,7 @@ enum DspCore {
     Compressor(Compressor),
     Synth(Box<PolySynth>),
     DrumSynth(Box<DrumSynth>),
+    Sampler(Box<Sampler>),
     Delay(Box<StereoDelay>),
     Reverb(Box<Reverb>),
     Limiter(Box<Limiter>),
@@ -1000,6 +1020,13 @@ impl DspInstance {
         Self {
             kind: "float.drums",
             core: DspCore::DrumSynth(Box::new(DrumSynth::new(sample_rate))),
+        }
+    }
+
+    fn sampler(sample_rate: u32) -> Self {
+        Self {
+            kind: "float.sampler",
+            core: DspCore::Sampler(Box::new(Sampler::new(sample_rate))),
         }
     }
 
@@ -1046,6 +1073,7 @@ impl DspInstance {
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_ref(),
             DspCore::DrumSynth(value) => value.as_ref(),
+            DspCore::Sampler(value) => value.as_ref(),
             DspCore::Delay(value) => value.as_ref(),
             DspCore::Reverb(value) => value.as_ref(),
             DspCore::Limiter(value) => value.as_ref(),
@@ -1061,6 +1089,7 @@ impl DspInstance {
             DspCore::Compressor(value) => value,
             DspCore::Synth(value) => value.as_mut(),
             DspCore::DrumSynth(value) => value.as_mut(),
+            DspCore::Sampler(value) => value.as_mut(),
             DspCore::Delay(value) => value.as_mut(),
             DspCore::Reverb(value) => value.as_mut(),
             DspCore::Limiter(value) => value.as_mut(),
@@ -1084,6 +1113,7 @@ impl PluginInstance for DspInstance {
             DspCore::Compressor(_) => COMPRESSOR_PARAMETERS,
             DspCore::Synth(_) => SYNTH_PARAMETERS,
             DspCore::DrumSynth(_) => DRUM_PARAMETERS,
+            DspCore::Sampler(_) => SAMPLER_PARAMETERS,
             DspCore::Delay(_) => DELAY_PARAMETERS,
             DspCore::Reverb(_) => REVERB_PARAMETERS,
             DspCore::Limiter(_) => LIMITER_PARAMETERS,
@@ -2244,6 +2274,62 @@ mod tests {
             audible |= left != 0.0 || right != 0.0;
         }
         assert!(audible);
+    }
+
+    #[test]
+    fn builtin_sampler_is_an_instrument_that_plays_the_media_it_is_given() {
+        let backend = BuiltInBackend;
+        let descriptor = backend
+            .scan(&[])
+            .into_iter()
+            .find(|plugin| plugin.plugin_id.id == "float.sampler")
+            .expect("the sampler is discoverable");
+        assert_eq!(descriptor.capability, PluginCapability::Instrument);
+
+        let id = PluginId {
+            backend: BackendKind::BuiltIn,
+            id: "float.sampler".to_owned(),
+        };
+        let mut instance = backend.instantiate(&id, 48_000).unwrap();
+        assert_eq!(instance.parameters(), SAMPLER_PARAMETERS);
+        instance.set_parameter("zone1_root_note", 48.0).unwrap();
+        let state = instance.save_state().unwrap();
+        instance.set_parameter("zone1_root_note", 60.0).unwrap();
+        instance.load_state(&state).unwrap();
+        assert_eq!(instance.parameter("zone1_root_note"), Some(48.0));
+
+        // ADR-0090: media reaches the processor from the project model, never
+        // from the state blob, so it travels beside the parameters.
+        let sample = PadSample::new(std::sync::Arc::from(vec![0.4_f32; 4_800]), 2, 48_000).unwrap();
+        let media = [Some(sample)];
+        let processor = RtPluginProcessor::builtin_from_state_with_media(
+            "float.sampler",
+            48_000,
+            &state,
+            0,
+            &media,
+        )
+        .unwrap();
+        assert!(processor.is_instrument());
+        processor.note_on(48, 120);
+        let mut audible = false;
+        for _ in 0..512 {
+            let (mut left, mut right) = (0.0, 0.0);
+            processor.process_frame(&mut left, &mut right);
+            audible |= left != 0.0 || right != 0.0;
+        }
+        assert!(audible, "a loaded zone must sound");
+
+        // With no media the same processor has nothing to play, and says so by
+        // staying silent rather than by failing to build.
+        let empty =
+            RtPluginProcessor::builtin("float.sampler", 48_000, &BTreeMap::new(), 0).unwrap();
+        empty.note_on(60, 127);
+        for _ in 0..512 {
+            let (mut left, mut right) = (0.0, 0.0);
+            empty.process_frame(&mut left, &mut right);
+            assert_eq!((left, right), (0.0, 0.0));
+        }
     }
 
     #[test]

@@ -431,6 +431,11 @@ description = "Allow load_factory_drum_kit within its validated instance scope."
 commands.allow = ["load_factory_drum_kit"]
 
 [[permission]]
+identifier = "allow-load-factory-instrument"
+description = "Allow load_factory_instrument within its validated instance scope."
+commands.allow = ["load_factory_instrument"]
+
+[[permission]]
 identifier = "allow-clear-instrument-sample"
 description = "Allow clear_instrument_sample within its validated instance scope."
 commands.allow = ["clear_instrument_sample"]

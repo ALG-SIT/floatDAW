@@ -41,6 +41,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "trigger_instrument_note",
     "load_instrument_sample",
     "load_factory_drum_kit",
+    "load_factory_instrument",
     "clear_instrument_sample",
     "set_plugin_editor_parameter",
     "set_plugin_editor_parameters",
@@ -202,11 +203,13 @@ fn detached_editor_has_no_project_mutation_or_filesystem_capability() {
         "allow-preview-plugin-editor-parameter",
         "allow-set-plugin-editor-parameter",
         "allow-set-plugin-editor-parameters",
-        // Auditioning a pad writes nothing, and the factory kit names no path:
-        // the detached editor still cannot reach an arbitrary file, which is
-        // why `load_instrument_sample` is deliberately absent here.
+        // Auditioning a pad writes nothing, and the bundled kit and starter
+        // instruments name no path: the detached editor still cannot reach an
+        // arbitrary file, which is why `load_instrument_sample` is
+        // deliberately absent here.
         "allow-trigger-instrument-note",
         "allow-load-factory-drum-kit",
+        "allow-load-factory-instrument",
         "allow-clear-instrument-sample",
         "allow-close-plugin-editor",
         "allow-get-app-settings",

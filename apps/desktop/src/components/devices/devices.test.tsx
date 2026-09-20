@@ -44,7 +44,30 @@ const DRUM_SPECS: Spec[] = [
   ]),
 ];
 
+/** Mirrors `float_dsp::sampler`: eight globals plus seven controls per zone. */
+const SAMPLER_ZONE_IDS = ["zone1", "zone2", "zone3", "zone4", "zone5", "zone6", "zone7", "zone8"] as const;
+const SAMPLER_SPECS: Spec[] = [
+  ["gain_db", -60, 12, -6],
+  ["attack_ms", 0.1, 5000, 1],
+  ["decay_ms", 1, 5000, 1000],
+  ["sustain", 0, 1, 1],
+  ["release_ms", 1, 10000, 80],
+  ["filter_cutoff_hz", 20, 20000, 20000],
+  ["filter_resonance", 0, 1, 0],
+  ["velocity_sensitivity", 0, 1, 0.7],
+  ...SAMPLER_ZONE_IDS.flatMap((zone): Spec[] => [
+    [`${zone}_root_note`, 0, 127, 60],
+    [`${zone}_low_note`, 0, 127, 0],
+    [`${zone}_high_note`, 0, 127, 127],
+    [`${zone}_tune`, -24, 24, 0],
+    [`${zone}_gain_db`, -60, 12, 0],
+    [`${zone}_pan`, -1, 1, 0],
+    [`${zone}_loop`, 0, 1, 0],
+  ]),
+];
+
 const CATALOG: Record<string, Spec[]> = {
+  "float.sampler": SAMPLER_SPECS,
   "float.drums": DRUM_SPECS,
   "float.eq": [["low_gain_db", -18, 18, 0], ["mid_gain_db", -18, 18, 0], ["mid_frequency_hz", 120, 8000, 1000], ["high_gain_db", -18, 18, 0]],
   "float.comp": [["threshold_db", -60, 0, -18], ["ratio", 1, 20, 4], ["attack_ms", 0.1, 200, 10], ["release_ms", 5, 2000, 100], ["makeup_gain_db", -12, 24, 0]],
@@ -428,5 +451,103 @@ describe("built-in device editors", () => {
     preview.push({ a: 0 });
     await preview.flush();
     expect(sent).toEqual([{ a: 1 }, { a: 0, b: 5 }]);
+  });
+  it("plays a key, releases it, and selects the zone that answered", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    const key = container.querySelector("[data-key='60']") as SVGRectElement;
+    key.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 14, height: 100, right: 14, bottom: 100, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    await act(async () => {
+      // Near the bottom of the key: pressing deeper plays harder.
+      pointer(key, "pointerdown", 7, 90);
+    });
+    const played = calls("trigger_instrument_note") as { note: number; velocity: number }[];
+    expect(played).toHaveLength(1);
+    expect(played[0].note).toBe(60);
+    expect(played[0].velocity).toBeGreaterThan(100);
+
+    await act(async () => {
+      pointer(key, "pointerup", 7, 90);
+    });
+    // MIDI convention: a zero velocity releases the note, so nothing hangs.
+    expect((calls("trigger_instrument_note") as { velocity: number }[])[1].velocity).toBe(0);
+    // Auditioning must never write to the project.
+    expect(calls("set_plugin_editor_parameters")).toHaveLength(0);
+    expect(calls("set_plugin_editor_parameter")).toHaveLength(0);
+  });
+
+  it("says so plainly when no zone holds a sample", async () => {
+    await render("float.sampler");
+    // A sampler has no voice of its own, so an empty one must explain itself.
+    expect(container.querySelectorAll(".sampler-key-zone")).toHaveLength(0);
+    expect(container.querySelector(".sampler-empty")).not.toBeNull();
+  });
+
+  it("tints every key a loaded zone answers", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    // One zone with the default full range answers all 88 drawn keys.
+    expect(container.querySelectorAll(".sampler-key-zone")).toHaveLength(88);
+    expect(container.querySelector(".sampler-empty")).toBeNull();
+  });
+
+  it("drags a zone's low-key handle and commits one range change", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    const svg = container.querySelector("[data-testid='sampler-range']")!;
+    sizeSvg(svg);
+    await act(async () => {
+      // The low handle starts at the far left, on the lowest drawn key.
+      pointer(svg, "pointerdown", 6, 16);
+      pointer(svg, "pointermove", 300, 16);
+      pointer(svg, "pointerup", 300, 16);
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const commits = calls("set_plugin_editor_parameter") as { paramId: string; value: number }[];
+    expect(commits).toHaveLength(1);
+    expect(commits[0].paramId).toBe("zone1_low_note");
+    expect(commits[0].value).toBeGreaterThan(40);
+  });
+
+  it("names the sample a zone plays and clears it in one command", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    expect(container.querySelector("[data-testid='sampler-sample-name']")!.textContent).toBe("piano");
+    const buttons = Array.from(container.querySelectorAll(".device-sample-strip button")) as HTMLButtonElement[];
+    // A detached editor may not reach an arbitrary file, so it offers no Load.
+    expect(buttons.map((node) => node.textContent)).toEqual(["Play", "Clear"]);
+    await act(async () => {
+      buttons[1].click();
+    });
+    expect(calls("clear_instrument_sample")).toEqual([{ instanceId: "inst-float.sampler", slot: 0 }]);
+  });
+
+  it("selects a zone from its chip and brings up that zone's controls", async () => {
+    await render("float.sampler");
+    expect(container.querySelector(".device-knob[data-param='zone1_tune']")).not.toBeNull();
+    await act(async () => {
+      (container.querySelector("[data-zone='zone3']") as HTMLButtonElement).click();
+    });
+    expect(container.querySelector(".device-knob[data-param='zone3_tune']")).not.toBeNull();
+    expect(container.querySelector(".device-knob[data-param='zone1_tune']")).toBeNull();
+  });
+  it("offers the bundled starter instruments and loads one by name", async () => {
+    await render("float.sampler");
+    const starters = Array.from(container.querySelectorAll(".sampler-factory button")) as HTMLButtonElement[];
+    expect(starters.map((node) => node.dataset.factory)).toEqual([
+      "piano", "nylon_guitar", "electric_guitar", "electric_bass", "harp", "clarinet", "xylophone", "drone",
+    ]);
+    // An empty sampler makes no sound at all, so the row asks to be used.
+    expect(container.querySelector(".sampler-factory.inviting")).not.toBeNull();
+
+    await act(async () => {
+      starters[1].click();
+    });
+    expect(calls("load_factory_instrument")).toEqual([
+      { instanceId: "inst-float.sampler", instrumentId: "nylon_guitar" },
+    ]);
+  });
+
+  it("stops inviting once a zone holds a sample", async () => {
+    await render("float.sampler", "en", [{ media_id: "m-1", name: "piano" }]);
+    expect(container.querySelectorAll(".sampler-factory button")).toHaveLength(8);
+    expect(container.querySelector(".sampler-factory.inviting")).toBeNull();
   });
 });

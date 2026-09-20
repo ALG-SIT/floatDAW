@@ -2668,6 +2668,92 @@ fn a_drum_pad_plays_its_assigned_sample_instead_of_synthesizing() {
     assert!(flatness(&synth_output[window]) < 0.2);
 }
 
+/// A MIDI track carrying the built-in sampler instead of the drum kit.
+fn midi_sampler_track(id: u128, clips: Vec<Clip>) -> Track {
+    Track::from_parts(
+        track_id(id),
+        TrackKind::Midi,
+        format!("Sampler {id}"),
+        clips,
+        vec![builtin_effect(id + 1, "float.sampler", &[])],
+        Vec::new(),
+        TrackMixState::default(),
+    )
+}
+
+#[test]
+fn the_sampler_plays_an_assigned_zone_and_is_silent_without_one() {
+    let media = MediaId::from_uuid(Uuid::from_u128(7_200));
+    // A constant level: anything audible can only have come from the file.
+    let samples: Arc<[f32]> = Arc::from(vec![0.5_f32; 9_600]);
+    let mut playback = HashMap::new();
+    playback.insert(media, MediaBuffer::new(samples, 2, SAMPLE_RATE).unwrap());
+
+    // Middle C, which the zone's default root plays untransposed.
+    let clip = midi_clip(7_201, 0, 1_920_000, vec![midi_note(0, 480_000, 60, 120)]);
+    let loaded = midi_sampler_track(7_200, vec![clip.clone()]);
+    let project = assign_pad_media(
+        build_project(vec![loaded], &[media]),
+        7_201_u128,
+        &[(0, media)],
+    );
+    project.validate().expect("the assignment validates");
+
+    let service = build_service(project, playback);
+    let (output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+    assert!(output.iter().all(|sample| sample.is_finite()));
+    assert!(
+        peak_of(&output) > 1.0e-3,
+        "a loaded zone rendered no audio (peak {})",
+        peak_of(&output)
+    );
+
+    // ADR-0090: a sampler has no synthetic voice behind its zones, so an empty
+    // one is silent rather than falling back to a sound the user never chose.
+    let empty = midi_sampler_track(7_210, vec![clip]);
+    let service = build_service(build_project(vec![empty], &[]), HashMap::new());
+    let (output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+    assert_eq!(peak_of(&output), 0.0);
+}
+
+#[test]
+fn a_sampler_zone_whose_sample_is_missing_is_reported_and_stays_silent() {
+    let media = MediaId::from_uuid(Uuid::from_u128(7_220));
+    let track = midi_sampler_track(
+        7_220,
+        vec![midi_clip(
+            7_221,
+            0,
+            1_920_000,
+            vec![midi_note(0, 480_000, 60, 120)],
+        )],
+    );
+    // The pool knows the asset, but no buffer was loaded for it: exactly the
+    // state a project in recovery is in.
+    let project = assign_pad_media(
+        build_project(vec![track], &[media]),
+        7_221_u128,
+        &[(0, media)],
+    );
+    let compiled = GraphCompiler::new()
+        .compile(&project, &HashMap::new(), 0)
+        .unwrap();
+    assert!(
+        compiled
+            .warnings()
+            .iter()
+            .any(|warning| warning.code == "plugin_media_missing"),
+        "a missing sample must be reported"
+    );
+
+    let service = build_service(project, HashMap::new());
+    let (output, service) = render(service, 0, 8, 256);
+    service.shutdown().unwrap();
+    assert_eq!(peak_of(&output), 0.0);
+}
+
 #[test]
 fn a_pad_whose_sample_is_missing_falls_back_to_its_synthetic_voice() {
     let media = MediaId::from_uuid(Uuid::from_u128(7_180));
