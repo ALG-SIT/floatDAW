@@ -641,6 +641,14 @@ pub fn load_wav_buffer(path: impl AsRef<Path>) -> Result<MediaBuffer, MediaError
     )?))
 }
 
+/// Loads a WAV completely into memory for RT consumers that cannot tolerate a
+/// streaming read-ahead miss, such as drum and sampler instrument voices.
+pub fn load_resident_wav_buffer(path: impl AsRef<Path>) -> Result<MediaBuffer, MediaError> {
+    let bytes = Arc::<[u8]>::from(read(path.as_ref())?);
+    let decoded = decode_audio(bytes, "wav", &NoopImportObserver)?;
+    MediaBuffer::new(decoded.samples, decoded.channels, decoded.sample_rate)
+}
+
 struct DecodedAudio {
     samples: Vec<f32>,
     channels: u16,

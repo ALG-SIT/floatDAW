@@ -1,6 +1,6 @@
 //! v3 §6.3 standalone Phase 0 project loading and Service construction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -153,17 +153,34 @@ pub fn open_project_service_with_plugin_exclusions(
     // v3 §8.1 Phase 1: cut a corrupted history.jsonl suffix before the session appends.
     let _ = float_persist::repair_history_log(project_dir);
 
+    let instrument_media: HashSet<_> = project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .flat_map(|effect| effect.media_slots())
+        .flatten()
+        .copied()
+        .collect();
     let mut playback_media = HashMap::new();
     let mut peak_pyramids = HashMap::new();
     let sample_rate = project.meta().sample_rate();
     for asset in project.pool() {
         // v3 §10.2 Phase 1: a missing proxy no longer blocks the open; the silent
         // placeholder keeps the timeline playable while the resolver UI handles it.
-        let buffer = float_media::load_playback_buffer(project_dir, asset, 2, 1, sample_rate)
-            .map_err(|source| ProjectOpenError::Media {
-                path: project_dir.join(asset.proxy_ref()),
-                source,
-            })?;
+        let buffer = if instrument_media.contains(&asset.id()) {
+            let proxy = float_media::resolve_media_ref(project_dir, asset.proxy_ref());
+            if proxy.exists() {
+                float_media::load_resident_wav_buffer(&proxy)
+            } else {
+                float_media::silent_buffer(2, 1, sample_rate)
+            }
+        } else {
+            float_media::load_playback_buffer(project_dir, asset, 2, 1, sample_rate)
+        }
+        .map_err(|source| ProjectOpenError::Media {
+            path: project_dir.join(asset.proxy_ref()),
+            source,
+        })?;
         let cache = float_media::peaks_cache_path(project_dir, asset.hash(), sample_rate);
         let peaks =
             float_media::load_or_rebuild_peak_pyramid(&cache, &buffer).map_err(|source| {
