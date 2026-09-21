@@ -42,6 +42,30 @@ pub struct PluginId {
     pub id: String,
 }
 
+impl BackendKind {
+    /// Returns the wire prefix used in backend-qualified plug-in identifiers.
+    ///
+    /// This is the inverse of the `builtin:`/`clap:`/`vst3:`/`au:` prefix that
+    /// `float-core` parses out of a command payload, so callers never spell the
+    /// prefix themselves.
+    pub const fn wire_prefix(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "builtin",
+            Self::Clap => "clap",
+            Self::Vst3 => "vst3",
+            Self::Au => "au",
+        }
+    }
+}
+
+impl PluginId {
+    /// Renders the identifier in the backend-qualified `<backend>:<id>` form
+    /// that command payloads carry.
+    pub fn qualified(&self) -> String {
+        format!("{}:{}", self.backend.wire_prefix(), self.id)
+    }
+}
+
 /// What a discovered plug-in does in a track chain.
 ///
 /// This is the backend-neutral projection of VST3 sub-categories and AU
@@ -2671,5 +2695,38 @@ mod catalog_cache_trust_tests {
         assert!(entry.is_verified_for(10, "bundle-a"));
         assert!(!entry.is_verified_for(11, "bundle-a"));
         assert!(!entry.is_verified_for(10, "bundle-b"));
+    }
+}
+
+#[cfg(test)]
+mod qualified_id_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_descriptors_render_ids_that_float_core_accepts() {
+        let descriptors = BuiltInBackend.scan(&[]);
+        assert!(!descriptors.is_empty());
+        for descriptor in descriptors {
+            let qualified = descriptor.plugin_id.qualified();
+            assert!(
+                qualified.starts_with("builtin:"),
+                "unexpected qualified id: {qualified}"
+            );
+            // The AI context advertises these strings verbatim, so they must be
+            // exactly what a command payload carries.
+            assert_eq!(
+                qualified,
+                format!("builtin:{}", descriptor.plugin_id.id),
+                "qualified id drifted from the backend prefix"
+            );
+        }
+    }
+
+    #[test]
+    fn every_backend_has_a_wire_prefix() {
+        assert_eq!(BackendKind::BuiltIn.wire_prefix(), "builtin");
+        assert_eq!(BackendKind::Clap.wire_prefix(), "clap");
+        assert_eq!(BackendKind::Vst3.wire_prefix(), "vst3");
+        assert_eq!(BackendKind::Au.wire_prefix(), "au");
     }
 }
