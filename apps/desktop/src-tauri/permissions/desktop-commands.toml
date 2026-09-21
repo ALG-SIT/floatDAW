@@ -141,6 +141,11 @@ description = "Allows the main editor to compare current and draft offline previ
 commands.allow = ["compare_preview"]
 
 [[permission]]
+identifier = "allow-get-preview-audio"
+description = "Allows the main editor to request binary preview audio for A/B playback."
+commands.allow = ["get_preview_audio"]
+
+[[permission]]
 identifier = "allow-clean-drafts"
 description = "Allows the main editor to remove retained rejected and expired drafts."
 commands.allow = ["clean_drafts"]

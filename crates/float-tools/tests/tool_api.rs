@@ -1064,6 +1064,62 @@ fn compare_preview_and_explain_do_not_mutate_project_state() {
 }
 
 #[test]
+fn preview_analysis_only_omits_audio_in_json() {
+    let mut preview = float_tools::PreviewResult {
+        range: SampleRange {
+            start_sample: 0,
+            end_sample: 1024,
+        },
+        fidelity: float_tools::PreviewFidelity::Full,
+        analysis: float_dsp::analyze_interleaved(&[], 2, 48_000, float_dsp::AnalysisKind::Full),
+        audio: Vec::new(),
+    };
+    let json_val = serde_json::to_value(&preview).unwrap();
+    assert!(
+        json_val.get("audio").is_none(),
+        "audio must be omitted when empty"
+    );
+
+    preview.audio = vec![0.0; 64];
+    let json_val_with_audio = serde_json::to_value(&preview).unwrap();
+    assert!(
+        json_val_with_audio.get("audio").is_some(),
+        "audio is serialized when populated"
+    );
+}
+
+#[test]
+fn resolve_draft_preview_range_and_render_audio() {
+    let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-preview-audio");
+    let proposal = api
+        .propose_commands(
+            add_track_batch(TrackId::from_uuid(id(83)), "Preview audio track"),
+            None,
+        )
+        .unwrap();
+    let range = api.resolve_draft_preview_range(proposal.draft_id).unwrap();
+    assert_eq!(range.start_sample, 0);
+    assert!(range.end_sample > 0);
+
+    let base_audio = api
+        .render_preview_audio(
+            proposal.draft_id,
+            float_tools::PreviewAudioTarget::Base,
+            range,
+        )
+        .unwrap();
+    let proposed_audio = api
+        .render_preview_audio(
+            proposal.draft_id,
+            float_tools::PreviewAudioTarget::Proposed,
+            range,
+        )
+        .unwrap();
+    assert!(!base_audio.is_empty());
+    assert!(!proposed_audio.is_empty());
+}
+
+#[test]
 fn test_intent_vector_estimation_from_preference_log_deterministic() {
     let (_service, api) = service_and_api(PermissionLevel::ExecuteSafe, "session-test-estimate");
 

@@ -279,6 +279,7 @@ pub const METHODS: &[&str] = &[
     "semantic_summary",
     "render_preview",
     "compare_preview",
+    "get_preview_audio",
     "clean_drafts",
     "refine_draft",
     "get_parameter_metadata",
@@ -792,8 +793,25 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "render_preview" => ok(facade.render_preview(param::<SampleRange>(params, "range")?)?),
         "compare_preview" => ok(facade.compare_preview(
             param(params, "draft_id")?,
-            param::<SampleRange>(params, "range")?,
+            param_opt::<SampleRange>(params, "range")?,
         )?),
+        "get_preview_audio" => {
+            let target_str: String = param(params, "target")?;
+            let target = match target_str.as_str() {
+                "base" => float_tools::PreviewAudioTarget::Base,
+                "proposed" => float_tools::PreviewAudioTarget::Proposed,
+                other => {
+                    return Err(RpcError::new(format!(
+                        "Invalid preview audio target: {other}"
+                    )));
+                }
+            };
+            ok(facade.get_preview_audio(
+                param(params, "draft_id")?,
+                target,
+                param_opt::<SampleRange>(params, "range")?,
+            )?)
+        }
         "clean_drafts" => ok(facade.clean_drafts()?),
         "refine_draft" => ok(facade.refine_draft(
             param(params, "parent_draft_id")?,

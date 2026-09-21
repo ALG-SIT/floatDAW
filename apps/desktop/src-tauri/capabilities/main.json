@@ -37,6 +37,7 @@
     "allow-semantic-summary",
     "allow-render-preview",
     "allow-compare-preview",
+    "allow-get-preview-audio",
     "allow-clean-drafts",
     "allow-get-parameter-metadata",
     "allow-adopt-draft",

@@ -573,6 +573,10 @@ struct RecordingController {
     take_number: u32,
 }
 
+type PreviewAudioKey = (Uuid, float_tools::PreviewAudioTarget);
+type PreviewAudioValue = (SampleRange, Vec<f32>);
+type PreviewAudioCache = HashMap<PreviewAudioKey, PreviewAudioValue>;
+
 /// Thin in-process façade shared by Tauri commands and headless integration tests.
 #[derive(Clone)]
 pub struct DesktopFacade {
@@ -587,6 +591,7 @@ pub struct DesktopFacade {
     imports: Arc<ImportManager>,
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
+    preview_audio_cache: Arc<Mutex<PreviewAudioCache>>,
 }
 
 impl DesktopFacade {
@@ -669,6 +674,7 @@ impl DesktopFacade {
             imports: Arc::new(ImportManager::new()),
             prior_history: Arc::new(prior_history),
             prior_history_truncated: audit.truncated,
+            preview_audio_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -2158,12 +2164,66 @@ impl DesktopFacade {
     }
 
     /// Compares current and draft states without committing or swapping the RT graph.
+    /// Audio samples are cached in memory for lazy binary retrieval and omitted from the returned result.
     pub fn compare_preview(
         &self,
         draft_id: Uuid,
-        range: SampleRange,
+        range: Option<SampleRange>,
     ) -> Result<ComparePreviewResult, DesktopError> {
-        Ok(self.tool_api.compare_preview(draft_id, range)?)
+        let range = match range {
+            Some(r) => r,
+            None => self.tool_api.resolve_draft_preview_range(draft_id)?,
+        };
+        let mut compared = self.tool_api.compare_preview(draft_id, range)?;
+
+        if let Ok(mut cache) = self.preview_audio_cache.lock() {
+            if cache.len() >= 6 {
+                cache.clear();
+            }
+            cache.insert(
+                (draft_id, float_tools::PreviewAudioTarget::Base),
+                (
+                    compared.base.range,
+                    std::mem::take(&mut compared.base.audio),
+                ),
+            );
+            cache.insert(
+                (draft_id, float_tools::PreviewAudioTarget::Proposed),
+                (
+                    compared.proposed.range,
+                    std::mem::take(&mut compared.proposed.audio),
+                ),
+            );
+        } else {
+            compared.base.audio.clear();
+            compared.proposed.audio.clear();
+        }
+
+        Ok(compared)
+    }
+
+    /// Returns interleaved stereo PCM audio (f32 little-endian bytes) for a preview target.
+    pub fn get_preview_audio(
+        &self,
+        draft_id: Uuid,
+        target: float_tools::PreviewAudioTarget,
+        range: Option<SampleRange>,
+    ) -> Result<Vec<u8>, DesktopError> {
+        if let Ok(cache) = self.preview_audio_cache.lock()
+            && let Some((cached_range, audio)) = cache.get(&(draft_id, target))
+            && (range.is_none() || range == Some(*cached_range))
+        {
+            return Ok(pcm_f32_to_le_bytes(audio));
+        }
+
+        let range = match range {
+            Some(r) => r,
+            None => self.tool_api.resolve_draft_preview_range(draft_id)?,
+        };
+        let audio = self
+            .tool_api
+            .render_preview_audio(draft_id, target, range)?;
+        Ok(pcm_f32_to_le_bytes(&audio))
     }
 
     /// Removes retained rejected and expired drafts.
@@ -3100,4 +3160,12 @@ pub(crate) fn available_recording_inputs() -> Result<Vec<InputDeviceInfo>, Deskt
         is_default: false,
     });
     Ok(devices)
+}
+
+fn pcm_f32_to_le_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for &sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
 }

@@ -640,12 +640,31 @@ pub async fn render_preview(
 pub async fn compare_preview(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
-    range: SampleRange,
+    range: Option<SampleRange>,
 ) -> Result<ComparePreviewResult, String> {
     state
         .facade
         .compare_preview(draft_id, range)
         .map_err(error_string)
+}
+
+#[tauri::command]
+pub async fn get_preview_audio(
+    state: State<'_, Arc<DesktopRuntime>>,
+    draft_id: Uuid,
+    target: String,
+    range: Option<SampleRange>,
+) -> Result<tauri::ipc::Response, String> {
+    let target = match target.as_str() {
+        "base" => float_tools::PreviewAudioTarget::Base,
+        "proposed" => float_tools::PreviewAudioTarget::Proposed,
+        other => return Err(format!("Invalid preview audio target: {other}")),
+    };
+    let bytes = state
+        .facade
+        .get_preview_audio(draft_id, target, range)
+        .map_err(error_string)?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

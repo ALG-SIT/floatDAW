@@ -702,3 +702,50 @@ fn live_au_editor_and_tool_metadata_keep_display_domain_ranges() {
     );
     facade.save_project().unwrap();
 }
+
+#[test]
+fn compare_preview_returns_analysis_only_and_serves_lazy_audio() {
+    let (_guard, _temp, _service, facade, _drafts) = setup();
+    let track_id = TrackId::from_uuid(Uuid::new_v4());
+    let proposal = facade
+        .propose_ai_batch(add_track_batch(track_id, "Preview Flow Track"))
+        .unwrap();
+
+    // 1. compare_preview with automatic range resolution
+    let compared = facade.compare_preview(proposal.draft_id, None).unwrap();
+    // Audio vectors must be empty in returned ComparePreviewResult (analysis-only)
+    assert!(
+        compared.base.audio.is_empty(),
+        "base audio should be omitted from analysis result"
+    );
+    assert!(
+        compared.proposed.audio.is_empty(),
+        "proposed audio should be omitted from analysis result"
+    );
+    assert!(compared.base.range.end_sample > compared.base.range.start_sample);
+
+    // Verify JSON serialization omits audio field
+    let json_val = serde_json::to_value(&compared).unwrap();
+    assert!(json_val.get("base").unwrap().get("audio").is_none());
+    assert!(json_val.get("proposed").unwrap().get("audio").is_none());
+
+    // 2. get_preview_audio retrieves lazy binary PCM
+    let base_bytes = facade
+        .get_preview_audio(
+            proposal.draft_id,
+            float_tools::PreviewAudioTarget::Base,
+            None,
+        )
+        .unwrap();
+    let proposed_bytes = facade
+        .get_preview_audio(
+            proposal.draft_id,
+            float_tools::PreviewAudioTarget::Proposed,
+            None,
+        )
+        .unwrap();
+    assert!(!base_bytes.is_empty());
+    assert_eq!(base_bytes.len() % 4, 0, "must be valid f32 byte stream");
+    assert!(!proposed_bytes.is_empty());
+    assert_eq!(proposed_bytes.len() % 4, 0, "must be valid f32 byte stream");
+}

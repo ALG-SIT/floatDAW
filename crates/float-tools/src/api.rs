@@ -697,6 +697,56 @@ impl ToolApi {
         })
     }
 
+    /// Resolves an automatic preview sample range for a stored draft from its structured diff.
+    pub fn resolve_draft_preview_range(&self, draft_id: Uuid) -> ToolResult<SampleRange> {
+        let draft = self.drafts.get(draft_id)?;
+        let snapshot = self.snapshot()?;
+        let sample_rate = snapshot.project().meta().sample_rate();
+        let max_duration_samples = (sample_rate as u64) * 10;
+        let range =
+            resolve_preview_range_from_diff(&draft.diff, snapshot.project(), max_duration_samples);
+        validate_range(range)?;
+        Ok(range)
+    }
+
+    /// Renders PCM stereo audio for a specific preview target (base or proposed) over a sample range.
+    pub fn render_preview_audio(
+        &self,
+        draft_id: Uuid,
+        target: PreviewAudioTarget,
+        range: SampleRange,
+    ) -> ToolResult<Vec<f32>> {
+        validate_range(range)?;
+        match target {
+            PreviewAudioTarget::Base => {
+                let render = self
+                    .service
+                    .render_current(range.start_sample, range.end_sample)
+                    .map_err(map_service_thread_error)?;
+                Ok(render.samples)
+            }
+            PreviewAudioTarget::Proposed => {
+                let draft = self.drafts.get(draft_id)?;
+                let (_proposed_draft, proposed) = self
+                    .service
+                    .render_draft(
+                        draft.batch,
+                        float_core::ApplyContext::propose(
+                            Actor::AI {
+                                session_id: draft.session_id,
+                            },
+                            now_timestamp(),
+                            self.policy.clone(),
+                        ),
+                        range.start_sample,
+                        range.end_sample,
+                    )
+                    .map_err(map_service_thread_error)?;
+                Ok(proposed.samples)
+            }
+        }
+    }
+
     /// Returns the last committed engine-owned structured diff without prose.
     pub fn explain_last_change(&self) -> ToolResult<ExplainResult> {
         let snapshot = self.snapshot()?;
@@ -3275,6 +3325,7 @@ pub struct PreviewResult {
     /// Numeric DSP summary.
     pub analysis: AnalysisSummary,
     /// Interleaved stereo PCM for trusted local A/B playback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<f32>,
 }
 
@@ -3328,6 +3379,16 @@ pub struct ComparePreviewResult {
     pub base: PreviewResult,
     /// Draft state result.
     pub proposed: PreviewResult,
+}
+
+/// Target stream for preview audio playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewAudioTarget {
+    /// Baseline project state before proposed changes.
+    Base,
+    /// Draft project state with proposed batch applied.
+    Proposed,
 }
 
 /// Structured diff explanation fact set.
@@ -3566,6 +3627,108 @@ fn project_length_for_clip(project: &Project, clip: &float_core::Clip) -> u64 {
                         .max(0) as u64
                 })
                 .unwrap_or(0)
+        }
+    }
+}
+
+/// Derives a representative preview sample range from a structured diff and project.
+pub fn resolve_preview_range_from_diff(
+    diff: &StructuredDiff,
+    project: &Project,
+    max_duration_samples: u64,
+) -> SampleRange {
+    let mut intervals: Vec<(u64, u64)> = Vec::new();
+    let tempo_map = project.meta().tempo_map();
+
+    for change in diff.changes() {
+        match change.target {
+            float_core::DiffTarget::Clip(clip_id) => {
+                if let Some((_, clip)) = project.clip(clip_id) {
+                    let start = clip.placement.resolve_to_sample(tempo_map).get().max(0) as u64;
+                    let len = project_length_for_clip(project, clip);
+                    intervals.push((start, start.saturating_add(len)));
+                }
+            }
+            float_core::DiffTarget::Track(track_id) => {
+                if let Some(track) = project.track(track_id) {
+                    for clip in track.clips() {
+                        let start = clip.placement.resolve_to_sample(tempo_map).get().max(0) as u64;
+                        let len = project_length_for_clip(project, clip);
+                        intervals.push((start, start.saturating_add(len)));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for val in [&change.before, &change.after].into_iter().flatten() {
+            match val {
+                float_core::DiffValue::Clip(state) => {
+                    let start = state
+                        .clip
+                        .placement
+                        .resolve_to_sample(tempo_map)
+                        .get()
+                        .max(0) as u64;
+                    let len = project_length_for_clip(project, &state.clip);
+                    intervals.push((start, start.saturating_add(len)));
+                }
+                float_core::DiffValue::Clips(states) => {
+                    for state in states {
+                        let start = state
+                            .clip
+                            .placement
+                            .resolve_to_sample(tempo_map)
+                            .get()
+                            .max(0) as u64;
+                        let len = project_length_for_clip(project, &state.clip);
+                        intervals.push((start, start.saturating_add(len)));
+                    }
+                }
+                float_core::DiffValue::LoopRegion(region) => {
+                    intervals.push((region.start(), region.end()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let sample_rate = project.meta().sample_rate() as u64;
+    let min_duration = (sample_rate * 2).max(1);
+    let max_duration = max_duration_samples.max(min_duration);
+
+    if !intervals.is_empty() {
+        let min_start = intervals.iter().map(|(s, _)| *s).min().unwrap_or(0);
+        let max_end = intervals
+            .iter()
+            .map(|(_, e)| *e)
+            .max()
+            .unwrap_or(min_start + min_duration);
+
+        // Add 0.5s pre-roll if possible
+        let preroll = sample_rate / 2;
+        let start_sample = min_start.saturating_sub(preroll);
+        let span = max_end.saturating_sub(start_sample).max(min_duration);
+        let end_sample = start_sample.saturating_add(span.min(max_duration));
+
+        SampleRange {
+            start_sample,
+            end_sample: end_sample.max(start_sample + 1),
+        }
+    } else {
+        let first_clip_start = project
+            .tracks()
+            .iter()
+            .flat_map(|t| t.clips())
+            .map(|c| c.placement.resolve_to_sample(tempo_map).get().max(0) as u64)
+            .min();
+
+        let start_sample = first_clip_start.unwrap_or(0);
+        let end_sample = start_sample.saturating_add(max_duration);
+
+        SampleRange {
+            start_sample,
+            end_sample: end_sample.max(start_sample + 1),
         }
     }
 }
