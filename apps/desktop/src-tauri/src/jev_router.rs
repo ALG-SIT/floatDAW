@@ -209,6 +209,8 @@ pub fn deterministic_route(
             "作って",
             "作成して",
             "作成してください",
+            "制作して",
+            "制作してください",
             "変更して",
             "変更してください",
             "調整して",
@@ -243,24 +245,35 @@ pub fn deterministic_route(
             "insert ",
         ],
     );
-    let explicitly_forbids_edit = contains_any(
+    let conditional_existing_project_guard = contains_any(
         &prompt,
         &[
-            "編集はしない",
-            "編集はせず",
-            "編集しないで",
-            "変更はしない",
-            "変更せず",
-            "変更しないで",
-            "do not edit",
-            "don't edit",
-            "without editing",
-            "do not change",
-            "don't change",
-            "without changing",
-            "no edits",
+            "既存曲なら変更しない",
+            "既存の曲なら変更しない",
+            "既存曲の場合は変更しない",
+            "if this is an existing song, do not change",
+            "if the project already has a song, do not change",
         ],
     );
+    let explicitly_forbids_edit = !conditional_existing_project_guard
+        && contains_any(
+            &prompt,
+            &[
+                "編集はしない",
+                "編集はせず",
+                "編集しないで",
+                "変更はしない",
+                "変更せず",
+                "変更しないで",
+                "do not edit",
+                "don't edit",
+                "without editing",
+                "do not change",
+                "don't change",
+                "without changing",
+                "no edits",
+            ],
+        );
     let project_reference = contains_any(
         &prompt,
         &[
@@ -641,6 +654,11 @@ mod tests {
                 "Review this project and suggest priorities without editing it.",
                 true,
                 ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "空のプロジェクトなら16小節の曲を制作してください。既存曲なら変更しないでください。",
+                true,
+                ResponseMode::ProposeProjectEdit,
             ),
         ];
 

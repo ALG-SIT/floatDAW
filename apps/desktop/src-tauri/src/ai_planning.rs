@@ -28,6 +28,10 @@ pub struct ChatAiResult {
     pub music_validation: Option<MusicValidationSummary>,
     /// Intermediate artifacts retained while a song plan is generated in stages.
     pub plan_artifacts: Vec<AiPlanArtifact>,
+    /// UTF-8 bytes of the project/measurement context sent to the provider.
+    pub context_bytes: usize,
+    /// Serialized route-specific schema bytes, absent for conversational routes.
+    pub schema_bytes: Option<usize>,
 }
 
 /// Result state for an AI proposal without discarding the assistant's explanation.
@@ -311,6 +315,8 @@ where
         repair_attempts: 0,
         music_validation: None,
         plan_artifacts: Vec::new(),
+        context_bytes: 0,
+        schema_bytes: None,
     })
 }
 
@@ -386,7 +392,7 @@ pub(crate) fn build_ai_context_with_handles(
                 handles
                     .effect_plugin_refs
                     .insert(effect_ref.clone(), core_plugin_qualified(fx.plugin_id()));
-                if plan_kind == AiPlanKind::Effect {
+                if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) {
                     context_str.push_str(&format!(
                         "  * Effect ref=\"{}\", plugin=\"{}\", enabled={}\n",
                         effect_ref,
@@ -401,6 +407,16 @@ pub(crate) fn build_ai_context_with_handles(
                         fx.params(),
                         parameter_metadata,
                     );
+                    if let Some(health) = track
+                        .plugin_health
+                        .iter()
+                        .find(|health| health.instance_id == fx.id().as_uuid().to_string())
+                    {
+                        context_str.push_str(&format!(
+                            "    - runtime_health={:?}, latency_samples={}, latency_clamped={}\n",
+                            health.status, health.raw_latency, health.latency_clamped
+                        ));
+                    }
                 } else if plan_kind == AiPlanKind::MidiTrack
                     || plan_kind == AiPlanKind::SongStructure
                     || plan_kind == AiPlanKind::SongPart
@@ -412,6 +428,20 @@ pub(crate) fn build_ai_context_with_handles(
                         fx.enabled()
                     ));
                 }
+            }
+            if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect)
+                && !track.automation.is_empty()
+            {
+                let point_count = track
+                    .automation
+                    .iter()
+                    .map(|lane| lane.points().len())
+                    .sum::<usize>();
+                context_str.push_str(&format!(
+                    "  * Automation: {} lanes, {} points (targets remain server-owned)\n",
+                    track.automation.len(),
+                    point_count
+                ));
             }
 
             for (clip_index, clip) in track.clips.iter().enumerate() {
@@ -482,6 +512,32 @@ pub(crate) fn build_ai_context_with_handles(
                     clip_target_indicator
                 ));
             }
+        }
+    }
+
+    if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) && !proj_state.sends.is_empty() {
+        context_str.push_str("\n=== Mixer sends ===\n");
+        for send in &proj_state.sends {
+            let source_ref = handles
+                .tracks
+                .iter()
+                .find_map(|(reference, id)| (*id == send.source).then_some(reference.as_str()))
+                .unwrap_or("unscoped_track");
+            let destination_ref = handles
+                .tracks
+                .iter()
+                .find_map(|(reference, id)| (*id == send.destination).then_some(reference.as_str()))
+                .unwrap_or("unscoped_track");
+            context_str.push_str(&format!(
+                "- {source_ref} -> {destination_ref}: gain={:.1} dB, enabled={}, tap={}\n",
+                send.gain.get(),
+                send.enabled,
+                if send.pre_fader {
+                    "pre-fader"
+                } else {
+                    "post-fader"
+                }
+            ));
         }
     }
 
@@ -1344,7 +1400,7 @@ fn meter_bar_ticks(signature: float_core::TimeSignature) -> Result<i64, String> 
 }
 
 pub(crate) fn beats_to_ticks(beats: f64) -> Option<i64> {
-    if !beats.is_finite() || beats < 0.0 || beats > 1_000_000.0 {
+    if !beats.is_finite() || !(0.0..=1_000_000.0).contains(&beats) {
         return None;
     }
     let ticks = (beats * float_core::TICKS_PER_QUARTER as f64).round();

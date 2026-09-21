@@ -1980,7 +1980,7 @@ pub(crate) async fn chat_ai_core(
         .map(|message| message.content.as_str())
         .unwrap_or_default();
     let plan_kind = ai_plan_kind_for_prompt(prompt);
-    let parameter_metadata = if plan_kind == AiPlanKind::Effect {
+    let parameter_metadata = if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) {
         facade.parameter_metadata().unwrap_or_default()
     } else {
         Vec::new()
@@ -1995,13 +1995,45 @@ pub(crate) async fn chat_ai_core(
             &parameter_metadata,
         )
     });
-    let context_text = context
+    let mut context_text = context
         .as_ref()
         .map(|context| context.text.clone())
         .unwrap_or_else(|| {
             "=== DAW Project Snapshot ===\nNo active project loaded.\n============================\n"
                 .to_owned()
         });
+    if prompt_requests_audio_analysis(prompt) {
+        let sample_rate = project
+            .as_ref()
+            .map_or(48_000, |project| project.sample_rate);
+        let start_sample = project
+            .as_ref()
+            .map_or(0, |project| project.transport.position_sample);
+        let range = SampleRange {
+            start_sample,
+            end_sample: start_sample.saturating_add(u64::from(sample_rate) * 10),
+        };
+        context_text
+            .push_str("\n=== Measured audio analysis (current render, maximum 10 seconds) ===\n");
+        match facade.render_preview(range) {
+            Ok(preview) => {
+                let analysis = serde_json::to_string(&preview.analysis)
+                    .unwrap_or_else(|_| "analysis serialization unavailable".to_owned());
+                context_text.push_str(&format!(
+                    "range={}..{} samples; fidelity={:?}; analysis={}\n",
+                    range.start_sample, range.end_sample, preview.fidelity, analysis
+                ));
+            }
+            Err(error) => context_text.push_str(&format!(
+                "AUDIO_NOT_ANALYZED: render/analysis unavailable ({error}). Do not make claims about audible balance, masking, clipping, frequency content, or dynamics.\n"
+            )),
+        }
+        context_text.push_str("===============================================================\n");
+    } else {
+        context_text.push_str(
+            "\nAUDIO_NOT_ANALYZED: this request did not trigger an audio render. Do not present audible qualities as measured facts.\n",
+        );
+    }
 
     let route_instruction = match route.mode {
         crate::jev_router::ResponseMode::ProposeProjectEdit => match plan_kind {
@@ -2014,13 +2046,18 @@ pub(crate) async fn chat_ai_core(
         },
         crate::jev_router::ResponseMode::AskClarifyingQuestion => "Ask one concise clarifying question. Do not propose or apply a project edit.".to_owned(),
         crate::jev_router::ResponseMode::AnswerOnly => "Answer conversationally using your general knowledge. Project context is intentionally not supplied. Do not propose or apply a project edit.".to_owned(),
-        crate::jev_router::ResponseMode::AnswerWithProjectContext => "Answer conversationally using the supplied project context and your general knowledge. Do not propose or apply a project edit.".to_owned(),
+        crate::jev_router::ResponseMode::AnswerWithProjectContext => "Answer using the supplied project context and your general knowledge. Separate the response into [CONFIRMED FACTS], [INFERENCES], and [GENERAL ADVICE]. A confirmed fact must be directly present in project metadata or measured audio analysis; never promote a model inference to a confirmed fact. Do not propose or apply a project edit.".to_owned(),
     };
     let mut full_instruction = route_instruction;
     full_instruction.push_str("\n\n");
     full_instruction.push_str(&context_text);
 
     let schema = route.allows_proposal().then(|| ai_plan_schema(plan_kind));
+    let context_bytes = context_text.len();
+    let schema_bytes = schema
+        .as_ref()
+        .and_then(|schema| serde_json::to_vec(schema).ok())
+        .map(|schema| schema.len());
     notify_ai_progress(&on_progress, "generation");
 
     let provider_fut = provider_boundary.chat(
@@ -2055,6 +2092,8 @@ pub(crate) async fn chat_ai_core(
             repair_attempts: 0,
             music_validation: None,
             plan_artifacts: Vec::new(),
+            context_bytes,
+            schema_bytes,
         });
     }
 
@@ -2126,6 +2165,8 @@ pub(crate) async fn chat_ai_core(
             repair_attempts: staged.repair_attempts,
             music_validation,
             plan_artifacts: staged.artifacts,
+            context_bytes,
+            schema_bytes,
         });
     }
 
@@ -2242,6 +2283,51 @@ pub(crate) async fn chat_ai_core(
     if cancellation_token.is_cancelled() {
         return Err("AI request was cancelled by user".to_owned());
     }
+    if plan_kind == AiPlanKind::Mix
+        && let Some(current) = proposal.as_ref()
+        && let Ok(measured) = facade.compare_preview(current.draft_id, None)
+    {
+        let proposed_peak = measured
+            .proposed
+            .analysis
+            .loudness
+            .as_ref()
+            .map(|loudness| loudness.true_peak_dbtp);
+        if proposed_peak.is_some_and(|peak| peak >= 0.0)
+            && let Some(draft) = facade.list_drafts().ok().and_then(|drafts| {
+                drafts
+                    .into_iter()
+                    .find(|draft| draft.draft_id == current.draft_id)
+            })
+        {
+            let enabled = draft
+                .plan
+                .iter()
+                .filter(|step| step.enabled)
+                .map(|step| step.command_index)
+                .collect::<Vec<_>>();
+            if !enabled.is_empty()
+                && let Ok(revised) = facade.edit_draft_plan(current.draft_id, enabled, 0.5)
+            {
+                if let Ok(remeasured) = facade.compare_preview(revised.draft_id, None) {
+                    let revised_peak = remeasured
+                        .proposed
+                        .analysis
+                        .loudness
+                        .as_ref()
+                        .map(|loudness| loudness.true_peak_dbtp);
+                    response.text.push_str(&format!(
+                        "\n\n[MEASURED REVISION] The first mix render reached {:.2} dBTP. The app created one bounded 50% strength revision and re-measured it{}.",
+                        proposed_peak.unwrap_or_default(),
+                        revised_peak
+                            .map(|peak| format!(" at {peak:.2} dBTP"))
+                            .unwrap_or_else(|| " without an available true-peak result".to_owned())
+                    ));
+                }
+                proposal = Some(revised);
+            }
+        }
+    }
     let (draft_id, base_revision, proposal_status) = if let Some(proposal) = proposal {
         (
             Some(proposal.draft_id),
@@ -2265,7 +2351,31 @@ pub(crate) async fn chat_ai_core(
         repair_attempts,
         music_validation,
         plan_artifacts: Vec::new(),
+        context_bytes,
+        schema_bytes,
     })
+}
+
+fn prompt_requests_audio_analysis(prompt: &str) -> bool {
+    let normalized = prompt.to_lowercase();
+    [
+        "mix",
+        "master",
+        "loudness",
+        "clipping",
+        "masking",
+        "frequency",
+        "audio quality",
+        "ミックス",
+        "マスター",
+        "音質",
+        "ラウドネス",
+        "クリップ",
+        "マスキング",
+        "周波数",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
 }
 
 #[tauri::command]
@@ -2541,6 +2651,19 @@ mod tests {
         assert!(!sink_called.load(Ordering::SeqCst));
         assert!(result.response.proposed_batch.is_none());
         assert!(result.draft_id.is_none());
+    }
+
+    #[test]
+    fn audio_analysis_gate_only_matches_sound_judgement_prompts() {
+        assert!(prompt_requests_audio_analysis(
+            "ミックスのクリッピングとマスキングを確認してください"
+        ));
+        assert!(prompt_requests_audio_analysis(
+            "Evaluate the master loudness"
+        ));
+        assert!(!prompt_requests_audio_analysis(
+            "このプロジェクトのテンポとトラック数だけを答えてください"
+        ));
     }
 
     #[test]
