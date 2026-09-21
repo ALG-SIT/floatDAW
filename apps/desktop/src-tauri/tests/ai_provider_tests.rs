@@ -219,6 +219,28 @@ async fn test_list_models_openai_success() {
 }
 
 #[tokio::test]
+async fn test_list_models_excludes_embedding_models_from_chat_picker() {
+    let server = MockServer::start(|_req| {
+        let body = r#"{"data": [{"id": "qwen3.6-35b-a3b"}, {"id": "text-embedding-nomic-embed-text-v1.5"}, {"id": "bge-reranker-v2"}]}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let models = RealAiProvider
+        .list_models(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "qwen3.6-35b-a3b");
+}
+
+#[tokio::test]
 async fn test_list_models_gemini_success() {
     let server = MockServer::start(|_req| {
         let body = r#"{"models": [{"name": "models/gemini-1.5-flash", "displayName": "Flash"}]}"#;

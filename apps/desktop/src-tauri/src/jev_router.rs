@@ -1,10 +1,10 @@
-//! Typed AI-partner routing using TypeSafe Jev with a generation-provider fallback.
+//! Deterministic AI-partner routing with Jev for ambiguous requests.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai_provider::{AiChatRole, AiProvider, AiProviderKind};
+use crate::ai_provider::{AiProvider, AiProviderKind};
 use crate::secrets::RedactedSecret;
 
 const MIN_ROUTE_CONFIDENCE: f64 = 0.45;
@@ -26,8 +26,21 @@ pub enum ResponseMode {
     AskClarifyingQuestion,
 }
 
+/// Where a routing decision came from. This is safe to expose in diagnostics.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteSource {
+    /// Clear project references and edit requests were classified by local rules.
+    Deterministic,
+    /// Jev classified a request that did not match a deterministic rule.
+    Jev,
+    /// Routing was unavailable or too uncertain, so project context was retained safely.
+    #[default]
+    Fallback,
+}
+
 /// Minimal context/tool loading plan. Every field maps to an app-owned capability.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct RoutePlan {
     /// Selected response behavior.
     pub mode: ResponseMode,
@@ -43,6 +56,15 @@ pub struct RoutePlan {
     pub action_catalog: bool,
     /// Expose the Batch schema/tool to the answer provider.
     pub command_schema: bool,
+    /// Secret-free route provenance code for diagnostics and UI.
+    #[serde(default)]
+    pub source: RouteSource,
+    /// Stable, secret-free explanation code for the selected route.
+    #[serde(default)]
+    pub reason: String,
+    /// Jev's mode confidence, when Jev made the decision.
+    #[serde(default)]
+    pub confidence: Option<f64>,
 }
 
 impl RoutePlan {
@@ -56,6 +78,9 @@ impl RoutePlan {
             plugin_catalog: false,
             action_catalog: false,
             command_schema: false,
+            source: RouteSource::Fallback,
+            reason: "fallback_project_context".to_owned(),
+            confidence: None,
         }
     }
 
@@ -106,42 +131,306 @@ pub async fn route_prompt(
     has_track_selection: bool,
     has_clip_selection: bool,
     jev: Option<JevConfig<'_>>,
-    provider: &dyn AiProvider,
-    provider_kind: &AiProviderKind,
-    provider_endpoint: &str,
-    provider_model: &str,
-    provider_secret: Option<&RedactedSecret>,
-    timeout: Duration,
+    _provider: &dyn AiProvider,
+    _provider_kind: &AiProviderKind,
+    _provider_endpoint: &str,
+    _provider_model: &str,
+    _provider_secret: Option<&RedactedSecret>,
+    _timeout: Duration,
 ) -> RoutePlan {
-    if let Some(config) = jev
-        && let Ok(plan) = route_with_jev(
+    if let Some(plan) =
+        deterministic_route(prompt, has_project, has_track_selection, has_clip_selection)
+    {
+        return plan.normalize();
+    }
+
+    if let Some(config) = jev {
+        match route_with_jev(
             prompt,
             has_project,
             has_track_selection,
             has_clip_selection,
             config,
-            timeout.min(Duration::from_secs(8)),
+            Duration::from_secs(8),
         )
         .await
-    {
-        return plan.normalize();
+        {
+            Ok(plan) => {
+                return plan.normalize();
+            }
+            Err(error) => {
+                let mut fallback =
+                    fallback_for(has_project, has_track_selection, has_clip_selection);
+                fallback.reason = if error.contains("confidence was too low") {
+                    "fallback_jev_low_confidence".to_owned()
+                } else {
+                    "fallback_jev_unavailable".to_owned()
+                };
+                return fallback.normalize();
+            }
+        }
     }
 
-    route_with_generation_provider(
-        prompt,
-        has_project,
-        has_track_selection,
-        has_clip_selection,
-        provider,
-        provider_kind,
-        provider_endpoint,
-        provider_model,
-        provider_secret,
-        timeout.min(Duration::from_secs(30)),
-    )
-    .await
-    .unwrap_or_else(|_| RoutePlan::conservative())
-    .normalize()
+    let fallback = fallback_for(has_project, has_track_selection, has_clip_selection);
+    fallback.normalize()
+}
+
+/// Classifies clear project-dependent requests without a model call.
+///
+/// `None` means the request is ambiguous enough to use Jev, when configured.
+pub fn deterministic_route(
+    prompt: &str,
+    has_project: bool,
+    has_track_selection: bool,
+    has_clip_selection: bool,
+) -> Option<RoutePlan> {
+    let prompt = prompt.to_lowercase();
+    let is_instructional_question = contains_any(
+        &prompt,
+        &[
+            "how do i ",
+            "how can i ",
+            "how to ",
+            "what should i ",
+            "どうやって",
+            "するには",
+            "方法を",
+            "方法は",
+            "したほうがいい",
+        ],
+    );
+    let asks_for_edit = contains_any(
+        &prompt,
+        &[
+            "追加して",
+            "追加してください",
+            "追加したい",
+            "加えて",
+            "作って",
+            "作成して",
+            "作成してください",
+            "変更して",
+            "変更してください",
+            "調整して",
+            "調整してください",
+            "下げて",
+            "上げて",
+            "削除して",
+            "消して",
+            "移動して",
+            "並べ替えて",
+            "編集して",
+            "生成して",
+            "組んで",
+            "入れて",
+            "提案して",
+            "please add",
+            "add a ",
+            "add the ",
+            "create ",
+            "change ",
+            "modify ",
+            "adjust ",
+            "set the ",
+            "lower ",
+            "raise ",
+            "remove ",
+            "delete ",
+            "move ",
+            "arrange ",
+            "compose ",
+            "generate ",
+            "insert ",
+        ],
+    );
+    let project_reference = contains_any(
+        &prompt,
+        &[
+            "このプロジェクト",
+            "現在のプロジェクト",
+            "この曲",
+            "現在の曲",
+            "楽曲",
+            "トラック",
+            "クリップ",
+            "テンポ",
+            "bpm",
+            "アレンジ",
+            "ミックス",
+            "選択中",
+            "選択した",
+            "エフェクト",
+            "音源",
+            "全体",
+            "timeline",
+            "project",
+            "current song",
+            "this song",
+            "track",
+            "clip",
+            "tempo",
+            "arrangement",
+            "mix",
+            "selected",
+            "plugin",
+            "effect",
+        ],
+    );
+    let explicit_current_project_reference = contains_any(
+        &prompt,
+        &[
+            "このプロジェクト",
+            "現在のプロジェクト",
+            "この曲",
+            "現在の曲",
+            "このトラック",
+            "このクリップ",
+            "選択中",
+            "選択した",
+            "this project",
+            "current project",
+            "this song",
+            "current song",
+            "this track",
+            "this clip",
+            "selected",
+        ],
+    );
+
+    if is_instructional_question && !explicit_current_project_reference {
+        return Some(RoutePlan {
+            mode: ResponseMode::AnswerOnly,
+            project_summary: false,
+            selection_detail: false,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            source: RouteSource::Deterministic,
+            reason: "general_how_to_question".to_owned(),
+            confidence: None,
+        });
+    }
+
+    if asks_for_edit && !is_instructional_question {
+        let plan = if has_project {
+            RoutePlan {
+                mode: ResponseMode::ProposeProjectEdit,
+                project_summary: true,
+                selection_detail: has_track_selection || has_clip_selection,
+                timeline_structure: contains_any(
+                    &prompt,
+                    &[
+                        "全体",
+                        "すべてのトラック",
+                        "アレンジ",
+                        "構成",
+                        "arrangement",
+                        "all tracks",
+                        "whole song",
+                    ],
+                ),
+                plugin_catalog: contains_any(
+                    &prompt,
+                    &[
+                        "エフェクト",
+                        "プラグイン",
+                        "音源",
+                        "シンセ",
+                        "楽器",
+                        "リバーブ",
+                        "コンプ",
+                        "effect",
+                        "plugin",
+                        "instrument",
+                        "synth",
+                        "reverb",
+                        "compressor",
+                        "delay",
+                        "eq",
+                    ],
+                ),
+                action_catalog: true,
+                command_schema: true,
+                source: RouteSource::Deterministic,
+                reason: "explicit_edit_request".to_owned(),
+                confidence: None,
+            }
+        } else {
+            RoutePlan {
+                mode: ResponseMode::AskClarifyingQuestion,
+                project_summary: false,
+                selection_detail: false,
+                timeline_structure: false,
+                plugin_catalog: false,
+                action_catalog: false,
+                command_schema: false,
+                source: RouteSource::Deterministic,
+                reason: "no_active_project".to_owned(),
+                confidence: None,
+            }
+        };
+        return Some(plan.normalize());
+    }
+
+    if project_reference {
+        return Some(RoutePlan {
+            mode: ResponseMode::AnswerWithProjectContext,
+            project_summary: true,
+            selection_detail: has_track_selection || has_clip_selection,
+            timeline_structure: contains_any(
+                &prompt,
+                &[
+                    "全体",
+                    "すべて",
+                    "構成",
+                    "アレンジ",
+                    "all tracks",
+                    "whole song",
+                    "arrangement",
+                    "timeline",
+                ],
+            ),
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            source: RouteSource::Deterministic,
+            reason: "explicit_project_reference".to_owned(),
+            confidence: None,
+        });
+    }
+
+    None
+}
+
+fn contains_any(text: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| text.contains(term))
+}
+
+fn fallback_for(
+    has_project: bool,
+    has_track_selection: bool,
+    has_clip_selection: bool,
+) -> RoutePlan {
+    if !has_project {
+        return RoutePlan {
+            mode: ResponseMode::AnswerOnly,
+            project_summary: false,
+            selection_detail: false,
+            timeline_structure: false,
+            plugin_catalog: false,
+            action_catalog: false,
+            command_schema: false,
+            source: RouteSource::Fallback,
+            reason: "fallback_no_project".to_owned(),
+            confidence: None,
+        };
+    }
+    RoutePlan {
+        selection_detail: has_track_selection || has_clip_selection,
+        reason: "fallback_project_context".to_owned(),
+        ..RoutePlan::conservative()
+    }
 }
 
 #[derive(Deserialize)]
@@ -248,57 +537,10 @@ fn plan_from_jev_answers(
         plugin_catalog: enabled("plugin_catalog"),
         action_catalog: enabled("action_catalog"),
         command_schema: enabled("command_schema"),
+        source: RouteSource::Jev,
+        reason: "jev_classified_ambiguous_request".to_owned(),
+        confidence: mode.confidence,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn route_with_generation_provider(
-    prompt: &str,
-    has_project: bool,
-    has_track_selection: bool,
-    has_clip_selection: bool,
-    provider: &dyn AiProvider,
-    provider_kind: &AiProviderKind,
-    endpoint: &str,
-    model: &str,
-    secret: Option<&RedactedSecret>,
-    timeout: Duration,
-) -> Result<RoutePlan, String> {
-    let instruction = r#"Return only one compact JSON object. Classify the user's request and select only the context required to answer it. mode must be answer_only, answer_with_project_context, propose_project_edit, or ask_clarifying_question. Boolean fields: project_summary, selection_detail, timeline_structure, plugin_catalog, action_catalog, command_schema. command_schema may be true only for propose_project_edit."#;
-    let state = serde_json::json!({
-        "prompt": prompt,
-        "has_project": has_project,
-        "has_selected_track": has_track_selection,
-        "has_selected_clip": has_clip_selection,
-    });
-    let response = provider
-        .chat(
-            provider_kind,
-            endpoint,
-            model,
-            secret,
-            &[AiChatRole {
-                role: "user".to_owned(),
-                content: state.to_string(),
-            }],
-            Some(instruction),
-            None,
-            None,
-            timeout,
-            false,
-        )
-        .await?;
-    parse_route_json(&response.text)
-}
-
-fn parse_route_json(text: &str) -> Result<RoutePlan, String> {
-    let trimmed = text.trim();
-    let unfenced = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .unwrap_or(trimmed);
-    let candidate = unfenced.strip_suffix("```").unwrap_or(unfenced).trim();
-    serde_json::from_str(candidate).map_err(|_| "Routing model returned invalid JSON".to_owned())
 }
 
 #[cfg(test)]
@@ -315,6 +557,9 @@ mod tests {
             plugin_catalog: false,
             action_catalog: false,
             command_schema: false,
+            source: RouteSource::Deterministic,
+            reason: "test".to_owned(),
+            confidence: None,
         }
         .normalize();
         assert!(plan.project_summary);
@@ -325,12 +570,129 @@ mod tests {
     }
 
     #[test]
-    fn parses_fenced_fallback_json() {
-        let plan = parse_route_json(
-            "```json\n{\"mode\":\"answer_only\",\"project_summary\":false,\"selection_detail\":false,\"timeline_structure\":false,\"plugin_catalog\":false,\"action_catalog\":false,\"command_schema\":false}\n```",
+    fn clear_project_question_uses_context_without_a_model_router() {
+        let plan = deterministic_route(
+            "このプロジェクトのテンポとトラック数は？",
+            true,
+            false,
+            false,
         )
         .unwrap();
-        assert_eq!(plan.mode, ResponseMode::AnswerOnly);
+        assert_eq!(plan.mode, ResponseMode::AnswerWithProjectContext);
+        assert!(plan.project_summary);
+        assert!(!plan.command_schema);
+        assert_eq!(plan.source, RouteSource::Deterministic);
+        assert_eq!(plan.reason, "explicit_project_reference");
+    }
+
+    #[test]
+    fn deterministic_project_routing_is_table_driven() {
+        let cases = [
+            (
+                "このプロジェクトのテンポとトラック数は？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "What's the current song tempo?",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "現在の曲にリバーブを追加してください",
+                true,
+                ResponseMode::ProposeProjectEdit,
+            ),
+            (
+                "Add a bass track",
+                false,
+                ResponseMode::AskClarifyingQuestion,
+            ),
+            ("How do I add a bass track?", true, ResponseMode::AnswerOnly),
+            (
+                "このプロジェクトにどうやってリバーブを追加しますか？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+        ];
+
+        for (prompt, has_project, expected_mode) in cases {
+            let route = deterministic_route(prompt, has_project, false, false)
+                .unwrap_or_else(|| panic!("expected deterministic route for prompt: {prompt}"));
+            assert_eq!(route.mode, expected_mode, "prompt: {prompt}");
+            if expected_mode != ResponseMode::ProposeProjectEdit {
+                assert!(!route.command_schema, "prompt: {prompt}");
+            }
+        }
+    }
+
+    #[test]
+    fn jev_choice_confidence_and_context_probabilities_are_distinct() {
+        let cases = [(0.44, false), (0.45, true), (0.90, true)];
+        for (confidence, accepted) in cases {
+            let answers = std::collections::HashMap::from([
+                (
+                    "mode".to_owned(),
+                    JevAnswer {
+                        choice: Some(ResponseMode::AnswerWithProjectContext),
+                        confidence: Some(confidence),
+                        noul: None,
+                    },
+                ),
+                (
+                    "project_summary".to_owned(),
+                    JevAnswer {
+                        choice: None,
+                        confidence: None,
+                        noul: Some(0.72),
+                    },
+                ),
+                (
+                    "selection_detail".to_owned(),
+                    JevAnswer {
+                        choice: None,
+                        confidence: None,
+                        noul: Some(0.49),
+                    },
+                ),
+            ]);
+            let result = plan_from_jev_answers(&answers);
+            assert_eq!(result.is_ok(), accepted, "confidence: {confidence}");
+            if let Ok(route) = result {
+                assert_eq!(route.confidence, Some(confidence));
+                assert!(route.project_summary);
+                assert!(!route.selection_detail);
+            }
+        }
+    }
+
+    #[test]
+    fn clear_edit_request_gets_proposal_capabilities_without_router_call() {
+        let plan =
+            deterministic_route("現在の曲にReverbを追加してください", true, false, false).unwrap();
+        assert_eq!(plan.mode, ResponseMode::ProposeProjectEdit);
+        assert!(plan.command_schema);
+        assert!(plan.action_catalog);
+        assert!(plan.plugin_catalog);
+        assert_eq!(plan.reason, "explicit_edit_request");
+    }
+
+    #[test]
+    fn edit_request_without_a_project_asks_for_one() {
+        let plan = deterministic_route("Add a bass track", false, false, false).unwrap();
+        assert_eq!(plan.mode, ResponseMode::AskClarifyingQuestion);
+        assert!(!plan.command_schema);
+        assert_eq!(plan.reason, "no_active_project");
+    }
+
+    #[test]
+    fn ambiguous_requests_fall_back_to_project_context_not_generation_router() {
+        let plan = fallback_for(true, false, false);
+        assert_eq!(plan.mode, ResponseMode::AnswerWithProjectContext);
+        assert!(plan.project_summary);
+        assert!(!plan.command_schema);
+        assert_eq!(plan.source, RouteSource::Fallback);
+        assert_eq!(plan.reason, "fallback_project_context");
     }
 
     #[test]
@@ -343,6 +705,9 @@ mod tests {
             plugin_catalog: true,
             action_catalog: true,
             command_schema: true,
+            source: RouteSource::Deterministic,
+            reason: "test".to_owned(),
+            confidence: None,
         }
         .normalize();
         assert_eq!(
@@ -355,6 +720,9 @@ mod tests {
                 plugin_catalog: false,
                 action_catalog: false,
                 command_schema: false,
+                source: RouteSource::Deterministic,
+                reason: "test".to_owned(),
+                confidence: None,
             }
         );
     }

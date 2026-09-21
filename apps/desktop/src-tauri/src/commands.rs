@@ -1243,6 +1243,8 @@ pub struct ChatAiResult {
     pub response: crate::ai_provider::AiResponse,
     pub draft_id: Option<uuid::Uuid>,
     pub base_revision: Option<u64>,
+    /// Secret-free route provenance and context flags for diagnostics.
+    pub route: crate::jev_router::RoutePlan,
 }
 
 pub(crate) struct UnregisterGuard<'a> {
@@ -1294,6 +1296,7 @@ where
         response,
         draft_id,
         base_revision,
+        route: crate::jev_router::RoutePlan::conservative(),
     })
 }
 
@@ -1513,7 +1516,7 @@ pub(crate) async fn chat_ai_core(
         }
     };
 
-    finalize_ai_response(
+    let mut result = finalize_ai_response(
         chat_res?,
         &cancellation_token,
         route.allows_proposal(),
@@ -1522,7 +1525,9 @@ pub(crate) async fn chat_ai_core(
                 .propose_ai_batch(batch)
                 .map_err(|error| proposal_error_string(&error))
         },
-    )
+    )?;
+    result.route = route;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1591,6 +1596,10 @@ pub async fn chat_ai(
         request_id: &request_id,
         generation,
     };
+    let _ = app.emit(
+        "float://ai-progress",
+        serde_json::json!({ "request_id": request_id, "stage": "routing" }),
+    );
     let route = tokio::select! {
         route = crate::jev_router::route_prompt(
             prompt,
@@ -1872,6 +1881,9 @@ mod tests {
                 plugin_catalog: true,
                 action_catalog: true,
                 command_schema: true,
+                source: crate::jev_router::RouteSource::Deterministic,
+                reason: "test".to_owned(),
+                confidence: None,
             },
         );
 

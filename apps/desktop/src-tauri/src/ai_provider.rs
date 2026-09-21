@@ -277,6 +277,7 @@ impl AiProvider for RealAiProvider {
                     Ok(body
                         .data
                         .into_iter()
+                        .filter(|model| is_generation_model_candidate(&model.id))
                         .map(|m| AiModelInfo {
                             name: m.id.clone(),
                             id: m.id,
@@ -323,6 +324,7 @@ impl AiProvider for RealAiProvider {
                     Ok(body
                         .models
                         .into_iter()
+                        .filter(|model| is_generation_model_candidate(&model.name))
                         .map(|m| {
                             let short_id = m
                                 .name
@@ -861,6 +863,26 @@ impl AiProvider for RealAiProvider {
             }
         })
     }
+}
+
+/// Keeps common embedding and reranking model identifiers out of chat model pickers.
+///
+/// OpenAI-compatible local model endpoints do not expose a consistent capability
+/// field, so this conservative identifier filter covers common non-generative names.
+fn is_generation_model_candidate(identifier: &str) -> bool {
+    let identifier = identifier.to_ascii_lowercase();
+    ![
+        "embed",
+        "embedding",
+        "nomic-embed",
+        "bge-",
+        "e5-",
+        "gte-",
+        "rerank",
+        "cross-encoder",
+    ]
+    .iter()
+    .any(|marker| identifier.contains(marker))
 }
 
 /// A registry to track active AI requests and support cooperative cancellation using CancellationToken.
