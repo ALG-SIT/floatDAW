@@ -34,6 +34,10 @@ import {
   calculateContextWidth,
   calculateGridColumns,
   AiRequestGate,
+  resolveAiScope,
+  planDependencies,
+  updatePlanSelection,
+  canUseAdjustRouting,
   buildHttpMcpDescriptor,
   buildStdioMcpConfig,
 } from "./App";
@@ -183,6 +187,42 @@ describe("parallel proposal selection", () => {
 });
 
 describe("AI request and MCP client helpers", () => {
+  it("uses whole-project scope unless a concrete selection scope is requested", () => {
+    expect(resolveAiScope("project", { trackId: "track-1", clipId: "clip-1" })).toEqual({
+      trackId: null,
+      clipId: null,
+    });
+    expect(resolveAiScope("selection", { trackId: "track-1", clipId: "clip-1" })).toEqual({
+      trackId: "track-1",
+      clipId: "clip-1",
+    });
+    expect(resolveAiScope("selection", {})).toEqual({ trackId: null, clipId: null });
+  });
+
+  it("shows and enforces dependencies when selecting plan commands", () => {
+    const plan = [
+      { command_index: 0, action_id: "add_track", label: "Add track", enabled: true },
+      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true },
+      { command_index: 2, action_id: "add_notes", label: "Add notes", enabled: true },
+    ];
+    expect(planDependencies(plan).get(2)).toEqual([0, 1]);
+    expect(updatePlanSelection(plan, [], 2, true)).toEqual([0, 1, 2]);
+    expect(updatePlanSelection(plan, [0, 1, 2], 0, false)).toEqual([]);
+  });
+
+  it("offers Adjust only when every planned operation is parameter-only", () => {
+    const parameterPlan = [
+      { command_index: 0, action_id: "set_track_param", label: "Change gain", enabled: true },
+    ];
+    const structuralPlan = [
+      ...parameterPlan,
+      { command_index: 1, action_id: "add_clip", label: "Add clip", enabled: true },
+    ];
+    expect(canUseAdjustRouting(parameterPlan)).toBe(true);
+    expect(canUseAdjustRouting(structuralPlan)).toBe(false);
+    expect(canUseAdjustRouting([])).toBe(false);
+  });
+
   it("allows one active AI request and rejects late results after cancellation", () => {
     const gate = new AiRequestGate();
     expect(gate.tryStart("request-a")).toBe(true);

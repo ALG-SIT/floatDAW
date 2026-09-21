@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Vietnamese UI dictionary. Keys must exactly match the English dictionary. */
 export const vi: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Kéo lên hoặc xuống · Shift: chỉnh tinh · Nhấp đúp: đặt lại · Nhấp vào giá trị để nhập",
   "song.previewLoading": "Đang tải dạng sóng…",
   "song.previewUnavailable": "Không có dạng sóng",

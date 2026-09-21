@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Italian UI dictionary. Keys must exactly match the English dictionary. */
 export const it: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Trascina su o giù · Maiusc: regolazione fine · Doppio clic: ripristina · Clic sul valore per digitarlo",
   "song.previewLoading": "Caricamento forma d’onda…",
   "song.previewUnavailable": "Forma d’onda non disponibile",

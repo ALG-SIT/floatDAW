@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Norwegian Bokmål UI dictionary. Keys must exactly match the English dictionary. */
 export const nb: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Dra opp eller ned · Shift: finjustering · Dobbeltklikk: tilbakestill · Klikk på verdien for å skrive",
   "song.previewLoading": "Laster inn bølgeform …",
   "song.previewUnavailable": "Bølgeform er ikke tilgjengelig",

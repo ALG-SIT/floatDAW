@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Danish UI dictionary. Keys must exactly match the English dictionary. */
 export const da: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Træk op eller ned · Skift: finjustering · Dobbeltklik: nulstil · Klik på værdien for at skrive",
   "song.previewLoading": "Indlæser bølgeform…",
   "song.previewUnavailable": "Bølgeform ikke tilgængelig",

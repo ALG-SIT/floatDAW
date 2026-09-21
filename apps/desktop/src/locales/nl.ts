@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Dutch UI dictionary. Keys must exactly match the English dictionary. */
 export const nl: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Sleep omhoog of omlaag · Shift: fijn afstellen · Dubbelklik: herstellen · Klik op de waarde om te typen",
   "song.previewLoading": "Golfvorm laden…",
   "song.previewUnavailable": "Golfvorm niet beschikbaar",

@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Turkish UI dictionary. Keys must exactly match the English dictionary. */
 export const tr: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Yukarı veya aşağı sürükleyin · Shift: ince ayar · Çift tıklama: sıfırla · Yazmak için değere tıklayın",
   "song.previewLoading": "Dalga formu yükleniyor…",
   "song.previewUnavailable": "Dalga formu kullanılamıyor",

@@ -2489,6 +2489,19 @@ p {
 .partner-tab-count { display: inline-grid; min-width: 17px; height: 17px; margin-left: 6px; place-items: center; border-radius: 999px; color: var(--text-primary); background: var(--surface-3); font-size: 9px; }
 .partner-proposals-heading { margin-top: 10px; }
 .partner-panel > .proposal-list { min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 2px 2px 12px; }
+.proposal-card .card-actions { position: sticky; bottom: 0; z-index: 3; margin: 8px -8px -8px; border-top: 1px solid var(--line); padding: 8px; background: color-mix(in srgb, var(--surface-2) 94%, transparent); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+.app-shell.partner-fullscreen > .ai-pane:not([hidden]) { position: fixed; z-index: 100; inset: 14px; display: block; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; padding: 16px 24px; box-shadow: 0 16px 56px var(--shadow-color); }
+.partner-fullscreen .partner-panel { height: calc(100vh - 70px); }
+.ai-route-details { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; color: var(--text-secondary); font-size: 10px; }
+.ai-route-details summary { cursor: pointer; }
+.ai-route-details p { margin: 5px 0; }
+.ai-route-context { display: grid; gap: 2px; margin-top: 4px; }
+.ai-route-context strong { color: var(--text-primary); }
+.ai-scope-select { display: flex !important; align-items: center; gap: 5px; margin-left: auto; color: var(--text-secondary); white-space: nowrap; }
+.ai-scope-select select { max-width: 140px; border: 1px solid var(--line); border-radius: 5px; padding: 4px 20px 4px 6px; color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: 10px; }
+.text-link { border: 0; padding: 0; color: var(--draft-accent); background: transparent; font: inherit; text-decoration: underline; cursor: pointer; }
+.text-link:hover { color: var(--text-primary); }
+.ai-plan-dependency { grid-column: 2; color: var(--text-secondary); font-size: 9px; }
 .ai-chat-composer {
   position: relative;
   z-index: 2;

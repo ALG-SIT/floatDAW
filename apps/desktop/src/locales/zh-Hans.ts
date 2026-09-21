@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Simplified Chinese UI dictionary. Keys must exactly match the English dictionary. */
 export const zhHans: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "上下拖动 · Shift：微调 · 双击：重置 · 点按数值可输入",
   "song.previewLoading": "正在载入波形…",
   "song.previewUnavailable": "波形不可用",

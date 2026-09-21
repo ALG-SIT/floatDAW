@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** German UI dictionary. Keys must exactly match the English dictionary. */
 export const de: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Auf/ab ziehen · Umschalt: fein · Doppelklick: zurücksetzen · Wert anklicken: eingeben",
   "song.previewLoading": "Wellenform wird geladen…",
   "song.previewUnavailable": "Wellenform nicht verfügbar",

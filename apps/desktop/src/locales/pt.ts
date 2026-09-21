@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Portuguese (Brazilian) UI dictionary. Keys must exactly match the English dictionary. */
 export const pt: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Arraste para cima ou para baixo · Shift: ajuste fino · Clique duplo: redefinir · Clique no valor para digitar",
   "song.previewLoading": "Carregando forma de onda…",
   "song.previewUnavailable": "Forma de onda indisponível",

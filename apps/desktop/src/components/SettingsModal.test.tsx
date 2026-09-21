@@ -174,7 +174,7 @@ describe("SettingsModal", () => {
         },
       },
     });
-    expect(html).toContain("Automatically route each request");
+    expect(html).toContain("Use Jev for ambiguous requests");
     expect(html).toContain("settings-jev-endpoint");
     expect(html).toContain("settings-jev-secret");
     expect(html).toContain("Audio, files, and project contents are not sent.");

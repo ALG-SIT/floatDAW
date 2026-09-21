@@ -1,7 +1,9 @@
+import { en } from "./en";
 import type { MessageKey } from "./en";
 
 /** Swedish UI dictionary. Keys must exactly match the English dictionary. */
 export const sv: Record<MessageKey, string> = {
+  ...en,
   "knob.help": "Dra uppåt eller nedåt · Skift: finjustering · Dubbelklick: återställ · Klicka på värdet för att skriva",
   "song.previewLoading": "Läser in vågform …",
   "song.previewUnavailable": "Vågformen är inte tillgänglig",

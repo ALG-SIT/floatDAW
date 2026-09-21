@@ -46,7 +46,96 @@ export interface ChatMessage {
   provider?: string;
   scope?: string;
   draftId?: string;
+  route?: AiRouteSummary;
   streaming?: boolean;
+}
+
+interface AiRouteSummary {
+  mode: "answer_only" | "answer_with_project_context" | "propose_project_edit" | "ask_clarifying_question";
+  project_summary: boolean;
+  selection_detail: boolean;
+  timeline_structure: boolean;
+  plugin_catalog: boolean;
+  action_catalog: boolean;
+  command_schema: boolean;
+  source: "deterministic" | "jev" | "fallback";
+  reason: string;
+  confidence: number | null;
+}
+
+export type AiScopeMode = "project" | "selection";
+
+export function resolveAiScope(
+  mode: AiScopeMode,
+  selection: { trackId?: string | null; clipId?: string | null },
+): { trackId: string | null; clipId: string | null } {
+  if (mode === "selection" && selection.trackId) {
+    return { trackId: selection.trackId, clipId: selection.clipId ?? null };
+  }
+  return { trackId: null, clipId: null };
+}
+
+type AiPlanStep = Draft["plan"][number];
+
+const PLAN_TRACK_CREATION = new Set(["add_clip", "insert_effect", "add_notes", "add_midi_events"]);
+const PLAN_CLIP_CREATION = new Set(["add_notes", "add_midi_events"]);
+
+export function planDependencies(plan: AiPlanStep[]): Map<number, number[]> {
+  const trackAdd = plan.find((step) => step.action_id === "add_track")?.command_index;
+  const clipAdd = plan.find((step) => step.action_id === "add_clip")?.command_index;
+  const dependencies = new Map<number, number[]>();
+  for (const step of plan) {
+    const required: number[] = [];
+    if (trackAdd !== undefined && PLAN_TRACK_CREATION.has(step.action_id) && step.command_index !== trackAdd) {
+      required.push(trackAdd);
+    }
+    if (clipAdd !== undefined && PLAN_CLIP_CREATION.has(step.action_id) && step.command_index !== clipAdd) {
+      required.push(clipAdd);
+    }
+    if (required.length > 0) dependencies.set(step.command_index, required);
+  }
+  return dependencies;
+}
+
+export function updatePlanSelection(
+  plan: AiPlanStep[],
+  selectedIndices: number[],
+  commandIndex: number,
+  enabled: boolean,
+): number[] {
+  const dependencies = planDependencies(plan);
+  const selected = new Set(selectedIndices);
+  if (enabled) {
+    const addDependencies = (index: number) => {
+      for (const dependency of dependencies.get(index) ?? []) {
+        if (!selected.has(dependency)) {
+          selected.add(dependency);
+          addDependencies(dependency);
+        }
+      }
+      selected.add(index);
+    };
+    addDependencies(commandIndex);
+  } else {
+    const removeDependents = (index: number) => {
+      selected.delete(index);
+      for (const [dependent, required] of dependencies) {
+        if (required.includes(index) && selected.has(dependent)) removeDependents(dependent);
+      }
+    };
+    removeDependents(commandIndex);
+  }
+  return [...selected].sort((a, b) => a - b);
+}
+
+export function canUseAdjustRouting(plan: AiPlanStep[]): boolean {
+  const parameterOnly = new Set([
+    "set_track_param", "set_effect_param", "set_effect_enabled", "set_clip_gain",
+    "set_clip_pitch", "set_note_velocity", "set_midi_event_value", "set_fade",
+    "set_crossfade", "set_tempo", "set_tempo_change_bpm", "set_meter_change_value",
+    "set_loop_region",
+  ]);
+  return plan.length > 0 && plan.every((step) => parameterOnly.has(step.action_id));
 }
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
@@ -157,11 +246,122 @@ function actorLabel(actor: DesktopState["history"][number]["actor"]): string {
   return actor.type === "user" ? "User" : `AI · ${actor.session_id.slice(0, 8)}`;
 }
 
-function diffLine(change: DiffChange): string {
-  const target = change.target.id
-    ? `${change.target.type} ${change.target.id.slice(0, 8)}`
-    : change.target.type;
-  return `${change.operation} ${target}`;
+function objectValue(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function diffLine(change: DiffChange, t: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
+  const operationKeys: Record<DiffChange["operation"], MessageKey> = {
+    add: "partner.diffOperationAdd",
+    delete: "partner.diffOperationDelete",
+    set: "partner.diffOperationSet",
+    move: "partner.diffOperationMove",
+    split: "partner.diffOperationSplit",
+    trim: "partner.diffOperationTrim",
+    set_timebase: "partner.diffOperationSetTimebase",
+  };
+  const targetKeys: Record<DiffChange["target"]["type"], MessageKey> = {
+    project: "partner.diffTargetProject",
+    media: "partner.diffTargetMedia",
+    track: "partner.diffTargetTrack",
+    clip: "partner.diffTargetClip",
+    tempo_change: "partner.diffTargetTempo",
+    marker: "partner.diffTargetMarker",
+    effect: "partner.diffTargetEffect",
+    creative_intent: "partner.diffTargetProject",
+  };
+  const after = objectValue(change.after);
+  const payload = objectValue(after?.value) ?? after;
+  let target = t(targetKeys[change.target.type]);
+  if (change.target.type === "track") {
+    const name = typeof payload?.name === "string" ? payload.name : null;
+    if (name) target = t("partner.diffTrackName", { name });
+  } else if (change.target.type === "clip" && change.operation === "add") {
+    const clipState = objectValue(payload?.clip) ?? payload;
+    const content = objectValue(clipState?.content);
+    const contentValue = objectValue(content?.value) ?? content;
+    const notes = Array.isArray(contentValue?.notes) ? contentValue.notes.length : null;
+    const extent = objectValue(clipState?.extent);
+    const ticks = typeof extent?.len === "number" ? extent.len : null;
+    const bars = ticks === null ? null : Math.max(1, Math.ceil(ticks / 960_000));
+    if (content?.type === "midi" && notes !== null && bars !== null) {
+      target = t("partner.diffMidiClip", { notes, bars });
+    } else if (content?.type === "midi") {
+      target = t("partner.diffMidi");
+    }
+  }
+  return t("partner.diffSummary", { operation: t(operationKeys[change.operation]), target });
+}
+
+function executionStatusLabel(status: Draft["execution_status"], t: (key: MessageKey) => string): string {
+  const keys: Record<Draft["execution_status"], MessageKey> = {
+    queued: "partner.statusQueued",
+    preparing: "partner.statusPreparing",
+    processing: "partner.statusProcessing",
+    preview_available: "partner.statusPreview",
+    applying: "partner.statusApplying",
+    applied: "partner.statusApplied",
+    failed: "partner.statusFailed",
+    cancelled: "partner.statusCancelled",
+    outdated: "partner.statusOutdated",
+  };
+  return t(keys[status]);
+}
+
+function planStepLabel(step: AiPlanStep, t: (key: MessageKey) => string): string {
+  const keys: Record<string, MessageKey> = {
+    add_track: "partner.actionAddTrack",
+    add_clip: "partner.actionAddClip",
+    add_notes: "partner.actionAddNotes",
+    insert_effect: "partner.actionAddEffect",
+    set_track_param: "partner.actionSetTrack",
+    set_effect_param: "partner.actionSetEffect",
+  };
+  return keys[step.action_id] ? t(keys[step.action_id]) : step.label;
+}
+
+function routeSourceLabel(source: AiRouteSummary["source"], t: (key: MessageKey) => string): string {
+  const keys: Record<AiRouteSummary["source"], MessageKey> = {
+    deterministic: "partner.routeSourceDeterministic",
+    jev: "partner.routeSourceJev",
+    fallback: "partner.routeSourceFallback",
+  };
+  return t(keys[source]);
+}
+
+function routeModeLabel(mode: AiRouteSummary["mode"], t: (key: MessageKey) => string): string {
+  const keys: Record<AiRouteSummary["mode"], MessageKey> = {
+    answer_only: "partner.routeModeAnswerOnly",
+    answer_with_project_context: "partner.routeModeProject",
+    propose_project_edit: "partner.routeModeEdit",
+    ask_clarifying_question: "partner.routeModeClarify",
+  };
+  return t(keys[mode]);
+}
+
+function routeReasonLabel(reason: string, t: (key: MessageKey) => string): string {
+  const keys: Record<string, MessageKey> = {
+    explicit_edit_request: "partner.routeReasonExplicitEdit",
+    explicit_project_reference: "partner.routeReasonProjectReference",
+    no_active_project: "partner.routeReasonNoProject",
+    jev_classified_ambiguous_request: "partner.routeReasonJevAmbiguous",
+    fallback_project_context: "partner.routeReasonFallbackProject",
+    fallback_no_project: "partner.routeReasonFallbackNoProject",
+    fallback_jev_low_confidence: "partner.routeReasonFallbackLowConfidence",
+    fallback_jev_unavailable: "partner.routeReasonFallbackUnavailable",
+  };
+  return t(keys[reason] ?? "partner.routeReasonFallbackProject");
+}
+
+function aiStageLabel(stage: "routing" | "context_preparation" | "generation" | "validation", t: (key: MessageKey) => string): string {
+  const keys: Record<typeof stage, MessageKey> = {
+    routing: "partner.stageRouting",
+    context_preparation: "partner.stageContext",
+    generation: "partner.stageGeneration",
+    validation: "partner.stageValidation",
+  };
+  return t(keys[stage]);
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
@@ -1068,12 +1268,33 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef({ follow: true, top: 0 });
+  const [focusPartnerTarget, setFocusPartnerTarget] = useState<{ kind: "chat" | "draft"; id: string } | null>(null);
   useEffect(() => {
     const viewport = chatViewportRef.current;
     if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiStage, setAiStage] = useState<"routing" | "context_preparation" | "generation" | "validation">("routing");
+  const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
+  const [partnerFullScreen, setPartnerFullScreen] = useState(false);
+  const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
+  const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
   const [partnerView, setPartnerView] = useState<"chat" | "proposals">("chat");
+  useEffect(() => {
+    if (!focusPartnerTarget) return;
+    const targetView = focusPartnerTarget.kind === "draft" ? "proposals" : "chat";
+    if (partnerView !== targetView) {
+      setPartnerView(targetView);
+      return;
+    }
+    const selector = focusPartnerTarget.kind === "draft"
+      ? `[data-proposal-id="${focusPartnerTarget.id}"]`
+      : `[data-chat-message-id="${focusPartnerTarget.id}"]`;
+    window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(selector)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setFocusPartnerTarget(null);
+    });
+  }, [focusPartnerTarget, partnerView, ui.drafts]);
   const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
   useEffect(() => {
     if (!aiGenerating) {
@@ -1089,6 +1310,7 @@ export default function App() {
   const [aiError, setAiError] = useState<string | null>(null);
   const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
   const [pendingPromptForConsent, setPendingPromptForConsent] = useState<string | null>(null);
+  const [pendingRefineForConsent, setPendingRefineForConsent] = useState<{ draft: Draft; routing: "replace" | "extend" | "adjust"; feedback: string } | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
   useEffect(() => {
@@ -1102,6 +1324,18 @@ export default function App() {
           ? { ...message, content: message.content + delta, streaming: true }
           : message,
       ));
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ request_id: string; stage: "routing" | "context_preparation" | "generation" | "validation" }>("float://ai-progress", (event) => {
+      const { request_id: requestId, stage } = event.payload;
+      if (aiRequestGateRef.current.isCurrent(requestId)) setAiStage(stage);
     }).then((stop) => {
       if (disposed) stop();
       else unlisten = stop;
@@ -2609,8 +2843,14 @@ export default function App() {
 
 
   const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
-  const aiTargetTrack = selectedTrack ?? tracks.find((track) => track.kind === "audio") ?? tracks[0] ?? null;
-  const aiTargetLabel = selectedClip
+  const hasAiSelection = Boolean(selectedClip || selectedTrack);
+  const effectiveAiScopeMode: AiScopeMode = aiScopeMode === "selection" && hasAiSelection ? "selection" : "project";
+  const aiScope = resolveAiScope(effectiveAiScopeMode, {
+    trackId: selectedClip?.track.track_id ?? selectedTrack?.track_id,
+    clipId: selectedClip?.clip.clip_id,
+  });
+  const aiTargetTrack = aiScope.trackId ? tracks.find((track) => track.track_id === aiScope.trackId) ?? null : null;
+  const aiTargetLabel = aiScope.clipId && selectedClip
     ? `${selectedClip.track.name} · clip ${selectedClip.clip.clip_id.slice(0, 8)}`
     : aiTargetTrack?.name ?? t("aiDock.projectTarget");
 
@@ -2648,6 +2888,50 @@ export default function App() {
     dispatch({ type: "event", event: { type: "drafts_changed", drafts } });
   };
 
+  const submitAiRefine = async (draft: Draft, routing: "replace" | "extend" | "adjust", feedback: string) => {
+    const instruction = feedback.trim();
+    const ai = appSettings?.ai;
+    if (!instruction) return;
+    if (!ai?.provider || !ai.model?.trim()) {
+      setAiError(t("ai.errorModelRequired"));
+      return;
+    }
+    if (ai.provider === "gemini" && !ai.cloud_consent) {
+      setPendingRefineForConsent({ draft, routing, feedback: instruction });
+      setShowCloudConsentWarning(true);
+      return;
+    }
+
+    setRefiningDraftIds((current) => new Set(current).add(draft.draft_id));
+    const succeeded = await run(async () => {
+      const result = await invoke<{ draft_id: string }>("refine_ai_draft", {
+        parentDraftId: draft.draft_id,
+        routing,
+        feedback: instruction,
+        requestId: crypto.randomUUID(),
+        provider: ai.provider,
+        endpoint: ai.endpoint || null,
+        model: ai.model,
+      });
+      await refreshDraftProjection();
+      setChatMessages((messages) => [...messages, {
+        id: `refine-${result.draft_id}`,
+        role: "model",
+        content: t("partner.refineCreated"),
+        provider: ai.provider ?? undefined,
+        scope: t("ai.scopeProject"),
+        draftId: result.draft_id,
+      }]);
+      setRefineFeedback((current) => ({ ...current, [draft.draft_id]: "" }));
+    }, false);
+    setRefiningDraftIds((current) => {
+      const next = new Set(current);
+      next.delete(draft.draft_id);
+      return next;
+    });
+    if (!succeeded) setAiError(t("partner.refineFailed"));
+  };
+
   const handleCloudConsentAgree = async () => {
     setShowCloudConsentWarning(false);
     if (appSettings?.ai) {
@@ -2658,6 +2942,10 @@ export default function App() {
     if (pendingPromptForConsent) {
       void submitAiPrompt(pendingPromptForConsent);
       setPendingPromptForConsent(null);
+    }
+    if (pendingRefineForConsent) {
+      void submitAiRefine(pendingRefineForConsent.draft, pendingRefineForConsent.routing, pendingRefineForConsent.feedback);
+      setPendingRefineForConsent(null);
     }
   };
 
@@ -2705,7 +2993,7 @@ export default function App() {
     }
 
     // Determine target scope string for frontend logs
-    const scopeStr = selectedClip
+    const scopeStr = aiScope.clipId && selectedClip
       ? t("ai.scopeClip", { id: selectedClip.clip.clip_id.slice(0, 8) })
       : aiTargetTrack
       ? t("ai.scopeTrack", { name: aiTargetTrack.name })
@@ -2730,6 +3018,7 @@ export default function App() {
     setLastPrompt(prompt);
     chatScrollRef.current.follow = true;
     setAiGenerating(true);
+    setAiStage("routing");
     setAiError(null);
 
     const reqId = crypto.randomUUID();
@@ -2753,6 +3042,7 @@ export default function App() {
         response: { text: string; proposed_batch: any };
         draft_id?: string;
         base_revision?: number;
+        route: AiRouteSummary;
       }
 
       const res = await invoke<ChatAiResult>("chat_ai", {
@@ -2762,8 +3052,8 @@ export default function App() {
         model,
         messages: apiMessages,
         timeoutSeconds,
-        scopeTrackId: aiTargetTrack?.track_id || null,
-        scopeClipId: selectedClip?.clip?.clip_id || null,
+        scopeTrackId: aiScope.trackId,
+        scopeClipId: aiScope.clipId,
       });
 
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
@@ -2775,6 +3065,7 @@ export default function App() {
         provider,
         scope: scopeStr,
         draftId: res.draft_id,
+        route: res.route,
         streaming: false,
       };
 
@@ -2875,7 +3166,7 @@ export default function App() {
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomTab} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomTab} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}${partnerFullScreen ? " partner-fullscreen" : ""}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -3695,11 +3986,11 @@ export default function App() {
 
       <aside className="ai-pane" aria-label={t("inspector.askPartner")} hidden={!contextOpen}>
         <div className="context-header">
-          <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{contextTab[0].toUpperCase() + contextTab.slice(1)}</h2></div>
+          <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
           <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
         <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")}>
-          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{tab}</button>)}
+          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
         </nav>
         {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel">
           <div className="semantic-panel">
@@ -3734,6 +4025,9 @@ export default function App() {
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
+            <button className="secondary icon-button partner-settings-button" aria-label={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} title={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} onClick={() => setPartnerFullScreen((value) => !value)}>
+              <Icon name={partnerFullScreen ? "collapse" : "expand"} />
+            </button>
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
@@ -3768,7 +4062,7 @@ export default function App() {
               ) : (
                 <>
                   {chatMessages.map((msg) => (
-                    <div key={msg.id} className={`chat-message role-${msg.role}`}>
+                    <div key={msg.id} className={`chat-message role-${msg.role}`} data-chat-message-id={msg.id}>
                       <div className="chat-message-meta">
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                         <span>{msg.provider} · {msg.scope}</span>
@@ -3779,7 +4073,7 @@ export default function App() {
                             <span /><span /><span /><span /><span /><span /><span />
                           </div>
                           <div className="ai-magic-copy">
-                            <strong>{aiElapsedSeconds < 2 ? t("partner.preparing") : t("partner.thinking")}</strong>
+                            <strong>{aiStageLabel(aiStage, t)}</strong>
                             <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
                           <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.cancel")} title={t("partner.cancel")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
@@ -3790,8 +4084,19 @@ export default function App() {
                       {msg.draftId && (
                         <div className="chat-message-draft">
                           <span>{t("partner.draftGenerated")}</span>
-                          <code>{msg.draftId.slice(0, 8)}</code>
+                          <button type="button" className="text-link" onClick={() => setFocusPartnerTarget({ kind: "draft", id: msg.draftId! })}>{msg.draftId.slice(0, 8)} · {t("partner.openDraft")}</button>
                         </div>
+                      )}
+                      {msg.route && (
+                        <details className="ai-route-details">
+                          <summary>{t("partner.routeDetails")} · {routeSourceLabel(msg.route.source, t)} · {routeModeLabel(msg.route.mode, t)}</summary>
+                          <p>{routeReasonLabel(msg.route.reason, t)}</p>
+                          {msg.route.confidence !== null && <small>{t("partner.routeConfidence", { value: Math.round(msg.route.confidence * 100) })}</small>}
+                          <div className="ai-route-context">
+                            <strong>{t("partner.routeContext")}</strong>
+                            {[msg.route.project_summary && t("partner.routeContextProject"), msg.route.selection_detail && t("partner.routeContextSelection"), msg.route.timeline_structure && t("partner.routeContextTimeline"), msg.route.plugin_catalog && t("partner.routeContextPlugins"), msg.route.action_catalog && t("partner.routeContextActions"), msg.route.command_schema && t("partner.routeContextSchema")].filter(Boolean).join(" · ") || t("common.na")}
+                          </div>
+                        </details>
                       )}
                     </div>
                   ))}
@@ -3818,6 +4123,13 @@ export default function App() {
                 <div className="ai-chat-target">
                   <Icon name="target" />
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
+                  <label className="ai-scope-select">
+                    <span>{t("ai.scopeMode")}</span>
+                    <select aria-label={t("ai.scopeMode")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
+                      <option value="project">{t("ai.scopeProjectOption")}</option>
+                      <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
+                    </select>
+                  </label>
                 </div>
                 <div className="ai-prompt-field">
                   <label>
@@ -3862,14 +4174,21 @@ export default function App() {
                   className="proposal-card"
                   key={draft.draft_id}
                   data-proposal-branch={proposalBranchKey(draft)}
+                  data-proposal-id={draft.draft_id}
                 >
                   <div className="proposal-meta">
                     <span>{t("partner.sourceAi")} · {draft.session_id.slice(0, 8)}</span>
                     {draft.destructive && <b>{t("partner.destructive")}</b>}
                   </div>
                   <h3>{draft.label}</h3>
+                  {chatMessages.some((message) => message.draftId === draft.draft_id) && (
+                    <button type="button" className="text-link proposal-origin-link" onClick={() => {
+                      const origin = chatMessages.find((message) => message.draftId === draft.draft_id);
+                      if (origin) setFocusPartnerTarget({ kind: "chat", id: origin.id });
+                    }}>{t("partner.originMessage")}</button>
+                  )}
                   <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
-                    <strong>{draft.execution_status.replaceAll("_", " ")}</strong>
+                    <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
                     <span>{t("aiDock.target")}: {draft.scope_summary}</span>
                     <small>Snapshot {draft.base_revision}</small>
                   </div>
@@ -3888,20 +4207,28 @@ export default function App() {
                                 return {
                                   ...current,
                                   [draft.draft_id]: event.target.checked
-                                    ? [...existing, step.command_index].sort((a, b) => a - b)
-                                    : existing.filter((index) => index !== step.command_index),
+                                    ? updatePlanSelection(draft.plan, existing, step.command_index, true)
+                                    : updatePlanSelection(draft.plan, existing, step.command_index, false),
                                 };
                               })}
                             />
-                            <span><strong>{step.label}</strong><small>{step.action_id}</small></span>
+                            <span>
+                              <strong>{planStepLabel(step, t)}</strong>
+                              {(planDependencies(draft.plan).get(step.command_index) ?? []).length > 0 && (
+                                <small className="ai-plan-dependency">{t("partner.planDependsOn", { steps: (planDependencies(draft.plan).get(step.command_index) ?? []).map((index) => planStepLabel(draft.plan.find((item) => item.command_index === index) ?? step, t)).join(" · ") })}</small>
+                              )}
+                              <details><summary>{t("partner.commandDetails")}</summary><code>{step.action_id}</code></details>
+                            </span>
                           </label>
                         );
                       })}
-                      <div className="ai-plan-strength">
-                        <span>{t("partner.strength")}</span>
-                        <Knob label={t("partner.strength")} value={planStrength[draft.draft_id] ?? draft.strength} min={0} max={1} step={0.05} defaultValue={draft.strength}
-                          format={value => `${Math.round(value * 100)}%`} onChange={value => setPlanStrength(current => ({ ...current, [draft.draft_id]: value }))} onCommit={() => {}} />
-                      </div>
+                      {draft.plan.some((step) => ["set_track_param", "set_effect_param", "set_clip_gain"].includes(step.action_id)) && (
+                        <div className="ai-plan-strength">
+                          <span>{t("partner.strength")}</span>
+                          <Knob label={t("partner.strength")} value={planStrength[draft.draft_id] ?? draft.strength} min={0} max={1} step={0.05} defaultValue={draft.strength}
+                            format={value => `${Math.round(value * 100)}%`} onChange={value => setPlanStrength(current => ({ ...current, [draft.draft_id]: value }))} onCommit={() => {}} />
+                        </div>
+                      )}
                       <button
                         className="secondary"
                         onClick={() => void run(async () => {
@@ -3920,11 +4247,14 @@ export default function App() {
                       {t("partner.semanticSpacing", { distance: draft.semantic_distance.nearest_distance === null ? t("common.na") : draft.semantic_distance.nearest_distance.toFixed(3) })}
                     </div>
                   )}
-                  <ul>
-                    {draft.diff.changes.map((change, index) => (
-                      <li key={`${draft.draft_id}-${index}`}>{diffLine(change)}</li>
-                    ))}
-                  </ul>
+                  <details className="proposal-diff-details">
+                    <summary>{t("partner.changeCount", { count: draft.diff.changes.length })}</summary>
+                    <ul>
+                      {draft.diff.changes.map((change, index) => (
+                        <li key={`${draft.draft_id}-${index}`}>{diffLine(change, t)}</li>
+                      ))}
+                    </ul>
+                  </details>
                   {previews[draft.draft_id] && (
                     <div className="preview-summary">
                       <strong>
@@ -3942,8 +4272,8 @@ export default function App() {
                     </div>
                   )}
                   {draft.analysis_before && draft.analysis_after && (
-                    <div className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
-                      <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.analysisTitle")}</strong>
+                    <details className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
+                      <summary>{t("partner.analysisTitle")}</summary>
                         <table className="analysis-table">
                         <thead>
                           <tr style={{ borderBottom: "1px solid var(--line)" }}>
@@ -3972,7 +4302,7 @@ export default function App() {
                           </tr>
                         </tbody>
                       </table>
-                    </div>
+                    </details>
                   )}
                   {draft.parent && (
                     <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "var(--surface-2)", borderRadius: "4px", fontSize: "0.85em" }}>
@@ -3990,11 +4320,17 @@ export default function App() {
                     <strong style={{ display: "block", marginBottom: "4px" }}>{t("partner.refineTitle")}</strong>
                     <div style={{ display: "flex", gap: "8px" }}>
                       <select
-                        value={refineRouting[draft.draft_id] ?? "adjust"}
-                        onChange={(e) => setRefineRouting(prev => ({ ...prev, [draft.draft_id]: e.target.value as any }))}
+                        value={refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")}
+                        aria-label={t("partner.refineTitle")}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          if (value === "adjust" || value === "extend" || value === "replace") {
+                            setRefineRouting((prev) => ({ ...prev, [draft.draft_id]: value }));
+                          }
+                        }}
                         style={{ padding: "4px", fontSize: "0.9em" }}
                       >
-                        <option value="adjust">{t("partner.refineAdjust")}</option>
+                        <option value="adjust" disabled={!canUseAdjustRouting(draft.plan)}>{t("partner.refineAdjust")}</option>
                         <option value="extend">{t("partner.refineExtend")}</option>
                         <option value="replace">{t("partner.refineReplace")}</option>
                       </select>
@@ -4003,35 +4339,33 @@ export default function App() {
                         placeholder={t("partner.refinePlaceholder")}
                         value={refineFeedback[draft.draft_id] ?? ""}
                         onChange={(e) => setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: e.target.value }))}
+                        disabled={refiningDraftIds.has(draft.draft_id)}
                         style={{ flex: 1, padding: "4px", fontSize: "0.9em" }}
                       />
                       <button
-                        onClick={() => {
-                          const feedback = refineFeedback[draft.draft_id] || t("cmd.refineFeedbackDefault");
-                          const routing = refineRouting[draft.draft_id] ?? "adjust";
-                          void run(async () => {
-                            await invoke("refine_draft", {
-                              parentDraftId: draft.draft_id,
-                              routing,
-                              batchDelta: {
-                                label: t("cmd.refineFeedback", { feedback }),
-                                commands: []
-                              },
-                              rationaleRef: feedback
-                            });
-                            setRefineFeedback(prev => ({ ...prev, [draft.draft_id]: "" }));
-                          });
-                        }}
+                        disabled={refiningDraftIds.has(draft.draft_id) || !(refineFeedback[draft.draft_id] ?? "").trim()}
+                        aria-busy={refiningDraftIds.has(draft.draft_id)}
+                        onClick={() => void submitAiRefine(draft, refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace"), refineFeedback[draft.draft_id] ?? "")}
                         style={{ padding: "4px 12px", fontSize: "0.9em" }}
                       >
-                        {t("partner.refineExecute")}
+                        {refiningDraftIds.has(draft.draft_id) ? t("partner.refineBusy") : t("partner.refineExecute")}
                       </button>
                     </div>
+                    <small className="refine-routing-hint">
+                      {(refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "extend"
+                        ? t("partner.refineExtendHint")
+                        : (refineRouting[draft.draft_id] ?? (canUseAdjustRouting(draft.plan) ? "adjust" : "replace")) === "replace"
+                        ? t("partner.refineReplaceHint")
+                        : t("partner.refineAdjustHint")}
+                    </small>
                   </div>
                   <div className="card-actions">
                     <button
                       className="secondary"
-                      onClick={() =>
+                      disabled={previewingDraftIds.has(draft.draft_id)}
+                      aria-busy={previewingDraftIds.has(draft.draft_id)}
+                      onClick={() => {
+                        setPreviewingDraftIds((current) => new Set(current).add(draft.draft_id));
                         void run(async () => {
                           const result = await invoke<ComparePreviewResult>("compare_preview", {
                             draftId: draft.draft_id,
@@ -4043,10 +4377,14 @@ export default function App() {
                           setPreviews((current) =>
                             addPreviewToCacheBudget(current, draft.draft_id, result),
                           );
-                        }, false)
-                      }
+                        }, false).finally(() => setPreviewingDraftIds((current) => {
+                          const next = new Set(current);
+                          next.delete(draft.draft_id);
+                          return next;
+                        }));
+                      }}
                     >
-                      {t("partner.btnABRender")}
+                      {previewingDraftIds.has(draft.draft_id) ? t("partner.stagePreview") : t("partner.btnABRender")}
                     </button>
                     {previews[draft.draft_id] && (
                       <>

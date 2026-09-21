@@ -558,6 +558,7 @@ export default function SettingsModal({
                       ))}
                     </select>
                   )}
+                  <small>{t("aiSettings.modelCapabilityCaveat")}</small>
                 </div>
 
                 <div className="export-field">
@@ -596,8 +597,8 @@ export default function SettingsModal({
                       onChange={(e) => onChangeAi({ ...ai, jev_enabled: e.target.checked })}
                     />
                     <span>
-                      <strong>{language === "ja" ? "入力から回答方法を自動判断" : "Automatically route each request"}</strong>
-                      <small>{language === "ja" ? "質問・会話・編集提案を区別し、必要なプロジェクト情報とツールだけを読み込みます。" : "Distinguish conversation, project questions, and edit requests, then load only the needed context and tools."}</small>
+                      <strong>{t("aiSettings.jevRoutingTitle")}</strong>
+                      <small>{t("aiSettings.jevRoutingBody")}</small>
                     </span>
                   </label>
 
