@@ -2416,6 +2416,9 @@ mod tests {
                 plugin_catalog: true,
                 action_catalog: true,
                 command_schema: true,
+                source: crate::jev_router::RouteSource::Deterministic,
+                reason: "test".to_owned(),
+                confidence: None,
             },
         );
 

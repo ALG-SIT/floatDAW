@@ -296,6 +296,7 @@ where
         response,
         draft_id,
         base_revision,
+        route: crate::jev_router::RoutePlan::conservative(),
         proposal_status: if allow_proposal {
             if draft_id.is_some() {
                 ProposalStatus::Ready
