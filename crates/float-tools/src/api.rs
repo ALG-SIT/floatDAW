@@ -1962,6 +1962,44 @@ impl ToolApi {
         })
     }
 
+    /// Refines every scalable command in a parent draft by one bounded strength.
+    /// The resulting batch preserves command count and kinds, so normal Adjust
+    /// routing validation remains the authority for whether the child is valid.
+    pub fn refine_draft_strength(
+        &self,
+        parent_draft_id: Uuid,
+        strength: f32,
+        rationale_ref: Option<String>,
+        use_model: bool,
+    ) -> ToolResult<FxProposalResult> {
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "AI refine strength must be between 0 and 1.",
+            ));
+        }
+        let parent = self.drafts.get(parent_draft_id)?;
+        if parent.session_id != self.session_id && self.session_id != "desktop-ui" {
+            return Err(not_found("draft", json!(parent_draft_id)));
+        }
+        let commands = parent
+            .batch
+            .commands
+            .clone()
+            .into_iter()
+            .map(|command| scale_plan_command(command, strength))
+            .collect::<ToolResult<Vec<_>>>()?;
+        let batch = Batch::new(format!("{} (refined)", parent.batch.label), commands);
+        self.refine_draft(
+            parent_draft_id,
+            float_core::RefineRouting::Adjust,
+            batch,
+            rationale_ref,
+            use_model,
+            None,
+        )
+    }
+
     /// Immediately commits a safe batch when this connection is ExecuteSafe.
     pub fn execute_commands(&self, batch: Batch) -> ToolResult<CommitView> {
         let result = self
@@ -2287,6 +2325,18 @@ impl ToolApi {
         let current_revision = self.snapshot()?.revision();
         let _ = self.drafts.mark_outdated(current_revision)?;
         self.drafts.list()
+    }
+
+    /// Returns the source batch for a connection-owned pending draft.
+    ///
+    /// Trusted desktop refinement uses this to constrain model output to the
+    /// exact parent commands before normal refine routing validation runs.
+    pub fn draft_source_batch(&self, draft_id: Uuid) -> ToolResult<Batch> {
+        let draft = self.drafts.get(draft_id)?;
+        if draft.session_id != self.session_id && self.session_id != "desktop-ui" {
+            return Err(not_found("draft", json!(draft_id)));
+        }
+        Ok(draft.batch)
     }
 
     /// Creates a newly validated child draft from selected plan steps and strength.

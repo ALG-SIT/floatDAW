@@ -282,6 +282,7 @@ pub const METHODS: &[&str] = &[
     "get_preview_audio",
     "clean_drafts",
     "refine_draft",
+    "refine_ai_draft",
     "get_parameter_metadata",
     "adopt_draft",
     "reject_draft",
@@ -390,6 +391,18 @@ fn method_params() -> Value {
     );
     object.insert("delete_jev_secret".to_owned(), json!([]));
     object.insert("jev_secret_source".to_owned(), json!([]));
+    object.insert(
+        "refine_ai_draft".to_owned(),
+        json!([
+            "parent_draft_id",
+            "routing",
+            "feedback",
+            "request_id",
+            "provider",
+            "endpoint?",
+            "model"
+        ]),
+    );
     params
 }
 
@@ -1113,6 +1126,62 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     scope_track_id,
                     scope_clip_id,
                     None,
+                )
+                .await
+            })??;
+            ok(result)
+        }
+        "refine_ai_draft" => {
+            let parent_draft_id: uuid::Uuid = param(params, "parent_draft_id")?;
+            let routing: float_core::RefineRouting = param(params, "routing")?;
+            let feedback: String = param(params, "feedback")?;
+            if feedback.trim().is_empty() {
+                return Err(RpcError::new("Refine feedback must not be empty"));
+            }
+            let request_id: String = param(params, "request_id")?;
+            let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
+            let endpoint: Option<String> = param_opt(params, "endpoint")?;
+            let model: String = param(params, "model")?;
+            if model.trim().is_empty() {
+                return Err(RpcError::new("Model ID must be provided"));
+            }
+            let settings_path = ctx.settings_path();
+            let settings = crate::settings::load_settings(&settings_path)?;
+            if provider == crate::ai_provider::AiProviderKind::Gemini {
+                crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+            }
+            let secret = ctx
+                .secrets
+                .read_secret(&provider)?
+                .map(crate::secrets::RedactedSecret);
+            let timeout = Duration::from_secs(u64::from(
+                settings
+                    .ai
+                    .timeout_seconds
+                    .unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
+            ));
+            let facade = facade.clone();
+            let boundary = Arc::clone(&ctx.ai_provider);
+            let registry = ctx.ai_registry.clone();
+            let result = ctx.block_on_ai(async move {
+                let (generation, cancellation_token) = registry.register(request_id.clone());
+                let _guard = crate::commands::UnregisterGuard {
+                    registry: &registry,
+                    request_id: &request_id,
+                    generation,
+                };
+                crate::commands::refine_ai_draft_core(
+                    &facade,
+                    &*boundary,
+                    secret,
+                    cancellation_token,
+                    parent_draft_id,
+                    routing,
+                    feedback,
+                    provider,
+                    endpoint.unwrap_or_default(),
+                    model,
+                    timeout,
                 )
                 .await
             })??;

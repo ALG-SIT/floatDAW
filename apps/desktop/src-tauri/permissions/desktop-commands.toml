@@ -151,6 +151,11 @@ description = "Allows the main editor to remove retained rejected and expired dr
 commands.allow = ["clean_drafts"]
 
 [[permission]]
+identifier = "allow-refine-ai-draft"
+description = "Allows the main editor to refine a pending AI draft from natural-language feedback."
+commands.allow = ["refine_ai_draft"]
+
+[[permission]]
 identifier = "allow-get-parameter-metadata"
 description = "Allows the main editor to read controlled parameter metadata."
 commands.allow = ["get_parameter_metadata"]

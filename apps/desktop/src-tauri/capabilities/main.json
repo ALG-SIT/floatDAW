@@ -49,6 +49,7 @@
     "allow-list-http-grants",
     "allow-revoke-http-grant",
     "allow-refine-draft",
+    "allow-refine-ai-draft",
     "allow-set-metronome",
     "allow-export-audio",
     "allow-cancel-export",

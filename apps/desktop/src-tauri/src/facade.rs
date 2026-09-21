@@ -2250,6 +2250,44 @@ impl DesktopFacade {
         Ok(result.proposal)
     }
 
+    /// Returns the source batch for a trusted desktop refinement request.
+    pub fn draft_source_batch(&self, draft_id: Uuid) -> Result<Batch, DesktopError> {
+        Ok(self.tool_api.draft_source_batch(draft_id)?)
+    }
+
+    /// Refines a draft while allowing the configured local ONNX refine model to
+    /// adjust supported mixer/effect parameters before routing validation.
+    pub fn refine_draft_with_model(
+        &self,
+        parent_draft_id: Uuid,
+        routing: float_core::RefineRouting,
+        batch_delta: Batch,
+        rationale_ref: Option<String>,
+    ) -> Result<ProposalResult, DesktopError> {
+        let result = self.tool_api.refine_draft(
+            parent_draft_id,
+            routing,
+            batch_delta,
+            rationale_ref,
+            true,
+            None,
+        )?;
+        Ok(result.proposal)
+    }
+
+    /// Refines all scalable parent steps with a bounded natural-language strength.
+    pub fn refine_draft_strength(
+        &self,
+        parent_draft_id: Uuid,
+        strength: f32,
+        rationale_ref: Option<String>,
+    ) -> Result<ProposalResult, DesktopError> {
+        let result =
+            self.tool_api
+                .refine_draft_strength(parent_draft_id, strength, rationale_ref, true)?;
+        Ok(result.proposal)
+    }
+
     /// Returns stable editable parameter metadata.
     pub fn parameter_metadata(&self) -> Result<Vec<ParameterMetadata>, DesktopError> {
         Ok(self.tool_api.get_parameter_metadata()?)

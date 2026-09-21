@@ -697,6 +697,200 @@ pub async fn refine_draft(
         .map_err(error_string)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn refine_ai_draft(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    registry: State<'_, crate::ai_provider::AiRequestRegistry>,
+    parent_draft_id: Uuid,
+    routing: float_core::RefineRouting,
+    feedback: String,
+    request_id: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: Option<String>,
+    model: String,
+) -> Result<RefineAiResult, String> {
+    let feedback = feedback.trim();
+    if feedback.is_empty() {
+        return Err("Refine feedback must not be empty".to_owned());
+    }
+    if model.trim().is_empty() {
+        return Err("Model ID must be provided".to_owned());
+    }
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings_path = config_dir.join("settings.json");
+    let settings = crate::settings::load_settings(&settings_path)?;
+    if provider == crate::ai_provider::AiProviderKind::Gemini {
+        crate::settings::verify_cloud_consent_from_path(&settings_path)?;
+    }
+    let secret = secrets
+        .read_secret(&provider)?
+        .map(crate::secrets::RedactedSecret);
+    let timeout = Duration::from_secs(
+        settings
+            .ai
+            .timeout_seconds
+            .unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
+    );
+    let (generation, cancellation_token) = registry.register(request_id.clone());
+    let _guard = UnregisterGuard {
+        registry: &registry,
+        request_id: &request_id,
+        generation,
+    };
+
+    refine_ai_draft_core(
+        &state.facade,
+        &**provider_boundary,
+        secret,
+        cancellation_token,
+        parent_draft_id,
+        routing,
+        feedback.to_owned(),
+        provider,
+        endpoint.unwrap_or_default(),
+        model,
+        timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refine_ai_draft_core(
+    facade: &crate::facade::DesktopFacade,
+    provider_boundary: &dyn crate::ai_provider::AiProvider,
+    secret: Option<crate::secrets::RedactedSecret>,
+    cancellation_token: tokio_util::sync::CancellationToken,
+    parent_draft_id: Uuid,
+    routing: float_core::RefineRouting,
+    feedback: String,
+    provider: crate::ai_provider::AiProviderKind,
+    endpoint: String,
+    model: String,
+    timeout: Duration,
+) -> Result<RefineAiResult, String> {
+    let parent_batch = facade
+        .draft_source_batch(parent_draft_id)
+        .map_err(error_string)?;
+    let (schema, instruction, model_route) = if routing == float_core::RefineRouting::Adjust {
+        (
+            serde_json::to_value(schemars::schema_for!(AiRefineStrengthPlan))
+                .map_err(|error| format!("Failed to build refine schema: {error}"))?,
+            "Return a refine strength between 0 and 1. A request such as 'more subtle' or 'less' must reduce strength; 'stronger' may increase it. Return only the typed tool arguments. The app preserves every parent command, ID, and kind and validates the result.".to_owned(),
+            "llm_strength_then_optional_onnx",
+        )
+    } else {
+        let parent_json = serde_json::to_string(&parent_batch)
+            .map_err(|error| format!("Failed to serialize parent draft: {error}"))?;
+        let constraint = match routing {
+            float_core::RefineRouting::Extend => {
+                "Preserve every parent command in order and append only the minimum commands required by the feedback."
+            }
+            float_core::RefineRouting::Replace => {
+                "Return a coherent replacement batch. Reuse existing entity IDs only where the parent already targets them."
+            }
+            float_core::RefineRouting::Adjust => unreachable!(),
+        };
+        (
+            serde_json::to_value(schemars::schema_for!(Batch))
+                .map_err(|error| format!("Failed to build refine schema: {error}"))?,
+            format!(
+                "Refine the trusted parent Draft from the user's feedback. {constraint} Do not invent media IDs. Return only the typed tool arguments.\nParent Batch:\n{parent_json}"
+            ),
+            "llm_structural_refine",
+        )
+    };
+
+    let mut messages = vec![crate::ai_provider::AiChatRole {
+        role: "user".to_owned(),
+        content: feedback.to_owned(),
+    }];
+    let mut last_error = String::new();
+    let mut retained_text = String::new();
+    for attempt in 0..=1 {
+        let response = tokio::select! {
+            result = provider_boundary.chat(
+                &provider,
+                &endpoint,
+                &model,
+                secret.as_ref(),
+                &messages,
+                Some(&instruction),
+                Some(schema.clone()),
+                None,
+                timeout,
+                false,
+            ) => result,
+            _ = cancellation_token.cancelled() => {
+                return Err("AI request was cancelled by user".to_owned());
+            }
+        }?;
+        if !response.text.trim().is_empty() {
+            if !retained_text.is_empty() {
+                retained_text.push_str("\n\n");
+            }
+            retained_text.push_str(response.text.trim());
+        }
+        let candidate = response
+            .proposed_batch
+            .ok_or_else(|| "AI refine response did not contain typed tool arguments".to_owned());
+        let proposal = match candidate {
+            Ok(value) if routing == float_core::RefineRouting::Adjust => {
+                serde_json::from_value::<AiRefineStrengthPlan>(value)
+                    .map_err(|error| format!("Invalid refine strength plan: {error}"))
+                    .and_then(|plan| {
+                        facade
+                            .refine_draft_strength(
+                                parent_draft_id,
+                                plan.strength,
+                                Some(feedback.to_owned()),
+                            )
+                            .map_err(error_string)
+                    })
+            }
+            Ok(value) => serde_json::from_value::<Batch>(value)
+                .map_err(|error| format!("Invalid refined batch: {error}"))
+                .and_then(|batch| {
+                    facade
+                        .refine_draft_with_model(
+                            parent_draft_id,
+                            routing,
+                            batch,
+                            Some(feedback.to_owned()),
+                        )
+                        .map_err(error_string)
+                }),
+            Err(error) => Err(error),
+        };
+        match proposal {
+            Ok(proposal) => {
+                return Ok(RefineAiResult {
+                    draft_id: proposal.draft_id,
+                    base_revision: proposal.base_revision,
+                    diff: proposal.diff,
+                    text: retained_text,
+                    model_route,
+                });
+            }
+            Err(error) if attempt == 0 => {
+                last_error = error;
+                messages.push(crate::ai_provider::AiChatRole {
+                    role: "user".to_owned(),
+                    content: format!(
+                        "The first refine result failed validation: {}. Repair only that failure and return typed tool arguments again.",
+                        last_error
+                    ),
+                });
+            }
+            Err(error) => return Err(format!("AI refine failed after one repair: {error}")),
+        }
+    }
+    Err(format!("AI refine failed: {last_error}"))
+}
+
 #[tauri::command]
 pub async fn get_parameter_metadata(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -1249,6 +1443,24 @@ pub async fn list_ai_models(
 }
 
 type AiProgressCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AiRefineStrengthPlan {
+    /// Relative intensity for the parent commands, from no change to full strength.
+    strength: f32,
+}
+
+#[derive(serde::Serialize)]
+pub struct RefineAiResult {
+    pub draft_id: Uuid,
+    pub base_revision: u64,
+    pub diff: float_core::StructuredDiff,
+    /// Provider explanation retained in the conversation lineage.
+    pub text: String,
+    /// Whether the optional local ONNX path was eligible for this adjustment.
+    pub model_route: &'static str,
+}
 
 fn notify_ai_progress(callback: &Option<AiProgressCallback>, stage: &str) {
     if let Some(callback) = callback {
