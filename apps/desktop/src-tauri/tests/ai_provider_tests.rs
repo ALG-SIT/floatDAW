@@ -6,6 +6,7 @@ use float_desktop::ai_provider::{
 use float_desktop::secrets::{RedactedSecret, SecretStore, SessionSecretStore};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +14,85 @@ use std::time::Duration;
 struct MockServer {
     port: u16,
     _handle: thread::JoinHandle<()>,
+}
+
+#[tokio::test]
+async fn streams_only_natural_language_deltas() {
+    let server = MockServer::start(|request| {
+        assert!(request.contains("\"stream\":true"));
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from Float\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+    let received = Arc::new(Mutex::new(String::new()));
+    let callback_received = Arc::clone(&received);
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "local-model",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "hello".to_string(),
+            }],
+            None,
+            None,
+            Some(Arc::new(move |delta| {
+                callback_received.lock().unwrap().push_str(&delta)
+            })),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "Hello from Float");
+    assert_eq!(&*received.lock().unwrap(), "Hello from Float");
+    assert!(response.proposed_batch.is_none());
+}
+
+#[tokio::test]
+async fn gemini_streams_only_natural_language_deltas() {
+    let server = MockServer::start(|request| {
+        assert!(request.contains(":streamGenerateContent?alt=sse"));
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"from Gemini\"}]}}]}\n\n",
+        );
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+    let received = Arc::new(Mutex::new(String::new()));
+    let callback_received = Arc::clone(&received);
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::Gemini,
+            &server.endpoint(),
+            "gemini-test",
+            None,
+            &[AiChatRole {
+                role: "user".to_owned(),
+                content: "hello".to_owned(),
+            }],
+            None,
+            None,
+            Some(Arc::new(move |delta| {
+                callback_received.lock().unwrap().push_str(&delta)
+            })),
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.text, "Hello from Gemini");
+    assert_eq!(&*received.lock().unwrap(), "Hello from Gemini");
+    assert!(response.proposed_batch.is_none());
 }
 
 impl MockServer {
@@ -199,6 +279,7 @@ async fn test_chat_openai_with_tool_call() {
             }],
             None,
             Some(serde_json::json!({})),
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -246,6 +327,7 @@ async fn test_lm_studio_uses_supported_required_tool_choice() {
             }],
             None,
             Some(serde_json::json!({ "type": "object" })),
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -301,6 +383,7 @@ async fn test_chat_gemini_with_tool_call() {
             }],
             None,
             Some(serde_json::json!({})),
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -333,6 +416,7 @@ async fn test_chat_malformed_json_and_missing_tool() {
             &[],
             None,
             Some(serde_json::json!({})),
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -364,6 +448,7 @@ async fn test_chat_timeout() {
             &[],
             None,
             None,
+            None,
             Duration::from_millis(100),
             true,
         )
@@ -389,6 +474,7 @@ async fn test_chat_429_error() {
             "llama3",
             None,
             &[],
+            None,
             None,
             None,
             Duration::from_secs(5),
@@ -419,6 +505,7 @@ async fn test_chat_5xx_error() {
             &[],
             None,
             None,
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -445,6 +532,7 @@ async fn test_redirect_rejection() {
             "llama3",
             None,
             &[],
+            None,
             None,
             None,
             Duration::from_secs(5),
@@ -481,6 +569,7 @@ async fn test_cancellation_prevents_late_proposal() {
         "llama3",
         None,
         &[],
+        None,
         None,
         None,
         Duration::from_secs(5),
@@ -559,6 +648,7 @@ async fn test_gemini_request_payload_json_schema() {
             }],
             None,
             Some(schema),
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -609,6 +699,7 @@ async fn test_strict_tool_calls_validation() {
             &[],
             None,
             None,
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -646,6 +737,7 @@ async fn test_strict_tool_calls_validation() {
             &[],
             None,
             None,
+            None,
             Duration::from_secs(5),
             true,
         )
@@ -681,6 +773,7 @@ async fn test_strict_tool_calls_validation() {
             "llama3",
             None,
             &[],
+            None,
             None,
             None,
             Duration::from_secs(5),
@@ -730,6 +823,7 @@ async fn assert_live_local_generation(provider_kind: AiProviderKind, endpoint: &
             }],
             Some("You are the Float DAW editing partner. Always use the requested tool and return a valid command Batch."),
             Some(schema),
+            None,
             Duration::from_secs(300),
             false,
         )
@@ -766,4 +860,152 @@ async fn live_lm_studio_generates_valid_float_batch() {
     let model = std::env::var("FLOAT_LIVE_LM_STUDIO_MODEL")
         .unwrap_or_else(|_| "qwen/qwen3.6-27b".to_string());
     assert_live_local_generation(AiProviderKind::LmStudio, &endpoint, &model).await;
+}
+
+#[tokio::test]
+async fn test_chat_timeout_message_is_classifiable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            thread::sleep(Duration::from_secs(2));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n{}");
+        }
+    });
+
+    let provider = RealAiProvider;
+    let err = provider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &format!("http://127.0.0.1:{}", port),
+            "local-model",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_millis(100),
+            true,
+        )
+        .await
+        .expect_err("the request must time out");
+
+    // The UI classifies timeouts by this phrase; reqwest's own Display text
+    // ("error sending request for url (...)") does not contain it.
+    assert!(err.contains("timed out"), "unexpected message: {err}");
+}
+
+#[tokio::test]
+async fn test_chat_unreachable_endpoint_reports_connection_failure() {
+    // Bind then drop, so the port is almost certainly closed.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+
+    let provider = RealAiProvider;
+    let err = provider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &format!("http://127.0.0.1:{}", port),
+            "local-model",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .expect_err("the endpoint must be unreachable");
+
+    assert!(
+        err.contains("Could not connect"),
+        "unexpected message: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_chat_forwards_provider_error_message() {
+    // LM Studio answers an unknown/non-chat model with a structured 400 body;
+    // that detail is the only actionable part of the failure.
+    let server = MockServer::start(|_req| {
+        (
+            "HTTP/1.1 400 Bad Request".to_string(),
+            r#"{"error":{"message":"Invalid model identifier \"text-embedding-nomic-embed-text-v1.5\".","type":"invalid_request_error","code":"model_not_found"}}"#.to_string(),
+        )
+    });
+
+    let provider = RealAiProvider;
+    let err = provider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "text-embedding-nomic-embed-text-v1.5",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .expect_err("a 400 response must be an error");
+
+    assert!(err.contains("400"), "unexpected message: {err}");
+    assert!(
+        err.contains("Invalid model identifier"),
+        "provider detail was dropped: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_http_error_does_not_forward_unstructured_body() {
+    let server = MockServer::start(|_req| {
+        (
+            "HTTP/1.1 500 Internal Server Error".to_string(),
+            "<html>internal path /Users/secret/trace.log</html>".to_string(),
+        )
+    });
+
+    let provider = RealAiProvider;
+    let err = provider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "local-model",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .expect_err("a 500 response must be an error");
+
+    assert!(err.contains("500"), "unexpected message: {err}");
+    assert!(
+        !err.contains("/Users/secret"),
+        "raw response body leaked: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_default_ai_timeout_allows_local_model_generation() {
+    // A local model must prefill the ~15k-token `propose_commands` schema before
+    // emitting a token; the old 30s default expired mid-generation.
+    let configured = float_desktop::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS;
+    assert!(
+        configured >= 120,
+        "default timeout {configured}s is too short for local providers"
+    );
+    assert_eq!(
+        float_desktop::settings::AiSettings::default().timeout_seconds,
+        Some(configured),
+        "settings default drifted from DEFAULT_AI_TIMEOUT_SECONDS"
+    );
 }

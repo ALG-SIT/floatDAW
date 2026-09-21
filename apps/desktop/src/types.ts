@@ -342,6 +342,10 @@ export interface AppSettings {
     model: string | null;
     timeout_seconds: number | null;
     cloud_consent: boolean;
+    jev_enabled: boolean;
+    jev_endpoint: string;
+    jev_model: string;
+    jev_cloud_consent: boolean;
   };
 }
 
@@ -961,4 +965,3 @@ export interface PluginCatalogSnapshot {
   plugins: PluginCatalogEntry[];
   status: PluginScanStatus;
 }
-

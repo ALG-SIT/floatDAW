@@ -326,6 +326,26 @@ description = "Allows checking if an AI provider credential exists."
 commands.allow = ["has_ai_secret"]
 
 [[permission]]
+identifier = "allow-ai-secret-source"
+description = "Allows checking where an AI provider credential is configured."
+commands.allow = ["ai_secret_source"]
+
+[[permission]]
+identifier = "allow-save-jev-secret"
+description = "Allows saving a Jev credential to the secure store."
+commands.allow = ["save_jev_secret"]
+
+[[permission]]
+identifier = "allow-delete-jev-secret"
+description = "Allows deleting the app-managed Jev credential."
+commands.allow = ["delete_jev_secret"]
+
+[[permission]]
+identifier = "allow-jev-secret-source"
+description = "Allows checking where the Jev credential is configured."
+commands.allow = ["jev_secret_source"]
+
+[[permission]]
 identifier = "allow-list-ai-models"
 description = "Allows listing the models available from the configured AI provider."
 commands.allow = ["list_ai_models"]

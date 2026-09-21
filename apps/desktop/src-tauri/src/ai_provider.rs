@@ -5,10 +5,14 @@ use crate::secrets::RedactedSecret;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A pinned, boxed future for async dyn operations.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Receives only user-visible natural-language deltas. Tool arguments never cross this boundary.
+pub type TextDeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Kinds of supported AI providers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +76,7 @@ pub trait AiProvider: Send + Sync {
         messages: &'a [AiChatRole],
         system_instruction: Option<&'a str>,
         schema: Option<serde_json::Value>,
+        on_text_delta: Option<TextDeltaCallback>,
         timeout: Duration,
         allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<AiResponse, String>>;
@@ -160,6 +165,72 @@ pub fn sanitize_error(err_msg: &str, secret: Option<&RedactedSecret>) -> String 
     err_msg.to_string()
 }
 
+/// Default AI request timeout, in seconds.
+///
+/// The `propose_commands` tool schema is the full `Batch` command language and
+/// costs roughly 15k prompt tokens on its own, so a locally hosted model spends
+/// most of the budget on prefill before emitting a single token. The previous
+/// 30s default expired mid-generation for ordinary requests against LM Studio.
+pub const DEFAULT_AI_TIMEOUT_SECONDS: u32 = 180;
+
+/// Maximum number of characters of a provider-supplied error message forwarded to the UI.
+const MAX_PROVIDER_ERROR_CHARS: usize = 300;
+
+/// Converts a transport-level failure into an actionable, secret-free message.
+///
+/// `reqwest`'s own `Display` text for a timed-out or refused request is just
+/// `error sending request for url (...)`, which tells the user nothing and
+/// cannot be classified by the UI. Local providers such as LM Studio routinely
+/// need more than the default timeout, so the timeout case must be explicit.
+fn describe_transport_error(err: &reqwest::Error, secret: Option<&RedactedSecret>) -> String {
+    let msg = if err.is_timeout() {
+        "Request timed out before the provider finished responding. Local models often need a longer AI timeout; increase it in Settings.".to_string()
+    } else if err.is_connect() {
+        "Could not connect to the AI provider endpoint. Check that the local server is running and that the endpoint is correct.".to_string()
+    } else if err.is_decode() {
+        "The provider returned a response body that could not be decoded.".to_string()
+    } else {
+        format!("Request failed: {}", err)
+    };
+    sanitize_error(&msg, secret)
+}
+
+/// Builds a diagnosable message for a non-success HTTP response.
+///
+/// Only the provider's own structured `error.message` field is forwarded, never
+/// the raw response body, so opaque upstream text cannot reach the UI or logs.
+async fn describe_http_error(resp: reqwest::Response, secret: Option<&RedactedSecret>) -> String {
+    let status = resp.status();
+    let detail = resp
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| {
+            body.get("error")
+                .and_then(|err| err.get("message").or(Some(err)))
+                .and_then(|msg| msg.as_str().map(str::to_string))
+        })
+        .map(|detail| detail.trim().to_string())
+        .filter(|detail| !detail.is_empty());
+
+    match detail {
+        Some(mut detail) => {
+            if detail.chars().count() > MAX_PROVIDER_ERROR_CHARS {
+                detail = detail
+                    .chars()
+                    .take(MAX_PROVIDER_ERROR_CHARS)
+                    .collect::<String>();
+                detail.push('\u{2026}');
+            }
+            sanitize_error(
+                &format!("HTTP error: status {} - {}", status, detail),
+                secret,
+            )
+        }
+        None => format!("HTTP error: status {}", status),
+    }
+}
+
 /// Production implementation of the AiProvider trait.
 pub struct RealAiProvider;
 
@@ -185,10 +256,9 @@ impl AiProvider for RealAiProvider {
                     let resp = req
                         .send()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let status = resp.status();
-                    if !status.is_success() {
-                        return Err(format!("HTTP error: status {}", status));
+                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    if !resp.status().is_success() {
+                        return Err(describe_http_error(resp, secret).await);
                     }
 
                     #[derive(Deserialize)]
@@ -203,7 +273,7 @@ impl AiProvider for RealAiProvider {
                     let body: OpenAiModelsResponse = resp
                         .json()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
+                        .map_err(|e| describe_transport_error(&e, secret))?;
                     Ok(body
                         .data
                         .into_iter()
@@ -230,10 +300,9 @@ impl AiProvider for RealAiProvider {
                     let resp = req
                         .send()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let status = resp.status();
-                    if !status.is_success() {
-                        return Err(format!("HTTP error: status {}", status));
+                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    if !resp.status().is_success() {
+                        return Err(describe_http_error(resp, secret).await);
                     }
 
                     #[derive(Deserialize)]
@@ -250,7 +319,7 @@ impl AiProvider for RealAiProvider {
                     let body: GeminiModelsResponse = resp
                         .json()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
+                        .map_err(|e| describe_transport_error(&e, secret))?;
                     Ok(body
                         .models
                         .into_iter()
@@ -281,6 +350,7 @@ impl AiProvider for RealAiProvider {
         messages: &'a [AiChatRole],
         system_instruction: Option<&'a str>,
         schema: Option<serde_json::Value>,
+        on_text_delta: Option<TextDeltaCallback>,
         timeout: Duration,
         allow_loopback_http_for_https: bool,
     ) -> BoxFuture<'a, Result<AiResponse, String>> {
@@ -299,6 +369,7 @@ impl AiProvider for RealAiProvider {
                         tools: Option<Vec<OpenAiTool>>,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         tool_choice: Option<serde_json::Value>,
+                        stream: bool,
                     }
                     #[derive(Serialize)]
                     struct OpenAiChatMessage {
@@ -367,6 +438,7 @@ impl AiProvider for RealAiProvider {
                         messages: req_messages,
                         tools,
                         tool_choice,
+                        stream: on_text_delta.is_some(),
                     };
 
                     let mut req = client.post(&url);
@@ -378,10 +450,9 @@ impl AiProvider for RealAiProvider {
                         .json(&req_body)
                         .send()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let status = resp.status();
-                    if !status.is_success() {
-                        return Err(format!("HTTP error: status {}", status));
+                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    if !resp.status().is_success() {
+                        return Err(describe_http_error(resp, secret).await);
                     }
 
                     #[derive(Deserialize)]
@@ -390,6 +461,14 @@ impl AiProvider for RealAiProvider {
                     }
                     #[derive(Deserialize)]
                     struct OpenAiChoice {
+                        delta: OpenAiMessageResponse,
+                    }
+                    #[derive(Deserialize)]
+                    struct OpenAiNonStreamResponse {
+                        choices: Vec<OpenAiNonStreamChoice>,
+                    }
+                    #[derive(Deserialize)]
+                    struct OpenAiNonStreamChoice {
                         message: OpenAiMessageResponse,
                     }
                     #[derive(Deserialize)]
@@ -400,44 +479,130 @@ impl AiProvider for RealAiProvider {
                     #[derive(Deserialize)]
                     #[allow(dead_code)]
                     struct OpenAiToolCall {
+                        index: Option<u64>,
                         #[serde(rename = "type")]
                         r#type: Option<String>,
                         function: OpenAiFunctionCall,
                     }
                     #[derive(Deserialize)]
                     struct OpenAiFunctionCall {
-                        name: String,
-                        arguments: String,
+                        name: Option<String>,
+                        arguments: Option<String>,
                     }
 
-                    let body: OpenAiChatResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let choice = body
-                        .choices
-                        .first()
-                        .ok_or("No completion choices returned")?;
-
-                    let text = choice.message.content.clone().unwrap_or_default();
-                    let mut proposed_batch = None;
-
-                    if let Some(tool_calls) = &choice.message.tool_calls {
-                        if tool_calls.len() > 1 {
-                            return Err("Multiple tool calls are not allowed".to_string());
-                        }
-                        if let Some(tc) = tool_calls.first() {
-                            if tc.function.name != "propose_commands" {
-                                return Err(format!("Unsupported tool name: {}", tc.function.name));
+                    if on_text_delta.is_none() {
+                        let body: OpenAiNonStreamResponse = resp
+                            .json()
+                            .await
+                            .map_err(|e| describe_transport_error(&e, secret))?;
+                        let message = &body
+                            .choices
+                            .first()
+                            .ok_or("No completion choices returned")?
+                            .message;
+                        let text = message.content.clone().unwrap_or_default();
+                        let proposed_batch = if let Some(call) =
+                            message.tool_calls.as_ref().and_then(|calls| calls.first())
+                        {
+                            if message
+                                .tool_calls
+                                .as_ref()
+                                .is_some_and(|calls| calls.len() > 1)
+                            {
+                                return Err("Multiple tool calls are not allowed".to_string());
                             }
-                            let parsed =
-                                serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                                    .map_err(|e| {
-                                    format!("Invalid arguments for propose_commands: {}", e)
-                                })?;
-                            proposed_batch = Some(parsed);
+                            let name = call.function.name.as_deref().unwrap_or_default();
+                            if name != "propose_commands" {
+                                return Err(format!("Unsupported tool name: {name}"));
+                            }
+                            let arguments = call.function.arguments.as_deref().unwrap_or_default();
+                            Some(serde_json::from_str(arguments).map_err(|e| {
+                                format!("Invalid arguments for propose_commands: {e}")
+                            })?)
+                        } else {
+                            None
+                        };
+                        return Ok(AiResponse {
+                            text,
+                            proposed_batch,
+                        });
+                    }
+
+                    let mut response = resp;
+                    let mut pending = Vec::<u8>::new();
+                    let mut text = String::new();
+                    let mut tool_name = String::new();
+                    let mut tool_arguments = String::new();
+                    let mut tool_index: Option<u64> = None;
+                    while let Some(chunk) = response
+                        .chunk()
+                        .await
+                        .map_err(|e| describe_transport_error(&e, secret))?
+                    {
+                        pending.extend_from_slice(&chunk);
+                        while let Some((end, separator_len)) = pending
+                            .windows(2)
+                            .position(|window| window == b"\n\n")
+                            .map(|end| (end, 2))
+                            .or_else(|| {
+                                pending
+                                    .windows(4)
+                                    .position(|window| window == b"\r\n\r\n")
+                                    .map(|end| (end, 4))
+                            })
+                        {
+                            let event = pending.drain(..end + separator_len).collect::<Vec<_>>();
+                            let event = String::from_utf8(event).map_err(|_| {
+                                "Provider returned invalid UTF-8 in its event stream".to_string()
+                            })?;
+                            for data in event.lines().filter_map(|line| line.strip_prefix("data:"))
+                            {
+                                let data = data.trim();
+                                if data.is_empty() || data == "[DONE]" {
+                                    continue;
+                                }
+                                let body: OpenAiChatResponse = serde_json::from_str(data)
+                                    .map_err(|e| format!("Invalid streaming response: {e}"))?;
+                                for choice in body.choices {
+                                    if let Some(delta) =
+                                        choice.delta.content.filter(|value| !value.is_empty())
+                                    {
+                                        text.push_str(&delta);
+                                        if let Some(callback) = &on_text_delta {
+                                            callback(delta);
+                                        }
+                                    }
+                                    for call in choice.delta.tool_calls.unwrap_or_default() {
+                                        let index = call.index.unwrap_or(0);
+                                        if tool_index.is_some_and(|current| current != index) {
+                                            return Err(
+                                                "Multiple tool calls are not allowed".to_string()
+                                            );
+                                        }
+                                        tool_index = Some(index);
+                                        if let Some(name) = call.function.name {
+                                            tool_name.push_str(&name);
+                                        }
+                                        if let Some(arguments) = call.function.arguments {
+                                            tool_arguments.push_str(&arguments);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    let proposed_batch = if tool_index.is_some() {
+                        if tool_name != "propose_commands" {
+                            return Err(format!("Unsupported tool name: {tool_name}"));
+                        }
+                        Some(
+                            serde_json::from_str::<serde_json::Value>(&tool_arguments).map_err(
+                                |e| format!("Invalid arguments for propose_commands: {e}"),
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
 
                     Ok(AiResponse {
                         text,
@@ -457,10 +622,16 @@ impl AiProvider for RealAiProvider {
                     } else {
                         format!("models/{}", model)
                     };
+                    let operation = if on_text_delta.is_some() {
+                        "streamGenerateContent?alt=sse"
+                    } else {
+                        "generateContent"
+                    };
                     let url = format!(
-                        "{}/v1beta/{}:generateContent",
+                        "{}/v1beta/{}:{}",
                         base_url.trim_end_matches('/'),
-                        model_prefix
+                        model_prefix,
+                        operation
                     );
 
                     #[derive(Serialize)]
@@ -512,6 +683,34 @@ impl AiProvider for RealAiProvider {
                         mode: String,
                         #[serde(rename = "allowedFunctionNames")]
                         allowed_function_names: Vec<String>,
+                    }
+                    #[derive(Deserialize)]
+                    struct GeminiResponse {
+                        candidates: Vec<GeminiCandidate>,
+                    }
+                    #[derive(Deserialize)]
+                    struct GeminiCandidate {
+                        content: GeminiCandidateContent,
+                    }
+                    #[derive(Deserialize)]
+                    struct GeminiCandidateContent {
+                        parts: Vec<GeminiCandidatePart>,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(untagged)]
+                    enum GeminiCandidatePart {
+                        Text {
+                            text: String,
+                        },
+                        FunctionCall {
+                            #[serde(rename = "functionCall")]
+                            function_call: GeminiFunctionCallResponse,
+                        },
+                    }
+                    #[derive(Deserialize)]
+                    struct GeminiFunctionCallResponse {
+                        name: String,
+                        args: serde_json::Value,
                     }
 
                     let mut req_contents = Vec::new();
@@ -566,68 +765,90 @@ impl AiProvider for RealAiProvider {
                         .json(&req_body)
                         .send()
                         .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let status = resp.status();
-                    if !status.is_success() {
-                        return Err(format!("HTTP error: status {}", status));
+                        .map_err(|e| describe_transport_error(&e, secret))?;
+                    if !resp.status().is_success() {
+                        return Err(describe_http_error(resp, secret).await);
                     }
-
-                    #[derive(Deserialize)]
-                    struct GeminiResponse {
-                        candidates: Vec<GeminiCandidate>,
-                    }
-                    #[derive(Deserialize)]
-                    struct GeminiCandidate {
-                        content: GeminiCandidateContent,
-                    }
-                    #[derive(Deserialize)]
-                    struct GeminiCandidateContent {
-                        parts: Vec<GeminiCandidatePart>,
-                    }
-                    #[derive(Deserialize)]
-                    #[serde(untagged)]
-                    enum GeminiCandidatePart {
-                        Text {
-                            text: String,
-                        },
-                        FunctionCall {
-                            #[serde(rename = "functionCall")]
-                            function_call: GeminiFunctionCallResponse,
-                        },
-                    }
-                    #[derive(Deserialize)]
-                    struct GeminiFunctionCallResponse {
-                        name: String,
-                        args: serde_json::Value,
-                    }
-
-                    let body: GeminiResponse = resp
-                        .json()
-                        .await
-                        .map_err(|e| sanitize_error(&e.to_string(), secret))?;
-                    let candidate = body
-                        .candidates
-                        .first()
-                        .ok_or("No completion candidates returned")?;
 
                     let mut text = String::new();
                     let mut proposed_batch = None;
                     let mut function_calls_count = 0;
 
-                    for part in &candidate.content.parts {
-                        match part {
-                            GeminiCandidatePart::Text { text: t } => {
-                                text.push_str(t);
+                    let mut consume = |body: GeminiResponse| -> Result<(), String> {
+                        for candidate in body.candidates {
+                            for part in candidate.content.parts {
+                                match part {
+                                    GeminiCandidatePart::Text { text: delta } => {
+                                        text.push_str(&delta);
+                                        if let Some(callback) = &on_text_delta {
+                                            callback(delta);
+                                        }
+                                    }
+                                    GeminiCandidatePart::FunctionCall { function_call } => {
+                                        function_calls_count += 1;
+                                        if function_calls_count > 1 {
+                                            return Err(
+                                                "Multiple tool calls are not allowed".to_string()
+                                            );
+                                        }
+                                        if function_call.name != "propose_commands" {
+                                            return Err(format!(
+                                                "Unsupported tool name: {}",
+                                                function_call.name
+                                            ));
+                                        }
+                                        proposed_batch = Some(function_call.args);
+                                    }
+                                }
                             }
-                            GeminiCandidatePart::FunctionCall { function_call: fc } => {
-                                function_calls_count += 1;
-                                if function_calls_count > 1 {
-                                    return Err("Multiple tool calls are not allowed".to_string());
+                        }
+                        Ok(())
+                    };
+
+                    if on_text_delta.is_none() {
+                        let body: GeminiResponse = resp
+                            .json()
+                            .await
+                            .map_err(|e| describe_transport_error(&e, secret))?;
+                        consume(body)?;
+                    } else {
+                        let mut response = resp;
+                        let mut pending = Vec::<u8>::new();
+                        while let Some(chunk) = response
+                            .chunk()
+                            .await
+                            .map_err(|e| describe_transport_error(&e, secret))?
+                        {
+                            pending.extend_from_slice(&chunk);
+                            while let Some((end, separator_len)) = pending
+                                .windows(2)
+                                .position(|window| window == b"\n\n")
+                                .map(|end| (end, 2))
+                                .or_else(|| {
+                                    pending
+                                        .windows(4)
+                                        .position(|window| window == b"\r\n\r\n")
+                                        .map(|end| (end, 4))
+                                })
+                            {
+                                let event =
+                                    pending.drain(..end + separator_len).collect::<Vec<_>>();
+                                let event = String::from_utf8(event).map_err(|_| {
+                                    "Gemini returned invalid UTF-8 in its event stream".to_string()
+                                })?;
+                                for data in
+                                    event.lines().filter_map(|line| line.strip_prefix("data:"))
+                                {
+                                    let data = data.trim();
+                                    if data.is_empty() || data == "[DONE]" {
+                                        continue;
+                                    }
+                                    let body: GeminiResponse =
+                                        serde_json::from_str(data).map_err(|error| {
+                                            format!("Invalid Gemini streaming response: {error}")
+                                        })?;
+                                    consume(body)?;
                                 }
-                                if fc.name != "propose_commands" {
-                                    return Err(format!("Unsupported tool name: {}", fc.name));
-                                }
-                                proposed_batch = Some(fc.args.clone());
                             }
                         }
                     }

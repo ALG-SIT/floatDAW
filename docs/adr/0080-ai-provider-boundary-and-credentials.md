@@ -25,25 +25,36 @@ project, settings JSON, history, prompts, logs, or the WebView's persistent stor
    `ToolApi` with `ActionSource::Ai`. It is never committed by the provider response.
    Preview, partial-plan editing, adoption, rejection, stale-base handling, and Undo
    remain the existing trusted UI flow.
-3. Provider context contains only the current engine-generated project overview,
-   selected-target identifiers, Action Registry/schema information, and requested
-   analysis values. Audio bytes and arbitrary project files are excluded from this
-   phase. The UI identifies the provider and context scope; cloud transmission
-   requires an explicit acknowledgement.
-4. Local endpoints default to Ollama `127.0.0.1:11434` or LM Studio
+3. Before answer generation, a typed router selects conversation, project-aware answer,
+   editable proposal, or clarification and independently selects the minimum context
+   slices required. TypeSafe Jev is preferred when the user configured a key and
+   explicitly consented; otherwise the selected answer provider performs a JSON-only
+   routing pass. General conversation and clarification cannot load project context or
+   editing capabilities. A low-confidence or invalid routing result degrades to a
+   project-aware answer with no editing capability.
+4. Provider context can contain the current engine-generated project summary,
+   selected-target detail, timeline structure, plug-in catalog, Action Registry, and
+   Batch schema, but only the slices chosen by the router. Audio bytes and arbitrary
+   project files are excluded. The Batch schema is exposed only for an editable
+   proposal, and provider output still crosses the existing proposal boundary.
+5. Local endpoints default to Ollama `127.0.0.1:11434` or LM Studio
    `127.0.0.1:1234`. Plain HTTP is accepted only for loopback hosts. Redirects are
    disabled. Gemini uses HTTPS. Authorization headers are created only by the matching
    provider and are never forwarded across redirects or provider kinds.
-5. API credentials are held by a secret-store interface. Production uses the OS
+6. API credentials are held by a secret-store interface. Production uses the OS
    credential store; an explicitly selected session-only value is kept only in
    process memory. Settings persist provider kind, endpoint, model, and consent flags,
    but never a secret. Secret wrappers redact `Debug`/`Display`, and errors presented to
-   the UI are sanitized.
-6. Conversation history is application state, not project state. Requests are
+   the UI are sanitized. Debug builds may also load `FLOAT_GEMINI_API_KEY` and
+   `FLOAT_JEV_API_KEY` from the ignored `apps/desktop/.env`; release builds never use
+   this development fallback.
+7. Conversation history is application state, not project state. Requests are
    cancellable and bounded by timeouts. Provider absence, invalid credentials, rate
    limits, malformed JSON, and schema violations disable only the AI request, never
-   project editing, audio, or MCP.
-7. External MCP reuses the existing transports and launch-scoped grants. The desktop
+   project editing, audio, or MCP. OpenAI-compatible providers stream user-facing text
+   deltas to the conversation while tool-call names and arguments remain private until
+   the complete response is validated.
+8. External MCP reuses the existing transports and launch-scoped grants. The desktop
    may display the bound endpoint, issue/revoke a token, and generate copyable client
    configuration, but it does not rewrite another application's configuration.
    The packaged desktop executable delegates `--mcp-stdio --project PATH` to the same

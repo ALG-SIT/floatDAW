@@ -2,6 +2,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 
+/// Where an available credential was resolved from, without exposing its value.
+#[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialSource {
+    /// No credential is configured.
+    Missing,
+    /// Volatile in-memory credential.
+    Session,
+    /// Durable OS credential store.
+    Keychain,
+    /// Development-only process environment or local `.env` file.
+    DevelopmentEnv,
+}
+
 /// A wrapper for secrets that redacts Debug and Display formatting.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedactedSecret(pub String);
@@ -128,6 +142,11 @@ pub struct AiSecretManager {
 impl AiSecretManager {
     /// Creates a new AiSecretManager.
     pub fn new() -> Self {
+        #[cfg(debug_assertions)]
+        {
+            let desktop_env = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.env");
+            let _ = dotenvy::from_path(desktop_env);
+        }
         Self {
             session_store: SessionSecretStore::default(),
             keychain_store: KeychainSecretStore::new("floatAIDAW"),
@@ -147,6 +166,28 @@ impl AiSecretManager {
             crate::ai_provider::AiProviderKind::Ollama => "ollama",
             crate::ai_provider::AiProviderKind::LmStudio => "lm_studio",
             crate::ai_provider::AiProviderKind::Gemini => "gemini",
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn development_env(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn development_env(_name: &str) -> Option<String> {
+        None
+    }
+
+    fn provider_env(provider: &crate::ai_provider::AiProviderKind) -> Option<String> {
+        match provider {
+            crate::ai_provider::AiProviderKind::Gemini => {
+                Self::development_env("FLOAT_GEMINI_API_KEY")
+            }
+            crate::ai_provider::AiProviderKind::Ollama
+            | crate::ai_provider::AiProviderKind::LmStudio => None,
         }
     }
 
@@ -179,7 +220,10 @@ impl AiSecretManager {
         if let Some(sec) = self.session_store.read_secret(key)? {
             return Ok(Some(sec));
         }
-        self.keychain_store.read_secret(key)
+        if let Some(secret) = self.keychain_store.read_secret(key)? {
+            return Ok(Some(secret));
+        }
+        Ok(Self::provider_env(provider))
     }
 
     /// Deletes a secret from both stores.
@@ -195,15 +239,85 @@ impl AiSecretManager {
 
     /// Checks if a secret exists in either store.
     pub fn has_secret(&self, provider: &crate::ai_provider::AiProviderKind) -> bool {
+        self.secret_source(provider) != CredentialSource::Missing
+    }
+
+    /// Reports a provider credential's source without exposing the credential.
+    pub fn secret_source(&self, provider: &crate::ai_provider::AiProviderKind) -> CredentialSource {
         let key = self.provider_key(provider);
-        self.session_store
+        if self
+            .session_store
             .read_secret(key)
             .map(|opt| opt.is_some())
             .unwrap_or(false)
-            || self
-                .keychain_store
-                .read_secret(key)
-                .map(|opt| opt.is_some())
-                .unwrap_or(false)
+        {
+            return CredentialSource::Session;
+        }
+        if self
+            .keychain_store
+            .read_secret(key)
+            .map(|opt| opt.is_some())
+            .unwrap_or(false)
+        {
+            return CredentialSource::Keychain;
+        }
+        if Self::provider_env(provider).is_some() {
+            return CredentialSource::DevelopmentEnv;
+        }
+        CredentialSource::Missing
+    }
+
+    /// Saves the TypeSafe/Jev credential to session storage or Keychain.
+    pub fn save_jev_secret(&self, secret: &str, session_only: bool) -> Result<(), String> {
+        if session_only {
+            self.keychain_store.delete_secret("jev")?;
+            self.session_store.save_secret("jev", secret)
+        } else {
+            self.keychain_store.save_secret("jev", secret)?;
+            self.session_store.delete_secret("jev")
+        }
+    }
+
+    /// Reads the TypeSafe/Jev credential with the same precedence as answer providers.
+    pub fn read_jev_secret(&self) -> Result<Option<String>, String> {
+        if let Some(secret) = self.session_store.read_secret("jev")? {
+            return Ok(Some(secret));
+        }
+        if let Some(secret) = self.keychain_store.read_secret("jev")? {
+            return Ok(Some(secret));
+        }
+        Ok(Self::development_env("FLOAT_JEV_API_KEY"))
+    }
+
+    /// Removes Jev credentials from app-managed stores. Development `.env` is never modified.
+    pub fn delete_jev_secret(&self) -> Result<(), String> {
+        self.keychain_store.delete_secret("jev")?;
+        self.session_store.delete_secret("jev")
+    }
+
+    /// Reports the Jev credential source without exposing its value.
+    pub fn jev_secret_source(&self) -> CredentialSource {
+        if self
+            .session_store
+            .read_secret("jev")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return CredentialSource::Session;
+        }
+        if self
+            .keychain_store
+            .read_secret("jev")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return CredentialSource::Keychain;
+        }
+        if Self::development_env("FLOAT_JEV_API_KEY").is_some() {
+            return CredentialSource::DevelopmentEnv;
+        }
+        CredentialSource::Missing
     }
 }

@@ -6,7 +6,7 @@ use float_tools::{
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use uuid::Uuid;
 
@@ -599,7 +599,10 @@ pub async fn propose_ai_batch(
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<ProposalResult, String> {
-    state.facade.propose_ai_batch(batch).map_err(error_string)
+    state
+        .facade
+        .propose_ai_batch(batch)
+        .map_err(|error| proposal_error_string(&error))
 }
 
 #[tauri::command]
@@ -783,6 +786,35 @@ fn requires_confirmation(error: &crate::facade::DesktopError) -> bool {
 
 fn error_string(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+/// Renders a proposal failure including the Tool API's structured detail.
+///
+/// `ToolError`'s `Display` writes only the controlled summary, so a rejected AI
+/// batch reaches the UI as a bare "The command batch failed validation." The
+/// `reason` and `hint` fields are the only parts that say which command was
+/// wrong, so the proposal boundary expands them.
+fn proposal_error_string(error: &crate::facade::DesktopError) -> String {
+    let crate::facade::DesktopError::Tool(tool_error) = error else {
+        return error.to_string();
+    };
+
+    let mut rendered = tool_error.message().to_string();
+    if let Some(reason) = tool_error.details().get("reason").and_then(|v| v.as_str()) {
+        rendered.push_str(" (");
+        rendered.push_str(reason);
+        rendered.push(')');
+    }
+    for (key, value) in tool_error.details() {
+        if key != "reason" {
+            rendered.push_str(&format!(" [{key}={value}]"));
+        }
+    }
+    if let Some(hint) = tool_error.hint() {
+        rendered.push(' ');
+        rendered.push_str(hint);
+    }
+    rendered
 }
 
 #[tauri::command]
@@ -1133,6 +1165,40 @@ pub async fn has_ai_secret(
 }
 
 #[tauri::command]
+pub async fn ai_secret_source(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    provider: crate::ai_provider::AiProviderKind,
+) -> Result<crate::secrets::CredentialSource, String> {
+    Ok(secrets.secret_source(&provider))
+}
+
+#[tauri::command]
+pub async fn save_jev_secret(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+    secret: String,
+    session_only: bool,
+) -> Result<(), String> {
+    if secret.trim().is_empty() {
+        return Err("Secret key cannot be empty".to_owned());
+    }
+    secrets.save_jev_secret(&secret, session_only)
+}
+
+#[tauri::command]
+pub async fn delete_jev_secret(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+) -> Result<(), String> {
+    secrets.delete_jev_secret()
+}
+
+#[tauri::command]
+pub async fn jev_secret_source(
+    secrets: State<'_, crate::secrets::AiSecretManager>,
+) -> Result<crate::secrets::CredentialSource, String> {
+    Ok(secrets.jev_secret_source())
+}
+
+#[tauri::command]
 pub async fn list_ai_models(
     provider_boundary: State<'_, std::sync::Arc<dyn crate::ai_provider::AiProvider>>,
     secrets: State<'_, crate::secrets::AiSecretManager>,
@@ -1143,7 +1209,9 @@ pub async fn list_ai_models(
     let raw_secret = secrets.read_secret(&provider)?;
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
-    let to = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
+    let to = Duration::from_secs(
+        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
+    );
 
     provider_boundary
         .list_models(&provider, &ep, redacted.as_ref(), to, false)
@@ -1158,10 +1226,10 @@ pub struct ChatAiResult {
     pub base_revision: Option<u64>,
 }
 
-struct UnregisterGuard<'a> {
-    registry: &'a crate::ai_provider::AiRequestRegistry,
-    request_id: &'a str,
-    generation: u64,
+pub(crate) struct UnregisterGuard<'a> {
+    pub(crate) registry: &'a crate::ai_provider::AiRequestRegistry,
+    pub(crate) request_id: &'a str,
+    pub(crate) generation: u64,
 }
 
 impl Drop for UnregisterGuard<'_> {
@@ -1171,8 +1239,9 @@ impl Drop for UnregisterGuard<'_> {
 }
 
 fn finalize_ai_response<F>(
-    response: crate::ai_provider::AiResponse,
+    mut response: crate::ai_provider::AiResponse,
     cancellation_token: &tokio_util::sync::CancellationToken,
+    allow_proposal: bool,
     propose: F,
 ) -> Result<ChatAiResult, String>
 where
@@ -1181,9 +1250,13 @@ where
     let mut draft_id = None;
     let mut base_revision = None;
 
+    if !allow_proposal {
+        response.proposed_batch = None;
+    }
+
     if let Some(ref batch_value) = response.proposed_batch {
         let mut batch = serde_json::from_value::<float_core::Batch>(batch_value.to_owned())
-            .map_err(|_| "AI response contained an invalid batch schema".to_string())?;
+            .map_err(|error| format!("AI response contained an invalid batch schema: {error}"))?;
         if batch.label.is_empty() {
             batch.label = "AI Proposal".to_string();
         }
@@ -1209,28 +1282,36 @@ fn build_ai_context(
     proj_state: &crate::facade::DesktopStateView,
     scope_track_id: Option<&str>,
     scope_clip_id: Option<&str>,
+    route: &crate::jev_router::RoutePlan,
 ) -> String {
     let mut context_str = String::new();
     context_str.push_str("=== DAW Project Snapshot ===\n");
-    context_str.push_str(&format!("Sample Rate: {} Hz\n", proj_state.sample_rate));
-    context_str.push_str(&format!("Tempo: {} BPM\n", proj_state.tempo_bpm));
-    context_str.push_str(&format!("Total Tracks: {}\n\n", proj_state.tracks.len()));
-
-    context_str.push_str("Selected Scope IDs:\n");
-    context_str.push_str(&format!(
-        "  track_id: {}\n",
-        scope_track_id.unwrap_or("none")
-    ));
-    context_str.push_str(&format!(
-        "  clip_id: {}\n\n",
-        scope_clip_id.unwrap_or("none")
-    ));
-
-    for track in &proj_state.tracks {
-        let is_target =
-            scope_track_id.is_some_and(|id| id == track.track_id.as_uuid().to_string().as_str());
-        let target_indicator = if is_target { " [TARGET SCOPE]" } else { "" };
+    if route.project_summary {
+        context_str.push_str(&format!("Sample Rate: {} Hz\n", proj_state.sample_rate));
+        context_str.push_str(&format!("Tempo: {} BPM\n", proj_state.tempo_bpm));
+        context_str.push_str(&format!("Total Tracks: {}\n", proj_state.tracks.len()));
         context_str.push_str(&format!(
+            "Selected track: {}\n",
+            scope_track_id.unwrap_or("none")
+        ));
+        context_str.push_str(&format!(
+            "Selected clip: {}\n\n",
+            scope_clip_id.unwrap_or("none")
+        ));
+    }
+
+    if route.selection_detail || route.timeline_structure {
+        for track in &proj_state.tracks {
+            let is_target = scope_track_id
+                .is_some_and(|id| id == track.track_id.as_uuid().to_string().as_str());
+            let has_target_clip = track.clips.iter().any(|clip| {
+                scope_clip_id.is_some_and(|id| id == clip.clip_id.as_uuid().to_string().as_str())
+            });
+            if !route.timeline_structure && !is_target && !has_target_clip {
+                continue;
+            }
+            let target_indicator = if is_target { " [TARGET SCOPE]" } else { "" };
+            context_str.push_str(&format!(
             "- Track: \"{}\" (Id: {}, Kind: {:?}){} (Gain: {:.1} dB, Pan: {:.2}, Mute: {}, Solo: {})\n",
             track.name,
             track.track_id.as_uuid(),
@@ -1242,71 +1323,100 @@ fn build_ai_context(
             track.solo
         ));
 
-        for (idx, fx) in track.effects.iter().enumerate() {
-            context_str.push_str(&format!(
-                "  * FX slot {}: \"{}\" (Active: {})\n",
-                idx,
-                fx.plugin_id().id,
-                fx.enabled()
-            ));
-        }
+            for (idx, fx) in track.effects.iter().enumerate() {
+                context_str.push_str(&format!(
+                    "  * FX slot {}: \"{}\" (Active: {})\n",
+                    idx,
+                    fx.plugin_id().id,
+                    fx.enabled()
+                ));
+            }
 
-        for clip in &track.clips {
-            let is_clip_target =
-                scope_clip_id.is_some_and(|id| id == clip.clip_id.as_uuid().to_string().as_str());
-            let clip_target_indicator = if is_clip_target {
-                " [TARGET CLIP SCOPE]"
-            } else {
-                ""
-            };
-            let (clip_type, detail_str) = match &clip.content {
-                float_core::ClipContent::Audio(_) => ("Audio", "".to_string()),
-                float_core::ClipContent::Midi(midi) => {
-                    ("MIDI", format!("Notes: {}", midi.notes.len()))
-                }
-            };
-            let placement_str = match &clip.placement {
-                float_core::ClipPlacement::Musical { start } => {
-                    format!("Start: {} ticks", start.get())
-                }
-                float_core::ClipPlacement::Absolute { start } => {
-                    format!("Start: {} samples", start.get())
-                }
-            };
-            let extent_str = match &clip.extent {
-                float_core::ClipExtent::Musical { len } => {
-                    format!("Length: {} ticks", len.get())
-                }
-                float_core::ClipExtent::Samples { len } => format!("Length: {} samples", len),
-            };
-            let detail_part = if detail_str.is_empty() {
-                "".to_string()
-            } else {
-                format!(", {}", detail_str)
-            };
+            for clip in &track.clips {
+                let is_clip_target = scope_clip_id
+                    .is_some_and(|id| id == clip.clip_id.as_uuid().to_string().as_str());
+                let clip_target_indicator = if is_clip_target {
+                    " [TARGET CLIP SCOPE]"
+                } else {
+                    ""
+                };
+                let (clip_type, detail_str) = match &clip.content {
+                    float_core::ClipContent::Audio(_) => ("Audio", "".to_string()),
+                    float_core::ClipContent::Midi(midi) => {
+                        ("MIDI", format!("Notes: {}", midi.notes.len()))
+                    }
+                };
+                let placement_str = match &clip.placement {
+                    float_core::ClipPlacement::Musical { start } => {
+                        format!("Start: {} ticks", start.get())
+                    }
+                    float_core::ClipPlacement::Absolute { start } => {
+                        format!("Start: {} samples", start.get())
+                    }
+                };
+                let extent_str = match &clip.extent {
+                    float_core::ClipExtent::Musical { len } => {
+                        format!("Length: {} ticks", len.get())
+                    }
+                    float_core::ClipExtent::Samples { len } => format!("Length: {} samples", len),
+                };
+                let detail_part = if detail_str.is_empty() {
+                    "".to_string()
+                } else {
+                    format!(", {}", detail_str)
+                };
+                context_str.push_str(&format!(
+                    "  * Clip [{}] (Id: {}, {} / {}{}){}\n",
+                    clip_type,
+                    clip.clip_id.as_uuid(),
+                    placement_str,
+                    extent_str,
+                    detail_part,
+                    clip_target_indicator
+                ));
+            }
+        }
+    }
+
+    // Without this section the model has to invent `plugin_id` values, and every
+    // effect request fails validation with "plug-in id must use builtin:, clap:,
+    // vst3:, or au: prefix".
+    if route.plugin_catalog {
+        context_str.push_str("\n=== Available Plug-ins ===\n");
+        context_str.push_str(
+            "Use these exact plugin_id values. A plugin_id is always backend-qualified \
+         with a builtin:, clap:, vst3:, or au: prefix; never invent one.\n",
+        );
+        for descriptor in float_plugin::PluginBackend::scan(&float_plugin::BuiltInBackend, &[]) {
             context_str.push_str(&format!(
-                "  * Clip [{}] (Id: {}, {} / {}{}){}\n",
-                clip_type,
-                clip.clip_id.as_uuid(),
-                placement_str,
-                extent_str,
-                detail_part,
-                clip_target_indicator
+                "- plugin_id=\"{}\", name=\"{}\", role={:?}\n",
+                descriptor.plugin_id.qualified(),
+                descriptor.name,
+                descriptor.capability
             ));
         }
     }
 
-    context_str.push_str("\n=== Action Registry ===\n");
-    let registry = float_core::action_registry();
-    for action in registry {
-        context_str.push_str(&format!(
-            "- Action: id={}, command_kind={:?}, label=\"{}\", scope={:?}, risk={:?}\n",
-            action.id.as_str(),
-            action.command_kind,
-            action.label,
-            action.scope,
-            action.risk
-        ));
+    if route.action_catalog {
+        context_str.push_str("\n=== Action Registry ===\n");
+        context_str.push_str(
+            "For each proposed command, copy `command_kind` exactly into its `kind` field.\n",
+        );
+        let registry = float_core::action_registry();
+        for action in registry {
+            let command_kind = serde_json::to_value(action.command_kind)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unsupported".to_owned());
+            context_str.push_str(&format!(
+                "- Action: id={}, command_kind={}, label=\"{}\", scope={:?}, risk={:?}\n",
+                action.id.as_str(),
+                command_kind,
+                action.label,
+                action.scope,
+                action.risk
+            ));
+        }
     }
     context_str.push_str("============================\n");
     context_str
@@ -1317,20 +1427,22 @@ pub(crate) async fn chat_ai_core(
     facade: &crate::DesktopFacade,
     provider_boundary: &dyn crate::ai_provider::AiProvider,
     raw_secret: Option<String>,
-    registry: &crate::ai_provider::AiRequestRegistry,
-    request_id: String,
+    cancellation_token: tokio_util::sync::CancellationToken,
     provider: crate::ai_provider::AiProviderKind,
     endpoint: Option<String>,
     model: String,
     messages: Vec<crate::ai_provider::AiChatRole>,
-    system_instruction: Option<String>,
+    route: crate::jev_router::RoutePlan,
+    on_text_delta: Option<crate::ai_provider::TextDeltaCallback>,
     timeout_seconds: Option<u32>,
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
 ) -> Result<ChatAiResult, String> {
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
-    let to = Duration::from_secs(timeout_seconds.unwrap_or(30) as u64);
+    let to = Duration::from_secs(
+        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
+    );
 
     let project_opt = facade.query_state();
     let context_str = match project_opt {
@@ -1338,6 +1450,7 @@ pub(crate) async fn chat_ai_core(
             &proj_state,
             scope_track_id.as_deref(),
             scope_clip_id.as_deref(),
+            &route,
         ),
         Err(_) => {
             let mut s = String::new();
@@ -1348,20 +1461,18 @@ pub(crate) async fn chat_ai_core(
         }
     };
 
-    let mut full_instruction = system_instruction.unwrap_or_default();
-    if !full_instruction.is_empty() {
-        full_instruction.push_str("\n\n");
-    }
+    let mut full_instruction = match route.mode {
+        crate::jev_router::ResponseMode::ProposeProjectEdit => "Explain the intended edit briefly, then use propose_commands to return a valid editable command proposal. Populate every required schema field. For each newly created track, clip, note, marker, or other object, generate and include a valid UUID string in its required id field.".to_owned(),
+        crate::jev_router::ResponseMode::AskClarifyingQuestion => "Ask one concise clarifying question. Do not propose or apply a project edit.".to_owned(),
+        crate::jev_router::ResponseMode::AnswerOnly => "Answer conversationally using your general knowledge. Project context is intentionally not supplied. Do not propose or apply a project edit.".to_owned(),
+        crate::jev_router::ResponseMode::AnswerWithProjectContext => "Answer conversationally using the supplied project context and your general knowledge. Do not propose or apply a project edit.".to_owned(),
+    };
+    full_instruction.push_str("\n\n");
     full_instruction.push_str(&context_str);
 
-    let schema = serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap();
-
-    let (generation, cancellation_token) = registry.register(request_id.clone());
-    let _guard = UnregisterGuard {
-        registry,
-        request_id: &request_id,
-        generation,
-    };
+    let schema = route
+        .allows_proposal()
+        .then(|| serde_json::to_value(schemars::schema_for!(float_core::Batch)).unwrap());
 
     let provider_fut = provider_boundary.chat(
         &provider,
@@ -1370,7 +1481,8 @@ pub(crate) async fn chat_ai_core(
         redacted.as_ref(),
         &messages,
         Some(&full_instruction),
-        Some(schema),
+        schema,
+        on_text_delta,
         to,
         false,
     );
@@ -1382,11 +1494,16 @@ pub(crate) async fn chat_ai_core(
         }
     };
 
-    finalize_ai_response(chat_res?, &cancellation_token, |batch| {
-        facade
-            .propose_ai_batch(batch)
-            .map_err(|error| error.to_string())
-    })
+    finalize_ai_response(
+        chat_res?,
+        &cancellation_token,
+        route.allows_proposal(),
+        |batch| {
+            facade
+                .propose_ai_batch(batch)
+                .map_err(|error| proposal_error_string(&error))
+        },
+    )
 }
 
 #[tauri::command]
@@ -1412,13 +1529,16 @@ pub async fn chat_ai(
     model: String,
     messages: Vec<crate::ai_provider::AiChatRole>,
     system_instruction: Option<String>,
+    allow_proposal: Option<bool>,
     timeout_seconds: Option<u32>,
     scope_track_id: Option<String>,
     scope_clip_id: Option<String>,
 ) -> Result<ChatAiResult, String> {
+    let _ = (system_instruction, allow_proposal);
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let settings_path = config_dir.join("settings.json");
+    let settings = crate::settings::load_settings(&settings_path)?;
     if provider == crate::ai_provider::AiProviderKind::Gemini {
-        let config_dir = crate::config_dir_for_app(&app)?;
-        let settings_path = config_dir.join("settings.json");
         crate::settings::verify_cloud_consent_from_path(&settings_path)?;
     }
 
@@ -1427,17 +1547,74 @@ pub async fn chat_ai(
     }
 
     let raw_secret = secrets.read_secret(&provider)?;
+    let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
+    let jev_secret = if settings.ai.jev_enabled && settings.ai.jev_cloud_consent {
+        secrets
+            .read_jev_secret()?
+            .map(crate::secrets::RedactedSecret)
+    } else {
+        None
+    };
+    let project = state.facade.query_state().ok();
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.as_str())
+        .unwrap_or_default();
+    let ep = endpoint.clone().unwrap_or_default();
+    let timeout = Duration::from_secs(
+        timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS) as u64,
+    );
+    let (generation, cancellation_token) = registry.register(request_id.clone());
+    let _guard = UnregisterGuard {
+        registry: &registry,
+        request_id: &request_id,
+        generation,
+    };
+    let route = tokio::select! {
+        route = crate::jev_router::route_prompt(
+            prompt,
+            project.is_some(),
+            scope_track_id.is_some(),
+            scope_clip_id.is_some(),
+            jev_secret
+                .as_ref()
+                .map(|secret| crate::jev_router::JevConfig {
+                    endpoint: &settings.ai.jev_endpoint,
+                    model: &settings.ai.jev_model,
+                    secret,
+                }),
+            &**provider_boundary,
+            &provider,
+            &ep,
+            &model,
+            provider_secret.as_ref(),
+            timeout,
+        ) => route,
+        _ = cancellation_token.cancelled() => {
+            return Err("AI request was cancelled by user".to_owned());
+        }
+    };
+    let stream_request_id = request_id.clone();
+    let stream_app = app.clone();
+    let on_text_delta: crate::ai_provider::TextDeltaCallback = Arc::new(move |delta| {
+        let _ = stream_app.emit(
+            "float://ai-text-delta",
+            serde_json::json!({ "request_id": stream_request_id, "delta": delta }),
+        );
+    });
     chat_ai_core(
         &state.facade,
         &**provider_boundary,
         raw_secret,
-        &registry,
-        request_id,
+        cancellation_token,
         provider,
         endpoint,
         model,
         messages,
-        system_instruction,
+        route,
+        Some(on_text_delta),
         timeout_seconds,
         scope_track_id,
         scope_clip_id,
@@ -1558,7 +1735,7 @@ mod tests {
             })),
         };
 
-        let result = finalize_ai_response(response, &token, move |_| {
+        let result = finalize_ai_response(response, &token, true, move |_| {
             sink_called_in_closure.store(true, Ordering::SeqCst);
             panic!("a cancelled response reached the proposal sink")
         });
@@ -1568,6 +1745,27 @@ mod tests {
             Ok(_) => panic!("a cancelled response unexpectedly produced a proposal result"),
         }
         assert!(!sink_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn non_proposal_route_discards_unexpected_provider_batch() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let sink_called = Arc::new(AtomicBool::new(false));
+        let sink_called_in_closure = Arc::clone(&sink_called);
+        let response = crate::ai_provider::AiResponse {
+            text: "ordinary answer".to_owned(),
+            proposed_batch: Some(serde_json::json!({ "label": "unexpected", "commands": [] })),
+        };
+
+        let result = finalize_ai_response(response, &token, false, move |_| {
+            sink_called_in_closure.store(true, Ordering::SeqCst);
+            panic!("an answer-only route reached the proposal sink")
+        })
+        .unwrap();
+
+        assert!(!sink_called.load(Ordering::SeqCst));
+        assert!(result.response.proposed_batch.is_none());
+        assert!(result.draft_id.is_none());
     }
 
     #[test]
@@ -1647,6 +1845,15 @@ mod tests {
             &proj_state,
             Some(&track_uuid.to_string()),
             Some(&clip_uuid.to_string()),
+            &crate::jev_router::RoutePlan {
+                mode: crate::jev_router::ResponseMode::ProposeProjectEdit,
+                project_summary: true,
+                selection_detail: true,
+                timeline_structure: true,
+                plugin_catalog: true,
+                action_catalog: true,
+                command_schema: true,
+            },
         );
 
         // Verify IDs and registries are present

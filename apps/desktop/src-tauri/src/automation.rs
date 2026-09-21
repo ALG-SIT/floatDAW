@@ -306,6 +306,10 @@ pub const METHODS: &[&str] = &[
     "save_ai_secret",
     "delete_ai_secret",
     "has_ai_secret",
+    "ai_secret_source",
+    "save_jev_secret",
+    "delete_jev_secret",
+    "jev_secret_source",
     "list_ai_models",
     "chat_ai",
     "test_ai_provider",
@@ -345,7 +349,7 @@ fn ok<T: Serialize>(value: T) -> RpcResult {
 
 fn method_params() -> Value {
     // Kept deliberately compact: the Tauri command signatures remain the type authority.
-    json!({
+    let mut params = json!({
         "apply_batch":["batch","source?","action_id?","base_revision?"],
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
@@ -374,7 +378,18 @@ fn method_params() -> Value {
         "save_project_template":["name","description"],
         "get_plugin_catalog":[], "start_plugin_scan":[],
         "get_plugin_scan_status":[], "set_plugin_preferences":["preferences"]
-    })
+    });
+    let object = params
+        .as_object_mut()
+        .expect("method params must be an object");
+    object.insert("ai_secret_source".to_owned(), json!(["provider"]));
+    object.insert(
+        "save_jev_secret".to_owned(),
+        json!(["secret", "session_only?"]),
+    );
+    object.insert("delete_jev_secret".to_owned(), json!([]));
+    object.insert("jev_secret_source".to_owned(), json!([]));
+    params
 }
 
 /// Routes one method call. Pure with respect to transport: used by the socket loop, the
@@ -905,6 +920,24 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             ok(ctx.secrets.has_secret(&provider))
         }
+        "ai_secret_source" => {
+            let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
+            ok(ctx.secrets.secret_source(&provider))
+        }
+        "save_jev_secret" => {
+            let secret: String = param(params, "secret")?;
+            let session_only: bool = param_opt(params, "session_only")?.unwrap_or(true);
+            if secret.trim().is_empty() {
+                return Err(RpcError::new("Secret key cannot be empty"));
+            }
+            ctx.secrets.save_jev_secret(&secret, session_only)?;
+            ok(Value::Null)
+        }
+        "delete_jev_secret" => {
+            ctx.secrets.delete_jev_secret()?;
+            ok(Value::Null)
+        }
+        "jev_secret_source" => ok(ctx.secrets.jev_secret_source()),
         "save_ai_secret" => {
             let provider: crate::ai_provider::AiProviderKind = param(params, "provider")?;
             let secret: String = param(params, "secret")?;
@@ -989,25 +1022,75 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let request_id: String = param(params, "request_id")?;
             let endpoint: Option<String> = param_opt(params, "endpoint")?;
             let messages: Vec<crate::ai_provider::AiChatRole> = param(params, "messages")?;
-            let system_instruction: Option<String> = param_opt(params, "system_instruction")?;
+            let _system_instruction: Option<String> = param_opt(params, "system_instruction")?;
+            let _allow_proposal: Option<bool> = param_opt(params, "allow_proposal")?;
             let timeout_seconds: Option<u32> = param_opt(params, "timeout_seconds")?;
             let scope_track_id: Option<String> = param_opt(params, "scope_track_id")?;
             let scope_clip_id: Option<String> = param_opt(params, "scope_clip_id")?;
             let facade = facade.clone();
             let boundary = Arc::clone(&ctx.ai_provider);
             let registry = ctx.ai_registry.clone();
+            let settings = crate::settings::load_settings(&ctx.settings_path())?;
+            let provider_secret = raw_secret.clone().map(crate::secrets::RedactedSecret);
+            let jev_secret = if settings.ai.jev_enabled && settings.ai.jev_cloud_consent {
+                ctx.secrets
+                    .read_jev_secret()?
+                    .map(crate::secrets::RedactedSecret)
+            } else {
+                None
+            };
+            let prompt = messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
+            let provider_endpoint = endpoint.clone().unwrap_or_default();
             let result = ctx.block_on_ai(async move {
+                let (generation, cancellation_token) = registry.register(request_id.clone());
+                let _guard = crate::commands::UnregisterGuard {
+                    registry: &registry,
+                    request_id: &request_id,
+                    generation,
+                };
+                let timeout = Duration::from_secs(u64::from(
+                    timeout_seconds.unwrap_or(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
+                ));
+                let route = tokio::select! {
+                    route = crate::jev_router::route_prompt(
+                        &prompt,
+                        facade.query_state().is_ok(),
+                        scope_track_id.is_some(),
+                        scope_clip_id.is_some(),
+                        jev_secret
+                            .as_ref()
+                            .map(|secret| crate::jev_router::JevConfig {
+                                endpoint: &settings.ai.jev_endpoint,
+                                model: &settings.ai.jev_model,
+                                secret,
+                            }),
+                        &*boundary,
+                        &provider,
+                        &provider_endpoint,
+                        &model,
+                        provider_secret.as_ref(),
+                        timeout,
+                    ) => route,
+                    _ = cancellation_token.cancelled() => {
+                        return Err("AI request was cancelled by user".to_owned());
+                    }
+                };
                 crate::commands::chat_ai_core(
                     &facade,
                     &*boundary,
                     raw_secret,
-                    &registry,
-                    request_id,
+                    cancellation_token,
                     provider,
                     endpoint,
                     model,
                     messages,
-                    system_instruction,
+                    route,
+                    None,
                     timeout_seconds,
                     scope_track_id,
                     scope_clip_id,

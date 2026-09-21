@@ -59,10 +59,30 @@ pub struct AiSettings {
     pub endpoint: Option<String>,
     /// Selected model ID.
     pub model: Option<String>,
-    /// API timeout in seconds.
+    /// API timeout in seconds. Defaults to [`DEFAULT_AI_TIMEOUT_SECONDS`].
     pub timeout_seconds: Option<u32>,
     /// Consent flags for cloud API usage.
     pub cloud_consent: bool,
+    /// Prefer TypeSafe Jev for fast typed prompt routing when configured.
+    #[serde(default)]
+    pub jev_enabled: bool,
+    /// TypeSafe System One endpoint. Kept configurable for compatible gateways and tests.
+    #[serde(default = "default_jev_endpoint")]
+    pub jev_endpoint: String,
+    /// TypeSafe System One model identifier.
+    #[serde(default = "default_jev_model")]
+    pub jev_model: String,
+    /// Explicit permission to send the prompt and compact routing state to TypeSafe.
+    #[serde(default)]
+    pub jev_cloud_consent: bool,
+}
+
+fn default_jev_endpoint() -> String {
+    "https://api.typesafe.ai/v1/systemone".to_owned()
+}
+
+fn default_jev_model() -> String {
+    "jev-latest".to_owned()
 }
 
 impl Default for AiSettings {
@@ -71,8 +91,12 @@ impl Default for AiSettings {
             provider: None,
             endpoint: None,
             model: None,
-            timeout_seconds: Some(30),
+            timeout_seconds: Some(crate::ai_provider::DEFAULT_AI_TIMEOUT_SECONDS),
             cloud_consent: false,
+            jev_enabled: false,
+            jev_endpoint: default_jev_endpoint(),
+            jev_model: default_jev_model(),
+            jev_cloud_consent: false,
         }
     }
 }

@@ -29,3 +29,9 @@ apps/desktop/src-tauri/target/
 /docs/ai/
 apps/desktop/test-results/
 apps/desktop/playwright-report/
+
+# Local development credentials (never commit real values)
+.env
+.env.*
+!.env.example
+!apps/desktop/.env.example

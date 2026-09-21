@@ -33,6 +33,10 @@ const settings: AppSettings = {
     model: null,
     timeout_seconds: null,
     cloud_consent: false,
+    jev_enabled: false,
+    jev_endpoint: "https://api.typesafe.ai/v1/systemone",
+    jev_model: "jev-latest",
+    jev_cloud_consent: false,
   },
 };
 
@@ -86,7 +90,7 @@ describe("SettingsModal", () => {
     root = createRoot(container);
     mockInvoke.mockReset();
     mockInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "has_ai_secret") return false;
+      if (cmd === "ai_secret_source" || cmd === "jev_secret_source") return "missing";
       if (cmd === "get_plugin_catalog") {
         return {
           plugins: [
@@ -155,6 +159,25 @@ describe("SettingsModal", () => {
   it("shows an error message when provided", () => {
     const html = renderServerString("en", { error: "boom" });
     expect(html).toContain("boom");
+  });
+
+  it("shows Jev routing controls after an answer provider is configured", () => {
+    const html = renderServerString("en", {
+      initialTab: "ai",
+      settings: {
+        ...settings,
+        ai: {
+          ...settings.ai!,
+          provider: "gemini",
+          model: "gemini-test",
+          jev_enabled: true,
+        },
+      },
+    });
+    expect(html).toContain("Automatically route each request");
+    expect(html).toContain("settings-jev-endpoint");
+    expect(html).toContain("settings-jev-secret");
+    expect(html).toContain("Audio, files, and project contents are not sent.");
   });
 
   it("renders plugins tab when initialTab is plugins", async () => {

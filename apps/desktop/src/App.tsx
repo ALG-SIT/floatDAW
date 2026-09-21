@@ -46,6 +46,7 @@ export interface ChatMessage {
   provider?: string;
   scope?: string;
   draftId?: string;
+  streaming?: boolean;
 }
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
@@ -1062,6 +1063,7 @@ export default function App() {
   const [showProjectStart, setShowProjectStart] = useState(true);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
+  const aiPromptRef = useRef<HTMLTextAreaElement>(null);
   const [aiAnnouncement, setAiAnnouncement] = useState("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatViewportRef = useRef<HTMLDivElement | null>(null);
@@ -1071,11 +1073,41 @@ export default function App() {
     if (viewport && chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
   }, [chatMessages]);
   const [aiGenerating, setAiGenerating] = useState(false);
+  const [partnerView, setPartnerView] = useState<"chat" | "proposals">("chat");
+  const [aiElapsedSeconds, setAiElapsedSeconds] = useState(0);
+  useEffect(() => {
+    if (!aiGenerating) {
+      setAiElapsedSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setAiElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiGenerating]);
   const [aiError, setAiError] = useState<string | null>(null);
   const [showCloudConsentWarning, setShowCloudConsentWarning] = useState(false);
   const [pendingPromptForConsent, setPendingPromptForConsent] = useState<string | null>(null);
   const [lastPrompt, setLastPrompt] = useState("");
   const aiRequestGateRef = useRef(new AiRequestGate());
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ request_id: string; delta: string }>("float://ai-text-delta", (event) => {
+      const { request_id: requestId, delta } = event.payload;
+      if (!aiRequestGateRef.current.isCurrent(requestId) || !delta) return;
+      setChatMessages((messages) => messages.map((message) =>
+        message.id === `assistant-${requestId}`
+          ? { ...message, content: message.content + delta, streaming: true }
+          : message,
+      ));
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
   const [planSelections, setPlanSelections] = useState<Record<string, number[]>>({});
   const [planStrength, setPlanStrength] = useState<Record<string, number>>({});
   const [showSettings, setShowSettings] = useState(false);
@@ -2632,6 +2664,10 @@ export default function App() {
   const cancelActiveAiRequest = async () => {
     const requestId = aiRequestGateRef.current.cancel();
     setAiGenerating(false);
+    setChatMessages((messages) => messages.flatMap((message) => {
+      if (!message.streaming) return [message];
+      return message.content ? [{ ...message, streaming: false }] : [];
+    }));
     if (requestId) {
       try {
         await invoke("cancel_ai_request", { requestId });
@@ -2690,6 +2726,7 @@ export default function App() {
     const nextMessages = reuseLastUserMessage ? chatMessages : [...chatMessages, newUserMsg];
     if (!reuseLastUserMessage) setChatMessages(nextMessages);
     setAiPrompt("");
+    if (aiPromptRef.current) aiPromptRef.current.style.height = "";
     setLastPrompt(prompt);
     chatScrollRef.current.follow = true;
     setAiGenerating(true);
@@ -2697,14 +2734,20 @@ export default function App() {
 
     const reqId = crypto.randomUUID();
     if (!aiRequestGateRef.current.tryStart(reqId)) return;
+    setChatMessages((messages) => [...messages, {
+      id: `assistant-${reqId}`,
+      role: "model",
+      content: "",
+      provider,
+      scope: scopeStr,
+      streaming: true,
+    }]);
 
     try {
       const apiMessages = nextMessages.map((m) => ({
         role: m.role,
         content: m.content,
       }));
-
-      const systemInstruction = `Please explain your mixing decisions, and then propose commands using the propose_commands tool.`;
 
       interface ChatAiResult {
         response: { text: string; proposed_batch: any };
@@ -2718,7 +2761,6 @@ export default function App() {
         endpoint,
         model,
         messages: apiMessages,
-        systemInstruction,
         timeoutSeconds,
         scopeTrackId: aiTargetTrack?.track_id || null,
         scopeClipId: selectedClip?.clip?.clip_id || null,
@@ -2727,15 +2769,16 @@ export default function App() {
       if (!aiRequestGateRef.current.isCurrent(reqId)) return;
 
       const modelMsg: ChatMessage = {
-        id: crypto.randomUUID(),
+        id: `assistant-${reqId}`,
         role: "model",
         content: res.response.text,
         provider,
         scope: scopeStr,
         draftId: res.draft_id,
+        streaming: false,
       };
 
-      setChatMessages((prev) => [...prev, modelMsg]);
+      setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id ? modelMsg : message));
       if (res.draft_id) {
         await refreshDraftProjection();
       }
@@ -2745,18 +2788,24 @@ export default function App() {
       let userFriendlyError = t("ai.errorUnexpected");
       if (errStr.includes("timeout") || errStr.includes("timed out")) {
         userFriendlyError = t("ai.errorTimeout");
-      } else if (errStr.includes("429")) {
+      } else if (errStr.includes("HTTP error: status 429")) {
         userFriendlyError = t("ai.errorRateLimit");
-      } else if (errStr.includes("500") || errStr.includes("503") || errStr.includes("HTTP error: status 5")) {
+      } else if (/HTTP error: status 5\d\d/.test(errStr)) {
         userFriendlyError = t("ai.errorServer");
       } else if (errStr.includes("invalid batch schema")) {
         userFriendlyError = t("ai.errorSchema");
       } else if (errStr.includes("cancelled")) {
         userFriendlyError = t("ai.errorCancelled");
       } else {
-        userFriendlyError = t("ai.errorRequest", { message: errStr.substring(0, 120) });
+        // Provider-supplied detail (e.g. LM Studio's "Invalid model identifier")
+        // is the only actionable part of most failures, so keep enough of it.
+        userFriendlyError = t("ai.errorRequest", { message: errStr.substring(0, 300) });
       }
       setAiError(userFriendlyError);
+      setChatMessages((messages) => messages.flatMap((message) => {
+        if (message.id !== `assistant-${reqId}`) return [message];
+        return message.content ? [{ ...message, streaming: false }] : [];
+      }));
     } finally {
       if (aiRequestGateRef.current.finish(reqId)) {
         setAiGenerating(false);
@@ -3685,17 +3734,22 @@ export default function App() {
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
-            <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => setShowSettings(true)}>
-              {t("partner.settings")}
+            <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
+              <Icon name="settings" />
             </button>
           </div>
+
+          <nav className="partner-view-tabs" role="tablist" aria-label={t("partner.viewsLabel")}>
+            <button type="button" role="tab" aria-selected={partnerView === "chat"} className={partnerView === "chat" ? "active" : ""} onClick={() => setPartnerView("chat")}>{t("partner.chatTab")}</button>
+            <button type="button" role="tab" aria-selected={partnerView === "proposals"} className={partnerView === "proposals" ? "active" : ""} onClick={() => setPartnerView("proposals")}>{t("partner.proposalsTab")}<span className="partner-tab-count">{pendingDrafts.length}</span></button>
+          </nav>
 
           {!appSettings?.ai?.provider ? (
             <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>
             </div>
-          ) : (
+          ) : partnerView === "chat" ? (
             <>
               <div className="chat-messages-list" tabIndex={0}
                 ref={(node) => {
@@ -3719,7 +3773,20 @@ export default function App() {
                         <span>{msg.role === "user" ? t("partner.roleYou") : t("partner.rolePartner")}</span>
                         <span>{msg.provider} · {msg.scope}</span>
                       </div>
-                      <div className="chat-message-text"><MarkdownMessage>{msg.content}</MarkdownMessage></div>
+                      {msg.streaming && !msg.content ? (
+                        <div className="ai-magic-wait" role="status" aria-live="polite">
+                          <div className="ai-magic-wave" aria-hidden="true">
+                            <span /><span /><span /><span /><span /><span /><span />
+                          </div>
+                          <div className="ai-magic-copy">
+                            <strong>{aiElapsedSeconds < 2 ? t("partner.preparing") : t("partner.thinking")}</strong>
+                            <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
+                          </div>
+                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.cancel")} title={t("partner.cancel")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                        </div>
+                      ) : (
+                        <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
+                      )}
                       {msg.draftId && (
                         <div className="chat-message-draft">
                           <span>{t("partner.draftGenerated")}</span>
@@ -3731,18 +3798,10 @@ export default function App() {
                 </>
               )}
 
-              {aiGenerating && chatMessages.at(-1)?.role !== "model" && (
-                <div className="ai-status-container" role="status">
-                  <ProgressIndicator label={t("partner.generating")} />
-                  <span className="ai-status-text">{t("partner.generating")}</span>
-                  <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={cancelActiveAiRequest}>{t("partner.cancel")}</button>
-                </div>
-              )}
-
               {aiError && (
                 <div className="ai-error-container" role="alert">
                   <span className="ai-error-text"><strong>{t("partner.errorPrefix")}</strong> {aiError}</span>
-                  <button className="secondary" style={{ alignSelf: "flex-end", padding: "2px 8px", fontSize: "11px" }} onClick={() => void submitAiPrompt(lastPrompt, true)}>{t("partner.btnRetry")}</button>
+                  <button className="secondary icon-button ai-retry-button" aria-label={t("partner.btnRetry")} title={t("partner.btnRetry")} onClick={() => void submitAiPrompt(lastPrompt, true)}><Icon name="refresh" /></button>
                 </div>
               )}
 
@@ -3760,29 +3819,35 @@ export default function App() {
                   <Icon name="target" />
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
                 </div>
-                <label>
-                  <span className="sr-only">{t("aiDock.label")}</span>
-                  <textarea
-                    value={aiPrompt}
-                    disabled={aiGenerating}
-                    rows={3}
-                    onChange={(event) => setAiPrompt(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
-                        event.preventDefault();
-                        void submitAiPrompt();
-                      }
-                    }}
-                    placeholder={t("aiDock.placeholder")}
-                  />
-                </label>
-                <button type="submit" disabled={ui.busy || aiGenerating || !aiPrompt.trim()}>{t("aiDock.plan")}</button>
+                <div className="ai-prompt-field">
+                  <label>
+                    <span className="sr-only">{t("aiDock.label")}</span>
+                    <textarea
+                      ref={aiPromptRef}
+                      value={aiPrompt}
+                      rows={2}
+                      onChange={(event) => {
+                        setAiPrompt(event.target.value);
+                        event.currentTarget.style.height = "auto";
+                        event.currentTarget.style.height = `${Math.min(event.currentTarget.scrollHeight, 132)}px`;
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !aiGenerating) {
+                          event.preventDefault();
+                          void submitAiPrompt();
+                        }
+                      }}
+                      placeholder={t("aiDock.placeholder")}
+                    />
+                  </label>
+                  <button className="ai-send-button" type="submit" aria-label={t("partner.send")} title={t("partner.send")} disabled={ui.busy || aiGenerating || !aiPrompt.trim()}><Icon name="send" /></button>
+                </div>
                 <span className="sr-only" role="status" aria-live="polite">{aiAnnouncement}</span>
               </form>
             </>
-          )}
+          ) : null}
 
-          <div className="section-heading" style={{ marginTop: "16px" }}>
+          {partnerView === "proposals" && <><div className="section-heading partner-proposals-heading">
             <div>
               <h2>{t("partner.proposalsTitle")}</h2>
               <span>{t("partner.pending", { count: pendingDrafts.length })}</span>
@@ -4029,8 +4094,8 @@ export default function App() {
                 </article>
               ))
             )}
-          </div>
-          {inactiveDrafts.length > 0 && (
+          </div></>}
+          {partnerView === "proposals" && inactiveDrafts.length > 0 && (
             <div className="inactive-drafts">
               <span>
                 {t("partner.retainedDrafts", { count: inactiveDrafts.length })}

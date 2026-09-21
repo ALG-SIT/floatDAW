@@ -19,6 +19,7 @@ mod factory_instruments;
 mod factory_kit;
 /// Headless (no window, no Tauri) entry point.
 pub mod headless;
+pub mod jev_router;
 /// Launch argument parsing.
 pub mod launch;
 mod native_plugin_editors;
@@ -884,6 +885,10 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::save_ai_secret,
         commands::delete_ai_secret,
         commands::has_ai_secret,
+        commands::ai_secret_source,
+        commands::save_jev_secret,
+        commands::delete_jev_secret,
+        commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
         commands::test_ai_provider,
@@ -985,6 +990,10 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::save_ai_secret,
         commands::delete_ai_secret,
         commands::has_ai_secret,
+        commands::ai_secret_source,
+        commands::save_jev_secret,
+        commands::delete_jev_secret,
+        commands::jev_secret_source,
         commands::list_ai_models,
         commands::chat_ai,
         commands::test_ai_provider,

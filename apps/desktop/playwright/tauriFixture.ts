@@ -61,7 +61,17 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
       general: { language: "en", terminology_mode: "friendly" as const },
       audio: { output_device: null, sample_rate: null, buffer_size: null, default_input_device: null, metronome_volume: 0.7 },
       library: { loop_folders: [] },
-      ai: { provider: null, endpoint: null, model: null, timeout_seconds: null, cloud_consent: false },
+      ai: {
+        provider: null,
+        endpoint: null,
+        model: null,
+        timeout_seconds: null,
+        cloud_consent: false,
+        jev_enabled: false,
+        jev_endpoint: "https://api.typesafe.ai/v1/systemone",
+        jev_model: "jev-latest",
+        jev_cloud_consent: false,
+      },
     };
 
     window.__TAURI_INTERNALS__ = {
@@ -73,6 +83,7 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
       unregisterCallback(id: number) { callbacks.delete(id); },
       convertFileSrc(path: string) { return `asset://localhost/${path}`; },
       async invoke(command: string, args: Record<string, unknown> = {}) {
+        if (command === "get_startup_state") return { phase: "ready", error: null };
         if (command === "query_state") return clone();
         if (command === "list_drafts" || command === "list_loop_library" || command === "list_http_grants") return [];
         if (command === "wait_until_ready" || command === "subscribe_events" || command === "append_ui_health") return null;

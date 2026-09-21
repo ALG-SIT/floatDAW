@@ -6,8 +6,14 @@ import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 
+/// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
+/// spend most of the budget on prefilling the ~15k-token command schema.
+const DEFAULT_AI_TIMEOUT_SECONDS = 180;
+
 const SAMPLE_RATES = [44100, 48000, 96000] as const;
 const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
+
+type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
 export type SettingsTab = "general" | "audio" | "plugins" | "ai";
 
@@ -51,16 +57,29 @@ export default function SettingsModal({
   initialTab,
   onInsertPlugin,
 }: SettingsModalProps) {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
   const audio = settings.audio;
   const dialogRef = useRef<HTMLDivElement>(null);
 
   // AI related states
-  const ai = settings.ai ?? { provider: null, endpoint: null, model: null, timeout_seconds: 30, cloud_consent: false };
+  const ai = settings.ai ?? {
+    provider: null,
+    endpoint: null,
+    model: null,
+    timeout_seconds: DEFAULT_AI_TIMEOUT_SECONDS,
+    cloud_consent: false,
+    jev_enabled: false,
+    jev_endpoint: "https://api.typesafe.ai/v1/systemone",
+    jev_model: "jev-latest",
+    jev_cloud_consent: false,
+  };
   const [secret, setSecret] = useState("");
   const [sessionOnly, setSessionOnly] = useState(false);
-  const [hasSecret, setHasSecret] = useState(false);
+  const [secretSource, setSecretSource] = useState<CredentialSource>("missing");
+  const [jevSecret, setJevSecret] = useState("");
+  const [jevSessionOnly, setJevSessionOnly] = useState(false);
+  const [jevSecretSource, setJevSecretSource] = useState<CredentialSource>("missing");
   const [models, setModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
@@ -68,19 +87,27 @@ export default function SettingsModal({
 
   const checkSecret = async (provider: string | null) => {
     if (!provider) {
-      setHasSecret(false);
+      setSecretSource("missing");
       return;
     }
     try {
-      const active = await invoke<boolean>("has_ai_secret", { provider });
-      setHasSecret(active);
+      setSecretSource(await invoke<CredentialSource>("ai_secret_source", { provider }));
     } catch {
-      setHasSecret(false);
+      setSecretSource("missing");
+    }
+  };
+
+  const checkJevSecret = async () => {
+    try {
+      setJevSecretSource(await invoke<CredentialSource>("jev_secret_source"));
+    } catch {
+      setJevSecretSource("missing");
     }
   };
 
   useEffect(() => {
     void checkSecret(ai.provider);
+    void checkJevSecret();
   }, [ai.provider]);
 
   const handleSaveSecret = async () => {
@@ -104,6 +131,31 @@ export default function SettingsModal({
       setTestResult(t("aiSettings.secretDeleted"));
       setTestError(null);
       void checkSecret(ai.provider);
+    } catch (err) {
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
+      setTestResult(null);
+    }
+  };
+
+  const handleSaveJevSecret = async () => {
+    try {
+      await invoke("save_jev_secret", { secret: jevSecret, sessionOnly: jevSessionOnly });
+      setJevSecret("");
+      setTestResult(t("aiSettings.secretSaved"));
+      setTestError(null);
+      void checkJevSecret();
+    } catch (err) {
+      setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
+      setTestResult(null);
+    }
+  };
+
+  const handleDeleteJevSecret = async () => {
+    try {
+      await invoke("delete_jev_secret");
+      setTestResult(t("aiSettings.secretDeleted"));
+      setTestError(null);
+      void checkJevSecret();
     } catch (err) {
       setTestError(t("aiSettings.requestFailed", { message: String(err).slice(0, 120) }));
       setTestResult(null);
@@ -458,7 +510,7 @@ export default function SettingsModal({
                     type="password"
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
-                    placeholder={hasSecret ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
+                    placeholder={secretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
                   />
                   <div style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
                     <label style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", fontWeight: "normal" }}>
@@ -472,7 +524,7 @@ export default function SettingsModal({
                     <button type="button" className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleSaveSecret}>
                       {t("aiSettings.registerSecret")}
                     </button>
-                    {hasSecret && (
+                    {secretSource !== "missing" && secretSource !== "development_env" && (
                       <button type="button" className="secondary danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={handleDeleteSecret}>
                         {t("aiSettings.deleteSecret")}
                       </button>
@@ -513,10 +565,10 @@ export default function SettingsModal({
                   <input
                     id="settings-ai-timeout"
                     type="number"
-                    value={ai.timeout_seconds ?? 30}
+                    value={ai.timeout_seconds ?? DEFAULT_AI_TIMEOUT_SECONDS}
                     onChange={(e) => onChangeAi({ ...ai, timeout_seconds: Number(e.target.value) })}
                     min="1"
-                    max="300"
+                    max="900"
                   />
                 </div>
 
@@ -534,6 +586,82 @@ export default function SettingsModal({
                     </label>
                   </div>
                 )}
+
+                <fieldset className="ai-routing-settings">
+                  <legend>Jev</legend>
+                  <label className="settings-check-row">
+                    <input
+                      type="checkbox"
+                      checked={ai.jev_enabled}
+                      onChange={(e) => onChangeAi({ ...ai, jev_enabled: e.target.checked })}
+                    />
+                    <span>
+                      <strong>{language === "ja" ? "入力から回答方法を自動判断" : "Automatically route each request"}</strong>
+                      <small>{language === "ja" ? "質問・会話・編集提案を区別し、必要なプロジェクト情報とツールだけを読み込みます。" : "Distinguish conversation, project questions, and edit requests, then load only the needed context and tools."}</small>
+                    </span>
+                  </label>
+
+                  {ai.jev_enabled && (
+                    <>
+                      <div className="export-field">
+                        <label htmlFor="settings-jev-endpoint">Jev {t("aiSettings.endpoint")}</label>
+                        <input
+                          id="settings-jev-endpoint"
+                          type="url"
+                          value={ai.jev_endpoint}
+                          readOnly
+                        />
+                      </div>
+                      <div className="export-field">
+                        <label htmlFor="settings-jev-model">Jev {t("aiSettings.model")}</label>
+                        <input
+                          id="settings-jev-model"
+                          type="text"
+                          value={ai.jev_model}
+                          onChange={(e) => onChangeAi({ ...ai, jev_model: e.target.value })}
+                        />
+                      </div>
+                      <div className="export-field">
+                        <label htmlFor="settings-jev-secret">Jev {t("aiSettings.apiKey")}</label>
+                        <input
+                          id="settings-jev-secret"
+                          type="password"
+                          value={jevSecret}
+                          onChange={(e) => setJevSecret(e.target.value)}
+                          placeholder={jevSecretSource !== "missing" ? t("aiSettings.secretRegistered") : t("aiSettings.secretPlaceholder")}
+                        />
+                        {jevSecretSource === "development_env" && (
+                          <small>FLOAT_JEV_API_KEY (.env)</small>
+                        )}
+                        <div className="secret-actions">
+                          <label>
+                            <input type="checkbox" checked={jevSessionOnly} onChange={(e) => setJevSessionOnly(e.target.checked)} />
+                            {t("aiSettings.sessionOnly")}
+                          </label>
+                          <button type="button" className="secondary" onClick={handleSaveJevSecret} disabled={!jevSecret.trim()}>
+                            {t("aiSettings.registerSecret")}
+                          </button>
+                          {jevSecretSource !== "missing" && jevSecretSource !== "development_env" && (
+                            <button type="button" className="secondary danger" onClick={handleDeleteJevSecret}>
+                              {t("aiSettings.deleteSecret")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <label className="settings-check-row">
+                        <input
+                          type="checkbox"
+                          checked={ai.jev_cloud_consent}
+                          onChange={(e) => onChangeAi({ ...ai, jev_cloud_consent: e.target.checked })}
+                        />
+                        <span>
+                          <strong>{t("aiSettings.cloudConsentTitle")}</strong>
+                          <small>{language === "ja" ? "入力文と、プロジェクトや選択状態が存在するかどうかだけをJevへHTTPSで送信します。音声・ファイル・プロジェクト内容は送りません。" : "Send the prompt and presence of project/selection state to Jev over HTTPS. Audio, files, and project contents are not sent."}</small>
+                        </span>
+                      </label>
+                    </>
+                  )}
+                </fieldset>
 
                 <div style={{ marginTop: "12px", display: "flex", gap: "8px" }}>
                   <button type="button" className="secondary" onClick={handleTestConnection}>

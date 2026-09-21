@@ -251,6 +251,10 @@ describe("StartupHub", () => {
             model: null,
             timeout_seconds: null,
             cloud_consent: false,
+            jev_enabled: false,
+            jev_endpoint: "https://api.typesafe.ai/v1/systemone",
+            jev_model: "jev-latest",
+            jev_cloud_consent: false,
           },
         };
       }
