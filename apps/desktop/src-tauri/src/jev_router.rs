@@ -243,6 +243,24 @@ pub fn deterministic_route(
             "insert ",
         ],
     );
+    let explicitly_forbids_edit = contains_any(
+        &prompt,
+        &[
+            "編集はしない",
+            "編集はせず",
+            "編集しないで",
+            "変更はしない",
+            "変更せず",
+            "変更しないで",
+            "do not edit",
+            "don't edit",
+            "without editing",
+            "do not change",
+            "don't change",
+            "without changing",
+            "no edits",
+        ],
+    );
     let project_reference = contains_any(
         &prompt,
         &[
@@ -312,7 +330,7 @@ pub fn deterministic_route(
         });
     }
 
-    if asks_for_edit && !is_instructional_question {
+    if asks_for_edit && !is_instructional_question && !explicitly_forbids_edit {
         let plan = if has_project {
             RoutePlan {
                 mode: ResponseMode::ProposeProjectEdit,
@@ -611,6 +629,16 @@ mod tests {
             ("How do I add a bass track?", true, ResponseMode::AnswerOnly),
             (
                 "このプロジェクトにどうやってリバーブを追加しますか？",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "現在のプロジェクトを分析して改善優先順位を提案してください。編集はせず、実在する情報だけを根拠に答えてください。",
+                true,
+                ResponseMode::AnswerWithProjectContext,
+            ),
+            (
+                "Review this project and suggest priorities without editing it.",
                 true,
                 ResponseMode::AnswerWithProjectContext,
             ),
