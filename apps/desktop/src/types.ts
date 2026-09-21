@@ -484,9 +484,11 @@ export type PreviewFidelity =
   | { status: "failed"; error: string };
 
 export interface PreviewResult {
+  range: { start_sample: number; end_sample: number };
   fidelity: PreviewFidelity;
   analysis: AnalysisSummary;
-  audio: number[];
+  /** Present for direct render_preview calls; compare previews load PCM lazily. */
+  audio?: number[];
 }
 
 export interface ComparePreviewResult {

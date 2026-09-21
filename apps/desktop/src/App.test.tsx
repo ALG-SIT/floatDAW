@@ -3,6 +3,7 @@ import React from "react";
 import { renderToString } from "react-dom/server";
 import {
   addPreviewToCacheBudget,
+  decodePreviewPcm,
   estimatePreviewCacheBytes,
   MAX_PARALLEL_PROPOSALS_PER_INTENT,
   MAX_PREVIEW_CACHE_BYTES,
@@ -87,11 +88,13 @@ function previewFixture(samples: number): ComparePreviewResult {
       centroid_hz: null,
     },
     base: {
+      range: { start_sample: 0, end_sample: Math.max(1, samples / 2) },
       fidelity: { status: "full" },
       analysis: { loudness: null, spectrum: null },
       audio: Array.from({ length: samples }, () => 0),
     },
     proposed: {
+      range: { start_sample: 0, end_sample: Math.max(1, samples / 2) },
       fidelity: { status: "full" },
       analysis: { loudness: null, spectrum: null },
       audio: Array.from({ length: samples }, () => 0),
@@ -253,6 +256,14 @@ describe("AI request and MCP client helpers", () => {
 });
 
 describe("preview cache budget", () => {
+  it("decodes little-endian f32 preview audio returned by binary IPC", () => {
+    const payload = new Uint8Array(8);
+    const view = new DataView(payload.buffer);
+    view.setFloat32(0, 0.25, true);
+    view.setFloat32(4, -0.5, true);
+    expect(Array.from(decodePreviewPcm(payload))).toEqual([0.25, -0.5]);
+  });
+
   it("keeps only the three most recent preview alternatives", () => {
     let cache: Record<string, ComparePreviewResult> = {};
     for (const id of ["draft-a", "draft-b", "draft-c", "draft-d"]) {

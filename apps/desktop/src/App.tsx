@@ -177,7 +177,6 @@ import type {
   ParameterMetadata,
   TrackDetail,
   ComparePreviewResult,
-  PreviewResult,
   PluginHealthStatus,
   PluginHealthView,
   TrackMeterLevel,
@@ -532,7 +531,24 @@ export function selectParallelProposalDrafts(drafts: Draft[]): Draft[] {
 }
 
 export function estimatePreviewCacheBytes(preview: ComparePreviewResult): number {
-  return (preview.base.audio.length + preview.proposed.audio.length) * Float64Array.BYTES_PER_ELEMENT;
+  return ((preview.base.audio?.length ?? 0) + (preview.proposed.audio?.length ?? 0)) * Float64Array.BYTES_PER_ELEMENT;
+}
+
+export function decodePreviewPcm(payload: ArrayBuffer | Uint8Array | number[]): Float32Array {
+  const bytes = payload instanceof ArrayBuffer
+    ? new Uint8Array(payload)
+    : payload instanceof Uint8Array
+      ? payload
+      : Uint8Array.from(payload);
+  if (bytes.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) {
+    throw new Error("Preview PCM response is not aligned to f32 samples");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const samples = new Float32Array(bytes.byteLength / Float32Array.BYTES_PER_ELEMENT);
+  for (let index = 0; index < samples.length; index += 1) {
+    samples[index] = view.getFloat32(index * Float32Array.BYTES_PER_ELEMENT, true);
+  }
+  return samples;
 }
 
 export function addPreviewToCacheBudget(
@@ -1373,6 +1389,7 @@ export default function App() {
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
   const [snapMode, setSnapMode] = useState<SnapMode>("off");
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
+  const [loudnessMatchedPreview, setLoudnessMatchedPreview] = useState(true);
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
@@ -2604,23 +2621,43 @@ export default function App() {
   const inactiveDrafts = ui.drafts.filter((draft) => draft.status !== "pending");
 
   const playPreview = useCallback(
-    async (preview: PreviewResult) => {
+    async (draftId: string, target: "base" | "proposed") => {
+      const comparison = previews[draftId];
+      const preview = comparison?.[target];
+      if (!comparison || !preview) return;
+      const payload = await invoke<ArrayBuffer | Uint8Array | number[]>("get_preview_audio", {
+        draftId,
+        target,
+        range: preview.range,
+      });
+      const audio = decodePreviewPcm(payload);
       const context = new AudioContext({ sampleRate: ui.project?.sample_rate });
-      const frames = Math.floor(preview.audio.length / 2);
+      const frames = Math.floor(audio.length / 2);
       const buffer = context.createBuffer(2, frames, ui.project?.sample_rate ?? 48_000);
       const left = buffer.getChannelData(0);
       const right = buffer.getChannelData(1);
       for (let frame = 0; frame < frames; frame += 1) {
-        left[frame] = preview.audio[frame * 2] ?? 0;
-        right[frame] = preview.audio[frame * 2 + 1] ?? 0;
+        left[frame] = audio[frame * 2] ?? 0;
+        right[frame] = audio[frame * 2 + 1] ?? 0;
       }
       const source = context.createBufferSource();
       source.buffer = buffer;
-      source.connect(context.destination);
+      const gain = context.createGain();
+      if (loudnessMatchedPreview) {
+        const baseLufs = comparison.base.analysis.loudness?.integrated_lufs;
+        const proposedLufs = comparison.proposed.analysis.loudness?.integrated_lufs;
+        const currentLufs = preview.analysis.loudness?.integrated_lufs;
+        if (baseLufs != null && proposedLufs != null && currentLufs != null) {
+          const targetLufs = Math.min(baseLufs, proposedLufs);
+          gain.gain.value = 10 ** ((targetLufs - currentLufs) / 20);
+        }
+      }
+      source.connect(gain);
+      gain.connect(context.destination);
       source.addEventListener("ended", () => void context.close());
       source.start();
     },
-    [ui.project?.sample_rate],
+    [loudnessMatchedPreview, previews, ui.project?.sample_rate],
   );
 
   const pendingMix = useMemo(() => {
@@ -4269,6 +4306,11 @@ export default function App() {
                         Δ Peak{" "}
                         {previews[draft.draft_id].delta.true_peak_dbtp?.toFixed(2) ?? t("common.na")} dB
                       </span>
+                      {(previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? -Infinity) >= 0 && (
+                        <p role="alert" className="error-text">
+                          Proposed render clips at {previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp.toFixed(2)} dBTP.
+                        </p>
+                      )}
                     </div>
                   )}
                   {draft.analysis_before && draft.analysis_after && (
@@ -4369,10 +4411,7 @@ export default function App() {
                         void run(async () => {
                           const result = await invoke<ComparePreviewResult>("compare_preview", {
                             draftId: draft.draft_id,
-                            range: {
-                              start_sample: 0,
-                              end_sample: Math.max(1, (ui.project?.sample_rate ?? 48_000) * 10),
-                            },
+                            range: null,
                           });
                           setPreviews((current) =>
                             addPreviewToCacheBudget(current, draft.draft_id, result),
@@ -4388,15 +4427,23 @@ export default function App() {
                     </button>
                     {previews[draft.draft_id] && (
                       <>
+                        <label className="preview-loudness-match">
+                          <input
+                            type="checkbox"
+                            checked={loudnessMatchedPreview}
+                            onChange={(event) => setLoudnessMatchedPreview(event.target.checked)}
+                          />
+                          Loudness-matched A/B
+                        </label>
                         <button
                           className="secondary"
-                          onClick={() => void playPreview(previews[draft.draft_id].base)}
+                          onClick={() => void playPreview(draft.draft_id, "base")}
                         >
                           {t("partner.btnACurrent")}
                         </button>
                         <button
                           className="secondary"
-                          onClick={() => void playPreview(previews[draft.draft_id].proposed)}
+                          onClick={() => void playPreview(draft.draft_id, "proposed")}
                         >
                           {t("partner.btnBProposed")}
                         </button>
