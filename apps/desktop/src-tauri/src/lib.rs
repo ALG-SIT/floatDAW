@@ -5,6 +5,7 @@
 
 //! Tauri single-webview shell for Float DAW Phase 0.
 
+mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;
 /// Automation RPC server (headless mode, or the GUI shell with `--automation`).

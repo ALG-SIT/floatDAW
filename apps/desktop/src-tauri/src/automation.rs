@@ -1112,6 +1112,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                     timeout_seconds,
                     scope_track_id,
                     scope_clip_id,
+                    None,
                 )
                 .await
             })??;
