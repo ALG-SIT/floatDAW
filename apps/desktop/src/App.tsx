@@ -48,6 +48,10 @@ export interface ChatMessage {
   draftId?: string;
   route?: AiRouteSummary;
   streaming?: boolean;
+  sourcePrompt?: string;
+  proposalStatus?: "not_requested" | "ready" | "needs_repair";
+  validationErrors?: { code: string; message: string }[];
+  planArtifacts?: { stage: string; status: string; content: unknown }[];
 }
 
 interface AiRouteSummary {
@@ -3080,6 +3084,9 @@ export default function App() {
         draft_id?: string;
         base_revision?: number;
         route: AiRouteSummary;
+        proposal_status: "not_requested" | "ready" | "needs_repair";
+        validation_errors: { code: string; message: string }[];
+        plan_artifacts: { stage: string; status: string; content: unknown }[];
       }
 
       const res = await invoke<ChatAiResult>("chat_ai", {
@@ -3104,6 +3111,10 @@ export default function App() {
         draftId: res.draft_id,
         route: res.route,
         streaming: false,
+        sourcePrompt: prompt,
+        proposalStatus: res.proposal_status,
+        validationErrors: res.validation_errors,
+        planArtifacts: res.plan_artifacts,
       };
 
       setChatMessages((prev) => prev.map((message) => message.id === modelMsg.id ? modelMsg : message));
@@ -4116,7 +4127,16 @@ export default function App() {
                           <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.cancel")} title={t("partner.cancel")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                         </div>
                       ) : (
-                        <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
+                        <>
+                          <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
+                          {msg.role === "model" && /\[(CONFIRMED FACTS|INFERENCES|GENERAL ADVICE)\]/.test(msg.content) && (
+                            <div className="grounding-legend" aria-label="Answer evidence categories">
+                              <span className="grounding-badge fact">Confirmed facts</span>
+                              <span className="grounding-badge inference">Inferences</span>
+                              <span className="grounding-badge advice">General advice</span>
+                            </div>
+                          )}
+                        </>
                       )}
                       {msg.draftId && (
                         <div className="chat-message-draft">
@@ -4133,6 +4153,21 @@ export default function App() {
                             <strong>{t("partner.routeContext")}</strong>
                             {[msg.route.project_summary && t("partner.routeContextProject"), msg.route.selection_detail && t("partner.routeContextSelection"), msg.route.timeline_structure && t("partner.routeContextTimeline"), msg.route.plugin_catalog && t("partner.routeContextPlugins"), msg.route.action_catalog && t("partner.routeContextActions"), msg.route.command_schema && t("partner.routeContextSchema")].filter(Boolean).join(" · ") || t("common.na")}
                           </div>
+                        </details>
+                      )}
+                      {msg.proposalStatus === "needs_repair" && (
+                        <div className="ai-repair-card" role="status">
+                          <strong>Proposal needs repair</strong>
+                          <ul>{msg.validationErrors?.map((issue) => <li key={`${issue.code}:${issue.message}`}>{issue.message}</li>)}</ul>
+                          <button className="secondary" type="button" onClick={() => void submitAiPrompt(msg.sourcePrompt ?? lastPrompt, true)}>
+                            Repair and retry
+                          </button>
+                        </div>
+                      )}
+                      {!!msg.planArtifacts?.length && (
+                        <details className="ai-plan-artifacts">
+                          <summary>Generation stages ({msg.planArtifacts.length})</summary>
+                          <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
                         </details>
                       )}
                     </div>

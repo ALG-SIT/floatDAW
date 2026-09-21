@@ -254,6 +254,13 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 .peak-meter.horizontal.clipped::after { top:0; right:0; bottom:0; width:4px; }
 .peak-meter.vertical.clipped::after { top:0; right:0; left:0; height:4px; }
 .peak-meter.vertical { position:relative; }
+.grounding-legend { display:flex; flex-wrap:wrap; gap:5px; margin-top:7px; }
+.grounding-badge { border:1px solid var(--line); border-radius:999px; padding:2px 7px; font-size:10px; color:var(--text-secondary); }
+.grounding-badge.fact { border-color:var(--success-soft); }
+.grounding-badge.inference { border-color:var(--warning-soft); }
+.grounding-badge.advice { border-color:var(--accent); }
+.ai-repair-card { margin-top:8px; padding:8px; border:1px solid var(--warning-soft); border-radius:var(--radius-sm); background:var(--surface-1); }
+.ai-repair-card ul, .ai-plan-artifacts ol { margin:5px 0 7px; padding-left:20px; }
 .bottom-dock {
   display: flex;
   flex-direction: column;
