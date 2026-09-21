@@ -369,12 +369,11 @@ def make_chat_params(
     result: dict[str, Any] = {
         "request_id": request_id,
         "provider": provider,
+        "endpoint": endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "timeout_seconds": timeout_seconds,
     }
-    if endpoint:
-        result["endpoint"] = endpoint
     if track_id:
         result["scope_track_id"] = track_id
     return result
@@ -481,6 +480,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="per-inference timeout in seconds")
     result.add_argument("--cancel-after", type=float, default=1.0, help="seconds before sending Cancel for P10")
     result.add_argument("--skip-cancel-retry", action="store_true", help="run P10 once without exercising cancellation and retry")
+    result.add_argument(
+        "--prompt-id",
+        action="append",
+        choices=tuple(fixture["id"] for fixture in PROMPTS),
+        help="run only the selected fixed prompt; repeat to select multiple prompts",
+    )
     return result
 
 
@@ -542,27 +547,33 @@ def run(args: argparse.Namespace) -> int:
         summary["source_project_json_sha256_before"] = source_hash
         summary["source_unchanged_after_copy"] = unchanged_on_copy
         runtime_dir.mkdir()
-        launched = subprocess.run(
-            [
-                str(floatctl),
-                "launch",
-                "--project",
-                str(project_copy),
-                "--no-audio",
-                "--automation-dir",
-                str(runtime_dir),
-                "--http-port",
-                "0",
-            ],
-            cwd=ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        # A detached runtime inherits floatctl's stderr descriptor. Capturing stderr with
+        # PIPE would therefore keep subprocess.run waiting for EOF until the runtime exits.
+        launch_stderr = work_dir / "launch.stderr.log"
+        with launch_stderr.open("w", encoding="utf-8") as launch_log:
+            launched = subprocess.run(
+                [
+                    str(floatctl),
+                    "launch",
+                    "--project",
+                    str(project_copy),
+                    "--no-audio",
+                    "--automation-dir",
+                    str(runtime_dir),
+                    "--http-port",
+                    "0",
+                ],
+                cwd=ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=launch_log,
+                text=True,
+                timeout=30,
+                check=False,
+            )
         if launched.returncode != 0:
-            raise RuntimeError(redact(launched.stderr.strip() or "Float headless launch failed", secrets))
+            launch_error = launch_stderr.read_text(encoding="utf-8").strip()
+            raise RuntimeError(redact(launch_error or "Float headless launch failed", secrets))
         discovery = json.loads(launched.stdout)
         runtime_pid = int(discovery["pid"])
         summary["runtime_pid"] = runtime_pid
@@ -598,7 +609,10 @@ def run(args: argparse.Namespace) -> int:
         initial_drafts = initial_drafts if isinstance(initial_drafts, list) else []
         all_records: list[dict[str, Any]] = []
         with output.open("w", encoding="utf-8") as records_file:
-            for fixture in PROMPTS:
+            selected_prompts = tuple(
+                fixture for fixture in PROMPTS if not args.prompt_id or fixture["id"] in args.prompt_id
+            )
+            for fixture in selected_prompts:
                 params = make_chat_params(
                     fixture["prompt"],
                     args.provider,
@@ -733,8 +747,41 @@ def run(args: argparse.Namespace) -> int:
                                 timeout=args.timeout,
                             )
                             record["preview_result"] = summarize_preview(preview)
-                        except (RuntimeError, subprocess.TimeoutExpired) as error:
-                            record["preview_result"] = {"status": "error", "error": redact(str(error), secrets)}
+                        except (RuntimeError, subprocess.TimeoutExpired) as preview_error:
+                            record["preview_result"] = {"status": "error", "error": redact(str(preview_error), secrets)}
+                        if fixture["id"] == "P09_refine_adjust" and error is None:
+                            try:
+                                refine_started = time.perf_counter()
+                                refined = call_floatctl(
+                                    floatctl,
+                                    rpc_target,
+                                    "refine_ai_draft",
+                                    {
+                                        "parent_draft_id": draft["draft_id"],
+                                        "routing": "adjust",
+                                        "feedback": "もう少し控えめにして",
+                                        "request_id": str(uuid.uuid4()),
+                                        "provider": args.provider,
+                                        "endpoint": args.endpoint or (DEFAULT_LM_STUDIO_ENDPOINT if args.provider == "lm_studio" else DEFAULT_GEMINI_ENDPOINT),
+                                        "model": model,
+                                    },
+                                    env,
+                                    secrets,
+                                    timeout=args.timeout,
+                                )
+                                record["refine_result"] = {
+                                    "status": "accepted_as_child_draft",
+                                    "draft_id": refined.get("draft_id"),
+                                    "base_revision": refined.get("base_revision"),
+                                    "model_route": refined.get("model_route"),
+                                    "latency_ms": round((time.perf_counter() - refine_started) * 1000.0, 2),
+                                }
+                                after_drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
+                            except (RuntimeError, subprocess.TimeoutExpired) as refine_error:
+                                record["refine_result"] = {
+                                    "status": "error",
+                                    "error": redact(str(refine_error), secrets),
+                                }
                     else:
                         record["preview_result"] = {"status": "not_available_without_draft"}
                     records_file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
