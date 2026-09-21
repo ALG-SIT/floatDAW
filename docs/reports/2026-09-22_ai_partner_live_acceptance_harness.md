@@ -33,6 +33,8 @@ The file contains one `inference` row for each live request and a final `run_sum
 
 The current `chat_ai` RPC response does not expose route, context bytes, schema bytes, prompt token usage, TTFT, tool-call time, or repair count. Those properties are recorded as JSON `null` with a `*_source` marker. The harness recursively recognizes camelCase and snake_case fields at any response nesting level, so adding telemetry later does not break the reader. `project_state_snapshot_bytes` is the byte size of `query_state`; it is explicitly not treated as the prompt context byte count.
 
+For P10, the Draft and project-state snapshot is captured immediately after each request completes and before a retry starts. Cancel and retry records therefore report only Drafts created by their own attempt.
+
 Draft creation is the validation boundary available in the current CLI: a returned Draft means the backend deserialized and accepted a proposal. When future RPC telemetry supplies a validation result or repair count, that value takes precedence. The response's `proposed_batch.commands` supplies the actual command count; the Draft's structured diff change count is recorded separately because one command can affect multiple entities.
 
 The last row reports runtime shutdown, discovery-file removal, clean copied-project session lock, residual PID check, source-project hash equality, and whether the copied runtime's project revision stayed constant. `integrity_ok` covers those checks; a nonzero exit means one or more cleanup/integrity checks failed, or setup could not complete. Model quality remains visible per prompt in the JSONL validation fields.

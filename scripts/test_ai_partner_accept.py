@@ -86,6 +86,53 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIsNone(accept.draft_change_count({"diff": {}}))
         self.assertIsNone(accept.proposal_command_count({}, draft))
 
+    def test_cancel_and_retry_drafts_are_attributed_to_their_own_attempt(self) -> None:
+        events: list[str] = []
+        drafts: list[dict[str, object]] = []
+        state = {"revision": 7, "sample_rate": 48_000}
+
+        def cancel_request() -> tuple[None, str, float]:
+            events.append("cancel")
+            return None, "AI request was cancelled by user", 12.0
+
+        def snapshot() -> tuple[list[dict[str, object]], dict[str, int]]:
+            events.append("snapshot")
+            return list(drafts), state
+
+        cancel_attempt = accept.execute_and_snapshot(cancel_request, snapshot)
+        draft = {
+            "draft_id": "retry-draft",
+            "diff": {"changes": [{"kind": "track"}]},
+        }
+        drafts.append(draft)
+
+        def retry_request() -> tuple[dict[str, object], None, float]:
+            events.append("retry")
+            return {
+                "response": {
+                    "text": "retry completed",
+                    "proposed_batch": {"commands": [{"kind": "add_track"}]},
+                },
+                "draft_id": "retry-draft",
+            }, None, 80.0
+
+        retry_attempt = accept.execute_and_snapshot(retry_request, snapshot)
+        fixture = accept.PROMPTS[-1]
+        cancel_record = accept.build_record(
+            fixture, "lm_studio", "qwen/test", cancel_attempt[4], cancel_attempt[0], cancel_attempt[1],
+            cancel_attempt[2], [], cancel_attempt[3], "cancel_attempt", "cancel-id",
+        )
+        retry_record = accept.build_record(
+            fixture, "lm_studio", "qwen/test", retry_attempt[4], retry_attempt[0], retry_attempt[1],
+            retry_attempt[2], cancel_attempt[3], retry_attempt[3], "retry", "retry-id",
+        )
+
+        self.assertEqual(events, ["cancel", "snapshot", "retry", "snapshot"])
+        self.assertEqual(cancel_record["draft_count"], 0)
+        self.assertIsNone(cancel_record["draft_id"])
+        self.assertEqual(retry_record["draft_count"], 1)
+        self.assertEqual(retry_record["draft_id"], "retry-draft")
+
     def test_secret_redaction_is_longest_first(self) -> None:
         self.assertEqual(accept.redact("prefix abcdef suffix", ["abc", "abcdef"]), "prefix [REDACTED] suffix")
 

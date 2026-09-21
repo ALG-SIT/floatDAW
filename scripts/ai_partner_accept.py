@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -283,6 +283,16 @@ def run_chat_process(
         return json.loads(completed.stdout), None, elapsed
     except json.JSONDecodeError:
         return None, "floatctl returned invalid JSON", elapsed
+
+
+def execute_and_snapshot(
+    run_request: Callable[[], tuple[Any | None, str | None, float]],
+    capture_snapshot: Callable[[], tuple[list[Any], Any]],
+) -> tuple[Any | None, str | None, float, list[Any], Any]:
+    """Capture Draft/state immediately after this request, before another attempt starts."""
+    result, error, latency_ms = run_request()
+    drafts, state = capture_snapshot()
+    return result, error, latency_ms, drafts, state
 
 
 def alive(pid: int) -> bool:
@@ -598,72 +608,93 @@ def run(args: argparse.Namespace) -> int:
                     selected_track_id if fixture.get("scope") == "track" else None,
                     args.timeout,
                 )
-                attempts: list[tuple[str, dict[str, Any], Any | None, str | None, float]] = []
+                attempts: list[tuple[str, dict[str, Any], Any | None, str | None, float, list[Any], Any]] = []
+                cancel_status: str | None = None
+                cancel_error: str | None = None
+
+                def capture_snapshot() -> tuple[list[Any], Any]:
+                    drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
+                    state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
+                    return (drafts if isinstance(drafts, list) else []), state
+
                 if fixture.get("cancel_then_retry") and not args.skip_cancel_retry:
                     cancel_id = params["request_id"]
-                    request_started = time.perf_counter()
-                    proc = subprocess.Popen(
-                        [str(floatctl), "--discovery", str(rpc_target), "chat_ai", json.dumps(params, ensure_ascii=False, separators=(",", ":"))],
-                        cwd=ROOT,
-                        env=env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                    time.sleep(max(0.05, args.cancel_after))
-                    cancel_error: str | None = None
-                    cancel_status = "requested" if proc.poll() is None else "completed_before_cancel"
-                    if cancel_status == "requested":
+                    def cancel_request() -> tuple[Any | None, str | None, float]:
+                        nonlocal cancel_status, cancel_error
+                        request_started = time.perf_counter()
+                        proc = subprocess.Popen(
+                            [str(floatctl), "--discovery", str(rpc_target), "chat_ai", json.dumps(params, ensure_ascii=False, separators=(",", ":"))],
+                            cwd=ROOT,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        time.sleep(max(0.05, args.cancel_after))
+                        cancel_status = "requested" if proc.poll() is None else "completed_before_cancel"
+                        if cancel_status == "requested":
+                            try:
+                                call_floatctl(
+                                    floatctl,
+                                    rpc_target,
+                                    "cancel_ai_request",
+                                    {"request_id": cancel_id},
+                                    env,
+                                    secrets,
+                                    timeout=20,
+                                )
+                            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                                cancel_error = redact(str(error), secrets)
                         try:
-                            call_floatctl(
-                                floatctl,
-                                rpc_target,
-                                "cancel_ai_request",
-                                {"request_id": cancel_id},
-                                env,
-                                secrets,
-                                timeout=20,
-                            )
-                        except (RuntimeError, subprocess.TimeoutExpired) as error:
-                            cancel_error = redact(str(error), secrets)
-                    try:
-                        stdout, stderr = proc.communicate(timeout=args.timeout)
-                        latency_ms = (time.perf_counter() - request_started) * 1000.0
-                        try:
-                            result = json.loads(stdout) if proc.returncode == 0 else None
-                        except json.JSONDecodeError:
-                            result = None
-                            error = "floatctl returned invalid JSON"
-                        if proc.returncode != 0:
-                            error = redact(stderr.strip(), secrets) or "cancelled_or_failed"
-                        elif result is not None:
-                            error = None
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.communicate()
-                        latency_ms = (time.perf_counter() - request_started) * 1000.0
-                        result, error = None, "timeout_after_cancel"
-                    if cancel_error:
-                        error = f"cancel_rpc_failed: {cancel_error}"
-                    attempts.append(("cancel_attempt", params, result, error, latency_ms))
+                            stdout, stderr = proc.communicate(timeout=args.timeout)
+                            latency_ms = (time.perf_counter() - request_started) * 1000.0
+                            try:
+                                result = json.loads(stdout) if proc.returncode == 0 else None
+                            except json.JSONDecodeError:
+                                return None, "floatctl returned invalid JSON", latency_ms
+                            if proc.returncode != 0:
+                                error = redact(stderr.strip(), secrets) or "cancelled_or_failed"
+                            else:
+                                error = None
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.communicate()
+                            latency_ms = (time.perf_counter() - request_started) * 1000.0
+                            result, error = None, "timeout_after_cancel"
+                        if cancel_error:
+                            error = f"cancel_rpc_failed: {cancel_error}"
+                        return result, error, latency_ms
+
+                    attempts.append((
+                        "cancel_attempt",
+                        params,
+                        *execute_and_snapshot(cancel_request, capture_snapshot),
+                    ))
                     retry_params = make_chat_params(
                         fixture["prompt"], args.provider, model, args.endpoint, str(uuid.uuid4()), None, args.timeout
                     )
-                    result, error, latency_ms = run_chat_process(
-                        floatctl, rpc_target, retry_params, env, secrets, args.timeout
-                    )
-                    attempts.append(("retry", retry_params, result, error, latency_ms))
+                    attempts.append((
+                        "retry",
+                        retry_params,
+                        *execute_and_snapshot(
+                            lambda: run_chat_process(
+                                floatctl, rpc_target, retry_params, env, secrets, args.timeout
+                            ),
+                            capture_snapshot,
+                        ),
+                    ))
                 else:
                     attempt_name = "single" if not fixture.get("cancel_then_retry") else "cancel_retry_skipped"
-                    result, error, latency_ms = run_chat_process(
-                        floatctl, rpc_target, params, env, secrets, args.timeout
-                    )
-                    attempts.append((attempt_name, params, result, error, latency_ms))
+                    attempts.append((
+                        attempt_name,
+                        params,
+                        *execute_and_snapshot(
+                            lambda: run_chat_process(floatctl, rpc_target, params, env, secrets, args.timeout),
+                            capture_snapshot,
+                        ),
+                    ))
 
-                for attempt, used_params, result, error, latency_ms in attempts:
-                    after_drafts = call_floatctl(floatctl, rpc_target, "list_drafts", {}, env, secrets)
-                    after_drafts = after_drafts if isinstance(after_drafts, list) else []
-                    state = call_floatctl(floatctl, rpc_target, "query_state", {}, env, secrets)
+                for attempt, used_params, result, error, latency_ms, after_drafts, state in attempts:
                     record = build_record(
                         fixture,
                         args.provider,
