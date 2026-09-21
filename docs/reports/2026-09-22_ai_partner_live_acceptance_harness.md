@@ -1,0 +1,47 @@
+# AI Partner live acceptance harness
+
+`scripts/ai_partner_accept.py` runs the ten fixed scenarios from the capability/UX audit against a temporary copy of a `.floatproj` directory. It launches the normal headless app, makes real `chat_ai` requests, records Drafts and one-second A/B Preview summaries, shuts the runtime down, and checks that the source project revision and `project.json` hash did not change.
+
+The harness never adopts or rejects generated Drafts. It creates a private temporary config directory, puts runtime discovery outside the copied project, and deletes the work directory after shutdown. It refuses to copy a source project while its recovery lock indicates a live session. The source project path is not written into the JSONL file.
+
+## Run
+
+Build the normal debug binaries first, make sure LM Studio has the audited model loaded, and pass the actual project directory:
+
+```bash
+python3 scripts/ai_partner_accept.py \
+  --project "/path/to/Prism.floatproj" \
+  --provider lm_studio
+```
+
+The LM Studio defaults are `http://127.0.0.1:1234` and `qwen/qwen3.6-35b-a3b`. Gemini requires a model ID and a key available through the app's credential store or one of `FLOAT_GEMINI_API_KEY`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`:
+
+```bash
+python3 scripts/ai_partner_accept.py \
+  --project "/path/to/Prism.floatproj" \
+  --provider gemini \
+  --model "<available Gemini model ID>"
+```
+
+Jev routing is enabled by default and resolves `FLOAT_JEV_API_KEY`, `JEV_API_KEY`, the app's credential store, or the desktop debug `.env` already supported by the app. Use `--no-jev` only for a provider-only comparison. Optional key flag values are environment variable names, never secret values. Secrets are inherited by the child runtime and are not put in process arguments, JSONL, or progress output. Gemini cloud consent is set only inside the temporary config because the operator explicitly selected the Gemini run.
+
+Use `--output PATH` to choose a JSONL destination; otherwise the file is placed under ignored `artifacts/` with a timestamped name. `--timeout SECONDS` controls the request timeout. P10 sends a cancellation request after one second and then retries once; `--skip-cancel-retry` keeps P10 as a single request.
+
+## JSONL records
+
+The file contains one `inference` row for each live request and a final `run_summary` row. It records fixture ID and expected route, any route/context/schema/token/timing/validation/repair telemetry exposed by the RPC, measured client latency, Draft and command counts, and a summarized preview with raw audio omitted. The live response text and credential values are not stored.
+
+The current `chat_ai` RPC response does not expose route, context bytes, schema bytes, prompt token usage, TTFT, tool-call time, or repair count. Those properties are recorded as JSON `null` with a `*_source` marker. The harness recursively recognizes camelCase and snake_case fields at any response nesting level, so adding telemetry later does not break the reader. `project_state_snapshot_bytes` is the byte size of `query_state`; it is explicitly not treated as the prompt context byte count.
+
+Draft creation is the validation boundary available in the current CLI: a returned Draft means the backend deserialized and accepted a proposal. When future RPC telemetry supplies a validation result or repair count, that value takes precedence. The response's `proposed_batch.commands` supplies the actual command count; the Draft's structured diff change count is recorded separately because one command can affect multiple entities.
+
+The last row reports runtime shutdown, discovery-file removal, clean copied-project session lock, residual PID check, source-project hash equality, and whether the copied runtime's project revision stayed constant. `integrity_ok` covers those checks; a nonzero exit means one or more cleanup/integrity checks failed, or setup could not complete. Model quality remains visible per prompt in the JSONL validation fields.
+
+## Offline contract tests
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest scripts.test_ai_partner_accept
+python3 -B scripts/ai_partner_accept.py --help
+```
+
+These tests exercise prompt stability, future-field collection, legacy null handling, preview audio omission, separate Draft command/change counts, secret redaction, source-copy safety, and shutdown-state detection without contacting any provider. On 2026-09-22 they passed 8 tests; `--help` rendered successfully and `git diff --check` passed. No live provider call was made in this worktree because the coordinator reserved the integrated ten-prompt run for after the production changes are in the test checkout.

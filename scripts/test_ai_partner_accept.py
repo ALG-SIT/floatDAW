@@ -1,0 +1,116 @@
+"""Offline contract tests for the live AI Partner acceptance harness."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).with_name("ai_partner_accept.py")
+SPEC = importlib.util.spec_from_file_location("ai_partner_accept", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+accept = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(accept)
+
+
+class AcceptanceHarnessTests(unittest.TestCase):
+    def test_fixed_prompt_set_has_ten_unique_scenarios(self) -> None:
+        self.assertEqual(len(accept.PROMPTS), 10)
+        self.assertEqual(len({prompt["id"] for prompt in accept.PROMPTS}), 10)
+        self.assertEqual(accept.PROMPTS[-1]["id"], "P10_cancel_retry")
+
+    def test_future_nested_metrics_are_collected(self) -> None:
+        result = {
+            "response": {"text": "ok"},
+            "telemetry": {
+                "route_plan": {"mode": "answer_with_project_context"},
+                "context_bytes": 2314,
+                "schemaBytes": 512,
+                "usage": {"prompt_tokens": 709},
+                "ttft_ms": 125.5,
+                "repair_count": 1,
+            },
+        }
+        metrics = accept.extract_metrics(result)
+        self.assertEqual(metrics["route"], {"mode": "answer_with_project_context"})
+        self.assertEqual(metrics["context_bytes"], 2314)
+        self.assertEqual(metrics["schema_bytes"], 512)
+        self.assertEqual(metrics["prompt_tokens"], 709)
+        self.assertEqual(metrics["ttft_ms"], 125.5)
+        self.assertEqual(metrics["repair_count"], 1)
+
+    def test_legacy_rpc_records_unavailable_fields_as_null(self) -> None:
+        fixture = accept.PROMPTS[1]
+        state = {"revision": 4, "tempo_bpm": 112.0, "tracks": []}
+        record = accept.build_record(
+            fixture,
+            "lm_studio",
+            "qwen/test",
+            state,
+            {"response": {"text": "112 BPM、6トラックです。"}, "draft_id": None},
+            None,
+            1200.0,
+            [],
+            [],
+            "single",
+            "request-1",
+        )
+        self.assertIsNone(record["route"])
+        self.assertIsNone(record["context_bytes"])
+        self.assertIsNone(record["schema_bytes"])
+        self.assertEqual(record["route_source"], "not_exposed_by_current_rpc")
+        self.assertEqual(record["project_state_snapshot_bytes"], accept.json_bytes(state))
+        self.assertNotEqual(record["project_state_snapshot_bytes"], record["context_bytes"])
+
+    def test_preview_audio_is_omitted_without_mutating_input(self) -> None:
+        original = {
+            "fidelity": "full",
+            "base": {"audio": [0.0, 0.1, -0.2], "analysis": {"peak": 0.2}},
+            "proposed": {"audio": [0.0, 0.3], "analysis": {"peak": 0.3}},
+        }
+        summary = accept.summarize_preview(original)
+        self.assertEqual(summary["base"]["audio_samples_omitted"], 3)
+        self.assertEqual(summary["proposed"]["audio_bytes_estimate_omitted"], 8)
+        self.assertNotIn("audio", summary["base"])
+        self.assertEqual(len(original["base"]["audio"]), 3)
+
+    def test_draft_change_count_and_proposal_command_count_are_distinct(self) -> None:
+        draft = {"diff": {"changes": [{"kind": "track"}, {"kind": "clip"}]}}
+        result = {"response": {"proposed_batch": {"commands": [{"kind": "add_track"}]}}}
+        self.assertEqual(accept.draft_change_count(draft), 2)
+        self.assertEqual(accept.proposal_command_count(result, draft), 1)
+        self.assertIsNone(accept.draft_change_count({"diff": {}}))
+        self.assertIsNone(accept.proposal_command_count({}, draft))
+
+    def test_secret_redaction_is_longest_first(self) -> None:
+        self.assertEqual(accept.redact("prefix abcdef suffix", ["abc", "abcdef"]), "prefix [REDACTED] suffix")
+
+    def test_live_runtime_is_not_mistaken_for_clean_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            discovery = Path(temp_name) / "automation.json"
+            self.assertFalse(accept.wait_for_shutdown(os.getpid(), discovery, timeout=0.01))
+
+    def test_copy_project_rejects_live_session_and_preserves_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_name:
+            base = Path(temp_name)
+            source = base / "source.floatproj"
+            source.mkdir()
+            (source / "project.json").write_text('{"revision":1}', encoding="utf-8")
+            lock = source / "recovery" / "session.lock"
+            lock.parent.mkdir()
+            lock.write_text(json.dumps({"pid": os.getpid(), "clean": False}), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "session appears active"):
+                accept.copy_project(source, base / "copy.floatproj")
+            lock.write_text(json.dumps({"pid": os.getpid(), "clean": True}), encoding="utf-8")
+            original_hash, unchanged = accept.copy_project(source, base / "copy.floatproj")
+            self.assertTrue(unchanged)
+            self.assertEqual(original_hash, accept.project_json_hash(source))
+            self.assertEqual((base / "copy.floatproj/project.json").read_text(encoding="utf-8"), '{"revision":1}')
+
+
+if __name__ == "__main__":
+    unittest.main()
