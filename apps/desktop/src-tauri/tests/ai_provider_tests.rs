@@ -1,7 +1,8 @@
 //! Integration tests for AI provider implementation.
 
 use float_desktop::ai_provider::{
-    AiChatRole, AiProvider, AiProviderKind, AiRequestRegistry, RealAiProvider, validate_endpoint,
+    AiChatRole, AiProvider, AiProviderKind, AiRequestRegistry, GenerationControl,
+    GenerationUseCase, RealAiProvider, ReasoningMode, validate_endpoint,
 };
 use float_desktop::secrets::{RedactedSecret, SecretStore, SessionSecretStore};
 use std::io::{Read, Write};
@@ -16,15 +17,108 @@ struct MockServer {
     _handle: thread::JoinHandle<()>,
 }
 
+#[test]
+fn lm_studio_generation_control_disables_reasoning_and_bounds_by_use_case() {
+    let conversation =
+        GenerationControl::for_provider(&AiProviderKind::LmStudio, GenerationUseCase::Conversation)
+            .unwrap();
+    assert_eq!(conversation.reasoning, ReasoningMode::Off);
+    assert_eq!(conversation.max_output_tokens, 2_048);
+
+    let planner =
+        GenerationControl::for_provider(&AiProviderKind::LmStudio, GenerationUseCase::ToolPlanner)
+            .unwrap();
+    assert_eq!(planner.reasoning, ReasoningMode::Off);
+    assert_eq!(planner.max_output_tokens, 8_192);
+    assert!(
+        GenerationControl::for_provider(&AiProviderKind::Ollama, GenerationUseCase::Conversation)
+            .is_none()
+    );
+    assert!(
+        GenerationControl::for_provider(&AiProviderKind::Gemini, GenerationUseCase::ToolPlanner)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn lm_studio_sends_qwen_non_thinking_sampling_controls() {
+    let server = MockServer::start(|request| {
+        assert!(request.contains("/v1/responses"));
+        assert!(request.contains("\"max_output_tokens\":2048"));
+        assert!(request.contains("\"reasoning\":{\"effort\":\"none\"}"));
+        assert!(request.contains("\"temperature\":0.7"));
+        assert!(request.contains("\"top_p\":0.8"));
+        assert!(request.contains("\"top_k\":20"));
+        assert!(request.contains("\"min_p\":0.0"));
+        let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"direct answer"}]}],"usage":{"input_tokens":3,"output_tokens":2,"output_tokens_details":{"reasoning_tokens":0}}}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::LmStudio,
+            &server.endpoint(),
+            "qwen/qwen3.6-35b-a3b",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "answer directly".to_string(),
+            }],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.text, "direct answer");
+    let telemetry = response.telemetry.expect("LM Studio usage telemetry");
+    assert_eq!(telemetry.input_tokens, Some(3));
+    assert_eq!(telemetry.output_tokens, Some(2));
+    assert_eq!(telemetry.reasoning_tokens, Some(0));
+    assert_eq!(telemetry.reasoning_mode, Some(ReasoningMode::Off));
+    assert_eq!(telemetry.max_output_tokens, Some(2_048));
+    assert!(telemetry.cap_applied);
+}
+
+#[tokio::test]
+async fn ollama_request_does_not_receive_lm_studio_extensions() {
+    let server = MockServer::start(|request| {
+        assert!(!request.contains("chat_template_kwargs"));
+        assert!(!request.contains("\"top_k\""));
+        assert!(!request.contains("\"max_tokens\""));
+        let body = r#"{"choices":[{"message":{"content":"ollama answer"}}]}"#;
+        ("HTTP/1.1 200 OK".to_string(), body.to_string())
+    });
+
+    let response = RealAiProvider
+        .chat(
+            &AiProviderKind::Ollama,
+            &server.endpoint(),
+            "qwen3.6",
+            None,
+            &[AiChatRole {
+                role: "user".to_string(),
+                content: "answer".to_string(),
+            }],
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.text, "ollama answer");
+}
+
 #[tokio::test]
 async fn streams_only_natural_language_deltas() {
     let server = MockServer::start(|request| {
-        assert!(request.contains("\"stream\":true"));
-        let body = concat!(
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"from Float\"}}]}\n\n",
-            "data: [DONE]\n\n",
-        );
+        assert!(request.contains("/v1/responses"));
+        assert!(request.contains("\"reasoning\":{\"effort\":\"none\"}"));
+        let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"Hello from Float"}]}]}"#;
         ("HTTP/1.1 200 OK".to_string(), body.to_string())
     });
     let received = Arc::new(Mutex::new(String::new()));
@@ -321,19 +415,8 @@ async fn test_lm_studio_uses_supported_required_tool_choice() {
     let server = MockServer::start(|req| {
         assert!(req.contains("\"tool_choice\":\"required\""));
         assert!(!req.contains("\"tool_choice\":{\"function\""));
-        let body = r#"{
-            "choices": [{
-                "message": {
-                    "content": "",
-                    "tool_calls": [{
-                        "function": {
-                            "name": "propose_commands",
-                            "arguments": "{\"label\":\"LM Studio proposal\",\"commands\":[]}"
-                        }
-                    }]
-                }
-            }]
-        }"#;
+        assert!(req.contains("\"reasoning\":{\"effort\":\"none\"}"));
+        let body = r#"{"output":[{"type":"function_call","name":"propose_commands","arguments":"{\"label\":\"LM Studio proposal\",\"commands\":[]}"}],"usage":{"input_tokens":4,"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0}}}"#;
         ("HTTP/1.1 200 OK".to_string(), body.to_string())
     });
 

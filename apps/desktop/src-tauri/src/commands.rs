@@ -2628,6 +2628,7 @@ mod tests {
                     }
                 }]
             })),
+            telemetry: None,
         };
 
         let result = finalize_ai_response(response, &token, true, move |_| {
@@ -2650,6 +2651,7 @@ mod tests {
         let response = crate::ai_provider::AiResponse {
             text: "ordinary answer".to_owned(),
             proposed_batch: Some(serde_json::json!({ "label": "unexpected", "commands": [] })),
+            telemetry: None,
         };
 
         let result = finalize_ai_response(response, &token, false, move |_| {

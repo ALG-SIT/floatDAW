@@ -51,6 +51,80 @@ pub struct AiResponse {
     pub text: String,
     /// Deserialized command batch, if proposed via tool call.
     pub proposed_batch: Option<serde_json::Value>,
+    /// Secret-free provider usage and generation-control telemetry.
+    #[serde(default)]
+    pub telemetry: Option<AiGenerationTelemetry>,
+}
+
+/// Optional usage data returned by a provider, safe to expose in diagnostics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AiGenerationTelemetry {
+    /// Provider-reported input/prompt tokens.
+    pub input_tokens: Option<u64>,
+    /// Provider-reported output/completion tokens.
+    pub output_tokens: Option<u64>,
+    /// Provider-reported hidden reasoning tokens.
+    pub reasoning_tokens: Option<u64>,
+    /// End-to-end provider duration in milliseconds.
+    pub duration_ms: Option<u64>,
+    /// Configured reasoning mode, if a typed local control was applied.
+    pub reasoning_mode: Option<ReasoningMode>,
+    /// Configured maximum output token cap.
+    pub max_output_tokens: Option<u32>,
+    /// Whether a provider-specific cap was applied to the request.
+    pub cap_applied: bool,
+}
+
+/// Whether a local generation should spend tokens on hidden reasoning.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningMode {
+    /// Let the provider/model choose its default behavior.
+    Default,
+    /// Request a direct answer without Qwen's thinking trace.
+    Off,
+}
+
+/// Bounded generation policy selected by the caller's use case.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationUseCase {
+    /// A conversational answer or project-context explanation.
+    Conversation,
+    /// A structured Command/Tool planner response.
+    ToolPlanner,
+}
+
+/// Typed controls for providers that expose non-standard local generation knobs.
+///
+/// `None` is used when a provider does not advertise these controls. This keeps
+/// Ollama and Gemini on their existing request contract instead of pretending
+/// that OpenAI-compatible extensions are universally supported.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenerationControl {
+    /// The route/use-case that selected this budget.
+    pub use_case: GenerationUseCase,
+    /// Whether hidden reasoning is enabled.
+    pub reasoning: ReasoningMode,
+    /// Hard upper bound for generated output tokens.
+    pub max_output_tokens: u32,
+}
+
+impl GenerationControl {
+    /// Select LM Studio controls while safely degrading unsupported providers.
+    pub fn for_provider(kind: &AiProviderKind, use_case: GenerationUseCase) -> Option<Self> {
+        if *kind != AiProviderKind::LmStudio {
+            return None;
+        }
+        Some(Self {
+            use_case,
+            reasoning: ReasoningMode::Off,
+            max_output_tokens: match use_case {
+                GenerationUseCase::Conversation => 2_048,
+                GenerationUseCase::ToolPlanner => 8_192,
+            },
+        })
+    }
 }
 
 /// Trait representing a replaceable and testable AI Provider boundary.
@@ -151,6 +225,12 @@ fn join_openai_path(base: &str, path: &str) -> Result<String, String> {
         format!("{}/{}", url.path().trim_end_matches('/'), path_normalized)
     };
     url.set_path(&new_path);
+    Ok(url.to_string())
+}
+
+fn join_lm_studio_path(base: &str, path: &str) -> Result<String, String> {
+    let mut url = reqwest::Url::parse(base).map_err(|e| format!("Invalid URL: {}", e))?;
+    url.set_path(&format!("/v1/{}", path.trim_start_matches('/')));
     Ok(url.to_string())
 }
 
@@ -359,9 +439,30 @@ impl AiProvider for RealAiProvider {
         Box::pin(async move {
             let client = build_client(timeout)?;
             match kind {
-                AiProviderKind::Ollama | AiProviderKind::LmStudio => {
+                AiProviderKind::LmStudio => {
+                    chat_lm_studio_responses(
+                        &client,
+                        endpoint,
+                        model,
+                        secret,
+                        messages,
+                        system_instruction,
+                        schema,
+                        on_text_delta,
+                    )
+                    .await
+                }
+                AiProviderKind::Ollama => {
                     validate_endpoint(endpoint, false, allow_loopback_http_for_https, true)?;
                     let url = join_openai_path(endpoint, "chat/completions")?;
+                    let generation_control = GenerationControl::for_provider(
+                        kind,
+                        if schema.is_some() {
+                            GenerationUseCase::ToolPlanner
+                        } else {
+                            GenerationUseCase::Conversation
+                        },
+                    );
 
                     #[derive(Serialize)]
                     struct OpenAiChatRequest {
@@ -371,6 +472,18 @@ impl AiProvider for RealAiProvider {
                         tools: Option<Vec<OpenAiTool>>,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         tool_choice: Option<serde_json::Value>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        max_tokens: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        temperature: Option<f32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        top_p: Option<f32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        top_k: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        min_p: Option<f32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        chat_template_kwargs: Option<serde_json::Value>,
                         stream: bool,
                     }
                     #[derive(Serialize)]
@@ -440,6 +553,18 @@ impl AiProvider for RealAiProvider {
                         messages: req_messages,
                         tools,
                         tool_choice,
+                        max_tokens: generation_control.map(|control| control.max_output_tokens),
+                        // Qwen's documented non-thinking defaults for local
+                        // generation. These fields are only sent to LM Studio.
+                        temperature: generation_control.map(|_| 0.7),
+                        top_p: generation_control.map(|_| 0.8),
+                        top_k: generation_control.map(|_| 20),
+                        min_p: generation_control.map(|_| 0.0),
+                        chat_template_kwargs: generation_control.map(|control| {
+                            serde_json::json!({
+                                "enable_thinking": control.reasoning != ReasoningMode::Off,
+                            })
+                        }),
                         stream: on_text_delta.is_some(),
                     };
 
@@ -527,6 +652,7 @@ impl AiProvider for RealAiProvider {
                         return Ok(AiResponse {
                             text,
                             proposed_batch,
+                            telemetry: None,
                         });
                     }
 
@@ -609,6 +735,7 @@ impl AiProvider for RealAiProvider {
                     Ok(AiResponse {
                         text,
                         proposed_batch,
+                        telemetry: None,
                     })
                 }
                 AiProviderKind::Gemini => {
@@ -858,11 +985,194 @@ impl AiProvider for RealAiProvider {
                     Ok(AiResponse {
                         text,
                         proposed_batch,
+                        telemetry: None,
                     })
                 }
             }
         })
     }
+}
+
+/// Calls LM Studio's native Responses API. Unlike its OpenAI-compatible chat
+/// endpoint, this API honors Qwen's typed `reasoning.effort` control and still
+/// accepts inline function tools.
+#[allow(clippy::too_many_arguments)]
+async fn chat_lm_studio_responses(
+    client: &reqwest::Client,
+    endpoint: &str,
+    model: &str,
+    secret: Option<&RedactedSecret>,
+    messages: &[AiChatRole],
+    system_instruction: Option<&str>,
+    schema: Option<serde_json::Value>,
+    on_text_delta: Option<TextDeltaCallback>,
+) -> Result<AiResponse, String> {
+    validate_endpoint(endpoint, false, false, true)?;
+    let url = join_lm_studio_path(endpoint, "responses")?;
+    let use_case = if schema.is_some() {
+        GenerationUseCase::ToolPlanner
+    } else {
+        GenerationUseCase::Conversation
+    };
+    let control = GenerationControl::for_provider(&AiProviderKind::LmStudio, use_case)
+        .expect("LM Studio native transport always has a generation control");
+
+    #[derive(Serialize)]
+    struct InputMessage {
+        role: String,
+        content: String,
+    }
+    #[derive(Serialize)]
+    struct FunctionTool {
+        #[serde(rename = "type")]
+        r#type: &'static str,
+        name: &'static str,
+        description: &'static str,
+        parameters: serde_json::Value,
+    }
+    #[derive(Serialize)]
+    struct Reasoning {
+        effort: &'static str,
+    }
+    #[derive(Serialize)]
+    struct ResponsesRequest {
+        model: String,
+        input: Vec<InputMessage>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+        reasoning: Reasoning,
+        max_output_tokens: u32,
+        temperature: f32,
+        top_p: f32,
+        top_k: u32,
+        min_p: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<FunctionTool>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<&'static str>,
+        stream: bool,
+    }
+
+    let input = messages
+        .iter()
+        .map(|message| InputMessage {
+            role: if message.role == "model" {
+                "assistant".to_owned()
+            } else {
+                "user".to_owned()
+            },
+            content: message.content.clone(),
+        })
+        .collect();
+    let tools = schema.map(|parameters| {
+        vec![FunctionTool {
+            r#type: "function",
+            name: "propose_commands",
+            description: "Proposes a batch of editing commands to modify the DAW timeline/project.",
+            parameters,
+        }]
+    });
+    let body = ResponsesRequest {
+        model: model.to_owned(),
+        input,
+        instructions: system_instruction.map(str::to_owned),
+        reasoning: Reasoning { effort: "none" },
+        max_output_tokens: control.max_output_tokens,
+        temperature: 0.7,
+        top_p: 0.8,
+        top_k: 20,
+        min_p: 0.0,
+        tool_choice: tools.as_ref().map(|_| "required"),
+        tools,
+        // Native responses streaming is intentionally disabled until the
+        // event stream is promoted to the same callback contract as chat.
+        stream: false,
+    };
+    let started = std::time::Instant::now();
+    let mut request = client.post(url).json(&body);
+    if let Some(secret) = secret.filter(|value| !value.as_str().is_empty()) {
+        request = request.bearer_auth(secret.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| describe_transport_error(&error, secret))?;
+    if !response.status().is_success() {
+        return Err(describe_http_error(response, secret).await);
+    }
+
+    let response: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| describe_transport_error(&error, secret))?;
+    let mut text = String::new();
+    let mut proposed_batch = None;
+    for item in response
+        .get("output")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match item.get("type").and_then(serde_json::Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(value) = part.get("text").and_then(serde_json::Value::as_str) {
+                        text.push_str(value);
+                    }
+                }
+            }
+            Some("function_call") => {
+                let name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if name != "propose_commands" {
+                    return Err(format!("Unsupported tool name: {name}"));
+                }
+                let arguments = item
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                proposed_batch =
+                    Some(serde_json::from_str(arguments).map_err(|error| {
+                        format!("Invalid arguments for propose_commands: {error}")
+                    })?);
+            }
+            _ => {}
+        }
+    }
+    if let Some(callback) = on_text_delta
+        && !text.is_empty()
+    {
+        callback(text.clone());
+    }
+    let usage = response.get("usage");
+    let telemetry = AiGenerationTelemetry {
+        input_tokens: usage
+            .and_then(|value| value.get("input_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        output_tokens: usage
+            .and_then(|value| value.get("output_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        reasoning_tokens: usage
+            .and_then(|value| value.get("output_tokens_details"))
+            .and_then(|value| value.get("reasoning_tokens"))
+            .and_then(serde_json::Value::as_u64),
+        duration_ms: Some(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64),
+        reasoning_mode: Some(control.reasoning),
+        max_output_tokens: Some(control.max_output_tokens),
+        cap_applied: true,
+    };
+    Ok(AiResponse {
+        text,
+        proposed_batch,
+        telemetry: Some(telemetry),
+    })
 }
 
 /// Keeps common embedding and reranking model identifiers out of chat model pickers.
