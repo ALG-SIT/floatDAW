@@ -48,6 +48,20 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest scripts.test_ai_partner_accept
 python3 -B scripts/ai_partner_accept.py --help
 ```
 
-These tests exercise prompt stability, future-field collection, legacy null handling, preview audio omission, separate Draft command/change counts, secret redaction, source-copy safety, and shutdown-state detection without contacting any provider. On 2026-09-22 they passed 8 tests; `--help` rendered successfully and `git diff --check` passed. No live provider call was made in this worktree because the coordinator reserved the integrated ten-prompt run for after the production changes are in the test checkout.
+These tests exercise prompt stability, future-field collection, legacy null handling, preview audio omission, separate Draft command/change counts, secret redaction, source-copy safety, shutdown-state detection, and the Qwen control telemetry without contacting any provider. On 2026-09-22 all 10 tests passed; `--help` rendered successfully and `git diff --check` passed.
 
-The Qwen control and telemetry unit coverage added on 2026-09-22 passes 10 tests total. The live provider run remains intentionally coordinator-owned after Rust integration.
+## 2026-09-22 Qwen loop-remediation verification
+
+The loaded `qwen/qwen3.6-35b-a3b` model reproduced the failure before the provider change: P04 consumed 22,073 completion tokens, of which 22,072 were reasoning tokens, and timed out after 240 seconds without a tool result. Direct endpoint probes also showed that `/v1/chat/completions` still emitted reasoning when supplied the commonly used thinking-disable fields.
+
+The production LM Studio adapter now uses `/v1/responses` with `reasoning.effort=none`, required closed-set function calling, use-case output caps, and Qwen's documented non-thinking sampling profile. The following post-change runs used the real headless runtime and normal `chat_ai` RPC. The JSONL files are local ignored artifacts and are named here for reproducibility:
+
+| Scenario | Result | Provider telemetry | Draft / preview evidence |
+| --- | --- | --- | --- |
+| P04 relative gain | Accepted in 12.15 ms through the deterministic gain route | No model call; `route_reason=deterministic_relative_gain` | One Draft change; full-fidelity preview; source unchanged |
+| P05 reverb | Accepted in 3.925 s | 2,483 input, 149 output, **0 reasoning** tokens; provider 3.904 s | One Draft change; full-fidelity preview; source unchanged |
+| P08 full song | Accepted in 24.8 s total | Initial stage: 895 input, 294 output, **0 reasoning** tokens; provider 3.05 s | One Draft, 9 changes; preview -16.61 LUFS, -4.31 dBTP, 2,513 Hz centroid; source unchanged |
+
+Artifacts: `artifacts/ai-partner-acceptance-20260922-103014.jsonl` (P04), `artifacts/ai-partner-acceptance-20260922-103104.jsonl` (P05), and `artifacts/ai-partner-acceptance-20260922-102119.jsonl` (P08). Each run shut down cleanly, removed runtime discovery state, left no residual process, and preserved the source project's hash and revision.
+
+Jev remained enabled in code and is covered by routing tests, but the live shell used for these runs did not expose `FLOAT_JEV_API_KEY` or `JEV_API_KEY`; therefore these measurements used the deterministic local router and must not be treated as a live Jev API verification. P07 was not separately executed because the available fixture did not provide the required lead-note material; P08 provides the real non-silent music-generation check.
