@@ -231,6 +231,36 @@ pub(crate) enum AiPlanKind {
     SongPart,
 }
 
+/// The smallest context and schema contract needed for one request.
+///
+/// Routing decides whether a request may use project state or propose a
+/// change. This plan decides which *kind* of project data and high-level
+/// schema is appropriate after that decision. Keeping the two decisions
+/// separate prevents a generic placement word from selecting the audio-clip
+/// schema for an ordinary mixer edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContextPlan {
+    pub(crate) plan_kind: AiPlanKind,
+    pub(crate) include_project_summary: bool,
+    pub(crate) include_selection_detail: bool,
+    pub(crate) include_timeline_structure: bool,
+    pub(crate) include_plugin_catalog: bool,
+    pub(crate) command_schema: bool,
+}
+
+impl ContextPlan {
+    pub(crate) fn for_request(prompt: &str, route: &crate::jev_router::RoutePlan) -> Self {
+        Self {
+            plan_kind: ai_plan_kind_for_prompt(prompt),
+            include_project_summary: route.project_summary,
+            include_selection_detail: route.selection_detail,
+            include_timeline_structure: route.timeline_structure,
+            include_plugin_catalog: route.plugin_catalog,
+            command_schema: route.allows_proposal(),
+        }
+    }
+}
+
 /// App-owned handles for existing entities and allowed plug-in parameters.
 #[derive(Clone, Debug, Default)]
 struct AiAllowedHandles {
@@ -804,13 +834,55 @@ pub(crate) fn ai_plan_kind_for_prompt(prompt: &str) -> AiPlanKind {
     {
         return AiPlanKind::Effect;
     }
+
+    // Mixer edits must win over the generic Japanese placement verb below.
+    // For example, "track 1 の gain を -3 dB にして" is a SetTrack change,
+    // not an audio-media placement request. Keep this list intentionally
+    // narrow: a noun alone ("what is gain?") must remain a conversational
+    // Mix context request rather than gaining an edit schema.
+    let mixer_parameter = [
+        "gain",
+        "volume",
+        "pan",
+        "mute",
+        "solo",
+        "fader",
+        "ゲイン",
+        "音量",
+        "パン",
+        "ミュート",
+        "ソロ",
+        "フェーダー",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle));
+    let explicit_mixer_value = [
+        "にして",
+        "にする",
+        "に設定",
+        "を設定",
+        "set to",
+        "set the",
+        "change",
+        "adjust",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+        || normalized.contains("db");
+    if mixer_parameter && explicit_mixer_value {
+        return AiPlanKind::Mix;
+    }
+
     if [
         "audio clip",
         "media clip",
         "place sample",
+        "audio file",
+        "sample file",
+        "wav",
+        "サンプル",
         "オーディオクリップ",
         "音声クリップ",
-        "配置して",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
@@ -1798,6 +1870,34 @@ mod tests {
         assert!(!midi.contains("commands"));
         assert!(!midi.contains("uuid"));
         assert!(midi.len() < 8 * 1024);
+    }
+
+    #[test]
+    fn context_plan_keeps_mixer_gain_edits_on_the_mix_schema() {
+        let prompt = "このトラックのgainを-3 dBにして";
+        let route = crate::jev_router::deterministic_route(prompt, true, true, false)
+            .expect("explicit mixer edit should be deterministic");
+        let plan = ContextPlan::for_request(prompt, &route);
+        assert_eq!(plan.plan_kind, AiPlanKind::Mix);
+        assert!(plan.command_schema);
+        let schema = ai_plan_schema(plan.plan_kind).to_string();
+        assert!(schema.contains("gain_db"));
+        assert!(!schema.contains("media_ref"));
+    }
+
+    #[test]
+    fn explicit_audio_asset_placement_uses_the_audio_clip_schema() {
+        let prompt = "サンプルをこのトラックに配置して";
+        let route = crate::jev_router::deterministic_route(prompt, true, true, false)
+            .expect("explicit audio placement should be deterministic");
+        let plan = ContextPlan::for_request(prompt, &route);
+        assert_eq!(plan.plan_kind, AiPlanKind::AudioClip);
+        assert!(plan.command_schema);
+        assert!(
+            ai_plan_schema(plan.plan_kind)
+                .to_string()
+                .contains("media_ref")
+        );
     }
 
     #[test]

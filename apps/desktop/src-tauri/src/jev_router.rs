@@ -225,6 +225,8 @@ pub fn deterministic_route(
             "生成して",
             "組んで",
             "入れて",
+            "配置して",
+            "配置してください",
             "提案して",
             "please add",
             "add a ",
@@ -243,6 +245,7 @@ pub fn deterministic_route(
             "compose ",
             "generate ",
             "insert ",
+            "place ",
         ],
     );
     let conditional_existing_project_guard = contains_any(
@@ -305,8 +308,43 @@ pub fn deterministic_route(
             "selected",
             "plugin",
             "effect",
+            "gain",
+            "volume",
+            "pan",
+            "mute",
+            "solo",
+            "fader",
+            "ゲイン",
+            "音量",
+            "パン",
+            "ミュート",
+            "ソロ",
+            "フェーダー",
         ],
     );
+    let mixer_parameter = contains_any(
+        &prompt,
+        &[
+            "gain",
+            "volume",
+            "pan",
+            "mute",
+            "solo",
+            "fader",
+            "ゲイン",
+            "音量",
+            "パン",
+            "ミュート",
+            "ソロ",
+            "フェーダー",
+        ],
+    );
+    let explicit_mixer_edit = mixer_parameter
+        && contains_any(
+            &prompt,
+            &["db", "にして", "にする", "に設定", "を設定", "set to"],
+        );
+    let asks_for_edit = asks_for_edit || explicit_mixer_edit;
     let explicit_current_project_reference = contains_any(
         &prompt,
         &[

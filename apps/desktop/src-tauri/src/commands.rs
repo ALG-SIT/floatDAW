@@ -15,10 +15,10 @@ use crate::DesktopRuntime;
 pub(crate) use crate::ai_planning::UnregisterGuard;
 use crate::ai_planning::{
     AiPlanArtifact, AiPlanKind, AiProjectContext, AiSongPartPlan, AiSongStructurePlan,
-    AiSongTrackRole, AiValidationIssue, ChatAiResult, MusicValidationSummary, ProposalStatus,
-    ai_plan_kind_for_prompt, ai_plan_schema, beats_to_ticks, build_ai_context_with_handles,
-    compile_ai_plan, compile_ai_song_plan, plan_issue, project_bar_start_tick,
-    validate_music_notes, validate_song_structure,
+    AiSongTrackRole, AiValidationIssue, ChatAiResult, ContextPlan, MusicValidationSummary,
+    ProposalStatus, ai_plan_schema, beats_to_ticks, build_ai_context_with_handles, compile_ai_plan,
+    compile_ai_song_plan, plan_issue, project_bar_start_tick, validate_music_notes,
+    validate_song_structure,
 };
 #[cfg(test)]
 use crate::ai_planning::{build_ai_context, finalize_ai_response};
@@ -1979,18 +1979,26 @@ pub(crate) async fn chat_ai_core(
         .find(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .unwrap_or_default();
-    let plan_kind = ai_plan_kind_for_prompt(prompt);
+    let context_plan = ContextPlan::for_request(prompt, &route);
+    let plan_kind = context_plan.plan_kind;
     let parameter_metadata = if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) {
         facade.parameter_metadata().unwrap_or_default()
     } else {
         Vec::new()
     };
     let context = project.as_ref().map(|project| {
+        let context_route = crate::jev_router::RoutePlan {
+            project_summary: context_plan.include_project_summary,
+            selection_detail: context_plan.include_selection_detail,
+            timeline_structure: context_plan.include_timeline_structure,
+            plugin_catalog: context_plan.include_plugin_catalog,
+            ..route.clone()
+        };
         build_ai_context_with_handles(
             project,
             scope_track_id.as_deref(),
             scope_clip_id.as_deref(),
-            &route,
+            &context_route,
             plan_kind,
             &parameter_metadata,
         )
@@ -2052,7 +2060,9 @@ pub(crate) async fn chat_ai_core(
     full_instruction.push_str("\n\n");
     full_instruction.push_str(&context_text);
 
-    let schema = route.allows_proposal().then(|| ai_plan_schema(plan_kind));
+    let schema = context_plan
+        .command_schema
+        .then(|| ai_plan_schema(plan_kind));
     let context_bytes = context_text.len();
     let schema_bytes = schema
         .as_ref()
