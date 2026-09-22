@@ -17,8 +17,8 @@ use crate::ai_planning::{
     AiPlanArtifact, AiPlanKind, AiProjectContext, AiSongPartPlan, AiSongStructurePlan,
     AiSongTrackRole, AiValidationIssue, ChatAiResult, ContextPlan, MusicValidationSummary,
     ProposalStatus, ai_plan_schema, beats_to_ticks, build_ai_context_with_handles, compile_ai_plan,
-    compile_ai_song_plan, plan_issue, project_bar_start_tick, validate_music_notes,
-    validate_song_structure,
+    compile_ai_song_plan, deterministic_mix_plan, plan_issue, project_bar_start_tick,
+    validate_music_notes, validate_song_structure,
 };
 #[cfg(test)]
 use crate::ai_planning::{build_ai_context, finalize_ai_response};
@@ -2004,6 +2004,59 @@ pub(crate) async fn chat_ai_core(
             &parameter_metadata,
         )
     });
+    if route.allows_proposal()
+        && plan_kind == AiPlanKind::Mix
+        && let (Some(project), Some(context)) = (project.as_ref(), context.as_ref())
+        && let Some(deterministic) =
+            deterministic_mix_plan(prompt, project, scope_track_id.as_deref())
+    {
+        let context_bytes = context.text.len();
+        let schema_bytes = serde_json::to_vec(&ai_plan_schema(plan_kind))
+            .ok()
+            .map(|schema| schema.len());
+        let plan_value = deterministic.value;
+        let mut validation_errors = Vec::new();
+        let mut proposal = None;
+        match compile_ai_plan(plan_kind, &plan_value, context, project) {
+            Ok((batch, _)) => match facade.propose_ai_batch(batch) {
+                Ok(result) => proposal = Some(result),
+                Err(error) => validation_errors.push(plan_issue(
+                    "command_validation",
+                    proposal_error_string(&error),
+                )),
+            },
+            Err(issues) => validation_errors = issues,
+        }
+        let (draft_id, base_revision, proposal_status) = if let Some(proposal) = proposal {
+            (
+                Some(proposal.draft_id),
+                Some(proposal.base_revision),
+                ProposalStatus::Ready,
+            )
+        } else {
+            (None, None, ProposalStatus::NeedsRepair)
+        };
+        let mut deterministic_route = route;
+        deterministic_route.reason = "deterministic_relative_gain".to_owned();
+        return Ok(ChatAiResult {
+            response: crate::ai_provider::AiResponse {
+                text: deterministic.explanation,
+                proposed_batch: Some(plan_value.clone()),
+                telemetry: None,
+            },
+            draft_id,
+            base_revision,
+            route: deterministic_route,
+            proposal_status,
+            validation_errors,
+            repairable_plan: (proposal_status == ProposalStatus::NeedsRepair).then_some(plan_value),
+            repair_attempts: 0,
+            music_validation: None,
+            plan_artifacts: Vec::new(),
+            context_bytes,
+            schema_bytes,
+        });
+    }
     let mut context_text = context
         .as_ref()
         .map(|context| context.text.clone())

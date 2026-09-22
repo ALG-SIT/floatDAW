@@ -248,6 +248,13 @@ pub(crate) struct ContextPlan {
     pub(crate) command_schema: bool,
 }
 
+/// A high-confidence numeric mixer edit that does not need generative planning.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DeterministicMixPlan {
+    pub(crate) explanation: String,
+    pub(crate) value: serde_json::Value,
+}
+
 impl ContextPlan {
     pub(crate) fn for_request(prompt: &str, route: &crate::jev_router::RoutePlan) -> Self {
         Self {
@@ -259,6 +266,113 @@ impl ContextPlan {
             command_schema: route.allows_proposal(),
         }
     }
+}
+
+/// Builds the narrow deterministic form of an explicit relative gain request.
+///
+/// This intentionally handles only a measured dB delta and an unambiguous target:
+/// an explicit selected track, the sole track, or the loudest track by stored gain.
+/// Everything else stays on the typed model-planner path.
+pub(crate) fn deterministic_mix_plan(
+    prompt: &str,
+    project: &DesktopStateView,
+    scope_track_id: Option<&str>,
+) -> Option<DeterministicMixPlan> {
+    let normalized = prompt.to_lowercase();
+    if !["gain", "volume", "ゲイン", "音量"]
+        .iter()
+        .any(|term| normalized.contains(term))
+        || ["pan", "mute", "solo", "パン", "ミュート", "ソロ"]
+            .iter()
+            .any(|term| normalized.contains(term))
+    {
+        return None;
+    }
+    let delta = relative_gain_delta(&normalized)?;
+    let amount = delta.abs();
+
+    let target_index = if let Some(scope) = scope_track_id {
+        project
+            .tracks
+            .iter()
+            .position(|track| track.track_id.as_uuid().to_string() == scope)?
+    } else if [
+        "loudest",
+        "highest gain",
+        "most loud",
+        "最も音量の大き",
+        "一番音量の大き",
+        "最もゲインの大き",
+    ]
+    .iter()
+    .any(|term| normalized.contains(term))
+    {
+        loudest_index(project.tracks.iter().map(|track| track.gain_db.get()))?
+    } else if project.tracks.len() == 1 {
+        0
+    } else {
+        return None;
+    };
+    let track = project.tracks.get(target_index)?;
+    let next_gain = track.gain_db.get() + delta;
+    if float_core::Db::new(next_gain).is_err() {
+        return None;
+    }
+    let direction = if delta.is_sign_negative() {
+        "下げる"
+    } else {
+        "上げる"
+    };
+    Some(DeterministicMixPlan {
+        explanation: format!(
+            "明確な数値編集として、トラック「{}」のゲインを {:.1} dB {}Draftを作成しました。最大値が同率の場合はプロジェクト順を使います。",
+            track.name, amount, direction
+        ),
+        value: serde_json::json!({
+            "label": format!("Adjust {} gain", track.name),
+            "changes": [{
+                "operation": "set_track",
+                "track_ref": format!("track_{}", target_index + 1),
+                "gain_db": next_gain,
+                "pan": null,
+                "mute": null,
+                "solo": null
+            }]
+        }),
+    })
+}
+
+fn relative_gain_delta(normalized: &str) -> Option<f64> {
+    let lower = ["lower", "reduce", "decrease", "turn down", "下げ"]
+        .iter()
+        .any(|term| normalized.contains(term));
+    let raise = ["raise", "increase", "turn up", "上げ"]
+        .iter()
+        .any(|term| normalized.contains(term));
+    if lower == raise {
+        return None;
+    }
+    let db_at = normalized.find("db")?;
+    let amount = normalized[..db_at]
+        .rsplit(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+')))
+        .find(|part| !part.is_empty())?
+        .parse::<f64>()
+        .ok()?
+        .abs();
+    if !amount.is_finite() || amount <= 0.0 || amount > 24.0 {
+        return None;
+    }
+    Some(if lower { -amount } else { amount })
+}
+
+fn loudest_index(gains: impl Iterator<Item = f64>) -> Option<usize> {
+    gains
+        .enumerate()
+        .max_by(|(left_index, left), (right_index, right)| {
+            left.total_cmp(right)
+                .then_with(|| right_index.cmp(left_index))
+        })
+        .map(|(index, _)| index)
 }
 
 /// App-owned handles for existing entities and allowed plug-in parameters.
@@ -1883,6 +1997,22 @@ mod tests {
         let schema = ai_plan_schema(plan.plan_kind).to_string();
         assert!(schema.contains("gain_db"));
         assert!(!schema.contains("media_ref"));
+    }
+
+    #[test]
+    fn deterministic_gain_helpers_parse_delta_and_keep_first_tie() {
+        assert_eq!(
+            relative_gain_delta("最も音量の大きいトラックを2 db下げる"),
+            Some(-2.0)
+        );
+        assert_eq!(relative_gain_delta("raise gain 1.5 db"), Some(1.5));
+        assert_eq!(loudest_index([0.0, 0.0, -3.0].into_iter()), Some(0));
+    }
+
+    #[test]
+    fn deterministic_gain_helpers_reject_unbounded_or_directionless_edits() {
+        assert_eq!(relative_gain_delta("ゲインを1 dbにする"), None);
+        assert_eq!(relative_gain_delta("ゲインを25 db下げる"), None);
     }
 
     #[test]
