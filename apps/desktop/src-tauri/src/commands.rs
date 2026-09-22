@@ -1779,6 +1779,7 @@ async fn generate_staged_song(
             response: crate::ai_provider::AiResponse {
                 text: response.text,
                 proposed_batch: Some(aggregate_plan.clone()),
+                telemetry: response.telemetry,
             },
             batch: Some(batch),
             artifacts,
