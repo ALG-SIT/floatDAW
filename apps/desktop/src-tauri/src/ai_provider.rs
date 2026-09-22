@@ -993,9 +993,9 @@ impl AiProvider for RealAiProvider {
     }
 }
 
-/// Calls LM Studio's native Responses API. Unlike its OpenAI-compatible chat
-/// endpoint, this API honors Qwen's typed `reasoning.effort` control and still
-/// accepts inline function tools.
+/// Calls LM Studio's OpenAI-compatible Responses API. Unlike its Chat
+/// Completions endpoint, Responses honors Qwen's typed `reasoning.effort`
+/// control while still accepting inline function tools.
 #[allow(clippy::too_many_arguments)]
 async fn chat_lm_studio_responses(
     client: &reqwest::Client,
@@ -1015,7 +1015,7 @@ async fn chat_lm_studio_responses(
         GenerationUseCase::Conversation
     };
     let control = GenerationControl::for_provider(&AiProviderKind::LmStudio, use_case)
-        .expect("LM Studio native transport always has a generation control");
+        .expect("LM Studio Responses transport always has a generation control");
 
     #[derive(Serialize)]
     struct InputMessage {
@@ -1046,6 +1046,8 @@ async fn chat_lm_studio_responses(
         top_p: f32,
         top_k: u32,
         min_p: f32,
+        presence_penalty: f32,
+        repeat_penalty: f32,
         #[serde(skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<FunctionTool>>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1082,9 +1084,11 @@ async fn chat_lm_studio_responses(
         top_p: 0.8,
         top_k: 20,
         min_p: 0.0,
+        presence_penalty: 1.5,
+        repeat_penalty: 1.0,
         tool_choice: tools.as_ref().map(|_| "required"),
         tools,
-        // Native responses streaming is intentionally disabled until the
+        // Responses streaming is intentionally disabled until the
         // event stream is promoted to the same callback contract as chat.
         stream: false,
     };

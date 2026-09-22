@@ -50,6 +50,8 @@ async fn lm_studio_sends_qwen_non_thinking_sampling_controls() {
         assert!(request.contains("\"top_p\":0.8"));
         assert!(request.contains("\"top_k\":20"));
         assert!(request.contains("\"min_p\":0.0"));
+        assert!(request.contains("\"presence_penalty\":1.5"));
+        assert!(request.contains("\"repeat_penalty\":1.0"));
         let body = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"direct answer"}]}],"usage":{"input_tokens":3,"output_tokens":2,"output_tokens_details":{"reasoning_tokens":0}}}"#;
         ("HTTP/1.1 200 OK".to_string(), body.to_string())
     });
