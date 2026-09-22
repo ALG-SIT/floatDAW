@@ -88,10 +88,18 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "context_bytes": ("context_bytes", "contextBytes", "context_size_bytes", "contextSizeBytes", "context_payload_bytes"),
     "schema_bytes": ("schema_bytes", "schemaBytes", "command_schema_bytes", "commandSchemaBytes", "serialized_schema_bytes"),
     "prompt_tokens": ("prompt_tokens", "promptTokens", "input_tokens", "inputTokens"),
+    "completion_tokens": ("completion_tokens", "completionTokens", "output_tokens", "outputTokens"),
+    "reasoning_tokens": ("reasoning_tokens", "reasoningTokens", "thinking_tokens", "thinkingTokens"),
     "ttft_ms": ("ttft_ms", "ttftMs", "time_to_first_text_ms", "timeToFirstTextMs", "first_token_ms"),
     "tool_call_ms": ("tool_call_ms", "toolCallMs", "time_to_tool_call_ms", "timeToToolCallMs"),
+    "provider_duration_ms": ("provider_duration_ms", "providerDurationMs", "generation_ms", "generationMs", "duration_ms", "durationMs"),
     "validation_result": ("validation_result", "validationResult", "validation_status", "validationStatus", "validation"),
     "repair_count": ("repair_count", "repairCount", "retry_count", "retryCount", "repairs"),
+    "iteration_count": ("iteration_count", "iterationCount", "iterations", "loop_iterations", "loopIterations", "turn_count", "turnCount"),
+    "tool_call_completed": ("tool_call_completed", "toolCallCompleted", "tool_call_complete", "toolCallComplete", "tool_completed", "toolCompleted"),
+    "timeout": ("timeout", "timed_out", "timedOut", "is_timeout", "isTimedOut"),
+    "reasoning_effort": ("reasoning_effort", "reasoningEffort", "reasoning_mode", "reasoningMode"),
+    "max_output_tokens": ("max_output_tokens", "maxOutputTokens", "output_token_limit", "outputTokenLimit"),
 }
 
 
@@ -365,6 +373,9 @@ def make_chat_params(
     request_id: str,
     track_id: str | None,
     timeout_seconds: int,
+    reasoning_effort: str,
+    max_output_tokens: int,
+    max_iterations: int,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "request_id": request_id,
@@ -373,6 +384,11 @@ def make_chat_params(
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "timeout_seconds": timeout_seconds,
+        # These are harmless compatibility fields for older automation servers. New
+        # servers consume them to disable hidden reasoning and bound the loop.
+        "reasoning_effort": reasoning_effort,
+        "max_output_tokens": max_output_tokens,
+        "max_iterations": max_iterations,
     }
     if track_id:
         result["scope_track_id"] = track_id
@@ -391,12 +407,28 @@ def build_record(
     drafts_after: list[Any],
     attempt: str,
     request_id: str,
+    requested_reasoning_effort: str = "off",
+    requested_max_output_tokens: int = 512,
+    requested_max_iterations: int = 2,
 ) -> dict[str, Any]:
     metrics = extract_metrics(result)
     new_drafts = find_new_drafts(drafts_before, drafts_after)
     draft = new_drafts[-1] if new_drafts else None
     response = result.get("response") if isinstance(result, dict) else None
     has_answer = isinstance(response, dict) and isinstance(response.get("text"), str)
+    proposed_batch = response.get("proposed_batch") if isinstance(response, dict) else None
+    observed_reasoning = metrics["reasoning_effort"]
+    observed_limit = metrics["max_output_tokens"]
+    reasoning_applied = None if observed_reasoning is None else str(observed_reasoning).lower() == requested_reasoning_effort.lower()
+    output_limit_applied = None if observed_limit is None else observed_limit == requested_max_output_tokens
+    timeout = metrics["timeout"]
+    if timeout is None:
+        timeout = bool(error and ("timeout" in error.lower() or "timed out" in error.lower()))
+    tool_call_completed = metrics["tool_call_completed"]
+    if tool_call_completed is None:
+        tool_call_completed = proposed_batch is not None
+    if error and not proposed_batch:
+        tool_call_completed = False
     if error:
         validation_result: Any = "error"
     elif metrics["validation_result"] is not None:
@@ -428,9 +460,23 @@ def build_record(
         "schema_bytes": metrics["schema_bytes"],
         "schema_bytes_source": "runtime_telemetry" if metrics["schema_bytes"] is not None else "not_exposed_by_current_rpc",
         "prompt_tokens": metrics["prompt_tokens"],
+        "completion_tokens": metrics["completion_tokens"],
+        "reasoning_tokens": metrics["reasoning_tokens"],
         "ttft_ms": metrics["ttft_ms"],
         "tool_call_ms": metrics["tool_call_ms"],
+        "provider_duration_ms": metrics["provider_duration_ms"],
         "request_latency_ms": round(latency_ms, 2),
+        "timed_out": timeout,
+        "tool_call_completed": tool_call_completed,
+        "tool_call_status_source": "runtime_telemetry" if metrics["tool_call_completed"] is not None else "inferred_from_proposed_batch",
+        "iteration_count": metrics["iteration_count"],
+        "reasoning_effort_requested": requested_reasoning_effort,
+        "reasoning_effort_observed": observed_reasoning,
+        "reasoning_effort_applied": reasoning_applied,
+        "max_output_tokens_requested": requested_max_output_tokens,
+        "max_output_tokens_observed": observed_limit,
+        "max_output_tokens_applied": output_limit_applied,
+        "max_iterations_requested": requested_max_iterations,
         "validation_result": validation_result,
         "repair_count": metrics["repair_count"],
         "draft_count": len(new_drafts),
@@ -486,6 +532,24 @@ def parser() -> argparse.ArgumentParser:
         choices=tuple(fixture["id"] for fixture in PROMPTS),
         help="run only the selected fixed prompt; repeat to select multiple prompts",
     )
+    result.add_argument(
+        "--reasoning-effort",
+        choices=("off", "low", "medium", "high"),
+        default="off",
+        help="requested provider reasoning mode; off is the audited Qwen default",
+    )
+    result.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=512,
+        help="requested completion token cap",
+    )
+    result.add_argument(
+        "--max-iterations",
+        type=int,
+        default=2,
+        help="maximum provider/tool loop iterations",
+    )
     return result
 
 
@@ -495,6 +559,8 @@ def run(args: argparse.Namespace) -> int:
         raise RuntimeError("--model is required for Gemini")
     if args.timeout < 1:
         raise RuntimeError("--timeout must be positive")
+    if args.max_output_tokens < 1 or args.max_iterations < 1:
+        raise RuntimeError("--max-output-tokens and --max-iterations must be positive")
     floatctl = args.floatctl.expanduser().resolve()
     if not floatctl.is_file() or not os.access(floatctl, os.X_OK):
         raise RuntimeError(f"floatctl executable not found: {floatctl}")
@@ -521,6 +587,10 @@ def run(args: argparse.Namespace) -> int:
         "provider": args.provider,
         "model": model,
         "jev_enabled": bool(use_jev),
+        "reasoning_effort_requested": args.reasoning_effort,
+        "max_output_tokens_requested": args.max_output_tokens,
+        "max_iterations_requested": args.max_iterations,
+        "loop_focus_prompt_ids": ["P04_gain_change", "P05_reverb_addition", "P07_lead_counter_melody", "P08_sixteen_bar_song"],
         "started": False,
         "shutdown_clean": False,
         "runtime_pid": None,
@@ -621,6 +691,9 @@ def run(args: argparse.Namespace) -> int:
                     str(uuid.uuid4()),
                     selected_track_id if fixture.get("scope") == "track" else None,
                     args.timeout,
+                    args.reasoning_effort,
+                    args.max_output_tokens,
+                    args.max_iterations,
                 )
                 attempts: list[tuple[str, dict[str, Any], Any | None, str | None, float, list[Any], Any]] = []
                 cancel_status: str | None = None
@@ -685,7 +758,8 @@ def run(args: argparse.Namespace) -> int:
                         *execute_and_snapshot(cancel_request, capture_snapshot),
                     ))
                     retry_params = make_chat_params(
-                        fixture["prompt"], args.provider, model, args.endpoint, str(uuid.uuid4()), None, args.timeout
+                        fixture["prompt"], args.provider, model, args.endpoint, str(uuid.uuid4()), None, args.timeout,
+                        args.reasoning_effort, args.max_output_tokens, args.max_iterations,
                     )
                     attempts.append((
                         "retry",
@@ -721,6 +795,9 @@ def run(args: argparse.Namespace) -> int:
                         after_drafts,
                         attempt,
                         used_params["request_id"],
+                        args.reasoning_effort,
+                        args.max_output_tokens,
+                        args.max_iterations,
                     )
                     record["scope_track_id"] = used_params.get("scope_track_id")
                     if attempt == "cancel_attempt":

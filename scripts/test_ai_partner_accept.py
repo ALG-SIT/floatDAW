@@ -43,6 +43,56 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertEqual(metrics["ttft_ms"], 125.5)
         self.assertEqual(metrics["repair_count"], 1)
 
+    def test_qwen_controls_are_sent_and_applied_state_is_machine_checkable(self) -> None:
+        params = accept.make_chat_params(
+            "gain",
+            "lm_studio",
+            "qwen/test",
+            None,
+            "request-1",
+            None,
+            220,
+            "off",
+            384,
+            2,
+        )
+        self.assertEqual(params["reasoning_effort"], "off")
+        self.assertEqual(params["max_output_tokens"], 384)
+        self.assertEqual(params["max_iterations"], 2)
+        record = accept.build_record(
+            accept.PROMPTS[3],
+            "lm_studio",
+            "qwen/test",
+            {"revision": 1},
+            {
+                "telemetry": {
+                    "reasoning_effort": "off",
+                    "max_output_tokens": 384,
+                    "prompt_tokens": 141,
+                    "completion_tokens": 44,
+                    "reasoning_tokens": 0,
+                    "iteration_count": 2,
+                    "tool_call_completed": True,
+                },
+                "response": {"text": "hidden reasoning and answer", "proposed_batch": {"commands": []}},
+            },
+            None,
+            2100.0,
+            [],
+            [],
+            "single",
+            "request-1",
+            "off",
+            384,
+            2,
+        )
+        self.assertTrue(record["reasoning_effort_applied"])
+        self.assertTrue(record["max_output_tokens_applied"])
+        self.assertEqual(record["prompt_tokens"], 141)
+        self.assertEqual(record["iteration_count"], 2)
+        self.assertTrue(record["tool_call_completed"])
+        self.assertNotIn("hidden reasoning", json.dumps(record, ensure_ascii=False))
+
     def test_legacy_rpc_records_unavailable_fields_as_null(self) -> None:
         fixture = accept.PROMPTS[1]
         state = {"revision": 4, "tempo_bpm": 112.0, "tracks": []}

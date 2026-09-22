@@ -35,6 +35,8 @@ The current `chat_ai` RPC response does not expose route, context bytes, schema 
 
 For P10, the Draft and project-state snapshot is captured immediately after each request completes and before a retry starts. Cancel and retry records therefore report only Drafts created by their own attempt.
 
+The Qwen loop-focused prompts are P04 gain, P05 reverb, P07 counter melody, and P08 full-song. Each request carries `reasoning_effort=off`, a bounded `max_output_tokens` (default 512), and `max_iterations` (default 2). The record contains provider prompt, completion, and reasoning token counts when returned; loop iteration count; tool-call completion; timeout; provider duration; and total request latency. `reasoning_effort_applied` and `max_output_tokens_applied` are `true` only when the runtime echoes matching telemetry, `false` on a mismatch, and `null` when the current RPC does not expose the value. This makes an unverified control state fail visibly instead of being reported as applied.
+
 Draft creation is the validation boundary available in the current CLI: a returned Draft means the backend deserialized and accepted a proposal. When future RPC telemetry supplies a validation result or repair count, that value takes precedence. The response's `proposed_batch.commands` supplies the actual command count; the Draft's structured diff change count is recorded separately because one command can affect multiple entities.
 
 The last row reports runtime shutdown, discovery-file removal, clean copied-project session lock, residual PID check, source-project hash equality, and whether the copied runtime's project revision stayed constant. `integrity_ok` covers those checks; a nonzero exit means one or more cleanup/integrity checks failed, or setup could not complete. Model quality remains visible per prompt in the JSONL validation fields.
@@ -47,3 +49,5 @@ python3 -B scripts/ai_partner_accept.py --help
 ```
 
 These tests exercise prompt stability, future-field collection, legacy null handling, preview audio omission, separate Draft command/change counts, secret redaction, source-copy safety, and shutdown-state detection without contacting any provider. On 2026-09-22 they passed 8 tests; `--help` rendered successfully and `git diff --check` passed. No live provider call was made in this worktree because the coordinator reserved the integrated ten-prompt run for after the production changes are in the test checkout.
+
+The Qwen control and telemetry unit coverage added on 2026-09-22 passes 10 tests total. The live provider run remains intentionally coordinator-owned after Rust integration.
