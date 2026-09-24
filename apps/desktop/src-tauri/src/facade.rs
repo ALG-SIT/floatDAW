@@ -878,119 +878,144 @@ impl DesktopFacade {
             start_sample,
             controller.status.count_in_bars,
         )?;
+        // Remember transport state from before any count-in roll, so a failure while
+        // opening the device or disk writer below can be rolled back cleanly. Without
+        // this, a failed `start_recording` (e.g. the input device is busy) left the
+        // transport playing a count-in with the metronome forced on and no active
+        // recording to show for it — indistinguishable from a successful start except
+        // for the missing `recording: true` flag.
+        let previous_playing = self.service.transport().is_playing();
+        let previous_metronome_enabled = self.service.transport().is_metronome_enabled();
         if count_in != 0 {
             let transport = self.service.transport();
             transport.set_metronome_enabled(true);
             transport.seek(start_sample.saturating_sub(count_in));
             transport.play();
         }
-        match kind {
-            TrackKind::Audio => {
-                let sample_rate = snapshot.project().meta().sample_rate();
-                let path = self
-                    .project_dir
-                    .join("media")
-                    .join(format!("recording-{}.tmp.wav", Uuid::new_v4()));
-                std::fs::create_dir_all(path.parent().ok_or(
-                    RecordingError::InvalidConfiguration("recording path has no parent"),
-                )?)
-                .map_err(|_| {
-                    RecordingError::InvalidConfiguration("could not create recording directory")
-                })?;
-                let (sink, mut writer) =
-                    AudioRecordingWriter::create(&path, sample_rate, 1, sample_rate as usize * 10)?;
-                let monitor = sink.monitor();
-                let mut backend = CpalBackend::new();
-                let request = InputStreamRequest {
-                    device_id: controller
-                        .status
-                        .input_source
-                        .clone()
-                        .filter(|id| !id.starts_with("midir:")),
-                    sample_rate,
-                    channels: 1,
-                    block_size: 256,
-                };
-                let callback = sink.into_gated_callback(count_in);
-                let stream: Box<dyn AudioInputStream + Send> = match controller
-                    .status
-                    .input_source
-                    .as_deref()
-                    .and_then(|source| source.strip_prefix("file:"))
-                {
-                    Some(path) => Box::new(
-                        open_file_input(Path::new(path), request, callback)
-                            .map_err(RecordingError::from)?,
-                    ),
-                    None => Box::new(
-                        backend
-                            .open_input(request, callback)
-                            .map_err(RecordingError::from)?,
-                    ),
-                };
-                stream.start().map_err(RecordingError::from)?;
-                let stop = Arc::new(AtomicBool::new(false));
-                let worker_stop = Arc::clone(&stop);
-                let worker = std::thread::Builder::new()
-                    .name("float-recording-writer".to_owned())
-                    .spawn(move || {
-                        while !worker_stop.load(Ordering::Acquire) {
-                            writer.drain()?;
-                            std::thread::sleep(std::time::Duration::from_millis(4));
-                        }
-                        writer.finish()
-                    })
+        let setup: Result<(), RecordingError> = (|| {
+            match kind {
+                TrackKind::Audio => {
+                    let sample_rate = snapshot.project().meta().sample_rate();
+                    let path = self
+                        .project_dir
+                        .join("media")
+                        .join(format!("recording-{}.tmp.wav", Uuid::new_v4()));
+                    std::fs::create_dir_all(path.parent().ok_or(
+                        RecordingError::InvalidConfiguration("recording path has no parent"),
+                    )?)
                     .map_err(|_| {
-                        RecordingError::InvalidConfiguration("could not start disk writer")
+                        RecordingError::InvalidConfiguration("could not create recording directory")
                     })?;
-                controller.active = Some(ActiveRecording::Audio {
-                    stream,
-                    stop,
-                    writer: worker,
-                    temporary_path: path,
-                    monitor,
-                    start_sample,
-                    track,
-                });
-            }
-            TrackKind::Midi => {
-                let (sink, writer) = MidiRecordingWriter::create(65_536)?;
-                let monitor = sink.monitor();
-                let sample_rate = snapshot.project().meta().sample_rate();
-                let (stream, injected) =
-                    if controller.status.input_source.as_deref() == Some("midi-inject") {
-                        (
-                            None,
-                            Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
-                        )
-                    } else {
-                        let index = controller
+                    let (sink, mut writer) = AudioRecordingWriter::create(
+                        &path,
+                        sample_rate,
+                        1,
+                        sample_rate as usize * 10,
+                    )?;
+                    let monitor = sink.monitor();
+                    let mut backend = CpalBackend::new();
+                    let request = InputStreamRequest {
+                        device_id: controller
                             .status
                             .input_source
-                            .as_deref()
-                            .and_then(|id| id.strip_prefix("midir:"))
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(0);
-                        (
-                            Some(float_engine::open_midi_input(index, sample_rate, sink)?),
-                            None,
-                        )
+                            .clone()
+                            .filter(|id| !id.starts_with("midir:")),
+                        sample_rate,
+                        channels: 1,
+                        block_size: 256,
                     };
-                controller.active = Some(ActiveRecording::Midi {
-                    _stream: stream,
-                    injected,
-                    writer,
-                    monitor,
-                    start_sample,
-                    track,
-                });
+                    let callback = sink.into_gated_callback(count_in);
+                    let stream: Box<dyn AudioInputStream + Send> = match controller
+                        .status
+                        .input_source
+                        .as_deref()
+                        .and_then(|source| source.strip_prefix("file:"))
+                    {
+                        Some(path) => Box::new(
+                            open_file_input(Path::new(path), request, callback)
+                                .map_err(RecordingError::from)?,
+                        ),
+                        None => Box::new(
+                            backend
+                                .open_input(request, callback)
+                                .map_err(RecordingError::from)?,
+                        ),
+                    };
+                    stream.start().map_err(RecordingError::from)?;
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let worker_stop = Arc::clone(&stop);
+                    let worker = std::thread::Builder::new()
+                        .name("float-recording-writer".to_owned())
+                        .spawn(move || {
+                            while !worker_stop.load(Ordering::Acquire) {
+                                writer.drain()?;
+                                std::thread::sleep(std::time::Duration::from_millis(4));
+                            }
+                            writer.finish()
+                        })
+                        .map_err(|_| {
+                            RecordingError::InvalidConfiguration("could not start disk writer")
+                        })?;
+                    controller.active = Some(ActiveRecording::Audio {
+                        stream,
+                        stop,
+                        writer: worker,
+                        temporary_path: path,
+                        monitor,
+                        start_sample,
+                        track,
+                    });
+                }
+                TrackKind::Midi => {
+                    let (sink, writer) = MidiRecordingWriter::create(65_536)?;
+                    let monitor = sink.monitor();
+                    let sample_rate = snapshot.project().meta().sample_rate();
+                    let (stream, injected) =
+                        if controller.status.input_source.as_deref() == Some("midi-inject") {
+                            (
+                                None,
+                                Some(Arc::new(InjectedMidiInput::new(sink, sample_rate))),
+                            )
+                        } else {
+                            let index = controller
+                                .status
+                                .input_source
+                                .as_deref()
+                                .and_then(|id| id.strip_prefix("midir:"))
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(0);
+                            (
+                                Some(float_engine::open_midi_input(index, sample_rate, sink)?),
+                                None,
+                            )
+                        };
+                    controller.active = Some(ActiveRecording::Midi {
+                        _stream: stream,
+                        injected,
+                        writer,
+                        monitor,
+                        start_sample,
+                        track,
+                    });
+                }
+                _ => {
+                    return Err(RecordingError::InvalidConfiguration(
+                        "only audio and MIDI tracks can record",
+                    ));
+                }
             }
-            _ => {
-                return Err(RecordingError::InvalidConfiguration(
-                    "only audio and MIDI tracks can record",
-                )
-                .into());
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            if count_in != 0 {
+                let transport = self.service.transport();
+                if !previous_playing {
+                    transport.stop();
+                }
+                transport.seek(start_sample);
+                transport.set_metronome_enabled(previous_metronome_enabled);
             }
+            return Err(error.into());
         }
         controller.status.recording = true;
         controller.status.preview_frames = 0;

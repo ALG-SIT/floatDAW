@@ -133,6 +133,57 @@ fn finalized_audio_take_survives_a_failed_track_commit_and_can_be_retried() {
 }
 
 #[test]
+fn failed_start_recording_rolls_back_the_count_in_transport() {
+    // Arming a count-in makes `start_recording` seek, play, and force the metronome on
+    // *before* it knows whether the input device can actually be opened. If opening the
+    // device then fails (as it does here, for a file input that does not exist), a
+    // half-applied start must not leave the transport running a count-in with the
+    // metronome stuck on and no recording to show for it.
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("count_in_failure.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Audio);
+    // A count-in needs pre-roll room: at sample 0 there is none, so the transport
+    // would stay put regardless of the fix. Seek well into the timeline first.
+    facade
+        .transport_control(float_desktop::TransportAction::Seek { sample: 480_000 })
+        .unwrap();
+
+    let before = facade.query_state().unwrap().transport;
+    assert!(!before.playing);
+    assert!(!before.metronome_enabled);
+    assert_eq!(before.position_sample, 480_000);
+
+    let missing = directory.path().join("does-not-exist.wav");
+    facade
+        .arm_recording(Some(track), Some(format!("file:{}", missing.display())), 1)
+        .unwrap();
+    facade
+        .start_recording()
+        .expect_err("opening a nonexistent file input must fail");
+
+    let after = facade.query_state().unwrap().transport;
+    assert!(
+        !after.playing,
+        "a failed start_recording must not leave the transport playing its count-in"
+    );
+    assert!(
+        !after.metronome_enabled,
+        "a failed start_recording must restore the pre-count-in metronome state"
+    );
+    assert_eq!(
+        after.position_sample, before.position_sample,
+        "a failed start_recording must restore the pre-count-in transport position"
+    );
+    assert!(!facade.query_state().unwrap().recording.recording);
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn midi_injection_records_notes_without_hardware() {
     let directory = tempfile::tempdir().unwrap();
     let BootedRuntime {
