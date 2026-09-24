@@ -157,8 +157,15 @@ impl TransportState {
         f32::from_bits(self.metronome_volume.load(Ordering::Acquire))
     }
 
-    pub(crate) fn advance_to(&self, position: u64) {
-        self.position.store(position, Ordering::Release);
+    /// Publishes the position reached by one callback that started at `from`.
+    ///
+    /// A Service-side seek stores a new position while the callback renders. A
+    /// plain store here overwrote it with `from + frames`, silently dropping the
+    /// seek, so the advance only lands if the position is still `from`.
+    pub(crate) fn advance_from(&self, from: u64, position: u64) -> bool {
+        self.position
+            .compare_exchange(from, position, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     pub(crate) fn set_loop(&self, enabled: bool, start: u64, end: u64) {
@@ -176,4 +183,24 @@ pub(crate) fn transport_pair() -> (TransportControl, Arc<TransportState>) {
         },
         shared,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_during_a_callback_is_not_overwritten_by_the_advance() {
+        let (control, state) = transport_pair();
+        control.seek(1_000);
+        let callback_start = state.position();
+        // The Service seeks while the RT callback is still rendering.
+        control.seek(48_000);
+        assert!(!state.advance_from(callback_start, callback_start + 128));
+        assert_eq!(control.position(), 48_000);
+
+        let callback_start = state.position();
+        assert!(state.advance_from(callback_start, callback_start + 128));
+        assert_eq!(control.position(), 48_128);
+    }
 }

@@ -845,6 +845,7 @@ impl EngineService {
         let graph = self
             .compiler
             .compile(&draft_project, &draft_media, self.next_generation)?;
+        let old_sample_rate = self.bus.project().meta().sample_rate();
         self.bus.resample(sample_rate)?;
         self.media = draft_media;
         self.peaks = self
@@ -853,6 +854,16 @@ impl EngineService {
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
             .collect();
         self.runtime.publish(graph);
+        if old_sample_rate != sample_rate && old_sample_rate != 0 {
+            // The transport position is in project samples too. Scale it the way
+            // `Project::resample` scales absolute clip starts, so the playhead stays
+            // at the same musical and wall-clock place.
+            let transport = self.runtime.transport();
+            let scaled = (u128::from(transport.position()) * u128::from(sample_rate)
+                + u128::from(old_sample_rate / 2))
+                / u128::from(old_sample_rate);
+            transport.seek(u64::try_from(scaled).unwrap_or(u64::MAX));
+        }
         self.next_generation = self.next_generation.saturating_add(1);
         let revision = self.bus.revision();
         for subscriber in &self.revision_subscribers {

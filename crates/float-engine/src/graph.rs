@@ -1561,17 +1561,6 @@ impl GraphCompiler {
                 last_midi_sample: AtomicI64::new(i64::MIN),
             });
         }
-        let maximum_latency = tracks
-            .iter()
-            .map(|track| track.chain_latency.load(Ordering::Acquire))
-            .max()
-            .unwrap_or(0);
-        for track in &mut tracks {
-            let chain_lat = track.chain_latency.load(Ordering::Acquire);
-            track
-                .compensated_delay
-                .store(maximum_latency.saturating_sub(chain_lat), Ordering::Release);
-        }
         let sends = project
             .mixer()
             .sends()
@@ -1619,8 +1608,7 @@ impl GraphCompiler {
             .collect::<Vec<_>>();
         let track_order = crate::bus_stage::plan_track_order(&kinds, &edges)?;
         let sample_rate = project.meta().sample_rate();
-        let accent_click = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
-        let normal_click = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
+        let (accent_click, normal_click) = click_buffers(sample_rate);
         let master = project
             .mixer()
             .master_track()
@@ -1669,7 +1657,9 @@ impl GraphCompiler {
             accent_click,
             normal_click,
         };
-        graph.resolve_route_delays();
+        // The same resolution the RT path runs after a bypass or latency change, so a
+        // disabled effect's latency is left out from the first block on.
+        graph.resolve_pdc();
         let mut graph = graph;
         let uncompensated = graph
             .port_routes
@@ -1687,6 +1677,27 @@ impl GraphCompiler {
         );
         Ok(graph)
     }
+}
+
+/// Returns the shared accent and normal click buffers for `sample_rate`.
+///
+/// The RT processor keeps a clone of a click buffer while it sounds and drops it
+/// when the click ends. If the buffers belonged to one graph only, a graph swap
+/// during a click left the RT clone as the last owner, and the callback freed the
+/// buffer. A process-wide cache keeps one owner alive off the audio thread.
+fn click_buffers(sample_rate: u32) -> (Arc<Vec<f32>>, Arc<Vec<f32>>) {
+    type ClickCache = Vec<(u32, Arc<Vec<f32>>, Arc<Vec<f32>>)>;
+    static CACHE: std::sync::Mutex<ClickCache> = std::sync::Mutex::new(Vec::new());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, accent, normal)) = cache.iter().find(|(rate, ..)| *rate == sample_rate) {
+        return (Arc::clone(accent), Arc::clone(normal));
+    }
+    let accent = Arc::new(generate_click_buffer(1000.0, 0.05, sample_rate));
+    let normal = Arc::new(generate_click_buffer(500.0, 0.05, sample_rate));
+    cache.push((sample_rate, Arc::clone(&accent), Arc::clone(&normal)));
+    (accent, normal)
 }
 
 fn generate_click_buffer(frequency: f32, duration_secs: f32, sample_rate: u32) -> Vec<f32> {
@@ -2353,13 +2364,15 @@ impl CompiledGraph {
         }
     }
 
+    /// Renders `output`, which starts `event_base` frames into the current callback.
     pub(crate) fn render_block(
         &self,
         timeline_start: u64,
         output: &mut [f32],
         events: &mut crate::event::RtEventReceiver,
+        event_base: usize,
     ) {
-        self.render_block_impl(timeline_start, output, Some(events));
+        self.render_block_impl(timeline_start, output, Some(events), event_base);
         self.master_meter.capture(output);
     }
 
@@ -2382,7 +2395,7 @@ impl CompiledGraph {
 
     /// Renders through the same compiled graph code without an RT event source.
     pub fn render_offline_block(&self, timeline_start: u64, output: &mut [f32]) {
-        self.render_block_impl(timeline_start, output, None);
+        self.render_block_impl(timeline_start, output, None, 0);
         self.master_meter.capture(output);
     }
 
@@ -2570,28 +2583,38 @@ impl CompiledGraph {
         }
     }
 
+    /// `event_base` is the offset of `output` within the current callback, so
+    /// callback-relative block events land on the right frame when the caller
+    /// splits one callback (for example at a loop wrap).
     fn render_block_impl(
         &self,
         timeline_start: u64,
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
+        event_base: usize,
     ) {
         let frames = output.len() / 2;
-        if frames <= self.block_frames || self.tracks.iter().all(|track| track.staged.is_none()) {
-            self.render_chunk(timeline_start, output, events, 0);
+        // A sandbox call carries at most `block_frames`. Longer renders are split
+        // so staged plug-ins keep a constant latency. Every graph is also split at
+        // the preallocated scratch capacity, so a large backend callback or offline
+        // block is rendered in pieces instead of overrunning the scratch.
+        let chunk_limit = if self.tracks.iter().all(|track| track.staged.is_none()) {
+            MAX_HOSTED_BLOCK_FRAMES
+        } else {
+            self.block_frames.clamp(1, MAX_HOSTED_BLOCK_FRAMES)
+        };
+        if frames <= chunk_limit {
+            self.render_chunk(timeline_start, output, events, event_base);
             return;
         }
-        // A sandbox call carries at most `block_frames`. Longer renders are split
-        // so staged plug-ins keep a constant latency; graphs without sandboxes
-        // keep rendering the whole block at once.
         let mut offset = 0;
         while offset < frames {
-            let chunk = (frames - offset).min(self.block_frames);
+            let chunk = (frames - offset).min(chunk_limit);
             self.render_chunk(
                 timeline_start.saturating_add(offset as u64),
                 &mut output[offset * 2..(offset + chunk) * 2],
                 events.as_deref_mut(),
-                offset,
+                event_base.saturating_add(offset),
             );
             offset += chunk;
         }
@@ -3558,6 +3581,9 @@ impl CompiledTrack {
             }
         }
         for processor in &self.processors {
+            if processor.is_bypassed() {
+                continue;
+            }
             processor.set_tempo(tempo);
             processor.process_frame(left, right);
         }
@@ -5272,6 +5298,36 @@ mod automation_tests {
         assert!(!retained.same_processor(&preview.native_plugin_editor(instance).unwrap()));
         drop(preview);
         assert_eq!(second.plugin_health()[0].health, PluginHealth::Available);
+    }
+
+    /// The RT processor holds a click buffer clone while a click sounds. Retiring
+    /// the graph must not leave that clone as the last owner, or the callback
+    /// frees the buffer when the click ends.
+    #[test]
+    fn metronome_click_buffers_outlive_the_graph_that_published_them() {
+        use float_core::{MixerState, ProjectId, ProjectMeta, TimeSignature};
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(5_001)),
+                47_999,
+                TempoMap::constant(47_999, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let graph = GraphCompiler::new()
+            .compile(&project, &PlaybackMedia::new(), 0)
+            .unwrap();
+        let sounding_accent = Arc::clone(&graph.accent_click);
+        let sounding_normal = Arc::clone(&graph.normal_click);
+        drop(graph);
+        assert!(Arc::strong_count(&sounding_accent) > 1);
+        assert!(Arc::strong_count(&sounding_normal) > 1);
     }
 
     #[test]

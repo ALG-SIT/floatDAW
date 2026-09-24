@@ -630,7 +630,8 @@ impl RtProcessor {
             return;
         }
         let playing = self.transport.playing();
-        let mut position = self.transport.position();
+        let callback_start_position = self.transport.position();
+        let mut position = callback_start_position;
         let seek_epoch = self.transport.seek_epoch();
         let seek_changed = seek_epoch != self.active_seek_epoch;
         if seek_changed {
@@ -668,7 +669,7 @@ impl RtProcessor {
         // heard, and so a preview gesture is audible with the transport parked.
         active.set_timeline_idle(!playing);
         if !playing {
-            active.render_block(position, output, &mut self.events);
+            active.render_block(position, output, &mut self.events, 0);
             return;
         }
         let declick_samples = active.declick_ramp_samples();
@@ -698,7 +699,7 @@ impl RtProcessor {
                     position = loop_start;
                     self.loop_ramp_in_remaining = declick_samples;
                 }
-                if position < loop_end && position + chunk_frames as u64 > loop_end {
+                if position < loop_end && position.saturating_add(chunk_frames as u64) > loop_end {
                     chunk_frames = (loop_end - position) as usize;
                 }
             }
@@ -709,7 +710,7 @@ impl RtProcessor {
                     self.events.peek().is_none() && pool.try_render(active, position, chunk_output)
                 });
                 if !rendered_by_workers {
-                    active.render_block(position, chunk_output, &mut self.events);
+                    active.render_block(position, chunk_output, &mut self.events, offset);
                 } else {
                     active.capture_master_output(chunk_output);
                 }
@@ -719,43 +720,49 @@ impl RtProcessor {
                     let meter_map = &active.meter_map;
 
                     let s_start = position;
-                    let s_end = position + chunk_frames as u64;
+                    let s_end = position.saturating_add(chunk_frames as u64);
 
-                    let b_start = tempo_map.sample_to_beat(
-                        SampleTime::new(s_start as i64).unwrap_or(SampleTime::ZERO),
-                    );
-                    let mut grid_line = meter_map.grid_line_at_or_after(b_start);
+                    // A position outside the Core time domain has no grid. Falling back
+                    // to beat zero would walk every grid line up to the position here.
+                    let first_grid_line = i64::try_from(s_start)
+                        .ok()
+                        .and_then(|sample| SampleTime::new(sample).ok())
+                        .map(|sample| {
+                            meter_map.grid_line_at_or_after(tempo_map.sample_to_beat(sample))
+                        });
 
-                    loop {
-                        let check_sample =
-                            tempo_map.beat_to_sample(grid_line.position()).get() as u64;
-                        if check_sample >= s_end {
-                            break;
-                        }
-                        if check_sample >= s_start {
-                            let trigger_frame = (check_sample - s_start) as usize;
-
-                            let buffer = if grid_line.is_bar() {
-                                Arc::clone(&active.accent_click)
-                            } else {
-                                Arc::clone(&active.normal_click)
-                            };
-
-                            if let Some(slot) =
-                                self.active_clicks.iter_mut().find(|c| c.buffer.is_none())
-                            {
-                                slot.buffer = Some(buffer);
-                                slot.offset = 0;
-                                slot.trigger_frame = trigger_frame;
+                    if let Some(mut grid_line) = first_grid_line {
+                        loop {
+                            let check_sample =
+                                tempo_map.beat_to_sample(grid_line.position()).get() as u64;
+                            if check_sample >= s_end {
+                                break;
                             }
+                            if check_sample >= s_start {
+                                let trigger_frame = (check_sample - s_start) as usize;
+
+                                let buffer = if grid_line.is_bar() {
+                                    Arc::clone(&active.accent_click)
+                                } else {
+                                    Arc::clone(&active.normal_click)
+                                };
+
+                                if let Some(slot) =
+                                    self.active_clicks.iter_mut().find(|c| c.buffer.is_none())
+                                {
+                                    slot.buffer = Some(buffer);
+                                    slot.offset = 0;
+                                    slot.trigger_frame = trigger_frame;
+                                }
+                            }
+                            let Some(next_tick) = grid_line.position().get().checked_add(1) else {
+                                break;
+                            };
+                            let Ok(next_position) = BeatTick::new(next_tick) else {
+                                break;
+                            };
+                            grid_line = meter_map.grid_line_at_or_after(next_position);
                         }
-                        let Some(next_tick) = grid_line.position().get().checked_add(1) else {
-                            break;
-                        };
-                        let Ok(next_position) = BeatTick::new(next_tick) else {
-                            break;
-                        };
-                        grid_line = meter_map.grid_line_at_or_after(next_position);
                     }
 
                     let volume = self.transport.metronome_volume();
@@ -776,6 +783,11 @@ impl RtProcessor {
                                 }
                             }
                         }
+                    }
+                    // The trigger frame is relative to this chunk. A click that keeps
+                    // sounding continues from frame zero of the next chunk or callback.
+                    for slot in &mut self.active_clicks {
+                        slot.trigger_frame = slot.trigger_frame.saturating_sub(chunk_frames);
                     }
                 } else {
                     for slot in &mut self.active_clicks {
@@ -849,7 +861,9 @@ impl RtProcessor {
             self.transition.initialized = true;
         }
 
-        self.transport.advance_to(position);
+        // A seek published while this callback rendered wins over the advance.
+        self.transport
+            .advance_from(callback_start_position, position);
         self.processed_blocks = self.processed_blocks.saturating_add(1);
         self.rt_metrics
             .processed_blocks
