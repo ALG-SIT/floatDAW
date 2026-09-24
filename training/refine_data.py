@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,7 +20,11 @@ class Dataset:
     seeds: list[int]
 
 
-_FREQ_RE = re.compile(r"(?P<freq>[0-9]+(?:\.[0-9]+)?)hz", re.IGNORECASE)
+# The Rust inference path (`float-tools` `extract_model_features`) has no synthetic
+# generator and always sends 0.0 for `generator_frequency_hz`. Training on the
+# generator frequency parsed from synthetic rows made the model lean on a feature
+# that is constant at serving time, shifting every served prediction.
+SERVING_GENERATOR_FREQUENCY_HZ = 0.0
 
 
 def load_jsonl(path: Path) -> Dataset:
@@ -50,15 +53,12 @@ def examples_to_dataset(rows: Iterable[dict[str, Any]]) -> Dataset:
     feature_rows: list[list[float]] = []
     target_rows: list[list[float]] = []
     seeds: list[int] = []
+    group_ids: dict[tuple[str, str], int] = {}
     for index, example in enumerate(rows):
         feature_rows.append(extract_features(example))
         target_rows.append(extract_targets(example))
-        # Use seed from provenance or index
-        provenance = _object(example.get("provenance"))
-        seed = index
-        if provenance.get("source") == "synthetic_a":
-            seed = int(provenance.get("seed", index))
-        seeds.append(seed)
+        key = holdout_group_key(example, index)
+        seeds.append(group_ids.setdefault(key, len(group_ids)))
     features = np.asarray(feature_rows, dtype=np.float32)
     targets = np.asarray(target_rows, dtype=np.float32)
     if features.ndim != 2 or features.shape[1] != len(FEATURE_NAMES):
@@ -72,14 +72,31 @@ def examples_to_dataset(rows: Iterable[dict[str, Any]]) -> Dataset:
     return Dataset(features=features, targets=targets, seeds=seeds)
 
 
+def holdout_group_key(example: dict[str, Any], index: int) -> tuple[str, str]:
+    """Return the independence group used by `grouped_holdout`.
+
+    Real refinement trajectories are chains: every draft refined under one creative
+    intent (or, without one, one AI session) shares the same audio and user. Giving each
+    row its own group let one chain land on both sides of the split and leak into the
+    holdout. Synthetic and real keys live in separate namespaces so a synthetic seed can
+    never merge with an unrelated real row.
+    """
+    provenance = _object(example.get("provenance"))
+    if provenance.get("source") == "synthetic_a" and provenance.get("seed") is not None:
+        return ("synthetic_a", str(provenance["seed"]))
+    for field in ("intent_ref", "session_id", "draft_id"):
+        value = provenance.get(field)
+        if value not in (None, ""):
+            return (f"real:{field}", str(value))
+    return ("row", str(index))
+
+
 def extract_features(example: dict[str, Any]) -> list[float]:
     # Extract audio features (18 dimensions)
-    # SyntheticA has input_signal_info, RealTrajectoryB does not directly have signal_info.
-    # We parse generator_frequency if it's synthetic.
+    # SyntheticA has input_signal_info, RealTrajectoryB does not; both fall back to it
+    # only when the measured analysis lacks a value.
     provenance = _object(example.get("provenance"))
     signal = _object(provenance.get("input_signal_info"))
-    generator_type = str(signal.get("generator_type", ""))
-    frequency = _frequency_from_generator(generator_type)
 
     analysis = _object(example.get("input_features"))
     loudness = _object(analysis.get("loudness"))
@@ -90,13 +107,17 @@ def extract_features(example: dict[str, Any]) -> list[float]:
     integrated_lufs = _finite_or_default(loudness.get("integrated_lufs"), -120.0)
     max_short_term_lufs = _finite_or_default(loudness.get("max_short_term_lufs"), integrated_lufs)
 
+    # Mirror float-tools `extract_model_features`: serving only has the measured
+    # analysis, so the "input" rate/length come from it and there is no generator.
+    sample_rate = _finite_or_default(analysis.get("sample_rate"), signal.get("sample_rate", 0.0))
+    frames = _finite_or_default(analysis.get("frames"), signal.get("length_samples", 0.0))
     audio_feats = [
-        _finite_or_default(signal.get("sample_rate"), 0.0),
-        _finite_or_default(signal.get("length_samples"), 0.0),
-        frequency,
-        _finite_or_default(analysis.get("sample_rate"), signal.get("sample_rate", 0.0)),
+        sample_rate,
+        frames,
+        SERVING_GENERATOR_FREQUENCY_HZ,
+        sample_rate,
         _finite_or_default(analysis.get("channels"), 0.0),
-        _finite_or_default(analysis.get("frames"), signal.get("length_samples", 0.0)),
+        frames,
         integrated_lufs,
         max_short_term_lufs,
         _finite_or_default(loudness.get("true_peak_dbtp"), -120.0),
@@ -194,13 +215,6 @@ def _track_param_variant(value: Any) -> tuple[str, Any]:
         if isinstance(tag, str):
             return _pascal_case(tag), value.get("value")
     return "", value
-
-
-def _frequency_from_generator(generator_type: str) -> float:
-    match = _FREQ_RE.search(generator_type)
-    if match:
-        return float(match.group("freq"))
-    return 0.0
 
 
 def _object(value: Any) -> dict[str, Any]:

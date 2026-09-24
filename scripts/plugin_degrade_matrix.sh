@@ -6,6 +6,7 @@
 # Requires: float-desktop, floatctl, float-audio-lab built (cargo build -p float-desktop -p float-tools --bins).
 set -euo pipefail
 
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BIN_DIR="target/debug"
 WORK=""
 KEEP=0
@@ -17,17 +18,32 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$WORK" ] || WORK="$(mktemp -d -t float-degrade)"
-mkdir -p "$WORK"
+case "$BIN_DIR" in
+  /*) ;;
+  *) BIN_DIR="$ROOT_DIR/$BIN_DIR" ;;
+esac
+# `mktemp -d -t prefix` is BSD-only (GNU requires X's in the template), and a
+# caller-supplied --work directory must never be deleted by cleanup.
+if [ -n "$WORK" ]; then
+  mkdir -p "$WORK"
+  CREATED_WORK=0
+else
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/float-degrade.XXXXXX")"
+  CREATED_WORK=1
+fi
 CTL="$BIN_DIR/floatctl"
 LAB="$BIN_DIR/float-audio-lab"
 export FLOAT_CONFIG_DIR="$WORK/config"
 
 cleanup() {
   pkill -f "float-desktop --headless --project $WORK" >/dev/null 2>&1 || true
-  [ "$KEEP" = 1 ] || rm -rf "$WORK"
+  if [ "$CREATED_WORK" = 1 ] && [ "$KEEP" = 0 ]; then rm -rf "$WORK"; fi
 }
 trap cleanup EXIT
+[ -x "$CTL" ] || { echo "missing $CTL (build float-desktop first)" >&2; exit 1; }
+[ -x "$LAB" ] || { echo "missing $LAB (build float-tools first)" >&2; exit 1; }
+# Quoted wrapper: a work path containing spaces must stay one argument.
+ctl() { "$CTL" --project "$PROJ" "$@"; }
 
 json_num() { # $1=json $2=key → first numeric value
   printf '%s' "$1" | tr -d '\n' | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([-0-9.e]*\).*/\1/p" | head -n1
@@ -47,18 +63,17 @@ for DISABLED in none clap vst3 au all; do
     PROJ="$WORK/p-$DISABLED-$BACKEND.floatproj"
     if [ "$DISABLED" = none ]; then unset FLOAT_DISABLED_PLUGIN_BACKENDS; else export FLOAT_DISABLED_PLUGIN_BACKENDS="$DISABLED"; fi
     "$CTL" launch --project "$PROJ" --new-project --no-audio >/dev/null
-    C="$CTL --project $PROJ"
-    $C import_media_new_track "{\"path\":\"$SRC\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
-    $C wait_revision '{"min_revision":1,"timeout_ms":15000}' >/dev/null
-    TRACK=$($C state | tr -d '\n' | sed -n 's/.*"track_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    ctl import_media_new_track "{\"path\":\"$SRC\",\"start_sample\":0,\"job_id\":\"j\"}" >/dev/null
+    ctl wait_revision '{"min_revision":1,"timeout_ms":15000}' >/dev/null
+    TRACK=$(ctl state | tr -d '\n' | sed -n 's/.*"track_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
     INSTANCE=$( (uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid) | tr 'A-Z' 'a-z')
     # Inserting a foreign effect never fails the batch: availability is a graph-compile concern.
-    $C apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" >/dev/null
-    $C seek 0 >/dev/null; $C play >/dev/null
-    REPORT=$($C capture "$WORK/cap-$DISABLED-$BACKEND.wav" --seconds 0.5)
-    $C stop >/dev/null
-    STATE=$($C state)
-    $C shutdown >/dev/null
+    ctl apply_batch "{\"batch\":{\"label\":\"probe\",\"commands\":[{\"kind\":\"insert_effect\",\"payload\":{\"track\":\"$TRACK\",\"instance\":\"$INSTANCE\",\"plugin_id\":\"$PLUGIN\",\"at\":0}}]}}" >/dev/null
+    ctl seek 0 >/dev/null; ctl play >/dev/null
+    REPORT=$(ctl capture "$WORK/cap-$DISABLED-$BACKEND.wav" --seconds 0.5)
+    ctl stop >/dev/null
+    STATE=$(ctl state)
+    ctl shutdown >/dev/null
     PEAK=$(json_num "$REPORT" peak)
     DROPPED=$(json_num "$REPORT" dropped_samples)
     NONFINITE=$(json_num "$REPORT" non_finite)

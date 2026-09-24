@@ -233,113 +233,138 @@ fn run_stdio_worker(worker_version: &str) -> Result<(), Box<dyn std::error::Erro
                         message: error.to_string(),
                     },
                 )?;
-                continue;
+                // A malformed JSON body is fully consumed, and `read_frame` drains the payload
+                // of a rejected oversized length prefix, so both leave the stream aligned on
+                // the next frame boundary. Any other I/O failure leaves the stream in an
+                // unknown state, so stop instead of parsing payload bytes as length prefixes.
+                if matches!(
+                    error,
+                    float_ml::MlError::Json(_) | float_ml::MlError::Protocol(_)
+                ) {
+                    continue;
+                }
+                break;
             }
         };
 
-        match request {
+        let (id, response, stop) = match request {
             WorkerRequest::Handshake { protocol_version } => {
-                if protocol_version == float_ml::IPC_PROTOCOL_VERSION {
-                    write_frame(
-                        &mut writer,
-                        &WorkerResponse::Handshake {
-                            capabilities: state.capabilities(),
-                        },
-                    )?;
+                let response = if protocol_version == float_ml::IPC_PROTOCOL_VERSION {
+                    WorkerResponse::Handshake {
+                        capabilities: state.capabilities(),
+                    }
                 } else {
-                    write_frame(
-                        &mut writer,
-                        &WorkerResponse::Error {
-                            id: None,
-                            message: format!("unsupported protocol version {protocol_version}"),
-                        },
-                    )?;
-                }
+                    WorkerResponse::Error {
+                        id: None,
+                        message: format!("unsupported protocol version {protocol_version}"),
+                    }
+                };
+                (None, response, false)
             }
-            WorkerRequest::NoOp { id } => {
-                write_frame(&mut writer, &WorkerResponse::NoOpAck { id })?;
-            }
+            WorkerRequest::NoOp { id } => (Some(id), WorkerResponse::NoOpAck { id }, false),
             WorkerRequest::Echo { id, payload } => {
-                write_frame(&mut writer, &WorkerResponse::Echo { id, payload })?;
+                (Some(id), WorkerResponse::Echo { id, payload }, false)
             }
-            WorkerRequest::Shutdown { id } => {
-                write_frame(&mut writer, &WorkerResponse::ShutdownAck { id })?;
-                break;
-            }
+            WorkerRequest::Shutdown { id } => (Some(id), WorkerResponse::ShutdownAck { id }, true),
             WorkerRequest::DebugCrash { .. } => {
                 std::process::exit(86);
             }
             WorkerRequest::DebugSleep { id, millis } => {
                 std::thread::sleep(Duration::from_millis(millis));
-                write_frame(&mut writer, &WorkerResponse::NoOpAck { id })?;
+                (Some(id), WorkerResponse::NoOpAck { id }, false)
             }
-            WorkerRequest::Embed { id, job } => match state.embed(job) {
-                Ok(output) => write_frame(&mut writer, &WorkerResponse::Embedding { id, output })?,
-                Err(message) => write_frame(
-                    &mut writer,
-                    &WorkerResponse::Error {
-                        id: Some(id),
-                        message,
-                    },
-                )?,
-            },
-            WorkerRequest::Denoise { id, job } => match state.denoise(job) {
-                Ok(output) => write_frame(&mut writer, &WorkerResponse::Denoise { id, output })?,
-                Err(message) => write_frame(
-                    &mut writer,
-                    &WorkerResponse::Error {
-                        id: Some(id),
-                        message,
-                    },
-                )?,
-            },
-            WorkerRequest::Separate { id, job } => match state.separate(job) {
-                Ok(output) => write_frame(&mut writer, &WorkerResponse::Separation { id, output })?,
-                Err(message) => write_frame(
-                    &mut writer,
-                    &WorkerResponse::Error {
-                        id: Some(id),
-                        message,
-                    },
-                )?,
-            },
-            WorkerRequest::ParamInference { id, job } => match state.param_inference(job) {
-                Ok(output) => {
-                    write_frame(&mut writer, &WorkerResponse::ParamInference { id, output })?
-                }
-                Err(message) => write_frame(
-                    &mut writer,
-                    &WorkerResponse::Error {
-                        id: Some(id),
-                        message,
-                    },
-                )?,
-            },
-            WorkerRequest::RefineInference { id, job } => match state.refine_inference(job) {
-                Ok(output) => {
-                    write_frame(&mut writer, &WorkerResponse::RefineInference { id, output })?
-                }
-                Err(message) => write_frame(
-                    &mut writer,
-                    &WorkerResponse::Error {
-                        id: Some(id),
-                        message,
-                    },
-                )?,
-            },
-            WorkerRequest::DebugEmbeddingInvocationCount { id } => {
-                write_frame(
-                    &mut writer,
-                    &WorkerResponse::DebugEmbeddingInvocationCount {
-                        id,
-                        count: state.embedding_invocations,
-                    },
-                )?;
-            }
+            WorkerRequest::Embed { id, job } => (
+                Some(id),
+                job_response(id, state.embed(job), |output| WorkerResponse::Embedding {
+                    id,
+                    output,
+                }),
+                false,
+            ),
+            WorkerRequest::Denoise { id, job } => (
+                Some(id),
+                job_response(id, state.denoise(job), |output| WorkerResponse::Denoise {
+                    id,
+                    output,
+                }),
+                false,
+            ),
+            WorkerRequest::Separate { id, job } => (
+                Some(id),
+                job_response(id, state.separate(job), |output| {
+                    WorkerResponse::Separation { id, output }
+                }),
+                false,
+            ),
+            WorkerRequest::ParamInference { id, job } => (
+                Some(id),
+                job_response(id, state.param_inference(job), |output| {
+                    WorkerResponse::ParamInference { id, output }
+                }),
+                false,
+            ),
+            WorkerRequest::RefineInference { id, job } => (
+                Some(id),
+                job_response(id, state.refine_inference(job), |output| {
+                    WorkerResponse::RefineInference { id, output }
+                }),
+                false,
+            ),
+            WorkerRequest::DebugEmbeddingInvocationCount { id } => (
+                Some(id),
+                WorkerResponse::DebugEmbeddingInvocationCount {
+                    id,
+                    count: state.embedding_invocations,
+                },
+                false,
+            ),
+        };
+        write_response(&mut writer, id, &response)?;
+        if stop {
+            break;
         }
     }
 
     Ok(())
+}
+
+fn job_response<T>(
+    id: u64,
+    result: Result<T, String>,
+    wrap: impl FnOnce(T) -> WorkerResponse,
+) -> WorkerResponse {
+    match result {
+        Ok(output) => wrap(output),
+        Err(message) => WorkerResponse::Error {
+            id: Some(id),
+            message,
+        },
+    }
+}
+
+/// Writes one response frame, answering with a request-scoped error when the
+/// response itself cannot be framed.
+///
+/// `write_frame` rejects payloads above the IPC frame limit before writing any
+/// byte, so the stream is still aligned. Propagating that error would exit the
+/// worker, which the supervisor counts as a crash and eventually as permanent
+/// ML degradation, merely because one job (for example separation of a long
+/// WAV file) produced a large result.
+fn write_response<W: io::Write>(
+    writer: &mut W,
+    id: Option<u64>,
+    response: &WorkerResponse,
+) -> Result<(), float_ml::MlError> {
+    match write_frame(writer, response) {
+        Err(float_ml::MlError::Protocol(message)) => write_frame(
+            writer,
+            &WorkerResponse::Error {
+                id,
+                message: format!("response could not be sent: {message}"),
+            },
+        ),
+        other => other,
+    }
 }
 
 fn runtime_capabilities(worker_version: &str) -> Result<WorkerCapabilities, String> {
@@ -477,16 +502,23 @@ fn read_wav(path: &Path) -> Result<AudioBuffer, String> {
             .samples::<f32>()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string()),
-        hound::SampleFormat::Int if spec.bits_per_sample <= 16 => reader
-            .samples::<i16>()
-            .map(|sample| sample.map(|value| f32::from(value) / f32::from(i16::MAX)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string()),
-        hound::SampleFormat::Int => reader
-            .samples::<i32>()
-            .map(|sample| sample.map(|value| value as f32 / i32::MAX as f32))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string()),
+        hound::SampleFormat::Int => {
+            // hound yields integer samples in their native range (for example
+            // -2^23..2^23-1 for 24-bit), so full scale is 2^(bits-1), not the
+            // container type's maximum.
+            if !(1..=32).contains(&spec.bits_per_sample) {
+                return Err(format!(
+                    "unsupported integer WAV bit depth {}",
+                    spec.bits_per_sample
+                ));
+            }
+            let full_scale = (1_u64 << (spec.bits_per_sample - 1)) as f64;
+            reader
+                .samples::<i32>()
+                .map(|sample| sample.map(|value| (f64::from(value) / full_scale) as f32))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())
+        }
     }?;
     validate_audio(AudioBuffer {
         samples,

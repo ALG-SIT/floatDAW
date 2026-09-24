@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use std::fs::File;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 use float_datafactory::dataset::{load_journal_training_examples, write_training_jsonl};
@@ -72,6 +72,14 @@ fn generate_synthesis_pairs(
     output: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let output = output.ok_or("missing required output path; pass -o/--output")?;
+    // Reject a seed range that would wrap before generating anything: `seed + i`
+    // overflowed (a panic in debug builds, silently repeated seeds in release).
+    if count > 0 {
+        u64::try_from(count - 1)
+            .ok()
+            .and_then(|last| seed.checked_add(last))
+            .ok_or("seed + count exceeds the u64 seed range")?;
+    }
     println!(
         "Generating {} synthesis pairs starting with seed {}...",
         count, seed
@@ -79,7 +87,7 @@ fn generate_synthesis_pairs(
 
     let mut pairs = Vec::with_capacity(count);
     for i in 0..count {
-        let current_seed = seed + i as u64;
+        let current_seed = seed + i as u64; // bounded by the range check above
         let pair = generate_pair(current_seed)?;
         pairs.push(pair);
     }
@@ -94,6 +102,9 @@ fn generate_synthesis_pairs(
     let file = File::create(&output)?;
     let mut writer = BufWriter::new(file);
     write_jsonl(&mut writer, &pairs)?;
+    // Dropping a BufWriter swallows the final flush error (e.g. a full disk),
+    // which would report success for a truncated JSONL file.
+    writer.flush()?;
 
     println!("Successfully generated and saved {} pairs.", count);
     Ok(())
@@ -135,10 +146,27 @@ fn export_training(
     let file = File::create(&output)?;
     let mut writer = BufWriter::new(file);
     write_training_jsonl(&mut writer, &examples)?;
+    writer.flush()?;
     println!(
         "Successfully exported {} unified training examples to {:?}.",
         examples.len(),
         output
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_synthesis_pairs;
+
+    #[test]
+    fn seed_range_overflow_is_an_error_not_a_panic() {
+        let output = std::env::temp_dir().join(format!(
+            "float-data-factory-overflow-{}.jsonl",
+            std::process::id()
+        ));
+        let result = generate_synthesis_pairs(2, u64::MAX, Some(output.clone()));
+        let _ = std::fs::remove_file(&output);
+        assert!(result.is_err());
+    }
 }

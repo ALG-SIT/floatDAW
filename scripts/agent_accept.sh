@@ -51,7 +51,12 @@ cleanup() {
     rm -rf "$WORK_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+# Trapping INT/TERM with cleanup alone would resume the script after the handler
+# (with the work directory already deleted) and exit 0; exit instead so the EXIT
+# trap runs cleanup exactly once and the signal status is preserved.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [[ -x "$FLOATCTL" ]] || fail "missing $FLOATCTL (build float-desktop first)"
 [[ -x "$AUDIO_LAB" ]] || fail "missing $AUDIO_LAB (build float-tools first)"

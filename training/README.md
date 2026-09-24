@@ -7,8 +7,8 @@ This directory contains the task 0036 Python training harness. It reads datafact
 macOS / Linux:
 
 ```bash
-python3 -m venv /tmp/float-training-venv
-/tmp/float-training-venv/bin/pip install -r training/requirements.txt
+python3 -m venv training_venv
+training_venv/bin/pip install -r training/requirements.txt
 ```
 
 Windows (PowerShell, from the repository root):
@@ -68,6 +68,8 @@ Input:
   16. `crest_factor_db`
   17. `silence_region_count`
   18. `clipping_region_count`
+
+Features 1–6 are filled exactly as the Rust serving path (`float-tools` `extract_model_features`) fills them: 1/4 are the measured analysis sample rate, 2/6 the measured frame count, and 3 (`generator_frequency_hz`) is always `0.0` because a real project has no synthetic generator. Training reads the same values (falling back to `input_signal_info` only when the analysis lacks them); a model that learned from the parsed generator frequency would be shifted on every served request. `training/test_serving_contract.py` guards this.
 
 Output:
 

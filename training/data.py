@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,7 +20,11 @@ class Dataset:
     seeds: list[int]
 
 
-_FREQ_RE = re.compile(r"(?P<freq>[0-9]+(?:\.[0-9]+)?)hz", re.IGNORECASE)
+# The Rust inference path (`float-tools` `extract_model_features`) has no synthetic
+# generator and always sends 0.0 for `generator_frequency_hz`. Training on the
+# generator frequency parsed from synthetic rows made the model lean on a feature
+# that is constant at serving time, shifting every served prediction.
+SERVING_GENERATOR_FREQUENCY_HZ = 0.0
 
 
 def load_jsonl(path: Path) -> Dataset:
@@ -75,19 +78,20 @@ def extract_features(pair: dict[str, Any]) -> list[float]:
     bands = _object(spectrum.get("bands"))
     diagnostics = _object(analysis.get("diagnostics"))
 
-    generator_type = str(signal.get("generator_type", ""))
-    frequency = _frequency_from_generator(generator_type)
-
     integrated_lufs = _finite_or_default(loudness.get("integrated_lufs"), -120.0)
     max_short_term_lufs = _finite_or_default(loudness.get("max_short_term_lufs"), integrated_lufs)
 
+    # Mirror float-tools `extract_model_features`: serving only has the measured
+    # analysis, so the "input" rate/length come from it and there is no generator.
+    sample_rate = _finite_or_default(analysis.get("sample_rate"), signal.get("sample_rate", 0.0))
+    frames = _finite_or_default(analysis.get("frames"), signal.get("length_samples", 0.0))
     return [
-        _finite_or_default(signal.get("sample_rate"), 0.0),
-        _finite_or_default(signal.get("length_samples"), 0.0),
-        frequency,
-        _finite_or_default(analysis.get("sample_rate"), signal.get("sample_rate", 0.0)),
+        sample_rate,
+        frames,
+        SERVING_GENERATOR_FREQUENCY_HZ,
+        sample_rate,
         _finite_or_default(analysis.get("channels"), 0.0),
-        _finite_or_default(analysis.get("frames"), signal.get("length_samples", 0.0)),
+        frames,
         integrated_lufs,
         max_short_term_lufs,
         _finite_or_default(loudness.get("true_peak_dbtp"), -120.0),
@@ -147,13 +151,6 @@ def _track_param_variant(value: Any) -> tuple[str, Any]:
         if isinstance(tag, str):
             return _pascal_case(tag), value.get("value")
     return "", value
-
-
-def _frequency_from_generator(generator_type: str) -> float:
-    match = _FREQ_RE.search(generator_type)
-    if match:
-        return float(match.group("freq"))
-    return 0.0
 
 
 def _object(value: Any) -> dict[str, Any]:

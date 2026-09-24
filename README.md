@@ -111,9 +111,9 @@ npm run e2e:build
 npm run e2e
 
 # Python訓練パイプライン
-python3 -m venv /tmp/float-training-venv
-/tmp/float-training-venv/bin/pip install -r training/requirements.txt
-/tmp/float-training-venv/bin/python -m pytest training
+python3 -m venv training_venv
+training_venv/bin/pip install -r training/requirements.txt
+training_venv/bin/python -m pytest training
 ```
 
 変更範囲ごとの必須チェックとE2Eの注意点は[AGENTS.md](AGENTS.md)を参照してください。

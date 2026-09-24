@@ -383,3 +383,136 @@ fn refine_inference_job_round_trips_over_ipc() {
         assert!(val.is_finite());
     }
 }
+
+fn write_int_wav(name: &str, bits_per_sample: u16, samples: &[i32]) -> PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("float-ml-worker-{name}-{}.wav", std::process::id()));
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for sample in samples {
+        if bits_per_sample == 8 {
+            writer.write_sample(*sample as i8).unwrap();
+        } else {
+            writer.write_sample(*sample).unwrap();
+        }
+    }
+    writer.finalize().unwrap();
+    path
+}
+
+#[test]
+fn integer_wav_input_is_normalized_by_its_own_bit_depth() {
+    // Full-scale positive, half-scale negative and zero for each supported depth.
+    let cases: [(u16, [i32; 3]); 3] = [
+        (8, [127, -64, 0]),
+        (16, [32_767, -16_384, 0]),
+        (24, [8_388_607, -4_194_304, 0]),
+    ];
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    for (bits, raw) in cases {
+        let path = write_int_wav(&format!("int{bits}"), bits, &raw);
+        let output = supervisor
+            .separate(SeparationJob {
+                input: AudioInput::WavPath { path: path.clone() },
+                method: SeparationMethod::MidSideTwoStem,
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(path);
+        // Mono input passes through unchanged as the "vocal" stem.
+        let samples = &output.stems[0].audio.samples;
+        assert_eq!(samples.len(), 3, "{bits}-bit");
+        assert!(
+            samples[0] > 0.99 && samples[0] <= 1.0,
+            "{bits}-bit: {samples:?}"
+        );
+        assert!((samples[1] + 0.5).abs() < 1.0e-6, "{bits}-bit: {samples:?}");
+        assert_eq!(samples[2], 0.0, "{bits}-bit");
+    }
+}
+
+#[test]
+fn oversized_job_response_is_a_request_error_not_a_worker_crash() {
+    // A WAV path is not bounded by the 1 MiB request frame, but two full-length
+    // stems of 200k stereo frames serialize far beyond the response frame limit.
+    let samples = vec![0.123_456_79_f32; 400_000];
+    let path = std::env::temp_dir().join(format!(
+        "float-ml-worker-oversized-{}.wav",
+        std::process::id()
+    ));
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for sample in &samples {
+        writer.write_sample(*sample).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    assert_eq!(supervisor.echo("before").unwrap(), "before");
+    let result = supervisor.separate(SeparationJob {
+        input: AudioInput::WavPath { path: path.clone() },
+        method: SeparationMethod::MidSideTwoStem,
+    });
+    let _ = std::fs::remove_file(path);
+    match result {
+        Err(MlError::Protocol(message)) => {
+            assert!(message.contains("response could not be sent"), "{message}")
+        }
+        other => panic!("expected a request-scoped error, got {other:?}"),
+    }
+    assert_eq!(supervisor.health(), WorkerHealth::Available);
+    assert_eq!(supervisor.echo("after").unwrap(), "after");
+}
+
+#[test]
+fn oversized_request_frame_is_skipped_and_the_next_request_is_served() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(worker_binary())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        // A complete frame above the 1 MiB limit whose payload would parse as garbage
+        // length prefixes if the worker did not drain it...
+        let oversized = 2_u32 * 1024 * 1024;
+        stdin.write_all(&oversized.to_be_bytes()).unwrap();
+        stdin.write_all(&vec![b'{'; oversized as usize]).unwrap();
+        // ...followed by a legitimate request that must still be answered.
+        float_ml::write_frame(&mut stdin, &float_ml::WorkerRequest::NoOp { id: 7 }).unwrap();
+        // Dropping stdin closes the pipe.
+    }
+    let mut stdout = child.stdout.take().unwrap();
+    let mut responses = Vec::new();
+    while let Ok(response) = float_ml::read_frame::<float_ml::WorkerResponse, _>(&mut stdout) {
+        responses.push(response);
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    assert!(
+        matches!(
+            responses[0],
+            float_ml::WorkerResponse::Error { id: None, .. }
+        ),
+        "{:?}",
+        responses[0]
+    );
+    assert!(
+        matches!(responses[1], float_ml::WorkerResponse::NoOpAck { id: 7 }),
+        "{:?}",
+        responses[1]
+    );
+}
