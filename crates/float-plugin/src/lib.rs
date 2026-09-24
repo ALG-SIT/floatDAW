@@ -1700,6 +1700,29 @@ pub fn resolve_vst3_target_in(id: &str, cache_dir: &Path) -> Option<Vst3Target> 
     })
 }
 
+/// Resolves a VST3 identifier for instantiation, refusing blacklisted bundles.
+fn resolve_hostable_vst3_target_in(id: &str, cache_dir: &Path) -> Result<Vst3Target, PluginError> {
+    let blacklist = load_blacklist(cache_dir);
+    let blacklisted = |value: &str| blacklist.paths.iter().any(|path| path == value);
+    if blacklisted(id) {
+        return Err(PluginError::InstantiateFailed {
+            reason: format!("Plugin is blacklisted because it previously crashed: {id}"),
+        });
+    }
+    let target = resolve_vst3_target_in(id, cache_dir)
+        .ok_or_else(|| PluginError::NotFound(id.to_owned()))?;
+    // Scans blacklist the bundle path, but projects store class ids and stems.
+    if blacklisted(&target.bundle.to_string_lossy()) {
+        return Err(PluginError::InstantiateFailed {
+            reason: format!(
+                "Plugin bundle is blacklisted because it previously crashed: {}",
+                target.bundle.display()
+            ),
+        });
+    }
+    Ok(target)
+}
+
 impl Vst3Backend {
     /// Scans candidate bundles against an explicit scan-cache directory.
     ///
@@ -1855,17 +1878,7 @@ impl PluginBackend for Vst3Backend {
             }));
         }
 
-        let blacklist = load_blacklist(&cache_dir());
-        if blacklist.paths.contains(&id.id) {
-            return Err(PluginError::InstantiateFailed {
-                reason: format!(
-                    "Plugin is blacklisted because it previously crashed: {}",
-                    id.id
-                ),
-            });
-        }
-        let target =
-            resolve_vst3_target(&id.id).ok_or_else(|| PluginError::NotFound(id.id.clone()))?;
+        let target = resolve_hostable_vst3_target_in(&id.id, &cache_dir())?;
 
         let chain = float_plugin_sandbox::SandboxGainChain::new_vst3(
             &target.bundle,
@@ -2525,6 +2538,58 @@ mod tests {
         let target = resolve_vst3_target_in(&bundle.to_string_lossy(), cache.path()).unwrap();
         assert_eq!(target.bundle, bundle);
         assert_eq!(target.class_id, None);
+    }
+
+    /// The blacklist records bundle paths, while projects persist class ids or
+    /// bundle stems. A crashed bundle must stay refused under every identifier
+    /// that resolves to it, not only under its raw path.
+    #[test]
+    fn blacklisted_bundle_is_refused_under_its_class_id_and_stem() {
+        let cache = tempfile::tempdir().unwrap();
+        let bundle = cache.path().join("Crashy.vst3");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let class_id = "0123456789ABCDEF0123456789ABCDEF";
+        let mut descriptor = PluginDescriptor::effect(
+            PluginId {
+                backend: BackendKind::Vst3,
+                id: class_id.to_owned(),
+            },
+            "Crashy",
+        );
+        descriptor.bundle_path = Some(bundle.clone());
+        let mut scan_cache = ScanCache::default();
+        scan_cache.entries.insert(
+            bundle.to_string_lossy().into_owned(),
+            ScanCacheEntry {
+                mtime: 0,
+                hash: String::new(),
+                verified: true,
+                descriptors: vec![descriptor],
+            },
+        );
+        save_cache(cache.path(), &scan_cache);
+        assert_eq!(
+            resolve_hostable_vst3_target_in(class_id, cache.path())
+                .unwrap()
+                .bundle,
+            bundle
+        );
+
+        save_blacklist(
+            cache.path(),
+            &Blacklist {
+                paths: vec![bundle.to_string_lossy().into_owned()],
+            },
+        );
+        for id in [class_id.to_owned(), bundle.to_string_lossy().into_owned()] {
+            assert!(
+                matches!(
+                    resolve_hostable_vst3_target_in(&id, cache.path()),
+                    Err(PluginError::InstantiateFailed { .. })
+                ),
+                "{id} bypassed the crash blacklist"
+            );
+        }
     }
 
     #[test]

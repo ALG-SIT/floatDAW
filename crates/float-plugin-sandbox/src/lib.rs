@@ -102,6 +102,14 @@ pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
 pub const SANDBOX_HEARTBEAT_DEADLINE: Duration = Duration::from_millis(500);
 /// Maximum time allowed for a foreign plug-in child to report its ready message.
 pub const SANDBOX_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Prefix that marks a child stdout line as a control-protocol response.
+///
+/// Foreign plug-in code runs inside the child and shares its stdout, so an
+/// untagged line may be plug-in chatter. The supervisor skips every line that
+/// lacks this prefix instead of consuming it as the answer to a request.
+pub const CONTROL_RESPONSE_PREFIX: &str = "\u{1e}float-ctl ";
+/// Grace period a child gets to exit after a supervisor `quit` before it is killed.
+pub const SANDBOX_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 const HEALTH_AVAILABLE: u32 = 1;
 const HEALTH_BYPASSED_UNHEALTHY: u32 = 2;
@@ -230,15 +238,22 @@ impl SandboxSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
+        let stdin = child.stdin.take();
+        let Some(stdout) = child.stdout.take() else {
+            reap_child(&mut child);
+            return Err(SandboxError::Unhealthy);
+        };
+        // A silent or chatty child must neither block the supervisor forever
+        // nor survive a failed startup: the read is bounded in time and size,
+        // and every rejection kills and reaps the process.
+        let (mut child, stdin, _reader, line) =
+            read_ready_with_timeout(child, stdin, stdout, SANDBOX_STARTUP_TIMEOUT)?;
         if line.trim() != "ready" {
+            reap_child(&mut child);
             return Err(SandboxError::Unhealthy);
         }
         Ok(Self {
-            stdin: child.stdin.take(),
+            stdin,
             child,
             last_heartbeat: Instant::now(),
             heartbeat_timeout,
@@ -260,14 +275,28 @@ impl SandboxSupervisor {
         self.health
     }
 
-    /// Sends a shutdown request and waits for child teardown.
+    /// Sends a shutdown request and waits a bounded time for child teardown.
+    ///
+    /// A child that ignores the request, or whose stdin is already closed, is
+    /// killed after [`SANDBOX_SHUTDOWN_GRACE`] so teardown can never hang.
     pub fn shutdown(mut self) -> Result<(), SandboxError> {
         self.intentional_shutdown = true;
         self.health = PluginHealth::IntentionallyClosed;
-        if let Some(stdin) = &mut self.stdin {
-            stdin.write_all(b"quit\n")?;
+        if let Some(mut stdin) = self.stdin.take() {
+            // A dead child closes the pipe; the bounded wait below still reaps it.
+            let _ = stdin.write_all(b"quit\n").and_then(|()| stdin.flush());
         }
-        let _status = self.child.wait()?;
+        let deadline = Instant::now() + SANDBOX_SHUTDOWN_GRACE;
+        loop {
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reap_child(&mut self.child);
         Ok(())
     }
 }
@@ -743,16 +772,23 @@ fn read_ready_with_timeout(
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
-        let result = read_limited_line(&mut reader, MAX_READY_LINE_BYTES)
-            .and_then(|line| {
-                line.ok_or_else(|| {
-                    io::Error::new(
+        // Plug-in code may print while it loads; only a `ready` line counts.
+        // A child that never sends one is killed at the deadline, which closes
+        // the pipe and ends this loop.
+        let result = loop {
+            match read_limited_line(&mut reader, MAX_READY_LINE_BYTES) {
+                Ok(Some(line)) if line.trim_start().starts_with("ready") => break Ok(line),
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    break Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "sandbox ready message missing",
-                    )
-                })
-            })
-            .map(|line| (reader, line));
+                    ));
+                }
+                Err(error) => break Err(error),
+            }
+        }
+        .map(|line| (reader, line));
         let _ = sender.send(result);
     });
     let Ok(Ok((reader, line))) = receiver.recv_timeout(timeout) else {
@@ -768,6 +804,24 @@ fn read_ready_with_timeout(
         return Err(SandboxError::Unhealthy);
     }
     Ok((child, stdin, reader, line))
+}
+
+/// Kills and reaps a child that is being rejected, so no zombie or orphan remains.
+fn reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Parses the ready line, killing the child when it is malformed.
+///
+/// The caller would otherwise drop the `Child` handle on error, and dropping a
+/// `Child` neither kills nor reaps it: a tenant that printed anything but a
+/// valid ready line kept running with no owner.
+fn parse_ready_or_reap(child: &mut Child, line: &str) -> Result<ReadyMessage, SandboxError> {
+    parse_ready_json(line).ok_or_else(|| {
+        reap_child(child);
+        SandboxError::Unhealthy
+    })
 }
 
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
@@ -807,14 +861,32 @@ fn control_broker(
         if stdin.write_all(command.as_bytes()).is_err() || stdin.flush().is_err() {
             break;
         }
-        let response = match read_bounded_line(&mut stdout) {
-            Ok(Some(response)) if !response.is_empty() => response,
-            Ok(Some(_)) | Ok(None) | Err(_) => break,
+        // Skip plug-in chatter until the tagged response. A child that only
+        // chatters is killed by the requester's timeout, which ends the read.
+        let response = loop {
+            match read_bounded_line(&mut stdout) {
+                Ok(Some(line)) => {
+                    if let Some(response) = line.strip_prefix(CONTROL_RESPONSE_PREFIX) {
+                        break Some(response.trim().to_owned());
+                    }
+                }
+                Ok(None) | Err(_) => break None,
+            }
         };
-        if responses.send(response.trim().to_owned()).is_err() {
+        let Some(response) = response else {
+            break;
+        };
+        if responses.send(response).is_err() {
             break;
         }
     }
+}
+
+/// Writes one tagged control response line from a child process.
+fn write_control_response(response: &str) -> io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{CONTROL_RESPONSE_PREFIX}{response}")?;
+    stdout.flush()
 }
 
 impl SandboxGainChain {
@@ -938,9 +1010,9 @@ impl SandboxGainChain {
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let (child, stdin, reader, line) =
+        let (mut child, stdin, reader, line) =
             read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
-        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
+        let ready = parse_ready_or_reap(&mut child, &line)?;
         Ok(Self::from_transport(
             transport,
             ready,
@@ -1032,27 +1104,17 @@ impl SandboxGainChain {
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let (child, stdin, _reader, line) =
+        let (mut child, stdin, reader, line) =
             read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
-        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
-        let is_clamped = ready.latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
-        transport.child_delay_samples().store(
-            ready.latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
-            Ordering::Release,
-        );
-        transport
-            .latency_clamped()
-            .store(if is_clamped { 1 } else { 0 }, Ordering::Release);
-        transport
-            .raw_latency_samples()
-            .store(ready.latency, Ordering::Release);
+        let ready = parse_ready_or_reap(&mut child, &line)?;
+        publish_child_latency(&transport, ready.latency);
         Ok(Self::from_transport(
             transport,
             ready,
             options.max_block_frames,
             Some(child),
             stdin,
-            Some(_reader),
+            Some(reader),
         ))
     }
 
@@ -1091,9 +1153,12 @@ impl SandboxGainChain {
             .spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
-        let (child, stdin, reader, line) =
+        let (mut child, stdin, reader, line) =
             read_ready_with_timeout(child, stdin, stdout, options.startup_timeout)?;
-        let ready = parse_ready_json(&line).ok_or(SandboxError::Unhealthy)?;
+        let ready = parse_ready_or_reap(&mut child, &line)?;
+        // PDC reads the shared delay word, not the ready message. The AU child
+        // never writes it, so without this an AU's latency was never compensated.
+        publish_child_latency(&transport, ready.latency);
         Ok(Self::from_transport(
             transport,
             ready,
@@ -1510,8 +1575,13 @@ impl SandboxGainChain {
     /// Returns the dynamic latency reported by the child plug-in.
     pub fn dynamic_latency_samples(&self) -> u32 {
         if self.cross_process {
-            self.transport.child_delay_samples().load(Ordering::Acquire)
-                + SANDBOX_TRANSPORT_LATENCY_BLOCKS * self.block_frames as u32
+            // The child can write any value into the shared word; clamp it to
+            // what the transport can compensate and never overflow on it.
+            self.transport
+                .child_delay_samples()
+                .load(Ordering::Acquire)
+                .min(MAX_SANDBOX_LATENCY_SAMPLES as u32)
+                .saturating_add(SANDBOX_TRANSPORT_LATENCY_BLOCKS * self.block_frames as u32)
         } else {
             self.latency_samples
         }
@@ -2528,7 +2598,13 @@ impl ParentWatch {
 /// Runs the deterministic audio child loop.
 pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
-    println!("ready");
+    let latency = transport
+        .child_delay_samples()
+        .load(Ordering::Acquire)
+        .min(MAX_SANDBOX_LATENCY_SAMPLES as u32);
+    // Report the delay actually applied so the supervisor's static latency
+    // matches both the dynamic value and the audible output.
+    println!("ready latency {latency}");
     std::io::stdout().flush()?;
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -2544,12 +2620,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
-    let mut delay = FixedDelay::new(
-        transport
-            .child_delay_samples()
-            .load(Ordering::Acquire)
-            .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
-    );
+    let mut delay = FixedDelay::new(latency);
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -2590,8 +2661,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
                 },
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            write_control_response(&response)?;
         }
         if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
             transport
@@ -2735,8 +2805,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
                 },
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            write_control_response(&response)?;
             if action == "quit" {
                 return Ok(());
             }
@@ -3113,7 +3182,7 @@ fn resume_vst3_worker(transport: &SandboxTransport) {
 
 const VST3_RESTART_LATENCY_CHANGED: u32 = 1 << 3;
 
-fn publish_vst3_latency(transport: &SandboxTransport, raw_latency: u32) {
+fn publish_child_latency(transport: &SandboxTransport, raw_latency: u32) {
     let is_clamped = raw_latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
     transport.child_delay_samples().store(
         raw_latency.min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
@@ -3154,7 +3223,7 @@ fn service_vst3_restart_on_main(
         .restart_component()
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))
         .map(|_| {
-            publish_vst3_latency(transport, editor_host.latency_samples());
+            publish_child_latency(transport, editor_host.latency_samples());
         });
     resume_vst3_worker(transport);
     result
@@ -3430,8 +3499,7 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            write_control_response(&response)?;
             if action == "quit" {
                 break;
             }
@@ -3898,8 +3966,7 @@ pub fn run_au_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            write_control_response(&response)?;
             if action == "quit" {
                 break;
             }
@@ -5001,7 +5068,7 @@ mod editor_event_tests {
     #[test]
     fn native_latency_publication_clamps_pdc_but_keeps_raw_value() {
         let transport = SandboxTransport::anonymous(0).unwrap();
-        publish_vst3_latency(&transport, MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17);
+        publish_child_latency(&transport, MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17);
         assert_eq!(
             transport.child_delay_samples().load(Ordering::Acquire),
             MAX_SANDBOX_LATENCY_SAMPLES as u32
@@ -5011,7 +5078,7 @@ mod editor_event_tests {
             MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17
         );
         assert_eq!(transport.latency_clamped().load(Ordering::Acquire), 1);
-        publish_vst3_latency(&transport, 31);
+        publish_child_latency(&transport, 31);
         assert_eq!(transport.child_delay_samples().load(Ordering::Acquire), 31);
         assert_eq!(transport.raw_latency_samples().load(Ordering::Acquire), 31);
         assert_eq!(transport.latency_clamped().load(Ordering::Acquire), 0);
@@ -5092,5 +5159,45 @@ mod bounded_control_tests {
         let mut source = io::Cursor::new(vec![b'x'; MAX_READY_LINE_BYTES + 100]);
         assert!(read_limited_line(&mut source, MAX_READY_LINE_BYTES).is_err());
         assert_eq!(source.position(), (MAX_READY_LINE_BYTES + 1) as u64);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod untrusted_child_tests {
+    use super::*;
+
+    fn ready(latency: u32) -> ReadyMessage {
+        ReadyMessage {
+            latency,
+            parameters: Vec::new(),
+            bus_inputs: default_bus_descriptors(SandboxBusDirection::Input, true),
+            bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
+            accepts_midi: false,
+            is_instrument: false,
+        }
+    }
+
+    /// The child shares the mapping and can write any value into the delay
+    /// word. The supervisor must neither overflow on it nor report more than
+    /// the transport can compensate.
+    #[test]
+    fn hostile_child_delay_word_is_clamped_without_overflow() {
+        let child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let chain = SandboxGainChain::from_transport(
+            SandboxTransport::anonymous(0).unwrap(),
+            ready(0),
+            DEFAULT_SANDBOX_BLOCK_FRAMES,
+            Some(child),
+            None,
+            None,
+        );
+        chain
+            .transport
+            .child_delay_samples()
+            .store(u32::MAX, Ordering::Release);
+        assert_eq!(
+            chain.dynamic_latency_samples(),
+            (MAX_SANDBOX_LATENCY_SAMPLES + DEFAULT_SANDBOX_BLOCK_FRAMES) as u32
+        );
     }
 }

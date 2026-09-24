@@ -689,9 +689,11 @@ fn an_orphaned_child_exits_on_its_own() {
     // Proof that it really ran: a child that cannot open the transport exits
     // before printing anything, and the test would pass without proving a thing.
     let ready = std::path::PathBuf::from(format!("{}.ready", transport.display()));
-    assert_eq!(
-        std::fs::read_to_string(&ready).unwrap_or_default().trim(),
-        "ready",
+    assert!(
+        std::fs::read_to_string(&ready)
+            .unwrap_or_default()
+            .trim()
+            .starts_with("ready"),
         "the orphan never reached its block loop"
     );
 
@@ -942,4 +944,219 @@ fn gain_tenant_main_bus_and_atomic_buffers_carry_audio() {
         })
         .collect::<Vec<_>>();
     assert_eq!(collected, expected);
+}
+
+/// Writes an executable shell script standing in for a misbehaving child.
+#[cfg(unix)]
+fn fake_child(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "float-sandbox-fake-{}-{}-{}",
+        std::process::id(),
+        name,
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("pid");
+    let script = dir.join("child.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho $$ > '{}'\n{body}\n", pid_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (script, pid_file)
+}
+
+/// True while `pid` names a process that has not been reaped.
+#[cfg(unix)]
+fn process_exists(pid: &str) -> bool {
+    std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn wait_for_pid(pid_file: &Path) -> String {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(pid_file)
+            && !pid.trim().is_empty()
+        {
+            return pid.trim().to_owned();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "fake child never started"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A child whose ready line is malformed must be killed and reaped, not
+/// leaked: the caller only gets an error and has no handle left to stop it.
+#[cfg(unix)]
+#[test]
+fn malformed_ready_line_kills_and_reaps_every_tenant_kind() {
+    type Spawn = fn(&Path) -> Result<SandboxGainChain, float_plugin_sandbox::SandboxError>;
+    let spawns: [(&str, Spawn); 3] = [
+        ("gain", |path| SandboxGainChain::spawn(path, 0)),
+        ("vst3", |path| {
+            SandboxGainChain::spawn_vst3(path, "/nonexistent.vst3", None)
+        }),
+        ("au", |path| {
+            SandboxGainChain::spawn_au(path, "aufx:dely:appl")
+        }),
+    ];
+    for (name, spawn) in spawns {
+        let (script, pid_file) = fake_child(name, "echo 'plugin chatter'\nexec sleep 30");
+        assert!(spawn(&script).is_err(), "{name}");
+        let pid = wait_for_pid(&pid_file);
+        let leaked = process_exists(&pid);
+        if leaked {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(&pid)
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+        assert!(!leaked, "{name}: a rejected child process was leaked");
+    }
+}
+
+/// PDC reads `dynamic_latency_samples`; an AU child's reported latency has to
+/// reach it, clamped exactly like a VST3 child's.
+#[cfg(unix)]
+#[test]
+fn au_ready_latency_reaches_dynamic_pdc_and_clamp_state() {
+    for (reported, expected, clamped) in [(300_u32, 300_u32, false), (5_000, 4_096, true)] {
+        let (script, _pid) = fake_child(
+            "au-latency",
+            &format!("echo 'ready latency {reported}'\nexec sleep 30"),
+        );
+        let chain = SandboxGainChain::spawn_au(&script, "aufx:dely:appl").unwrap();
+        let transport = chain.block_frames() as u32;
+        assert_eq!(chain.latency_samples(), expected + transport);
+        assert_eq!(chain.dynamic_latency_samples(), expected + transport);
+        assert_eq!(chain.raw_latency_samples(), reported);
+        assert_eq!(chain.is_latency_clamped(), clamped);
+        drop(chain);
+        let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    }
+}
+
+/// The gain tenant delays by the configured latency, so the static and the
+/// dynamic PDC values must both include it.
+#[test]
+fn gain_tenant_reports_its_configured_delay_to_pdc() {
+    let chain = SandboxGainChain::spawn(host_binary(), 64).unwrap();
+    let transport = chain.block_frames() as u32;
+    assert_eq!(chain.dynamic_latency_samples(), 64 + transport);
+    assert_eq!(chain.latency_samples(), 64 + transport);
+
+    // The audible delay matches: an impulse comes back 64 samples plus one
+    // transport block later.
+    let frames = chain.block_frames();
+    let mut impulse_at = None;
+    for block in 0..4 {
+        assert!(chain.begin_block(frames));
+        if block == 0 {
+            assert!(chain.set_input_frame(0, 1.0, 1.0));
+        }
+        let _ = chain.process_block_offline(frames);
+        for frame in 0..frames {
+            if impulse_at.is_none() && chain.output_frame(frame).unwrap().0 != 0.0 {
+                impulse_at = Some(block * frames + frame);
+            }
+        }
+    }
+    assert_eq!(impulse_at, Some(64 + frames));
+}
+
+/// Supervisor startup must be bounded and must not leak a silent child.
+#[cfg(unix)]
+#[test]
+fn supervisor_spawn_times_out_on_a_silent_child() {
+    let (script, pid_file) = fake_child("supervisor-silent", "exec sleep 30");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawn_script = script.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(
+            SandboxSupervisor::spawn(&spawn_script, "silent", Duration::from_secs(5)).is_err(),
+        );
+    });
+    let result = receiver.recv_timeout(Duration::from_secs(10));
+    let pid = wait_for_pid(&pid_file);
+    let leaked = process_exists(&pid);
+    if leaked {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg("-KILL")
+            .arg(&pid)
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    assert_eq!(
+        result,
+        Ok(true),
+        "supervisor spawn blocked on a silent child"
+    );
+    assert!(!leaked, "silent child was leaked");
+}
+
+/// A child that ignores `quit` must not hang supervisor shutdown forever.
+#[cfg(unix)]
+#[test]
+fn supervisor_shutdown_is_bounded_when_child_ignores_quit() {
+    let (script, pid_file) = fake_child("supervisor-deaf", "echo ready\nexec sleep 30");
+    let supervisor = SandboxSupervisor::spawn(&script, "deaf", Duration::from_secs(5)).unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(supervisor.shutdown().is_ok());
+    });
+    let result = receiver.recv_timeout(Duration::from_secs(10));
+    let pid = wait_for_pid(&pid_file);
+    let leaked = process_exists(&pid);
+    if leaked {
+        let _ = std::process::Command::new("/bin/kill")
+            .arg("-KILL")
+            .arg(&pid)
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
+    assert!(result.is_ok(), "supervisor shutdown hung on a deaf child");
+    assert!(!leaked, "deaf child survived shutdown");
+}
+
+/// Foreign plug-in code shares the child's stdout. Lines it prints before the
+/// ready message or between control responses must not be taken as protocol,
+/// or one stray `printf` desynchronizes every later request.
+#[cfg(unix)]
+#[test]
+fn plugin_stdout_chatter_does_not_desynchronize_the_control_protocol() {
+    let tag = float_plugin_sandbox::CONTROL_RESPONSE_PREFIX;
+    let (script, _pid) = fake_child(
+        "chatter",
+        &format!(
+            "echo 'loading plugin...'\n\
+             echo 'ready latency 0'\n\
+             while IFS= read -r line; do\n\
+               echo 'plugin says hello'\n\
+               case \"$line\" in\n\
+                 'param 7') printf '{tag}ok 0.25\\n' ;;\n\
+                 *) printf '{tag}error unsupported_command\\n' ;;\n\
+               esac\n\
+             done"
+        ),
+    );
+    let chain = SandboxGainChain::spawn_au(&script, "aufx:dely:appl").unwrap();
+    for _ in 0..3 {
+        assert_eq!(chain.read_parameter(7).unwrap(), 0.25);
+    }
+    assert!(chain.read_parameter(8).is_err());
+    assert_eq!(chain.read_parameter(7).unwrap(), 0.25);
+    drop(chain);
+    let _ = std::fs::remove_dir_all(script.parent().unwrap());
 }
