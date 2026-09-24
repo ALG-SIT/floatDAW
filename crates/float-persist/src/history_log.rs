@@ -81,6 +81,7 @@ pub fn append_history_record(
     let path = log_path(project_dir.as_ref());
     let json = serde_json::to_string(record).map_err(crate::SchemaError::from)?;
     let line = format!("{:08x} {json}\n", crc32(json.as_bytes()));
+    crate::truncate_torn_tail(&path)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -124,6 +125,9 @@ impl HistoryLogWriter {
     /// Opens the project's log for appending and starts its writer thread.
     pub fn open(project_dir: impl AsRef<Path>) -> Result<Self, SaveError> {
         let path = log_path(project_dir.as_ref());
+        // A torn final line from a previous crash would otherwise swallow the
+        // first record this writer appends.
+        crate::truncate_torn_tail(&path)?;
         let file = OpenOptions::new()
             .create(true)
             .append(true)

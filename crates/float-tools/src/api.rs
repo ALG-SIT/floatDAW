@@ -1139,6 +1139,17 @@ impl ToolApi {
                 }
             }
 
+            // Embeddings come from the out-of-process ML worker (or a cache that
+            // may span model versions): only aggregate finite vectors whose
+            // dimension matches the first accepted one instead of indexing out of
+            // bounds.
+            let vector_opt = vector_opt.filter(|vector| {
+                !vector.is_empty()
+                    && vector.iter().all(|value| value.is_finite())
+                    && vectors_to_aggregate
+                        .first()
+                        .is_none_or(|first: &Vec<f32>| first.len() == vector.len())
+            });
             if let Some(vector) = vector_opt {
                 let w = match event.action {
                     PreferenceAction::Adopted => 1.0,
@@ -2091,7 +2102,8 @@ impl ToolApi {
         let timestamp = now_timestamp();
         let now = timestamp.get();
 
-        // Write Adopted preference to the refinement journal
+        // The Adopted preference is journaled only after the commit succeeds: a
+        // stale or rejected adoption must not be recorded as an adoption.
         let journal_record = float_persist::JournalRecord {
             schema_version: 1,
             draft_id,
@@ -2105,9 +2117,6 @@ impl ToolApi {
             session_id: draft.session_id.clone(),
             timestamp_ms: now,
         };
-        if let Some(persistence) = &self.persistence {
-            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
-        }
 
         if let Some(intent_ref) = draft.intent_ref {
             self.cache_preference_embedding(intent_ref, now, &draft);
@@ -2155,6 +2164,9 @@ impl ToolApi {
             }
         };
         let revision = result.revision();
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
         self.persist_after_commit()?;
@@ -2190,7 +2202,8 @@ impl ToolApi {
         let timestamp = now_timestamp();
         let now = timestamp.get();
 
-        // Write Adopted preference to the refinement journal
+        // The Adopted preference is journaled only after the commit succeeds: a
+        // stale or rejected adoption must not be recorded as an adoption.
         let journal_record = float_persist::JournalRecord {
             schema_version: 1,
             draft_id,
@@ -2204,9 +2217,6 @@ impl ToolApi {
             session_id: draft.session_id.clone(),
             timestamp_ms: now,
         };
-        if let Some(persistence) = &self.persistence {
-            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
-        }
 
         if let Some(intent_ref) = draft.intent_ref {
             self.cache_preference_embedding(intent_ref, now, &draft);
@@ -2257,6 +2267,9 @@ impl ToolApi {
             }
         };
         let revision = result.revision();
+        if let Some(persistence) = &self.persistence {
+            let _ = float_persist::append_journal_record(&persistence.project_dir, &journal_record);
+        }
         self.drafts.lock()?.remove(&draft_id);
         self.drafts.notify();
         self.persist_after_commit()?;
@@ -2463,6 +2476,14 @@ impl ToolApi {
         if draft.session_id != self.session_id {
             return Err(not_found("draft", json!(draft_id)));
         }
+        if draft.status == DraftStatus::Rejected {
+            // Idempotent: a repeated reject must not append a second Rejected
+            // preference to the journal and the creative intent's log.
+            return Ok(RejectDraftResult {
+                draft_id,
+                rejected: true,
+            });
+        }
         draft.status = DraftStatus::Rejected;
 
         let now = now_millis();
@@ -2503,6 +2524,13 @@ impl ToolApi {
         let Some(draft) = drafts.get_mut(&draft_id) else {
             return Err(not_found("draft", json!(draft_id)));
         };
+        if draft.status == DraftStatus::Rejected {
+            // Idempotent: see `reject_draft`.
+            return Ok(RejectDraftResult {
+                draft_id,
+                rejected: true,
+            });
+        }
         draft.status = DraftStatus::Rejected;
 
         let now = now_millis();
@@ -2657,7 +2685,7 @@ impl ToolApi {
                     "The command committed, but the project save failed.",
                 )
                 .with_detail("commit_applied", json!(true))
-                .with_detail("reason", json!(error.to_string()))
+                .with_detail("reason", json!(service_thread_error_reason(&error)))
                 .with_hint("Retry after resolving project storage access.")
             })
     }
@@ -3885,6 +3913,16 @@ fn merge_fidelity(left: &PreviewFidelity, right: &PreviewFidelity) -> PreviewFid
     }
 }
 
+/// Derived (not caller-supplied) scope ranges are capped at
+/// [`MAX_TOOL_RENDER_FRAMES`] from their start, so a long or far-placed project
+/// cannot make a proposal-context or preference render allocate without bound.
+fn render_bounded_range(start: u64, end: u64) -> SampleRange {
+    SampleRange {
+        start_sample: start,
+        end_sample: end.min(start.saturating_add(MAX_TOOL_RENDER_FRAMES)),
+    }
+}
+
 fn resolve_intent_scope_range(project: &Project, scope: &IntentScope) -> ToolResult<SampleRange> {
     let fallback = SampleRange {
         start_sample: 0,
@@ -3893,10 +3931,7 @@ fn resolve_intent_scope_range(project: &Project, scope: &IntentScope) -> ToolRes
     match scope {
         IntentScope::Project => {
             let end = project_length_samples(project).max(fallback.end_sample);
-            Ok(SampleRange {
-                start_sample: 0,
-                end_sample: end,
-            })
+            Ok(render_bounded_range(0, end))
         }
         IntentScope::Track { track } => {
             let track = project
@@ -3916,10 +3951,7 @@ fn resolve_intent_scope_range(project: &Project, scope: &IntentScope) -> ToolRes
             if start == u64::MAX || start >= end {
                 Ok(fallback)
             } else {
-                Ok(SampleRange {
-                    start_sample: start,
-                    end_sample: end,
-                })
+                Ok(render_bounded_range(start, end))
             }
         }
         IntentScope::Section {
@@ -4358,12 +4390,35 @@ fn map_service_error(error: EngineServiceError) -> ToolError {
             ToolErrorCode::PersistenceFailed,
             "The project could not be saved.",
         )
-        .with_detail("reason", json!(error.to_string())),
+        .with_detail("reason", json!(save_error_reason(&error))),
         error => ToolError::new(
             ToolErrorCode::Internal,
             "The Float DAW Service could not complete the operation.",
         )
         .with_detail("reason", json!(error.to_string())),
+    }
+}
+
+/// Describes a save failure without the absolute project path embedded in
+/// `SaveError::Io`'s display text; Tool API errors reach external MCP clients.
+fn save_error_reason(error: &float_persist::SaveError) -> String {
+    match error {
+        float_persist::SaveError::Io {
+            operation, source, ..
+        } => format!("{operation} failed: {}", source.kind()),
+        other => other.to_string(),
+    }
+}
+
+fn service_thread_error_reason(error: &EngineServiceThreadError) -> String {
+    match error {
+        EngineServiceThreadError::Service(EngineServiceError::Save(error)) => {
+            save_error_reason(error)
+        }
+        EngineServiceThreadError::Service(EngineServiceError::Media(_)) => {
+            "media operation failed".to_owned()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -4563,6 +4618,58 @@ mod tests {
                 name: format!("Track {id}"),
             })],
         )
+    }
+
+    #[test]
+    fn derived_intent_scope_ranges_are_capped_at_the_render_limit() {
+        use float_core::{
+            AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
+            MediaAsset, MediaId, MediaStorageMode, SampleTime, StretchMode, Track, TrackMixState,
+        };
+
+        let media = MediaId::from_uuid(test_uuid(201));
+        let track = TrackId::from_uuid(test_uuid(200));
+        // One short clip placed far beyond the render cap.
+        let clip = Clip::new(
+            ClipId::from_uuid(test_uuid(202)),
+            ClipPlacement::Absolute {
+                start: SampleTime::new(MAX_TOOL_RENDER_FRAMES as i64 * 4).unwrap(),
+            },
+            ClipExtent::samples(2_048).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(media, SampleTime::ZERO, 2_048, StretchMode::None).unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let base = test_empty_project();
+        let project = Project::new(
+            base.meta().clone(),
+            vec![Track::with_clips(
+                track,
+                TrackKind::Audio,
+                "Audio",
+                vec![clip],
+                TrackMixState::default(),
+            )],
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media,
+                None,
+                "media/proxy/a.wav",
+                "hash-a",
+                MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+
+        let range = resolve_intent_scope_range(&project, &IntentScope::Project).unwrap();
+        assert_eq!(range.start_sample, 0);
+        assert!(range.end_sample - range.start_sample <= MAX_TOOL_RENDER_FRAMES);
+        let range = resolve_intent_scope_range(&project, &IntentScope::Track { track }).unwrap();
+        assert!(range.end_sample - range.start_sample <= MAX_TOOL_RENDER_FRAMES);
+        assert_eq!(range.start_sample, MAX_TOOL_RENDER_FRAMES * 4);
     }
 
     #[test]

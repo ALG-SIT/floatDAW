@@ -83,10 +83,20 @@ pub fn load_plugin_state(
     project_dir: impl AsRef<Path>,
     state_ref: &StateBlobRef,
 ) -> Result<Vec<u8>, SaveError> {
-    let path = project_dir
-        .as_ref()
-        .join(PLUGIN_STATE_DIR)
-        .join(&state_ref.hash);
+    let path = project_dir.as_ref().join(PLUGIN_STATE_DIR);
+    if !is_blake3_hex(&state_ref.hash) {
+        // The reference comes from `project.json`: never let it name a path
+        // (`../`, an absolute path, or a device such as `/dev/zero`).
+        return Err(SaveError::Io {
+            operation: "validate plugin state reference",
+            path,
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plugin state reference is not a lowercase BLAKE3 hex digest",
+            ),
+        });
+    }
+    let path = path.join(&state_ref.hash);
     let bytes = fs::read(&path).map_err(|source| SaveError::Io {
         operation: "read plugin state blob",
         path: path.clone(),
@@ -100,6 +110,14 @@ pub fn load_plugin_state(
         });
     }
     Ok(bytes)
+}
+
+/// Returns true for a 64-character lowercase hexadecimal BLAKE3 digest.
+fn is_blake3_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// v3 §8.2 save transaction errors.
@@ -391,7 +409,22 @@ pub fn stage_file(
     relative_ref: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, SaveError> {
-    let staged = project_dir.as_ref().join(STAGING_DIR).join(relative_ref);
+    let relative = Path::new(relative_ref);
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(SaveError::Io {
+            operation: "validate staged reference",
+            path: PathBuf::from(relative_ref),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged reference must be a project-relative path without `..`",
+            ),
+        });
+    }
+    let staged = project_dir.as_ref().join(STAGING_DIR).join(relative);
     if let Some(parent) = staged.parent() {
         create_dir(parent)?;
     }
@@ -443,7 +476,7 @@ pub fn save_project_with_observer(
     checkpoint(observer, SaveStep::WriteProjectTmp)?;
 
     // Step 3: keep one durable previous generation.
-    preserve_previous_generation(project_dir)?;
+    preserve_previous_generation(project_dir, previous_manifest.as_ref())?;
     checkpoint(observer, SaveStep::PreserveBackup)?;
 
     // Step 4: atomic replace of project.json.
@@ -492,10 +525,7 @@ pub fn load_project(project_dir: impl AsRef<Path>) -> LoadOutcome {
         Ok(manifest) => manifest,
         Err(reason) => return load_backup(project_dir, reason),
     };
-    if !matches!(
-        manifest.schema_version,
-        1 | 2 | 3 | 4 | 5 | 6 | 8 | SCHEMA_VERSION
-    ) {
+    if !schema::supported_schema(manifest.schema_version) {
         return schema_recovery(manifest.schema_version);
     }
 
@@ -772,29 +802,88 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     })
 }
 
-fn preserve_previous_generation(project_dir: &Path) -> Result<(), SaveError> {
+/// Keeps one durable previous generation as `project.json.bak`.
+///
+/// The current file is only promoted to the backup when it is a usable generation:
+/// either the exact bytes the last manifest committed, or a document that still
+/// decodes and validates. A corrupt or torn `project.json` must never replace the
+/// only valid backup, otherwise a crash before the next replace leaves no
+/// recoverable candidate at all.
+/// Cuts an unterminated final line left by a crash mid-append.
+///
+/// The append-only JSONL logs (`history.jsonl`, `refine_journal.jsonl`, the GC
+/// ledger) treat an unterminated last line as a torn write. Appending after it would
+/// glue the next record onto the torn bytes and turn a valid new record into a
+/// corrupt line, so every appender calls this first. Only the torn suffix after the
+/// last newline is removed; complete lines are left untouched.
+pub(crate) fn truncate_torn_tail(path: &Path) -> Result<(), SaveError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let io_error = |operation: &'static str| {
+        move |source| SaveError::Io {
+            operation,
+            path: path.to_path_buf(),
+            source,
+        }
+    };
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io_error("open log for torn-tail check")(source)),
+    };
+    let len = file
+        .metadata()
+        .map_err(io_error("inspect log length"))?
+        .len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut last = [0_u8; 1];
+    file.seek(SeekFrom::Start(len - 1))
+        .and_then(|_| file.read_exact(&mut last))
+        .map_err(io_error("read log tail"))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut bytes))
+        .map_err(io_error("read torn log"))?;
+    let keep = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index as u64 + 1);
+    file.set_len(keep)
+        .map_err(io_error("truncate torn log tail"))?;
+    file.sync_all().map_err(io_error("fsync repaired log"))
+}
+
+fn preserve_previous_generation(
+    project_dir: &Path,
+    previous_manifest: Option<&CurrentManifest>,
+) -> Result<(), SaveError> {
     let current = project_dir.join(PROJECT_JSON);
-    if !current.exists() {
+    let bytes = match fs::read(&current) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(SaveError::Io {
+                operation: "read previous project generation",
+                path: current,
+                source,
+            });
+        }
+    };
+    let committed = previous_manifest.is_some_and(|manifest| {
+        blake3::hash(&bytes).to_hex().as_str() == manifest.project_json_hash
+    });
+    if !committed && deserialize_project_json(&bytes).is_err() {
         return Ok(());
     }
 
     let backup_tmp = project_dir.join(PROJECT_JSON_BAK_TMP);
     let backup = project_dir.join(PROJECT_JSON_BAK);
-    fs::copy(&current, &backup_tmp).map_err(|source| SaveError::Io {
-        operation: "copy previous project generation",
-        path: backup_tmp.clone(),
-        source,
-    })?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&backup_tmp)
-        .and_then(|file| file.sync_all())
-        .map_err(|source| SaveError::Io {
-            operation: "fsync backup temporary file",
-            path: backup_tmp.clone(),
-            source,
-        })?;
+    write_and_sync(&backup_tmp, &bytes)?;
     replace_and_sync(&backup_tmp, &backup)
 }
 

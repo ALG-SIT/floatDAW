@@ -79,6 +79,7 @@ pub fn append_journal_record(
     }
     let json = serde_json::to_string(record).map_err(crate::SchemaError::from)?;
     let line = format!("{:08x} {json}\n", crc32(json.as_bytes()));
+    crate::truncate_torn_tail(&path)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)

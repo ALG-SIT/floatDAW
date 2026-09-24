@@ -663,6 +663,17 @@ fn handle_bridge_stream(
             protocol_tool_error("bridge request exceeds the line limit or timed out".to_owned()),
         ),
         Ok(_) => match serde_json::from_str::<BridgeEnvelope>(&line) {
+            Ok(envelope)
+                if envelope.token == token && Uuid::parse_str(&envelope.session_id).is_err() =>
+            {
+                // Bridge clients mint a random UUID per connection. Any other value
+                // could impersonate an in-process session such as the trusted
+                // desktop UI's `desktop-ui`, and act on (reject or refine) its drafts.
+                BridgeReply::error(ToolError::new(
+                    ToolErrorCode::PermissionDenied,
+                    "The local bridge session identifier was rejected.",
+                ))
+            }
             Ok(envelope) if envelope.token == token => {
                 let api = ToolApi::new_with_draft_store(
                     service,

@@ -17,11 +17,15 @@ const ROUTING_SCHEMA_VERSION: u32 = 3;
 const CYCLE_SCHEMA_VERSION: u32 = 4;
 const AUTOMATION_SCHEMA_VERSION: u32 = 5;
 const MIDI_EXPRESSION_SCHEMA_VERSION: u32 = 6;
+/// ADR-0070 meter map, written before plug-in bus send ports existed. Send routes
+/// without port fields load unchanged (both default to `None`).
+const METER_MAP_SCHEMA_VERSION: u32 = 7;
 /// The last version written before ADR-0090 added plug-in media slots. Projects
 /// at this version load unchanged: every instance simply has no slots.
 const PRE_PLUGIN_MEDIA_SCHEMA_VERSION: u32 = 8;
 
-fn supported_schema(version: u32) -> bool {
+/// Returns whether a persisted schema version has a load/migration path.
+pub(crate) fn supported_schema(version: u32) -> bool {
     matches!(
         version,
         LEGACY_SCHEMA_VERSION
@@ -30,6 +34,7 @@ fn supported_schema(version: u32) -> bool {
             | CYCLE_SCHEMA_VERSION
             | AUTOMATION_SCHEMA_VERSION
             | MIDI_EXPRESSION_SCHEMA_VERSION
+            | METER_MAP_SCHEMA_VERSION
             | PRE_PLUGIN_MEDIA_SCHEMA_VERSION
             | SCHEMA_VERSION
     )

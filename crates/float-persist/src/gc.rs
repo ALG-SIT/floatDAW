@@ -80,6 +80,7 @@ pub(crate) fn record_retired_refs(
     if let Some(parent) = path.parent() {
         crate::create_dir(parent)?;
     }
+    crate::truncate_torn_tail(&path)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -281,7 +282,21 @@ fn read_gc_ledger_strict(project_dir: &Path) -> Result<Vec<GcEntry>, SaveError> 
             });
         }
     };
-    text.lines()
+    // An unterminated final line that does not parse is a torn append from a
+    // crash; its retirement is lost (the file is then kept forever, which is safe)
+    // instead of blocking every later sweep. Complete lines still fail closed.
+    let torn_tail = !text.ends_with('\n')
+        && text
+            .rsplit('\n')
+            .next()
+            .is_some_and(|last| serde_json::from_str::<GcEntry>(last).is_err());
+    let complete = if torn_tail {
+        text.rfind('\n').map_or("", |index| &text[..=index])
+    } else {
+        text.as_str()
+    };
+    complete
+        .lines()
         .enumerate()
         .map(|(index, line)| {
             serde_json::from_str(line).map_err(|source| SaveError::Io {
@@ -353,7 +368,13 @@ fn rewrite_ledger(project_dir: &Path, survivors: &[GcEntry]) -> Result<(), SaveE
         text.push_str(&serde_json::to_string(entry).map_err(crate::SchemaError::from)?);
         text.push('\n');
     }
-    crate::write_and_sync(&path, text.as_bytes())
+    // Atomic replace: an in-place truncate+write torn by a crash would lose every
+    // surviving retirement and leave a ledger that fails closed on the next sweep.
+    let temporary = path.with_extension("jsonl.tmp");
+    crate::write_and_sync(&temporary, text.as_bytes())?;
+    crate::replace_and_sync(&temporary, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }
 
 fn ledger_path(project_dir: &Path) -> PathBuf {
