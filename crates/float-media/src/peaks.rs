@@ -276,11 +276,23 @@ impl PeakPyramid {
         let base_bin = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
         let frames = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
         let level_count = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+        // Every capacity below is bounded by the bytes actually present, so a corrupt or
+        // hostile header cannot request an allocation the file could never fill (which
+        // would panic with a capacity overflow or abort the process on OOM).
+        let remaining = |cursor: usize| bytes.len().saturating_sub(cursor);
+        if level_count as usize > remaining(cursor) / 16 {
+            return None;
+        }
         let mut levels = Vec::with_capacity(level_count as usize);
         for _ in 0..level_count {
             let bin_frames = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
             let bins = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
-            let value_count = (bins as usize).checked_mul(usize::from(channels) * 2)?;
+            let value_count = usize::try_from(bins)
+                .ok()?
+                .checked_mul(usize::from(channels) * 2)?;
+            if value_count > remaining(cursor) / 4 {
+                return None;
+            }
             let mut data = Vec::with_capacity(value_count);
             for _ in 0..value_count {
                 data.push(f32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?));

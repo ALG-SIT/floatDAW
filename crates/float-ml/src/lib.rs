@@ -816,8 +816,12 @@ impl MlWorkerSupervisor {
     }
 
     fn request(&mut self, request: WorkerRequest) -> Result<WorkerResponse, MlError> {
+        // Encoding failures (for example a request over the frame limit) are the host's own
+        // fault. Detect them before touching the child so a healthy worker is not killed and
+        // the restart budget is not spent on a request that could never be sent.
+        let frame = encode_frame(&request)?;
         self.ensure_running()?;
-        let response = self.send_once(request);
+        let response = self.send_once(&frame);
         match response {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -827,12 +831,13 @@ impl MlWorkerSupervisor {
         }
     }
 
-    fn send_once(&mut self, request: WorkerRequest) -> Result<WorkerResponse, MlError> {
+    fn send_once(&mut self, frame: &[u8]) -> Result<WorkerResponse, MlError> {
         let session = self
             .session
             .as_mut()
             .ok_or_else(|| MlError::Protocol("worker is not running".to_owned()))?;
-        write_frame(&mut session.stdin, &request)?;
+        session.stdin.write_all(frame)?;
+        session.stdin.flush()?;
         match session.rx.recv_timeout(self.config.request_timeout) {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(error),
@@ -1018,16 +1023,24 @@ fn embedding_model_cache_id(model: &EmbeddingModelSpec) -> String {
 
 /// Writes one length-prefixed JSON frame.
 pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, value: &T) -> Result<(), MlError> {
+    let frame = encode_frame(value)?;
+    writer.write_all(&frame)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Serializes one complete length-prefixed JSON frame without writing it.
+fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, MlError> {
     let payload = serde_json::to_vec(value)?;
     let len = u32::try_from(payload.len())
         .map_err(|_| MlError::Protocol("frame exceeds u32 length".to_owned()))?;
     if len > MAX_FRAME_BYTES {
         return Err(MlError::Protocol("frame exceeds maximum length".to_owned()));
     }
-    writer.write_all(&len.to_be_bytes())?;
-    writer.write_all(&payload)?;
-    writer.flush()?;
-    Ok(())
+    let mut frame = Vec::with_capacity(payload.len() + 4);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
 }
 
 /// Reads one length-prefixed JSON frame.
@@ -1036,6 +1049,10 @@ pub fn read_frame<T: for<'de> Deserialize<'de>, R: Read>(reader: &mut R) -> Resu
     reader.read_exact(&mut len_bytes)?;
     let len = u32::from_be_bytes(len_bytes);
     if len > MAX_FRAME_BYTES {
+        // Consume the rejected payload so the stream stays aligned on the next frame
+        // boundary; otherwise a caller that keeps reading would parse payload bytes as the
+        // next length prefix.
+        std::io::copy(&mut reader.take(u64::from(len)), &mut std::io::sink())?;
         return Err(MlError::Protocol("frame exceeds maximum length".to_owned()));
     }
     let mut payload = vec![
@@ -1165,6 +1182,89 @@ mod tests {
                 .iter()
                 .any(|provider| provider.name == "CPU")
         );
+    }
+
+    #[test]
+    fn oversized_frame_is_skipped_so_the_next_frame_still_parses() {
+        let mut bytes = Vec::new();
+        let oversized = MAX_FRAME_BYTES + 1;
+        bytes.extend_from_slice(&oversized.to_be_bytes());
+        bytes.resize(bytes.len() + oversized as usize, b'x');
+        let request = WorkerRequest::NoOp { id: 7 };
+        write_frame(&mut bytes, &request).unwrap();
+        let mut reader = bytes.as_slice();
+        assert!(matches!(
+            read_frame::<WorkerRequest, _>(&mut reader),
+            Err(MlError::Protocol(_))
+        ));
+        assert_eq!(
+            read_frame::<WorkerRequest, _>(&mut reader).unwrap(),
+            request
+        );
+    }
+
+    /// Writes a minimal Python worker that answers the handshake and heartbeats.
+    fn fake_worker(directory: &Path) -> PathBuf {
+        let handshake = serde_json::to_string(&WorkerResponse::Handshake {
+            capabilities: static_capabilities("fake"),
+        })
+        .unwrap();
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, struct, sys
+stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+while True:
+    header = stdin.read(4)
+    if len(header) < 4:
+        break
+    request = json.loads(stdin.read(struct.unpack(">I", header)[0]))
+    if request["type"] == "handshake":
+        payload = {handshake:?}
+    elif request["type"] == "no_op":
+        payload = json.dumps({{"type": "no_op_ack", "id": request["id"]}})
+    else:
+        payload = json.dumps({{"type": "error", "id": request.get("id"), "message": "unsupported"}})
+    data = payload.encode()
+    stdout.write(struct.pack(">I", len(data)) + data)
+    stdout.flush()
+"#
+        );
+        let path = directory.join("fake-worker.py");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_request_is_rejected_without_killing_a_healthy_worker() {
+        let directory = std::env::temp_dir().join(format!(
+            "float-ml-oversized-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut config = SupervisorConfig::new(fake_worker(&directory));
+        config.request_timeout = Duration::from_secs(10);
+        let mut supervisor = MlWorkerSupervisor::new(config);
+        supervisor.heartbeat().unwrap();
+        assert_eq!(supervisor.health(), WorkerHealth::Available);
+
+        let oversized = "x".repeat(MAX_FRAME_BYTES as usize + 1);
+        assert!(matches!(
+            supervisor.echo(oversized),
+            Err(MlError::Protocol(_))
+        ));
+        assert!(supervisor.is_spawned());
+        assert_eq!(supervisor.health(), WorkerHealth::Available);
+        supervisor.heartbeat().unwrap();
+        assert_eq!(supervisor.start_count, 1);
+        supervisor.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

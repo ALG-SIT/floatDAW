@@ -1156,7 +1156,9 @@ fn state_variable(
     cutoff: f64,
     resonance: f64,
 ) -> (f64, f64, f64) {
-    let g = (std::f64::consts::PI * cutoff.clamp(20.0, sample_rate * 0.499) / sample_rate).tan();
+    let g = (std::f64::consts::PI * crate::clamp_svf_cutoff(cutoff, 20.0, sample_rate)
+        / sample_rate)
+        .tan();
     let k = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
     let a1 = 1.0 / (1.0 + g * (g + k));
     let a2 = g * a1;

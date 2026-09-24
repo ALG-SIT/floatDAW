@@ -634,11 +634,15 @@ impl MediaImportService {
 }
 
 /// v3 §10 / Phase 0: loads an existing project-owned WAV proxy into playback memory.
+///
+/// A valid f32 WAV whose sample data does not start on a 4-byte boundary (for example one
+/// with an 18-byte `fmt ` chunk) cannot be viewed in place as `f32`, so it is decoded into a
+/// resident buffer instead of being mapped.
 pub fn load_wav_buffer(path: impl AsRef<Path>) -> Result<MediaBuffer, MediaError> {
-    Ok(MediaBuffer::from_streaming(StreamingProxy::open(
-        path.as_ref(),
-        16_384,
-    )?))
+    match StreamingProxy::open_if_aligned(path.as_ref(), 16_384)? {
+        Some(stream) => Ok(MediaBuffer::from_streaming(stream)),
+        None => load_resident_wav_buffer(path),
+    }
 }
 
 /// Loads a WAV completely into memory for RT consumers that cannot tolerate a
@@ -695,7 +699,20 @@ fn decode_audio(
     let mut channels = None;
     let mut sample_rate = None;
 
-    while let Some(packet) = format.next_packet().map_err(decode_error)? {
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            // A file cut short (crashed recorder, interrupted copy) ends mid-packet. Keep the
+            // complete packets already decoded instead of rejecting the whole file; a file
+            // that yields no audio at all still fails below.
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof && !samples.is_empty() =>
+            {
+                break;
+            }
+            Err(error) => return Err(decode_error(error)),
+        };
         // Per-packet cancellation: a 5-minute file decodes as thousands of packets, so an
         // abort lands in milliseconds instead of after the whole decode.
         if observer.is_cancelled() {
@@ -771,6 +788,9 @@ pub fn resample_interleaved_observed(
     target_rate: u32,
     observer: &dyn ImportObserver,
 ) -> Result<Vec<f32>, MediaError> {
+    if channels == 0 || source_rate == 0 || target_rate == 0 {
+        return Err(MediaError::InvalidAudioLayout);
+    }
     let channel_count = usize::from(channels);
     let input_frames = samples.len() / channel_count;
     let mut planar = vec![Vec::with_capacity(input_frames); channel_count];
@@ -1083,16 +1103,30 @@ impl StreamingAudioExporter {
         match self.bits_per_sample {
             16 => {
                 let dither = (self.dither.next_f32() + self.dither.next_f32() - 1.0) / 32768.0;
-                writer.write_sample(((sample + dither) * 32768.0).clamp(-32768.0, 32767.0) as i16)
+                writer.write_sample(quantize_i16(sample + dither))
             }
-            24 => {
-                writer.write_sample((sample * 8_388_608.0).clamp(-8_388_608.0, 8_388_607.0) as i32)
-            }
+            24 => writer.write_sample(quantize_i24(sample)),
             32 => writer.write_sample(sample),
             _ => unreachable!("bit depth validated at construction"),
         }
         .map_err(|error| MediaError::ProxyEncode(error.to_string()))
     }
+}
+
+/// Quantizes a normalized sample to 16-bit PCM, rounding to the nearest step.
+///
+/// Rounding (not the truncation toward zero of a bare `as` cast) is what TPDF dither
+/// assumes: truncation doubles the width of the zero step and biases every sample toward
+/// silence by up to one LSB.
+fn quantize_i16(sample: f32) -> i16 {
+    (sample * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+}
+
+/// Quantizes a normalized sample to 24-bit PCM, rounding to the nearest step.
+fn quantize_i24(sample: f32) -> i32 {
+    (f64::from(sample) * 8_388_608.0)
+        .round()
+        .clamp(-8_388_608.0, 8_388_607.0) as i32
 }
 
 struct DitherGenerator {
@@ -1143,14 +1177,14 @@ pub fn export_audio_to_wav(
             let r1 = dither.next_f32() - 0.5;
             let r2 = dither.next_f32() - 0.5;
             let dithered = sample + (r1 + r2) / 32768.0;
-            let val = (dithered * 32768.0).clamp(-32768.0, 32767.0) as i16;
+            let val = quantize_i16(dithered);
             writer
                 .write_sample(val)
                 .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;
         }
     } else if bits_per_sample == 24 {
         for sample in resampled {
-            let val = (sample * 8388608.0).clamp(-8388608.0, 8388607.0) as i32;
+            let val = quantize_i24(sample);
             writer
                 .write_sample(val)
                 .map_err(|error| MediaError::ProxyEncode(error.to_string()))?;

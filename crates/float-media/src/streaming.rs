@@ -32,13 +32,34 @@ struct StreamingInner {
 
 impl StreamingProxy {
     /// Maps a PCM f32 WAV and starts its dedicated read-ahead worker.
+    ///
+    /// Fails when the sample data is not 4-byte aligned in the file, because such data
+    /// cannot be read in place as `f32`; see [`crate::load_wav_buffer`] for a fallback.
     pub fn open(path: &Path, capacity_frames: usize) -> Result<Self, MediaError> {
+        Self::open_if_aligned(path, capacity_frames)?
+            .ok_or_else(|| MediaError::Decode("proxy sample data is not 4-byte aligned".to_owned()))
+    }
+
+    /// Like [`Self::open`], but returns `Ok(None)` for a well-formed proxy whose sample
+    /// data cannot be viewed in place as `f32`.
+    ///
+    /// Without this check such a file would report its full frame count while every read
+    /// of the mapped samples came back empty: silent playback, and out-of-bounds panics in
+    /// consumers that trust `frames()`, such as the peak builder.
+    pub(crate) fn open_if_aligned(
+        path: &Path,
+        capacity_frames: usize,
+    ) -> Result<Option<Self>, MediaError> {
         let mapping = mmap_guard::map_file(path).map_err(|source| MediaError::Io {
             operation: "memory-map proxy",
             path: path.to_path_buf(),
             source,
         })?;
         let (channels, sample_rate, data_offset, data_len) = parse_f32_wav(&mapping)?;
+        let payload = &mapping[data_offset..data_offset + data_len];
+        if bytemuck::try_cast_slice::<u8, f32>(payload).is_err() {
+            return Ok(None);
+        }
         let sample_count = data_len / size_of::<f32>();
         let capacity_frames = capacity_frames.max(256);
         let inner = Arc::new(StreamingInner {
@@ -71,7 +92,7 @@ impl StreamingProxy {
                 path: worker_path,
                 source,
             })?;
-        Ok(Self { inner })
+        Ok(Some(Self { inner }))
     }
 
     /// Returns one sample from the fixed atomic ring.

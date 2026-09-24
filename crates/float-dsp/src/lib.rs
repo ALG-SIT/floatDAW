@@ -1119,8 +1119,9 @@ impl PolySynth {
                 .store((phase + phase_delta).fract().to_bits(), Ordering::Relaxed);
             let velocity = f64::from_bits(voice.velocity.load(Ordering::Relaxed));
             let velocity_gain = 1.0 - velocity_sensitivity + velocity_sensitivity * velocity;
+            let voice_cutoff_limit = (self.sample_rate * 0.45).min(20_000.0);
             let voice_cutoff = (cutoff * 2.0_f64.powf(env_amount * level * 5.0 + mod_wheel * 2.0))
-                .clamp(20.0, (self.sample_rate * 0.45).min(20_000.0));
+                .clamp(20.0_f64.min(voice_cutoff_limit), voice_cutoff_limit);
             let filtered =
                 process_svf(voice, oscillator, self.sample_rate, voice_cutoff, resonance);
             output += filtered * level * velocity_gain;
@@ -1201,7 +1202,7 @@ fn process_svf(
     // Unlike the Chamberlin form this is unconditionally stable for every
     // cutoff below Nyquist, so the documented 8 kHz default and the envelope
     // modulated cutoff cannot blow up at 44.1/48 kHz.
-    let g = (std::f64::consts::PI * cutoff.clamp(1.0, sample_rate * 0.499) / sample_rate).tan();
+    let g = (std::f64::consts::PI * clamp_svf_cutoff(cutoff, 1.0, sample_rate) / sample_rate).tan();
     let k = (2.0 - 1.9 * resonance).clamp(0.1, 2.0);
     let a1 = 1.0 / (1.0 + g * (g + k));
     let a2 = g * a1;
@@ -1216,6 +1217,16 @@ fn process_svf(
     voice.filter_band.store(ic1eq.to_bits(), Ordering::Relaxed);
     voice.filter_low.store(ic2eq.to_bits(), Ordering::Relaxed);
     v2
+}
+
+/// Clamps a state-variable filter cutoff below Nyquist.
+///
+/// The lower bound yields to the Nyquist guard at very low sample rates, where a fixed
+/// `clamp(minimum, 0.499 * rate)` would panic (minimum above maximum) or push the
+/// cutoff past Nyquist and make the filter unstable.
+pub(crate) fn clamp_svf_cutoff(cutoff: f64, minimum: f64, sample_rate: f64) -> f64 {
+    let maximum = sample_rate * 0.499;
+    cutoff.clamp(minimum.min(maximum), maximum)
 }
 
 fn flush_denormal(value: f64) -> f64 {
@@ -1950,7 +1961,13 @@ impl Limiter {
             release_ms: AtomicFloat::new(100.0),
             lookahead_ms: AtomicFloat::new(5.0),
             audio: [atomic_sample_buffer(length), atomic_sample_buffer(length)],
-            gain: atomic_sample_buffer(length),
+            // Gain history not yet written by the lookahead reads as "no reduction",
+            // matching `reset`; zero would report full reduction to the meter.
+            // Gain history not yet written by the lookahead reads as "no reduction",
+            // matching `reset`; zero would report full reduction to the meter.
+            gain: (0..length)
+                .map(|_| AtomicU32::new(1.0_f32.to_bits()))
+                .collect(),
             position: AtomicUsize::new(0),
             smoothed_gain: AtomicU32::new(1.0_f32.to_bits()),
             previous: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -2544,7 +2561,7 @@ pub struct LoudnessSummary {
     pub integrated_lufs: Option<f64>,
     /// Maximum three-second sliding loudness in LUFS.
     pub max_short_term_lufs: Option<f64>,
-    /// Four-times oversampled true peak in dBTP.
+    /// Four-times oversampled true peak of the loudest channel in dBTP.
     pub true_peak_dbtp: f64,
 }
 
@@ -2577,9 +2594,9 @@ pub struct SpectrumSummary {
 /// Silence and clipping diagnostics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DiagnosticSummary {
-    /// Intervals below -60 dBFS for at least 100 ms.
+    /// Intervals where every channel stays below -60 dBFS for at least 100 ms.
     pub silence: Vec<FrameRange>,
-    /// Intervals containing at least three consecutive full-scale samples.
+    /// Intervals where any channel has at least three consecutive full-scale samples.
     pub clipping: Vec<FrameRange>,
 }
 
@@ -2640,9 +2657,9 @@ pub fn analyze_interleaved(
         sample_rate,
         channels,
         frames: frames as u64,
-        loudness: wants_loudness.then(|| loudness(&mono, sample_rate)),
+        loudness: wants_loudness.then(|| loudness(&mono, samples, channel_count, sample_rate)),
         spectrum: wants_spectrum.then(|| spectrum(&mono, sample_rate)),
-        diagnostics: wants_diagnostics.then(|| diagnostics(&mono, sample_rate)),
+        diagnostics: wants_diagnostics.then(|| diagnostics(samples, channel_count, sample_rate)),
         embedding: None,
     }
 }
@@ -2654,7 +2671,12 @@ fn downmix(samples: &[f32], channels: usize) -> Vec<f64> {
         .collect()
 }
 
-fn loudness(mono: &[f64], sample_rate: u32) -> LoudnessSummary {
+fn loudness(
+    mono: &[f64],
+    interleaved: &[f32],
+    channels: usize,
+    sample_rate: u32,
+) -> LoudnessSummary {
     let weighted = k_weight(mono, sample_rate);
     let block = ((sample_rate as f64 * 0.4).round() as usize).max(1);
     let step = ((sample_rate as f64 * 0.1).round() as usize).max(1);
@@ -2677,7 +2699,8 @@ fn loudness(mono: &[f64], sample_rate: u32) -> LoudnessSummary {
         .map(energy_to_lufs)
         .filter(|value| value.is_finite())
         .reduce(f64::max);
-    let true_peak = true_peak_linear(mono);
+    // Peaks are per channel: a downmix hides a hard-panned or anti-phase peak.
+    let true_peak = true_peak_linear(interleaved, channels);
     LoudnessSummary {
         integrated_lufs: (integrated > 0.0).then(|| energy_to_lufs(integrated)),
         max_short_term_lufs: max_short,
@@ -2818,16 +2841,55 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
-fn true_peak_linear(samples: &[f64]) -> f64 {
-    samples.windows(2).fold(
-        samples.first().copied().unwrap_or(0.0).abs(),
-        |peak, pair| {
-            (1..=4).fold(peak, |candidate, phase| {
-                let t = phase as f64 / 4.0;
-                candidate.max((pair[0] + (pair[1] - pair[0]) * t).abs())
+/// Input frames on each side of an interpolated point in the true-peak interpolator.
+const TRUE_PEAK_HALF_TAPS: usize = 12;
+/// Oversampling factor of the true-peak meter (BS.1770-4 Annex 2).
+const TRUE_PEAK_OVERSAMPLING: usize = 4;
+
+/// Returns the highest absolute sample value of any channel after four-times
+/// oversampling.
+///
+/// The intermediate points are reconstructed with a Hann-windowed sinc
+/// interpolator (24 taps per phase, flat within 0.05 dB up to 0.4 fs). Linear
+/// interpolation cannot be used: a straight line between two samples never exceeds
+/// its endpoints, so it would only ever report the sample peak.
+fn true_peak_linear(samples: &[f32], channels: usize) -> f64 {
+    const TAPS: usize = 2 * TRUE_PEAK_HALF_TAPS;
+    let frames = samples.len() / channels;
+    let phases: Vec<[f64; TAPS]> = (1..TRUE_PEAK_OVERSAMPLING)
+        .map(|phase| {
+            let offset = phase as f64 / TRUE_PEAK_OVERSAMPLING as f64;
+            std::array::from_fn(|tap| {
+                // Tap `tap` reads input frame `frame + 1 - HALF_TAPS + tap`.
+                let distance = offset + TRUE_PEAK_HALF_TAPS as f64 - 1.0 - tap as f64;
+                let normalized = distance / TRUE_PEAK_HALF_TAPS as f64;
+                let window = 0.5 + 0.5 * (std::f64::consts::PI * normalized).cos();
+                let x = std::f64::consts::PI * distance;
+                let sinc = if x.abs() < 1.0e-12 { 1.0 } else { x.sin() / x };
+                sinc * window
             })
-        },
-    )
+        })
+        .collect();
+    let mut peak = 0.0_f64;
+    for channel in 0..channels {
+        let read = |frame: usize| f64::from(samples[frame * channels + channel]);
+        for frame in 0..frames {
+            peak = peak.max(read(frame).abs());
+            if frame + 1 >= frames {
+                continue;
+            }
+            let first = (frame + 1).saturating_sub(TRUE_PEAK_HALF_TAPS);
+            let last = (frame + TRUE_PEAK_HALF_TAPS).min(frames - 1);
+            for kernel in &phases {
+                let mut value = 0.0;
+                for input in first..=last {
+                    value += read(input) * kernel[input + TRUE_PEAK_HALF_TAPS - 1 - frame];
+                }
+                peak = peak.max(value.abs());
+            }
+        }
+    }
+    peak
 }
 
 fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
@@ -2913,17 +2975,58 @@ fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
     }
 }
 
-fn diagnostics(samples: &[f64], sample_rate: u32) -> DiagnosticSummary {
+/// Reports silence only where every channel is quiet and clipping wherever any
+/// channel clips, so a clipped or silent channel is not masked by the downmix.
+fn diagnostics(samples: &[f32], channels: usize, sample_rate: u32) -> DiagnosticSummary {
     let silence_threshold = 10.0_f64.powf(-60.0 / 20.0);
     let minimum_silence = (sample_rate / 10) as usize;
+    let frames = samples.len() / channels;
+    let frame_peaks: Vec<f64> = samples[..frames * channels]
+        .chunks_exact(channels)
+        .map(|frame| {
+            frame
+                .iter()
+                .map(|sample| f64::from(*sample).abs())
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    let mut clipping = Vec::new();
+    for channel in 0..channels {
+        let channel_samples: Vec<f64> = samples[..frames * channels]
+            .iter()
+            .skip(channel)
+            .step_by(channels)
+            .map(|sample| f64::from(*sample))
+            .collect();
+        clipping.extend(runs(
+            &channel_samples,
+            |sample| sample.abs() >= 0.999_969,
+            3,
+        ));
+    }
     DiagnosticSummary {
         silence: runs(
-            samples,
-            |sample| sample.abs() <= silence_threshold,
+            &frame_peaks,
+            |peak| peak <= silence_threshold,
             minimum_silence,
         ),
-        clipping: runs(samples, |sample| sample.abs() >= 0.999_969, 3),
+        clipping: merge_ranges(clipping),
     }
+}
+
+/// Sorts ranges and merges overlapping or touching ones.
+fn merge_ranges(mut ranges: Vec<FrameRange>) -> Vec<FrameRange> {
+    ranges.sort_by_key(|range| (range.start_frame, range.end_frame));
+    let mut merged: Vec<FrameRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start_frame <= last.end_frame => {
+                last.end_frame = last.end_frame.max(range.end_frame);
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 fn runs(samples: &[f64], predicate: impl Fn(f64) -> bool, minimum: usize) -> Vec<FrameRange> {
@@ -3489,6 +3592,119 @@ mod tests {
         assert_eq!(output.len(), input.len());
         let frequency = dominant_frequency(&output, sample_rate, 840, 920);
         assert!((frequency - 880.0).abs() <= 3.0, "frequency={frequency}");
+    }
+
+    #[test]
+    fn fresh_limiter_reports_no_gain_reduction_while_its_lookahead_fills() {
+        let limiter = Limiter::new(48_000);
+        for _ in 0..16 {
+            let (mut left, mut right) = (0.0, 0.0);
+            limiter.process_frame(&mut left, &mut right);
+        }
+        assert_eq!(limiter.take_gain_reduction(), 1.0);
+    }
+
+    #[test]
+    fn instruments_and_filters_survive_very_low_sample_rates() {
+        for sample_rate in [1, 8, 32, 40] {
+            let synth = PolySynth::new(sample_rate);
+            synth.note_on(60, 100);
+            let drums = DrumSynth::new(sample_rate);
+            for pad in 0..DRUM_PAD_COUNT {
+                drums.note_on(drum_pad_note(pad).unwrap(), 127);
+            }
+            let sample = PadSample::new(std::sync::Arc::from(vec![0.5_f32; 64]), 1, 48_000)
+                .expect("valid sample");
+            let sampler =
+                Sampler::with_samples(sample_rate, std::array::from_fn(|_| Some(sample.clone())));
+            assert!(sampler.set_parameter("filter_cutoff_hz", 1_000.0));
+            sampler.note_on(60, 100);
+            for _ in 0..64 {
+                let (mut left, mut right) = (0.0, 0.0);
+                synth.process_frame(&mut left, &mut right);
+                drums.process_frame(&mut left, &mut right);
+                sampler.process_frame(&mut left, &mut right);
+                assert!(left.is_finite() && right.is_finite(), "rate={sample_rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn true_peak_detects_inter_sample_peaks_between_samples() {
+        // A quarter-rate sine sampled 45 degrees off its crest never lands a
+        // sample on the peak: every sample sits at 0.707 of the true amplitude.
+        let sample_rate = 48_000;
+        let amplitude = 0.5_f64;
+        let samples: Vec<f32> = (0..sample_rate)
+            .map(|index| {
+                (amplitude
+                    * (std::f64::consts::FRAC_PI_2 * index as f64 + std::f64::consts::FRAC_PI_4)
+                        .sin()) as f32
+            })
+            .collect();
+        let sample_peak_db = 20.0 * (amplitude * std::f64::consts::FRAC_1_SQRT_2).log10();
+        let true_peak_db = 20.0 * amplitude.log10();
+        let result = analyze_interleaved(&samples, 1, sample_rate, AnalysisKind::Loudness);
+        let measured = result.loudness.unwrap().true_peak_dbtp;
+        assert!(
+            (measured - true_peak_db).abs() <= 0.2,
+            "measured={measured} true={true_peak_db} sample={sample_peak_db}"
+        );
+    }
+
+    #[test]
+    fn true_peak_is_the_loudest_channel_not_the_downmix() {
+        let sample_rate = 48_000;
+        let mut hard_left = Vec::new();
+        let mut anti_phase = Vec::new();
+        for index in 0..sample_rate {
+            let value = (0.9
+                * (std::f64::consts::TAU * 997.0 * index as f64 / sample_rate as f64).sin())
+                as f32;
+            hard_left.extend([value, 0.0]);
+            anti_phase.extend([value, -value]);
+        }
+        let expected = 20.0 * 0.9_f64.log10();
+        for samples in [hard_left, anti_phase] {
+            let result = analyze_interleaved(&samples, 2, sample_rate, AnalysisKind::Loudness);
+            let measured = result.loudness.unwrap().true_peak_dbtp;
+            assert!((measured - expected).abs() <= 0.1, "measured={measured}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_inspect_every_channel_rather_than_the_downmix() {
+        let sample_rate = 48_000;
+        // Left clips hard while right stays silent: the downmix never reaches full scale.
+        let mut clipped_left = vec![0.0_f32; 2 * 1_000];
+        for frame in 500..504 {
+            clipped_left[frame * 2] = 1.0;
+        }
+        let diagnostics =
+            analyze_interleaved(&clipped_left, 2, sample_rate, AnalysisKind::Diagnostics)
+                .diagnostics
+                .unwrap();
+        assert_eq!(
+            diagnostics.clipping,
+            vec![FrameRange {
+                start_frame: 500,
+                end_frame: 504
+            }]
+        );
+        // Loud anti-phase content cancels in the downmix but is not silence.
+        let anti_phase: Vec<f32> = (0..sample_rate)
+            .flat_map(|index| {
+                let value = (0.5
+                    * (std::f64::consts::TAU * 440.0 * index as f64 / sample_rate as f64).sin())
+                    as f32;
+                [value, -value]
+            })
+            .collect();
+        let diagnostics =
+            analyze_interleaved(&anti_phase, 2, sample_rate, AnalysisKind::Diagnostics)
+                .diagnostics
+                .unwrap();
+        assert!(diagnostics.silence.is_empty(), "{:?}", diagnostics.silence);
     }
 
     fn dominant_frequency(samples: &[f32], sample_rate: u32, low: u32, high: u32) -> f64 {
