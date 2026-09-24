@@ -333,4 +333,62 @@ describe("SettingsModal", () => {
     expect(document.activeElement).toBe(triggerButton);
     triggerButton.remove();
   });
+
+  it("does not let a stale ai_secret_source reply for a previous provider overwrite the current one", async () => {
+    // Two `ai_secret_source` calls are in flight (one per provider); the
+    // second (current) provider's reply arrives first, the first (stale)
+    // provider's reply arrives after. The stale one must not win.
+    const resolvers: Record<string, (value: string) => void> = {};
+    mockInvoke.mockImplementation((cmd: string, args?: { provider?: string }) => {
+      if (cmd === "ai_secret_source") {
+        return new Promise((resolve) => {
+          resolvers[args!.provider!] = resolve;
+        });
+      }
+      if (cmd === "jev_secret_source") return Promise.resolve("missing");
+      return Promise.resolve(null);
+    });
+
+    const renderWithProvider = (provider: "ollama" | "gemini") =>
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={{ ...settings, ai: { ...settings.ai!, provider } }}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            actualSampleRate={48000}
+            actualBufferSize={256}
+            initialTab="ai"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+
+    await act(async () => {
+      renderWithProvider("ollama");
+    });
+    await act(async () => {
+      renderWithProvider("gemini");
+    });
+
+    // Current provider's ("gemini") reply arrives first, reporting a saved secret.
+    await act(async () => {
+      resolvers["gemini"]("keychain");
+    });
+    // The stale ("ollama") request's reply arrives late, reporting no secret.
+    await act(async () => {
+      resolvers["ollama"]("missing");
+    });
+
+    const secretInput = container.querySelector<HTMLInputElement>("#settings-ai-secret");
+    // Must still reflect gemini's "keychain" result, not be clobbered back to "missing"
+    // by the late-arriving reply for the provider that is no longer selected.
+    expect(secretInput?.placeholder).toBe("•••••••• (registered)");
+    expect(container.querySelector("button.danger")).toBeTruthy();
+  });
 });

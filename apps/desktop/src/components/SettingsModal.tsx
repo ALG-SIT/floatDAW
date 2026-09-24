@@ -85,23 +85,34 @@ export default function SettingsModal({
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
+  // Guards against out-of-order IPC replies: switching providers quickly (e.g.
+  // arrow-keying through the <select>) can fire two `ai_secret_source` calls
+  // whose responses arrive in reverse order. Only the reply for the most
+  // recently requested provider may update the displayed badge.
+  const secretRequestRef = useRef(0);
+  const jevSecretRequestRef = useRef(0);
+
   const checkSecret = async (provider: string | null) => {
+    const request = ++secretRequestRef.current;
     if (!provider) {
-      setSecretSource("missing");
+      if (request === secretRequestRef.current) setSecretSource("missing");
       return;
     }
     try {
-      setSecretSource(await invoke<CredentialSource>("ai_secret_source", { provider }));
+      const source = await invoke<CredentialSource>("ai_secret_source", { provider });
+      if (request === secretRequestRef.current) setSecretSource(source);
     } catch {
-      setSecretSource("missing");
+      if (request === secretRequestRef.current) setSecretSource("missing");
     }
   };
 
   const checkJevSecret = async () => {
+    const request = ++jevSecretRequestRef.current;
     try {
-      setJevSecretSource(await invoke<CredentialSource>("jev_secret_source"));
+      const source = await invoke<CredentialSource>("jev_secret_source");
+      if (request === jevSecretRequestRef.current) setJevSecretSource(source);
     } catch {
-      setJevSecretSource("missing");
+      if (request === jevSecretRequestRef.current) setJevSecretSource("missing");
     }
   };
 
