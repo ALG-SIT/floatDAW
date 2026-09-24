@@ -524,6 +524,14 @@ pub enum DesktopError {
     /// Empty MIDI clip length is deliberately bounded at the IPC boundary.
     #[error("MIDI clip bars must be between 1 and 64")]
     InvalidMidiClipBars,
+    /// The metronome gain reaches the RT callback unfiltered, so it is bounded here.
+    #[error("metronome volume must be a finite value between 0 and 1")]
+    InvalidMetronomeVolume,
+}
+
+/// Whether `volume` is an acceptable metronome click gain (the UI slider's 0..=1 range).
+pub(crate) fn is_valid_metronome_volume(volume: f32) -> bool {
+    volume.is_finite() && (0.0..=1.0).contains(&volume)
 }
 
 enum ActiveRecording {
@@ -2401,6 +2409,11 @@ impl DesktopFacade {
 
     /// Toggles the metronome state and updates its volume.
     pub fn set_metronome(&self, enabled: bool, volume: f32) -> Result<(), DesktopError> {
+        // The click is mixed as `sample * volume` in the audio callback: an unbounded gain
+        // from IPC or a hand-edited settings file would clip or blow up the master output.
+        if !is_valid_metronome_volume(volume) {
+            return Err(DesktopError::InvalidMetronomeVolume);
+        }
         let transport = self.service.transport();
         transport.set_metronome_enabled(enabled);
         transport.set_metronome_volume(volume);

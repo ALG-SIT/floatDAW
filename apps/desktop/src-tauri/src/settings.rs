@@ -291,6 +291,19 @@ pub fn load_settings(path: &Path) -> Result<AppSettings, String> {
     serde_json::from_str(&content).map_err(|e| e.to_string())
 }
 
+/// Carries fields owned by other lifecycles over from the stored settings.
+///
+/// Recent projects belong to the startup lifecycle and plug-in preferences to
+/// `set_plugin_preferences`. A general settings save (from the settings panel or an
+/// automation client) holds an older snapshot of both, so writing it verbatim would
+/// silently drop a project opened or a plug-in disabled since that snapshot was read.
+pub fn preserve_lifecycle_owned_fields(settings: &mut AppSettings, settings_path: &Path) {
+    if let Ok(current) = load_settings(settings_path) {
+        settings.recent_projects = current.recent_projects;
+        settings.plugins = current.plugins;
+    }
+}
+
 /// Helper to verify cloud consent from a persisted settings file.
 pub fn verify_cloud_consent_from_path(settings_path: &Path) -> Result<(), String> {
     let settings = load_settings(settings_path)?;
@@ -306,7 +319,20 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> 
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let content = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(path, content).map_err(|e| e.to_string())
+    // Write a sibling file and rename it over the target: a concurrent reader (or a crash
+    // mid-write) must never observe a truncated settings.json, which would fail every later
+    // load until the user repaired the file by hand.
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "settings path has no file name".to_owned())?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = fs::write(&temporary, content).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -388,6 +414,42 @@ mod tests {
         save_settings(&path, &settings).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn concurrent_reader_never_observes_a_partial_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings::default();
+        settings.library.loop_folders = (0..4_000)
+            .map(|index| dir.path().join(format!("loops-{index:05}")))
+            .collect();
+        save_settings(&path, &settings).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let path = path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    save_settings(&path, &settings).unwrap();
+                }
+            })
+        };
+        let mut failures = 0;
+        for _ in 0..300 {
+            if load_settings(&path).is_err() {
+                failures += 1;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(failures, 0, "reader saw a truncated settings.json");
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != "settings.json")
+            .count();
+        assert_eq!(leftovers, 0, "temporary files must not accumulate");
     }
 
     #[test]

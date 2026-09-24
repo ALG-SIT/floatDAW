@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Where an available credential was resolved from, without exposing its value.
 #[derive(Clone, Copy, Debug, serde::Serialize, PartialEq, Eq)]
@@ -49,16 +49,17 @@ pub trait SecretStore: Send + Sync {
     fn delete_secret(&self, key: &str) -> Result<(), String>;
 }
 
-/// In-memory session-only secret store.
+/// In-memory session-only secret store. Clones share the same storage.
+#[derive(Clone)]
 pub struct SessionSecretStore {
-    secrets: Mutex<HashMap<String, String>>,
+    secrets: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl SessionSecretStore {
     /// Creates a new in-memory SessionSecretStore.
     pub fn new() -> Self {
         Self {
-            secrets: Mutex::new(HashMap::new()),
+            secrets: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -89,6 +90,7 @@ impl SecretStore for SessionSecretStore {
 }
 
 /// Production Keychain secret store using the OS credential store.
+#[derive(Clone)]
 pub struct KeychainSecretStore {
     service_name: String,
 }
@@ -134,6 +136,10 @@ impl SecretStore for KeychainSecretStore {
 }
 
 /// Unified manager for managing session-only and keychain secrets for AI providers.
+///
+/// Clones share session-only secrets, so the webview commands and the automation RPC of one
+/// process resolve the same credentials.
+#[derive(Clone)]
 pub struct AiSecretManager {
     session_store: SessionSecretStore,
     keychain_store: KeychainSecretStore,

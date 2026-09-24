@@ -1149,9 +1149,9 @@ pub async fn set_app_settings(
 
     // Recent projects are owned by the startup lifecycle. Preserve them when an older UI
     // settings snapshot is saved so opening a project cannot be lost by a stale write.
-    if let Ok(current) = crate::settings::load_settings(&path) {
-        settings.recent_projects = current.recent_projects;
-        settings.plugins = current.plugins;
+    crate::settings::preserve_lifecycle_owned_fields(&mut settings, &path);
+    if !crate::facade::is_valid_metronome_volume(settings.audio.metronome_volume) {
+        return Err(crate::facade::DesktopError::InvalidMetronomeVolume.to_string());
     }
 
     if !apply_audio {

@@ -51,7 +51,16 @@ use crate::launch::LaunchArgs;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SOCKET_CLIENTS: usize = 32;
+/// A request line that stops making progress for this long closes the connection.
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a connection blocked in `read` re-checks the stop flag. An idle connection
+/// (no partial request buffered) stays open indefinitely, so a client may pause between
+/// requests, e.g. `capture_start`, sleep N seconds, `capture_stop`.
+#[cfg(unix)]
+const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Upper bound for `wait_revision` / `wait_transport`, so a huge `timeout_ms` cannot
+/// overflow the deadline arithmetic.
+const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Discovery file name inside the automation directory.
 pub const DISCOVERY_FILE: &str = "automation.json";
@@ -84,12 +93,42 @@ pub struct AutomationConfig {
     pub config_dir: PathBuf,
     /// Shell sink (e.g. the webview) that RPC-initiated progress events are mirrored to.
     pub mirror_sink: Option<Arc<dyn DynEventSink>>,
+    /// Process state shared with the webview commands when both shells run in one process.
+    pub shared: Option<SharedShellState>,
+}
+
+/// State the Tauri shell manages that the automation RPC must operate on too, rather than on
+/// private copies: session-only credentials, cancellable AI requests, and the plug-in catalog.
+#[derive(Clone)]
+pub struct SharedShellState {
+    /// Credential manager used by the webview commands.
+    pub secrets: crate::secrets::AiSecretManager,
+    /// In-flight AI request registry used by the webview commands.
+    pub ai_registry: crate::ai_provider::AiRequestRegistry,
+    /// App-level plug-in catalog used by the webview commands.
+    pub catalog: crate::plugin_catalog::PluginCatalogManager,
+}
+
+impl Default for SharedShellState {
+    fn default() -> Self {
+        Self {
+            secrets: crate::secrets::AiSecretManager::new(),
+            ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
+        }
+    }
 }
 
 impl AutomationConfig {
     /// Mirrors RPC-initiated import/export progress into `sink` as well as RPC subscribers.
     pub fn with_mirror_sink(mut self, sink: Arc<dyn DynEventSink>) -> Self {
         self.mirror_sink = Some(sink);
+        self
+    }
+
+    /// Makes the RPC operate on the shell's credentials, AI requests, and plug-in catalog.
+    pub fn with_shared_state(mut self, shared: SharedShellState) -> Self {
+        self.shared = Some(shared);
         self
     }
 
@@ -105,6 +144,7 @@ impl AutomationConfig {
             project_dir,
             config_dir,
             mirror_sink: None,
+            shared: None,
         }
     }
 }
@@ -125,6 +165,27 @@ pub struct AutomationContext {
 }
 
 impl AutomationContext {
+    fn new(
+        runtime: Arc<DesktopRuntime>,
+        events: EventBroadcaster,
+        config: &AutomationConfig,
+    ) -> Self {
+        let shared = config.shared.clone().unwrap_or_default();
+        Self {
+            runtime,
+            events,
+            capture: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            started: Instant::now(),
+            config_dir: config.config_dir.clone(),
+            secrets: shared.secrets,
+            mirror_sink: config.mirror_sink.clone(),
+            ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
+            ai_registry: shared.ai_registry,
+            catalog: shared.catalog,
+        }
+    }
+
     /// The facade all methods are routed through.
     pub fn facade(&self) -> &DesktopFacade {
         &self.runtime.facade
@@ -343,6 +404,12 @@ fn param_opt<T: serde::de::DeserializeOwned>(
             .map(Some)
             .map_err(|error| RpcError::new(format!("invalid param {name:?}: {error}"))),
     }
+}
+
+/// Deadline for a `wait_*` method: 5 s by default, capped at [`MAX_WAIT`].
+fn wait_deadline(timeout_ms: Option<u64>) -> Instant {
+    let timeout = Duration::from_millis(timeout_ms.unwrap_or(5_000)).min(MAX_WAIT);
+    Instant::now() + timeout
 }
 
 fn ok<T: Serialize>(value: T) -> RpcResult {
@@ -620,8 +687,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "wait_revision" => {
             let min_revision: u64 = param(params, "min_revision")?;
-            let timeout_ms: u64 = param_opt(params, "timeout_ms")?.unwrap_or(5_000);
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let deadline = wait_deadline(param_opt(params, "timeout_ms")?);
             loop {
                 let revision = facade.revision()?;
                 if revision >= min_revision {
@@ -637,8 +703,7 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "wait_transport" => {
             let playing: bool = param(params, "playing")?;
-            let timeout_ms: u64 = param_opt(params, "timeout_ms")?.unwrap_or(5_000);
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let deadline = wait_deadline(param_opt(params, "timeout_ms")?);
             loop {
                 let state = facade.query_state()?;
                 if state.transport.playing == playing {
@@ -880,8 +945,13 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         }
         "get_app_settings" => ok(crate::settings::load_settings(&ctx.settings_path())?),
         "set_app_settings" => {
-            let settings: crate::settings::AppSettings = param(params, "settings")?;
+            let mut settings: crate::settings::AppSettings = param(params, "settings")?;
             let apply_audio: bool = param_opt(params, "apply_audio")?.unwrap_or(false);
+            // Same stale-snapshot protection as the Tauri command.
+            crate::settings::preserve_lifecycle_owned_fields(&mut settings, &ctx.settings_path());
+            if !crate::facade::is_valid_metronome_volume(settings.audio.metronome_volume) {
+                return Err(crate::facade::DesktopError::InvalidMetronomeVolume.into());
+            }
             if apply_audio {
                 if let Some(audio_host) = ctx
                     .runtime
@@ -1218,7 +1288,6 @@ struct AutomationHttpServer {
     cancellation: tokio_util::sync::CancellationToken,
     join: tokio::task::JoinHandle<()>,
     address: std::net::SocketAddr,
-    token: Arc<Mutex<String>>,
 }
 
 impl Drop for AutomationHttpServer {
@@ -1250,23 +1319,14 @@ impl AutomationServer {
             <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
         )?;
         listener.set_nonblocking(true)?;
-        let ctx = Arc::new(AutomationContext {
-            runtime,
-            events,
-            capture: Mutex::new(None),
-            shutdown: AtomicBool::new(false),
-            started: Instant::now(),
-            config_dir: config.config_dir.clone(),
-            secrets: crate::secrets::AiSecretManager::new(),
-            mirror_sink: config.mirror_sink.clone(),
-            ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
-            ai_registry: crate::ai_provider::AiRequestRegistry::new(),
-            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
-        });
+        let ctx = Arc::new(AutomationContext::new(runtime, events, &config));
+        // The token exists before any listener accepts a request: an HTTP server started
+        // with a placeholder would briefly authorize an empty bearer token.
+        let token = Uuid::new_v4().to_string();
         let http = match config.http_port {
             Some(port) => Some(AutomationHttpServer::start(
                 Arc::clone(&ctx),
-                String::new(),
+                token.clone(),
                 port,
             )?),
             None => None,
@@ -1274,14 +1334,11 @@ impl AutomationServer {
         let http_url = http.as_ref().map(|server| server.url());
         let discovery = AutomationDiscovery {
             socket_path: socket_path.clone(),
-            token: Uuid::new_v4().to_string(),
+            token,
             pid: std::process::id(),
             http_url,
             project_dir: config.project_dir.clone(),
         };
-        if let Some(server) = http.as_ref() {
-            server.set_token(discovery.token.clone());
-        }
         let discovery_path = config.dir.join(DISCOVERY_FILE);
         let tmp = config
             .dir
@@ -1324,32 +1381,20 @@ impl AutomationServer {
         config: AutomationConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&config.dir)?;
-        let ctx = Arc::new(AutomationContext {
-            runtime,
-            events,
-            capture: Mutex::new(None),
-            shutdown: AtomicBool::new(false),
-            started: Instant::now(),
-            config_dir: config.config_dir.clone(),
-            secrets: crate::secrets::AiSecretManager::new(),
-            mirror_sink: config.mirror_sink.clone(),
-            ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
-            ai_registry: crate::ai_provider::AiRequestRegistry::new(),
-            catalog: crate::plugin_catalog::PluginCatalogManager::default(),
-        });
+        let ctx = Arc::new(AutomationContext::new(runtime, events, &config));
+        let token = Uuid::new_v4().to_string();
         let http = AutomationHttpServer::start(
             Arc::clone(&ctx),
-            String::new(),
+            token.clone(),
             config.http_port.unwrap_or(0),
         )?;
         let discovery = AutomationDiscovery {
             socket_path: PathBuf::new(),
-            token: Uuid::new_v4().to_string(),
+            token,
             pid: std::process::id(),
             http_url: Some(http.url()),
             project_dir: config.project_dir,
         };
-        http.set_token(discovery.token.clone());
         let discovery_path = config.dir.join(DISCOVERY_FILE);
         let tmp = config
             .dir
@@ -1406,10 +1451,9 @@ impl AutomationHttpServer {
         let runtime = tokio::runtime::Runtime::new()?;
         let cancellation = tokio_util::sync::CancellationToken::new();
         let cancellation_for_server = cancellation.clone();
-        let token = Arc::new(Mutex::new(token));
         let state = HttpState {
             ctx,
-            token: Arc::clone(&token),
+            token: Arc::from(token),
         };
         let listener = runtime.block_on(tokio::net::TcpListener::bind((
             std::net::Ipv4Addr::LOCALHOST,
@@ -1434,25 +1478,18 @@ impl AutomationHttpServer {
             cancellation,
             join,
             address,
-            token,
         })
     }
 
     fn url(&self) -> String {
         format!("http://{}", self.address)
     }
-
-    fn set_token(&self, token: String) {
-        if let Ok(mut current) = self.token.lock() {
-            *current = token;
-        }
-    }
 }
 
 #[derive(Clone)]
 struct HttpState {
     ctx: Arc<AutomationContext>,
-    token: Arc<Mutex<String>>,
+    token: Arc<str>,
 }
 
 async fn http_invoke(
@@ -1542,16 +1579,27 @@ async fn http_preflight() -> Response {
     with_cors(response)
 }
 
-fn http_authorized(headers: &HeaderMap, token: &Arc<Mutex<String>>) -> bool {
+fn http_authorized(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|candidate| {
-            token
-                .lock()
-                .is_ok_and(|expected| candidate == expected.as_str())
+        .is_some_and(|candidate| token_matches(candidate, expected))
+}
+
+/// Compares a presented token with the launch token. An empty launch token never
+/// authorizes anything, and the comparison does not stop at the first differing byte.
+fn token_matches(candidate: &str, expected: &str) -> bool {
+    if expected.is_empty() || candidate.len() != expected.len() {
+        return false;
+    }
+    candidate
+        .bytes()
+        .zip(expected.bytes())
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
         })
+        == 0
 }
 
 fn with_cors(mut response: Response) -> Response {
@@ -1606,30 +1654,28 @@ fn accept_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 // Accepted sockets inherit the listener's non-blocking flag on some platforms;
-                // per-connection threads want blocking reads.
+                // per-connection threads want blocking reads that wake up to check `stop`.
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
-                if stream.set_read_timeout(Some(SOCKET_READ_TIMEOUT)).is_err() {
+                if stream.set_read_timeout(Some(SOCKET_POLL_INTERVAL)).is_err() {
                     continue;
                 }
-                if active_clients.fetch_add(1, Ordering::AcqRel) >= MAX_SOCKET_CLIENTS {
-                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                let Some(slot) = ClientSlot::acquire(&active_clients) else {
                     continue;
-                }
+                };
                 let ctx = Arc::clone(&ctx);
                 let token = token.clone();
                 let stop = Arc::clone(&stop);
-                let clients = Arc::clone(&active_clients);
-                let spawn = std::thread::Builder::new()
+                // The slot moves into the thread and is released by `Drop`, so a panicking
+                // dispatch arm cannot leak it and eventually lock every client out. If the
+                // spawn fails the closure (and the slot with it) is dropped right here.
+                let _ = std::thread::Builder::new()
                     .name("float-automation-client".to_owned())
                     .spawn(move || {
+                        let _slot = slot;
                         handle_client(stream, &token, ctx, stop);
-                        clients.fetch_sub(1, Ordering::AcqRel);
                     });
-                if spawn.is_err() {
-                    active_clients.fetch_sub(1, Ordering::AcqRel);
-                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1640,12 +1686,91 @@ fn accept_loop(
     }
 }
 
+/// One counted connection; released on drop, including when its thread unwinds.
+#[cfg(unix)]
+struct ClientSlot(Arc<AtomicUsize>);
+
+#[cfg(unix)]
+impl ClientSlot {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_SOCKET_CLIENTS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(unix)]
 fn write_line(stream: &Mutex<UnixStream>, value: &Value) -> bool {
     let Ok(mut stream) = stream.lock() else {
         return false;
     };
     serde_json::to_writer(&mut *stream, value).is_ok() && stream.write_all(b"\n").is_ok()
+}
+
+/// Outcome of reading one request line from a client socket.
+#[cfg(unix)]
+enum LineRead {
+    /// A complete line (including the trailing newline).
+    Line(Vec<u8>),
+    /// The peer closed the connection or the server is stopping.
+    Closed,
+    /// The line exceeded [`MAX_RPC_LINE_BYTES`] or stalled mid-line for
+    /// [`SOCKET_READ_TIMEOUT`].
+    Rejected,
+}
+
+/// Reads one newline-terminated request.
+///
+/// The socket has a short read timeout only so the loop can observe `stop`. Waiting between
+/// requests is unbounded; only a partially received line is subject to the stall limit, which
+/// is what keeps a slow or stuck writer from pinning the connection.
+#[cfg(unix)]
+fn read_request_line<R: BufRead>(reader: &mut R, stop: &AtomicBool) -> LineRead {
+    let mut line = Vec::new();
+    let mut last_progress = Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return LineRead::Closed;
+        }
+        let remaining = (MAX_RPC_LINE_BYTES + 1).saturating_sub(line.len()) as u64;
+        let before = line.len();
+        let result = reader.by_ref().take(remaining).read_until(b'\n', &mut line);
+        if line.len() > before {
+            last_progress = Instant::now();
+        }
+        match result {
+            Ok(0) => return LineRead::Closed,
+            Ok(_) if line.ends_with(b"\n") => return LineRead::Line(line),
+            // Limit reached without a newline, or EOF mid-line (the next read returns 0).
+            Ok(_) if line.len() > MAX_RPC_LINE_BYTES => return LineRead::Rejected,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if line.len() > MAX_RPC_LINE_BYTES {
+                    return LineRead::Rejected;
+                }
+                if !line.is_empty() && last_progress.elapsed() >= SOCKET_READ_TIMEOUT {
+                    return LineRead::Rejected;
+                }
+            }
+            Err(_) => return LineRead::Closed,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1662,21 +1787,24 @@ fn handle_client(
     let mut subscribed = false;
     let mut reader = BufReader::new(reader);
     loop {
-        let mut line = String::new();
-        let read = (&mut reader)
-            .take((MAX_RPC_LINE_BYTES + 1) as u64)
-            .read_line(&mut line);
-        let Ok(read) = read else { break };
-        if read == 0 {
-            break;
-        }
-        if line.len() > MAX_RPC_LINE_BYTES || !line.ends_with('\n') {
+        let line = match read_request_line(&mut reader, &stop) {
+            LineRead::Line(line) => line,
+            LineRead::Closed => break,
+            LineRead::Rejected => {
+                let _ = write_line(
+                    &writer,
+                    &json!({ "id": Value::Null, "error": RpcError::new("request line exceeds the limit or timed out") }),
+                );
+                break;
+            }
+        };
+        let Ok(line) = String::from_utf8(line) else {
             let _ = write_line(
                 &writer,
-                &json!({ "id": Value::Null, "error": RpcError::new("request line exceeds the limit or timed out") }),
+                &json!({ "id": Value::Null, "error": RpcError::new("invalid request: not UTF-8") }),
             );
-            break;
-        }
+            continue;
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -1690,7 +1818,11 @@ fn handle_client(
                 continue;
             }
         };
-        if request.token.as_deref() != Some(token) {
+        if !request
+            .token
+            .as_deref()
+            .is_some_and(|candidate| token_matches(candidate, token))
+        {
             let _ = write_line(
                 &writer,
                 &json!({ "id": request.id, "error": RpcError::new("invalid or missing token") }),
@@ -1705,22 +1837,7 @@ fn handle_client(
                 let stop = Arc::clone(&stop);
                 let _ = std::thread::Builder::new()
                     .name("float-automation-events".to_owned())
-                    .spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            match receiver.recv_timeout(Duration::from_millis(100)) {
-                                Ok(event) => {
-                                    if !write_line(
-                                        &writer,
-                                        &json!({ "event": event.event, "payload": event.payload }),
-                                    ) {
-                                        break;
-                                    }
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                            }
-                        }
-                    });
+                    .spawn(move || forward_events(&receiver, &writer, &stop));
             }
             let _ = write_line(
                 &writer,
@@ -1738,8 +1855,75 @@ fn handle_client(
     }
 }
 
+/// Pushes broadcast events to one subscribed connection.
+///
+/// The broadcaster drops a subscriber whose bounded queue overflows. The connection is then
+/// shut down, so the client observes the loss as a disconnect (and resyncs from a fresh
+/// `query_state`) instead of silently waiting on a stream that will never deliver again.
+#[cfg(unix)]
+fn forward_events(
+    receiver: &std::sync::mpsc::Receiver<BroadcastEvent>,
+    writer: &Mutex<UnixStream>,
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => {
+                if !write_line(
+                    writer,
+                    &json!({ "event": event.event, "payload": event.payload }),
+                ) {
+                    return;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(stream) = writer.lock() {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Reads the discovery file for a project (client side).
 pub fn read_discovery(automation_dir: &Path) -> Result<AutomationDiscovery, std::io::Error> {
     let text = std::fs::read_to_string(automation_dir.join(DISCOVERY_FILE))?;
     serde_json::from_str(&text).map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bearer(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn empty_launch_token_authorizes_nobody() {
+        // The HTTP listener used to start with an empty token and receive the real one
+        // afterwards; an empty `Bearer ` header was accepted in that window.
+        assert!(!http_authorized(&bearer("Bearer "), ""));
+        assert!(!http_authorized(&HeaderMap::new(), ""));
+    }
+
+    #[test]
+    fn http_token_must_match_exactly() {
+        let token = "0f7c1e6a-2b1d-4c1e-9f0a-3d7b8c9e1f20";
+        assert!(http_authorized(&bearer(&format!("Bearer {token}")), token));
+        assert!(!http_authorized(
+            &bearer(&format!("Bearer {token}x")),
+            token
+        ));
+        assert!(!http_authorized(
+            &bearer(&format!("Bearer {}", &token[1..])),
+            token
+        ));
+        assert!(!http_authorized(&bearer(token), token));
+        assert!(!token_matches("", token));
+    }
 }

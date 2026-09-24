@@ -165,10 +165,13 @@ pub fn boot_runtime<P: StartupPrompter>(
         let buffer_size = settings.audio.buffer_size.unwrap_or(256);
         let device_id = settings.audio.output_device.clone();
 
-        // Apply metronome volume default on startup
-        service
-            .transport()
-            .set_metronome_volume(settings.audio.metronome_volume);
+        // Apply the saved metronome volume on startup; an out-of-range value from a
+        // hand-edited settings file keeps the engine default instead of reaching the RT mix.
+        if crate::facade::is_valid_metronome_volume(settings.audio.metronome_volume) {
+            service
+                .transport()
+                .set_metronome_volume(settings.audio.metronome_volume);
+        }
 
         let backend = Arc::new(Mutex::new(BackendStatusView {
             state: "starting".to_owned(),

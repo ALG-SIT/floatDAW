@@ -1119,6 +1119,16 @@ fn initialize_selected_runtime(
         drafts,
     } = booted;
     let runtime = Arc::new(runtime);
+    // One instance each for the webview commands and the automation RPC: session-only
+    // credentials, cancellable AI requests, and the plug-in catalog are process state.
+    let shared = crate::automation::SharedShellState {
+        secrets: crate::secrets::AiSecretManager::new(),
+        ai_registry: crate::ai_provider::AiRequestRegistry::new(),
+        catalog: app
+            .state::<crate::plugin_catalog::PluginCatalogManager>()
+            .inner()
+            .clone(),
+    };
     if args.automation {
         let events = crate::events::EventBroadcaster::default();
         spawn_event_pump(events.clone(), facade.clone());
@@ -1132,7 +1142,8 @@ fn initialize_selected_runtime(
                 &facade,
                 options.config_dir.clone(),
             )
-            .with_mirror_sink(Arc::new(app.clone())),
+            .with_mirror_sink(Arc::new(app.clone()))
+            .with_shared_state(shared.clone()),
         ) {
             Ok(server) => server,
             Err(error) => {
@@ -1162,8 +1173,8 @@ fn initialize_selected_runtime(
     let provider: std::sync::Arc<dyn crate::ai_provider::AiProvider> =
         std::sync::Arc::new(crate::ai_provider::RealAiProvider);
     app.manage(provider);
-    app.manage(crate::ai_provider::AiRequestRegistry::new());
-    app.manage(crate::secrets::AiSecretManager::new());
+    app.manage(shared.ai_registry);
+    app.manage(shared.secrets);
     launch_document.set_state(StartupPhase::Ready, None);
     spawn_autosave_timer(facade.clone());
     spawn_event_pump(app.clone(), facade);
