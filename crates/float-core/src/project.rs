@@ -1973,7 +1973,11 @@ impl Project {
         })
     }
 
-    /// Resamples the project snapshot to a new sample rate, scaling all absolute clip positions and durations.
+    /// Resamples the project snapshot to a new sample rate.
+    ///
+    /// Every sample-domain value is rescaled: absolute clip placements, sample extents and
+    /// fades, audio source ranges (media proxies are re-rendered at the new rate), absolute
+    /// automation points and markers, creative-intent sections, and the loop region.
     pub fn resample(&self, new_sample_rate: u32) -> Result<Self, ProjectError> {
         let old_sample_rate = self.meta.sample_rate();
         if old_sample_rate == new_sample_rate {
@@ -1989,61 +1993,51 @@ impl Project {
             self.meta.meter_map().clone(),
         )?;
 
+        let scale = |samples: i64| scale_sample_count(samples, old_sample_rate, new_sample_rate);
+        let scale_placement = |placement: ClipPlacement| match placement {
+            ClipPlacement::Absolute { start } => ClipPlacement::Absolute {
+                start: SampleTime::new(scale(start.get()))
+                    .expect("scaling a non-negative sample stays non-negative"),
+            },
+            musical @ ClipPlacement::Musical { .. } => musical,
+        };
+        let scale_duration = |duration: DurationValue| match duration {
+            DurationValue::Samples(len) => DurationValue::Samples(scale(len)),
+            musical @ DurationValue::Musical(_) => musical,
+        };
+
         let mut new_tracks = Vec::new();
         for track in self.tracks.iter() {
             let mut new_clips = Vec::new();
             for clip in track.clips.iter() {
-                let new_placement = match clip.placement {
-                    ClipPlacement::Absolute { start } => {
-                        let old_samples = start.get() as f64;
-                        let new_samples = (old_samples * new_sample_rate as f64
-                            / old_sample_rate as f64)
-                            .round() as i64;
-                        ClipPlacement::Absolute {
-                            start: SampleTime::new(new_samples).unwrap(),
-                        }
-                    }
-                    ClipPlacement::Musical { start } => ClipPlacement::Musical { start },
-                };
+                let new_placement = scale_placement(clip.placement);
                 let new_extent = match clip.extent {
-                    ClipExtent::Samples { len } => {
-                        let old_len = len as f64;
-                        let new_len = (old_len * new_sample_rate as f64 / old_sample_rate as f64)
-                            .round() as i64;
-                        ClipExtent::Samples { len: new_len }
-                    }
-                    ClipExtent::Musical { len } => ClipExtent::Musical { len },
+                    ClipExtent::Samples { len } => ClipExtent::Samples { len: scale(len) },
+                    musical @ ClipExtent::Musical { .. } => musical,
                 };
 
                 let mut new_fades = clip.fades;
-                if let Some(in_fade) = &mut new_fades.fade_in {
-                    in_fade.len = match in_fade.len {
-                        DurationValue::Samples(len) => {
-                            let new_len = (len as f64 * new_sample_rate as f64
-                                / old_sample_rate as f64)
-                                .round() as i64;
-                            DurationValue::Samples(new_len)
-                        }
-                        DurationValue::Musical(beats) => DurationValue::Musical(beats),
-                    };
+                for fade in [&mut new_fades.fade_in, &mut new_fades.fade_out]
+                    .into_iter()
+                    .flatten()
+                {
+                    fade.len = scale_duration(fade.len);
                 }
-                if let Some(out_fade) = &mut new_fades.fade_out {
-                    out_fade.len = match out_fade.len {
-                        DurationValue::Samples(len) => {
-                            let new_len = (len as f64 * new_sample_rate as f64
-                                / old_sample_rate as f64)
-                                .round() as i64;
-                            DurationValue::Samples(new_len)
-                        }
-                        DurationValue::Musical(beats) => DurationValue::Musical(beats),
-                    };
+
+                // Media proxies are re-rendered at the new rate, so the source range, which is
+                // counted in proxy samples, must follow them.
+                let mut new_content = clip.content.clone();
+                if let ClipContent::Audio(audio) = &mut new_content {
+                    audio.source_start = SampleTime::new(scale(audio.source_start.get()))
+                        .expect("scaling a non-negative sample stays non-negative");
+                    audio.source_len = scale(audio.source_len);
                 }
 
                 let mut new_clip = Clip::new(
                     clip.id,
                     new_placement,
                     new_extent,
-                    clip.content.clone(),
+                    new_content,
                     new_fades,
                     clip.gain,
                 )?;
@@ -2055,17 +2049,61 @@ impl Project {
 
             let mut new_track = track.clone();
             new_track.clips = Arc::new(new_clips);
+            for lane in new_track.automation_mut() {
+                for point in lane.points_mut() {
+                    point.at = scale_placement(point.at);
+                }
+            }
             new_tracks.push(new_track);
         }
 
-        let scale_loop_sample = |sample: u64| {
-            ((sample as f64 * new_sample_rate as f64 / old_sample_rate as f64).round()) as u64
+        let scale_u64 = |sample: u64| {
+            u64::try_from(scale_sample_count(
+                i64::try_from(sample).unwrap_or(i64::MAX),
+                old_sample_rate,
+                new_sample_rate,
+            ))
+            .unwrap_or(u64::MAX)
         };
-        let loop_region = LoopRegion::new(
-            self.loop_region.enabled(),
-            scale_loop_sample(self.loop_region.start()),
-            scale_loop_sample(self.loop_region.end()),
-        )?;
+        // Keep a non-empty range non-empty even when rounding collapses a very short one.
+        let scale_range = |start: u64, end: u64| {
+            let new_start = scale_u64(start);
+            let new_end = scale_u64(end);
+            if start < end && new_end <= new_start {
+                (new_start, new_start.saturating_add(1))
+            } else {
+                (new_start, new_end)
+            }
+        };
+        let (loop_start, loop_end) = scale_range(self.loop_region.start(), self.loop_region.end());
+        let loop_region = LoopRegion::new(self.loop_region.enabled(), loop_start, loop_end)?;
+
+        let markers = self
+            .markers
+            .iter()
+            .cloned()
+            .map(|mut marker| {
+                marker.position = scale_placement(marker.position);
+                marker
+            })
+            .collect();
+
+        let creative_intents = self
+            .creative_intents
+            .iter()
+            .cloned()
+            .map(|mut intent| {
+                if let IntentScope::Section {
+                    start_sample,
+                    end_sample,
+                    ..
+                } = &mut intent.scope
+                {
+                    (*start_sample, *end_sample) = scale_range(*start_sample, *end_sample);
+                }
+                intent
+            })
+            .collect();
 
         let pool = self
             .pool
@@ -2087,8 +2125,8 @@ impl Project {
             new_tracks,
             (*self.mixer).clone(),
             pool,
-            self.markers.iter().cloned().collect(),
-            self.creative_intents.iter().cloned().collect(),
+            markers,
+            creative_intents,
             loop_region,
         )
     }
@@ -2262,6 +2300,13 @@ impl Project {
         }
         None
     }
+}
+
+/// Rescales a non-negative sample count between sample rates, rounding half up exactly.
+fn scale_sample_count(samples: i64, old_sample_rate: u32, new_sample_rate: u32) -> i64 {
+    let old = i128::from(old_sample_rate);
+    let numerator = i128::from(samples.max(0)) * i128::from(new_sample_rate) * 2 + old;
+    i64::try_from(numerator / (old * 2)).unwrap_or(i64::MAX)
 }
 
 fn validate_intent_scope(project: &Project, scope: &IntentScope) -> Result<(), ProjectError> {

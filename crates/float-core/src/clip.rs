@@ -45,6 +45,12 @@ pub enum ClipModelError {
         /// Inclusive maximum.
         maximum: u16,
     },
+    /// A duration that must be strictly positive was zero.
+    #[error("{field} must be greater than zero")]
+    ZeroDuration {
+        /// Name of the rejected duration field.
+        field: &'static str,
+    },
     /// A sample nudge was requested for a musical placement.
     #[error("sample nudge requires an absolute clip placement")]
     SampleNudgeRequiresAbsolutePlacement,

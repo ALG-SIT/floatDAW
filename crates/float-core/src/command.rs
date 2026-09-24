@@ -2410,7 +2410,7 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
         Command::TransposeNotes(command) => {
             let semitones = command.semitones;
             replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
-                note.key = (note.key as i32 + semitones).clamp(0, 127) as u8;
+                note.key = i32::from(note.key).saturating_add(semitones).clamp(0, 127) as u8;
                 Some(note)
             })?;
         }
@@ -2420,11 +2420,15 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
             let velocity_range = command.velocity_range as f64;
             replace_notes(project, command.clip_id, &command.note_ids, |mut note| {
                 let timing_offset = (rng.next_bilateral() * timing_range).round() as i64;
-                let new_start = (note.start.get() + timing_offset).max(0);
+                // Float-to-int casts saturate, so a huge range yields an offset near the
+                // integer limits; saturate the addition instead of overflowing.
+                let new_start = note.start.get().saturating_add(timing_offset).max(0);
                 note.start = BeatTick::new(new_start).ok()?;
 
                 let velocity_offset = (rng.next_bilateral() * velocity_range).round() as i32;
-                note.velocity = (note.velocity as i32 + velocity_offset).clamp(1, 127) as u8;
+                note.velocity = i32::from(note.velocity)
+                    .saturating_add(velocity_offset)
+                    .clamp(1, 127) as u8;
                 Some(note)
             })?;
         }
@@ -2482,6 +2486,9 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::AddClip(command) => {
             command.extent.validate()?;
             command.content.validate()?;
+            if let ClipContent::Midi(midi) = &command.content {
+                validate_new_notes(&midi.notes)?;
+            }
             Clip::new(
                 command.clip,
                 command.placement,
@@ -2556,7 +2563,7 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         }
         Command::SetClipLoop(_) => {}
         Command::AddNotes(command) => {
-            validate_notes(&command.notes)?;
+            validate_new_notes(&command.notes)?;
         }
         Command::DeleteNotes(command) => {
             validate_notes(&command.notes)?;
@@ -2681,6 +2688,14 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::QuantizeNotes(command) => {
             validate_notes(&command.note_ids)?;
             command.grid.validate()?;
+            // A zero grid makes the snap target 0/0 = NaN, which casts to tick 0 and would
+            // silently move every selected note to the clip start.
+            if command.grid == BeatTick::ZERO {
+                return Err(ClipModelError::ZeroDuration {
+                    field: "quantize grid",
+                }
+                .into());
+            }
             if !command.strength.is_finite() || command.strength < 0.0 || command.strength > 1.0 {
                 return Err(ClipModelError::NonFiniteValue {
                     field: "quantize strength",
@@ -2954,7 +2969,7 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
         }
         Command::AddNotes(command) => {
             midi_content(project, command.clip)?;
-            validate_notes(&command.notes)?;
+            validate_new_notes(&command.notes)?;
         }
         Command::DeleteNotes(command) => {
             ensure_notes_exist(project, command.clip, &command.notes)?;
@@ -3829,7 +3844,33 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             after: clip_state(&after, command.clip_id).map(DiffValue::Clip),
             quantize_error_samples: None,
         },
-        _ => return StructuredDiff::empty(),
+        Command::LoadPluginPreset(command) => DiffChange {
+            target: DiffTarget::Effect(command.instance),
+            operation: DiffOperation::Set,
+            before: find_effect(project, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            after: find_effect(&after, command.instance)
+                .ok()
+                .cloned()
+                .map(DiffValue::Effect),
+            quantize_error_samples: None,
+        },
+        Command::ReplacePluginChain(command) => track_change(project, &after, command.track),
+        Command::AddAutomationPoint(AddAutomationPoint { target, .. })
+        | Command::SetAutomationCurve(SetAutomationCurve { target, .. })
+        | Command::ClearAutomation(ClearAutomation { target, .. }) => {
+            // Lanes are owned by a track; the lane exists in `after` even when this command
+            // created it, so resolve the owner there.
+            let Some(track) = automation_lane_track(&after, target) else {
+                return StructuredDiff::empty();
+            };
+            track_change(project, &after, track)
+        }
+        // Described above as a two-clip change; kept here so this match stays exhaustive
+        // and every new command kind must choose its diff explicitly.
+        Command::SetCrossfade(_) => return StructuredDiff::empty(),
     };
 
     let affected_entities = match command {
@@ -4060,6 +4101,25 @@ fn validate_notes(notes: &[Note]) -> Result<(), CommandError> {
         note.start.validate()?;
         note.len.validate()?;
         validate_velocity(note.velocity)?;
+    }
+    Ok(())
+}
+
+/// Validates notes a command introduces, which must also carry a 7-bit MIDI key.
+///
+/// Commands that only reference existing notes keep using [`validate_notes`] so notes
+/// persisted before this check remain addressable for deletion or repair.
+fn validate_new_notes(notes: &[Note]) -> Result<(), CommandError> {
+    validate_notes(notes)?;
+    for note in notes {
+        if note.key > 127 {
+            return Err(ClipModelError::InvalidMidiValue {
+                field: "MIDI key",
+                value: u16::from(note.key),
+                maximum: 127,
+            }
+            .into());
+        }
     }
     Ok(())
 }
@@ -4803,6 +4863,27 @@ fn read_track_param(track: &Track, template: TrackParam) -> TrackParam {
         TrackParam::Mute(_) => TrackParam::Mute(track.mute()),
         TrackParam::Solo(_) => TrackParam::Solo(track.solo()),
     }
+}
+
+fn track_change(project: &Project, after: &Project, track: TrackId) -> DiffChange {
+    DiffChange {
+        target: DiffTarget::Track(track),
+        operation: DiffOperation::Set,
+        before: project.track(track).cloned().map(DiffValue::Track),
+        after: after.track(track).cloned().map(DiffValue::Track),
+        quantize_error_samples: None,
+    }
+}
+
+fn automation_lane_track(project: &Project, target: &str) -> Option<TrackId> {
+    let parsed = parse_automation_target(target).ok()?;
+    project.tracks().iter().find_map(|track| {
+        track
+            .automation()
+            .iter()
+            .any(|lane| automation_target_matches(&parsed, lane.target()))
+            .then_some(track.id())
+    })
 }
 
 fn clip_state(project: &Project, clip: ClipId) -> Option<ClipState> {
