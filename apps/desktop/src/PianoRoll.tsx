@@ -660,7 +660,9 @@ export function PianoRoll({
         setSelectedNotes((prev) => {
           if (e.shiftKey) {
             if (isNoteSelected(clickedNote!, prev)) {
-              return prev.filter((n) => n !== clickedNote);
+              // Compare by value: the selection may hold objects from an
+              // earlier projection that are equal but not identical.
+              return prev.filter((n) => !isNoteSelected(n, [clickedNote!]));
             }
             return [...prev, clickedNote!];
           } else {

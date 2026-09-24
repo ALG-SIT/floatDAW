@@ -544,4 +544,24 @@ describe("TrackSends", () => {
     });
   });
 
+  describe("send gain accessibility", () => {
+    it("names each send gain knob after its destination instead of a bare English 'Gain'", async () => {
+      const toBus: SendRoute = {
+        source: audioTrack1.track_id, destination: busTrack1.track_id, gain: -6,
+        enabled: true, pre_fader: false, source_output: null, destination_input: null,
+      };
+      const toBass: SendRoute = {
+        source: audioTrack1.track_id, destination: audioTrack2.track_id, gain: -12,
+        enabled: true, pre_fader: false, source_output: null,
+        destination_input: { instance: "inst-comp-2", bus: 1 },
+      };
+      await renderTrackSends({ sends: [toBus, toBass] });
+      const labels = Array.from(container.querySelectorAll<HTMLInputElement>(".send-controls input[type=range]"))
+        .map((input) => input.getAttribute("aria-label"));
+      expect(labels).toHaveLength(2);
+      expect(new Set(labels).size).toBe(2);
+      expect(labels[0]).toContain("Reverb Bus");
+      expect(labels[1]).toContain("Bass");
+    });
+  });
 });

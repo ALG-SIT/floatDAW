@@ -207,4 +207,31 @@ describe("runImportJob", () => {
     expect(backend.calls.filter((call) => call === "listen")).toHaveLength(3);
     expect(backend.calls.filter((call) => call === "unlisten")).toHaveLength(3);
   });
+  it("does not leak an unhandled rejection when a failed event precedes a rejected invoke", async () => {
+    // Node's process object (vitest runs this file in the node environment; the app tsconfig
+    // has no Node typings, so describe the two methods used here).
+    const nodeProcess = (globalThis as unknown as {
+      process: {
+        on(event: "unhandledRejection", listener: (reason: unknown) => void): void;
+        off(event: "unhandledRejection", listener: (reason: unknown) => void): void;
+      };
+    }).process;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    nodeProcess.on("unhandledRejection", onUnhandled);
+    try {
+      const backend = createBackend();
+      backend.setOnInvoke(() => backend.emit(progress("job-8", "failed", { error: "decode" })));
+      backend.setInvokeResult(Promise.reject(new Error("import command failed")));
+
+      await expect(
+        runImportJob(backend.deps, { path: "/a/kick.wav", trackId: "t", startSample: 0, jobId: "job-8" }),
+      ).rejects.toThrow("import command failed");
+      // Give Node a turn to report any rejection that nobody observed.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      nodeProcess.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

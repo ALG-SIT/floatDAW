@@ -332,3 +332,51 @@ describe("PianoRoll Coordinates and Helpers", () => {
     });
   });
 });
+
+describe("PianoRoll selection after a projection refresh", () => {
+  it("shift-click deselects a note even when the notes were re-projected as new objects", async () => {
+    const n1: MidiNote = { start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 96 };
+    const n2: MidiNote = { start: TICKS_PER_QUARTER, len: DEFAULT_NOTE_LEN, key: 60, velocity: 96 };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const render = (notes: MidiNote[]) => (
+      <I18nProvider initialLanguage="en">
+        <PianoRoll
+          clip={makeMidiClip(notes)}
+          busy={false}
+          onApplyBatch={() => undefined}
+          playheadSample={0}
+          playing={false}
+          sampleRate={48000}
+          tempoBpm={120}
+          tempoChanges={[]}
+          snapMode="1/16"
+          onSnapModeChange={() => undefined}
+        />
+      </I18nProvider>
+    );
+    const area = () => container.querySelector<HTMLElement>(".grid-notes-area")!;
+    const click = (x: number, shiftKey: boolean) => {
+      const init = { bubbles: true, clientX: x, clientY: keyToY(60, 24) + 4, button: 0, detail: 1, shiftKey };
+      area().dispatchEvent(new MouseEvent("mousedown", init));
+      area().dispatchEvent(new MouseEvent("mouseup", init));
+    };
+    const selectedCount = () => container.querySelectorAll(".grid-note.selected").length;
+    try {
+      await act(async () => root.render(render([n1, n2])));
+      await act(async () => click(20, false));
+      await act(async () => click(tickToX(n2.start, 150) + 20, true));
+      expect(selectedCount()).toBe(2);
+
+      // The backend projection delivers equal-valued but newly allocated notes.
+      await act(async () => root.render(render([{ ...n1 }, { ...n2 }])));
+      expect(selectedCount()).toBe(2);
+
+      await act(async () => click(20, true));
+      expect(selectedCount()).toBe(1);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+});

@@ -399,7 +399,7 @@ export function TrackSends({
                   min={-60}
                   max={6}
                   defaultValue={0}
-                  label="Gain"
+                  label={`${destTrackName}, ${t("track.gain")}`}
                   onChange={(gain: number) => onPreviewGain(track.track_id, send.destination, gain)}
                   onCommit={(value: number) =>
                     onCommitGain(

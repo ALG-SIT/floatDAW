@@ -164,4 +164,37 @@ describe("remoteBackend", () => {
       eventId: listenerId,
     });
   });
+  it("reconnects the SSE stream after the server closes it cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      installRemoteBackend("http://127.0.0.1:43124", "");
+      const sseBody = (revision: number, close: boolean) => new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(
+            `data: {"event":"float://event","payload":{"type":"revision","revision":${revision}}}\n\n`,
+          ));
+          if (close) controller.close();
+        },
+      });
+      let connections = 0;
+      const fetchMock = vi.fn().mockImplementation((url: string) => {
+        if (!url.endsWith("/events")) return Promise.reject(new Error("unexpected url"));
+        connections += 1;
+        return Promise.resolve({ ok: true, status: 200, body: sseBody(connections, connections === 1) });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const received: unknown[] = [];
+      const callbackId = window.__TAURI_INTERNALS__!.transformCallback((msg) => received.push(msg));
+      await window.__TAURI_INTERNALS__!.invoke("plugin:event|listen", { event: "float://event", handler: callbackId });
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(received).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(connections).toBe(2);
+      expect(received).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

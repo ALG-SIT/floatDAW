@@ -1567,12 +1567,18 @@ export default function App() {
       window.removeEventListener("pointerup", handlePointerUpOrCancel);
       window.removeEventListener("pointercancel", handlePointerUpOrCancel);
       window.removeEventListener("blur", handlePointerUpOrCancel);
-      if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      }
+      // Do not reset the body cursor here: this effect re-subscribes on every
+      // width change, i.e. on every pointermove of an active drag. Resetting
+      // here re-enabled text selection mid-drag. Unmount cleanup is below.
     };
   }, [browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight]);
+
+  useEffect(() => () => {
+    if (leftResizingRef.current || rightResizingRef.current || bottomResizingRef.current) {
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    }
+  }, []);
 
   const handleLeftKeyDown = useCallback((e: React.KeyboardEvent) => {
     let nextWidth = browserWidth;
@@ -2200,12 +2206,18 @@ export default function App() {
 
   const armTrack = useCallback(async (track: TrackDetail, source?: string) => {
     const current = ui.project?.recording;
-    await invoke<RecordingStatus>("arm_recording", {
-      track: current?.armed_track === track.track_id && source === undefined ? null : track.track_id,
-      inputSource: source ?? current?.input_source ?? null,
-      countInBars: current?.count_in_bars ?? 0,
-    });
-    await refresh();
+    try {
+      await invoke<RecordingStatus>("arm_recording", {
+        track: current?.armed_track === track.track_id && source === undefined ? null : track.track_id,
+        inputSource: source ?? current?.input_source ?? null,
+        countInBars: current?.count_in_bars ?? 0,
+      });
+      await refresh();
+    } catch (error) {
+      // Callers fire-and-forget (`void armTrack(...)`): surface the failure
+      // instead of leaving an unhandled rejection and a silently unarmed track.
+      dispatch({ type: "error", error: errorMessage(error) });
+    }
   }, [refresh, ui.project?.recording]);
 
   const toggleRecording = useCallback(async () => {
@@ -2585,7 +2597,10 @@ export default function App() {
 
       if (event.key === "0" && !isCmdOrCtrl && !event.shiftKey) {
         event.preventDefault();
-        void invoke("transport_control", { action: { action: "seek", sample: 0 } }).then(refresh);
+        void invoke("transport_control", { action: { action: "seek", sample: 0 } }).then(
+          refresh,
+          (error: unknown) => dispatch({ type: "error", error: errorMessage(error) }),
+        );
         return;
       }
 
@@ -3547,7 +3562,7 @@ export default function App() {
             </button>
             <EffectParamSlider name={t("transport.metronomeVolume")} paramId="metronome" minimum={0} maximum={1} step={0.01}
               value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
-          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
+          <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => { const countInBars = Number(event.target.value); void run(() => invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars })); }}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
 
           </div></details>
           <label className="tempo-control">
@@ -3844,7 +3859,7 @@ export default function App() {
               <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
               <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={value => commitMix(track, "pan", value)} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader">
-                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
+                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={value => commitMix(track, "volume", value)} onCancel={() => cancelMix(track, "volume")} />
                 <PeakMeter trackId={track.track_id} />
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
@@ -4472,13 +4487,13 @@ export default function App() {
                         </label>
                         <button
                           className="secondary"
-                          onClick={() => void playPreview(draft.draft_id, "base")}
+                          onClick={() => void playPreview(draft.draft_id, "base").catch((error: unknown) => dispatch({ type: "error", error: errorMessage(error) }))}
                         >
                           {t("partner.btnACurrent")}
                         </button>
                         <button
                           className="secondary"
-                          onClick={() => void playPreview(draft.draft_id, "proposed")}
+                          onClick={() => void playPreview(draft.draft_id, "proposed").catch((error: unknown) => dispatch({ type: "error", error: errorMessage(error) }))}
                         >
                           {t("partner.btnBProposed")}
                         </button>
@@ -4901,7 +4916,7 @@ export default function App() {
             </div>
             <div className="export-actions">
               {isExporting && (
-                <button className="btn-cancel" onClick={() => void invoke("cancel_export")}>
+                <button className="btn-cancel" onClick={() => void invoke("cancel_export").catch((error: unknown) => dispatch({ type: "error", error: errorMessage(error) }))}>
                   {t("export.cancel")}
                 </button>
               )}

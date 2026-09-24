@@ -66,6 +66,10 @@ export async function runImportJob(
   const completion = new Promise<void>((resolve, reject) => {
     settle = (error) => (error ? reject(error) : resolve());
   });
+  // A terminal event can reject `completion` while `invoke` is still pending; if `invoke` then
+  // rejects too, `completion` is never awaited. Mark it observed so that path does not surface
+  // as an unhandled rejection (the awaited path below still sees the rejection).
+  completion.catch(() => undefined);
   // `settle` is assigned synchronously by the Promise executor, but record any terminal event
   // that arrives before it is wired up so nothing can be dropped.
   const finish = (result: Error | "done") => {

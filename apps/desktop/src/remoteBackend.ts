@@ -170,14 +170,15 @@ export function installRemoteBackend(customUrl?: string, customToken?: string): 
             }
           }
         }
-      } catch (err) {
-        if (!signal.aborted) {
-          sseConnected = false;
-          // Retry connection after delay
-          setTimeout(connect, 1000);
-        }
+      } catch {
+        // Fall through to the reconnect below.
       } finally {
         sseConnected = false;
+      }
+      // Reconnect after both an error and a clean end-of-stream (e.g. the backend restarted
+      // or an intermediary closed the connection); otherwise events stop for good.
+      if (!signal.aborted) {
+        setTimeout(() => void connect(), 1000);
       }
     };
 

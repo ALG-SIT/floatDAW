@@ -150,7 +150,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const automationHeight = automationCount * 60; // 60px per lane
       const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
 
-      const lanes = (track.automation ?? []).map((lane, idx) => {
+      // A collapsed track reserves no height for its lanes, so it must not
+      // project any either: they would overlap (and intercept input for) the
+      // next track.
+      const lanes = (isExpanded ? track.automation ?? [] : []).map((lane, idx) => {
         return {
           lane,
           top: top + LANE_HEIGHT_PX + idx * 60,
@@ -218,8 +221,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const pendingDropLocation = useRef<{ trackId: string | null; sample: number } | null>(null);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
-    listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
+    void listen<{ paths: string[] }>("tauri://drag-drop", (event) => {
       const dropLoc = pendingDropLocation.current;
       if (!dropLoc) return;
       pendingDropLocation.current = null;
@@ -230,9 +234,15 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         props.onDroppedFiles(paths, trackId, sample);
       }
     }).then((fn) => {
-      unlisten = fn;
+      // The effect may already have been torn down (callback identity change or
+      // unmount) before registration resolved; never leak a stale listener.
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch((error: unknown) => {
+      console.warn("drag-drop listener registration failed", error);
     });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [props.onDroppedFiles]);
@@ -567,7 +577,12 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     const vp = buildViewport();
     if (!vp) return;
     const sample = Math.max(0, Math.round(xToSample(cssX * vp.dpr, vp)));
-    void invoke("transport_control", { action: { action: "seek", sample } });
+    // Seeking is runtime-only and fires on every pointer move; a failed seek
+    // must not surface as an unhandled rejection. The next transport event
+    // re-projects the authoritative position.
+    void invoke("transport_control", { action: { action: "seek", sample } }).catch((error: unknown) => {
+      console.warn("timeline seek failed", error);
+    });
   }, [buildViewport]);
   const hitTest = useCallback((cssX: number, cssY: number) => {
     if (cssY < RULER_HEIGHT_PX) return null;
@@ -671,11 +686,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     tracks.forEach((track, ti) => track.clips.forEach((clip) => {
       const px = clipToPixels(clip, ti, vp);
       if (!px) return;
-      const x = px.x / vp.dpr, y = RULER_HEIGHT_PX + px.y / vp.dpr;
+      // Vertical position comes from the track layout (expanded automation
+      // lanes push later tracks down), matching hitTest and the renderer.
+      const x = px.x / vp.dpr, y = trackLayouts[ti]?.top ?? RULER_HEIGHT_PX + px.y / vp.dpr;
       if (x + px.w / vp.dpr >= left && x <= right && y + LANE_HEIGHT_PX >= top && y <= bottom) ids.add(clip.clip_id);
     }));
     onSelectionChange(ids, [...ids].at(-1) ?? null);
-  }, [buildViewport, onSelectionChange, tracks]);
+  }, [buildViewport, onSelectionChange, tracks, trackLayouts]);
 
   const onPointerUp = useCallback((event: React.PointerEvent) => {
     if (markerDrag) {
