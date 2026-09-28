@@ -1016,14 +1016,23 @@ impl GraphCompiler {
                             });
                             continue;
                         };
-                        if let Some(state) = state.as_deref()
-                            && chain.load_state(state).is_err()
-                        {
-                            warnings.push(GraphCompileWarning {
-                                code: "plugin_state_load_failed",
-                                instance_id: effect.id(),
-                            });
-                            continue;
+                        if let Some(state) = state.as_deref() {
+                            match chain.load_state_detailed(state) {
+                                Ok(float_plugin_sandbox::PluginStateRestoreOutcome::Complete) => {}
+                                Ok(float_plugin_sandbox::PluginStateRestoreOutcome::ControllerStateRejected) => {
+                                    warnings.push(GraphCompileWarning {
+                                        code: "plugin_controller_state_restore_failed",
+                                        instance_id: effect.id(),
+                                    });
+                                }
+                                Err(_) => {
+                                    warnings.push(GraphCompileWarning {
+                                        code: "plugin_state_load_failed",
+                                        instance_id: effect.id(),
+                                    });
+                                    continue;
+                                }
+                            }
                         }
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
@@ -2450,11 +2459,12 @@ impl CompiledGraph {
         Some(meter.snapshot(instance, gain_reduction_db))
     }
 
-    /// Plays one note on a built-in instrument for audition, off the timeline.
+    /// Plays one note on an instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note, following the MIDI convention, so
     /// one entry point serves both a drum pad's one-shot and a held key. Voice
-    /// state is atomic, so this is safe to call while the callback renders.
+    /// Built-in voice state and the sandbox note queue can be updated while the
+    /// callback renders. A rejected or full sandbox queue reports failure.
     pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
         for track in &self.tracks {
             let Some(processor) = track
@@ -2464,15 +2474,27 @@ impl CompiledGraph {
             else {
                 continue;
             };
-            if !processor.is_instrument() || processor.bypassed.load(Ordering::Acquire) {
+            if processor.bypassed.load(Ordering::Acquire) {
                 return false;
             }
-            if velocity == 0 {
-                processor.note_off(note);
-            } else {
-                processor.note_on(note, velocity);
-            }
-            return true;
+            return match &processor.processor {
+                CompiledProcessorKind::BuiltIn(instrument) if instrument.is_instrument() => {
+                    if velocity == 0 {
+                        instrument.note_off(note);
+                    } else {
+                        instrument.note_on(note, velocity);
+                    }
+                    true
+                }
+                CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument() => chain
+                    .push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                        sample_offset: 0,
+                        key: note,
+                        velocity,
+                        note_on: velocity != 0,
+                    }),
+                _ => false,
+            };
         }
         false
     }

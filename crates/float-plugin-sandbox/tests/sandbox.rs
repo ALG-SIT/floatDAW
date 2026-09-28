@@ -601,6 +601,81 @@ fn au_child_applies_parameter_events_and_roundtrips_state() {
 }
 
 #[test]
+fn au_instrument_child_renders_midi_notes_and_restores_state_when_available() {
+    let system = u32::from_be_bytes(*b"appl");
+    let Some((chain, descriptor)) = float_au::scan_components()
+        .unwrap()
+        .into_iter()
+        .filter(|descriptor| {
+            descriptor.component_manufacturer == system
+                && descriptor.is_instrument()
+                && descriptor.accepts_midi()
+        })
+        .find_map(|descriptor| {
+            SandboxGainChain::spawn_au(host_binary(), &descriptor.stable_id())
+                .ok()
+                .map(|chain| (chain, descriptor))
+        })
+    else {
+        eprintln!("skipping AU instrument child coverage: no system MIDI instrument instantiated");
+        return;
+    };
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(chain.accepts_midi());
+    assert!(chain.is_instrument());
+
+    let silence = [0.0_f32; 256];
+    let mut output = [0.0_f32; 256];
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        sample_offset: 0,
+        key: 69,
+        velocity: 100,
+        note_on: true,
+    }));
+    let mut audible = false;
+    for _ in 0..16 {
+        let _ = chain.process_interleaved_block_rt(&silence, &mut output);
+        std::thread::sleep(Duration::from_millis(10));
+        audible |= output.iter().any(|sample| *sample != 0.0);
+    }
+    assert!(output.iter().all(|sample| sample.is_finite()));
+    assert!(
+        audible,
+        "{} produced silence for a held MIDI note in the AU child",
+        descriptor.stable_id()
+    );
+
+    let state = chain.save_state().unwrap();
+    let parameter = chain.plugin_parameters().first().cloned();
+    if let Some(parameter) = parameter.filter(|_| !state.is_empty()) {
+        let original_value = chain.read_parameter(parameter.id).unwrap();
+        let target = if original_value > parameter.min_plain {
+            parameter.min_plain
+        } else {
+            parameter.max_plain
+        };
+        assert!(chain.push_parameter_event(SandboxParameterEvent {
+            sample_offset: 0,
+            parameter_id: parameter.id,
+            value: target,
+        }));
+        pump(&chain, &silence, &mut output, 4);
+        assert!((chain.read_parameter(parameter.id).unwrap() - target).abs() <= 1.0e-3);
+        chain.load_state(&state).unwrap();
+        assert!(
+            (chain.read_parameter(parameter.id).unwrap() - original_value).abs() <= 1.0e-3,
+            "{} did not restore its saved parameter",
+            descriptor.stable_id()
+        );
+    } else {
+        eprintln!(
+            "{} does not expose restorable AU state and parameter metadata; MIDI render coverage still passed",
+            descriptor.stable_id()
+        );
+    }
+}
+
+#[test]
 fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
     unsafe {
         std::env::set_var("FLOAT_PLUGIN_HOST", host_binary());

@@ -615,7 +615,7 @@ impl EngineService {
                 .preview_effect_parameter(instance, parameter, value)
     }
 
-    /// Plays one note on a built-in instrument for audition, off the timeline.
+    /// Plays one note on a built-in or sandboxed instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note. Nothing is written to the project,
     /// so auditioning a pad costs no revision, history entry or publish.
@@ -633,10 +633,8 @@ impl EngineService {
         else {
             return false;
         };
-        effect.plugin_id().backend == PluginBackendKind::BuiltIn
-            && self
-                .runtime
-                .trigger_instrument_note(instance, note, velocity)
+        self.runtime
+            .trigger_instrument_note(effect.id(), note, velocity)
     }
 
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
@@ -1384,10 +1382,12 @@ impl EngineService {
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
         let mut metrics = self.runtime.metrics();
-        let timing = if self.callback_timing.sample_count > 0 {
+        let processing_timing = self.runtime.callback_timing();
+        let backend_timing_present = self.callback_timing.sample_count > 0;
+        let timing = if backend_timing_present {
             self.callback_timing
         } else {
-            self.runtime.callback_timing()
+            processing_timing
         };
         metrics.xrun_count = self
             .media
@@ -1395,7 +1395,12 @@ impl EngineService {
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
             .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count);
+            .saturating_add(timing.xrun_count)
+            .saturating_add(if backend_timing_present {
+                processing_timing.xrun_count
+            } else {
+                0
+            });
         metrics.callback_median_ns = timing.median_ns;
         metrics.callback_p99_ns = timing.p99_ns;
         metrics.callback_worst_ns = timing.max_ns;
@@ -1596,10 +1601,12 @@ impl EngineService {
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
         self.flush_history_log();
-        let timing = if self.callback_timing.sample_count > 0 {
+        let processing_timing = self.runtime.callback_timing();
+        let backend_timing_present = self.callback_timing.sample_count > 0;
+        let timing = if backend_timing_present {
             self.callback_timing
         } else {
-            self.runtime.callback_timing()
+            processing_timing
         };
         let xrun_count = self
             .media
@@ -1607,7 +1614,12 @@ impl EngineService {
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
             .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count);
+            .saturating_add(timing.xrun_count)
+            .saturating_add(if backend_timing_present {
+                processing_timing.xrun_count
+            } else {
+                0
+            });
         let mut metrics = self.runtime.shutdown()?;
         metrics.xrun_count = xrun_count;
         metrics.callback_median_ns = timing.median_ns;

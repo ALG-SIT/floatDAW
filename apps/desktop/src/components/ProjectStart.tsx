@@ -56,7 +56,7 @@ export function ProjectStart({
         <p className="project-start-lead">{t("projectStart.lead")}</p>
         <div className="project-start-grid">
           {options.map(([icon, label, detail, action]) => (
-            <button key={label} disabled={busy} onClick={action}>
+            <button key={label} data-testid={icon === "plus" ? "project-start-blank" : undefined} disabled={busy} onClick={action}>
               <Icon name={icon} size={22} />
               <strong>{label}</strong>
               <small>{detail}</small>

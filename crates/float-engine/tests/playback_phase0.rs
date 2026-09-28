@@ -1723,6 +1723,56 @@ fn a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph() {
     service.shutdown().unwrap();
 }
 
+#[test]
+fn a_stopped_transport_auditions_a_foreign_vst3_instrument() {
+    let _guard = sandbox_child_test_guard();
+    let Some(bundle) =
+        sdk_instrument_bundle_or_skip("a_stopped_transport_auditions_a_foreign_vst3_instrument")
+    else {
+        return;
+    };
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_063));
+    let effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: bundle.to_string_lossy().into_owned(),
+        },
+        "vst3-audition",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(7_062),
+        TrackKind::Midi,
+        "VST3 audition",
+        Vec::new(),
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = build_service(build_project(vec![track], &[]), HashMap::new());
+    let rt = service.take_rt_processor().unwrap();
+    let mut backend = NullBackend::new();
+    let mut stream = backend
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 256), rt.into_callback())
+        .unwrap();
+    assert!(service.trigger_instrument_note(instance, 69, 100));
+    let mut heard = false;
+    for _ in 0..20 {
+        let mut output = vec![0.0_f32; 512];
+        stream.process_blocks(&mut output).unwrap();
+        heard |= peak_of(&output) > 1.0e-3;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        heard,
+        "stopped transport did not audition the VST3 instrument"
+    );
+    assert!(service.trigger_instrument_note(instance, 69, 0));
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
 /// A MIDI track whose chain is only an effect keeps its own preview tone.
 ///
 /// The graph used to silence the built-in tone whenever any sandboxed plug-in

@@ -184,6 +184,27 @@ pub enum PluginHealth {
     IntentionallyClosed,
 }
 
+/// Outcome of restoring state into a sandboxed plug-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginStateRestoreOutcome {
+    /// The processor and any available controller accepted the state.
+    Complete,
+    /// The processor accepted its state, but the controller rejected the same
+    /// component-state stream. Audio processing remains restored; editor state
+    /// may not reflect the processor until the plug-in synchronizes it.
+    ControllerStateRejected,
+}
+
+fn parse_state_restore_response(response: &str) -> Result<PluginStateRestoreOutcome, SandboxError> {
+    match response {
+        "ok" => Ok(PluginStateRestoreOutcome::Complete),
+        "ok controller_state_rejected" => Ok(PluginStateRestoreOutcome::ControllerStateRejected),
+        _ => Err(SandboxError::SharedMemory(format!(
+            "load state failed: {response}"
+        ))),
+    }
+}
+
 impl PluginHealth {
     fn from_code(value: u32) -> Self {
         match value {
@@ -1281,8 +1302,20 @@ impl SandboxGainChain {
 
     /// Loads the VST3 plug-in state into the child process.
     pub fn load_state(&self, state: &[u8]) -> Result<(), SandboxError> {
+        self.load_state_detailed(state).map(|_| ())
+    }
+
+    /// Loads state and reports when a VST3 controller rejects component state.
+    ///
+    /// A successful component restore is retained even when the optional
+    /// controller synchronization fails. Callers can surface that condition
+    /// without making the audio processor unavailable.
+    pub fn load_state_detailed(
+        &self,
+        state: &[u8],
+    ) -> Result<PluginStateRestoreOutcome, SandboxError> {
         if !self.cross_process {
-            return Ok(());
+            return Ok(PluginStateRestoreOutcome::Complete);
         }
         let temp_dir = std::env::temp_dir();
         let path = temp_dir.join(format!("vst3-state-load-{}.bin", uuid::Uuid::new_v4()));
@@ -1290,14 +1323,7 @@ impl SandboxGainChain {
         let cmd = format!("load {}\n", path.display());
         let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT)?;
         let _ = std::fs::remove_file(&path);
-        if res == "ok" {
-            Ok(())
-        } else {
-            Err(SandboxError::SharedMemory(format!(
-                "load state failed: {}",
-                res
-            )))
-        }
+        parse_state_restore_response(&res)
     }
 
     /// Reads one display-domain parameter value from the child, outside the RT path.
@@ -3315,13 +3341,17 @@ pub fn run_vst3_audio_child_with_options(
                 "load" => match std::fs::read(arg) {
                     Ok(state) => match pause_vst3_worker(&observer) {
                         Ok(()) => {
-                            let result = editor_host
-                                .set_component_state(&state)
-                                .and_then(|_| editor_host.set_controller_component_state(&state))
-                                .map_err(|error| error.to_string());
+                            let result = match editor_host.set_component_state(&state) {
+                                Err(error) => Err(error.to_string()),
+                                Ok(()) => {
+                                    match editor_host.set_controller_component_state(&state) {
+                                        Ok(()) => Ok("ok"),
+                                        Err(_) => Ok("ok controller_state_rejected"),
+                                    }
+                                }
+                            };
                             resume_vst3_worker(&observer);
-                            result
-                                .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned())
+                            result.map_or_else(|error| format!("error {error}"), str::to_owned)
                         }
                         Err(_) => "error worker_quiesce_timeout".to_owned(),
                     },
@@ -5081,6 +5111,24 @@ mod editor_event_tests {
         transport.read_bus_output(3, 1, 2, 2, &mut left, &mut right);
         assert_eq!(left, [0.6, 0.7]);
         assert_eq!(right, [0.8, 0.9]);
+    }
+}
+
+#[cfg(test)]
+mod plugin_state_restore_tests {
+    use super::*;
+
+    #[test]
+    fn component_restore_survives_controller_rejection() {
+        assert_eq!(
+            parse_state_restore_response("ok controller_state_rejected").unwrap(),
+            PluginStateRestoreOutcome::ControllerStateRejected
+        );
+    }
+
+    #[test]
+    fn component_restore_failure_remains_an_error() {
+        assert!(parse_state_restore_response("error component state rejected").is_err());
     }
 }
 

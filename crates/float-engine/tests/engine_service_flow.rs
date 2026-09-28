@@ -640,7 +640,8 @@ fn null_backend_callbacks_update_live_service_runtime_metrics() {
     assert!(live.callback_worst_ns > 0);
 
     stream.process_block_at(&mut output, 1_000_000).unwrap();
-    stream.process_block_at(&mut output, 8_000_000).unwrap();
+    // One full 48 kHz / 256-frame period was skipped (interval > 2 periods).
+    stream.process_block_at(&mut output, 12_000_000).unwrap();
     let timing = stream
         .poll_events()
         .into_iter()
@@ -655,7 +656,7 @@ fn null_backend_callbacks_update_live_service_runtime_metrics() {
     let live = service_thread.runtime_metrics().unwrap();
     assert_eq!(live.processed_blocks, 5);
     assert_eq!(live.xrun_count, 1);
-    assert_eq!(live.callback_worst_ns, 7_000_000);
+    assert_eq!(live.callback_worst_ns, 11_000_000);
 
     drop(stream);
     let shutdown = service_thread.shutdown().unwrap();
