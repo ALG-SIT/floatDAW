@@ -411,8 +411,9 @@ mod tests {
             for row in 0..N {
                 if row != col {
                     let factor = a[row][col] / a[col][col];
-                    for k in 0..N {
-                        a[row][k] -= factor * a[col][k];
+                    let pivot_row = a[col];
+                    for (value, pivot) in a[row].iter_mut().zip(pivot_row) {
+                        *value -= factor * pivot;
                     }
                     b[row] -= factor * b[col];
                 }

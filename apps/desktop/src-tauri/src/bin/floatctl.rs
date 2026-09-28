@@ -51,6 +51,7 @@ Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
 
 #[derive(Deserialize)]
 struct Discovery {
+    #[cfg_attr(windows, allow(dead_code))]
     socket_path: PathBuf,
     token: String,
     #[serde(default)]

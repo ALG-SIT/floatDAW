@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use float_plugin::{Vst3ScanError, scan_vst3_isolated, scan_vst3_isolated_with_timeout};
+#[cfg(unix)]
+use float_plugin::scan_vst3_isolated_with_timeout;
+use float_plugin::{Vst3ScanError, scan_vst3_isolated};
 
 fn scanner() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_float-vst3-scanner"))

@@ -671,6 +671,9 @@ fn sigkill_child_falls_back_without_blocking_host() {
 /// on a clean shutdown. A crashed or killed supervisor never clears it, so the
 /// child was reparented to init and spun a core forever: a single session left
 /// fourteen of them behind, the oldest an hour old at 83% CPU each.
+// Drives the orphan through `/bin/sh` and `/bin/ps`; Windows has no parent-exit
+// watch for the child yet.
+#[cfg(unix)]
 #[test]
 fn an_orphaned_child_exits_on_its_own() {
     let (pid, transport) = float_plugin_sandbox::spawn_orphaned_child_for_test(

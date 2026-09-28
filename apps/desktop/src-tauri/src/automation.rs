@@ -50,7 +50,9 @@ use crate::facade::{DesktopFacade, MediaResolutionAction, TransportAction};
 use crate::launch::LaunchArgs;
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
 const MAX_SOCKET_CLIENTS: usize = 32;
+#[cfg(unix)]
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Discovery file name inside the automation directory.
@@ -171,6 +173,7 @@ impl AutomationContext {
 }
 
 /// One RPC request line.
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct Request {
     #[serde(default)]

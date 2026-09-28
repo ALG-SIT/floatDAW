@@ -161,6 +161,10 @@ fn copy_file(source: &Path, destination: &Path) -> Result<(), TemplateCopyError>
         fs::create_dir_all(parent)?;
     }
     fs::copy(source, destination)?;
-    fs::File::open(destination)?.sync_all()?;
+    // Windows FlushFileBuffers requires write access; a read-only handle is denied.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(destination)?
+        .sync_all()?;
     Ok(())
 }

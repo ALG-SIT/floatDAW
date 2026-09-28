@@ -1,5 +1,6 @@
 //! Child-owned native editor window host.
 
+#[cfg(target_os = "macos")]
 use std::ffi::c_void;
 
 #[cfg(target_os = "macos")]
@@ -111,6 +112,30 @@ impl NativeEditor {
     pub fn pump_events() {
         unsafe { platform::float_native_editor_pump() }
     }
+    /// Reports no open editor on platforms without child-owned native windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn status(&self) -> Option<(i32, i32)> {
+        let _ = self;
+        None
+    }
+
+    /// Rejects focus on platforms without child-owned native windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn focus(&self) -> Result<(), NativeEditorError> {
+        let _ = self;
+        Err(NativeEditorError::OperationFailed)
+    }
+
+    /// Rejects resize on platforms without child-owned native windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn resize(&self, width: i32, height: i32) -> Result<(), NativeEditorError> {
+        let _ = (self, width, height);
+        Err(NativeEditorError::OperationFailed)
+    }
+
+    /// Has no native event loop to service on this platform.
+    #[cfg(not(target_os = "macos"))]
+    pub fn pump_events() {}
 }
 
 #[cfg(target_os = "macos")]

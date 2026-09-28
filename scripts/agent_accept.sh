@@ -26,10 +26,16 @@ else
   mkdir -p "$WORK_DIR"
   CREATED_WORK=0
 fi
+# Git Bash on Windows: native binaries do not understand MSYS paths embedded in
+# JSON params (e.g. /tmp/...), so hand them mixed-style C:/... paths instead.
+if command -v cygpath >/dev/null 2>&1; then
+  WORK_DIR=$(cygpath -m "$WORK_DIR")
+fi
 
 PROJECT="$WORK_DIR/project"
 CONFIG="$WORK_DIR/config"
 INPUT="$WORK_DIR/input.wav"
+LAUNCH_OUT="$WORK_DIR/launch.json"
 CAPTURE="$WORK_DIR/capture.wav"
 CAPTURE_JSON="$WORK_DIR/capture.json"
 ANALYZE_JSON="$WORK_DIR/analyze.json"
@@ -44,7 +50,14 @@ cleanup() {
     FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" shutdown >/dev/null 2>&1 || true
     if [[ -f "$DISCOVERY" ]]; then
       PID=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DISCOVERY" | head -n 1)
-      [[ -n "${PID:-}" ]] && kill "$PID" 2>/dev/null || true
+      if [[ -n "${PID:-}" ]]; then
+        if command -v taskkill >/dev/null 2>&1; then
+          # The discovery pid is a Windows pid, which MSYS `kill` cannot address.
+          MSYS2_ARG_CONV_EXCL='*' taskkill /PID "$PID" /F >/dev/null 2>&1 || true
+        else
+          kill "$PID" 2>/dev/null || true
+        fi
+      fi
     fi
   fi
   if ((CREATED_WORK)) && ((KEEP == 0)); then
@@ -58,8 +71,11 @@ trap cleanup EXIT INT TERM
 
 cd "$ROOT_DIR"
 "$AUDIO_LAB" synth --out "$INPUT" --freq 440 --seconds 2 --sample-rate 48000 --amplitude 0.5 --channels 1 --kind sine >/dev/null
-LAUNCH_JSON=$(FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" launch --project "$PROJECT" --new-project --no-audio --http-port 0)
+# Redirect to a file rather than capturing with $(...): on Windows the detached
+# runtime inherits floatctl's stdout handle, so a captured pipe never reaches EOF.
 LAUNCHED=1
+FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" launch --project "$PROJECT" --new-project --no-audio --http-port 0 >"$LAUNCH_OUT"
+LAUNCH_JSON=$(<"$LAUNCH_OUT")
 mkdir -p "$CONFIG"
 for _ in {1..50}; do [[ -f "$DISCOVERY" ]] && break; sleep 0.1; done
 [[ -f "$DISCOVERY" ]] || fail "headless runtime did not publish discovery"

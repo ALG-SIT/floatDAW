@@ -316,6 +316,7 @@ unsafe impl Send for AuProcessor {}
 
 /// Native AUv2 editor view owned by one processor instance.
 pub struct AuView {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     raw: *mut std::ffi::c_void,
     /// Keeps the processor alive while the native editor view exists.
     #[allow(dead_code)]
@@ -323,6 +324,7 @@ pub struct AuView {
 }
 
 /// Non-owning main-thread access to one processor's AU editor controller.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct AuEditorHost {
     unit: *mut std::ffi::c_void,
     listener: *mut std::ffi::c_void,
@@ -366,6 +368,13 @@ impl AuView {
         (ok != 0)
             .then_some((width, height))
             .ok_or(AuError::InvalidBuffer)
+    }
+
+    /// Views cannot exist on platforms without AudioToolbox Cocoa views.
+    #[cfg(not(target_os = "macos"))]
+    pub fn size(&self) -> Result<(i32, i32), AuError> {
+        let _ = self;
+        Err(AuError::Unavailable)
     }
 
     /// Restores one display-domain parameter on the editor's main thread.

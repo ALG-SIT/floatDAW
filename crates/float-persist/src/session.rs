@@ -32,8 +32,14 @@ pub enum SessionState {
 
 /// Checks for a leftover lock without modifying anything.
 pub fn inspect_session(project_dir: impl AsRef<Path>) -> SessionState {
-    let Ok(bytes) = fs::read(lock_path(project_dir.as_ref())) else {
-        return SessionState::Clean;
+    let bytes = match fs::read(lock_path(project_dir.as_ref())) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SessionState::Clean;
+        }
+        // Windows file locks are mandatory: a live owner's lock makes the file
+        // unreadable, which must not be mistaken for a clean shutdown.
+        Err(_) => return SessionState::PreviousUnclean,
     };
     serde_json::from_slice::<SessionLock>(&bytes)
         .ok()

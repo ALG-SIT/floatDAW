@@ -2444,6 +2444,7 @@ enum PluginWorkerCommand {
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowClosed,
     Quit(std::sync::mpsc::SyncSender<String>),
 }
@@ -3214,6 +3215,7 @@ pub fn run_vst3_audio_child_with_options(
         }
     }
     let mut active_view: Option<float_vst3::Vst3View> = None;
+    #[cfg(target_os = "macos")]
     let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
@@ -3437,6 +3439,7 @@ pub fn run_vst3_audio_child_with_options(
             }
         }
     }
+    #[cfg(target_os = "macos")]
     drop(active_editor.take());
     if let Some(view) = active_view.take() {
         let _ = view.removed();
@@ -3694,6 +3697,7 @@ pub fn run_au_audio_child_with_options(
     );
     // The host retains the listener handle so controller restores performed on
     // the child main thread can suppress their matching AU callback.
+    #[cfg(target_os = "macos")]
     let editor_host = processor.editor_host();
     let parameters = processor
         .parameters()
@@ -3709,7 +3713,9 @@ pub fn run_au_audio_child_with_options(
             max_plain: parameter.max,
         })
         .collect();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut active_view: Option<float_au::AuView> = None;
+    #[cfg(target_os = "macos")]
     let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
@@ -3905,6 +3911,7 @@ pub fn run_au_audio_child_with_options(
             }
         }
     }
+    #[cfg(target_os = "macos")]
     drop(active_editor.take());
     if observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         observer
@@ -4659,6 +4666,9 @@ fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
 }
 
 #[cfg(windows)]
+const WINDOWS_WORKING_SET_GROW_ATTEMPTS: usize = 8;
+
+#[cfg(windows)]
 fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
     use windows_sys::Win32::System::Memory::VirtualLock;
     use windows_sys::Win32::System::Threading::{
@@ -4680,34 +4690,37 @@ fn lock_mapping(mmap: &MmapMut) -> Result<(), SandboxError> {
         return Ok(());
     }
     let process = unsafe { GetCurrentProcess() };
-    let mut minimum = 0;
-    let mut maximum = 0;
-    let queried = unsafe { GetProcessWorkingSetSize(process, &mut minimum, &mut maximum) };
-    if queried == 0 {
-        return Err(SandboxError::SharedMemory(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
-    let reserve = mmap.len().saturating_add(1024 * 1024);
-    let minimum = minimum.saturating_add(reserve);
-    let maximum = maximum.max(minimum).saturating_add(reserve);
-    let resized = unsafe { SetProcessWorkingSetSize(process, minimum, maximum) };
-    if resized == 0 {
-        return Err(SandboxError::SharedMemory(
-            std::io::Error::last_os_error().to_string(),
-        ));
-    }
+    // Unserialized fast-path locks on other threads can consume the headroom
+    // added here before this thread's retry, so grow and retry a bounded number
+    // of times instead of failing on the first lost race.
+    for _ in 0..WINDOWS_WORKING_SET_GROW_ATTEMPTS {
+        let mut minimum = 0;
+        let mut maximum = 0;
+        let queried = unsafe { GetProcessWorkingSetSize(process, &mut minimum, &mut maximum) };
+        if queried == 0 {
+            return Err(SandboxError::SharedMemory(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        let reserve = mmap.len().saturating_add(1024 * 1024);
+        let minimum = minimum.saturating_add(reserve);
+        let maximum = maximum.max(minimum).saturating_add(reserve);
+        let resized = unsafe { SetProcessWorkingSetSize(process, minimum, maximum) };
+        if resized == 0 {
+            return Err(SandboxError::SharedMemory(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
 
-    // SAFETY: all VirtualLock calls use the pointer and length from the live
-    // mapping owned by `mmap`. Setup occurs before the RT callback can use it.
-    let result = unsafe { VirtualLock(mmap.as_ptr().cast(), mmap.len()) };
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(SandboxError::SharedMemory(
-            std::io::Error::last_os_error().to_string(),
-        ))
+        // SAFETY: all VirtualLock calls use the pointer and length from the live
+        // mapping owned by `mmap`. Setup occurs before the RT callback can use it.
+        if unsafe { VirtualLock(mmap.as_ptr().cast(), mmap.len()) } != 0 {
+            return Ok(());
+        }
     }
+    Err(SandboxError::SharedMemory(
+        std::io::Error::last_os_error().to_string(),
+    ))
 }
 
 fn unique_transport_path() -> PathBuf {
