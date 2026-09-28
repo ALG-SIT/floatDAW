@@ -57,4 +57,4 @@ the other three models cover it meanwhile. See ADR-0089 for boundaries.
 
 - 2026-09-14: マルチバス実グラフ（ステージ実行、ポート route、route PDC、device buffer 配線）を `codex/multibus-engine-0089` に実装。workspace fmt/clippy/test（554 passed）、ゴールデン、Miri 成功。実機・UI・性能・PR は未実施。[進捗](../reports/0089-multibus-engine-progress.md)
 
-- 2026-09-28: インストール済みAUv2/VST3の各エフェクト・楽器を保存再読込、実音声キャプチャ、UI、負荷測定で確認。VST3コントローラ復元拒否時の音声継続、外部楽器の試聴、callback xrun計測を修正。Raumの編集UI、内蔵音源のNullBackend xrun、長時間安定性など残課題は[実測レポート](../reports/2026-09-28-au-vst3-hosting-verification.md)を参照。
+- 2026-09-28: インストール済みAUv2/VST3の各エフェクト・楽器を保存再読込、実音声キャプチャ、UI、負荷測定で確認。単一オブジェクトのVST3編集コントローラ、製品バンドルへのホスト同梱、外部楽器の試聴、callback xrun計測を修正。Raumの特定パラメータ変更時のクラッシュ、内蔵音源のNullBackend xrun、長時間安定性など残課題は[実測レポート](../reports/2026-09-28-au-vst3-hosting-verification.md)を参照。

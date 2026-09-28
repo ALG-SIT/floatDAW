@@ -1,16 +1,16 @@
-//! Optional real VST3 regression for controller state rejection.
+//! Optional real VST3 regression for a combined processor and edit controller.
 
 use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{PluginHealth, PluginStateRestoreOutcome, SandboxGainChain};
 
-const BUNDLE_ENV: &str = "FLOAT_VST3_CONTROLLER_REJECTION_BUNDLE";
+const BUNDLE_ENV: &str = "FLOAT_VST3_SINGLE_COMPONENT_BUNDLE";
 
 #[test]
-fn processor_state_survives_controller_state_rejection() {
+fn single_component_controller_exposes_parameters_and_restores_state() {
     let Some(bundle) = std::env::var_os(BUNDLE_ENV).map(std::path::PathBuf::from) else {
-        eprintln!("skipping real VST3 controller rejection test: {BUNDLE_ENV} is unset");
+        eprintln!("skipping real VST3 single-component controller test: {BUNDLE_ENV} is unset");
         return;
     };
     assert!(
@@ -26,12 +26,16 @@ fn processor_state_survives_controller_state_rejection() {
 
     let chain = SandboxGainChain::new_vst3(Path::new(&bundle), None).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
+    assert!(
+        !chain.plugin_parameters().is_empty(),
+        "the single-component VST3 edit controller did not expose parameters"
+    );
     let state = chain.save_state().unwrap();
     let outcome = chain.load_state_detailed(&state).unwrap();
     assert_eq!(
         outcome,
-        PluginStateRestoreOutcome::ControllerStateRejected,
-        "the configured bundle must exercise controller state rejection"
+        PluginStateRestoreOutcome::Complete,
+        "the combined controller must accept its own component state"
     );
     assert_eq!(chain.poll_health(), PluginHealth::Available);
 
@@ -48,6 +52,6 @@ fn processor_state_survives_controller_state_rejection() {
     assert!(output.iter().all(|sample| sample.is_finite()));
     assert!(
         audible,
-        "processor state restore left the VST3 output silent"
+        "single-component VST3 state restore left the output silent"
     );
 }

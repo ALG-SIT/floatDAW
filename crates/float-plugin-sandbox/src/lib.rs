@@ -4879,6 +4879,9 @@ fn discover_host_binary() -> Option<PathBuf> {
     }
     let file_name = format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX);
     [
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.join(&file_name))),
         std::env::current_exe().ok().map(|mut path| {
             while path
                 .file_name()

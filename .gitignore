@@ -16,6 +16,7 @@ CLAUDE.local.md
 external/
 test_out.txt
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/binaries/
 
 # Local Float DAW runtime project state
 /.floatdaw/

@@ -77,7 +77,7 @@ npm run tauri dev
 
 ## 配布用ビルド
 
-`apps/desktop`で`npm run bundle`（= `tauri build`）を実行すると、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。
+`apps/desktop`で`npm run bundle`を実行すると、プラグインホストとVST3スキャナをreleaseビルドしてTauriのsidecarとして同梱し、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。`tauri build`を直接実行するとsidecarの準備が省かれるため、配布用には`npm run bundle`を使ってください。
 
 Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。
 

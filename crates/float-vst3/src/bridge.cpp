@@ -475,6 +475,7 @@ struct FloatVst3Handle {
     IComponent* component {nullptr};
     IAudioProcessor* processor {nullptr};
     IEditController* controller {nullptr};
+    bool single_component_controller {false};
     IConnectionPoint* component_connection {nullptr};
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
@@ -542,7 +543,7 @@ struct FloatVst3Handle {
         }
         release_if(controller_connection);
         release_if(component_connection);
-        if (controller) {
+        if (controller && !single_component_controller) {
             controller->terminate();
         }
         release_if(controller);
@@ -720,35 +721,46 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         return false;
     }
 
-    TUID controller_cid {};
-    if (handle.component->getControllerClassId(controller_cid) == kResultOk) {
-        if (handle.module.factory->createInstance(
+    // VST3 permits the edit controller to be the component itself. Query it
+    // first, as in the SDK host, before looking for a separate controller CID.
+    if (handle.component->queryInterface(
+            IEditController::iid,
+            reinterpret_cast<void**>(&handle.controller)) == kResultOk) {
+        handle.single_component_controller = true;
+    } else {
+        TUID controller_cid {};
+        if (handle.component->getControllerClassId(controller_cid) == kResultOk) {
+            handle.module.factory->createInstance(
                 controller_cid, IEditController::iid,
-                reinterpret_cast<void**>(&handle.controller)) == kResultOk) {
-            handle.handler.set_restart_flags(handle.restart_flags);
-            handle.controller->setComponentHandler(&handle.handler);
+                reinterpret_cast<void**>(&handle.controller));
+        }
+    }
+    if (handle.controller) {
+        handle.handler.set_restart_flags(handle.restart_flags);
+        handle.controller->setComponentHandler(&handle.handler);
+        if (!handle.single_component_controller) {
             handle.controller->initialize(&handle.handler);
-            IMidiMapping* mapping = nullptr;
-            if (handle.controller->queryInterface(
-                    IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
-                for (int32 controller = 0; controller < kCountCtrlNumber; ++controller) {
-                    ParamID parameter = kNoParamId;
-                    if (mapping->getMidiControllerAssignment(
-                            0, 0, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
-                        handle.midi_mapping[controller] = parameter;
-                    }
+        }
+        IMidiMapping* mapping = nullptr;
+        if (handle.controller->queryInterface(
+                IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
+            for (int32 controller = 0; controller < kCountCtrlNumber; ++controller) {
+                ParamID parameter = kNoParamId;
+                if (mapping->getMidiControllerAssignment(
+                        0, 0, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
+                    handle.midi_mapping[controller] = parameter;
                 }
-                mapping->release();
             }
-            if (handle.component->queryInterface(
-                    IConnectionPoint::iid,
-                    reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
-                handle.controller->queryInterface(
-                    IConnectionPoint::iid,
-                    reinterpret_cast<void**>(&handle.controller_connection)) == kResultOk) {
-                handle.component_connection->connect(handle.controller_connection);
-                handle.controller_connection->connect(handle.component_connection);
-            }
+            mapping->release();
+        }
+        if (!handle.single_component_controller && handle.component->queryInterface(
+                IConnectionPoint::iid,
+                reinterpret_cast<void**>(&handle.component_connection)) == kResultOk &&
+            handle.controller->queryInterface(
+                IConnectionPoint::iid,
+                reinterpret_cast<void**>(&handle.controller_connection)) == kResultOk) {
+            handle.component_connection->connect(handle.controller_connection);
+            handle.controller_connection->connect(handle.component_connection);
         }
     }
 
