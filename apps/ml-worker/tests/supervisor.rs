@@ -350,6 +350,66 @@ fn param_inference_job_round_trips_over_ipc() {
 }
 
 #[test]
+fn mix_restore_model_matches_python_and_rejects_wrong_width() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let smoke = workspace_root.join("training/out/smoke");
+    let onnx_path = smoke.join("mix_restore.onnx");
+    let expected_path = smoke.join("mix_restore_expected.json");
+    if !onnx_path.exists() || !expected_path.exists() {
+        let _ = std::process::Command::new(training_python(&workspace_root))
+            .arg("training/mix_restore_smoke.py")
+            .current_dir(&workspace_root)
+            .status();
+    }
+    if !onnx_path.exists() || !expected_path.exists() {
+        println!("Skipping mix-restore worker test because the smoke model is missing");
+        return;
+    }
+    let expected: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&expected_path).unwrap()).unwrap();
+    let as_f32 = |key: &str| -> Vec<f32> {
+        expected[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_f64().unwrap() as f32)
+            .collect()
+    };
+    let model = float_ml::ParamModelSpec {
+        model_id: "mix-restore".to_owned(),
+        model_version: "2".to_owned(),
+        model_path: onnx_path,
+    };
+
+    let mut supervisor = MlWorkerSupervisor::new(config());
+    let output = supervisor
+        .param_inference(float_ml::ParamInferenceJob {
+            model: model.clone(),
+            features: as_f32("features"),
+        })
+        .unwrap();
+    let correction = as_f32("correction");
+    assert_eq!(output.parameters.len(), correction.len());
+    for (actual, wanted) in output.parameters.iter().zip(&correction) {
+        // CoreML may run in reduced precision; the tolerance still catches a
+        // wrong input order or a mismatched normalization.
+        assert!(
+            (actual - wanted).abs() < 1.0e-2,
+            "worker {actual} vs python {wanted}"
+        );
+    }
+
+    let wrong_width = supervisor.param_inference(float_ml::ParamInferenceJob {
+        model,
+        features: vec![0.0; 18],
+    });
+    assert!(
+        wrong_width.is_err(),
+        "an 18-feature v1 vector must not reach a v2 model"
+    );
+}
+
+#[test]
 fn refine_inference_job_round_trips_over_ipc() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let onnx_path = workspace_root.join("training/out/smoke/refine_adjustment.onnx");

@@ -9,6 +9,9 @@ use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 
 use float_datafactory::dataset::{load_journal_training_examples, write_training_jsonl};
+use float_datafactory::mix_restore::{
+    MixRestorePair, generate_source_pairs, write_mix_restore_jsonl,
+};
 use float_datafactory::persistence::{read_jsonl, write_jsonl};
 use float_datafactory::pipeline::generate_pair;
 
@@ -50,6 +53,28 @@ enum Command {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Generate Mix Predictor v2 restore pairs (ADR-0093).
+    MixRestore {
+        /// Number of procedural sources; each yields `variants` rows.
+        #[arg(long, default_value_t = 100)]
+        sources: u64,
+
+        /// Perturbed rows per source.
+        #[arg(long, default_value_t = 4)]
+        variants: u32,
+
+        /// Seed of the first source; sources use consecutive seeds.
+        #[arg(long, default_value_t = 0)]
+        first_seed: u64,
+
+        /// Worker threads (defaults to available parallelism).
+        #[arg(long)]
+        jobs: Option<usize>,
+
+        /// Path to the output JSONL file.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -61,6 +86,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             project_dir,
             output,
         }) => export_training(synthetic_jsonl, project_dir, output)?,
+        Some(Command::MixRestore {
+            sources,
+            variants,
+            first_seed,
+            jobs,
+            output,
+        }) => generate_mix_restore(sources, variants, first_seed, jobs, output)?,
         None => generate_synthesis_pairs(args.count, args.seed, args.output)?,
     }
     Ok(())
@@ -139,6 +171,57 @@ fn export_training(
         "Successfully exported {} unified training examples to {:?}.",
         examples.len(),
         output
+    );
+    Ok(())
+}
+
+fn generate_mix_restore(
+    sources: u64,
+    variants: u32,
+    first_seed: u64,
+    jobs: Option<usize>,
+    output: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let jobs = jobs
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1)
+        .max(1) as u64;
+    let seeds: Vec<u64> = (first_seed..first_seed + sources).collect();
+    // Each worker takes every `jobs`-th seed; results are re-sorted by seed so
+    // the file is identical regardless of thread count.
+    let mut rows: Vec<(u64, Vec<MixRestorePair>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..jobs)
+            .map(|worker| {
+                let seeds = &seeds;
+                scope.spawn(move || {
+                    seeds
+                        .iter()
+                        .skip(worker as usize)
+                        .step_by(jobs as usize)
+                        .map(|seed| {
+                            generate_source_pairs(*seed, variants)
+                                .map(|pairs| (*seed, pairs))
+                                .map_err(|error| format!("source {seed}: {error}"))
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+            .collect::<Result<Vec<_>, String>>()
+            .map(|chunks| chunks.into_iter().flatten().collect())
+    })?;
+    rows.sort_by_key(|(seed, _)| *seed);
+    let pairs: Vec<MixRestorePair> = rows.into_iter().flat_map(|(_, pairs)| pairs).collect();
+    let mut writer = BufWriter::new(File::create(&output)?);
+    write_mix_restore_jsonl(&mut writer, &pairs)?;
+    println!(
+        "Generated {} mix-restore rows from {} sources into {}",
+        pairs.len(),
+        sources,
+        output.display()
     );
     Ok(())
 }

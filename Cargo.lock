@@ -1485,6 +1485,7 @@ dependencies = [
  "float-ml",
  "hound",
  "ort",
+ "serde_json",
 ]
 
 [[package]]

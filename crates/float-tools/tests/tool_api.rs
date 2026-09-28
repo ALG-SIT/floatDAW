@@ -78,6 +78,16 @@ fn media_id(value: u128) -> MediaId {
 }
 
 fn audio_project_and_api(permission: PermissionLevel, session_id: &str) -> (TrackId, ToolApi) {
+    audio_project_and_api_with_length(permission, session_id, 2_048)
+}
+
+/// Like [`audio_project_and_api`] with a clip of `length` samples; analyses
+/// that gate on loudness need at least 400 ms.
+fn audio_project_and_api_with_length(
+    permission: PermissionLevel,
+    session_id: &str,
+    length: i64,
+) -> (TrackId, ToolApi) {
     let sample_rate = 48_000;
     let track = TrackId::from_uuid(id(200));
     let media = media_id(201);
@@ -86,9 +96,9 @@ fn audio_project_and_api(permission: PermissionLevel, session_id: &str) -> (Trac
         ClipPlacement::Absolute {
             start: SampleTime::ZERO,
         },
-        ClipExtent::samples(2_048).unwrap(),
+        ClipExtent::samples(length).unwrap(),
         ClipContent::Audio(
-            AudioClipContent::new(media, SampleTime::ZERO, 2_048, StretchMode::None).unwrap(),
+            AudioClipContent::new(media, SampleTime::ZERO, length, StretchMode::None).unwrap(),
         ),
         ClipFades::default(),
         Db::UNITY,
@@ -120,7 +130,7 @@ fn audio_project_and_api(permission: PermissionLevel, session_id: &str) -> (Trac
         )],
     )
     .unwrap();
-    let samples: Vec<f32> = (0..2_048)
+    let samples: Vec<f32> = (0..length)
         .map(|frame| {
             let phase = frame as f32 / 16.0;
             (phase.sin() * 0.2) + ((frame % 29) as f32 / 29.0 * 0.05)
@@ -1329,13 +1339,13 @@ fn test_intent_vector_estimation_injection_boundary() {
 #[test]
 fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
     let worker = worker_binary_from_target_dir();
-    let onnx_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../training/out/smoke/audio_to_parameters.onnx");
+    let onnx_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../training/out/smoke/mix_restore.onnx");
 
     if !onnx_path.exists() {
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let _ = std::process::Command::new(training_python(&workspace_root))
-            .arg("training/smoke.py")
+            .arg("training/mix_restore_smoke.py")
             .current_dir(workspace_root)
             .status();
     }
@@ -1370,8 +1380,11 @@ fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
 
     // 2. Model integration and inference test
     if worker.exists() && onnx_path.exists() {
-        let (_track, api) =
-            audio_project_and_api(PermissionLevel::ProposeOnly, "session-model-inference-test");
+        let (_track, api) = audio_project_and_api_with_length(
+            PermissionLevel::ProposeOnly,
+            "session-model-inference-test",
+            48_000,
+        );
         let dummy_emb_model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../float-ml/tests/fixtures/tiny_embedding.onnx");
         let api = api.with_embedding_worker(
@@ -1383,8 +1396,8 @@ fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
             },
         );
         let api = api.with_param_model(float_ml::ParamModelSpec {
-            model_id: "audio-to-parameters".to_owned(),
-            model_version: "env".to_owned(),
+            model_id: "mix-restore".to_owned(),
+            model_version: "2".to_owned(),
             model_path: onnx_path,
         });
 
@@ -1393,14 +1406,21 @@ fn propose_fx_chain_applies_model_candidate_and_degrades_when_missing() {
                 batch: Batch::new("Model-based Proposal", Vec::new()),
                 preview_range: SampleRange {
                     start_sample: 0,
-                    end_sample: 1024,
+                    end_sample: 48_000,
                 },
                 intent_ref: None,
                 use_model: true,
             })
             .unwrap();
 
-        assert!(result.proposal.diff.changes().len() > 1);
+        // v2 proposes only relative track volume/pan corrections: no clip
+        // gain (frozen, ADR-0093) and no EQ insert.
+        let diff_json = serde_json::to_value(&result.proposal.diff).unwrap();
+        println!("mix-restore diff: {diff_json}");
+        assert!(!result.proposal.diff.changes().is_empty());
+        let rendered = diff_json.to_string();
+        assert!(!rendered.contains("ClipGain") && !rendered.contains("clip_gain"));
+        assert!(!rendered.contains("float.eq"));
         assert!(result.comparison.delta.band_energy_db.is_some());
 
         // 3. §2.4 boundary check: no internal model output exposed in diff

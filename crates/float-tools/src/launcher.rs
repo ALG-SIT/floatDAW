@@ -75,8 +75,8 @@ pub async fn run_mcp_stdio_server(
         );
         if let Ok(param_model) = std::env::var("FLOAT_PARAM_MODEL") {
             api = api.with_param_model(float_ml::ParamModelSpec {
-                model_id: "audio-to-parameters".to_owned(),
-                model_version: "env".to_owned(),
+                model_id: "mix-restore".to_owned(),
+                model_version: "2".to_owned(),
                 model_path: param_model.into(),
             });
         }
