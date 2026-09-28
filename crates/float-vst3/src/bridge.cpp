@@ -9,7 +9,9 @@
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
 #include "pluginterfaces/vst/ivstprocesscontext.h"
+#include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/vstspeaker.h"
+#include "public.sdk/source/vst/hosting/hostclasses.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,6 +62,17 @@ struct FloatVst3OutputBus {
 extern "C" void copy_tchar_to_utf8(const TChar* src, char* dst, size_t dst_len);
 
 namespace {
+
+class FloatHostApplication final : public HostApplication {
+public:
+    tresult PLUGIN_API getName(String128 name) override {
+        constexpr char host_name[] = "Float DAW";
+        for (size_t index = 0; index < sizeof(host_name); ++index) {
+            name[index] = static_cast<TChar>(host_name[index]);
+        }
+        return kResultTrue;
+    }
+};
 
 void set_error(char* error, size_t error_len, const std::string& message) {
     if (!error || error_len == 0) {
@@ -472,10 +485,15 @@ private:
 
 struct FloatVst3Handle {
     LoadedModule module;
+    FloatHostApplication host_application;
     IComponent* component {nullptr};
     IAudioProcessor* processor {nullptr};
     IEditController* controller {nullptr};
     bool single_component_controller {false};
+    bool component_initialized {false};
+    bool controller_initialized {false};
+    bool component_active {false};
+    bool processor_processing {false};
     IConnectionPoint* component_connection {nullptr};
     IConnectionPoint* controller_connection {nullptr};
     ParameterChanges input_params;
@@ -530,11 +548,11 @@ struct FloatVst3Handle {
     FloatComponentHandler handler;
 
     ~FloatVst3Handle() {
-        if (processor) {
+        if (processor && processor_processing) {
             auto result = processor->setProcessing(false);
             (void)result;
         }
-        if (component) {
+        if (component && component_active) {
             component->setActive(false);
         }
         if (component_connection && controller_connection) {
@@ -543,12 +561,12 @@ struct FloatVst3Handle {
         }
         release_if(controller_connection);
         release_if(component_connection);
-        if (controller && !single_component_controller) {
+        if (controller && !single_component_controller && controller_initialized) {
             controller->terminate();
         }
         release_if(controller);
         release_if(processor);
-        if (component) {
+        if (component && component_initialized) {
             component->terminate();
         }
         release_if(component);
@@ -710,10 +728,11 @@ bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
 
 bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
     std::fill(handle.midi_mapping, handle.midi_mapping + kCountCtrlNumber, kNoParamId);
-    if (handle.component->initialize(nullptr) != kResultOk) {
+    if (handle.component->initialize(&handle.host_application) != kResultOk) {
         error = "IComponent::initialize failed";
         return false;
     }
+    handle.component_initialized = true;
     if (handle.component->queryInterface(IAudioProcessor::iid,
                                          reinterpret_cast<void**>(&handle.processor)) !=
         kResultOk) {
@@ -737,10 +756,16 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
     }
     if (handle.controller) {
         handle.handler.set_restart_flags(handle.restart_flags);
-        handle.controller->setComponentHandler(&handle.handler);
         if (!handle.single_component_controller) {
-            handle.controller->initialize(&handle.handler);
+            if (handle.controller->initialize(&handle.host_application) != kResultOk) {
+                error = "IEditController::initialize failed";
+                return false;
+            }
+            handle.controller_initialized = true;
         }
+        // The SDK contract requires an initialized controller before the host
+        // installs its component handler.
+        handle.controller->setComponentHandler(&handle.handler);
         IMidiMapping* mapping = nullptr;
         if (handle.controller->queryInterface(
                 IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
@@ -809,6 +834,9 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
     setup.symbolicSampleSize = kSample32;
     setup.maxSamplesPerBlock = max_block;
     setup.sampleRate = sample_rate;
+    // ProcessContext::sampleRate is always valid. Keep it populated even when
+    // the host has no transport tempo/position data to provide.
+    handle.context.sampleRate = sample_rate;
     if (handle.processor->setupProcessing(setup) != kResultOk) {
         error = "IAudioProcessor::setupProcessing failed";
         return false;
@@ -817,11 +845,13 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         error = "IComponent::setActive(true) failed";
         return false;
     }
+    handle.component_active = true;
     auto processing_result = handle.processor->setProcessing(true);
     if (processing_result != kResultOk && processing_result != kNotImplemented) {
         error = "IAudioProcessor::setProcessing(true) failed";
         return false;
     }
+    handle.processor_processing = processing_result == kResultOk;
     handle.latency = handle.processor->getLatencySamples();
     handle.context.sampleRate = sample_rate;
     return true;
@@ -1124,16 +1154,20 @@ int32_t float_vst3_test_output_parameter_queue() {
 
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
-    if (handle->processor) {
+    if (handle->processor && handle->processor_processing) {
         if (handle->processor->setProcessing(false) != kResultOk) return 0;
+        handle->processor_processing = false;
     }
-    if (handle->component) {
-        if (handle->component->setActive(false) != kResultOk ||
-            handle->component->setActive(true) != kResultOk) return 0;
+    if (handle->component && handle->component_active) {
+        if (handle->component->setActive(false) != kResultOk) return 0;
+        handle->component_active = false;
+        if (handle->component->setActive(true) != kResultOk) return 0;
+        handle->component_active = true;
     }
     if (handle->processor) {
         auto processing_result = handle->processor->setProcessing(true);
         if (processing_result != kResultOk && processing_result != kNotImplemented) return 0;
+        handle->processor_processing = processing_result == kResultOk;
         handle->latency = handle->processor->getLatencySamples();
     }
     return 1;
@@ -1341,7 +1375,11 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     handle->context.systemTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
     handle->context.projectTimeSamples += frames;
-    handle->context.state = ProcessContext::kPlaying | ProcessContext::kSystemTimeValid | ProcessContext::kProjectTimeMusicValid;
+    // Do not advertise project musical time, tempo, or meter here. The
+    // sandbox transport carries audio samples and MIDI events, but does not
+    // currently provide those transport values to the VST3 process context.
+    // The SDK validity flags must only describe fields the host actually has.
+    handle->context.state = ProcessContext::kPlaying | ProcessContext::kSystemTimeValid;
 
     ProcessData data {};
     data.processMode = kRealtime;

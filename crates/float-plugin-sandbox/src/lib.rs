@@ -3703,6 +3703,48 @@ fn run_au_processor_worker(
     Ok(())
 }
 
+/// Separates AU-internal stdout messages from the sandbox control stream.
+///
+/// Some Audio Units start helper processes that inherit file descriptor 1 and
+/// write logs there. The host supervisor reserves the original stdout pipe for
+/// its line-based READY and command responses, so keep a close-on-exec copy for
+/// that protocol and redirect plugin-inherited stdout to stderr before loading
+/// the component.
+#[cfg(target_os = "macos")]
+fn separate_au_plugin_stdout() -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: `dup` only reads the valid stdout descriptor and returns a new
+    // owned descriptor on success. No plugin code has been loaded yet.
+    let protocol_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
+    if protocol_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // Prevent a helper process launched by the AU from keeping the protocol
+    // pipe open after the host exits. The descriptor is not shared with any
+    // other thread or subprocess before this flag is set.
+    // SAFETY: `fcntl` operates on the newly duplicated descriptor above.
+    if unsafe { libc::fcntl(protocol_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: this function owns `protocol_fd` and closes it on setup error.
+        unsafe { libc::close(protocol_fd) };
+        return Err(error);
+    }
+
+    // SAFETY: both descriptors are valid process standard streams. This
+    // redirects only this isolated AU child; protocol writes use `protocol_fd`.
+    if unsafe { libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) } < 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: this function owns `protocol_fd` and closes it on setup error.
+        unsafe { libc::close(protocol_fd) };
+        return Err(error);
+    }
+
+    // SAFETY: `protocol_fd` is a newly duplicated, exclusively owned descriptor.
+    Ok(unsafe { File::from_raw_fd(protocol_fd) })
+}
+
 /// Runs an AUv2 audio child with explicit project preparation settings.
 pub fn run_au_audio_child_with_options(
     path: impl AsRef<Path>,
@@ -3713,6 +3755,10 @@ pub fn run_au_audio_child_with_options(
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
+    #[cfg(target_os = "macos")]
+    let mut protocol_stdout = separate_au_plugin_stdout()?;
+    #[cfg(not(target_os = "macos"))]
+    let mut protocol_stdout = std::io::stdout();
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     let mut processor = float_au::AuProcessor::instantiate(
@@ -3755,8 +3801,12 @@ pub fn run_au_audio_child_with_options(
         accepts_midi: descriptor.accepts_midi(),
         is_instrument: descriptor.is_instrument(),
     };
-    println!("ready {}", serde_json::to_string(&msg).unwrap());
-    std::io::stdout().flush()?;
+    writeln!(
+        protocol_stdout,
+        "ready {}",
+        serde_json::to_string(&msg).unwrap()
+    )?;
+    protocol_stdout.flush()?;
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
@@ -3934,8 +3984,8 @@ pub fn run_au_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            writeln!(protocol_stdout, "{response}")?;
+            protocol_stdout.flush()?;
             if action == "quit" {
                 break;
             }
@@ -5156,5 +5206,52 @@ mod bounded_control_tests {
         let mut source = io::Cursor::new(vec![b'x'; MAX_READY_LINE_BYTES + 100]);
         assert!(read_limited_line(&mut source, MAX_READY_LINE_BYTES).is_err());
         assert_eq!(source.position(), (MAX_READY_LINE_BYTES + 1) as u64);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod au_stdout_isolation_tests {
+    use super::separate_au_plugin_stdout;
+    use std::io::Write;
+    use std::process::Command;
+
+    #[test]
+    fn au_plugin_stdout_is_redirected_without_moving_protocol_stdout() {
+        const CHILD_MARKER: &str = "FLOAT_AU_STDOUT_ISOLATION_CHILD";
+        const NOISE: &str = "AU_PLUGIN_STDOUT_NOISE_MARKER";
+        const PROTOCOL: &str = "AU_PROTOCOL_STDOUT_MARKER";
+
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let mut protocol = separate_au_plugin_stdout().expect("split AU stdout");
+            println!("{NOISE}");
+            writeln!(protocol, "{PROTOCOL}").expect("write protocol marker");
+            protocol.flush().expect("flush protocol marker");
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "au_stdout_isolation_tests::au_plugin_stdout_is_redirected_without_moving_protocol_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .output()
+            .expect("run isolated stdout child");
+        assert!(output.status.success(), "child failed: {:?}", output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains(PROTOCOL),
+            "protocol missing from stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains(NOISE),
+            "plugin noise missing from stderr: {stderr}"
+        );
+        assert!(
+            !stdout.contains(NOISE),
+            "plugin noise leaked into stdout: {stdout}"
+        );
     }
 }

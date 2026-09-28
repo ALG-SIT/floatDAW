@@ -45,7 +45,11 @@ fn main() {
         .file("src/bridge.cpp")
         .file(sdk.join("pluginterfaces/base/coreiids.cpp"))
         .file(sdk.join("pluginterfaces/base/funknown.cpp"))
-        .file(sdk.join("public.sdk/source/vst/vstinitiids.cpp"));
+        .file(sdk.join("public.sdk/source/vst/vstinitiids.cpp"))
+        .file(sdk.join("public.sdk/source/vst/hosting/hostclasses.cpp"))
+        .file(sdk.join("public.sdk/source/vst/hosting/pluginterfacesupport.cpp"))
+        .file(sdk.join("public.sdk/source/vst/utility/stringconvert.cpp"))
+        .file(sdk.join("public.sdk/source/common/commonstringconvert.cpp"));
     if target_os == "macos" {
         build.define("FLOAT_VST3_MACOS", None);
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
