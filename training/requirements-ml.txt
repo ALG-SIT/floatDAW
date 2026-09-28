@@ -1,0 +1,12 @@
+# Local ML research stack (Mac Studio / Apple Silicon). NOT used by CI.
+# CI and `pytest training` use training/requirements.txt only; keep torch/mlx
+# imports out of modules that pytest collects from training/.
+# Setup: uv venv ml_venv --python 3.12 && uv pip install --python ml_venv/bin/python -r training/requirements-ml.txt
+-r requirements.txt
+torch==2.14.0
+onnxscript==0.7.2
+mlx==0.32.2
+mlx-lm==0.31.3
+transformers==5.17.0
+soundfile==0.14.0
+mido==1.3.3

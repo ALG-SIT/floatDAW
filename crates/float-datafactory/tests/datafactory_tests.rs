@@ -591,3 +591,35 @@ fn command_batch_anonymization_removes_names_paths_and_source_ids() {
     assert!(!json.contains(&source_id.to_string()));
     assert!(!json.contains("/Users/alice"));
 }
+
+#[test]
+fn sampled_trims_never_lengthen_the_clip_within_a_batch() {
+    let track = TrackId::from_uuid(Uuid::nil());
+    let clip = ClipId::from_uuid(Uuid::nil());
+    let effect = InstanceId::from_uuid(Uuid::nil());
+    for seed in 0..5_000 {
+        let batch = sample_batch(seed, track, clip, effect);
+        let mut len = 2048;
+        for command in &batch.commands {
+            if let Command::TrimClip(trim) = command {
+                let float_core::DurationValue::Samples(next) = trim.new_length else {
+                    panic!("seed {seed}: sampler must trim in samples");
+                };
+                assert!(
+                    next <= len,
+                    "seed {seed}: trim {next} exceeds current length {len}"
+                );
+                len = next;
+            }
+        }
+    }
+}
+
+#[test]
+fn generate_pair_succeeds_for_seeds_with_consecutive_trims() {
+    // Seeds 1026 and 1089 previously produced a second, longer TrimClip in
+    // one batch and aborted bulk generation with TrimOutOfBounds.
+    for seed in [1026, 1089] {
+        generate_pair(seed).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    }
+}

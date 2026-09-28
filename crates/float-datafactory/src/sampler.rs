@@ -25,6 +25,10 @@ pub fn sample_batch(
     // Determine the number of commands to insert (1 to 3)
     let num_commands = rng.gen_range(1..=3);
     let mut commands = Vec::with_capacity(num_commands);
+    // Trims within one batch apply in order, so a later trim may only shorten
+    // the clip further; lengthening past the current extent is rejected by
+    // CommandBus validation (`TrimOutOfBounds`).
+    let mut clip_len: i64 = 2048;
 
     for _ in 0..num_commands {
         // Choose a random command category (0 to 6)
@@ -73,12 +77,15 @@ pub fn sample_batch(
                 } else {
                     Edge::End
                 };
-                // Original clip is 2048 samples; trim at most 500 samples
+                // Original clip is 2048 samples; trim at most 500 samples.
+                // The RNG draw is unchanged so previously valid seeds keep
+                // their exact batches.
                 let trim_samples = rng.gen_range(0..500);
+                clip_len = clip_len.min(2048 - trim_samples);
                 Command::TrimClip(TrimClip {
                     clip: clip_id,
                     edge,
-                    new_length: DurationValue::Samples(2048 - trim_samples),
+                    new_length: DurationValue::Samples(clip_len),
                 })
             }
             4 => {

@@ -27,6 +27,12 @@ use uuid::Uuid;
 
 use crate::{COMMAND_SCHEMA_VERSION, PartnerMetrics, calculate_partner_metrics, command_schema};
 
+/// Smallest Mix Predictor volume correction worth proposing, in dB. Smaller
+/// changes are below what a listener notices and would only add noise edits.
+const MIX_RESTORE_MIN_VOLUME_DB: f64 = 0.5;
+/// Smallest Mix Predictor pan correction worth proposing.
+const MIX_RESTORE_MIN_PAN: f64 = 0.05;
+
 /// Current semver of the in-process Tool API contract.
 pub const TOOL_API_VERSION: &str = "0.1.0";
 /// MCP protocol revision used by the Phase 0 stdio server.
@@ -1242,6 +1248,99 @@ impl ToolApi {
         })
     }
 
+    /// Mix Predictor v2 (ADR-0093): renders the target track alone, asks the
+    /// model for the correction back to its reference setting, and turns the
+    /// volume and pan deltas into commands relative to the current values.
+    ///
+    /// Returns `None` whenever the model path cannot run (no model, worker
+    /// failure, silent track, or a model with a different contract); the
+    /// caller then keeps its own batch.
+    fn mix_restore_commands(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        track_id: TrackId,
+        range: SampleRange,
+    ) -> Option<Vec<Command>> {
+        use float_dsp::mix_features::{MIX_CORRECTION_COUNT, extract_mix_features};
+
+        let (semantic, param_model) = (self.semantic.as_ref()?, self.param_model.as_ref()?);
+        let project = snapshot.project();
+        let track = project.track(track_id)?;
+
+        // Solo the target in a dry-run render so the features describe this
+        // track, not the mix. Nothing is committed.
+        let mut solo = vec![Command::SetTrackParam(SetTrackParam {
+            track: track_id,
+            value: TrackParam::Solo(true),
+        })];
+        solo.extend(
+            project
+                .tracks()
+                .iter()
+                .filter(|other| other.id() != track_id && other.solo())
+                .map(|other| {
+                    Command::SetTrackParam(SetTrackParam {
+                        track: other.id(),
+                        value: TrackParam::Solo(false),
+                    })
+                }),
+        );
+        let (_, render) = self
+            .service
+            .render_draft(
+                Batch::new("mix-restore analysis solo", solo),
+                float_core::ApplyContext::propose(
+                    Actor::AI {
+                        session_id: self.session_id.clone(),
+                    },
+                    now_timestamp(),
+                    self.policy.clone(),
+                ),
+                range.start_sample,
+                range.end_sample,
+            )
+            .ok()?;
+        let features = extract_mix_features(&render.samples, 2, render.sample_rate)?;
+
+        let output = semantic
+            .supervisor
+            .lock()
+            .ok()?
+            .param_inference(float_ml::ParamInferenceJob {
+                model: param_model.clone(),
+                features: features.to_vec(),
+            })
+            .ok()?;
+        if output.parameters.len() != MIX_CORRECTION_COUNT
+            || !output.parameters.iter().all(|value| value.is_finite())
+        {
+            return None;
+        }
+        // Only volume and pan are applied. The EQ outputs stay in the contract
+        // as tracked metrics; ADR-0093 records why they are not reliable yet.
+        let volume_delta = f64::from(output.parameters[0]);
+        let pan_delta = f64::from(output.parameters[1]);
+
+        let mut commands = Vec::new();
+        if volume_delta.abs() >= MIX_RESTORE_MIN_VOLUME_DB
+            && let Ok(volume) = Db::new((track.volume().get() + volume_delta).clamp(-120.0, 12.0))
+        {
+            commands.push(Command::SetTrackParam(SetTrackParam {
+                track: track_id,
+                value: TrackParam::Volume(volume),
+            }));
+        }
+        if pan_delta.abs() >= MIX_RESTORE_MIN_PAN
+            && let Ok(pan) = float_core::Pan::new((track.pan().get() + pan_delta).clamp(-1.0, 1.0))
+        {
+            commands.push(Command::SetTrackParam(SetTrackParam {
+                track: track_id,
+                value: TrackParam::Pan(pan),
+            }));
+        }
+        (!commands.is_empty()).then_some(commands)
+    }
+
     /// Creates a ProposeOnly Fx draft and returns its numeric before/after preview delta.
     #[allow(clippy::collapsible_if, clippy::clone_on_copy)]
     pub fn propose_fx_chain(&self, request: FxChainProposal) -> ToolResult<FxProposalResult> {
@@ -1300,128 +1399,12 @@ impl ToolApi {
             })
             .or_else(|| snapshot.project().tracks().first().map(|t| t.id()));
 
-        if request.use_model {
-            if let (Some(semantic), Some(param_model)) = (&self.semantic, &self.param_model) {
-                if let Some(track_id) = target_track_id {
-                    if let Ok(render) = self.service.render_current(
-                        request.preview_range.start_sample,
-                        request.preview_range.end_sample,
-                    ) {
-                        let analysis = float_dsp::analyze_interleaved(
-                            &render.samples,
-                            2,
-                            render.sample_rate,
-                            AnalysisKind::Full,
-                        );
-                        let features = extract_model_features(&analysis);
-                        if let Ok(mut supervisor) = semantic.supervisor.lock() {
-                            let job = float_ml::ParamInferenceJob {
-                                model: param_model.clone(),
-                                features,
-                            };
-                            if let Ok(output) = supervisor.param_inference(job) {
-                                if output.parameters.len() == 5 {
-                                    let clip_gain_db = output.parameters[0] as f64;
-                                    let track_volume_db = output.parameters[1] as f64;
-                                    let track_pan = output.parameters[2] as f64;
-                                    let eq_low_gain_db = output.parameters[3] as f64;
-                                    let eq_mid_gain_db = output.parameters[4] as f64;
-
-                                    let mut new_commands = Vec::new();
-                                    let mut eq_instance_id = None;
-
-                                    if let Some(track) = snapshot.project().track(track_id) {
-                                        for effect in track.chain() {
-                                            if effect.plugin_id().backend
-                                                == float_core::PluginBackendKind::BuiltIn
-                                                && effect.plugin_id().id == "float.eq"
-                                            {
-                                                eq_instance_id = Some(effect.id());
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if eq_instance_id.is_none() {
-                                        for command in &batch.commands {
-                                            if let Command::InsertEffect(ins) = command {
-                                                if ins.track == track_id
-                                                    && ins.plugin_id == "builtin:float.eq"
-                                                {
-                                                    eq_instance_id = Some(ins.instance);
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    let eq_instance = match eq_instance_id {
-                                        Some(id) => id,
-                                        None => {
-                                            let new_id =
-                                                float_core::InstanceId::from_uuid(Uuid::new_v4());
-                                            new_commands.push(Command::InsertEffect(
-                                                InsertEffect {
-                                                    track: track_id,
-                                                    instance: new_id,
-                                                    plugin_id: "builtin:float.eq".to_owned(),
-                                                    at: 0,
-                                                },
-                                            ));
-                                            new_id
-                                        }
-                                    };
-
-                                    if let Ok(vol_db) = Db::new(track_volume_db.clamp(-120.0, 12.0))
-                                    {
-                                        new_commands.push(Command::SetTrackParam(SetTrackParam {
-                                            track: track_id,
-                                            value: TrackParam::Volume(vol_db),
-                                        }));
-                                    }
-
-                                    if let Ok(pan_val) =
-                                        float_core::Pan::new(track_pan.clamp(-1.0, 1.0))
-                                    {
-                                        new_commands.push(Command::SetTrackParam(SetTrackParam {
-                                            track: track_id,
-                                            value: TrackParam::Pan(pan_val),
-                                        }));
-                                    }
-
-                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
-                                        instance: eq_instance,
-                                        param_id: "low_gain_db".to_owned(),
-                                        value: eq_low_gain_db.clamp(-18.0, 18.0),
-                                    }));
-
-                                    new_commands.push(Command::SetEffectParam(SetEffectParam {
-                                        instance: eq_instance,
-                                        param_id: "mid_gain_db".to_owned(),
-                                        value: eq_mid_gain_db.clamp(-18.0, 18.0),
-                                    }));
-
-                                    if let Some(track) = snapshot.project().track(track_id) {
-                                        if let Some(clip) = track.clips().first() {
-                                            if let Ok(gain_db) =
-                                                Db::new(clip_gain_db.clamp(-120.0, 24.0))
-                                            {
-                                                new_commands.push(Command::SetClipGain(
-                                                    SetClipGain {
-                                                        clip: clip.id,
-                                                        gain: gain_db,
-                                                    },
-                                                ));
-                                            }
-                                        }
-                                    }
-
-                                    batch.commands = new_commands;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        if request.use_model
+            && let Some(track_id) = target_track_id
+            && let Some(commands) =
+                self.mix_restore_commands(&snapshot, track_id, request.preview_range)
+        {
+            batch.commands = commands;
         }
 
         for command in &batch.commands {

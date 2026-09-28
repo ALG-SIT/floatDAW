@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod drum_synth;
+pub mod mix_features;
 mod sampler;
 
 pub use drum_synth::{

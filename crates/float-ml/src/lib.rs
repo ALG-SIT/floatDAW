@@ -93,7 +93,9 @@ pub struct ParamModelSpec {
 pub struct ParamInferenceJob {
     /// ONNX model identity and location.
     pub model: ParamModelSpec,
-    /// Measured input features (length must be 18 as per ONNX contract).
+    /// Measured input features. The worker checks the length against the
+    /// model's declared input width (18 for the legacy v1 model, 14 for
+    /// mix-restore v2, ADR-0093).
     pub features: Vec<f32>,
 }
 

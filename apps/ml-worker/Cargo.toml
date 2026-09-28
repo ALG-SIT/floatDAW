@@ -16,3 +16,6 @@ workspace = true
 float-ml = { path = "../../crates/float-ml" }
 hound.workspace = true
 ort = { version = "2.0.0-rc.12", features = ["coreml"] }
+
+[dev-dependencies]
+serde_json.workspace = true

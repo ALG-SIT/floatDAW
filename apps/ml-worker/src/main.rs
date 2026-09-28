@@ -100,11 +100,8 @@ impl WorkerState {
     }
 
     fn param_inference(&mut self, job: ParamInferenceJob) -> Result<ParamInferenceOutput, String> {
-        if job.features.len() != 18 {
-            return Err(format!(
-                "invalid feature dimension: expected 18, got {}",
-                job.features.len()
-            ));
+        if job.features.is_empty() {
+            return Err("invalid feature dimension: empty feature vector".to_owned());
         }
 
         let session_key = format!(
@@ -121,8 +118,20 @@ impl WorkerState {
             "param inference session cache did not retain loaded session".to_owned()
         })?;
 
-        let tensor = Tensor::from_array(([1_usize, 18_usize], job.features.into_boxed_slice()))
-            .map_err(|error| error.to_string())?;
+        // The model file owns the feature contract (18 inputs for the legacy
+        // v1 model, 14 for mix-restore v2), so check against its declared
+        // input width instead of a hard-coded constant.
+        let feature_count = job.features.len();
+        if let Some(expected) = declared_feature_width(&loaded.session)
+            && expected != feature_count
+        {
+            return Err(format!(
+                "invalid feature dimension: model expects {expected}, got {feature_count}"
+            ));
+        }
+        let tensor =
+            Tensor::from_array(([1_usize, feature_count], job.features.into_boxed_slice()))
+                .map_err(|error| error.to_string())?;
         let outputs = loaded
             .session
             .run(ort::inputs![tensor])
@@ -386,6 +395,13 @@ fn runtime_capabilities(worker_version: &str) -> Result<WorkerCapabilities, Stri
         ep_detection: EpDetectionMode::RuntimeProbe,
         selected_execution_provider,
     })
+}
+
+/// Width of the first input's last axis when the model declares it statically.
+fn declared_feature_width(session: &Session) -> Option<usize> {
+    let shape = session.inputs().first()?.dtype().tensor_shape()?;
+    let width = *shape.last()?;
+    usize::try_from(width).ok().filter(|width| *width > 0)
 }
 
 fn build_session_with_fallback(model_path: &Path) -> Result<LoadedSession, String> {

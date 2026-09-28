@@ -7,6 +7,8 @@
 //! analysis of audio results, and JSONL persistence.
 
 pub mod dataset;
+pub mod mix_restore;
 pub mod persistence;
 pub mod pipeline;
 pub mod sampler;
+pub mod sources;
