@@ -1523,6 +1523,11 @@ impl GraphCompiler {
                     .then_some(index)
                 })
                 .collect();
+            // Note-off order differs from the note-on sort order. Precompute a
+            // separate end-sample index so the audio callback can find only
+            // the notes ending at this sample instead of scanning the song.
+            let mut midi_note_off_indices = (0..midi_notes.len()).collect::<Vec<_>>();
+            midi_note_off_indices.sort_by_key(|&index| (midi_notes[index].end_sample, index));
             // Only a plug-in that generates audio from notes replaces the
             // track's built-in preview tone. Treating every MIDI-capable
             // processor as a sound source silenced a MIDI track whose chain was
@@ -1545,6 +1550,7 @@ impl GraphCompiler {
                 kind: track.kind(),
                 clips,
                 midi_notes,
+                midi_note_off_indices,
                 midi_events,
                 sample_rate: project.meta().sample_rate(),
                 processors,
@@ -3341,6 +3347,7 @@ struct CompiledTrack {
     kind: TrackKind,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
+    midi_note_off_indices: Vec<usize>,
     midi_events: Vec<CompiledMidiEvent>,
     sample_rate: u32,
     processors: Vec<CompiledProcessor>,
@@ -3365,6 +3372,23 @@ struct CompiledTrack {
 }
 
 impl CompiledTrack {
+    fn note_ons_at(&self, sample: i64) -> &[CompiledMidiNote] {
+        let range = equal_sample_range_by(&self.midi_notes, sample, |note| note.start_sample);
+        &self.midi_notes[range]
+    }
+
+    fn note_off_indices_at(&self, sample: i64) -> &[usize] {
+        let range = equal_sample_range_by(&self.midi_note_off_indices, sample, |&index| {
+            self.midi_notes[index].end_sample
+        });
+        &self.midi_note_off_indices[range]
+    }
+
+    fn midi_events_at(&self, sample: i64) -> &[CompiledMidiEvent] {
+        let range = equal_sample_range_by(&self.midi_events, sample, |event| event.sample);
+        &self.midi_events[range]
+    }
+
     fn render_sample_pre_fader(
         &self,
         timeline_sample: i64,
@@ -3447,22 +3471,21 @@ impl CompiledTrack {
                 }
             }
         }
-        for event in &self.midi_events {
+        for event in self.midi_events_at(source_sample) {
             if event.event_at(source_sample) {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].midi_event(event.kind);
                 }
             }
         }
-        for note in &self.midi_notes {
-            if note.note_off_at(source_sample) {
-                for &processor in &self.instrument_processors {
-                    self.processors[processor].note_off(note.key);
-                }
+        for &note_index in self.note_off_indices_at(source_sample) {
+            let note = &self.midi_notes[note_index];
+            for &processor in &self.instrument_processors {
+                self.processors[processor].note_off(note.key);
             }
         }
-        for note in &self.midi_notes {
-            if note.note_on_at(source_sample) {
+        for note in self.note_ons_at(source_sample) {
+            if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].note_on(note.key, note.velocity);
                 }
@@ -3715,7 +3738,7 @@ impl CompiledTrack {
                 }
             }
         }
-        for event in &self.midi_events {
+        for event in self.midi_events_at(source_sample) {
             if event.event_at(source_sample) {
                 for &processor in &self.external_midi_processors {
                     self.processors[processor].midi_event_external(
@@ -3726,19 +3749,18 @@ impl CompiledTrack {
                 }
             }
         }
-        for note in &self.midi_notes {
-            if note.note_off_at(source_sample) {
-                for &processor in &self.external_midi_processors {
-                    self.processors[processor].note_off_external(
-                        self.hosted_chain.as_ref(),
-                        note.key,
-                        sample_offset,
-                    );
-                }
+        for &note_index in self.note_off_indices_at(source_sample) {
+            let note = &self.midi_notes[note_index];
+            for &processor in &self.external_midi_processors {
+                self.processors[processor].note_off_external(
+                    self.hosted_chain.as_ref(),
+                    note.key,
+                    sample_offset,
+                );
             }
         }
-        for note in &self.midi_notes {
-            if note.note_on_at(source_sample) {
+        for note in self.note_ons_at(source_sample) {
+            if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.external_midi_processors {
                     self.processors[processor].note_on_external(
                         self.hosted_chain.as_ref(),
@@ -4889,6 +4911,107 @@ struct CompiledMidiEvent {
     muted: AtomicBool,
 }
 
+fn equal_sample_range_by<T>(
+    sorted: &[T],
+    sample: i64,
+    mut sample_of: impl FnMut(&T) -> i64,
+) -> std::ops::Range<usize> {
+    let first = sorted.partition_point(|item| sample_of(item) < sample);
+    let end = first + sorted[first..].partition_point(|item| sample_of(item) == sample);
+    first..end
+}
+
+#[cfg(test)]
+mod midi_event_index_tests {
+    use super::{CompiledMidiEvent, CompiledMidiNote, equal_sample_range_by};
+    use float_core::MidiEventKind;
+    use std::sync::atomic::AtomicBool;
+
+    fn note(start_sample: i64, end_sample: i64, key: u8) -> CompiledMidiNote {
+        CompiledMidiNote {
+            clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+            start_sample,
+            end_sample,
+            key,
+            velocity: 100,
+            frequency_hz: 440.0,
+            muted: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn note_and_controller_event_ranges_keep_all_same_sample_events() {
+        let notes = vec![
+            note(2, 4, 60),
+            note(5, 9, 62),
+            note(5, 8, 64),
+            note(6, 9, 67),
+            note(10, 11, 65),
+        ];
+        let starts = equal_sample_range_by(&notes, 5, |note| note.start_sample);
+        assert_eq!(
+            notes[starts]
+                .iter()
+                .map(|note| note.key)
+                .collect::<Vec<_>>(),
+            [62, 64]
+        );
+
+        let mut end_indices = (0..notes.len()).collect::<Vec<_>>();
+        end_indices.sort_by_key(|&index| (notes[index].end_sample, index));
+        let ends = equal_sample_range_by(&end_indices, 9, |&index| notes[index].end_sample);
+        assert_eq!(
+            end_indices[ends]
+                .iter()
+                .map(|&index| notes[index].key)
+                .collect::<Vec<_>>(),
+            [62, 67]
+        );
+
+        let events = vec![
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 5,
+                kind: MidiEventKind::PitchBend { value: 9_000 },
+                muted: AtomicBool::new(false),
+            },
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 5,
+                kind: MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 64,
+                },
+                muted: AtomicBool::new(true),
+            },
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 7,
+                kind: MidiEventKind::ChannelPressure { value: 90 },
+                muted: AtomicBool::new(false),
+            },
+        ];
+        let same_sample = equal_sample_range_by(&events, 5, |event| event.sample);
+        assert_eq!(same_sample.len(), 2);
+        assert!(events[same_sample.start].event_at(5));
+        assert!(!events[same_sample.start + 1].event_at(5));
+    }
+
+    #[test]
+    fn event_sample_lookup_uses_binary_search_comparisons() {
+        use std::cell::Cell;
+
+        let samples = (0..100_000_i64).collect::<Vec<_>>();
+        let comparisons = Cell::new(0);
+        let range = equal_sample_range_by(&samples, 99_999, |sample| {
+            comparisons.set(comparisons.get() + 1);
+            *sample
+        });
+        assert_eq!(range, 99_999..100_000);
+        assert!(comparisons.get() <= 40, "{} comparisons", comparisons.get());
+    }
+}
+
 impl CompiledMidiEvent {
     fn event_at(&self, timeline_sample: i64) -> bool {
         !self.muted.load(Ordering::Acquire) && self.sample == timeline_sample
@@ -4914,14 +5037,6 @@ impl CompiledMidiNote {
         !self.muted.load(Ordering::Acquire)
             && self.start_sample < timeline_sample
             && timeline_sample < self.end_sample
-    }
-
-    fn note_on_at(&self, timeline_sample: i64) -> bool {
-        !self.muted.load(Ordering::Acquire) && timeline_sample == self.start_sample
-    }
-
-    fn note_off_at(&self, timeline_sample: i64) -> bool {
-        timeline_sample == self.end_sample
     }
 
     fn render_sample(

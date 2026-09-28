@@ -2914,6 +2914,73 @@ fn midi_builtin_synth_is_bit_exact() {
 }
 
 #[test]
+fn long_midi_song_event_dispatch_is_allocation_free_and_matches_local_reference() {
+    const NOTE_COUNT: usize = 8_192;
+    const TICKS_PER_BEAT: i64 = 960_000;
+    const NOTE_LENGTH: i64 = 480_000;
+
+    let last_start_tick = (NOTE_COUNT as i64 - 1) * TICKS_PER_BEAT;
+    let song_len = last_start_tick + NOTE_LENGTH;
+    let last_start = BeatTick::new(last_start_tick).unwrap();
+    let events = vec![
+        MidiEvent {
+            at: last_start,
+            kind: MidiEventKind::PitchBend { value: 11_000 },
+        },
+        MidiEvent {
+            at: last_start,
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value: 72,
+            },
+        },
+    ];
+    let long_notes = (0..NOTE_COUNT)
+        .map(|index| midi_note(index as i64 * TICKS_PER_BEAT, NOTE_LENGTH, 60, 100))
+        .collect();
+    let build_graph = |notes: Vec<Note>| {
+        let track = midi_synth_track(
+            7_130,
+            vec![midi_clip_with_events(
+                7_131,
+                0,
+                song_len,
+                notes,
+                events.clone(),
+            )],
+            TrackMixState::default(),
+        );
+        GraphCompiler::new()
+            .compile(&build_project(vec![track], &[]), &HashMap::new(), 0)
+            .unwrap()
+    };
+    let long_graph = build_graph(long_notes);
+    let reference_graph = build_graph(vec![midi_note(last_start_tick, NOTE_LENGTH, 60, 100)]);
+    let tempo_map = float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap();
+    let last_start_sample = tempo_map.beat_to_sample(last_start).get() as u64;
+    let note_off_sample = tempo_map
+        .beat_to_sample(BeatTick::new(song_len).unwrap())
+        .get() as u64;
+    let mut long_on = [0.0_f32; 256];
+    let mut reference_on = [0.0_f32; 256];
+    let mut long_off = [0.0_f32; 256];
+    let mut reference_off = [0.0_f32; 256];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        long_graph.render_offline_block(last_start_sample, &mut long_on);
+        long_graph.render_offline_block(note_off_sample, &mut long_off);
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+
+    reference_graph.render_offline_block(last_start_sample, &mut reference_on);
+    reference_graph.render_offline_block(note_off_sample, &mut reference_off);
+    assert_samples_bit_exact(&long_on, &reference_on);
+    assert_samples_bit_exact(&long_off, &reference_off);
+    assert!(long_on.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
 fn midi_builtin_synth_chases_when_playback_starts_mid_note() {
     let track = midi_synth_track(
         7_120,
