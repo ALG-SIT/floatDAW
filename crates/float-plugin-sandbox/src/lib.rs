@@ -6,6 +6,7 @@
 
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -5925,6 +5926,116 @@ fn resolve_bundle_executable(bundle_dir: &Path) -> Option<PathBuf> {
     if exe.is_file() { Some(exe) } else { None }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BundleBinaryStamp {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BundleMatchKey {
+    bundle: BundleBinaryStamp,
+    raw: BundleBinaryStamp,
+    plist: Option<BundleBinaryStamp>,
+}
+
+type BundleMatchCache = std::sync::OnceLock<Mutex<HashMap<BundleMatchKey, bool>>>;
+
+fn binary_stamp(path: &Path) -> Option<BundleBinaryStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata.is_file().then(|| BundleBinaryStamp {
+        path: path.to_path_buf(),
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn source_sha256_from_info_plist(bundle_dir: &Path) -> Option<String> {
+    const MAX_INFO_PLIST_BYTES: u64 = 64 * 1024;
+    let mut file = File::open(bundle_dir.join("Contents/Info.plist")).ok()?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_INFO_PLIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_INFO_PLIST_BYTES {
+        return None;
+    }
+    let plist = std::str::from_utf8(&bytes).ok()?;
+    let value = plist
+        .split_once("<key>FloatSourceBinarySHA256</key>")?
+        .1
+        .split_once("<string>")?
+        .1
+        .split_once("</string>")?
+        .0
+        .trim();
+    (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+fn binary_sha256(path: &Path) -> Option<String> {
+    use sha2::Digest;
+
+    let bytes = std::fs::read(path).ok()?;
+    Some(format!("{:x}", sha2::Sha256::digest(bytes)))
+}
+
+fn bundle_matches_profile_binary(bundle_dir: &Path, bundle_exe: &Path, profile_raw: &Path) -> bool {
+    static MATCH_CACHE: BundleMatchCache = std::sync::OnceLock::new();
+    let (Some(bundle_stamp), Some(raw_stamp)) =
+        (binary_stamp(bundle_exe), binary_stamp(profile_raw))
+    else {
+        return false;
+    };
+    let plist_path = bundle_dir.join("Contents/Info.plist");
+    let plist_stamp = binary_stamp(&plist_path);
+    let key = BundleMatchKey {
+        bundle: bundle_stamp,
+        raw: raw_stamp,
+        plist: plist_stamp,
+    };
+    let cache = MATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut matches = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(result) = matches.get(&key) {
+        return *result;
+    }
+    let equal = if let Some(source_hash) = source_sha256_from_info_plist(bundle_dir) {
+        binary_sha256(profile_raw).as_deref() == Some(source_hash.as_str())
+    } else {
+        // Older, unsigned bundles have no source stamp. Accept only an exact copy.
+        std::fs::read(bundle_exe)
+            .ok()
+            .zip(std::fs::read(profile_raw).ok())
+            .is_some_and(|(bundle, raw)| bundle == raw)
+    };
+    matches.insert(key, equal);
+    equal
+}
+
+fn cargo_profile_dir(current_exe: &Path) -> Option<&Path> {
+    let parent = current_exe.parent()?;
+    if parent
+        .file_name()
+        .is_some_and(|name| name == "debug" || name == "release")
+    {
+        return Some(parent);
+    }
+    if parent.file_name().is_some_and(|name| name == "deps") {
+        let profile = parent.parent()?;
+        if profile
+            .file_name()
+            .is_some_and(|name| name == "debug" || name == "release")
+        {
+            return Some(profile);
+        }
+    }
+    None
+}
+
 fn discover_host_binary_in(
     env_override: Option<PathBuf>,
     current_exe: Option<PathBuf>,
@@ -5960,23 +6071,26 @@ fn discover_host_binary_in(
                 }
             }
         }
-        if let Some(parent) = exe.parent() {
-            let raw = parent.join(&file_name);
+        if let Some(profile) = cargo_profile_dir(exe) {
+            let raw = profile.join(&file_name);
+            if is_macos
+                && let Some(bundle_exe) =
+                    resolve_bundle_executable(&profile.join("FloatPluginHost.app"))
+                && bundle_matches_profile_binary(
+                    &profile.join("FloatPluginHost.app"),
+                    &bundle_exe,
+                    &raw,
+                )
+            {
+                return Some(bundle_exe);
+            }
             if raw.is_file() {
                 return Some(raw);
             }
-            // Cargo tests live in profile/deps. Do not interpret a directory
-            // named release elsewhere in an installed path as a Cargo profile.
-            if parent.file_name().is_some_and(|name| name == "deps")
-                && let Some(profile) = parent.parent()
-                && profile
-                    .file_name()
-                    .is_some_and(|name| name == "debug" || name == "release")
-            {
-                return profile
-                    .join(&file_name)
-                    .is_file()
-                    .then(|| profile.join(&file_name));
+        } else if let Some(parent) = exe.parent() {
+            let raw = parent.join(&file_name);
+            if raw.is_file() {
+                return Some(raw);
             }
         }
     }
@@ -6044,8 +6158,19 @@ mod discover_host_binary_tests {
         }
     }
 
+    fn write_source_hash_plist(bundle_dir: &Path, source: &[u8]) {
+        use sha2::Digest;
+
+        let digest = format!("{:x}", sha2::Sha256::digest(source));
+        let contents = format!(
+            "<plist><dict><key>FloatSourceBinarySHA256</key><string>{digest}</string></dict></plist>"
+        );
+        std::fs::create_dir_all(bundle_dir.join("Contents")).unwrap();
+        std::fs::write(bundle_dir.join("Contents/Info.plist"), contents).unwrap();
+    }
+
     #[test]
-    fn development_uses_matching_profile_raw_binary() {
+    fn development_falls_back_to_raw_when_profile_bundle_is_stale() {
         let temp_dir = TestTempDir::new("test_mac_bundle_prio");
         let root = temp_dir.path();
 
@@ -6073,7 +6198,7 @@ mod discover_host_binary_tests {
         assert_eq!(
             discovered_mac,
             Some(raw_file.clone()),
-            "development must use the matching profile raw helper"
+            "a profile bundle that differs from the raw helper must not be selected"
         );
 
         // When is_macos = false, raw binary must be found (cross-platform compatibility)
@@ -6082,6 +6207,54 @@ mod discover_host_binary_tests {
             discovered_other,
             Some(raw_file),
             "non-macOS must discover raw binary"
+        );
+    }
+
+    #[test]
+    fn development_prefers_profile_bundle_when_it_is_an_exact_copy() {
+        let temp_dir = TestTempDir::new("test_mac_matching_bundle");
+        let profile = temp_dir.path().join("target/release");
+        std::fs::create_dir_all(&profile).unwrap();
+        let raw = profile.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw, b"current release helper bytes").unwrap();
+        let bundle = profile.join("FloatPluginHost.app/Contents/MacOS/float-plugin-host");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::copy(&raw, &bundle).unwrap();
+
+        let current_exe = profile.join("deps/float_plugin_sandbox_test");
+        assert_eq!(
+            discover_host_binary_in(None, Some(current_exe), temp_dir.path(), true),
+            Some(bundle),
+            "a verified profile bundle gives the child its bundled macOS identity"
+        );
+    }
+
+    #[test]
+    fn development_accepts_signed_profile_bundle_with_matching_source_hash() {
+        let temp = TestTempDir::new("test_mac_signed_matching_bundle");
+        let profile = temp.path().join("target/release");
+        std::fs::create_dir_all(&profile).unwrap();
+        let source = b"current release helper before code signing";
+        let raw = profile.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw, source).unwrap();
+        let bundle_dir = profile.join("FloatPluginHost.app");
+        let bundle = bundle_dir.join("Contents/MacOS/float-plugin-host");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, b"code signature changed executable bytes").unwrap();
+        write_source_hash_plist(&bundle_dir, source);
+
+        let current_exe = profile.join("deps/float_plugin_sandbox_test");
+        assert_eq!(
+            discover_host_binary_in(None, Some(current_exe.clone()), temp.path(), true),
+            Some(bundle),
+            "the signed helper is valid when its embedded plist stamp names this raw build"
+        );
+
+        std::fs::write(&raw, b"new helper from a different build with more bytes").unwrap();
+        assert_eq!(
+            discover_host_binary_in(None, Some(current_exe), temp.path(), true),
+            Some(raw),
+            "a stale bundle is rejected when the profile raw helper changes"
         );
     }
 

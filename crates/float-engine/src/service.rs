@@ -208,6 +208,7 @@ pub enum EngineServiceError {
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineSnapshot {
+    graph_generation: u64,
     project: Project,
     revision: ProjectRevision,
     history: Vec<HistoryEntry>,
@@ -215,6 +216,17 @@ pub struct EngineSnapshot {
     plugin_health: Vec<PluginHealthSnapshot>,
     plugin_parameters:
         std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>,
+}
+
+/// Result of checking one plug-in instance against the committed project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginInstanceRevision {
+    /// Runtime graph generation, including retries with no project edit.
+    pub graph_generation: u64,
+    /// Revision paired with the existence result.
+    pub revision: ProjectRevision,
+    /// Whether the instance remains in a committed effect chain.
+    pub exists: bool,
 }
 
 /// Atomic Service-thread read of the committed project and the currently published
@@ -277,6 +289,11 @@ impl PluginBusLayoutSnapshot {
 }
 
 impl EngineSnapshot {
+    /// Generation of the live graph paired with this snapshot.
+    pub const fn graph_generation(&self) -> u64 {
+        self.graph_generation
+    }
+
     /// Returns the current immutable project snapshot.
     pub const fn project(&self) -> &Project {
         &self.project
@@ -571,9 +588,24 @@ impl EngineService {
         self.bus.revision()
     }
 
+    /// Checks one plug-in instance and its project revision without building a full snapshot.
+    pub fn plugin_instance_revision(&self, instance: InstanceId) -> PluginInstanceRevision {
+        PluginInstanceRevision {
+            graph_generation: self.runtime.graph_generation(),
+            revision: self.bus.revision(),
+            exists: self
+                .bus
+                .project()
+                .tracks()
+                .iter()
+                .any(|track| track.chain().iter().any(|effect| effect.id() == instance)),
+        }
+    }
+
     /// Copies the structurally shared project and retained history for Tool API reads.
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
+            graph_generation: self.runtime.graph_generation(),
             project: self.bus.project().clone(),
             revision: self.bus.revision(),
             history: self.bus.history().to_vec(),
@@ -910,8 +942,12 @@ impl EngineService {
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
             unreachable!("propose context must return a draft");
         };
+        let pool = self
+            .runtime
+            .builtin_processor_pool(self.bus.project())
+            .without_builtins();
         self.compiler
-            .compile(draft.project(), &self.media, self.next_generation)?;
+            .compile_reusing(draft.project(), &self.media, self.next_generation, &pool)?;
         Ok(draft)
     }
 
@@ -1885,6 +1921,136 @@ mod offline_graph_cache_tests {
     }
 }
 
+#[cfg(test)]
+mod proposal_reuse_tests {
+    use super::*;
+    use float_core::{
+        AddTrack, EffectInstance, MixerState, PluginId, ProjectId, ProjectMeta, TimeSignature,
+        Track, TrackKind, TrackMixState,
+    };
+
+    fn context() -> ApplyContext {
+        ApplyContext::propose(
+            Actor::User,
+            Timestamp::new(10),
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16),
+        )
+    }
+
+    #[test]
+    fn proposal_reuses_exact_foreign_instance_without_committing_builtin_changes() {
+        let foreign_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x901));
+        let builtin_id = InstanceId::from_uuid(uuid::Uuid::from_u128(0x902));
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x903));
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Plugin track",
+            Vec::new(),
+            vec![
+                EffectInstance::new(
+                    foreign_id,
+                    PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: "dev.floatdaw.sandbox-gain-test".into(),
+                    },
+                    "Foreign test processor",
+                    0,
+                ),
+                EffectInstance::new(
+                    builtin_id,
+                    PluginId {
+                        backend: PluginBackendKind::BuiltIn,
+                        id: "float.reverb".into(),
+                    },
+                    "Built-in reverb",
+                    1,
+                ),
+            ],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        let sample_rate = 48_000;
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(0x904)),
+                sample_rate,
+                float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let foreign_before = service
+            .runtime
+            .native_plugin_editor(foreign_id)
+            .expect("foreign processor starts in the initial graph");
+        let builtins_before = service.runtime.builtin_processor_pool(service.project());
+        assert!(builtins_before.offers_builtin(builtin_id));
+
+        let draft = service
+            .propose_batch(
+                Batch::new(
+                    "validate unrelated structural edit",
+                    vec![Command::AddTrack(AddTrack {
+                        id: TrackId::from_uuid(uuid::Uuid::from_u128(0x905)),
+                        kind: TrackKind::Audio,
+                        name: "Draft track".into(),
+                    })],
+                ),
+                context(),
+            )
+            .unwrap();
+
+        let foreign_after = service
+            .runtime
+            .native_plugin_editor(foreign_id)
+            .expect("live foreign processor remains published");
+        assert!(foreign_before.same_processor(&foreign_after));
+        assert!(
+            service
+                .runtime
+                .builtin_processor_pool(service.project())
+                .offers_builtin(builtin_id)
+        );
+        assert_eq!(service.project().tracks().len(), 1);
+        assert_eq!(draft.project().tracks().len(), 2);
+    }
+
+    #[test]
+    fn narrow_plugin_instance_query_pairs_existence_with_current_revision() {
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(0x906)),
+                48_000,
+                float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x907));
+        let service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let (thread, rt) = EngineServiceThread::spawn(service).unwrap();
+        let result = thread.query_plugin_instance_revision(instance).unwrap();
+        assert_eq!(result.revision, ProjectRevision::default());
+        assert!(!result.exists);
+        drop(rt);
+        thread.shutdown().unwrap();
+    }
+}
+
 /// Failures in the dedicated v3 §2 Audio Service thread façade.
 #[derive(Debug, Error)]
 pub enum EngineServiceThreadError {
@@ -1911,6 +2077,10 @@ enum ServiceRequest {
     },
     QueryPluginHealth {
         response: mpsc::SyncSender<Vec<PluginHealthSnapshot>>,
+    },
+    QueryPluginInstanceRevision {
+        instance: InstanceId,
+        response: mpsc::SyncSender<PluginInstanceRevision>,
     },
     SetPluginBlockFrames {
         frames: usize,
@@ -2169,6 +2339,23 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::QueryPluginHealth { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Checks whether one plug-in remains committed and returns the matching revision.
+    ///
+    /// This narrow query avoids cloning all plug-in parameters and polling health when
+    /// the UI only needs to validate an editor handle after asynchronous work.
+    pub fn query_plugin_instance_revision(
+        &self,
+        instance: InstanceId,
+    ) -> Result<PluginInstanceRevision, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::QueryPluginInstanceRevision { instance, response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         result
             .recv()
@@ -2889,6 +3076,9 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             }
             ServiceRequest::QueryPluginHealth { response } => {
                 let _ = response.send(service.runtime.plugin_health());
+            }
+            ServiceRequest::QueryPluginInstanceRevision { instance, response } => {
+                let _ = response.send(service.plugin_instance_revision(instance));
             }
             ServiceRequest::SetPluginBlockFrames { frames, response } => {
                 let _ = response.send(service.set_plugin_block_frames(frames));

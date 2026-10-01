@@ -447,6 +447,11 @@ impl PlaybackRuntime {
         self.rt_metrics.worker_xrun_count.load(Ordering::Acquire)
     }
 
+    /// Generation of the graph currently published by the control thread.
+    pub fn graph_generation(&self) -> u64 {
+        self.graph.current.get().generation()
+    }
+
     /// Returns current plug-in health from the published graph.
     pub fn plugin_health(&self) -> Vec<PluginHealthSnapshot> {
         self.graph.plugin_health()

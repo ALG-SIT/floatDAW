@@ -4212,6 +4212,16 @@ struct PooledProcessor {
 }
 
 impl BuiltinProcessorPool {
+    /// Removes built-in processors while retaining reusable foreign instances.
+    ///
+    /// Proposal compilation may reuse an unchanged sandboxed plug-in, avoiding
+    /// an expensive child restart, but must not adopt mutable built-in DSP state:
+    /// compiling a draft that is later rejected cannot affect live audio.
+    pub fn without_builtins(mut self) -> Self {
+        self.entries.clear();
+        self
+    }
+
     /// Removes foreign processors which the caller explicitly wants to recreate.
     ///
     /// Keeping the rest of the pool lets a targeted retry replace one sandbox
@@ -5819,7 +5829,7 @@ mod automation_tests {
             .compile(&project, &PlaybackMedia::new(), 0)
             .unwrap();
         let old = first.native_plugin_editor(instance).unwrap();
-        let pool = first.builtin_processor_pool(&project);
+        let pool = first.builtin_processor_pool(&project).without_builtins();
         let second = compiler
             .compile_reusing(&project, &PlaybackMedia::new(), 1, &pool)
             .unwrap();
