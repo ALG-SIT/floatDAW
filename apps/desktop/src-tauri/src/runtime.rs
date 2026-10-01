@@ -694,14 +694,35 @@ fn set_sr_mode_and_actual(
 
 fn record_event(status: &Arc<Mutex<BackendStatusView>>, event: BackendEvent) {
     if let Ok(mut s) = status.lock() {
+        const EVENT_HISTORY_LIMIT: usize = 20;
+        if s.events.len() >= EVENT_HISTORY_LIMIT {
+            let discarded = s.events.len() - EVENT_HISTORY_LIMIT + 1;
+            s.events.drain(..discarded);
+        }
         s.events.push(format!("{event:?}"));
-        s.events.truncate(20);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn backend_event_history_retains_new_errors_after_timing_history_fills() {
+        let status = Arc::new(Mutex::new(super::BackendStatusView::default()));
+        for frames in 0..25 {
+            super::record_event(
+                &status,
+                float_engine::BackendEvent::CallbackBufferTooLarge {
+                    maximum_frames: frames,
+                },
+            );
+        }
+        let status = status.lock().unwrap();
+        assert_eq!(status.events.len(), 20);
+        assert!(status.events[0].contains("maximum_frames: 5"));
+        assert!(status.events[19].contains("maximum_frames: 24"));
+    }
 
     use super::*;
 

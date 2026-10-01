@@ -31,7 +31,7 @@ pub struct NullOutputStream {
     request: StreamRequest,
     callback: RtCallback,
     timing: CallbackTimingProbe,
-    last_timing_sample_count: usize,
+    last_timing_measurement_count: u64,
 }
 
 /// Deterministic synthetic input handle driven by tests or offline hosts.
@@ -159,10 +159,10 @@ impl AudioOutputStream for NullOutputStream {
 
     fn poll_events(&mut self) -> Vec<BackendEvent> {
         let timing = self.timing.summary();
-        if timing.sample_count == self.last_timing_sample_count {
+        if timing.total_measurement_count == self.last_timing_measurement_count {
             Vec::new()
         } else {
-            self.last_timing_sample_count = timing.sample_count;
+            self.last_timing_measurement_count = timing.total_measurement_count;
             vec![BackendEvent::CallbackTiming(timing)]
         }
     }
@@ -211,8 +211,8 @@ impl AudioBackendAdapter for NullBackend {
         Ok(NullOutputStream {
             request,
             callback,
-            timing: CallbackTimingProbe::new(),
-            last_timing_sample_count: 0,
+            timing: CallbackTimingProbe::new_arrival_intervals(),
+            last_timing_measurement_count: 0,
         })
     }
 

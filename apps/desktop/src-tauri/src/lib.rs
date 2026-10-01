@@ -421,6 +421,9 @@ pub struct DesktopRuntime {
     pub(crate) session: Mutex<Option<float_persist::SessionGuard>>,
     pub(crate) http_auth: HttpAuthRegistry,
     pub(crate) _service: Arc<EngineServiceThread>,
+    pub(crate) shutdown_requested: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) background_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub(crate) shutdown_lock: Mutex<()>,
     /// Automation subscribers to mirror shell-initiated progress events into (when enabled).
     pub(crate) mirror_sink: Mutex<Option<Arc<dyn crate::events::DynEventSink>>>,
 }
@@ -494,22 +497,96 @@ impl DesktopRuntime {
     pub fn shutdown_imports(&self) {
         self.facade.shutdown_imports();
     }
+
+    /// Stops runtime-owned workers and retires plugin hosts before releasing the project lock.
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_runtime(true)
+    }
+
+    fn shutdown_runtime(&self, release_session: bool) -> Result<(), String> {
+        let _shutdown = self
+            .shutdown_lock
+            .lock()
+            .map_err(|error| format!("runtime shutdown lock poisoned: {error}"))?;
+        self.facade.shutdown_imports();
+        self.shutdown_requested
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut shutdown_error = None;
+        let workers = match self.background_threads.lock() {
+            Ok(mut workers) => workers.drain(..).collect::<Vec<_>>(),
+            Err(error) => {
+                shutdown_error = Some(format!("background worker lock poisoned: {error}"));
+                error.into_inner().drain(..).collect::<Vec<_>>()
+            }
+        };
+        for worker in workers {
+            worker.thread().unpark();
+            if worker.join().is_err() && shutdown_error.is_none() {
+                shutdown_error = Some("background worker panicked during shutdown".to_owned());
+            }
+        }
+        macro_rules! take_runtime_resource {
+            ($slot:expr, $name:literal) => {
+                match $slot.lock() {
+                    Ok(mut value) => {
+                        value.take();
+                    }
+                    Err(error) => {
+                        error.into_inner().take();
+                        if shutdown_error.is_none() {
+                            shutdown_error = Some(concat!($name, " lock poisoned").to_owned());
+                        }
+                    }
+                }
+            };
+        }
+        take_runtime_resource!(self.audio, "audio host");
+        take_runtime_resource!(self.bridge, "bridge");
+        take_runtime_resource!(self.http, "HTTP server");
+        let service_stopped = match self._service.shutdown_shared() {
+            Ok(_) => true,
+            Err(error) => {
+                if shutdown_error.is_none() {
+                    shutdown_error = Some(format!("failed to stop engine service: {error}"));
+                }
+                false
+            }
+        };
+        if let Err(error) = self.facade.clear_preview_audio_cache()
+            && shutdown_error.is_none()
+        {
+            shutdown_error = Some(format!("failed to clear preview audio cache: {error}"));
+        }
+        if release_session
+            && service_stopped
+            && shutdown_error.is_none()
+            && let Err(error) = self.close_session()
+        {
+            shutdown_error = Some(error);
+        }
+        shutdown_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn register_background_thread(&self, worker: std::thread::JoinHandle<()>) {
+        match self.background_threads.lock() {
+            Ok(mut workers) => workers.push(worker),
+            Err(error) => {
+                self.shutdown_requested
+                    .store(true, std::sync::atomic::Ordering::Release);
+                for existing in error.into_inner().drain(..) {
+                    existing.thread().unpark();
+                    let _ = existing.join();
+                }
+                worker.thread().unpark();
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 impl Drop for DesktopRuntime {
     fn drop(&mut self) {
-        // Imports first: they write into the project directory that the audio host, bridge,
-        // and HTTP server are all shutting down around.
-        self.facade.shutdown_imports();
-        if let Ok(audio) = self.audio.get_mut() {
-            audio.take();
-        }
-        if let Ok(bridge) = self.bridge.get_mut() {
-            bridge.take();
-        }
-        if let Ok(http) = self.http.get_mut() {
-            http.take();
-        }
+        let _ = self.shutdown_runtime(false);
     }
 }
 
@@ -677,11 +754,7 @@ pub fn run() {
                     registry.cancel_all();
                 }
                 if let Some(runtime) = app_handle.try_state::<Arc<DesktopRuntime>>() {
-                    // Join import workers before dropping the lock, so the "clean shutdown" marker
-                    // is only written once nothing is still writing into the project.
-                    runtime.shutdown_imports();
-                    // Clean shutdown marker: only an actual crash leaves the lock behind.
-                    let _ = runtime.close_session();
+                    let _ = runtime.shutdown();
                 }
             }
         });
@@ -1182,7 +1255,11 @@ fn initialize_selected_runtime(
     let runtime = Arc::new(runtime);
     if args.automation {
         let events = crate::events::EventBroadcaster::default();
-        spawn_event_pump(events.clone(), facade.clone());
+        runtime.register_background_thread(spawn_event_pump(
+            events.clone(),
+            facade.clone(),
+            Arc::clone(&runtime.shutdown_requested),
+        ));
         // GUI-initiated progress → RPC subscribers, and RPC-initiated progress → webview.
         runtime.set_mirror_sink(Arc::new(events.clone()));
         let server = match crate::automation::AutomationServer::start(
@@ -1200,7 +1277,7 @@ fn initialize_selected_runtime(
             Err(error) => {
                 // Leave the project cleanly closed; otherwise the next open reports an
                 // unclean shutdown for what was a startup failure.
-                let _ = runtime.close_session();
+                let _ = runtime.shutdown();
                 return Err(error);
             }
         };
@@ -1227,8 +1304,15 @@ fn initialize_selected_runtime(
     app.manage(crate::ai_provider::AiRequestRegistry::new());
     app.manage(crate::secrets::AiSecretManager::new());
     launch_document.set_state(StartupPhase::Ready, None);
-    spawn_autosave_timer(facade.clone());
-    spawn_event_pump(app.clone(), facade);
+    runtime.register_background_thread(spawn_autosave_timer(
+        facade.clone(),
+        Arc::clone(&runtime.shutdown_requested),
+    ));
+    runtime.register_background_thread(spawn_event_pump(
+        app.clone(),
+        facade,
+        Arc::clone(&runtime.shutdown_requested),
+    ));
     if let Some(window) = app.get_webview_window("main") {
         // Experimental private-WebKit-API keep-alive: OFF by default. Not proven
         // independently effective (see report §config-matrix); isolated to a
@@ -1276,24 +1360,37 @@ fn record_recent_project(config_dir: &std::path::Path, project_dir: &std::path::
 }
 
 /// Headless-visible wrapper for the UI event pump.
-pub(crate) fn spawn_event_pump_public<S: EventSink>(sink: S, facade: DesktopFacade) {
-    spawn_event_pump(sink, facade);
+pub(crate) fn spawn_event_pump_public<S: EventSink>(
+    sink: S,
+    facade: DesktopFacade,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_event_pump(sink, facade, shutdown)
 }
 
 /// Headless-visible wrapper for the autosave timer.
-pub(crate) fn spawn_autosave_timer_public(facade: DesktopFacade) {
-    spawn_autosave_timer(facade);
+pub(crate) fn spawn_autosave_timer_public(
+    facade: DesktopFacade,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_autosave_timer(facade, shutdown)
 }
 
 /// v3 §8: rotating autosave every 2 minutes when the revision advanced.
-fn spawn_autosave_timer(facade: DesktopFacade) {
+fn spawn_autosave_timer(
+    facade: DesktopFacade,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("float-autosave".to_owned())
         .spawn(move || {
             let mut sequence = 0u64;
             let mut last_revision = None;
             loop {
-                std::thread::sleep(Duration::from_secs(120));
+                std::thread::park_timeout(Duration::from_secs(120));
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let Ok(revision) = facade.revision() else {
                     break;
                 };
@@ -1306,7 +1403,7 @@ fn spawn_autosave_timer(facade: DesktopFacade) {
                 }
             }
         })
-        .expect("failed to spawn autosave timer");
+        .expect("failed to spawn autosave timer")
 }
 
 struct SelectedProject {
@@ -1349,7 +1446,11 @@ fn select_project_dir(
     Ok(pending.take().expect("startup selection checked above"))
 }
 
-fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
+fn spawn_event_pump<S: EventSink>(
+    app: S,
+    facade: DesktopFacade,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("float-ui-events".to_owned())
         .spawn(move || {
@@ -1368,6 +1469,9 @@ fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
             let mut health_poll_tick = 0u8;
             const PLUGIN_HEALTH_POLL_TICKS: u8 = 15; // approximately once per second
             loop {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 while let Ok(revision) = revisions.try_recv() {
                     app.emit_event(
                         commands::event_name(),
@@ -1434,10 +1538,13 @@ fn spawn_event_pump<S: EventSink>(app: S, facade: DesktopFacade) {
                     );
                     backend = Some(current_backend);
                 }
-                std::thread::sleep(Duration::from_millis(66));
+                std::thread::park_timeout(Duration::from_millis(66));
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
             }
         })
-        .expect("failed to spawn UI event pump");
+        .expect("failed to spawn UI event pump")
 }
 
 #[cfg(test)]
@@ -1554,5 +1661,87 @@ mod startup_tests {
         assert_eq!(winners, 1);
         document.path.lock().unwrap().take();
         let _ = std::fs::remove_dir(path);
+    }
+
+    #[test]
+    fn overlapping_runtime_shutdown_waits_for_workers_before_releasing_session() {
+        use crate::boot::{
+            BackupPolicy, BootOptions, NonInteractivePrompter, UncleanShutdownPolicy, boot_runtime,
+        };
+        use crate::runtime::AudioMode;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("overlapping-shutdown.floatproj");
+        let options = BootOptions {
+            project_dir: project.clone(),
+            force_new: true,
+            app_version: "shutdown-test".to_owned(),
+            config_dir: directory.path().join("config"),
+            audio: AudioMode::Null,
+        };
+        let prompter = NonInteractivePrompter {
+            on_unclean: UncleanShutdownPolicy::Discard,
+            on_backup: BackupPolicy::Abort,
+        };
+        let runtime = Arc::new(boot_runtime(&options, &prompter).unwrap().runtime);
+        runtime.register_background_thread(spawn_autosave_timer(
+            runtime.facade().clone(),
+            Arc::clone(&runtime.shutdown_requested),
+        ));
+        let (release_worker, hold_worker) = mpsc::channel();
+        let (worker_ready, wait_worker) = mpsc::channel();
+        runtime.register_background_thread(std::thread::spawn(move || {
+            worker_ready.send(()).unwrap();
+            let _ = hold_worker.recv();
+        }));
+        wait_worker
+            .recv_timeout(Duration::from_secs(2))
+            .expect("test worker did not start");
+
+        let (first_done, first_result) = mpsc::channel();
+        let first_runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            let _ = first_done.send(first_runtime.shutdown());
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            assert!(Instant::now() < deadline, "shutdown did not begin");
+            std::thread::yield_now();
+        }
+
+        let (second_done, second_result) = mpsc::channel();
+        let (second_started, wait_second) = mpsc::channel();
+        let second_runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || {
+            second_started.send(()).unwrap();
+            let _ = second_done.send(second_runtime.shutdown());
+        });
+        wait_second
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second shutdown thread did not start");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(first_result.try_recv().is_err());
+        assert!(second_result.try_recv().is_err());
+        assert!(
+            float_persist::SessionGuard::acquire(&project, 0).is_err(),
+            "session lock must remain held while the first shutdown joins its worker"
+        );
+
+        release_worker.send(()).unwrap();
+        first_result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first shutdown did not finish")
+            .unwrap();
+        second_result
+            .recv_timeout(Duration::from_secs(3))
+            .expect("second shutdown did not wait for completion")
+            .unwrap();
+        let (guard, _) = float_persist::SessionGuard::acquire(&project, 0).unwrap();
+        guard.close().unwrap();
     }
 }

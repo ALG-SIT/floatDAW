@@ -56,3 +56,39 @@ fn route_buffer_rejects_unbounded_frame_request() {
         .is_err()
     );
 }
+
+#[test]
+fn sandbox_event_publication_and_generation_checks_do_not_allocate() {
+    use float_plugin_sandbox::{
+        SandboxBusBuffer, SandboxGainChain, SandboxMidiEvent, SandboxParameterEvent,
+    };
+    let chain = SandboxGainChain::local_fallback(0);
+    let frames = chain.block_frames();
+    let input = SandboxBusBuffer::new(0, 2, frames);
+    let output = SandboxBusBuffer::new(0, 2, frames);
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for block in 0..32 {
+            assert!(chain.push_parameter_event(SandboxParameterEvent {
+                sample_offset: 0,
+                parameter_id: 0,
+                value: 0.5,
+            }));
+            assert!(chain.push_midi_event(SandboxMidiEvent {
+                sample_offset: 1,
+                data: [if block % 2 == 0 { 0x90 } else { 0x80 }, 60, 100],
+            }));
+            for frame in 0..frames {
+                assert!(chain.set_input_frame(frame, 0.25, -0.25));
+            }
+            let _ = chain.process_block_rt(frames);
+            let _ = chain.process_bus_buffers_rt_block(
+                frames,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            );
+            let _ = chain.input_event_diagnostics();
+        }
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+}

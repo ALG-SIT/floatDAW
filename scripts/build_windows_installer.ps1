@@ -63,7 +63,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
     }
 
-    $bundleArgs = @('run', 'tauri', '--', 'build')
+    $bundleArgs = @('run', 'bundle', '--')
     if ($DebugBundle) { $bundleArgs += '--debug' }
     & npm @bundleArgs
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }

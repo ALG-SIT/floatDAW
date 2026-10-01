@@ -1431,7 +1431,8 @@ p {
   right: 0;
   bottom: 0;
   background: var(--scrim);
-  backdrop-filter: blur(4px);
+  /* Avoid filtering the WebGL timeline across the full viewport. Software
+     renderers must keep dialog input and export progress responsive too. */
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1612,9 +1613,7 @@ p {
   left: 0;
   margin: 12px -24px -24px;
   padding: 12px 24px;
-  background: color-mix(in srgb, var(--surface-2) 94%, transparent);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background: var(--surface-2);
   box-shadow: 0 -8px 18px color-mix(in srgb, var(--shadow-color) 45%, transparent);
 }
 .settings-tabs { display: flex; gap: 4px; margin-bottom: 12px; }

@@ -1,20 +1,25 @@
 import { expect, test } from "@playwright/test";
 import { installTauriFixture } from "./tauriFixture";
+import type { Page } from "@playwright/test";
 
 test.use({ launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
 
-test("saving and export errors keep controls in place and allow retry", async ({ page }) => {
+async function deferOperation(page: Page, deferredCommand: "save_project" | "export_audio") {
   await installTauriFixture(page);
-  await page.addInitScript(() => {
+  await page.addInitScript((deferredCommand: "save_project" | "export_audio") => {
     const original = window.__TAURI_INTERNALS__!.invoke;
     window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
-      if (command === "save_project" || command === "export_audio") {
+      if (command === deferredCommand) {
         await new Promise<void>(resolve => window.addEventListener("finish-operation", () => resolve(), { once: true }));
         if (command === "export_audio") throw new Error("Cannot write test output");
       }
       return original(command, args);
     };
-  });
+  }, deferredCommand);
+}
+
+test("saving keeps the timeline in place until completion", async ({ page }) => {
+  await deferOperation(page, "save_project");
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
   const timeline = page.locator(".timeline-section");
@@ -24,6 +29,12 @@ test("saving and export errors keep controls in place and allow retry", async ({
   expect(await timeline.boundingBox()).toEqual(before);
   await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
   await expect(page.locator(".project-state")).toContainText("Saved");
+});
+
+test("export errors keep controls in place and allow retry", async ({ page }) => {
+  await deferOperation(page, "export_audio");
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Empty project/ }).click();
   await page.getByRole("button", { name: "Export WAV", exact: true }).click();
   await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
   const start = page.getByRole("button", { name: "Start Export", exact: true });

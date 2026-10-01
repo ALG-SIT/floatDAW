@@ -29,6 +29,9 @@ pub struct RuntimeMetrics {
     pub xrun_count: u64,
     /// Worst selected callback timing measurement in nanoseconds.
     pub callback_worst_ns: u64,
+    /// Whether callback timing values measure processing duration or backend arrival spacing.
+    #[serde(default)]
+    pub callback_timing_kind: crate::CallbackTimingKind,
     /// Median selected callback timing measurement in nanoseconds.
     pub callback_median_ns: u64,
     /// 99th percentile selected callback timing measurement in nanoseconds.
@@ -430,6 +433,7 @@ impl PlaybackRuntime {
             processed_blocks,
             xrun_count: callback_timing.xrun_count.saturating_add(worker_xrun_count),
             callback_worst_ns: callback_timing.max_ns,
+            callback_timing_kind: callback_timing.kind,
             callback_median_ns: callback_timing.median_ns,
             callback_p99_ns: callback_timing.p99_ns,
         }
@@ -544,6 +548,7 @@ impl PlaybackRuntime {
             processed_blocks,
             xrun_count: callback_timing.xrun_count.saturating_add(worker_xrun_count),
             callback_worst_ns: callback_timing.max_ns,
+            callback_timing_kind: callback_timing.kind,
             callback_median_ns: callback_timing.median_ns,
             callback_p99_ns: callback_timing.p99_ns,
         })

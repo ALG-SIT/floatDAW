@@ -80,8 +80,15 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     let runtime = Arc::new(runtime);
 
     let events = EventBroadcaster::default();
-    crate::spawn_event_pump_public(events.clone(), facade.clone());
-    crate::spawn_autosave_timer_public(facade.clone());
+    runtime.register_background_thread(crate::spawn_event_pump_public(
+        events.clone(),
+        facade.clone(),
+        Arc::clone(&runtime.shutdown_requested),
+    ));
+    runtime.register_background_thread(crate::spawn_autosave_timer_public(
+        facade.clone(),
+        Arc::clone(&runtime.shutdown_requested),
+    ));
 
     let server = match AutomationServer::start(
         Arc::clone(&runtime),
@@ -90,7 +97,7 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     ) {
         Ok(server) => server,
         Err(error) => {
-            let _ = runtime.close_session();
+            let _ = runtime.shutdown();
             return Err(error);
         }
     };
@@ -111,8 +118,7 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
     }
     eprintln!("float-desktop: headless shutting down");
     drop(server);
-    runtime.shutdown_imports();
-    let _ = runtime.close_session();
+    runtime.shutdown()?;
     Ok(())
 }
 

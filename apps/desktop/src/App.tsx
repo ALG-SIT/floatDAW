@@ -1286,6 +1286,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
   const { t, setLanguage } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const appSettingsRef = useRef(appSettings);
+  useEffect(() => { appSettingsRef.current = appSettings; }, [appSettings]);
   const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
@@ -2242,6 +2244,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   const persistSettings = useCallback(
     async (next: AppSettings, applyAudio: boolean) => {
+      appSettingsRef.current = next;
       setAppSettings(next);
       setSettingsBusy(true);
       setSettingsError(null);
@@ -4973,11 +4976,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             if (appSettings) void persistSettings(appSettings, true);
           }}
           onChangeAi={(ai) => {
-            setAppSettings((prev) => {
-              const updated = prev ? { ...prev, ai } : prev;
-              if (updated) void persistSettings(updated, false);
-              return updated;
-            });
+            // Model lookup may complete through a callback from an older
+            // render. Keep general/audio edits made while it was waiting.
+            const latest = appSettingsRef.current;
+            if (latest) void persistSettings({ ...latest, ai }, false);
           }}
           onClose={() => setShowSettings(false)}
           onInsertPlugin={handleInsertPluginFromCatalog}

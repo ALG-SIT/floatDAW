@@ -7,6 +7,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use thiserror::Error;
 
@@ -272,6 +273,7 @@ impl Default for AuTransportContext {
 
 /// Stable, race-free storage for host callbacks that may run on a vendor-owned thread.
 /// The context writer is serialized by `&mut AuProcessorInner`; readers are bounded.
+#[cfg(any(target_os = "macos", test))]
 struct AtomicAuTransportContext {
     sequence: AtomicU64,
     sample_rate: AtomicU64,
@@ -288,6 +290,7 @@ struct AtomicAuTransportContext {
     cycling: AtomicU8,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl AtomicAuTransportContext {
     fn new(context: AuTransportContext) -> Self {
         Self {

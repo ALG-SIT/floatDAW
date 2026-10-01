@@ -4,9 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    MAX_SANDBOX_BLOCK_FRAMES, PluginHealth, SandboxGainChain, SandboxInputBus, SandboxMidiEvent,
-    SandboxNoteEvent, SandboxOutputBus, SandboxParameterEvent, SandboxPrepareOptions,
-    SandboxSupervisor, SandboxTransportInfo, TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
+    MAX_SANDBOX_BLOCK_FRAMES, MIDI_PROBE_STALL_PARAMETER, PluginHealth, SandboxGainChain,
+    SandboxInputBus, SandboxMidiEvent, SandboxNoteEvent, SandboxOutputBus, SandboxParameterEvent,
+    SandboxPrepareOptions, SandboxSupervisor, SandboxTransportInfo, TRANSPORT_FLAG_PLAYING,
+    TRANSPORT_FLAG_VALID,
 };
 
 fn host_binary() -> &'static Path {
@@ -805,6 +806,28 @@ fn an_orphaned_child_exits_on_its_own() {
 }
 
 #[test]
+fn missed_output_deadline_does_not_latch_bypass_while_heartbeat_is_fresh() {
+    // This tenant publishes readiness but never produces audio. Its initial
+    // heartbeat is fresh, allowing a deterministic output miss to be tested
+    // separately from the existing heartbeat/hang-deadline tests.
+    let chain =
+        SandboxGainChain::spawn_tenant(host_binary(), "builtin-test:dev.floatdaw.sandbox-hang", 0)
+            .unwrap();
+    let input = vec![0.25; chain.block_frames() * 2];
+    let mut output = vec![0.0; input.len()];
+    assert!(!chain.process_interleaved_block_rt(&input, &mut output));
+    assert!(!chain.process_interleaved_block_rt(&input, &mut output));
+    let missed = chain.underrun_count();
+    assert!(missed > 0);
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+    // Subsequent blocks must still be submitted and counted, rather than
+    // silently bypassed until the next health poll.
+    assert!(!chain.process_interleaved_block_rt(&input, &mut output));
+    assert!(chain.underrun_count() > missed);
+    assert_eq!(chain.poll_health(), PluginHealth::Available);
+}
+
+#[test]
 fn heartbeat_deadline_detects_hung_child_as_crashed() {
     let chain =
         SandboxGainChain::spawn_tenant(host_binary(), "builtin-test:dev.floatdaw.sandbox-hang", 0)
@@ -1080,4 +1103,109 @@ fn sandbox_transport_info_push_and_read() {
         _reserved: [0; 3],
     };
     chain.push_transport_info(info);
+}
+
+const MIDI_PROBE_TENANT: &str = "builtin-test:dev.floatdaw.sandbox-midi-probe";
+
+/// Publishes blocks until the probe reports `expected` sounding voices.
+fn wait_for_sounding_voices(chain: &SandboxGainChain, expected: f32) -> bool {
+    let input = vec![0.0; chain.block_frames() * 2];
+    let mut output = vec![f32::NAN; input.len()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if chain.process_interleaved_block_rt(&input, &mut output) && output[0] == expected {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    false
+}
+
+fn publish_quickly(chain: &SandboxGainChain) {
+    let input = vec![0.0; chain.block_frames() * 2];
+    let mut output = vec![0.0; input.len()];
+    let _ = chain.process_interleaved_block_rt(&input, &mut output);
+}
+
+fn probe_note(key: u8, note_on: bool) -> SandboxNoteEvent {
+    SandboxNoteEvent {
+        channel: 0,
+        sample_offset: 0,
+        key,
+        velocity: if note_on { 100 } else { 0 },
+        note_on,
+    }
+}
+
+fn stall_probe(chain: &SandboxGainChain, milliseconds: f64) {
+    assert!(chain.push_parameter_event(SandboxParameterEvent {
+        sample_offset: 0,
+        parameter_id: MIDI_PROBE_STALL_PARAMETER,
+        value: milliseconds,
+    }));
+    publish_quickly(chain);
+    // Let the child pick the block up and enter its stall.
+    std::thread::sleep(Duration::from_millis(40));
+}
+
+#[test]
+fn note_off_published_while_the_child_is_behind_still_releases_the_voice() {
+    let chain = SandboxGainChain::spawn_tenant(host_binary(), MIDI_PROBE_TENANT, 0).unwrap();
+    assert!(chain.push_note_event(probe_note(60, true)));
+    assert!(chain.push_note_event(probe_note(64, true)));
+    assert!(wait_for_sounding_voices(&chain, 2.0));
+
+    stall_probe(&chain, 150.0);
+    // These blocks are published while the child sleeps; it wakes to the
+    // last one and used to process only that, never seeing the note-off.
+    assert!(chain.push_note_event(probe_note(60, false)));
+    publish_quickly(&chain);
+    publish_quickly(&chain);
+    publish_quickly(&chain);
+    // Four new blocks yield three skipped blocks: the latest block is
+    // processed normally and is not included in recovered_blocks.
+    publish_quickly(&chain);
+    // Publish nothing more until the stall is over, keeping the skipped
+    // blocks inside the recoverable ring window.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Key 64 is still held, so a panic release would read 0 instead of 1.
+    assert!(
+        wait_for_sounding_voices(&chain, 1.0),
+        "skipped note-off was not replayed: {:?}",
+        chain.input_event_diagnostics()
+    );
+    let diagnostics = chain.input_event_diagnostics();
+    assert!(diagnostics.recovered_blocks >= 3, "{diagnostics:?}");
+    assert_eq!(diagnostics.lost_blocks, 0, "{diagnostics:?}");
+}
+
+#[test]
+fn unrecoverable_skip_releases_every_voice_instead_of_leaving_it_stuck() {
+    let chain = SandboxGainChain::spawn_tenant(host_binary(), MIDI_PROBE_TENANT, 0).unwrap();
+    assert!(chain.push_note_event(probe_note(60, true)));
+    assert!(chain.push_midi_event(SandboxMidiEvent {
+        sample_offset: 0,
+        data: [0xb0, 64, 127],
+    }));
+    assert!(wait_for_sounding_voices(&chain, 1.0));
+
+    stall_probe(&chain, 200.0);
+    // The note-off and pedal release fall outside the ring before the child
+    // wakes up, so they cannot be replayed.
+    assert!(chain.push_note_event(probe_note(60, false)));
+    assert!(chain.push_midi_event(SandboxMidiEvent {
+        sample_offset: 0,
+        data: [0xb0, 64, 0],
+    }));
+    for _ in 0..12 {
+        publish_quickly(&chain);
+    }
+
+    assert!(
+        wait_for_sounding_voices(&chain, 0.0),
+        "lost note-off left a voice sounding: {:?}",
+        chain.input_event_diagnostics()
+    );
+    assert!(chain.input_event_diagnostics().lost_blocks > 0);
 }

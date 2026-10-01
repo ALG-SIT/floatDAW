@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installTauriFixture } from './tauriFixture';
-import type { TrackDetail } from '../src/types';
+import type { AppSettings, TrackDetail } from '../src/types';
 
 test.use({ viewport: { width: 1440, height: 960 }, launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] } });
 const track: TrackDetail = { track_id: 'keys', kind: 'midi', name: 'Keys', gain_db: 0, pan: 0, mute: false, solo: false,
@@ -16,13 +16,67 @@ async function open(page: import('@playwright/test').Page) {
   await expect(page.locator('.track-header-title')).toContainText('Keys');
 }
 
-test('settings tabs, provider forms and export share readable light surfaces at desktop and narrow widths', async ({ page }) => {
-  await open(page);
+test('one AI provider edit persists settings once under StrictMode', async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let saves = 0;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === 'test_settings_save_count') return saves;
+      if (command === 'set_app_settings') saves += 1;
+      return original(command, args);
+    };
+  });
+  await page.goto('/');
+  await page.locator('.settings-button').click();
+  await page.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await page.locator('#settings-ai-provider').selectOption('ollama');
+  await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
+  expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_settings_save_count'))).toBe(1);
+});
+
+test('model lookup completion preserves general settings edited while waiting', async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let terminology = 'friendly';
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === 'get_app_settings') {
+        const settings = await original(command, args) as AppSettings;
+        return { ...settings, ai: { ...settings.ai, provider: 'ollama' } };
+      }
+      if (command === 'list_ai_models') {
+        await new Promise<void>(resolve => window.addEventListener('finish-model-lookup', () => resolve(), { once: true }));
+        return [{ id: 'fixture-model' }];
+      }
+      if (command === 'set_app_settings') terminology = (args!.settings as AppSettings).general.terminology_mode;
+      if (command === 'test_saved_terminology') return terminology;
+      return original(command, args);
+    };
+  });
+  await page.goto('/');
   await page.locator('.settings-button').click();
   const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
-  await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
-  for (const tab of ['General', 'Audio', 'AI Assistant']) {
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Fetch models', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Fetching…', exact: true })).toBeDisabled();
+  await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+  await page.locator('#settings-terminology').selectOption('technical');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-model-lookup')));
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await expect(page.locator('#settings-ai-model')).toHaveValue('fixture-model');
+  await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+  await expect(page.locator('#settings-terminology')).toHaveValue('technical');
+  expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_saved_terminology'))).toBe('technical');
+});
+
+for (const tab of ['General', 'Audio', 'AI Assistant']) {
+  test(`settings ${tab} tab and provider form use readable light surfaces`, async ({ page }) => {
+    await open(page);
+    await page.locator('.settings-button').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+    await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
+    await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
     await dialog.getByRole('tab', { name: tab, exact: true }).click();
     await expect(dialog.getByRole('tab', { name: tab, exact: true })).toHaveCSS('color', 'rgb(255, 255, 255)');
     const inputs = dialog.locator('select');
@@ -35,7 +89,16 @@ test('settings tabs, provider forms and export share readable light surfaces at 
       await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
     }
     await page.screenshot({ path: `../../artifacts/theme-controls/settings-${tab.replace(' ', '-')}.png` });
-  }
+  });
+}
+
+test('settings provider form stays within a narrow viewport after resizing', async ({ page }) => {
+  await open(page);
+  await page.locator('.settings-button').click();
+  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await page.locator('#settings-ai-provider').selectOption('ollama');
+  await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
   await page.setViewportSize({ width: 760, height: 740 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toBeInViewport();
@@ -44,6 +107,13 @@ test('settings tabs, provider forms and export share readable light surfaces at 
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(760);
   await page.screenshot({ path: '../../artifacts/theme-controls/settings-compact.png' });
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+});
+
+test('export uses readable light surfaces at a narrow width', async ({ page }) => {
+  await open(page);
+  await page.setViewportSize({ width: 760, height: 740 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.getByRole('button', { name: 'Export WAV', exact: true }).click();
   await expect(page.locator('.export-dialog-content h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
   await page.screenshot({ path: '../../artifacts/theme-controls/export.png' });
@@ -74,7 +144,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.locator('.details-toggle').click();
   await expect(page.locator('.ci-abstract-knob .knob')).toHaveCount(4);
   await page.screenshot({ path: '../../artifacts/theme-controls/inspector.png' });
-  for (const tab of ['history', 'analysis', 'partner']) {
+  for (const tab of ['History', 'Analysis', 'Partner']) {
     await page.locator('.context-tabs').getByRole('tab', { name: tab, exact: true }).click();
     await page.screenshot({ path: `../../artifacts/theme-controls/${tab.toLowerCase()}.png` });
   }

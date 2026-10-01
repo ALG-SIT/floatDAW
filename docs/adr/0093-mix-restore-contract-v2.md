@@ -138,3 +138,21 @@ estimates must be robust to.
   with its own width makes the pan estimate less reliable.
 - Procedural sources are a stand-in. Replacing them with licensed stems changes
   the data, but not this contract.
+
+## Numerical compatibility after the stereo analyzer correction (2026-10-01)
+
+The public audio analyzer now uses per-channel energy, the BS.1770 K-weighting
+transfer functions, complete loudness windows, and a four-phase FIR true-peak
+estimate. Those corrected measurements are independent of the frozen
+`mix-restore-v2` feature extractor. Existing v2 datasets and ONNX models were
+created using the previous RBJ filters and linear peak estimate; changing their
+inference inputs while keeping the same contract ID would silently change the
+model's input distribution.
+
+Consequently, v2 retains its original numerical filters and peak estimate in
+private compatibility helpers. Its feature named `true_peak_dbtp` is a legacy
+peak feature, not the corrected analyzer's true-peak measurement. Use the public
+analyzer for mastering decisions. Adopting the corrected measurements in Mix
+Predictor requires a new contract ID, regenerated data, a newly trained model,
+and a separately validated training/inference contract. This change does not
+upgrade or retrain existing models.

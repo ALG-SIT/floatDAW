@@ -92,7 +92,7 @@ pub struct CpalOutputStream {
     callback_too_large: Arc<AtomicBool>,
     maximum_frames: usize,
     timing: CallbackTimingProbe,
-    last_timing_sample_count: usize,
+    last_timing_measurement_count: u64,
 }
 
 /// Open CPAL input stream with preallocated sample-format conversion.
@@ -273,8 +273,8 @@ impl AudioOutputStream for CpalOutputStream {
             });
         }
         let timing = self.timing.summary();
-        if timing.sample_count != self.last_timing_sample_count {
-            self.last_timing_sample_count = timing.sample_count;
+        if timing.total_measurement_count != self.last_timing_measurement_count {
+            self.last_timing_measurement_count = timing.total_measurement_count;
             events.push(BackendEvent::CallbackTiming(timing));
         }
         events
@@ -496,7 +496,7 @@ impl AudioBackendAdapter for CpalBackend {
             callback_too_large,
             maximum_frames,
             timing,
-            last_timing_sample_count: 0,
+            last_timing_measurement_count: 0,
         })
     }
 
@@ -552,7 +552,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let mut scratch = vec![0.0; maximum_samples];
-    let timing = CallbackTimingProbe::new();
+    let timing = CallbackTimingProbe::new_arrival_intervals();
     let callback_timing = timing.clone();
     let callback_frames = match config.buffer_size {
         cpal::BufferSize::Fixed(frames) => frames,
