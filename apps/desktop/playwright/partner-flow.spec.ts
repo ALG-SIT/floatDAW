@@ -31,8 +31,8 @@ test("conversation keeps input stable through waiting, retry and navigation", as
   await expect(page.locator(".ai-magic-wave span")).toHaveCount(7);
   await page.screenshot({ path: "../../artifacts/ux-partner/magic-wait.png" });
   expect(await y()).toBe(initialY);
-  await page.getByRole("tab", { name: "history", exact: true }).click();
-  await page.getByRole("tab", { name: "partner", exact: true }).click();
+  await page.getByRole("tab", { name: "History", exact: true }).click();
+  await page.getByRole("tab", { name: "Partner", exact: true }).click();
   await expect(page.locator(".ai-magic-wait")).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event("finish-test-reply")));
   await expect(page.locator(".chat-messages-list [role=alert]")).toBeVisible();
@@ -47,8 +47,8 @@ test("conversation keeps input stable through waiting, retry and navigation", as
   await expect(page.locator(".role-model h2")).toHaveText("Mix notes");
   const list = page.locator(".chat-messages-list");
   await list.evaluate(node => { node.scrollTop = 50; node.dispatchEvent(new Event("scroll", { bubbles: true })); });
-  await page.getByRole("tab", { name: "history", exact: true }).click();
-  await page.getByRole("tab", { name: "partner", exact: true }).click();
+  await page.getByRole("tab", { name: "History", exact: true }).click();
+  await page.getByRole("tab", { name: "Partner", exact: true }).click();
   expect(await list.evaluate(node => node.scrollTop)).toBe(50);
   await page.screenshot({ path: "../../artifacts/ux-partner/reply.png" });
 });

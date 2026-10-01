@@ -74,7 +74,7 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await page.locator('.details-toggle').click();
   await expect(page.locator('.ci-abstract-knob .knob')).toHaveCount(4);
   await page.screenshot({ path: '../../artifacts/theme-controls/inspector.png' });
-  for (const tab of ['history', 'analysis', 'partner']) {
+  for (const tab of ['History', 'Analysis', 'Partner']) {
     await page.locator('.context-tabs').getByRole('tab', { name: tab, exact: true }).click();
     await page.screenshot({ path: `../../artifacts/theme-controls/${tab.toLowerCase()}.png` });
   }

@@ -88,7 +88,7 @@ export async function installTauriFixture(page: Page, initial: Partial<DesktopSt
         if (command === "list_drafts" || command === "list_loop_library" || command === "list_http_grants") return [];
         if (command === "wait_until_ready" || command === "subscribe_events" || command === "append_ui_health") return null;
         if (command === "semantic_summary") return null;
-        if (command === "get_parameter_metadata" || command === "output_devices" || command === "recording_inputs") return [];
+        if (command === "get_parameter_metadata" || command === "get_plugin_bus_layouts" || command === "output_devices" || command === "recording_inputs") return [];
         if (command === "get_app_settings") return structuredClone(settings);
         if (command === "mcp_endpoint_info") return { url: null, executable_path: null, project_path: project.project_path };
         if (command === "plugin:event|listen") return 1;
