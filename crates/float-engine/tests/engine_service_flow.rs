@@ -591,6 +591,8 @@ fn resident_service_thread_accepts_backend_timing_summaries() {
     drop(rt);
     service_thread
         .record_callback_timing(CallbackTimingSummary {
+            kind: float_engine::CallbackTimingKind::ArrivalInterval,
+            total_measurement_count: 128,
             median_ns: 2_600_000,
             p99_ns: 2_750_000,
             max_ns: 3_000_000,
@@ -602,6 +604,10 @@ fn resident_service_thread_accepts_backend_timing_summaries() {
     assert_eq!(metrics.callback_median_ns, 2_600_000);
     assert_eq!(metrics.callback_p99_ns, 2_750_000);
     assert_eq!(metrics.callback_worst_ns, 3_000_000);
+    assert_eq!(
+        metrics.callback_timing_kind,
+        float_engine::CallbackTimingKind::ArrivalInterval
+    );
     assert_eq!(metrics.xrun_count, 2);
 }
 

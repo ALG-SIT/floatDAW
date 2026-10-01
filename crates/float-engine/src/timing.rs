@@ -5,9 +5,23 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const TIMING_CAPACITY: usize = 4_096;
 
+/// Meaning of the values in a callback timing summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CallbackTimingKind {
+    /// Time spent processing a callback on the audio thread.
+    #[default]
+    ProcessingDuration,
+    /// Time between callback arrivals as measured by the audio backend.
+    ArrivalInterval,
+}
+
 /// Control-side summary of callback durations or backend-native arrival intervals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallbackTimingSummary {
+    /// Whether values measure RT processing time or callback arrival spacing.
+    pub kind: CallbackTimingKind,
+    /// Monotonic number of measurements recorded, including measurements evicted from the ring.
+    pub total_measurement_count: u64,
     /// Median callback timing measurement in nanoseconds.
     pub median_ns: u64,
     /// 99th percentile callback timing measurement in nanoseconds.
@@ -23,8 +37,10 @@ pub struct CallbackTimingSummary {
 struct CallbackTimingInner {
     intervals: Box<[AtomicU64]>,
     write_index: AtomicUsize,
+    measurement_sequence: AtomicU64,
     previous_timestamp_ns: AtomicU64,
     xrun_count: AtomicU64,
+    kind: CallbackTimingKind,
 }
 
 /// Cloneable RT-side probe backed by a fixed-capacity atomic ring.
@@ -42,12 +58,23 @@ impl Default for CallbackTimingProbe {
 impl CallbackTimingProbe {
     /// Allocates the fixed ring before callback delivery begins.
     pub fn new() -> Self {
+        Self::with_kind(CallbackTimingKind::ProcessingDuration)
+    }
+
+    /// Allocates a probe for backend callback arrival intervals.
+    pub fn new_arrival_intervals() -> Self {
+        Self::with_kind(CallbackTimingKind::ArrivalInterval)
+    }
+
+    fn with_kind(kind: CallbackTimingKind) -> Self {
         Self {
             inner: Arc::new(CallbackTimingInner {
                 intervals: (0..TIMING_CAPACITY).map(|_| AtomicU64::new(0)).collect(),
                 write_index: AtomicUsize::new(0),
+                measurement_sequence: AtomicU64::new(0),
                 previous_timestamp_ns: AtomicU64::new(0),
                 xrun_count: AtomicU64::new(0),
+                kind,
             }),
         }
     }
@@ -78,6 +105,9 @@ impl CallbackTimingProbe {
     fn record_sample(&self, measured_ns: u64, xrun: bool) {
         let index = self.inner.write_index.fetch_add(1, Ordering::Relaxed);
         self.inner.intervals[index % TIMING_CAPACITY].store(measured_ns, Ordering::Release);
+        self.inner
+            .measurement_sequence
+            .fetch_add(1, Ordering::Release);
         if xrun {
             self.inner.xrun_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -86,9 +116,12 @@ impl CallbackTimingProbe {
     /// Aggregates a stable control-side percentile snapshot.
     pub fn summary(&self) -> CallbackTimingSummary {
         let written = self.inner.write_index.load(Ordering::Acquire);
+        let measurement_sequence = self.inner.measurement_sequence.load(Ordering::Acquire);
         let count = written.min(TIMING_CAPACITY);
         if count == 0 {
             return CallbackTimingSummary {
+                kind: self.inner.kind,
+                total_measurement_count: measurement_sequence,
                 xrun_count: self.inner.xrun_count.load(Ordering::Acquire),
                 ..CallbackTimingSummary::default()
             };
@@ -104,13 +137,20 @@ impl CallbackTimingProbe {
         values.sort_unstable();
         let sample_count = values.len();
         if sample_count == 0 {
-            return CallbackTimingSummary::default();
+            return CallbackTimingSummary {
+                kind: self.inner.kind,
+                total_measurement_count: measurement_sequence,
+                xrun_count: self.inner.xrun_count.load(Ordering::Acquire),
+                ..CallbackTimingSummary::default()
+            };
         }
         let percentile = |numerator: usize| {
             let index = (sample_count - 1).saturating_mul(numerator) / 100;
             values[index]
         };
         CallbackTimingSummary {
+            kind: self.inner.kind,
+            total_measurement_count: measurement_sequence,
             median_ns: percentile(50),
             p99_ns: percentile(99),
             max_ns: values[sample_count - 1],
@@ -132,10 +172,24 @@ mod tests {
         }
         let summary = probe.summary();
         assert_eq!(summary.sample_count, 4);
+        assert_eq!(summary.total_measurement_count, 4);
         assert_eq!(summary.median_ns, 1_000);
         assert_eq!(summary.p99_ns, 1_100);
         assert_eq!(summary.max_ns, 3_100);
         assert_eq!(summary.xrun_count, 1);
+    }
+
+    #[test]
+    fn measurement_sequence_advances_after_retained_ring_is_full() {
+        let probe = CallbackTimingProbe::new_arrival_intervals();
+        for timestamp in 1..=(TIMING_CAPACITY as u64 + 10) {
+            probe.record_timestamp(timestamp * 10, 100);
+        }
+
+        let summary = probe.summary();
+        assert_eq!(summary.kind, CallbackTimingKind::ArrivalInterval);
+        assert_eq!(summary.sample_count, TIMING_CAPACITY);
+        assert_eq!(summary.total_measurement_count, TIMING_CAPACITY as u64 + 9);
     }
 
     #[test]

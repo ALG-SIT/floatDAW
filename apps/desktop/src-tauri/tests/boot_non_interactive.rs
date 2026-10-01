@@ -98,7 +98,14 @@ fn fresh_project_boots_without_asking_anything() {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    runtime.close_session().unwrap();
+    runtime.shutdown().unwrap();
+    runtime.shutdown().unwrap();
+    assert!(
+        facade.query_state().is_err(),
+        "facade handles must see the stopped service"
+    );
+    let (guard, _) = float_persist::SessionGuard::acquire(&project, 0).unwrap();
+    guard.close().unwrap();
 }
 
 #[test]

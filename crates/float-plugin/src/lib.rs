@@ -1934,7 +1934,7 @@ impl PluginBackend for Vst3Backend {
 fn build_static_parameters(
     infos: &[float_plugin_sandbox::SandboxParameterInfo],
 ) -> &'static [ParameterMetadata] {
-    build_static_parameters_with_prefix(infos, "vst3", "VST3 parameter")
+    build_static_parameters_with_prefix(infos, "vst3", "VST3 parameter (normalized 0-1)")
 }
 
 fn build_static_parameters_with_prefix(
@@ -1946,7 +1946,15 @@ fn build_static_parameters_with_prefix(
     for info in infos {
         let id = Box::leak(format!("{prefix}:{}", info.id).into_boxed_str());
         let name = Box::leak(info.name.clone().into_boxed_str());
-        let unit = Box::leak(info.unit.clone().into_boxed_str());
+        // VST3 processing and the generic editor exchange normalized values.
+        // The vendor's unit describes its plain value, so attaching e.g. Hz
+        // to a normalized 0.5 would misrepresent the actual setting. AU keeps
+        // the native physical domain and its reported unit.
+        let unit = if prefix == "vst3" {
+            "normalized"
+        } else {
+            Box::leak(info.unit.clone().into_boxed_str())
+        };
         vec.push(ParameterMetadata {
             id,
             name,
@@ -2265,6 +2273,25 @@ impl PluginInstance for AuInstance {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreign_parameter_units_match_the_exchanged_value_domain() {
+        let info = float_plugin_sandbox::SandboxParameterInfo {
+            id: 1,
+            name: "Frequency".to_owned(),
+            step_count: 0,
+            default_value: 0.5,
+            default_plain: 0.5,
+            unit: "Hz".to_owned(),
+            min_plain: 0.0,
+            max_plain: 1.0,
+        };
+        let vst3 = super::build_static_parameters(std::slice::from_ref(&info));
+        assert_eq!(vst3[0].unit, "normalized");
+        assert_eq!(vst3[0].default, 0.5);
+        let au = super::build_static_parameters_with_prefix(&[info], "au", "AU parameter");
+        assert_eq!(au[0].unit, "Hz");
+    }
+
     use super::*;
 
     #[test]

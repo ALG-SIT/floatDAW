@@ -628,6 +628,15 @@ impl DesktopFacade {
         self.imports.shutdown();
     }
 
+    /// Releases cached preview samples retained by shared façade clones.
+    pub fn clear_preview_audio_cache(&self) -> Result<(), DesktopError> {
+        self.preview_audio_cache
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .clear();
+        Ok(())
+    }
+
     /// Returns the number of imports still being tracked (test/diagnostic hook).
     pub fn active_import_count(&self) -> usize {
         self.imports.active_job_count()

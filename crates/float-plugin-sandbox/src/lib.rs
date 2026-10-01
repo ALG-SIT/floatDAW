@@ -98,7 +98,24 @@ const BUS_OUTPUT_BASE: usize = BUS_INPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPL
 /// Size in bytes of one transport info block.
 pub const TRANSPORT_INFO_SIZE: usize = 64;
 const TRANSPORT_DATA_BASE: usize = BUS_OUTPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
-const MAP_LEN: usize = TRANSPORT_DATA_BASE + SANDBOX_RING_BLOCKS * TRANSPORT_INFO_SIZE;
+// Per-slot input generation tags. Zero means "being rewritten"; otherwise the
+// slot holds the parameter/note events of exactly that input sequence. Children
+// validate the tag before and after copying events, like the output ring.
+const INPUT_GENERATION_BASE: usize =
+    TRANSPORT_DATA_BASE + SANDBOX_RING_BLOCKS * TRANSPORT_INFO_SIZE;
+const INPUT_EVENT_STATS_BASE: usize =
+    INPUT_GENERATION_BASE + SANDBOX_RING_BLOCKS * std::mem::size_of::<AtomicU64>();
+const INPUT_STAT_RECOVERED_BLOCKS: usize = 0;
+const INPUT_STAT_LOST_BLOCKS: usize = 1;
+const INPUT_STAT_DROPPED_EVENTS: usize = 2;
+const INPUT_EVENT_STAT_COUNT: usize = 3;
+const MAP_LEN: usize =
+    INPUT_EVENT_STATS_BASE + INPUT_EVENT_STAT_COUNT * std::mem::size_of::<AtomicU64>();
+const _: () = assert!(INPUT_GENERATION_BASE.is_multiple_of(std::mem::align_of::<AtomicU64>()));
+/// Oldest skipped input generation a child can still recover, relative to the
+/// latest one. Publishing sequence `s` invalidates the slot of `s - 7` (the
+/// slot `s + 1` reuses), so `latest - 6` is the oldest slot that can be intact.
+const INPUT_CATCH_UP_WINDOW: u64 = SANDBOX_RING_BLOCKS as u64 - 2;
 
 // The transport-info seqlock occupies bytes 52..56 of each 64-byte slot. The
 // final aligned u64 (bytes 56..64) tags the audio payload generation written
@@ -1733,6 +1750,23 @@ impl SandboxGainChain {
         self.underruns.load(Ordering::Acquire)
     }
 
+    /// Returns how the child recovered events of input blocks it skipped.
+    ///
+    /// Lock-free and allocation-free; the counters are cumulative for the
+    /// lifetime of this chain's shared memory.
+    pub fn input_event_diagnostics(&self) -> SandboxInputEventDiagnostics {
+        let stat = |index| {
+            self.transport
+                .input_event_stat(index)
+                .load(Ordering::Relaxed)
+        };
+        SandboxInputEventDiagnostics {
+            recovered_blocks: stat(INPUT_STAT_RECOVERED_BLOCKS),
+            lost_blocks: stat(INPUT_STAT_LOST_BLOCKS),
+            dropped_events: stat(INPUT_STAT_DROPPED_EVENTS),
+        }
+    }
+
     /// Returns true when this chain is backed by a child process.
     pub const fn is_cross_process(&self) -> bool {
         self.cross_process
@@ -1826,10 +1860,11 @@ impl SandboxGainChain {
             self.set_health(PluginHealth::Crashed);
             return PluginHealth::Crashed;
         }
-        let underruns = self.underrun_count();
-        // Always observe underruns so a stall does not surface as a later burst.
-        let underran = monitor.observe_underruns(underruns);
-        let health = if stale > SANDBOX_HEARTBEAT_DEADLINE || underran {
+        // A missed output deadline is already handled and counted by the RT
+        // reader. Bypassing a live child here would suppress new audio until
+        // the next Service health poll, turning a short miss into a long gap.
+        // Only process/heartbeat failures control the persistent bypass state.
+        let health = if stale > SANDBOX_HEARTBEAT_DEADLINE {
             PluginHealth::BypassedUnhealthy
         } else {
             PluginHealth::Available
@@ -2046,6 +2081,18 @@ impl SandboxGainChain {
         true
     }
 
+    /// Reserves the next input sequence for publication.
+    ///
+    /// The event slot that pushes made after this publication will target is
+    /// invalidated and emptied *before* the local sequence advances, so a push
+    /// can never land in a slot that still carries an older generation's
+    /// events. Lock-free and allocation-free.
+    fn advance_input_sequence(&self) -> u64 {
+        let upcoming = self.input_sequence.load(Ordering::Acquire) + 1;
+        self.transport.reset_input_slot(upcoming + 1);
+        self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Publishes the input block and reads the fixed-latency output block if available.
     pub fn process_block_rt(&self, frames: usize) -> bool {
         let frames = frames.min(self.block_frames);
@@ -2053,16 +2100,7 @@ impl SandboxGainChain {
             self.copy_input_to_output(frames);
             return false;
         }
-        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-
-        // Pre-clear the next block's parameter event count to prepare for future push_parameter_event calls.
-        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
-        self.transport
-            .param_event_count(next_block)
-            .store(0, Ordering::Release);
-        self.transport
-            .note_event_count(next_block)
-            .store(0, Ordering::Release);
+        let sequence = self.advance_input_sequence();
 
         self.transport
             .write_input(sequence, frames, &self.input_block);
@@ -2358,14 +2396,7 @@ impl SandboxGainChain {
             outputs.zero(output_frames);
             return false;
         }
-        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
-        self.transport
-            .param_event_count(next_block)
-            .store(0, Ordering::Release);
-        self.transport
-            .note_event_count(next_block)
-            .store(0, Ordering::Release);
+        let sequence = self.advance_input_sequence();
         self.input_block
             .iter()
             .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
@@ -2474,14 +2505,7 @@ impl SandboxGainChain {
     }
 
     fn record_invalid_bus_block(&self, frames: usize) {
-        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
-        self.transport
-            .param_event_count(next_block)
-            .store(0, Ordering::Release);
-        self.transport
-            .note_event_count(next_block)
-            .store(0, Ordering::Release);
+        let sequence = self.advance_input_sequence();
         self.input_block
             .iter()
             .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
@@ -2503,23 +2527,16 @@ impl SandboxGainChain {
             self.copy_input_to_output(frames);
             return false;
         }
-        let sequence = self.input_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        let sequence = self.advance_input_sequence();
 
-        // The child consumes the latest published sequence. Offline rendering can
-        // run faster than the child and must not publish a newer block until the
-        // preceding one has been consumed, or that preceding block could be skipped.
+        // The child processes the latest published sequence and only recovers
+        // the events of skipped blocks. Offline rendering can run faster than
+        // the child and must not publish a newer block until the preceding one
+        // has been consumed, or that block's audio would be skipped.
         if !self.wait_for_output_offline(sequence.saturating_sub(1)) {
             self.copy_input_to_output(frames);
             return false;
         }
-
-        let next_block = (sequence + 1) as usize % SANDBOX_RING_BLOCKS;
-        self.transport
-            .param_event_count(next_block)
-            .store(0, Ordering::Release);
-        self.transport
-            .note_event_count(next_block)
-            .store(0, Ordering::Release);
 
         self.transport
             .write_input(sequence, frames, &self.input_block);
@@ -2863,6 +2880,308 @@ pub fn exit_plugin_child(result: Result<(), SandboxError>) -> ! {
     native_editor::NativeEditor::fast_exit(code)
 }
 
+/// One parameter event copied out of the shared input ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct InputParamEvent {
+    parameter_id: u32,
+    sample_offset: i32,
+    value: f64,
+}
+
+/// Counters produced by one [`InputEventCollector::collect`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InputCollectStats {
+    recovered_blocks: u64,
+    lost_blocks: u64,
+    dropped_events: u64,
+}
+
+/// Cumulative input-event recovery counters reported by a sandbox child.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SandboxInputEventDiagnostics {
+    /// Skipped input blocks whose events were recovered and replayed late.
+    pub recovered_blocks: u64,
+    /// Skipped input blocks whose events could not be recovered. Every such
+    /// loss releases all notes the child had delivered and still held.
+    pub lost_blocks: u64,
+    /// Non-release events dropped because one processed block was full.
+    pub dropped_events: u64,
+}
+
+/// Kind of a MIDI channel message as far as voice bookkeeping is concerned.
+enum MidiVoiceEffect {
+    NoteOn { channel: usize, key: u8 },
+    NoteOff { channel: usize, key: u8 },
+    SustainOn { channel: usize },
+    SustainOff { channel: usize },
+    AllNotesOff { channel: usize },
+    Other,
+}
+
+fn midi_voice_effect(data: [u8; 3]) -> MidiVoiceEffect {
+    let channel = usize::from(data[0] & 0x0f);
+    let key = data[1] & 0x7f;
+    match data[0] & 0xf0 {
+        0x90 if data[2] != 0 => MidiVoiceEffect::NoteOn { channel, key },
+        0x80 | 0x90 => MidiVoiceEffect::NoteOff { channel, key },
+        0xb0 if data[1] == 64 && data[2] >= 64 => MidiVoiceEffect::SustainOn { channel },
+        0xb0 if data[1] == 64 => MidiVoiceEffect::SustainOff { channel },
+        // All Sound Off, All Notes Off and the mode messages that imply it.
+        0xb0 if data[1] == 120 || (123..=127).contains(&data[1]) => {
+            MidiVoiceEffect::AllNotesOff { channel }
+        }
+        _ => MidiVoiceEffect::Other,
+    }
+}
+
+/// Child-side reader that turns the published input ring into one block's events.
+///
+/// Children process only the latest published input block; when they fall
+/// behind, the blocks in between are never processed. Their events must still
+/// reach the plug-in, or a skipped note-off leaves a voice sounding forever.
+/// This collector therefore:
+///
+/// - replays the events of skipped blocks that are still intact (generation
+///   validated, at most [`INPUT_CATCH_UP_WINDOW`] behind) at offset 0, in
+///   order, followed by the latest block's own events at their offsets;
+/// - coalesces skipped parameter changes to the last value per parameter;
+/// - tracks the notes and sustain it has delivered, and when a skipped block
+///   is unrecoverable releases all of them explicitly (VST3 receives MIDI CCs
+///   only through its controller mapping, so CC 120/123 alone is not enough);
+/// - never drops a release: one that does not fit the fixed block capacity is
+///   owed and delivered first in the next block, and a note-on for an owed key
+///   is dropped instead.
+///
+/// All storage is fixed-size; `collect` neither allocates nor blocks.
+struct InputEventCollector {
+    midi: [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
+    midi_len: usize,
+    params: [InputParamEvent; 2 * MAX_BLOCK_PARAM_EVENTS],
+    param_len: usize,
+    current_notes: [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
+    current_params: [InputParamEvent; MAX_BLOCK_PARAM_EVENTS],
+    skipped_notes: [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
+    skipped_params: [InputParamEvent; MAX_BLOCK_PARAM_EVENTS],
+    held: [u128; 16],
+    sustained: u16,
+    owed_note_offs: [u128; 16],
+    owed_sustain_offs: u16,
+    dropped: u64,
+}
+
+impl InputEventCollector {
+    const CAPACITY: usize = MAX_BLOCK_PARAM_EVENTS;
+
+    fn new() -> Self {
+        let empty_midi = SandboxMidiEvent {
+            sample_offset: 0,
+            data: [0; 3],
+        };
+        Self {
+            midi: [empty_midi; MAX_BLOCK_PARAM_EVENTS],
+            midi_len: 0,
+            params: [InputParamEvent::default(); 2 * MAX_BLOCK_PARAM_EVENTS],
+            param_len: 0,
+            current_notes: [empty_midi; MAX_BLOCK_PARAM_EVENTS],
+            current_params: [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS],
+            skipped_notes: [empty_midi; MAX_BLOCK_PARAM_EVENTS],
+            skipped_params: [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS],
+            held: [0; 16],
+            sustained: 0,
+            owed_note_offs: [0; 16],
+            owed_sustain_offs: 0,
+            dropped: 0,
+        }
+    }
+
+    /// MIDI events to deliver for the block just collected, in delivery order.
+    fn midi_events(&self) -> &[SandboxMidiEvent] {
+        &self.midi[..self.midi_len]
+    }
+
+    /// Parameter changes to apply for the block just collected, in order.
+    fn parameter_events(&self) -> &[InputParamEvent] {
+        &self.params[..self.param_len]
+    }
+
+    /// Collects the events for processing `latest` after `last` was processed.
+    fn collect(
+        &mut self,
+        transport: &SandboxTransport,
+        last: u64,
+        latest: u64,
+    ) -> InputCollectStats {
+        self.midi_len = 0;
+        self.param_len = 0;
+        self.dropped = 0;
+        let mut stats = InputCollectStats::default();
+        // Releases owed from a full block go first, before anything newer.
+        self.flush_owed(0);
+
+        let current =
+            transport.read_input_events(latest, &mut self.current_notes, &mut self.current_params);
+        let (current_note_count, current_param_count) = current.unwrap_or((0, 0));
+
+        let first = last.saturating_add(1);
+        let recover_from = first.max(latest.saturating_sub(INPUT_CATCH_UP_WINDOW).max(1));
+        if recover_from > first {
+            stats.lost_blocks += recover_from - first;
+            self.release_all(0);
+        }
+        // Skipped parameter changes collapse to the last value per parameter.
+        // They occupy the front of `params` and are applied at offset 0.
+        for sequence in recover_from..latest {
+            let Some((note_count, param_count)) = transport.read_input_events(
+                sequence,
+                &mut self.skipped_notes,
+                &mut self.skipped_params,
+            ) else {
+                stats.lost_blocks += 1;
+                self.release_all(0);
+                continue;
+            };
+            stats.recovered_blocks += 1;
+            for index in 0..note_count {
+                let mut event = self.skipped_notes[index];
+                event.sample_offset = 0;
+                // Leave room for the latest block's own events; releases may
+                // still use it because they are never dropped.
+                self.deliver(event, current_note_count);
+            }
+            for index in 0..param_count {
+                let event = self.skipped_params[index];
+                if let Some(existing) = self.params[..self.param_len]
+                    .iter_mut()
+                    .find(|existing| existing.parameter_id == event.parameter_id)
+                {
+                    existing.value = event.value;
+                } else if self.param_len < MAX_BLOCK_PARAM_EVENTS {
+                    self.params[self.param_len] = InputParamEvent {
+                        sample_offset: 0,
+                        ..event
+                    };
+                    self.param_len += 1;
+                } else {
+                    self.dropped += 1;
+                }
+            }
+        }
+
+        if current.is_none() {
+            // The latest block was overwritten while it was being copied.
+            stats.lost_blocks += 1;
+            self.release_all(0);
+        }
+        for index in 0..current_note_count {
+            self.deliver(self.current_notes[index], 0);
+        }
+        for index in 0..current_param_count {
+            self.params[self.param_len] = self.current_params[index];
+            self.param_len += 1;
+        }
+        stats.dropped_events = self.dropped;
+        stats
+    }
+
+    fn has_room(&self, reserved: usize) -> bool {
+        self.midi_len + reserved < Self::CAPACITY
+    }
+
+    fn push_raw(&mut self, sample_offset: u32, data: [u8; 3]) {
+        self.midi[self.midi_len] = SandboxMidiEvent {
+            sample_offset,
+            data,
+        };
+        self.midi_len += 1;
+    }
+
+    fn deliver(&mut self, event: SandboxMidiEvent, reserved: usize) {
+        match midi_voice_effect(event.data) {
+            MidiVoiceEffect::NoteOn { channel, key } => {
+                let bit = 1_u128 << key;
+                if self.owed_note_offs[channel] & bit != 0 || !self.has_room(reserved) {
+                    self.dropped += 1;
+                    return;
+                }
+                self.push_raw(event.sample_offset, event.data);
+                self.held[channel] |= bit;
+            }
+            MidiVoiceEffect::NoteOff { channel, key } => {
+                let bit = 1_u128 << key;
+                if self.has_room(0) {
+                    self.push_raw(event.sample_offset, event.data);
+                    self.held[channel] &= !bit;
+                    self.owed_note_offs[channel] &= !bit;
+                } else if self.held[channel] & bit != 0 {
+                    self.owed_note_offs[channel] |= bit;
+                }
+            }
+            MidiVoiceEffect::SustainOn { channel } => {
+                if self.owed_sustain_offs & (1 << channel) != 0 || !self.has_room(reserved) {
+                    self.dropped += 1;
+                    return;
+                }
+                self.push_raw(event.sample_offset, event.data);
+                self.sustained |= 1 << channel;
+            }
+            MidiVoiceEffect::SustainOff { channel } => {
+                if self.has_room(0) {
+                    self.push_raw(event.sample_offset, event.data);
+                    self.sustained &= !(1 << channel);
+                    self.owed_sustain_offs &= !(1 << channel);
+                } else if self.sustained & (1 << channel) != 0 {
+                    self.owed_sustain_offs |= 1 << channel;
+                }
+            }
+            MidiVoiceEffect::AllNotesOff { channel } => {
+                if self.has_room(0) {
+                    self.push_raw(event.sample_offset, event.data);
+                } else {
+                    self.dropped += 1;
+                }
+                // Plug-ins that ignore the CC (VST3 without a mapping) still
+                // get explicit note-offs for every voice on the channel.
+                self.owed_note_offs[channel] |= self.held[channel];
+                self.flush_owed(event.sample_offset);
+            }
+            MidiVoiceEffect::Other => {
+                if self.has_room(reserved) {
+                    self.push_raw(event.sample_offset, event.data);
+                } else {
+                    self.dropped += 1;
+                }
+            }
+        }
+    }
+
+    /// Owes a release for every delivered note and sustain, then emits what fits.
+    fn release_all(&mut self, sample_offset: u32) {
+        for channel in 0..16 {
+            self.owed_note_offs[channel] |= self.held[channel];
+        }
+        self.owed_sustain_offs |= self.sustained;
+        self.flush_owed(sample_offset);
+    }
+
+    /// Emits owed releases while the block has room; the rest stay owed.
+    fn flush_owed(&mut self, sample_offset: u32) {
+        for channel in 0..16_usize {
+            if self.owed_sustain_offs & (1 << channel) != 0 && self.has_room(0) {
+                self.push_raw(sample_offset, [0xb0 | channel as u8, 64, 0]);
+                self.sustained &= !(1 << channel);
+                self.owed_sustain_offs &= !(1 << channel);
+            }
+            while self.owed_note_offs[channel] != 0 && self.has_room(0) {
+                let key = self.owed_note_offs[channel].trailing_zeros() as u8;
+                let bit = 1_u128 << key;
+                self.push_raw(sample_offset, [0x80 | channel as u8, key, 0]);
+                self.held[channel] &= !bit;
+                self.owed_note_offs[channel] &= !bit;
+            }
+        }
+    }
+}
+
 /// Runs the deterministic audio child loop.
 pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
     let transport = SandboxTransport::open(path)?;
@@ -3121,6 +3440,120 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
     Ok(())
 }
 
+/// Parameter id that makes the MIDI probe tenant stall for `value` milliseconds.
+#[doc(hidden)]
+pub const MIDI_PROBE_STALL_PARAMETER: u32 = 0x7fff_0001;
+
+/// Runs the MIDI regression tenant in a child process.
+///
+/// It consumes input events exactly like the VST3/AU workers, through
+/// [`InputEventCollector`], and models a synthesizer: every output sample is
+/// the number of notes sounding after the block's events, counting a note
+/// released while the sustain pedal is down as still sounding. A parameter
+/// event for [`MIDI_PROBE_STALL_PARAMETER`] sleeps (at most 400 ms) so tests
+/// can make the host publish several blocks while the child is behind.
+#[doc(hidden)]
+pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
+    let transport = SandboxTransport::open(path)?;
+    println!("ready");
+    std::io::stdout().flush()?;
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        while let Ok(Some(line)) = read_bounded_line(&mut reader) {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut events = Box::new(InputEventCollector::new());
+    let mut voices = [0_u128; 16];
+    let mut sustained_voices = [0_u128; 16];
+    let mut pedal = 0_u16;
+    let mut output = [0.0_f32; MAX_SANDBOX_BLOCK_FRAMES];
+    let mut last_sequence = 0_u64;
+    let mut last_heartbeat = Instant::now();
+    let mut idle = IdleBackoff::new();
+    let mut parent = ParentWatch::new();
+    while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
+        if parent.parent_is_gone() {
+            break;
+        }
+        while let Ok(command) = cmd_rx.try_recv() {
+            let response = if command.trim() == "quit" {
+                transport
+                    .health()
+                    .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
+                "ok"
+            } else if command.trim() == "reset" {
+                "ok"
+            } else {
+                "error unsupported_command"
+            };
+            println!("{response}");
+            std::io::stdout().flush()?;
+        }
+        if last_heartbeat.elapsed() >= SANDBOX_HEARTBEAT_PERIOD {
+            transport
+                .heartbeat_sequence()
+                .fetch_add(1, Ordering::AcqRel);
+            last_heartbeat = Instant::now();
+        }
+        let sequence = transport.input_sequence().load(Ordering::Acquire);
+        if sequence == last_sequence {
+            idle.idle();
+            continue;
+        }
+        idle.woke();
+        transport.begin_output_block(sequence);
+        let frames = transport
+            .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::Acquire)
+            .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
+        let stats = events.collect(&transport, last_sequence, sequence);
+        transport.record_input_event_stats(stats);
+        for event in events.midi_events() {
+            match midi_voice_effect(event.data) {
+                MidiVoiceEffect::NoteOn { channel, key } => {
+                    voices[channel] |= 1 << key;
+                    sustained_voices[channel] &= !(1 << key);
+                }
+                MidiVoiceEffect::NoteOff { channel, key } => {
+                    if pedal & (1 << channel) != 0 && voices[channel] & (1 << key) != 0 {
+                        sustained_voices[channel] |= 1 << key;
+                    }
+                    voices[channel] &= !(1 << key);
+                }
+                MidiVoiceEffect::SustainOn { channel } => pedal |= 1 << channel,
+                MidiVoiceEffect::SustainOff { channel } => {
+                    pedal &= !(1 << channel);
+                    sustained_voices[channel] = 0;
+                }
+                // Deliberately ignored: a VST3 plug-in without a CC mapping
+                // never sees these, so the probe must not rely on them.
+                MidiVoiceEffect::AllNotesOff { .. } | MidiVoiceEffect::Other => {}
+            }
+        }
+        let sounding: u32 = voices
+            .iter()
+            .zip(&sustained_voices)
+            .map(|(held, sustained)| (held | sustained).count_ones())
+            .sum();
+        output[..frames].fill(sounding as f32);
+        transport.write_legacy_output_from_bus(sequence, frames, &output, &output);
+        transport.mirror_legacy_output_to_bus(sequence, frames, 0);
+        transport.publish_output_block(sequence);
+        last_sequence = sequence;
+        for event in events.parameter_events() {
+            if event.parameter_id == MIDI_PROBE_STALL_PARAMETER && event.value.is_finite() {
+                std::thread::sleep(Duration::from_millis(event.value.clamp(0.0, 400.0) as u64));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Spawns an audio child that is orphaned on purpose and returns its pid.
 ///
 /// Test-only. The child is started through a shell that exits immediately, so it
@@ -3204,6 +3637,7 @@ fn run_vst3_processor_worker(
     // preset/Undo burst bounded and preserves every distinct parameter.
     let mut pending_restores: [Option<(u32, f64)>; MAX_BLOCK_PARAM_EVENTS] =
         std::array::from_fn(|_| None);
+    let mut events = Box::new(InputEventCollector::new());
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             transport.health().store(HEALTH_CRASHED, Ordering::Release);
@@ -3330,45 +3764,22 @@ fn run_vst3_processor_worker(
             };
             processor.add_parameter_change(parameter_id, 0, value);
         }
-        let param_count = transport
-            .param_event_count(input_block)
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32);
-        for index in 0..param_count as usize {
-            let id = transport
-                .param_event_id(input_block, index)
-                .load(Ordering::Acquire);
-            let offset = transport
-                .param_event_offset(input_block, index)
-                .load(Ordering::Acquire);
-            let plain = f64::from_bits(
-                transport
-                    .param_event_value(input_block, index)
-                    .load(Ordering::Acquire),
-            );
+        // Events of blocks skipped while this worker was behind are replayed
+        // first; see `InputEventCollector`.
+        let stats = events.collect(&transport, last_sequence, sequence);
+        transport.record_input_event_stats(stats);
+        for event in events.parameter_events() {
+            let plain = event.value;
             if plain.is_finite() && (0.0..=1.0).contains(&plain) {
-                processor.add_parameter_change(id, offset, plain);
+                processor.add_parameter_change(event.parameter_id, event.sample_offset, plain);
             }
         }
-        let note_count = transport
-            .note_event_count(input_block)
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32);
-        for index in 0..note_count as usize {
-            let offset = transport
-                .note_event_offset(input_block, index)
-                .load(Ordering::Acquire);
-            let key = transport
-                .note_event_key(input_block, index)
-                .load(Ordering::Acquire) as u8;
-            let flags = transport
-                .note_event_flags(input_block, index)
-                .load(Ordering::Acquire);
+        for event in events.midi_events() {
             let _ = processor.add_midi_event(
-                offset as i32,
-                ((flags >> 8) & 0xff) as u8,
-                key,
-                (flags & 0xff) as u8,
+                event.sample_offset as i32,
+                event.data[0],
+                event.data[1],
+                event.data[2],
             );
         }
         for bus in &bus_descriptor.inputs {
@@ -3865,6 +4276,7 @@ fn run_au_processor_worker(
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
     let mut last_sequence = 0_u64;
+    let mut events = Box::new(InputEventCollector::new());
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
     let mut bus_input_right = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -3978,42 +4390,23 @@ fn run_au_processor_worker(
             recording: transport_info.flags & TRANSPORT_FLAG_RECORDING != 0,
             cycling: transport_info.flags & TRANSPORT_FLAG_CYCLING != 0,
         });
-        let param_count = transport
-            .param_event_count(input_block)
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32);
-        for index in 0..param_count as usize {
-            let id = transport
-                .param_event_id(input_block, index)
-                .load(Ordering::Acquire);
-            let offset = transport
-                .param_event_offset(input_block, index)
-                .load(Ordering::Acquire);
-            let value = f64::from_bits(
-                transport
-                    .param_event_value(input_block, index)
-                    .load(Ordering::Acquire),
+        // Events of blocks skipped while this worker was behind are replayed
+        // first; see `InputEventCollector`.
+        let stats = events.collect(&transport, last_sequence, sequence);
+        transport.record_input_event_stats(stats);
+        for event in events.parameter_events() {
+            let _ = processor.set_parameter(
+                event.parameter_id,
+                event.value,
+                event.sample_offset.max(0) as u32,
             );
-            let _ = processor.set_parameter(id, value, offset.max(0) as u32);
         }
-        let note_count = transport
-            .note_event_count(input_block)
-            .load(Ordering::Acquire)
-            .min(MAX_BLOCK_PARAM_EVENTS as u32);
-        for index in 0..note_count as usize {
-            let flags = transport
-                .note_event_flags(input_block, index)
-                .load(Ordering::Acquire);
-            let offset = transport
-                .note_event_offset(input_block, index)
-                .load(Ordering::Acquire);
+        for event in events.midi_events() {
             let _ = processor.send_midi_event(
-                ((flags >> 8) & 0xff) as u8,
-                transport
-                    .note_event_key(input_block, index)
-                    .load(Ordering::Acquire) as u8,
-                (flags & 0xff) as u8,
-                offset,
+                event.data[0],
+                event.data[1],
+                event.data[2],
+                event.sample_offset,
             );
         }
         for bus in &bus_descriptor.inputs {
@@ -4495,6 +4888,13 @@ impl SandboxTransport {
             .read(true)
             .write(true)
             .open(path.as_ref())?;
+        // A host built from an older layout creates a shorter file. Mapping
+        // past its end would fault on the first access to the newer fields.
+        if file.metadata()?.len() < MAP_LEN as u64 {
+            return Err(SandboxError::SharedMemory(
+                "shared-memory layout is older than this plug-in host".to_owned(),
+            ));
+        }
         let mmap = map_file_mut(&file)?;
         Ok(Self {
             _file: file,
@@ -4509,6 +4909,11 @@ impl SandboxTransport {
             .read(true)
             .write(true)
             .open(path.as_ref())?;
+        if file.metadata()?.len() < MAP_LEN as u64 {
+            return Err(SandboxError::SharedMemory(
+                "shared-memory layout is older than this plug-in host".to_owned(),
+            ));
+        }
         let mmap = map_file_mut(&file)?;
         Ok(Self {
             _file: file,
@@ -4549,6 +4954,10 @@ impl SandboxTransport {
             self.write_transport_info(block, &SandboxTransportInfo::default());
             self.output_block_sequence(block)
                 .store(0, Ordering::Release);
+            self.input_generation(block).store(0, Ordering::Release);
+        }
+        for stat in 0..INPUT_EVENT_STAT_COUNT {
+            self.input_event_stat(stat).store(0, Ordering::Release);
         }
         for sample in 0..RING_SAMPLES {
             self.input_sample(0, sample)
@@ -4827,7 +5236,93 @@ impl SandboxTransport {
         self.input_frames().store(frames as u32, Ordering::Release);
         self.input_frame_count(block)
             .store(frames as u32, Ordering::Release);
+        // The slot's events were queued before this call; tag them with their
+        // generation before the sequence makes the block visible.
+        self.input_generation(block)
+            .store(sequence, Ordering::SeqCst);
         self.input_sequence().store(sequence, Ordering::Release);
+    }
+
+    /// Invalidates the input event slot that `sequence` will reuse and empties it.
+    ///
+    /// The generation is cleared before the counts so a child still copying the
+    /// previous generation of this slot fails its post-copy validation.
+    fn reset_input_slot(&self, sequence: u64) {
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        self.input_generation(block).store(0, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        self.param_event_count(block).store(0, Ordering::SeqCst);
+        self.note_event_count(block).store(0, Ordering::SeqCst);
+    }
+
+    /// Copies the events of exactly input generation `sequence` into fixed buffers.
+    ///
+    /// Returns `None` when the slot no longer (or not yet) holds that generation,
+    /// including when the host started reusing it during the copy. Lock-free,
+    /// allocation-free and bounded by `MAX_BLOCK_PARAM_EVENTS` per kind.
+    fn read_input_events(
+        &self,
+        sequence: u64,
+        notes: &mut [SandboxMidiEvent; MAX_BLOCK_PARAM_EVENTS],
+        params: &mut [InputParamEvent; MAX_BLOCK_PARAM_EVENTS],
+    ) -> Option<(usize, usize)> {
+        if sequence == 0 {
+            return None;
+        }
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        if self.input_generation(block).load(Ordering::SeqCst) != sequence {
+            return None;
+        }
+        let param_count = (self.param_event_count(block).load(Ordering::Acquire) as usize)
+            .min(MAX_BLOCK_PARAM_EVENTS);
+        for (index, param) in params.iter_mut().enumerate().take(param_count) {
+            *param = InputParamEvent {
+                parameter_id: self.param_event_id(block, index).load(Ordering::Acquire),
+                sample_offset: self
+                    .param_event_offset(block, index)
+                    .load(Ordering::Acquire),
+                value: f64::from_bits(self.param_event_value(block, index).load(Ordering::Acquire)),
+            };
+        }
+        let note_count = (self.note_event_count(block).load(Ordering::Acquire) as usize)
+            .min(MAX_BLOCK_PARAM_EVENTS);
+        for (index, note) in notes.iter_mut().enumerate().take(note_count) {
+            let flags = self.note_event_flags(block, index).load(Ordering::Acquire);
+            *note = SandboxMidiEvent {
+                sample_offset: self.note_event_offset(block, index).load(Ordering::Acquire),
+                data: [
+                    ((flags >> 8) & 0xff) as u8,
+                    self.note_event_key(block, index).load(Ordering::Acquire) as u8,
+                    (flags & 0xff) as u8,
+                ],
+            };
+        }
+        fence(Ordering::SeqCst);
+        (self.input_generation(block).load(Ordering::SeqCst) == sequence)
+            .then_some((note_count, param_count))
+    }
+
+    fn input_generation(&self, block: usize) -> &AtomicU64 {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        self.atomic_u64(INPUT_GENERATION_BASE + block * std::mem::size_of::<AtomicU64>())
+    }
+
+    fn input_event_stat(&self, stat: usize) -> &AtomicU64 {
+        assert!(stat < INPUT_EVENT_STAT_COUNT);
+        self.atomic_u64(INPUT_EVENT_STATS_BASE + stat * std::mem::size_of::<AtomicU64>())
+    }
+
+    fn record_input_event_stats(&self, stats: InputCollectStats) {
+        for (stat, value) in [
+            (INPUT_STAT_RECOVERED_BLOCKS, stats.recovered_blocks),
+            (INPUT_STAT_LOST_BLOCKS, stats.lost_blocks),
+            (INPUT_STAT_DROPPED_EVENTS, stats.dropped_events),
+        ] {
+            if value != 0 {
+                self.input_event_stat(stat)
+                    .fetch_add(value, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Publishes a completed output payload after every output bus is stored.
@@ -5192,7 +5687,6 @@ impl SandboxTransport {
 struct SandboxHealthMonitor {
     last_heartbeat_sequence: u64,
     last_heartbeat_at: Instant,
-    last_underruns: u64,
     hang_deadline: Duration,
 }
 
@@ -5201,7 +5695,6 @@ impl SandboxHealthMonitor {
         Self {
             last_heartbeat_sequence: 1,
             last_heartbeat_at: Instant::now(),
-            last_underruns: 0,
             hang_deadline: SANDBOX_HANG_DEADLINE,
         }
     }
@@ -5214,12 +5707,6 @@ impl SandboxHealthMonitor {
             return Duration::ZERO;
         }
         self.last_heartbeat_at.elapsed()
-    }
-
-    fn observe_underruns(&mut self, underruns: u64) -> bool {
-        let changed = underruns > self.last_underruns;
-        self.last_underruns = underruns;
-        changed
     }
 }
 
@@ -5430,33 +5917,279 @@ fn au_ready_bus_descriptors(
         .collect()
 }
 
-fn discover_host_binary() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("FLOAT_PLUGIN_HOST") {
-        let path = PathBuf::from(path);
+fn resolve_bundle_executable(bundle_dir: &Path) -> Option<PathBuf> {
+    let exe = bundle_dir
+        .join("Contents")
+        .join("MacOS")
+        .join("float-plugin-host");
+    if exe.is_file() { Some(exe) } else { None }
+}
+
+fn discover_host_binary_in(
+    env_override: Option<PathBuf>,
+    current_exe: Option<PathBuf>,
+    cwd: &Path,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    // 1. Explicit override via FLOAT_PLUGIN_HOST_PATH or FLOAT_PLUGIN_HOST
+    if let Some(path) = env_override {
         if path.is_file() {
             return Some(path);
         }
+        if is_macos && let Some(bundle_exe) = resolve_bundle_executable(&path) {
+            return Some(bundle_exe);
+        }
     }
+
     let file_name = format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX);
-    [
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(|dir| dir.join(&file_name))),
-        std::env::current_exe().ok().map(|mut path| {
-            while path
-                .file_name()
-                .is_some_and(|name| name != "debug" && name != "release")
-            {
-                path.pop();
+    if let Some(exe) = current_exe.as_deref() {
+        // Installed helpers have their own identity. Only look inside the
+        // application's layout, never at another checkout's packaged copy.
+        if is_macos
+            && let Some(macos_dir) = exe.parent()
+            && macos_dir.file_name().is_some_and(|name| name == "MacOS")
+            && let Some(contents_dir) = macos_dir.parent()
+        {
+            for bundle in [
+                contents_dir.join("Helpers/FloatPluginHost.app"),
+                contents_dir.join("Resources/FloatPluginHost.app"),
+                macos_dir.join("FloatPluginHost.app"),
+            ] {
+                if let Some(binary) = resolve_bundle_executable(&bundle) {
+                    return Some(binary);
+                }
             }
-            path.join(&file_name)
-        }),
-        Some(PathBuf::from("target/debug").join(&file_name)),
-        Some(PathBuf::from("target/release").join(&file_name)),
+        }
+        if let Some(parent) = exe.parent() {
+            let raw = parent.join(&file_name);
+            if raw.is_file() {
+                return Some(raw);
+            }
+            // Cargo tests live in profile/deps. Do not interpret a directory
+            // named release elsewhere in an installed path as a Cargo profile.
+            if parent.file_name().is_some_and(|name| name == "deps")
+                && let Some(profile) = parent.parent()
+                && profile
+                    .file_name()
+                    .is_some_and(|name| name == "debug" || name == "release")
+            {
+                return profile
+                    .join(&file_name)
+                    .is_file()
+                    .then(|| profile.join(&file_name));
+            }
+        }
+    }
+    // Legacy fallback for callers outside a Cargo/application layout.
+    [
+        cwd.join("target/debug").join(&file_name),
+        cwd.join("target/release").join(&file_name),
     ]
     .into_iter()
-    .flatten()
     .find(|path| path.is_file())
+}
+
+fn discover_host_binary() -> Option<PathBuf> {
+    let env_override = std::env::var_os("FLOAT_PLUGIN_HOST_PATH")
+        .or_else(|| std::env::var_os("FLOAT_PLUGIN_HOST"))
+        .map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let is_macos = cfg!(target_os = "macos");
+
+    discover_host_binary_in(env_override, current_exe, &cwd, is_macos)
+}
+
+#[cfg(test)]
+mod discover_host_binary_tests {
+    use super::*;
+
+    #[test]
+    fn debug_helper_is_not_replaced_by_a_stale_release_bundle() {
+        let temp = TestTempDir::new("matching_profile");
+        let debug = temp.path().join("target/debug");
+        std::fs::create_dir_all(&debug).unwrap();
+        let raw = debug.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw, b"current debug helper").unwrap();
+        let stale = temp
+            .path()
+            .join("target/release/FloatPluginHost.app/Contents/MacOS");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("float-plugin-host"), b"stale release helper").unwrap();
+        assert_eq!(
+            discover_host_binary_in(None, Some(debug.join("float-desktop")), temp.path(), true),
+            Some(raw)
+        );
+    }
+
+    struct TestTempDir(PathBuf);
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn development_uses_matching_profile_raw_binary() {
+        let temp_dir = TestTempDir::new("test_mac_bundle_prio");
+        let root = temp_dir.path();
+
+        // Create raw binary
+        let raw_dir = root.join("target").join("release");
+        std::fs::create_dir_all(&raw_dir).expect("create raw dir");
+        let raw_file = raw_dir.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw_file, b"raw").expect("write raw binary");
+
+        // Create bundle
+        let bundle_dir = root
+            .join("target")
+            .join("release")
+            .join("FloatPluginHost.app");
+        let bundle_macos = bundle_dir.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&bundle_macos).expect("create bundle macos dir");
+        let bundle_file = bundle_macos.join("float-plugin-host");
+        std::fs::write(&bundle_file, b"bundle").expect("write bundle binary");
+
+        let fake_exe = raw_dir.join("deps").join("float_plugin_sandbox_test");
+
+        // When is_macos = true, bundle must be prioritized
+        assert!(bundle_file.is_file());
+        let discovered_mac = discover_host_binary_in(None, Some(fake_exe.clone()), root, true);
+        assert_eq!(
+            discovered_mac,
+            Some(raw_file.clone()),
+            "development must use the matching profile raw helper"
+        );
+
+        // When is_macos = false, raw binary must be found (cross-platform compatibility)
+        let discovered_other = discover_host_binary_in(None, Some(fake_exe), root, false);
+        assert_eq!(
+            discovered_other,
+            Some(raw_file),
+            "non-macOS must discover raw binary"
+        );
+    }
+
+    #[test]
+    fn macos_discovers_tauri_bundle_resource_location() {
+        let temp_dir = TestTempDir::new("test_mac_tauri_res");
+        let root = temp_dir.path();
+
+        // Simulate Float DAW.app structure
+        let app_contents = root.join("Float DAW.app").join("Contents");
+        let app_macos = app_contents.join("MacOS");
+        let app_resources = app_contents.join("Resources");
+        std::fs::create_dir_all(&app_macos).expect("create app macos dir");
+        std::fs::create_dir_all(&app_resources).expect("create app resources dir");
+
+        let current_exe = app_macos.join("Float DAW");
+        std::fs::write(&current_exe, b"main app").expect("write main app");
+
+        let helper_bundle = app_resources.join("FloatPluginHost.app");
+        let helper_macos = helper_bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&helper_macos).expect("create helper macos dir");
+        let helper_bin = helper_macos.join("float-plugin-host");
+        std::fs::write(&helper_bin, b"helper").expect("write helper binary");
+
+        let discovered = discover_host_binary_in(None, Some(current_exe), root, true);
+        assert_eq!(
+            discovered,
+            Some(helper_bin),
+            "must discover FloatPluginHost.app located in app Contents/Resources"
+        );
+    }
+
+    #[test]
+    fn explicit_env_override_takes_precedence() {
+        let temp_dir = TestTempDir::new("test_env_override");
+        let root = temp_dir.path();
+
+        let override_file = root.join("custom-host");
+        std::fs::write(&override_file, b"custom").expect("write custom host");
+
+        // Even with bundle present
+        let bundle_dir = root
+            .join("target")
+            .join("debug")
+            .join("FloatPluginHost.app");
+        let bundle_macos = bundle_dir.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&bundle_macos).expect("create bundle macos dir");
+        let bundle_file = bundle_macos.join("float-plugin-host");
+        std::fs::write(&bundle_file, b"bundle").expect("write bundle binary");
+
+        let discovered = discover_host_binary_in(
+            Some(override_file.clone()),
+            Some(root.join("target").join("debug").join("test_exe")),
+            root,
+            true,
+        );
+        assert_eq!(
+            discovered,
+            Some(override_file),
+            "explicit env override must take precedence"
+        );
+
+        // Env override specifying bundle directory
+        let discovered_bundle_dir = discover_host_binary_in(
+            Some(bundle_dir),
+            Some(root.join("target").join("debug").join("test_exe")),
+            root,
+            true,
+        );
+        assert_eq!(
+            discovered_bundle_dir,
+            Some(bundle_file),
+            "explicit env override pointing to .app must resolve Contents/MacOS/float-plugin-host"
+        );
+    }
+
+    #[test]
+    fn fallback_to_raw_binary_when_bundle_missing() {
+        let temp_dir = TestTempDir::new("test_fallback_raw");
+        let root = temp_dir.path();
+
+        let raw_dir = root.join("target").join("debug");
+        std::fs::create_dir_all(&raw_dir).expect("create raw dir");
+        let raw_file = raw_dir.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw_file, b"raw").expect("write raw binary");
+
+        let fake_exe = raw_dir.join("deps").join("float_plugin_sandbox_test");
+
+        let discovered = discover_host_binary_in(None, Some(fake_exe), root, true);
+        assert_eq!(
+            discovered,
+            Some(raw_file),
+            "must fall back to raw binary when bundle is not present even on macOS"
+        );
+    }
+
+    #[test]
+    fn installed_helper_under_release_directory_is_found() {
+        let temp = TestTempDir::new("installed_release_path");
+        let bin = temp.path().join("release/Float/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let raw = bin.join(format!("float-plugin-host{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&raw, b"installed helper").unwrap();
+        assert_eq!(
+            discover_host_binary_in(None, Some(bin.join("float-desktop")), temp.path(), false),
+            Some(raw)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5933,5 +6666,376 @@ mod au_stdout_isolation_tests {
             !stdout.contains(NOISE),
             "plugin noise leaked into stdout: {stdout}"
         );
+    }
+}
+
+#[cfg(test)]
+mod input_event_recovery_tests {
+    use super::*;
+
+    fn note(on: bool, channel: u8, key: u8, offset: u32) -> SandboxNoteEvent {
+        SandboxNoteEvent {
+            channel,
+            sample_offset: offset,
+            key,
+            velocity: if on { 100 } else { 0 },
+            note_on: on,
+        }
+    }
+
+    fn cc(channel: u8, controller: u8, value: u8, offset: u32) -> SandboxMidiEvent {
+        SandboxMidiEvent {
+            sample_offset: offset,
+            data: [0xb0 | channel, controller, value],
+        }
+    }
+
+    fn publish(chain: &SandboxGainChain) {
+        assert!(chain.begin_block(chain.block_frames()));
+        let _ = chain.process_block_rt(chain.block_frames());
+    }
+
+    fn latest(chain: &SandboxGainChain) -> u64 {
+        chain.transport.input_sequence().load(Ordering::Acquire)
+    }
+
+    fn held_count(collector: &InputEventCollector) -> u32 {
+        collector.held.iter().map(|keys| keys.count_ones()).sum()
+    }
+
+    #[test]
+    fn skipped_note_off_is_replayed_in_order_before_the_latest_block() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        assert!(chain.push_note_event(note(true, 0, 60, 3)));
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        assert_eq!(collector.midi_events(), &[note_event(0x90, 60, 100, 3)]);
+        assert_eq!(held_count(&collector), 1);
+
+        // The child misses blocks 2 and 3 and next sees block 4.
+        assert!(chain.push_note_event(note(false, 0, 60, 5)));
+        publish(&chain);
+        assert!(chain.push_midi_event(cc(0, 1, 42, 9)));
+        publish(&chain);
+        assert!(chain.push_note_event(note(true, 0, 62, 11)));
+        publish(&chain);
+        assert_eq!(latest(&chain), 4);
+
+        let stats = collector.collect(&chain.transport, 1, 4);
+        assert_eq!(
+            collector.midi_events(),
+            &[
+                note_event(0x80, 60, 0, 0),
+                note_event(0xb0, 1, 42, 0),
+                note_event(0x90, 62, 100, 11),
+            ]
+        );
+        assert_eq!(
+            stats,
+            InputCollectStats {
+                recovered_blocks: 2,
+                lost_blocks: 0,
+                dropped_events: 0
+            }
+        );
+        assert_eq!(collector.held[0], 1 << 62);
+    }
+
+    fn note_event(status: u8, data1: u8, data2: u8, offset: u32) -> SandboxMidiEvent {
+        SandboxMidiEvent {
+            sample_offset: offset,
+            data: [status, data1, data2],
+        }
+    }
+
+    #[test]
+    fn catch_up_window_recovers_six_blocks_and_releases_on_the_seventh() {
+        for (skipped_blocks, recoverable) in [(6_u64, true), (7, false)] {
+            let chain = SandboxGainChain::local_fallback(0);
+            let mut collector = InputEventCollector::new();
+            assert!(chain.push_note_event(note(true, 0, 60, 0)));
+            assert!(chain.push_note_event(note(true, 0, 64, 0)));
+            publish(&chain);
+            collector.collect(&chain.transport, 0, 1);
+            assert_eq!(held_count(&collector), 2);
+
+            // Block 2 releases key 60 only; key 64 stays held in the source.
+            assert!(chain.push_note_event(note(false, 0, 60, 0)));
+            publish(&chain);
+            for _ in 1..skipped_blocks {
+                publish(&chain);
+            }
+            publish(&chain);
+            let latest = latest(&chain);
+            assert_eq!(latest, 2 + skipped_blocks);
+
+            let stats = collector.collect(&chain.transport, 1, latest);
+            if recoverable {
+                assert_eq!(stats.lost_blocks, 0);
+                assert_eq!(stats.recovered_blocks, skipped_blocks);
+                assert_eq!(collector.midi_events(), &[note_event(0x80, 60, 0, 0)]);
+                assert_eq!(
+                    collector.held[0],
+                    1 << 64,
+                    "key 64 is still legitimately held"
+                );
+            } else {
+                assert_eq!(stats.lost_blocks, 1);
+                assert_eq!(stats.recovered_blocks, skipped_blocks - 1);
+                // The lost block may have released anything: every delivered
+                // note is released explicitly, lowest key first.
+                assert_eq!(
+                    collector.midi_events(),
+                    &[note_event(0x80, 60, 0, 0), note_event(0x80, 64, 0, 0)]
+                );
+                assert_eq!(held_count(&collector), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_slot_is_never_read_as_its_previous_generation() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        // Blocks 2..=10; block 9 reuses block 1's slot and carries key 61.
+        for sequence in 2..=10_u64 {
+            if sequence == 9 {
+                assert!(chain.push_note_event(note(true, 0, 61, 0)));
+            }
+            publish(&chain);
+        }
+        let mut notes = [note_event(0, 0, 0, 0); MAX_BLOCK_PARAM_EVENTS];
+        let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+        assert_eq!(
+            chain
+                .transport
+                .read_input_events(1, &mut notes, &mut params),
+            None
+        );
+        assert_eq!(
+            chain
+                .transport
+                .read_input_events(2, &mut notes, &mut params),
+            None
+        );
+        assert_eq!(
+            chain
+                .transport
+                .read_input_events(3, &mut notes, &mut params),
+            None
+        );
+        assert_eq!(
+            chain
+                .transport
+                .read_input_events(9, &mut notes, &mut params),
+            Some((1, 0))
+        );
+
+        let stats = collector.collect(&chain.transport, 1, 10);
+        assert_eq!(stats.lost_blocks, 2);
+        let note_ons = collector
+            .midi_events()
+            .iter()
+            .filter(|event| event.data == [0x90, 61, 100])
+            .count();
+        assert_eq!(note_ons, 1, "block 9's note must be delivered exactly once");
+    }
+
+    #[test]
+    fn skipped_parameter_changes_collapse_to_the_last_value() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        let param = |parameter_id, value, sample_offset| SandboxParameterEvent {
+            sample_offset,
+            parameter_id,
+            value,
+        };
+        assert!(chain.push_parameter_event(param(5, 0.1, 1)));
+        assert!(chain.push_parameter_event(param(5, 0.2, 2)));
+        assert!(chain.push_parameter_event(param(6, 0.3, 3)));
+        publish(&chain);
+        assert!(chain.push_parameter_event(param(5, 0.4, 4)));
+        publish(&chain);
+        assert!(chain.push_parameter_event(param(5, 0.9, 7)));
+        publish(&chain);
+
+        collector.collect(&chain.transport, 1, 4);
+        let event = |parameter_id, sample_offset, value| InputParamEvent {
+            parameter_id,
+            sample_offset,
+            value,
+        };
+        assert_eq!(
+            collector.parameter_events(),
+            &[event(5, 0, 0.4), event(6, 0, 0.3), event(5, 7, 0.9)]
+        );
+    }
+
+    #[test]
+    fn a_full_block_keeps_skipped_releases_and_drops_note_ons_instead() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        for key in 0..10 {
+            assert!(chain.push_note_event(note(true, 0, key, 0)));
+        }
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        for key in 0..10 {
+            assert!(chain.push_note_event(note(false, 0, key, 0)));
+        }
+        publish(&chain);
+        for index in 0..MAX_BLOCK_PARAM_EVENTS {
+            let channel = 1 + (index / 128) as u8;
+            assert!(chain.push_note_event(note(true, channel, (index % 128) as u8, 1)));
+        }
+        publish(&chain);
+
+        let stats = collector.collect(&chain.transport, 1, 3);
+        let events = collector.midi_events();
+        assert_eq!(events.len(), MAX_BLOCK_PARAM_EVENTS);
+        for (key, event) in events[..10].iter().enumerate() {
+            assert_eq!(*event, note_event(0x80, key as u8, 0, 0));
+        }
+        assert_eq!(stats.dropped_events, 10);
+        assert_eq!(collector.held[0], 0);
+        assert_eq!(held_count(&collector), (MAX_BLOCK_PARAM_EVENTS - 10) as u32);
+    }
+
+    #[test]
+    fn releases_that_do_not_fit_are_owed_to_the_next_block() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        // 384 voices across three channels.
+        for channel in 0..2 {
+            for key in 0..128 {
+                assert!(chain.push_note_event(note(true, channel, key, 0)));
+            }
+        }
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        for key in 0..128 {
+            assert!(chain.push_note_event(note(true, 2, key, 0)));
+        }
+        publish(&chain);
+        collector.collect(&chain.transport, 1, 2);
+        assert_eq!(held_count(&collector), 384);
+
+        // All Notes Off on every channel: a VST3 plug-in may ignore the CC,
+        // so each voice needs an explicit note-off.
+        for channel in 0..3 {
+            assert!(chain.push_midi_event(cc(channel, 123, 0, 4)));
+        }
+        publish(&chain);
+        let stats = collector.collect(&chain.transport, 2, 3);
+        assert_eq!(collector.midi_events().len(), MAX_BLOCK_PARAM_EVENTS);
+        let released_now = collector
+            .midi_events()
+            .iter()
+            .filter(|event| event.data[0] & 0xf0 == 0x80)
+            .count();
+        // CC 123 on channels 0 and 1 fit, each followed by its channel's
+        // note-offs; the block is full before channel 2's CC, which is dropped
+        // while its 128 note-offs stay owed.
+        assert_eq!(released_now, MAX_BLOCK_PARAM_EVENTS - 2);
+        assert_eq!(stats.dropped_events, 1);
+        let owed = 384 - released_now;
+        assert_eq!(held_count(&collector), owed as u32);
+
+        // Owed releases go out first, so re-striking an owed key is ordered
+        // after its release instead of being cut by it a block later.
+        assert!(chain.push_note_event(note(true, 2, 127, 2)));
+        assert!(chain.push_note_event(note(true, 0, 0, 2)));
+        publish(&chain);
+        let stats = collector.collect(&chain.transport, 3, 4);
+        let events = collector.midi_events();
+        assert_eq!(events.len(), owed + 2);
+        assert!(
+            events[..owed]
+                .iter()
+                .all(|event| event.data[0] & 0xf0 == 0x80)
+        );
+        assert!(events[..owed].contains(&note_event(0x82, 127, 0, 0)));
+        assert_eq!(events[owed], note_event(0x92, 127, 100, 2));
+        assert_eq!(events[owed + 1], note_event(0x90, 0, 100, 2));
+        assert_eq!(stats.dropped_events, 0);
+        assert_eq!(collector.held, {
+            let mut held = [0; 16];
+            held[0] = 1;
+            held[2] = 1 << 127;
+            held
+        });
+    }
+
+    #[test]
+    fn unrecoverable_skip_releases_a_held_sustain_pedal() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let mut collector = InputEventCollector::new();
+        assert!(chain.push_midi_event(cc(3, 64, 127, 0)));
+        publish(&chain);
+        collector.collect(&chain.transport, 0, 1);
+        for _ in 0..12 {
+            publish(&chain);
+        }
+        let stats = collector.collect(&chain.transport, 1, 13);
+        assert!(stats.lost_blocks > 0);
+        assert_eq!(collector.midi_events(), &[note_event(0xb3, 64, 0, 0)]);
+    }
+
+    #[test]
+    fn input_slots_never_yield_a_mixed_generation_during_concurrent_reuse() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for sequence in 1..=20_000_u64 {
+                    // Every event of block `s` encodes `s`.
+                    for index in 0..3 {
+                        assert!(chain.push_midi_event(SandboxMidiEvent {
+                            sample_offset: sequence as u32,
+                            data: [0x90, (sequence % 128) as u8, index + 1],
+                        }));
+                        assert!(chain.push_parameter_event(SandboxParameterEvent {
+                            sample_offset: 0,
+                            parameter_id: 7,
+                            value: sequence as f64,
+                        }));
+                    }
+                    let _ = chain.process_block_rt(16);
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut notes = [note_event(0, 0, 0, 0); MAX_BLOCK_PARAM_EVENTS];
+            let mut params = [InputParamEvent::default(); MAX_BLOCK_PARAM_EVENTS];
+            let mut validated = 0_u64;
+            while !done.load(Ordering::Acquire) {
+                let latest = latest(&chain);
+                for sequence in latest.saturating_sub(9)..=latest {
+                    let Some((note_count, param_count)) =
+                        chain
+                            .transport
+                            .read_input_events(sequence, &mut notes, &mut params)
+                    else {
+                        continue;
+                    };
+                    assert_eq!((note_count, param_count), (3, 3), "sequence {sequence}");
+                    for (index, event) in notes[..3].iter().enumerate() {
+                        assert_eq!(event.sample_offset, sequence as u32);
+                        assert_eq!(event.data, [0x90, (sequence % 128) as u8, index as u8 + 1]);
+                    }
+                    assert!(
+                        params[..3]
+                            .iter()
+                            .all(|param| param.value == sequence as f64)
+                    );
+                    validated += 1;
+                }
+            }
+            assert!(validated > 0);
+        });
     }
 }

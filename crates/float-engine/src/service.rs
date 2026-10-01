@@ -1566,6 +1566,7 @@ impl EngineService {
         metrics.callback_median_ns = timing.median_ns;
         metrics.callback_p99_ns = timing.p99_ns;
         metrics.callback_worst_ns = timing.max_ns;
+        metrics.callback_timing_kind = timing.kind;
         metrics
     }
 
@@ -1800,6 +1801,7 @@ impl EngineService {
         metrics.callback_median_ns = timing.median_ns;
         metrics.callback_p99_ns = timing.p99_ns;
         metrics.callback_worst_ns = timing.max_ns;
+        metrics.callback_timing_kind = timing.kind;
         Ok(metrics)
     }
 }
@@ -2092,7 +2094,8 @@ enum ServiceRequest {
 /// has been dropped, preserving the v3.2 §2 retire sequence.
 pub struct EngineServiceThread {
     requests: mpsc::Sender<ServiceRequest>,
-    join: Option<JoinHandle<()>>,
+    join: std::sync::Mutex<Option<JoinHandle<()>>>,
+    shutdown_failed: AtomicBool,
     transport: TransportControl,
     output_tap: crate::OutputTap,
 }
@@ -2115,7 +2118,8 @@ impl EngineServiceThread {
         Ok((
             Self {
                 requests,
-                join: Some(join),
+                join: std::sync::Mutex::new(Some(join)),
+                shutdown_failed: AtomicBool::new(false),
                 transport,
                 output_tap,
             },
@@ -2812,30 +2816,46 @@ impl EngineServiceThread {
     }
 
     /// Stops the Service thread after the backend stream/RT processor has been dropped.
-    pub fn shutdown(mut self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
-        let (response, result) = mpsc::sync_channel(1);
-        self.requests
-            .send(ServiceRequest::Shutdown { response })
-            .map_err(|_| EngineServiceThreadError::Disconnected)?;
-        let metrics = result
-            .recv()
-            .map_err(|_| EngineServiceThreadError::Disconnected)??;
-        if self
+    pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
+        self.shutdown_shared()
+    }
+
+    /// Stops the Service thread while other runtime handles still share this owner.
+    /// The caller must first stop and drop the audio backend that owns the RT processor.
+    pub fn shutdown_shared(&self) -> Result<RuntimeMetrics, EngineServiceThreadError> {
+        let mut join_slot = self
             .join
-            .take()
-            .expect("Service thread join handle must exist")
-            .join()
-            .is_err()
-        {
-            return Err(EngineServiceThreadError::Panicked);
+            .lock()
+            .map_err(|_| EngineServiceThreadError::Panicked)?;
+        let Some(join) = join_slot.take() else {
+            return if self.shutdown_failed.load(Ordering::Acquire) {
+                Err(EngineServiceThreadError::Disconnected)
+            } else {
+                Ok(RuntimeMetrics::default())
+            };
+        };
+        let shutdown_result = (|| {
+            let (response, result) = mpsc::sync_channel(1);
+            let sent = self
+                .requests
+                .send(ServiceRequest::Shutdown { response })
+                .is_ok();
+            let metrics = if sent { result.recv().ok() } else { None };
+            if join.join().is_err() {
+                return Err(EngineServiceThreadError::Panicked);
+            }
+            Ok(metrics.ok_or(EngineServiceThreadError::Disconnected)??)
+        })();
+        if shutdown_result.is_err() {
+            self.shutdown_failed.store(true, Ordering::Release);
         }
-        Ok(metrics)
+        shutdown_result
     }
 }
 
 impl Drop for EngineServiceThread {
     fn drop(&mut self) {
-        let Some(join) = self.join.take() else {
+        let Some(join) = self.join.get_mut().ok().and_then(Option::take) else {
             return;
         };
         let (response, result) = mpsc::sync_channel(1);
