@@ -196,4 +196,8 @@ jobs:
             ${{ runner.temp }}/float-agent-accept/capture.wav
             ${{ runner.temp }}/float-agent-accept/analyze.json
             ${{ runner.temp }}/float-ui-layout/*.png
+            apps/desktop/test-results/
+            apps/desktop/playwright-report/
+            artifacts/theme-controls/*.png
+            artifacts/ux-session/*.png
           retention-days: 7

@@ -220,3 +220,10 @@ GitHubの最終結果はPRの最新checksを参照する。
 
 Linux専用分岐で指摘された未使用のAppKit policy no-opと不要なreturnも
 修正。macOSのみのpolicy維持処理と非macOSのNone応答は維持している。
+
+### PR CIで追加確認したUI問題
+
+- 既存のブラウザーfixtureに`get_plugin_bus_layouts`の配列応答を追加し、英語タブのアクセシブル名にlocatorを一致させた。長い複合テストは操作別に分割し、assertionと30秒deadlineを維持した。
+- StrictModeの実React UIで、AI providerを1回変更すると`set_app_settings`が2回呼ばれることを回帰テストで再現。state updater内の保存副作用を除き、イベントハンドラーから1回だけ保存する。修正後は1回の呼び出しを確認。
+- Linux/SwiftShaderのCIでは書き出しと狭幅設定の操作・描画待機で時間切れが残った。Opus読み取りレビューの負荷仮説を検証するため、WebGLタイムライン全体にかかるモーダル背景のblurと、設定footerの二重blurを除去。scrimは維持し、footerは不透明なsurfaceへ変更した。ローカルChromium26件、build、Vitest435件は成功。Linuxの最終結果はPRの最新checksを正とし、Mac成功だけをCI成功扱いしない。
+- 次回の失敗を追跡できるよう、CIの既存artifact保存へPlaywrightのtrace/video/screenshot/reportを追加した。

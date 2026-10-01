@@ -16,6 +16,25 @@ async function open(page: import('@playwright/test').Page) {
   await expect(page.locator('.track-header-title')).toContainText('Keys');
 }
 
+test('one AI provider edit persists settings once under StrictMode', async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let saves = 0;
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === 'test_settings_save_count') return saves;
+      if (command === 'set_app_settings') saves += 1;
+      return original(command, args);
+    };
+  });
+  await page.goto('/');
+  await page.locator('.settings-button').click();
+  await page.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await page.locator('#settings-ai-provider').selectOption('ollama');
+  await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
+  expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_settings_save_count'))).toBe(1);
+});
+
 for (const tab of ['General', 'Audio', 'AI Assistant']) {
   test(`settings ${tab} tab and provider form use readable light surfaces`, async ({ page }) => {
     await open(page);

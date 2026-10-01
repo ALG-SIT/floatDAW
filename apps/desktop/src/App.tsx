@@ -4973,11 +4973,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             if (appSettings) void persistSettings(appSettings, true);
           }}
           onChangeAi={(ai) => {
-            setAppSettings((prev) => {
-              const updated = prev ? { ...prev, ai } : prev;
-              if (updated) void persistSettings(updated, false);
-              return updated;
-            });
+            if (appSettings) void persistSettings({ ...appSettings, ai }, false);
           }}
           onClose={() => setShowSettings(false)}
           onInsertPlugin={handleInsertPluginFromCatalog}
