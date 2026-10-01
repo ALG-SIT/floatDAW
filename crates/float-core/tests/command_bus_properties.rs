@@ -287,6 +287,7 @@ fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
         len: BeatTick::new(len).unwrap(),
         key,
         velocity,
+        channel: 0,
     }
 }
 
@@ -817,6 +818,7 @@ fn midi_event_commands_validate_commit_diff_and_undo() {
         MidiEvent {
             at: BeatTick::new(100).unwrap(),
             kind: MidiEventKind::PitchBend { value: 10_000 },
+            channel: 0,
         },
         MidiEvent {
             at: BeatTick::new(200).unwrap(),
@@ -824,10 +826,12 @@ fn midi_event_commands_validate_commit_diff_and_undo() {
                 controller: 1,
                 value: 64,
             },
+            channel: 0,
         },
         MidiEvent {
             at: BeatTick::new(300).unwrap(),
             kind: MidiEventKind::ChannelPressure { value: 80 },
+            channel: 0,
         },
     ];
     let result = bus
@@ -889,6 +893,7 @@ fn midi_event_commands_validate_commit_diff_and_undo() {
         events: vec![MidiEvent {
             at: BeatTick::ZERO,
             kind: MidiEventKind::PitchBend { value: 20_000 },
+            channel: 0,
         }],
     };
     assert!(invalid.validate(bus.project()).is_err());
@@ -901,6 +906,70 @@ fn midi_clip_roundtrips_through_json() {
     let json = serde_json::to_string(&clip).unwrap();
     let decoded: Clip = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, clip);
+}
+
+#[test]
+fn midi_note_and_event_channel_and_program_change_support() {
+    let note = Note::with_channel(
+        BeatTick::new(100).unwrap(),
+        BeatTick::new(200).unwrap(),
+        60,
+        100,
+        9,
+    );
+    let event = MidiEvent::with_channel(
+        BeatTick::new(100).unwrap(),
+        MidiEventKind::ProgramChange { program: 42 },
+        9,
+    );
+    assert_eq!(note.channel, 9);
+    assert_eq!(event.channel, 9);
+    assert_eq!(event.kind.value(), 42);
+    assert!(note.validate().is_ok());
+    assert!(event.validate().is_ok());
+
+    // Validation rejects out-of-range channel or program
+    let invalid_note = Note::with_channel(
+        BeatTick::new(100).unwrap(),
+        BeatTick::new(200).unwrap(),
+        60,
+        100,
+        16,
+    );
+    assert!(invalid_note.validate().is_err());
+
+    let invalid_event_ch = MidiEvent::with_channel(
+        BeatTick::new(100).unwrap(),
+        MidiEventKind::ProgramChange { program: 42 },
+        16,
+    );
+    assert!(invalid_event_ch.validate().is_err());
+
+    let invalid_program = MidiEvent::with_channel(
+        BeatTick::new(100).unwrap(),
+        MidiEventKind::ProgramChange { program: 128 },
+        0,
+    );
+    assert!(invalid_program.validate().is_err());
+
+    // Legacy JSON without channel field deserializes with channel = 0
+    let legacy_note_json = r#"{"start":100,"len":200,"key":60,"velocity":100}"#;
+    let decoded_note: Note = serde_json::from_str(legacy_note_json).unwrap();
+    assert_eq!(decoded_note.channel, 0);
+
+    let legacy_event_json = r#"{"at":100,"kind":{"kind":"pitch_bend","value":8192}}"#;
+    let decoded_event: MidiEvent = serde_json::from_str(legacy_event_json).unwrap();
+    assert_eq!(decoded_event.channel, 0);
+
+    // Program change serde
+    let pc_event = MidiEvent::with_channel(
+        BeatTick::new(50).unwrap(),
+        MidiEventKind::ProgramChange { program: 7 },
+        2,
+    );
+    let json = serde_json::to_string(&pc_event).unwrap();
+    let decoded_pc: MidiEvent = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded_pc, pc_event);
 }
 
 #[test]

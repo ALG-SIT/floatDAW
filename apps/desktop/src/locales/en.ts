@@ -446,6 +446,8 @@ export const en = {
   "piano.pitchBend": "Pitch Bend",
   "piano.controlChange": "Control Change",
   "piano.channelPressure": "Channel Pressure",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC Number",
   "piano.laneLabelPitchBend": "PitchBend (0..16383)",
   "piano.laneLabelCc": "CC {n} (0..127)",
@@ -996,6 +998,7 @@ export const en = {
   "hub.loadingProject": "Opening project…",
   "hub.creatingProject": "Creating new project…",
   "hub.loadingEngine": "Preparing audio engine…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Startup Error",
   "hub.retry": "Retry",
   "hub.backToHub": "Back to Hub",
@@ -1051,7 +1054,10 @@ export const en = {
   "pluginEditor.errorRollback": "Failed to update parameter. Reverted to previous value.",
   "pluginEditor.loading": "Loading plugin editor…",
   "pluginEditor.noParameters": "No editable parameters available for this plugin.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
   "pluginEditor.dismissError": "Dismiss error",
+  "pluginEditor.openFailed": "Failed to open plugin editor: {message}",
+  "pluginEditor.fallbackNotice": "Native editor is unavailable. Showing generic parameter editor.",
 
   // Plugins Settings Tab
   "settings.tabPlugins": "Plugins",

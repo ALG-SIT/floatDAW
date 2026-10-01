@@ -429,6 +429,8 @@ export const zhHans: Record<MessageKey, string> = {
   "piano.pitchBend": "弯音",
   "piano.controlChange": "控制变化",
   "piano.channelPressure": "通道触后",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC 编号",
 
   "clip.title": "片段",
@@ -763,6 +765,7 @@ export const zhHans: Record<MessageKey, string> = {
   "hub.loadingProject": "正在打开项目…",
   "hub.creatingProject": "正在创建新项目…",
   "hub.loadingEngine": "正在准备音频引擎…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "启动错误",
   "hub.retry": "重试",
   "hub.backToHub": "返回主页",
@@ -812,6 +815,9 @@ export const zhHans: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "更新参数失败，已恢复为之前的值。",
   "pluginEditor.loading": "正在载入插件编辑器…",
   "pluginEditor.noParameters": "此插件没有可编辑的参数。",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "打开插件编辑器失败: {message}",
+  "pluginEditor.fallbackNotice": "原生编辑器不可用，正在显示通用参数编辑器。",
 
   "settings.tabPlugins": "插件",
   "plugins.searchPlaceholder": "搜索插件…",

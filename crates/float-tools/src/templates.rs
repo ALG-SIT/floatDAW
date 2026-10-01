@@ -382,6 +382,7 @@ fn build_factory(id: &str, project_dir: &Path) -> Result<Project, Box<dyn std::e
                         [36, 48, 60][index.min(2)]
                     }) + [0, 3, 7, 10][step as usize % 4],
                     velocity: 78,
+                    channel: 0,
                 })
                 .collect();
             let length = BeatTick::new(32 * TICKS_PER_QUARTER)?;
@@ -778,6 +779,7 @@ fn add_demo_song(
         len: BeatTick::new(len_sixteenths * TICKS_PER_QUARTER / 4).expect("bounded note"),
         key,
         velocity,
+        channel: 0,
     };
 
     let (drums, _) = add_track(

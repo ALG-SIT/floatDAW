@@ -131,12 +131,12 @@ export function clipRelativePlayheadTick(
   return Math.max(0, projectTick - startTick);
 }
 
-export function midiValueToY(value: number, laneType: "pitch_bend" | "control_change" | "channel_pressure", height: number): number {
+export function midiValueToY(value: number, laneType: "pitch_bend" | "control_change" | "channel_pressure" | "program_change", height: number): number {
   const maxVal = laneType === "pitch_bend" ? 16383 : 127;
   return height - (value / maxVal) * height;
 }
 
-export function yToMidiValue(y: number, laneType: "pitch_bend" | "control_change" | "channel_pressure", height: number): number {
+export function yToMidiValue(y: number, laneType: "pitch_bend" | "control_change" | "channel_pressure" | "program_change", height: number): number {
   const maxVal = laneType === "pitch_bend" ? 16383 : 127;
   const val = Math.round((1 - y / height) * maxVal);
   return Math.max(0, Math.min(maxVal, val));
@@ -148,7 +148,8 @@ export function isNoteSelected(note: MidiNote, selectedNotes: MidiNote[]): boole
       sn.start === note.start &&
       sn.len === note.len &&
       sn.key === note.key &&
-      sn.velocity === note.velocity
+      sn.velocity === note.velocity &&
+      (sn.channel ?? 0) === (note.channel ?? 0)
   );
 }
 
@@ -260,7 +261,8 @@ export function PianoRoll({
   const [velocityDragVal, setVelocityDragVal] = useState<number | null>(null);
 
   // CC/PB Lane states
-  const [laneType, setLaneType] = useState<"pitch_bend" | "control_change" | "channel_pressure">("pitch_bend");
+  const [laneType, setLaneType] = useState<"pitch_bend" | "control_change" | "channel_pressure" | "program_change">("pitch_bend");
+  const [midiChannel, setMidiChannel] = useState(0);
   const [ccNumber, setCcNumber] = useState<number>(1);
   const [selectedEventIndices, setSelectedEventIndices] = useState<number[]>([]);
   const [draggedEvents, setDraggedEvents] = useState<{ [index: number]: { at: number; value: number } } | null>(null);
@@ -329,6 +331,7 @@ export function PianoRoll({
     return allEvents
       .map((ev, index) => ({ ev, index }))
       .filter(({ ev }) => {
+        if ((ev.channel ?? 0) !== midiChannel) return false;
         if (laneType === "pitch_bend") {
           return ev.kind.kind === "pitch_bend";
         } else if (laneType === "control_change") {
@@ -336,13 +339,12 @@ export function PianoRoll({
         } else if (laneType === "channel_pressure") {
           return ev.kind.kind === "channel_pressure";
         }
-        return false;
+        return laneType === "program_change" && ev.kind.kind === "program_change";
       });
-  }, [midiContent?.events, laneType, ccNumber]);
+  }, [midiContent?.events, laneType, ccNumber, midiChannel]);
 
-  const getEventValue = useCallback((kind: any): number => {
-    if (kind.kind === "pitch_bend") return kind.value;
-    return kind.value;
+  const getEventValue = useCallback((kind: MidiEventKind): number => {
+    return kind.kind === "program_change" ? kind.program : kind.value;
   }, []);
 
   const ccLaneHeight = 52;
@@ -594,6 +596,7 @@ export function PianoRoll({
       (tick) => snapLocalTick(tick, useSnap),
     );
     if (!newNote) return;
+    newNote.channel = midiChannel;
 
     onApplyBatch({
       label: t("cmd.addMidiNote"),
@@ -1045,11 +1048,13 @@ export function PianoRoll({
         kind = { kind: "pitch_bend", value };
       } else if (laneType === "control_change") {
         kind = { kind: "control_change", controller: ccNumber, value };
+      } else if (laneType === "program_change") {
+        kind = { kind: "program_change", program: value };
       } else {
         kind = { kind: "channel_pressure", value };
       }
 
-      const newEvent: MidiEvent = { at, kind };
+      const newEvent: MidiEvent = { at, kind, channel: midiChannel };
 
       onApplyBatch({
         label: t("cmd.addMidiEvent"),
@@ -1577,7 +1582,10 @@ export function PianoRoll({
           <select
             value={laneType}
             onChange={(e) => {
-              setLaneType(e.target.value as any);
+              const value = e.target.value;
+              if (value === "pitch_bend" || value === "control_change" || value === "channel_pressure" || value === "program_change") {
+                setLaneType(value);
+              }
               setSelectedEventIndices([]);
             }}
             style={{ width: "100%", fontSize: "10px", padding: "2px", backgroundColor: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)" }}
@@ -1586,8 +1594,13 @@ export function PianoRoll({
             <option value="pitch_bend">{t("piano.pitchBend")}</option>
             <option value="control_change">{t("piano.controlChange")}</option>
             <option value="channel_pressure">{t("piano.channelPressure")}</option>
+            <option value="program_change">{t("piano.programChange")}</option>
           </select>
 
+          <select aria-label={t("piano.midiChannel")} value={midiChannel}
+            onChange={(e) => { setMidiChannel(Number(e.target.value)); setSelectedEventIndices([]); }}>
+            {Array.from({ length: 16 }, (_, channel) => <option key={channel} value={channel}>{channel + 1}</option>)}
+          </select>
           {laneType === "control_change" && (
             <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
               <span style={{ fontSize: "9px", color: "var(--text-secondary)" }}>{t("piano.ccNumber")}</span>

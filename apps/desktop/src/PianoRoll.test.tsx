@@ -332,3 +332,18 @@ describe("PianoRoll Coordinates and Helpers", () => {
     });
   });
 });
+
+
+describe("MIDI channel identity and Program Change", () => {
+  it("keeps overlapping notes on different channels independently selectable", () => {
+    const first = { start: 0, len: 960000, key: 60, velocity: 100, channel: 0 };
+    expect(isNoteSelected({ ...first, channel: 1 }, [first])).toBe(false);
+    const { channel: _channel, ...legacy } = first;
+    expect(isNoteSelected(legacy, [first])).toBe(true);
+  });
+  it("maps program numbers over the complete 0 to 127 range", () => {
+    expect(yToMidiValue(0, "program_change", 100)).toBe(127);
+    expect(yToMidiValue(100, "program_change", 100)).toBe(0);
+    expect(midiValueToY(64, "program_change", 100)).toBeCloseTo(100 - 64 / 127 * 100);
+  });
+});

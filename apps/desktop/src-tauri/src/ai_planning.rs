@@ -1475,6 +1475,7 @@ fn compile_midi_track_plan(
             len: float_core::BeatTick::new(length).unwrap_or(float_core::BeatTick::ZERO),
             key: note.pitch,
             velocity: note.velocity,
+            channel: 0,
         });
     }
     let validation = validate_music_notes(
@@ -1868,6 +1869,7 @@ pub(crate) fn compile_ai_song_plan(
                 len: float_core::BeatTick::new(length).unwrap_or(float_core::BeatTick::ZERO),
                 key: note.pitch,
                 velocity: note.velocity,
+                channel: 0,
             });
         }
         let mut track_issues = Vec::new();
@@ -2037,6 +2039,7 @@ mod tests {
             len: float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap(),
             key: 61,
             velocity: 96,
+            channel: 0,
         };
         let notes = [note, note];
         let scale = [0, 2, 4, 5, 7, 9, 11];

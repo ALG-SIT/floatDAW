@@ -32,6 +32,7 @@ fn clip_id(val: u128) -> ClipId {
 
 fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
     Note {
+        channel: 0,
         start: BeatTick::new(start).unwrap(),
         len: BeatTick::new(len).unwrap(),
         key,

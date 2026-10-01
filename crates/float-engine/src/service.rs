@@ -1,11 +1,11 @@
 //! v3 §2 Engine Service: CommandBus commit, compile, publish, import, and save.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use float_core::{
     ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch,
@@ -17,9 +17,10 @@ use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
 
 use crate::{
-    AutomationWrite, BlockEvent, EventQueueError, GraphCompileError, GraphCompiler, PlaybackMedia,
-    PlaybackRuntime, PluginHealthSnapshot, RtEvent, RtEventSender, RtPluginParameter, RtProcessor,
-    RuntimeMetrics, RuntimeShutdownError, TransportControl, WorkerPoolConfig,
+    AutomationWrite, BlockEvent, CompiledGraph, EventQueueError, GraphCompileError, GraphCompiler,
+    PlaybackMedia, PlaybackRuntime, PluginHealthSnapshot, RtEvent, RtEventSender,
+    RtPluginParameter, RtProcessor, RuntimeMetrics, RuntimeShutdownError, TransportControl,
+    WorkerPoolConfig,
 };
 
 /// One stereo offline render produced by the normal graph compiler and processor.
@@ -76,6 +77,7 @@ pub struct ExportProgress {
 
 #[allow(clippy::too_many_arguments)]
 fn render_export_graph(
+    offline_graph: &Mutex<Option<OfflineGraphCache>>,
     compiler: &GraphCompiler,
     project: &Project,
     media: &PlaybackMedia,
@@ -90,54 +92,66 @@ fn render_export_graph(
     progress_callback: &dyn Fn(ExportProgress),
     cancelled: &AtomicBool,
 ) -> Result<Vec<String>, EngineServiceError> {
-    let graph = compiler.compile(project, media, generation)?;
-    let warnings = graph
-        .warnings()
-        .iter()
-        .map(|warning| format!("{}:{}", warning.code, warning.instance_id.as_uuid()))
-        .collect::<Vec<_>>();
-    let total_frames = end_sample.saturating_sub(start_sample);
-    let total_blocks = total_frames.div_ceil(128).max(1);
-    let progress_stride = total_blocks.div_ceil(200).max(1);
-    let mut writer = float_media::StreamingAudioExporter::create(
-        output_path,
-        2,
-        project.meta().sample_rate(),
-        config.target_hz,
-        config.bits_per_sample,
-    )?;
-    let mut block = [0.0_f32; 128 * 2];
-    graph.start_processing();
-    let render_result = (|| {
-        for block_index in 0..total_blocks {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(EngineServiceError::ExportCancelled);
+    with_offline_graph(
+        offline_graph,
+        compiler,
+        project,
+        media,
+        generation,
+        |graph| {
+            let warnings = graph
+                .warnings()
+                .iter()
+                .map(|warning| format!("{}:{}", warning.code, warning.instance_id.as_uuid()))
+                .collect::<Vec<_>>();
+            let total_frames = end_sample.saturating_sub(start_sample);
+            let total_blocks = total_frames.div_ceil(128).max(1);
+            let progress_stride = total_blocks.div_ceil(200).max(1);
+            let _frames_as_usize = usize::try_from(total_frames)
+                .map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+            let mut writer = float_media::StreamingAudioExporter::create(
+                output_path,
+                2,
+                project.meta().sample_rate(),
+                config.target_hz,
+                config.bits_per_sample,
+            )?;
+            let mut block = [0.0_f32; 128 * 2];
+            graph.reset_for_offline_render()?;
+            graph.start_processing();
+            let render_result = (|| {
+                for block_index in 0..total_blocks {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(EngineServiceError::ExportCancelled);
+                    }
+                    let block_start = start_sample.saturating_add(block_index * 128);
+                    let block_frames = (total_frames - block_index * 128).min(128) as usize;
+                    graph.render_offline_block(block_start, &mut block[..block_frames * 2]);
+                    let rendered = &block[..block_frames * 2];
+                    writer.write_interleaved(rendered)?;
+                    if block_index % progress_stride == 0 || block_index + 1 == total_blocks {
+                        progress_callback(ExportProgress {
+                            progress: progress_base
+                                + progress_span * ((block_index + 1) as f32 / total_blocks as f32),
+                            current_track: current_track.map(str::to_owned),
+                            error: None,
+                            done: false,
+                            warnings: warnings.clone(),
+                            degraded: !warnings.is_empty(),
+                        });
+                    }
+                }
+                writer.finalize()?;
+                Ok(())
+            })();
+            graph.stop_processing();
+            if let Err(error) = render_result {
+                let _ = std::fs::remove_file(output_path);
+                return Err(error);
             }
-            let block_start = start_sample.saturating_add(block_index * 128);
-            let block_frames = (total_frames - block_index * 128).min(128) as usize;
-            graph.render_offline_block(block_start, &mut block[..block_frames * 2]);
-            writer.write_interleaved(&block[..block_frames * 2])?;
-            if block_index % progress_stride == 0 || block_index + 1 == total_blocks {
-                progress_callback(ExportProgress {
-                    progress: progress_base
-                        + progress_span * ((block_index + 1) as f32 / total_blocks as f32),
-                    current_track: current_track.map(str::to_owned),
-                    error: None,
-                    done: false,
-                    warnings: warnings.clone(),
-                    degraded: !warnings.is_empty(),
-                });
-            }
-        }
-        writer.finalize()?;
-        Ok(())
-    })();
-    graph.stop_processing();
-    if let Err(error) = render_result {
-        let _ = std::fs::remove_file(output_path);
-        return Err(error);
-    }
-    Ok(warnings)
+            Ok(warnings)
+        },
+    )
 }
 
 /// Peak bytes plus the source interval actually covered after media-bound clamping.
@@ -186,6 +200,9 @@ pub enum EngineServiceError {
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
+    /// A sandboxed processor did not recover before offline rendering could start.
+    #[error("offline plug-in {0:?} did not become ready before the timeout")]
+    OfflinePluginNotReady(InstanceId),
 }
 
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
@@ -316,6 +333,83 @@ pub struct EngineService {
     callback_timing: crate::CallbackTimingSummary,
     export_active: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
+    offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
+}
+
+struct OfflineGraphCache {
+    project: Project,
+    media_signature: Vec<(MediaId, usize, usize, u32, u16)>,
+    max_block_frames: usize,
+    graph: CompiledGraph,
+}
+
+fn playback_media_signature(media: &PlaybackMedia) -> Vec<(MediaId, usize, usize, u32, u16)> {
+    let mut signature = media
+        .iter()
+        .map(|(id, buffer)| {
+            (
+                *id,
+                buffer.samples().as_ptr() as usize,
+                buffer.samples().len(),
+                buffer.sample_rate(),
+                buffer.channels(),
+            )
+        })
+        .collect::<Vec<_>>();
+    signature.sort_by_key(|entry| entry.0.as_uuid());
+    signature
+}
+
+fn with_offline_graph<T>(
+    cache: &Mutex<Option<OfflineGraphCache>>,
+    compiler: &GraphCompiler,
+    project: &Project,
+    media: &PlaybackMedia,
+    generation: u64,
+    render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
+) -> Result<T, EngineServiceError> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let media_signature = playback_media_signature(media);
+    let matches = cache.as_ref().is_some_and(|entry| {
+        entry.project == *project
+            && entry.media_signature == media_signature
+            && entry.max_block_frames == compiler.max_block_frames()
+    });
+    if !matches {
+        let graph = compiler.compile(project, media, generation)?;
+        *cache = Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature,
+            max_block_frames: compiler.max_block_frames(),
+            graph,
+        });
+    }
+    let entry = cache.as_mut().expect("offline graph was populated");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let health = entry.graph.plugin_health();
+        let Some(pending) = health
+            .iter()
+            .find(|health| health.health == float_plugin_sandbox::PluginHealth::BypassedUnhealthy)
+        else {
+            break;
+        };
+        if Instant::now() >= deadline {
+            return Err(EngineServiceError::OfflinePluginNotReady(
+                pending.instance_id,
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Rebuild per-render staging FIFOs while adopting the cached processors.
+    // This resets graph-local latency and MIDI queues without respawning healthy
+    // native children or retaining prior render output.
+    let pool = entry.graph.builtin_processor_pool(project);
+    let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
+    entry.graph = next_graph;
+    render(&entry.graph)
 }
 
 /// Opens the project's background history-log writer, degrading to `None` on failure.
@@ -358,6 +452,7 @@ impl EngineService {
             callback_timing: crate::CallbackTimingSummary::default(),
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
+            offline_graph: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -400,6 +495,7 @@ impl EngineService {
             callback_timing: crate::CallbackTimingSummary::default(),
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
+            offline_graph: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -615,7 +711,7 @@ impl EngineService {
                 .preview_effect_parameter(instance, parameter, value)
     }
 
-    /// Plays one note on a built-in instrument for audition, off the timeline.
+    /// Plays one note on a built-in or sandboxed instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note. Nothing is written to the project,
     /// so auditioning a pad costs no revision, history entry or publish.
@@ -633,10 +729,8 @@ impl EngineService {
         else {
             return false;
         };
-        effect.plugin_id().backend == PluginBackendKind::BuiltIn
-            && self
-                .runtime
-                .trigger_instrument_note(instance, note, velocity)
+        self.runtime
+            .trigger_instrument_note(effect.id(), note, velocity)
     }
 
     /// Prevalidates a transaction against a playable draft, then commits and publishes it.
@@ -644,6 +738,29 @@ impl EngineService {
         &mut self,
         batch: Batch,
         context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        self.apply_batch_inner(batch, context, false)
+    }
+
+    fn apply_captured_live_plugin_states(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        debug_assert!(
+            batch
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::LoadPluginPreset(_)))
+        );
+        self.apply_batch_inner(batch, context, true)
+    }
+
+    fn apply_batch_inner(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+        processors_already_match: bool,
     ) -> Result<CommitResult, EngineServiceError> {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
@@ -689,7 +806,7 @@ impl EngineService {
         else {
             unreachable!("propose context must return a draft");
         };
-        let graph = if parameter_only {
+        let graph = if parameter_only || processors_already_match {
             None
         } else {
             Some(self.compiler.compile_reusing(
@@ -703,6 +820,10 @@ impl EngineService {
         if let Some(graph) = graph {
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
+        } else if processors_already_match {
+            // Captured plugin blobs describe the processors already running. The
+            // commit updates their persisted references, so recompiling here would
+            // needlessly restart large sample libraries during save/autosave.
         } else if effect_updates
             .as_ref()
             .is_some_and(|updates| self.apply_effect_updates(updates))
@@ -796,14 +917,43 @@ impl EngineService {
 
     /// Recompiles and republishes the current project without changing committed state.
     ///
-    /// Deliberately does not adopt live processors: this is the retry path, so every
-    /// processor must be built from scratch.
+    /// With no instance selected, retries only unavailable or unhealthy processors.
+    /// Healthy sandbox processors are adopted into the replacement graph.
     pub fn reinstantiate_plugins(&mut self) -> Result<ProjectRevision, EngineServiceError> {
-        let graph = self
-            .compiler
-            .compile(self.bus.project(), &self.media, self.next_generation)?;
+        self.reinstantiate_plugin(None)
+    }
+
+    /// Recreates one selected plug-in, or only unhealthy plug-ins when `instance` is `None`.
+    pub fn reinstantiate_plugin(
+        &mut self,
+        instance: Option<InstanceId>,
+    ) -> Result<ProjectRevision, EngineServiceError> {
+        let retry_instances = if let Some(instance) = instance {
+            vec![instance]
+        } else {
+            self.runtime
+                .plugin_health()
+                .into_iter()
+                .filter(|health| health.health != float_plugin_sandbox::PluginHealth::Available)
+                .map(|health| health.instance_id)
+                .collect()
+        };
+        let pool = self
+            .runtime
+            .builtin_processor_pool(self.bus.project())
+            .without_foreign_instances(retry_instances);
+        let graph = self.compiler.compile_reusing(
+            self.bus.project(),
+            &self.media,
+            self.next_generation,
+            &pool,
+        )?;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
+        *self
+            .offline_graph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(self.bus.revision())
     }
 
@@ -872,22 +1022,29 @@ impl EngineService {
         let frame_count =
             usize::try_from(frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
         let mut samples = vec![0.0; frame_count.saturating_mul(2)];
-        let graph = self
-            .compiler
-            .compile(project, &self.media, self.next_generation)?;
-        let warnings = graph.warnings().to_vec();
-        graph.start_processing();
-        for (block_index, block) in samples.chunks_mut(128 * 2).enumerate() {
-            let block_start = start_sample.saturating_add((block_index * 128) as u64);
-            graph.render_offline_block(block_start, block);
-        }
-        graph.stop_processing();
-        Ok(OfflineRender {
-            start_sample,
-            sample_rate: project.meta().sample_rate(),
-            samples,
-            warnings,
-        })
+        with_offline_graph(
+            &self.offline_graph,
+            &self.compiler,
+            project,
+            &self.media,
+            self.next_generation,
+            |graph| {
+                let warnings = graph.warnings().to_vec();
+                graph.reset_for_offline_render()?;
+                graph.start_processing();
+                for (block_index, block) in samples.chunks_mut(128 * 2).enumerate() {
+                    let block_start = start_sample.saturating_add((block_index * 128) as u64);
+                    graph.render_offline_block(block_start, block);
+                }
+                graph.stop_processing();
+                Ok(OfflineRender {
+                    start_sample,
+                    sample_rate: project.meta().sample_rate(),
+                    samples,
+                    warnings,
+                })
+            },
+        )
     }
 
     /// Renders the current committed state.
@@ -912,6 +1069,7 @@ impl EngineService {
         let next_generation = self.next_generation;
         let export_active = Arc::clone(&self.export_active);
         let export_cancel = Arc::clone(&self.export_cancel);
+        let offline_graph = Arc::clone(&self.offline_graph);
 
         let start_sample;
         let mut end_sample;
@@ -1017,6 +1175,7 @@ impl EngineService {
                         let track_output_path = config.output_path.with_file_name(filename);
 
                         export_warnings.extend(render_export_graph(
+                            &offline_graph,
                             &compiler,
                             &solo_project,
                             &media,
@@ -1034,6 +1193,7 @@ impl EngineService {
                     }
                 } else {
                     export_warnings.extend(render_export_graph(
+                        &offline_graph,
                         &compiler,
                         &project,
                         &media,
@@ -1384,10 +1544,12 @@ impl EngineService {
     /// Returns current graph publication/reclamation counters.
     pub fn runtime_metrics(&self) -> RuntimeMetrics {
         let mut metrics = self.runtime.metrics();
-        let timing = if self.callback_timing.sample_count > 0 {
+        let processing_timing = self.runtime.callback_timing();
+        let backend_timing_present = self.callback_timing.sample_count > 0;
+        let timing = if backend_timing_present {
             self.callback_timing
         } else {
-            self.runtime.callback_timing()
+            processing_timing
         };
         metrics.xrun_count = self
             .media
@@ -1395,7 +1557,12 @@ impl EngineService {
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
             .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count);
+            .saturating_add(timing.xrun_count)
+            .saturating_add(if backend_timing_present {
+                processing_timing.xrun_count
+            } else {
+                0
+            });
         metrics.callback_median_ns = timing.median_ns;
         metrics.callback_p99_ns = timing.p99_ns;
         metrics.callback_worst_ns = timing.max_ns;
@@ -1413,7 +1580,12 @@ impl EngineService {
         project_dir: impl AsRef<Path>,
         app_version: &str,
     ) -> Result<float_persist::SaveResult, EngineServiceError> {
-        self.persist_live_plugin_states(project_dir.as_ref())?;
+        // Capturing opaque native state may take seconds and must never pause
+        // a live transport. The already persisted state_ref remains valid;
+        // an explicit save after stopping captures the newest plug-in UI state.
+        if !self.runtime.transport().is_playing() {
+            self.persist_live_plugin_states(project_dir.as_ref())?;
+        }
         // An explicit save is the point where the caller already expects durability,
         // so settle the background history log against the same project state.
         self.flush_history_log();
@@ -1433,7 +1605,12 @@ impl EngineService {
         sequence: u64,
         max_generations: usize,
     ) -> Result<PathBuf, EngineServiceError> {
-        self.persist_live_plugin_states(project_dir.as_ref())?;
+        // Capturing native plug-in state is a blocking control-plane operation.
+        // During playback, save the latest committed project and retain each
+        // plug-in's last persisted state reference instead of stopping transport.
+        if !self.runtime.transport().is_playing() {
+            self.persist_live_plugin_states(project_dir.as_ref())?;
+        }
         Ok(float_persist::write_autosave(
             project_dir,
             self.bus.project(),
@@ -1481,7 +1658,10 @@ impl EngineService {
             let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
                 .with_source(ActionSource::Ui)
                 .with_action_id(ActionId::new("persistence.capture_plugin_state"));
-            self.apply_batch(Batch::new("Capture live plug-in state", commands), context)?;
+            self.apply_captured_live_plugin_states(
+                Batch::new("Capture live plug-in state", commands),
+                context,
+            )?;
             Ok(())
         })();
         if was_playing {
@@ -1596,10 +1776,12 @@ impl EngineService {
     /// Performs ordered final graph retirement after the detached RT processor is dropped.
     pub fn shutdown(self) -> Result<RuntimeMetrics, EngineServiceError> {
         self.flush_history_log();
-        let timing = if self.callback_timing.sample_count > 0 {
+        let processing_timing = self.runtime.callback_timing();
+        let backend_timing_present = self.callback_timing.sample_count > 0;
+        let timing = if backend_timing_present {
             self.callback_timing
         } else {
-            self.runtime.callback_timing()
+            processing_timing
         };
         let xrun_count = self
             .media
@@ -1607,7 +1789,12 @@ impl EngineService {
             .map(float_media::MediaBuffer::underruns)
             .sum::<u64>()
             .saturating_add(self.runtime.worker_xrun_count())
-            .saturating_add(timing.xrun_count);
+            .saturating_add(timing.xrun_count)
+            .saturating_add(if backend_timing_present {
+                processing_timing.xrun_count
+            } else {
+                0
+            });
         let mut metrics = self.runtime.shutdown()?;
         metrics.xrun_count = xrun_count;
         metrics.callback_median_ns = timing.median_ns;
@@ -1637,6 +1824,63 @@ fn kind_to_snake_case(kind: float_core::CommandKind) -> String {
 /// Convenience constructor for a user-originated execute context.
 pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyContext {
     ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+}
+
+#[cfg(test)]
+mod offline_graph_cache_tests {
+    use super::*;
+
+    fn empty_project() -> Project {
+        let sample_rate = 48_000;
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(9_094)),
+            sample_rate,
+            float_core::TempoMap::constant(sample_rate, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        Project::new(
+            meta,
+            Vec::new(),
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn matching_offline_project_reuses_graph_and_compiler_change_rebuilds_it() {
+        let project = empty_project();
+        let media = PlaybackMedia::new();
+        let compiler = GraphCompiler::new();
+        let cache = Mutex::new(None);
+
+        let first = with_offline_graph(&cache, &compiler, &project, &media, 3, |graph| {
+            Ok(graph.generation())
+        })
+        .unwrap();
+        let same = with_offline_graph(&cache, &compiler, &project, &media, 4, |graph| {
+            Ok(graph.generation())
+        })
+        .unwrap();
+        let changed = with_offline_graph(
+            &cache,
+            &compiler.clone().with_max_block_frames(256),
+            &project,
+            &media,
+            5,
+            |graph| Ok(graph.generation()),
+        )
+        .unwrap();
+
+        assert_eq!(first, 3);
+        assert_eq!(
+            same, 4,
+            "matching project reuses processors in a fresh graph"
+        );
+        assert_eq!(changed, 5);
+    }
 }
 
 /// Failures in the dedicated v3 §2 Audio Service thread façade.
@@ -1811,6 +2055,7 @@ enum ServiceRequest {
         response: mpsc::SyncSender<Option<crate::NativePluginEditor>>,
     },
     ReinstantiatePlugins {
+        instance: Option<InstanceId>,
         response: mpsc::SyncSender<Result<ProjectRevision, EngineServiceError>>,
     },
     UpdateSampleRate {
@@ -2514,9 +2759,17 @@ impl EngineServiceThread {
 
     /// Recompiles and republishes the current project without a project edit.
     pub fn reinstantiate_plugins(&self) -> Result<ProjectRevision, EngineServiceThreadError> {
+        self.reinstantiate_plugin(None)
+    }
+
+    /// Recreates one selected plug-in, or retries only unhealthy ones when omitted.
+    pub fn reinstantiate_plugin(
+        &self,
+        instance: Option<InstanceId>,
+    ) -> Result<ProjectRevision, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
-            .send(ServiceRequest::ReinstantiatePlugins { response })
+            .send(ServiceRequest::ReinstantiatePlugins { instance, response })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
         Ok(result
             .recv()
@@ -2598,7 +2851,15 @@ impl Drop for EngineServiceThread {
 }
 
 fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<ServiceRequest>) {
-    while let Ok(request) = requests.recv() {
+    loop {
+        let request = match requests.recv_timeout(Duration::from_millis(100)) {
+            Ok(request) => request,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                service.collect_retired();
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match request {
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
@@ -2803,8 +3064,8 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::NativePluginEditor { instance, response } => {
                 let _ = response.send(service.runtime.native_plugin_editor(instance));
             }
-            ServiceRequest::ReinstantiatePlugins { response } => {
-                let _ = response.send(service.reinstantiate_plugins());
+            ServiceRequest::ReinstantiatePlugins { instance, response } => {
+                let _ = response.send(service.reinstantiate_plugin(instance));
             }
             ServiceRequest::UpdateSampleRate {
                 sample_rate,
@@ -2840,6 +3101,10 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 let _ = response.send(service.cancel_export());
             }
         }
+        // A graph published by the request may still be held by an in-flight RT
+        // callback. Collect again after the request and on the next timer tick so
+        // retired sandbox children are closed as soon as the callback releases it.
+        service.collect_retired();
     }
     let _ = service.shutdown();
 }

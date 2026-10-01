@@ -429,6 +429,8 @@ export const sv: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Kanaltryck",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC-nummer",
 
   "clip.title": "Klipp",
@@ -763,6 +765,7 @@ export const sv: Record<MessageKey, string> = {
   "hub.loadingProject": "Öppnar projekt …",
   "hub.creatingProject": "Skapar nytt projekt …",
   "hub.loadingEngine": "Förbereder ljudmotorn …",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Startfel",
   "hub.retry": "Försök igen",
   "hub.backToHub": "Tillbaka till start",
@@ -812,6 +815,9 @@ export const sv: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Det gick inte att uppdatera parametern. Föregående värde har återställts.",
   "pluginEditor.loading": "Läser in pluginredigerare …",
   "pluginEditor.noParameters": "Inga redigerbara parametrar finns för den här pluginen.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Kunde inte öppna pluginredigeraren: {message}",
+  "pluginEditor.fallbackNotice": "Inbyggd redigerare är inte tillgänglig. Visar allmän parameterredigerare.",
 
   "settings.tabPlugins": "Plugins",
   "plugins.searchPlaceholder": "Sök efter plugins …",

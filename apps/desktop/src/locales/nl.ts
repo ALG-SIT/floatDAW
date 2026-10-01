@@ -429,6 +429,8 @@ export const nl: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitchbend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Kanaaldruk",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC-nummer",
 
   "clip.title": "Clip",
@@ -763,6 +765,7 @@ export const nl: Record<MessageKey, string> = {
   "hub.loadingProject": "Project openen…",
   "hub.creatingProject": "Nieuw project maken…",
   "hub.loadingEngine": "Audio-engine voorbereiden…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Opstartfout",
   "hub.retry": "Probeer opnieuw",
   "hub.backToHub": "Terug naar start",
@@ -812,6 +815,9 @@ export const nl: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Parameter bijwerken mislukt. Vorige waarde hersteld.",
   "pluginEditor.loading": "Plug-ineditor laden…",
   "pluginEditor.noParameters": "Geen bewerkbare parameters beschikbaar voor deze plug-in.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Kan plug-ineditor niet openen: {message}",
+  "pluginEditor.fallbackNotice": "Native editor niet beschikbaar. Generieke parametereditor wordt weergegeven.",
 
   "settings.tabPlugins": "Plug-ins",
   "plugins.searchPlaceholder": "Zoek plug-ins…",

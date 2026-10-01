@@ -19,8 +19,8 @@ use float_core::{
 };
 use float_engine::{
     AudioBackendAdapter, AutomationWrite, BlockEvent, EngineService, EngineServiceError,
-    GraphCompileError, GraphCompiler, NullBackend, PlaybackMedia, RtEvent, RtPluginParameter,
-    RtTrackParameter, StreamRequest, WorkerPoolConfig,
+    EngineServiceThread, GraphCompileError, GraphCompiler, NullBackend, PlaybackMedia, RtEvent,
+    RtPluginParameter, RtTrackParameter, StreamRequest, WorkerPoolConfig,
 };
 use float_media::MediaBuffer;
 use float_plugin::{BackendKind, BuiltInBackend, PluginBackend as _, PluginId as RuntimePluginId};
@@ -124,6 +124,7 @@ fn looped_precompiled_clip_repeats_and_rt_callback_does_not_allocate() {
 
 fn midi_note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
     Note {
+        channel: 0,
         start: BeatTick::new(start).unwrap(),
         len: BeatTick::new(len).unwrap(),
         key,
@@ -1613,18 +1614,90 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
         Vec::new(),
         TrackMixState::default(),
     );
-    let service = EngineService::new(
+    let mut service = EngineService::new(
         CommandBus::new(build_project(vec![track], &[media])),
         media_map(&[(media, 1, &source)]),
         64,
     )
     .unwrap();
     let offline = service.render_current(0, 256).unwrap();
+    let other_range = service.render_current(0, 384).unwrap();
+    let offline_repeat = service.render_current(0, 256).unwrap();
     assert!(offline.warnings.is_empty());
     assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
     assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
+    assert!(offline.samples.iter().any(|sample| *sample != 0.0));
+    assert!(other_range.samples.iter().any(|sample| *sample != 0.0));
+    assert_samples_bit_exact(&offline_repeat.samples, &offline.samples);
+    let graph_swaps_before_save = service.runtime_metrics().graph_swaps;
+    let project_dir = tempfile::tempdir().unwrap();
+    service.transport().play();
+    service.save_project(project_dir.path(), "test").unwrap();
+    assert!(service.transport().is_playing());
+    assert_eq!(
+        service.runtime_metrics().graph_swaps,
+        graph_swaps_before_save,
+        "save during playback must reuse persisted plug-in state references"
+    );
+    service
+        .autosave_project(project_dir.path(), "test", 1, 3)
+        .unwrap();
+    assert!(service.transport().is_playing());
+    assert_eq!(
+        service.runtime_metrics().graph_swaps,
+        graph_swaps_before_save,
+        "autosave during playback must not capture plugin state or replace the graph"
+    );
+    service.transport().stop();
+    service.save_project(project_dir.path(), "test").unwrap();
+    assert_eq!(
+        service.runtime_metrics().graph_swaps,
+        graph_swaps_before_save,
+        "persisting the live processor state must not recompile and respawn it"
+    );
     let (rt, service) = render_sandbox(service, 0, 2, 128);
     assert_samples_bit_exact(&rt, &offline.samples);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn retrying_one_foreign_plugin_keeps_healthy_processors_and_replaces_only_target() {
+    let _guard = sandbox_child_test_guard();
+    let first = InstanceId::from_uuid(Uuid::from_u128(7_061));
+    let second = InstanceId::from_uuid(Uuid::from_u128(7_062));
+    let effect = |instance| {
+        EffectInstance::new(
+            instance,
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".to_owned(),
+            },
+            "sandbox-vst3-gain",
+            0,
+        )
+    };
+    let track = Track::from_parts(
+        track_id(7_060),
+        TrackKind::Audio,
+        "Targeted retry",
+        Vec::new(),
+        vec![effect(first), effect(second)],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let project = build_project(vec![track], &[]);
+    let service = build_service(project, PlaybackMedia::new());
+    let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+    drop(rt);
+    let first_before = service.native_plugin_editor(first).unwrap().unwrap();
+    let second_before = service.native_plugin_editor(second).unwrap().unwrap();
+
+    service.reinstantiate_plugin(Some(first)).unwrap();
+
+    let first_after = service.native_plugin_editor(first).unwrap().unwrap();
+    let second_after = service.native_plugin_editor(second).unwrap().unwrap();
+    assert!(!first_before.same_processor(&first_after));
+    assert!(second_before.same_processor(&second_after));
     service.shutdown().unwrap();
 }
 
@@ -1720,6 +1793,56 @@ fn a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph() {
         "a held MIDI note produced silence through the sandboxed instrument"
     );
     assert!(rendered.samples.iter().all(|sample| sample.is_finite()));
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn a_stopped_transport_auditions_a_foreign_vst3_instrument() {
+    let _guard = sandbox_child_test_guard();
+    let Some(bundle) =
+        sdk_instrument_bundle_or_skip("a_stopped_transport_auditions_a_foreign_vst3_instrument")
+    else {
+        return;
+    };
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_063));
+    let effect = EffectInstance::new(
+        instance,
+        PluginId {
+            backend: PluginBackendKind::Vst3,
+            id: bundle.to_string_lossy().into_owned(),
+        },
+        "vst3-audition",
+        0,
+    );
+    let track = Track::from_parts(
+        track_id(7_062),
+        TrackKind::Midi,
+        "VST3 audition",
+        Vec::new(),
+        vec![effect],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let mut service = build_service(build_project(vec![track], &[]), HashMap::new());
+    let rt = service.take_rt_processor().unwrap();
+    let mut backend = NullBackend::new();
+    let mut stream = backend
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 256), rt.into_callback())
+        .unwrap();
+    assert!(service.trigger_instrument_note(instance, 69, 100));
+    let mut heard = false;
+    for _ in 0..20 {
+        let mut output = vec![0.0_f32; 512];
+        stream.process_blocks(&mut output).unwrap();
+        heard |= peak_of(&output) > 1.0e-3;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        heard,
+        "stopped transport did not audition the VST3 instrument"
+    );
+    assert!(service.trigger_instrument_note(instance, 69, 0));
+    drop(stream);
     service.shutdown().unwrap();
 }
 
@@ -2861,6 +2984,75 @@ fn midi_builtin_synth_is_bit_exact() {
 
     assert_samples_bit_exact(&first, &second);
     assert!(first.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn long_midi_song_event_dispatch_is_allocation_free_and_matches_local_reference() {
+    const NOTE_COUNT: usize = 8_192;
+    const TICKS_PER_BEAT: i64 = 960_000;
+    const NOTE_LENGTH: i64 = 480_000;
+
+    let last_start_tick = (NOTE_COUNT as i64 - 1) * TICKS_PER_BEAT;
+    let song_len = last_start_tick + NOTE_LENGTH;
+    let last_start = BeatTick::new(last_start_tick).unwrap();
+    let events = vec![
+        MidiEvent {
+            channel: 0,
+            at: last_start,
+            kind: MidiEventKind::PitchBend { value: 11_000 },
+        },
+        MidiEvent {
+            channel: 0,
+            at: last_start,
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value: 72,
+            },
+        },
+    ];
+    let long_notes = (0..NOTE_COUNT)
+        .map(|index| midi_note(index as i64 * TICKS_PER_BEAT, NOTE_LENGTH, 60, 100))
+        .collect();
+    let build_graph = |notes: Vec<Note>| {
+        let track = midi_synth_track(
+            7_130,
+            vec![midi_clip_with_events(
+                7_131,
+                0,
+                song_len,
+                notes,
+                events.clone(),
+            )],
+            TrackMixState::default(),
+        );
+        GraphCompiler::new()
+            .compile(&build_project(vec![track], &[]), &HashMap::new(), 0)
+            .unwrap()
+    };
+    let long_graph = build_graph(long_notes);
+    let reference_graph = build_graph(vec![midi_note(last_start_tick, NOTE_LENGTH, 60, 100)]);
+    let tempo_map = float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap();
+    let last_start_sample = tempo_map.beat_to_sample(last_start).get() as u64;
+    let note_off_sample = tempo_map
+        .beat_to_sample(BeatTick::new(song_len).unwrap())
+        .get() as u64;
+    let mut long_on = [0.0_f32; 256];
+    let mut reference_on = [0.0_f32; 256];
+    let mut long_off = [0.0_f32; 256];
+    let mut reference_off = [0.0_f32; 256];
+
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        long_graph.render_offline_block(last_start_sample, &mut long_on);
+        long_graph.render_offline_block(note_off_sample, &mut long_off);
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+
+    reference_graph.render_offline_block(last_start_sample, &mut reference_on);
+    reference_graph.render_offline_block(note_off_sample, &mut reference_off);
+    assert_samples_bit_exact(&long_on, &reference_on);
+    assert_samples_bit_exact(&long_off, &reference_off);
+    assert!(long_on.iter().any(|sample| *sample != 0.0));
 }
 
 #[test]
@@ -4655,10 +4847,12 @@ fn loop_wrap_and_note_chase_are_allocation_free() {
             vec![midi_note(0, 1_920_000, 60, 100)],
             vec![
                 MidiEvent {
+                    channel: 0,
                     at: BeatTick::ZERO,
                     kind: MidiEventKind::PitchBend { value: 10_000 },
                 },
                 MidiEvent {
+                    channel: 0,
                     at: BeatTick::ZERO,
                     kind: MidiEventKind::ControlChange {
                         controller: 1,
@@ -4827,6 +5021,7 @@ fn midi_clip_pitch_bend_changes_builtin_synth_rendered_pitch() {
                 vec![expressive_synth_track(
                     68_200,
                     vec![MidiEvent {
+                        channel: 0,
                         at: BeatTick::ZERO,
                         kind: MidiEventKind::PitchBend { value: 16_383 },
                     }],
@@ -4854,10 +5049,12 @@ fn controller_chase_restores_pitch_bend_on_seek_and_loop_wrap() {
                     68_300,
                     vec![
                         MidiEvent {
+                            channel: 0,
                             at: BeatTick::ZERO,
                             kind: MidiEventKind::PitchBend { value: 8_192 },
                         },
                         MidiEvent {
+                            channel: 0,
                             at: BeatTick::new(960_000).unwrap(),
                             kind: MidiEventKind::PitchBend { value: 16_383 },
                         },
@@ -5024,6 +5221,7 @@ fn midi_note_rendering_is_bit_exact_with_legacy_formula_across_all_keys_and_samp
                 ClipExtent::Musical { len: len_tick },
                 ClipContent::Midi(MidiClipContent {
                     notes: vec![Note {
+                        channel: 0,
                         start: BeatTick::ZERO,
                         len: len_tick,
                         key,

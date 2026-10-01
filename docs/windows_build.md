@@ -39,7 +39,7 @@ pwsh -File scripts/build_windows_installer.ps1
 ```powershell
 cd apps/desktop
 npm ci
-npm run bundle     # = tauri build
+npm run bundle     # sidecarをreleaseビルドしてからtauri build
 ```
 
 生成物:
@@ -105,11 +105,10 @@ Windows で動かないこと、および未検証の範囲。
   それまでは SDK があってもスタブに degrade する（`-ldl` を MSVC へ渡して
   リンクエラーにするよりは degrade させる、という判断）。
   内蔵 DSP・サンプラー・録音再生には影響しない。
-- **プラグイン補助バイナリはインストーラーに同梱していない**。
-  `float-plugin-host` / `float-vst3-scanner` は開発ツリーの `target/{debug,release}`
-  からしか発見されないため、インストール済みビルドでは外部プラグインのホスティングが
-  degrade する。同梱するには Tauri の `externalBin` 化と、`current_exe` の兄弟
-  ディレクトリを先に見る探索の修正が要る。
+- **プラグイン補助バイナリは同梱される**。`npm run bundle` は
+  `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの
+  `externalBin` に渡す。インストール済みビルドは実行ファイルと同じディレクトリの
+  sidecarを優先する。WindowsでのVST3 SDKロード自体は上記の制約が残る。
 - **ASIO は既定で無効**。`float-engine` の `asio` feature は ASIO SDK を必要とする
   （再配布条件があるため既定から外してある）。既定では WASAPI を使う。
 - **エージェント検証ツールは Unix ソケット前提**。`floatctl` / `agent_accept.sh` は

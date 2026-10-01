@@ -1,9 +1,9 @@
 //! v3 §5 Phase 0 Track(ClipPlayer→Gain/Pan→Mute/Solo)→Master graph compiler.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use float_clap_host_adapter::{
     RetainedClapChain, RetainedClapSpec, RetainedMidiEvent, RetainedMidiMessage, RetainedNoteEvent,
@@ -12,11 +12,15 @@ use float_clap_host_adapter::{
 use float_core::{
     AutomationLaneState, AutomationTarget, BeatTick, ClipExtent, ClipPlacement, CurveShape,
     DurationValue, Fade, FadeCurve, InstanceId, MediaId, MeterMap, MidiEventKind, PluginBusPort,
-    Project, StretchMode, TempoMap, TrackId, TrackKind,
+    Project, SampleTime, StretchMode, TICKS_PER_QUARTER, TempoMap, TimeSignature, TrackId,
+    TrackKind,
 };
 use float_media::MediaBuffer;
 use float_plugin::RtPluginProcessor;
-use float_plugin_sandbox::{PluginHealth, SandboxBusRole, SandboxGainChain, SandboxParameterEvent};
+use float_plugin_sandbox::{
+    PluginHealth, SandboxBusRole, SandboxGainChain, SandboxParameterEvent, SandboxTransportInfo,
+    TRANSPORT_FLAG_CYCLING, TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
+};
 use thiserror::Error;
 
 use crate::{AutomationWrite, BlockEvent, RtEvent, RtTrackParameter};
@@ -27,11 +31,128 @@ use crate::{
 const MAX_HOSTED_BLOCK_FRAMES: usize = 4_096;
 const MAX_PLUGIN_BUS_BUFFER_FRAMES: usize = 4_096;
 const MAX_HOSTED_EVENTS: usize = 4_096;
+const MAX_CONCURRENT_PLUGIN_STARTS: usize = 4;
 const MIDI_SYNTH_GAIN: f32 = 0.12;
 const MIX_RAMP_MILLISECONDS: u32 = 15;
 const EFFECT_RAMP_MILLISECONDS: u32 = 30;
 /// Deterministic multi-bus sandbox tenant used by routing regression tests.
 const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
+
+enum PluginPreloadKind {
+    Vst3 {
+        bundle: PathBuf,
+        class_id: Option<String>,
+    },
+    Au(String),
+}
+
+struct PluginPreloadTask {
+    instance: InstanceId,
+    kind: PluginPreloadKind,
+}
+
+fn preload_foreign_processors(
+    compiler: &GraphCompiler,
+    project: &Project,
+    pool: &BuiltinProcessorPool,
+    block_frames: usize,
+) -> HashMap<InstanceId, Result<Arc<SandboxGainChain>, String>> {
+    let mut tasks = VecDeque::new();
+    for track in project.tracks() {
+        for effect in track.chain() {
+            if compiler
+                .disabled_backends
+                .contains(effect.plugin_id().backend)
+                || compiler.disabled_plugins.contains(&format!(
+                    "{}:{}",
+                    match effect.plugin_id().backend {
+                        float_core::PluginBackendKind::BuiltIn => "builtin",
+                        float_core::PluginBackendKind::Clap => "clap",
+                        float_core::PluginBackendKind::Vst3 => "vst3",
+                        float_core::PluginBackendKind::Au => "au",
+                    },
+                    effect.plugin_id().id
+                ))
+                || (!has_active_plugin_automation(track, effect.id())
+                    && pool
+                        .adopt_foreign(effect, project.meta().sample_rate(), block_frames)
+                        .is_some())
+            {
+                continue;
+            }
+            let kind = match effect.plugin_id().backend {
+                float_core::PluginBackendKind::Vst3
+                    if effect.plugin_id().id != "dev.floatdaw.sandbox-gain-test"
+                        && effect.plugin_id().id != "dev.floatdaw.sandbox-gain"
+                        && effect.plugin_id().id != MULTIBUS_TEST_PLUGIN_ID =>
+                {
+                    let Some(target) = float_plugin::resolve_vst3_target(&effect.plugin_id().id)
+                    else {
+                        continue;
+                    };
+                    PluginPreloadKind::Vst3 {
+                        bundle: target.bundle,
+                        class_id: target.class_id,
+                    }
+                }
+                float_core::PluginBackendKind::Au => {
+                    PluginPreloadKind::Au(effect.plugin_id().id.clone())
+                }
+                _ => continue,
+            };
+            tasks.push_back(PluginPreloadTask {
+                instance: effect.id(),
+                kind,
+            });
+        }
+    }
+    if tasks.is_empty() {
+        return HashMap::new();
+    }
+
+    let workers = tasks.len().min(MAX_CONCURRENT_PLUGIN_STARTS);
+    let tasks = Mutex::new(tasks);
+    let results = Mutex::new(HashMap::with_capacity(workers));
+    let sample_rate = f64::from(project.meta().sample_rate());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let task = tasks.lock().expect("plugin preload task lock").pop_front();
+                    let Some(task) = task else {
+                        break;
+                    };
+                    let options = float_plugin_sandbox::SandboxPrepareOptions {
+                        sample_rate,
+                        max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                        ..Default::default()
+                    };
+                    let result = match task.kind {
+                        PluginPreloadKind::Vst3 { bundle, class_id } => {
+                            SandboxGainChain::new_vst3_with_options(
+                                bundle,
+                                class_id.as_deref(),
+                                options,
+                            )
+                        }
+                        PluginPreloadKind::Au(component_id) => {
+                            SandboxGainChain::new_au_with_options(&component_id, options)
+                        }
+                    }
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string());
+                    results
+                        .lock()
+                        .expect("plugin preload results lock")
+                        .insert(task.instance, result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .expect("plugin preload results lock poisoned")
+}
 
 /// Service-owned project media buffers available to `GraphCompiler`.
 pub type PlaybackMedia = HashMap<MediaId, MediaBuffer>;
@@ -627,10 +748,14 @@ pub struct PluginHealthSnapshot {
     pub instance_id: InstanceId,
     /// Current sandbox health classification.
     pub health: PluginHealth,
+    /// Sanitized, stable failure code for UI and automation diagnostics.
+    pub reason: Option<String>,
     /// Whether the plugin's latency is clamped because it exceeds MAX_SANDBOX_LATENCY_SAMPLES.
     pub latency_clamped: bool,
     /// The raw (unclamped) latency reported by the plugin.
     pub raw_latency: u32,
+    /// Lifetime count of missed sandbox output blocks; separate from device xruns.
+    pub underruns: u64,
 }
 
 /// v3 §5 Service-side compiler from immutable Project snapshot to direct RT references.
@@ -845,6 +970,7 @@ impl GraphCompiler {
         });
         let mut tracks = Vec::new();
         let mut warnings = Vec::new();
+        let mut preloaded = preload_foreign_processors(self, project, pool, block_frames);
         for track in project.tracks().iter().filter(|track| {
             matches!(
                 track.kind(),
@@ -1001,29 +1127,44 @@ impl GraphCompiler {
                             });
                             continue;
                         };
-                        let Ok(chain) = SandboxGainChain::new_vst3_with_options(
-                            &target.bundle,
-                            target.class_id.as_deref(),
-                            float_plugin_sandbox::SandboxPrepareOptions {
-                                sample_rate: f64::from(project.meta().sample_rate()),
-                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
-                                ..Default::default()
-                            },
-                        ) else {
+                        let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
+                            SandboxGainChain::new_vst3_with_options(
+                                &target.bundle,
+                                target.class_id.as_deref(),
+                                float_plugin_sandbox::SandboxPrepareOptions {
+                                    sample_rate: f64::from(project.meta().sample_rate()),
+                                    max_block_frames:
+                                        float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                    ..Default::default()
+                                },
+                            )
+                            .map(Arc::new)
+                            .map_err(|error| error.to_string())
+                        });
+                        let Ok(chain) = chain else {
                             warnings.push(GraphCompileWarning {
                                 code: "plugin_instantiate_failed",
                                 instance_id: effect.id(),
                             });
                             continue;
                         };
-                        if let Some(state) = state.as_deref()
-                            && chain.load_state(state).is_err()
-                        {
-                            warnings.push(GraphCompileWarning {
-                                code: "plugin_state_load_failed",
-                                instance_id: effect.id(),
-                            });
-                            continue;
+                        if let Some(state) = state.as_deref() {
+                            match chain.load_state_detailed(state) {
+                                Ok(float_plugin_sandbox::PluginStateRestoreOutcome::Complete) => {}
+                                Ok(float_plugin_sandbox::PluginStateRestoreOutcome::ControllerStateRejected) => {
+                                    warnings.push(GraphCompileWarning {
+                                        code: "plugin_controller_state_restore_failed",
+                                        instance_id: effect.id(),
+                                    });
+                                }
+                                Err(_) => {
+                                    warnings.push(GraphCompileWarning {
+                                        code: "plugin_state_load_failed",
+                                        instance_id: effect.id(),
+                                    });
+                                    continue;
+                                }
+                            }
                         }
                         let processor = CompiledProcessor {
                             instance_id: effect.id(),
@@ -1033,7 +1174,7 @@ impl GraphCompiler {
                                 &chain,
                                 block_frames,
                             )),
-                            processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
+                            processor: CompiledProcessorKind::SandboxGain(chain),
                             meter: None,
                             previewed: AtomicBool::new(false),
                         };
@@ -1122,14 +1263,19 @@ impl GraphCompiler {
                     continue;
                 }
                 if effect.plugin_id().backend == float_core::PluginBackendKind::Au {
-                    let Ok(chain) = SandboxGainChain::new_au_with_options(
-                        &effect.plugin_id().id,
-                        float_plugin_sandbox::SandboxPrepareOptions {
-                            sample_rate: f64::from(project.meta().sample_rate()),
-                            max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
-                            ..Default::default()
-                        },
-                    ) else {
+                    let chain = preloaded.remove(&effect.id()).unwrap_or_else(|| {
+                        SandboxGainChain::new_au_with_options(
+                            &effect.plugin_id().id,
+                            float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate: f64::from(project.meta().sample_rate()),
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                ..Default::default()
+                            },
+                        )
+                        .map(Arc::new)
+                        .map_err(|error| error.to_string())
+                    });
+                    let Ok(chain) = chain else {
                         warnings.push(GraphCompileWarning {
                             code: "plugin_instantiate_failed",
                             instance_id: effect.id(),
@@ -1150,7 +1296,7 @@ impl GraphCompiler {
                         plugin_id: effect.plugin_id().id.clone(),
                         bypassed: AtomicBool::new(!effect.enabled()),
                         latency_samples: AtomicU32::new(sandbox_latency(&chain, block_frames)),
-                        processor: CompiledProcessorKind::SandboxGain(Arc::new(chain)),
+                        processor: CompiledProcessorKind::SandboxGain(chain),
                         meter: None,
                         previewed: AtomicBool::new(false),
                     };
@@ -1514,6 +1660,11 @@ impl GraphCompiler {
                     .then_some(index)
                 })
                 .collect();
+            // Note-off order differs from the note-on sort order. Precompute a
+            // separate end-sample index so the audio callback can find only
+            // the notes ending at this sample instead of scanning the song.
+            let mut midi_note_off_indices = (0..midi_notes.len()).collect::<Vec<_>>();
+            midi_note_off_indices.sort_by_key(|&index| (midi_notes[index].end_sample, index));
             // Only a plug-in that generates audio from notes replaces the
             // track's built-in preview tone. Treating every MIDI-capable
             // processor as a sound source silenced a MIDI track whose chain was
@@ -1536,6 +1687,7 @@ impl GraphCompiler {
                 kind: track.kind(),
                 clips,
                 midi_notes,
+                midi_note_off_indices,
                 midi_events,
                 sample_rate: project.meta().sample_rate(),
                 processors,
@@ -1731,6 +1883,14 @@ pub struct CompiledGraph {
     timeline_idle: AtomicBool,
     pub(crate) accent_click: Arc<Vec<f32>>,
     pub(crate) normal_click: Arc<Vec<f32>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TransportRenderContext {
+    pub(crate) playing: bool,
+    pub(crate) loop_enabled: bool,
+    pub(crate) loop_start: u64,
+    pub(crate) loop_end: u64,
 }
 
 impl CompiledGraph {
@@ -2048,8 +2208,10 @@ impl CompiledGraph {
                 health.push(PluginHealthSnapshot {
                     instance_id: warning.instance_id,
                     health: PluginHealth::Unavailable,
+                    reason: Some(warning.code.to_owned()),
                     latency_clamped: false,
                     raw_latency: 0,
+                    underruns: 0,
                 });
             }
         }
@@ -2063,8 +2225,20 @@ impl CompiledGraph {
                     health.push(PluginHealthSnapshot {
                         instance_id: processor.instance_id,
                         health: health_state,
+                        reason: match health_state {
+                            PluginHealth::Available => None,
+                            PluginHealth::BypassedUnhealthy => {
+                                Some("plugin_heartbeat_stale".to_owned())
+                            }
+                            PluginHealth::Crashed => Some("plugin_child_exited_or_hung".to_owned()),
+                            PluginHealth::IntentionallyClosed => {
+                                Some("plugin_intentionally_closed".to_owned())
+                            }
+                            PluginHealth::Unavailable => Some("plugin_unavailable".to_owned()),
+                        },
                         latency_clamped: is_clamped,
                         raw_latency: raw_lat,
+                        underruns: chain.underrun_count(),
                     });
                     let current_lat = processor.latency_samples.load(Ordering::Acquire);
                     let dynamic_lat = sandbox_latency(chain, self.block_frames);
@@ -2307,6 +2481,16 @@ impl CompiledGraph {
                 let state = match &processor.processor {
                     CompiledProcessorKind::BuiltIn(_) => continue,
                     CompiledProcessorKind::SandboxGain(chain) => {
+                        // A crashed, unavailable or closed child has no live state
+                        // to report. Keep the project's last persisted state for it
+                        // rather than refusing to save every other track.
+                        if !matches!(
+                            chain.health(),
+                            float_plugin_sandbox::PluginHealth::Available
+                                | float_plugin_sandbox::PluginHealth::BypassedUnhealthy
+                        ) {
+                            continue;
+                        }
                         chain.save_state().map_err(|error| {
                             GraphCompileError::PluginStateCapture {
                                 instance: processor.instance_id,
@@ -2353,13 +2537,25 @@ impl CompiledGraph {
         }
     }
 
+    /// Clears stateful processor history before a deterministic offline pass.
+    ///
+    /// Offline graphs are retained to avoid repeatedly launching native plug-in
+    /// children. Reset is sent on the control side, never from the RT callback.
+    pub(crate) fn reset_for_offline_render(&self) -> Result<(), GraphCompileError> {
+        for processor in self.tracks.iter().flat_map(|track| &track.processors) {
+            processor.reset_for_offline_render()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn render_block(
         &self,
         timeline_start: u64,
         output: &mut [f32],
         events: &mut crate::event::RtEventReceiver,
+        transport: TransportRenderContext,
     ) {
-        self.render_block_impl(timeline_start, output, Some(events));
+        self.render_block_impl(timeline_start, output, Some(events), transport);
         self.master_meter.capture(output);
     }
 
@@ -2382,7 +2578,17 @@ impl CompiledGraph {
 
     /// Renders through the same compiled graph code without an RT event source.
     pub fn render_offline_block(&self, timeline_start: u64, output: &mut [f32]) {
-        self.render_block_impl(timeline_start, output, None);
+        self.render_block_impl(
+            timeline_start,
+            output,
+            None,
+            TransportRenderContext {
+                playing: true,
+                loop_enabled: self.loop_region.enabled(),
+                loop_start: self.loop_region.start(),
+                loop_end: self.loop_region.end(),
+            },
+        );
         self.master_meter.capture(output);
     }
 
@@ -2450,11 +2656,12 @@ impl CompiledGraph {
         Some(meter.snapshot(instance, gain_reduction_db))
     }
 
-    /// Plays one note on a built-in instrument for audition, off the timeline.
+    /// Plays one note on an instrument for audition, off the timeline.
     ///
     /// A velocity of zero releases the note, following the MIDI convention, so
     /// one entry point serves both a drum pad's one-shot and a held key. Voice
-    /// state is atomic, so this is safe to call while the callback renders.
+    /// Built-in voice state and the sandbox note queue can be updated while the
+    /// callback renders. A rejected or full sandbox queue reports failure.
     pub fn trigger_instrument_note(&self, instance: InstanceId, note: u8, velocity: u8) -> bool {
         for track in &self.tracks {
             let Some(processor) = track
@@ -2464,15 +2671,28 @@ impl CompiledGraph {
             else {
                 continue;
             };
-            if !processor.is_instrument() || processor.bypassed.load(Ordering::Acquire) {
+            if processor.bypassed.load(Ordering::Acquire) {
                 return false;
             }
-            if velocity == 0 {
-                processor.note_off(note);
-            } else {
-                processor.note_on(note, velocity);
-            }
-            return true;
+            return match &processor.processor {
+                CompiledProcessorKind::BuiltIn(instrument) if instrument.is_instrument() => {
+                    if velocity == 0 {
+                        instrument.note_off(note);
+                    } else {
+                        instrument.note_on(note, velocity);
+                    }
+                    true
+                }
+                CompiledProcessorKind::SandboxGain(chain) if chain.is_instrument() => chain
+                    .push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                        channel: 0,
+                        sample_offset: 0,
+                        key: note,
+                        velocity,
+                        note_on: velocity != 0,
+                    }),
+                _ => false,
+            };
         }
         false
     }
@@ -2575,10 +2795,11 @@ impl CompiledGraph {
         timeline_start: u64,
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
+        transport: TransportRenderContext,
     ) {
         let frames = output.len() / 2;
         if frames <= self.block_frames || self.tracks.iter().all(|track| track.staged.is_none()) {
-            self.render_chunk(timeline_start, output, events, 0);
+            self.render_chunk(timeline_start, output, events, 0, transport);
             return;
         }
         // A sandbox call carries at most `block_frames`. Longer renders are split
@@ -2592,6 +2813,7 @@ impl CompiledGraph {
                 &mut output[offset * 2..(offset + chunk) * 2],
                 events.as_deref_mut(),
                 offset,
+                transport,
             );
             offset += chunk;
         }
@@ -2603,9 +2825,17 @@ impl CompiledGraph {
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
         event_base: usize,
+        transport: TransportRenderContext,
     ) {
         let offline = events.is_none();
         let idle = self.timeline_idle.load(Ordering::Relaxed);
+        let transport_info = self.transport_info(
+            timeline_start,
+            transport.playing,
+            transport.loop_enabled,
+            transport.loop_start,
+            transport.loop_end,
+        );
         output.fill(0.0);
         let frames = output.len() / 2;
         assert!(
@@ -2704,11 +2934,23 @@ impl CompiledGraph {
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
-                        self.run_stages(track_index, timeline_start, frames, offline);
+                        self.run_stages(
+                            track_index,
+                            timeline_start,
+                            frames,
+                            offline,
+                            &transport_info,
+                        );
                         self.finish_staged_track(track_index, timeline_start, frames, None);
                     }
                 }
-                TrackKind::Bus => self.render_bus(track_index, timeline_start, frames, offline),
+                TrackKind::Bus => self.render_bus(
+                    track_index,
+                    timeline_start,
+                    frames,
+                    offline,
+                    &transport_info,
+                ),
                 TrackKind::Master => {}
             }
         }
@@ -2757,14 +2999,27 @@ impl CompiledGraph {
             if master.hosted_chain.is_some() {
                 self.finish_hosted_track_to_output(master_index, timeline_start, frames, output);
             } else if master.staged.is_some() {
-                self.run_stages(master_index, timeline_start, frames, offline);
+                self.run_stages(
+                    master_index,
+                    timeline_start,
+                    frames,
+                    offline,
+                    &transport_info,
+                );
                 self.finish_staged_track(master_index, timeline_start, frames, Some(output));
             }
         }
     }
 
     /// Mixes a bus track's sends and plug-in routes, then runs its chain.
-    fn render_bus(&self, track_index: usize, timeline_start: u64, frames: usize, offline: bool) {
+    fn render_bus(
+        &self,
+        track_index: usize,
+        timeline_start: u64,
+        frames: usize,
+        offline: bool,
+        transport: &SandboxTransportInfo,
+    ) {
         let track = &self.tracks[track_index];
         for frame in 0..frames {
             let mut left = 0.0;
@@ -2817,7 +3072,7 @@ impl CompiledGraph {
                     track.apply_staged_foreign_automation(staged, timeline_sample, frame);
                 }
             }
-            self.run_stages(track_index, timeline_start, frames, offline);
+            self.run_stages(track_index, timeline_start, frames, offline, transport);
             self.finish_staged_track(track_index, timeline_start, frames, None);
         }
     }
@@ -2906,7 +3161,14 @@ impl CompiledGraph {
     }
 
     /// Runs a staged track chain on its plane, from the first sandbox onward.
-    fn run_stages(&self, track_index: usize, timeline_start: u64, frames: usize, offline: bool) {
+    fn run_stages(
+        &self,
+        track_index: usize,
+        timeline_start: u64,
+        frames: usize,
+        offline: bool,
+        transport: &SandboxTransportInfo,
+    ) {
         use crate::bus_stage::{load, store};
         let track = &self.tracks[track_index];
         let Some(staged) = &track.staged else {
@@ -2991,16 +3253,18 @@ impl CompiledGraph {
                         continue;
                     }
                     let block = if offline {
+                        stage.chain.push_transport_info(*transport);
                         stage.chain.process_bus_buffers_offline_block(
                             frames,
                             &stage.inputs,
                             &stage.outputs,
                         )
                     } else {
-                        stage.chain.process_bus_buffers_rt_block(
+                        stage.chain.process_bus_buffers_rt_block_with_transport(
                             frames,
                             &stage.inputs,
                             &stage.outputs,
+                            Some(transport),
                         )
                     };
                     for (position, fifos) in stage.fifos.iter().enumerate() {
@@ -3272,6 +3536,7 @@ impl CompiledGraph {
             track.processors[processor].midi_event_external(
                 track.hosted_chain.as_ref(),
                 kind,
+                0,
                 sample_offset,
             );
         }
@@ -3284,6 +3549,66 @@ impl CompiledGraph {
             .saturating_sub(1);
         segments[index].bpm()
     }
+
+    fn transport_info(
+        &self,
+        timeline_start: u64,
+        playing: bool,
+        loop_enabled: bool,
+        loop_start: u64,
+        loop_end: u64,
+    ) -> SandboxTransportInfo {
+        let sample = i64::try_from(timeline_start).unwrap_or(i64::MAX).max(0);
+        let beat = self
+            .tempo_map
+            .sample_to_beat(SampleTime::new(sample).unwrap_or(SampleTime::ZERO));
+        let (signature, bar_start_ticks) = meter_position(&self.meter_map, beat);
+        let mut flags = TRANSPORT_FLAG_VALID;
+        if playing {
+            flags |= TRANSPORT_FLAG_PLAYING;
+        }
+        if loop_enabled && loop_start < loop_end {
+            flags |= TRANSPORT_FLAG_CYCLING;
+        }
+        let _ = (loop_start, loop_end); // Cycle range is not part of the current ABI.
+        SandboxTransportInfo {
+            sample_rate: f64::from(self.sample_rate),
+            tempo: self.tempo_at_sample(sample),
+            project_time_samples: sample,
+            project_time_music: beat.get() as f64 / TICKS_PER_QUARTER as f64,
+            bar_position_music: bar_start_ticks as f64 / TICKS_PER_QUARTER as f64,
+            time_sig_numerator: i32::from(signature.numerator()),
+            time_sig_denominator: i32::from(signature.denominator()),
+            flags,
+            _reserved: [0; 3],
+        }
+    }
+}
+
+fn meter_position(meter_map: &MeterMap, beat: BeatTick) -> (TimeSignature, i64) {
+    let segments = meter_map.segments();
+    let index = segments
+        .partition_point(|segment| segment.start_beat() <= beat)
+        .saturating_sub(1);
+    let segment = &segments[index];
+    let signature = segment.time_signature();
+    let bar_ticks = TICKS_PER_QUARTER
+        .saturating_mul(4)
+        .checked_div(i64::from(signature.denominator()))
+        .unwrap_or(0)
+        .saturating_mul(i64::from(signature.numerator()));
+    let anchor = segment.start_beat().get();
+    let bar_start = if bar_ticks > 0 {
+        anchor.saturating_add(
+            beat.get()
+                .saturating_sub(anchor)
+                .div_euclid(bar_ticks)
+                .saturating_mul(bar_ticks),
+        )
+    } else {
+        anchor
+    };
+    (signature, bar_start)
 }
 
 fn mix_ramp_samples(sample_rate: u32) -> u32 {
@@ -3292,13 +3617,32 @@ fn mix_ramp_samples(sample_rate: u32) -> u32 {
 
 impl Drop for CompiledGraph {
     fn drop(&mut self) {
+        let mut chains: HashMap<usize, (Arc<SandboxGainChain>, usize)> = HashMap::new();
         for track in &self.tracks {
             for processor in &track.processors {
-                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor
-                    && Arc::strong_count(chain) == 1
-                {
-                    chain.shutdown_child();
+                if let CompiledProcessorKind::SandboxGain(chain) = &processor.processor {
+                    let key = Arc::as_ptr(chain) as usize;
+                    let entry = chains.entry(key).or_insert_with(|| (Arc::clone(chain), 0));
+                    entry.1 += 1;
                 }
+            }
+            if let Some(staged) = &track.staged {
+                for segment in &staged.segments {
+                    if let StageSegment::Foreign(stage) = segment {
+                        let key = Arc::as_ptr(&stage.chain) as usize;
+                        let entry = chains
+                            .entry(key)
+                            .or_insert_with(|| (Arc::clone(&stage.chain), 0));
+                        entry.1 += 1;
+                    }
+                }
+            }
+        }
+        for (chain, internal_refs) in chains.into_values() {
+            if Arc::strong_count(&chain) == internal_refs + 1 {
+                // +1 is this temporary Drop-local Arc. Other graph generations
+                // or the live RT graph keep the tenant alive until their own Drop.
+                chain.shutdown_child();
             }
         }
         assert!(
@@ -3319,6 +3663,7 @@ struct CompiledTrack {
     kind: TrackKind,
     clips: Vec<CompiledClip>,
     midi_notes: Vec<CompiledMidiNote>,
+    midi_note_off_indices: Vec<usize>,
     midi_events: Vec<CompiledMidiEvent>,
     sample_rate: u32,
     processors: Vec<CompiledProcessor>,
@@ -3343,6 +3688,23 @@ struct CompiledTrack {
 }
 
 impl CompiledTrack {
+    fn note_ons_at(&self, sample: i64) -> &[CompiledMidiNote] {
+        let range = equal_sample_range_by(&self.midi_notes, sample, |note| note.start_sample);
+        &self.midi_notes[range]
+    }
+
+    fn note_off_indices_at(&self, sample: i64) -> &[usize] {
+        let range = equal_sample_range_by(&self.midi_note_off_indices, sample, |&index| {
+            self.midi_notes[index].end_sample
+        });
+        &self.midi_note_off_indices[range]
+    }
+
+    fn midi_events_at(&self, sample: i64) -> &[CompiledMidiEvent] {
+        let range = equal_sample_range_by(&self.midi_events, sample, |event| event.sample);
+        &self.midi_events[range]
+    }
+
     fn render_sample_pre_fader(
         &self,
         timeline_sample: i64,
@@ -3410,7 +3772,7 @@ impl CompiledTrack {
             for &processor in &self.instrument_processors {
                 self.processors[processor].reset_instrument();
             }
-            self.for_each_controller_chase(source_sample, |kind| {
+            self.for_each_controller_chase(source_sample, |_, kind| {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].midi_event(kind);
                 }
@@ -3425,22 +3787,21 @@ impl CompiledTrack {
                 }
             }
         }
-        for event in &self.midi_events {
+        for event in self.midi_events_at(source_sample) {
             if event.event_at(source_sample) {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].midi_event(event.kind);
                 }
             }
         }
-        for note in &self.midi_notes {
-            if note.note_off_at(source_sample) {
-                for &processor in &self.instrument_processors {
-                    self.processors[processor].note_off(note.key);
-                }
+        for &note_index in self.note_off_indices_at(source_sample) {
+            let note = &self.midi_notes[note_index];
+            for &processor in &self.instrument_processors {
+                self.processors[processor].note_off(note.key);
             }
         }
-        for note in &self.midi_notes {
-            if note.note_on_at(source_sample) {
+        for note in self.note_ons_at(source_sample) {
+            if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.instrument_processors {
                     self.processors[processor].note_on(note.key, note.velocity);
                 }
@@ -3665,15 +4026,17 @@ impl CompiledTrack {
                     self.processors[processor].note_off_external(
                         self.hosted_chain.as_ref(),
                         note.key,
+                        note.channel,
                         sample_offset,
                     );
                 }
             }
-            self.for_each_controller_chase(source_sample, |kind| {
+            self.for_each_controller_chase(source_sample, |channel, kind| {
                 for &processor in &self.external_midi_processors {
                     self.processors[processor].midi_event_external(
                         self.hosted_chain.as_ref(),
                         kind,
+                        channel,
                         sample_offset,
                     );
                 }
@@ -3686,6 +4049,7 @@ impl CompiledTrack {
                                 self.hosted_chain.as_ref(),
                                 note.key,
                                 note.velocity,
+                                note.channel,
                                 sample_offset,
                             );
                         }
@@ -3693,35 +4057,37 @@ impl CompiledTrack {
                 }
             }
         }
-        for event in &self.midi_events {
+        for event in self.midi_events_at(source_sample) {
             if event.event_at(source_sample) {
                 for &processor in &self.external_midi_processors {
                     self.processors[processor].midi_event_external(
                         self.hosted_chain.as_ref(),
                         event.kind,
+                        event.channel,
                         sample_offset,
                     );
                 }
             }
         }
-        for note in &self.midi_notes {
-            if note.note_off_at(source_sample) {
-                for &processor in &self.external_midi_processors {
-                    self.processors[processor].note_off_external(
-                        self.hosted_chain.as_ref(),
-                        note.key,
-                        sample_offset,
-                    );
-                }
+        for &note_index in self.note_off_indices_at(source_sample) {
+            let note = &self.midi_notes[note_index];
+            for &processor in &self.external_midi_processors {
+                self.processors[processor].note_off_external(
+                    self.hosted_chain.as_ref(),
+                    note.key,
+                    note.channel,
+                    sample_offset,
+                );
             }
         }
-        for note in &self.midi_notes {
-            if note.note_on_at(source_sample) {
+        for note in self.note_ons_at(source_sample) {
+            if !note.muted.load(Ordering::Acquire) {
                 for &processor in &self.external_midi_processors {
                     self.processors[processor].note_on_external(
                         self.hosted_chain.as_ref(),
                         note.key,
                         note.velocity,
+                        note.channel,
                         sample_offset,
                     );
                 }
@@ -3729,7 +4095,11 @@ impl CompiledTrack {
         }
     }
 
-    fn for_each_controller_chase(&self, source_sample: i64, dispatch: impl FnMut(MidiEventKind)) {
+    fn for_each_controller_chase(
+        &self,
+        source_sample: i64,
+        dispatch: impl FnMut(u8, MidiEventKind),
+    ) {
         for_each_controller_chase(&self.midi_events, source_sample, dispatch);
     }
 
@@ -3842,6 +4212,20 @@ struct PooledProcessor {
 }
 
 impl BuiltinProcessorPool {
+    /// Removes foreign processors which the caller explicitly wants to recreate.
+    ///
+    /// Keeping the rest of the pool lets a targeted retry replace one sandbox
+    /// generation without restarting healthy plug-ins elsewhere in the project.
+    pub fn without_foreign_instances(
+        mut self,
+        instances: impl IntoIterator<Item = InstanceId>,
+    ) -> Self {
+        for instance in instances {
+            self.foreign.remove(&instance);
+        }
+        self
+    }
+
     fn adopt_foreign(
         &self,
         effect: &float_core::EffectInstance,
@@ -3911,64 +4295,79 @@ struct CompiledProcessor {
 fn for_each_controller_chase(
     events: &[CompiledMidiEvent],
     source_sample: i64,
-    mut dispatch: impl FnMut(MidiEventKind),
+    mut dispatch: impl FnMut(u8, MidiEventKind),
 ) {
-    dispatch(MidiEventKind::PitchBend { value: 8_192 });
-    let mut pitch_bend = None;
-    let mut pressure = None;
+    let mut active_channels = [false; 16];
+    active_channels[0] = true;
     for event in events {
-        if event.sample >= source_sample || event.muted.load(Ordering::Acquire) {
+        active_channels[usize::from(event.channel.min(15))] = true;
+    }
+    for channel in 0..16 {
+        if !active_channels[usize::from(channel)] {
             continue;
         }
-        match event.kind {
-            MidiEventKind::PitchBend { .. } => pitch_bend = Some(event.kind),
-            MidiEventKind::ChannelPressure { .. } => pressure = Some(event.kind),
-            MidiEventKind::ControlChange { .. } => {}
-        }
-    }
-    if let Some(kind) = pitch_bend {
-        dispatch(kind);
-    }
-    dispatch(MidiEventKind::ChannelPressure { value: 0 });
-    if let Some(kind) = pressure {
-        dispatch(kind);
-    }
-    for (index, event) in events.iter().enumerate() {
-        let MidiEventKind::ControlChange { controller, .. } = event.kind else {
-            continue;
-        };
-        if events[..index].iter().any(|previous| {
-            matches!(
-                previous.kind,
-                MidiEventKind::ControlChange {
-                    controller: previous_controller,
-                    ..
-                } if previous_controller == controller
-            )
+        dispatch(channel, MidiEventKind::PitchBend { value: 8_192 });
+        let mut pitch = None;
+        let mut pressure = None;
+        let mut program = None;
+        for event in events.iter().filter(|event| {
+            event.channel == channel
+                && event.sample < source_sample
+                && !event.muted.load(Ordering::Acquire)
         }) {
-            continue;
+            match event.kind {
+                MidiEventKind::PitchBend { .. } => pitch = Some(event.kind),
+                MidiEventKind::ChannelPressure { .. } => pressure = Some(event.kind),
+                MidiEventKind::ProgramChange { .. } => program = Some(event.kind),
+                MidiEventKind::ControlChange { .. } => {}
+            }
         }
-        dispatch(MidiEventKind::ControlChange {
-            controller,
-            value: 0,
-        });
-        let mut latest = None;
-        for candidate in events {
-            if candidate.sample >= source_sample || candidate.muted.load(Ordering::Acquire) {
+        if let Some(kind) = pitch {
+            dispatch(channel, kind);
+        }
+        dispatch(channel, MidiEventKind::ChannelPressure { value: 0 });
+        if let Some(kind) = pressure {
+            dispatch(channel, kind);
+        }
+        if let Some(kind) = program {
+            dispatch(channel, kind);
+        }
+        for (index, event) in events.iter().enumerate() {
+            let MidiEventKind::ControlChange { controller, .. } = event.kind else {
+                continue;
+            };
+            if event.channel != channel
+                || events[..index].iter().any(|previous| {
+                    previous.channel == channel
+                        && matches!(previous.kind,
+                    MidiEventKind::ControlChange { controller: previous_controller, .. }
+                        if previous_controller == controller)
+                })
+            {
                 continue;
             }
-            if matches!(
-                candidate.kind,
+            dispatch(
+                channel,
                 MidiEventKind::ControlChange {
-                    controller: candidate_controller,
-                    ..
-                } if candidate_controller == controller
-            ) {
-                latest = Some(candidate.kind);
+                    controller,
+                    value: 0,
+                },
+            );
+            let latest = events
+                .iter()
+                .filter(|candidate| {
+                    candidate.channel == channel
+                        && candidate.sample < source_sample
+                        && !candidate.muted.load(Ordering::Acquire)
+                        && matches!(candidate.kind,
+                        MidiEventKind::ControlChange { controller: candidate_controller, .. }
+                            if candidate_controller == controller)
+                })
+                .last()
+                .map(|candidate| candidate.kind);
+            if let Some(kind) = latest {
+                dispatch(channel, kind);
             }
-        }
-        if let Some(kind) = latest {
-            dispatch(kind);
         }
     }
 }
@@ -3982,16 +4381,22 @@ enum CompiledProcessorKind {
     },
 }
 
-fn midi_event_bytes(kind: MidiEventKind) -> [u8; 3] {
+fn midi_event_bytes(kind: MidiEventKind, channel: u8) -> [u8; 3] {
+    let channel = channel.min(15);
     match kind {
         MidiEventKind::PitchBend { value } => {
             let value = value.min(16_383);
-            [0xE0, (value & 0x7f) as u8, ((value >> 7) & 0x7f) as u8]
+            [
+                0xE0 | channel,
+                (value & 0x7f) as u8,
+                ((value >> 7) & 0x7f) as u8,
+            ]
         }
         MidiEventKind::ControlChange { controller, value } => {
-            [0xB0, controller.min(127), value.min(127)]
+            [0xB0 | channel, controller.min(127), value.min(127)]
         }
-        MidiEventKind::ChannelPressure { value } => [0xD0, value.min(127), 0],
+        MidiEventKind::ChannelPressure { value } => [0xD0 | channel, value.min(127), 0],
+        MidiEventKind::ProgramChange { program } => [0xC0 | channel, program.min(127), 0],
     }
 }
 
@@ -4040,6 +4445,7 @@ impl CompiledProcessor {
                 MidiEventKind::ChannelPressure { value } => {
                     processor.channel_pressure(value.min(127));
                 }
+                MidiEventKind::ProgramChange { .. } => {}
             }
         }
     }
@@ -4048,9 +4454,10 @@ impl CompiledProcessor {
         &self,
         hosted_chain: Option<&RetainedClapChain>,
         kind: MidiEventKind,
+        channel: u8,
         sample_offset: u32,
     ) -> bool {
-        let data = midi_event_bytes(kind);
+        let data = midi_event_bytes(kind, channel);
         match &self.processor {
             CompiledProcessorKind::Hosted { chain_index, .. } => {
                 hosted_chain.is_some_and(|chain| {
@@ -4058,6 +4465,7 @@ impl CompiledProcessor {
                         *chain_index,
                         RetainedMidiEvent {
                             sample_offset,
+                            channel,
                             message: RetainedMidiMessage::Raw(data),
                         },
                     )
@@ -4078,6 +4486,7 @@ impl CompiledProcessor {
         hosted_chain: Option<&RetainedClapChain>,
         note: u8,
         velocity: u8,
+        channel: u8,
         sample_offset: u32,
     ) -> bool {
         match &self.processor {
@@ -4087,6 +4496,7 @@ impl CompiledProcessor {
                         *chain_index,
                         RetainedNoteEvent {
                             sample_offset,
+                            channel,
                             key: note,
                             velocity,
                             note_on: true,
@@ -4096,6 +4506,7 @@ impl CompiledProcessor {
             }
             CompiledProcessorKind::SandboxGain(processor) => {
                 processor.push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                    channel,
                     sample_offset,
                     key: note,
                     velocity,
@@ -4110,6 +4521,7 @@ impl CompiledProcessor {
         &self,
         hosted_chain: Option<&RetainedClapChain>,
         note: u8,
+        channel: u8,
         sample_offset: u32,
     ) -> bool {
         match &self.processor {
@@ -4119,6 +4531,7 @@ impl CompiledProcessor {
                         *chain_index,
                         RetainedNoteEvent {
                             sample_offset,
+                            channel,
                             key: note,
                             velocity: 0,
                             note_on: false,
@@ -4128,6 +4541,7 @@ impl CompiledProcessor {
             }
             CompiledProcessorKind::SandboxGain(processor) => {
                 processor.push_note_event(float_plugin_sandbox::SandboxNoteEvent {
+                    channel,
                     sample_offset,
                     key: note,
                     velocity: 0,
@@ -4142,6 +4556,24 @@ impl CompiledProcessor {
         if let CompiledProcessorKind::BuiltIn(processor) = &self.processor {
             processor.reset_instrument();
         }
+    }
+
+    fn reset_for_offline_render(&self) -> Result<(), GraphCompileError> {
+        match &self.processor {
+            CompiledProcessorKind::BuiltIn(processor) => {
+                processor.reset_state();
+            }
+            CompiledProcessorKind::SandboxGain(processor) => {
+                processor.reset_for_offline_render().map_err(|error| {
+                    GraphCompileError::PluginStateCapture {
+                        instance: self.instance_id,
+                        message: format!("offline processor reset failed: {error}"),
+                    }
+                })?
+            }
+            CompiledProcessorKind::Hosted { .. } => {}
+        }
+        Ok(())
     }
 
     fn set_tempo(&self, bpm: f64) {
@@ -4856,6 +5288,7 @@ struct CompiledMidiNote {
     end_sample: i64,
     key: u8,
     velocity: u8,
+    channel: u8,
     frequency_hz: f64,
     muted: std::sync::atomic::AtomicBool,
 }
@@ -4864,7 +5297,113 @@ struct CompiledMidiEvent {
     clip_id: float_core::ClipId,
     sample: i64,
     kind: MidiEventKind,
+    channel: u8,
     muted: AtomicBool,
+}
+
+fn equal_sample_range_by<T>(
+    sorted: &[T],
+    sample: i64,
+    mut sample_of: impl FnMut(&T) -> i64,
+) -> std::ops::Range<usize> {
+    let first = sorted.partition_point(|item| sample_of(item) < sample);
+    let end = first + sorted[first..].partition_point(|item| sample_of(item) == sample);
+    first..end
+}
+
+#[cfg(test)]
+mod midi_event_index_tests {
+    use super::{CompiledMidiEvent, CompiledMidiNote, equal_sample_range_by};
+    use float_core::MidiEventKind;
+    use std::sync::atomic::AtomicBool;
+
+    fn note(start_sample: i64, end_sample: i64, key: u8) -> CompiledMidiNote {
+        CompiledMidiNote {
+            clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+            start_sample,
+            end_sample,
+            key,
+            velocity: 100,
+            channel: 0,
+            frequency_hz: 440.0,
+            muted: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn note_and_controller_event_ranges_keep_all_same_sample_events() {
+        let notes = vec![
+            note(2, 4, 60),
+            note(5, 9, 62),
+            note(5, 8, 64),
+            note(6, 9, 67),
+            note(10, 11, 65),
+        ];
+        let starts = equal_sample_range_by(&notes, 5, |note| note.start_sample);
+        assert_eq!(
+            notes[starts]
+                .iter()
+                .map(|note| note.key)
+                .collect::<Vec<_>>(),
+            [62, 64]
+        );
+
+        let mut end_indices = (0..notes.len()).collect::<Vec<_>>();
+        end_indices.sort_by_key(|&index| (notes[index].end_sample, index));
+        let ends = equal_sample_range_by(&end_indices, 9, |&index| notes[index].end_sample);
+        assert_eq!(
+            end_indices[ends]
+                .iter()
+                .map(|&index| notes[index].key)
+                .collect::<Vec<_>>(),
+            [62, 67]
+        );
+
+        let events = vec![
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 5,
+                kind: MidiEventKind::PitchBend { value: 9_000 },
+                channel: 0,
+                muted: AtomicBool::new(false),
+            },
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 5,
+                kind: MidiEventKind::ControlChange {
+                    controller: 1,
+                    value: 64,
+                },
+                channel: 0,
+                muted: AtomicBool::new(true),
+            },
+            CompiledMidiEvent {
+                clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
+                sample: 7,
+                kind: MidiEventKind::ChannelPressure { value: 90 },
+                channel: 0,
+                muted: AtomicBool::new(false),
+            },
+        ];
+        let same_sample = equal_sample_range_by(&events, 5, |event| event.sample);
+        assert_eq!(same_sample.len(), 2);
+        assert!(events[same_sample.start].event_at(5));
+        assert!(!events[same_sample.start + 1].event_at(5));
+    }
+
+    #[test]
+    fn event_sample_lookup_uses_binary_search_comparisons() {
+        use std::cell::Cell;
+
+        let samples = (0..100_000_i64).collect::<Vec<_>>();
+        let comparisons = Cell::new(0);
+        let range = equal_sample_range_by(&samples, 99_999, |sample| {
+            comparisons.set(comparisons.get() + 1);
+            *sample
+        });
+        assert_eq!(range, 99_999..100_000);
+        assert!(comparisons.get() <= 40, "{} comparisons", comparisons.get());
+    }
 }
 
 impl CompiledMidiEvent {
@@ -4881,6 +5420,7 @@ impl Clone for CompiledMidiNote {
             end_sample: self.end_sample,
             key: self.key,
             velocity: self.velocity,
+            channel: self.channel,
             frequency_hz: self.frequency_hz,
             muted: std::sync::atomic::AtomicBool::new(self.muted.load(Ordering::Acquire)),
         }
@@ -4892,14 +5432,6 @@ impl CompiledMidiNote {
         !self.muted.load(Ordering::Acquire)
             && self.start_sample < timeline_sample
             && timeline_sample < self.end_sample
-    }
-
-    fn note_on_at(&self, timeline_sample: i64) -> bool {
-        !self.muted.load(Ordering::Acquire) && timeline_sample == self.start_sample
-    }
-
-    fn note_off_at(&self, timeline_sample: i64) -> bool {
-        timeline_sample == self.end_sample
     }
 
     fn render_sample(
@@ -5088,6 +5620,7 @@ fn compile_midi_notes(
                 end_sample,
                 key: note.key,
                 velocity: note.velocity,
+                channel: note.channel.min(15),
                 frequency_hz: 440.0_f64 * 2.0_f64.powf((f64::from(note.key) - 69.0) / 12.0),
                 muted: std::sync::atomic::AtomicBool::new(muted),
             });
@@ -5122,6 +5655,7 @@ fn compile_midi_events(
             clip_id,
             sample: tempo_map.beat_to_sample(tick).get(),
             kind: event.kind,
+            channel: event.channel.min(15),
             muted: AtomicBool::new(muted),
         });
     }
@@ -5197,6 +5731,34 @@ fn self_clap_binary_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod automation_tests {
     use super::*;
+
+    #[test]
+    fn transport_meter_position_respects_eighth_and_quarter_note_denominators() {
+        let six_eighths = TimeSignature::new(6, 8).unwrap();
+        let seven_quarters = TimeSignature::new(7, 4).unwrap();
+        let map = MeterMap::new(vec![
+            float_core::MeterSegment::new(BeatTick::ZERO, six_eighths).unwrap(),
+            float_core::MeterSegment::new(
+                BeatTick::new(6 * TICKS_PER_QUARTER).unwrap(),
+                seven_quarters,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+
+        let (signature, bar) =
+            meter_position(&map, BeatTick::new(5 * TICKS_PER_QUARTER / 2).unwrap());
+        assert_eq!(signature, six_eighths);
+        assert_eq!(bar, 0);
+
+        let (signature, bar) = meter_position(&map, BeatTick::new(12 * TICKS_PER_QUARTER).unwrap());
+        assert_eq!(signature, seven_quarters);
+        assert_eq!(bar, 6 * TICKS_PER_QUARTER);
+
+        let (signature, bar) = meter_position(&map, BeatTick::new(14 * TICKS_PER_QUARTER).unwrap());
+        assert_eq!(signature, seven_quarters);
+        assert_eq!(bar, 13 * TICKS_PER_QUARTER);
+    }
 
     fn values(curve: CurveShape) -> CompiledAutomationValues {
         CompiledAutomationValues::new(vec![
@@ -5311,6 +5873,7 @@ mod automation_tests {
             clip_id: float_core::ClipId::from_uuid(uuid::Uuid::nil()),
             sample,
             kind,
+            channel: 0,
             muted: AtomicBool::new(false),
         }
     }
@@ -5351,7 +5914,7 @@ mod automation_tests {
             ),
         ];
         let mut seek = Vec::new();
-        for_each_controller_chase(&events, 100, |kind| seek.push(kind));
+        for_each_controller_chase(&events, 100, |_, kind| seek.push(kind));
         assert_eq!(
             seek,
             vec![
@@ -5379,7 +5942,7 @@ mod automation_tests {
         );
 
         let mut loop_wrap = Vec::new();
-        for_each_controller_chase(&events, 25, |kind| loop_wrap.push(kind));
+        for_each_controller_chase(&events, 25, |_, kind| loop_wrap.push(kind));
         assert_eq!(
             loop_wrap,
             vec![
@@ -5403,21 +5966,44 @@ mod automation_tests {
     }
 
     #[test]
+    fn controller_chase_keeps_channel_state_and_program_change_independent() {
+        let mut channel_one = compiled_event(12, MidiEventKind::ProgramChange { program: 7 });
+        channel_one.channel = 1;
+        let events = vec![channel_one];
+        let mut chased = Vec::new();
+        for_each_controller_chase(&events, 20, |channel, kind| chased.push((channel, kind)));
+        assert!(chased.contains(&(1, MidiEventKind::ProgramChange { program: 7 })));
+        assert!(chased.contains(&(0, MidiEventKind::PitchBend { value: 8_192 })));
+        assert!(chased.contains(&(1, MidiEventKind::PitchBend { value: 8_192 })));
+    }
+
+    #[test]
     fn external_midi_encoding_uses_standard_pitch_bend_cc_and_pressure_messages() {
         assert_eq!(
-            midi_event_bytes(MidiEventKind::PitchBend { value: 0x2345 }),
+            midi_event_bytes(MidiEventKind::PitchBend { value: 0x2345 }, 0),
             [0xE0, 0x45, 0x46]
         );
         assert_eq!(
-            midi_event_bytes(MidiEventKind::ControlChange {
-                controller: 64,
-                value: 127,
-            }),
+            midi_event_bytes(
+                MidiEventKind::ControlChange {
+                    controller: 64,
+                    value: 127,
+                },
+                0
+            ),
             [0xB0, 64, 127]
         );
         assert_eq!(
-            midi_event_bytes(MidiEventKind::ChannelPressure { value: 99 }),
+            midi_event_bytes(MidiEventKind::ChannelPressure { value: 99 }, 0),
             [0xD0, 99, 0]
+        );
+        assert_eq!(
+            midi_event_bytes(MidiEventKind::ProgramChange { program: 5 }, 9),
+            [0xC9, 5, 0]
+        );
+        assert_eq!(
+            midi_event_bytes(MidiEventKind::PitchBend { value: 8_192 }, 16),
+            [0xEF, 0, 64]
         );
     }
 }

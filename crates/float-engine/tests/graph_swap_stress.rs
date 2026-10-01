@@ -74,18 +74,22 @@ fn thousand_graph_swaps_under_active_rt_are_all_reclaimed() {
         )
         .unwrap();
 
-    for index in 0..SWAPS {
+    for _ in 0..SWAPS {
         // Parameter-only commits intentionally update the active graph in place.
         // Exercise actual SharedCell publication explicitly for this swap stress test.
         service_thread.reinstantiate_plugins().unwrap();
-        if index % 64 == 0 {
-            service_thread.collect_retired().unwrap();
-        }
     }
 
     stop.store(true, Ordering::Release);
     let processed_blocks = rt_thread.join().unwrap();
     assert!(processed_blocks > 0, "RT thread must have processed blocks");
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let collected = service_thread.runtime_metrics().unwrap();
+    assert_eq!(collected.graph_swaps, SWAPS + 1);
+    // Every previously published graph has been reclaimed; the current graph
+    // remains active until ordered shutdown below.
+    assert_eq!(collected.graphs_retired, collected.graph_swaps);
 
     // Ordered shutdown reclaims every remaining graph through the Collector; the
     // double-drop audit inside CompiledGraph::drop asserts exactly-once reclamation.

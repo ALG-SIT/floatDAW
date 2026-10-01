@@ -4,20 +4,15 @@ declare const browser: Browser;
 
 /**
  * 初回起動時のProjectStartモーダル（"What would you like to make?"）が表示されている場合、
- * Playwright (project-workflow.spec.ts) と同様に実WebDriverクリックで "Empty project" ボタンを押下し、
+ * 実WebDriverクリックで空プロジェクトのボタンを押下し、
  * モーダルがDOM上から完全に消滅するまで待機します。
  * モーダルが表示されていない場合は何もしません。
  */
 export async function dismissProjectStartModal(): Promise<void> {
   const backdrop = await browser.$(".project-start-backdrop");
   if (await backdrop.isExisting()) {
-    // section.project-start 内の "Empty project" ボタンを特定
-    let emptyButton = await browser.$(
-      "//section[contains(@class, 'project-start')]//button[contains(., 'Empty project')]",
-    );
-    if (!(await emptyButton.isExisting())) {
-      emptyButton = await browser.$("button*=Empty project");
-    }
+    // The user's locale may be Japanese; select the action, not its translated label.
+    const emptyButton = await browser.$('[data-testid="project-start-blank"]');
     await emptyButton.waitForClickable({ timeout: 10_000 });
     await emptyButton.click();
 

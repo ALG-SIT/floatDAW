@@ -6,6 +6,7 @@
 #include <atomic>
 #include <array>
 #include <utility>
+#include <vector>
 
 struct FloatAuCocoaView {
     id controller;
@@ -160,25 +161,54 @@ extern "C" FloatAuCocoaView *float_au_cocoa_view_create(AudioUnit unit, void *li
     if (AudioUnitGetPropertyInfo(unit, kAudioUnitProperty_CocoaUI,
                                  kAudioUnitScope_Global, 0, &size, nullptr) != noErr ||
         size < sizeof(AudioUnitCocoaViewInfo)) return nullptr;
-    AudioUnitCocoaViewInfo info {};
+    // The property is variable length: one bundle URL followed by one class
+    // name per view factory, so it cannot be read into a single struct.
+    std::vector<uint8_t> storage(size);
+    auto &info = *reinterpret_cast<AudioUnitCocoaViewInfo *>(storage.data());
     if (AudioUnitGetProperty(unit, kAudioUnitProperty_CocoaUI,
-                             kAudioUnitScope_Global, 0, &info, &size) != noErr ||
-        !info.mCocoaAUViewBundleLocation || !info.mCocoaAUViewClass[0]) return nullptr;
-    NSBundle *bundle = [NSBundle bundleWithURL:(__bridge NSURL *)info.mCocoaAUViewBundleLocation];
-    if (!bundle) return nullptr;
-    NSString *className = (__bridge NSString *)info.mCocoaAUViewClass[0];
-    Class viewControllerClass = [bundle classNamed:className];
-    if (!viewControllerClass) viewControllerClass = NSClassFromString(className);
-    if (!viewControllerClass) return nullptr;
-    id controller = [viewControllerClass alloc];
-    if (controller) {
-        using InitWithAudioUnit = id (*)(id, SEL, AudioUnit);
-        controller = reinterpret_cast<InitWithAudioUnit>(objc_msgSend)(
-            controller, sel_registerName("initWithAudioUnit:"), unit);
+                             kAudioUnitScope_Global, 0, storage.data(), &size) != noErr) return nullptr;
+    const UInt32 classCount = (size - sizeof(CFURLRef)) / sizeof(CFStringRef);
+    if (!info.mCocoaAUViewBundleLocation || classCount == 0 || !info.mCocoaAUViewClass[0]) {
+        if (info.mCocoaAUViewBundleLocation) CFRelease(info.mCocoaAUViewBundleLocation);
+        for (UInt32 index = 0; index < classCount; ++index) {
+            if (info.mCocoaAUViewClass[index]) CFRelease(info.mCocoaAUViewClass[index]);
+        }
+        return nullptr;
     }
-    if (!controller || ![controller respondsToSelector:@selector(view)]) return nullptr;
-    NSView *view = [controller view];
-    if (!view) return nullptr;
+    // The property hands us retained references (AudioUnitProperties.h).
+    NSURL *bundleURL = (__bridge_transfer NSURL *)info.mCocoaAUViewBundleLocation;
+    NSString *className = (__bridge_transfer NSString *)info.mCocoaAUViewClass[0];
+    for (UInt32 index = 1; index < classCount; ++index) {
+        if (info.mCocoaAUViewClass[index]) CFRelease(info.mCocoaAUViewClass[index]);
+    }
+    NSBundle *bundle = [NSBundle bundleWithURL:bundleURL];
+    if (!bundle) return nullptr;
+    Class factoryClass = [bundle classNamed:className];
+    if (!factoryClass) factoryClass = NSClassFromString(className);
+    if (!factoryClass) return nullptr;
+    id controller = nil;
+    NSView *view = nil;
+    @try {
+        // AUv2 Cocoa UI contract: the class is a view factory conforming to
+        // AUCocoaUIBase; it is created with -init and asked for a view. Calling
+        // any other initializer (for example -initWithAudioUnit:) raises an
+        // unrecognized-selector exception inside plug-ins such as Kontakt 8.
+        if ([factoryClass instancesRespondToSelector:@selector(uiViewForAudioUnit:withSize:)]) {
+            controller = [[factoryClass alloc] init];
+            using UiView = NSView *(*)(id, SEL, AudioUnit, NSSize);
+            view = reinterpret_cast<UiView>(objc_msgSend)(
+                controller, @selector(uiViewForAudioUnit:withSize:), unit, NSZeroSize);
+        } else if ([factoryClass instancesRespondToSelector:sel_registerName("initWithAudioUnit:")]) {
+            using InitWithAudioUnit = id (*)(id, SEL, AudioUnit);
+            controller = reinterpret_cast<InitWithAudioUnit>(objc_msgSend)(
+                [factoryClass alloc], sel_registerName("initWithAudioUnit:"), unit);
+            if ([controller respondsToSelector:@selector(view)]) view = [controller view];
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"float-plugin-host: AU Cocoa view creation raised %@", exception.name);
+        return nullptr;
+    }
+    if (!controller || !view) return nullptr;
     FloatAuCocoaView *result = new FloatAuCocoaView;
     result->controller = controller;
     result->view = view;

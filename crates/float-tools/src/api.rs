@@ -2760,12 +2760,18 @@ pub struct PluginHealthView {
     pub instance_id: String,
     /// Controlled health status.
     pub status: PluginHealthStatus,
+    /// Stable diagnostic code; never includes plugin stderr or filesystem paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Whether the plugin's latency is clamped because it exceeds MAX_SANDBOX_LATENCY_SAMPLES.
     #[serde(default)]
     pub latency_clamped: bool,
     /// The raw (unclamped) latency reported by the plugin.
     #[serde(default)]
     pub raw_latency: u32,
+    /// Lifetime sandbox output misses. Compare deltas across the measured interval.
+    #[serde(default)]
+    pub underruns: u64,
 }
 
 /// Detailed clip state without explanatory prose.
@@ -3544,8 +3550,10 @@ fn plugin_health_views(health: &[float_engine::PluginHealthSnapshot]) -> Vec<Plu
         .map(|entry| PluginHealthView {
             instance_id: entry.instance_id.as_uuid().to_string(),
             status: plugin_health_status(entry.health),
+            reason: entry.reason.clone(),
             latency_clamped: entry.latency_clamped,
             raw_latency: entry.raw_latency,
+            underruns: entry.underruns,
         })
         .collect()
 }
@@ -4555,14 +4563,18 @@ mod tests {
             PluginHealthSnapshot {
                 instance_id: instance,
                 health: PluginHealth::Available,
+                reason: None,
                 latency_clamped: true,
                 raw_latency: 5000,
+                underruns: 42,
             },
             PluginHealthSnapshot {
                 instance_id: instance,
                 health: PluginHealth::Crashed,
+                reason: Some("plugin_child_exited_or_hung".to_owned()),
                 latency_clamped: false,
                 raw_latency: 0,
+                underruns: 0,
             },
         ];
 
@@ -4572,8 +4584,14 @@ mod tests {
         assert_eq!(views[0].status, PluginHealthStatus::Available);
         assert!(views[0].latency_clamped);
         assert_eq!(views[0].raw_latency, 5000);
+        assert_eq!(views[0].underruns, 42);
+        assert_eq!(views[1].underruns, 0);
 
         assert_eq!(views[1].status, PluginHealthStatus::Crashed);
+        assert_eq!(
+            views[1].reason.as_deref(),
+            Some("plugin_child_exited_or_hung")
+        );
         assert!(!views[1].latency_clamped);
         assert_eq!(views[1].raw_latency, 0);
     }
@@ -4584,8 +4602,10 @@ mod tests {
         let health = vec![PluginHealthSnapshot {
             instance_id: instance,
             health: PluginHealth::Available,
+            reason: None,
             latency_clamped: true,
             raw_latency: 5000,
+            underruns: 0,
         }];
 
         let fidelity = preview_fidelity_with_health(&[], &health);

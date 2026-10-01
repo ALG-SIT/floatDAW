@@ -429,6 +429,8 @@ export const nb: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Kanaltrykk",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC-nummer",
 
   "clip.title": "Klipp",
@@ -763,6 +765,7 @@ export const nb: Record<MessageKey, string> = {
   "hub.loadingProject": "Åpner prosjekt …",
   "hub.creatingProject": "Oppretter nytt prosjekt …",
   "hub.loadingEngine": "Forbereder lydmotoren …",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Oppstartsfeil",
   "hub.retry": "Prøv igjen",
   "hub.backToHub": "Tilbake til start",
@@ -812,6 +815,9 @@ export const nb: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Kunne ikke oppdatere parameteren. Forrige verdi er gjenopprettet.",
   "pluginEditor.loading": "Laster inn plugin-redigering …",
   "pluginEditor.noParameters": "Ingen redigerbare parametere tilgjengelig for denne pluginen.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Kunne ikke åpne plugin-redigering: {message}",
+  "pluginEditor.fallbackNotice": "Nativ redigering er utilgjengelig. Viser generisk parameter-redigering.",
 
   "settings.tabPlugins": "Plugins",
   "plugins.searchPlaceholder": "Søk etter plugins …",

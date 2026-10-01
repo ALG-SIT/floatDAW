@@ -66,7 +66,9 @@ pub fn extract_mix_features(
         return None;
     }
     let (left, right): (Vec<f64>, Vec<f64>) = interleaved
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|frame| (f64::from(frame[0]), f64::from(frame[1])))
         .unzip();
 

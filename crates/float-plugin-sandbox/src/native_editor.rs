@@ -14,6 +14,8 @@ mod platform {
             width: c_int,
             height: c_int,
             title: *const c_char,
+            resize_context: *mut c_void,
+            resize_callback: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
         ) -> *mut c_void;
         pub fn float_native_editor_release_content(content: *mut c_void);
         pub fn float_native_editor_is_open(
@@ -28,7 +30,11 @@ mod platform {
             height: c_int,
         ) -> c_int;
         pub fn float_native_editor_pump();
+        pub fn float_native_main_run_loop_pump();
+        pub fn float_native_fast_exit(code: c_int) -> !;
         pub fn float_native_editor_close(window: *mut c_void);
+        pub fn float_native_prepare_appkit();
+        pub fn float_native_appkit_activation_policy() -> c_int;
     }
 }
 
@@ -46,6 +52,38 @@ pub struct NativeEditor {
 }
 
 impl NativeEditor {
+    /// Initializes AppKit and hides the helper process from the Dock before vendor code loads.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_appkit() {
+        unsafe { platform::float_native_prepare_appkit() }
+    }
+
+    /// Reasserts the Dock-free policy after vendor code may have changed it.
+    #[cfg(target_os = "macos")]
+    pub fn maintain_accessory_policy() {
+        unsafe { platform::float_native_prepare_appkit() }
+    }
+
+    /// Returns this process's NSApplication activation policy for diagnostics and tests.
+    #[cfg(target_os = "macos")]
+    pub fn activation_policy() -> Option<i32> {
+        Some(unsafe { platform::float_native_appkit_activation_policy() })
+    }
+
+    /// No AppKit activation policy exists on non-macOS child processes.
+    #[cfg(not(target_os = "macos"))]
+    pub fn prepare_appkit() {}
+
+    /// No AppKit activation policy exists on non-macOS child processes.
+    #[cfg(not(target_os = "macos"))]
+    pub fn maintain_accessory_policy() {}
+
+    /// Returns `None` when the process has no AppKit activation policy.
+    #[cfg(not(target_os = "macos"))]
+    pub fn activation_policy() -> Option<i32> {
+        None
+    }
+
     /// Creates an AppKit content view that remains owned by the child.
     #[cfg(target_os = "macos")]
     pub fn create_content(width: i32, height: i32) -> Result<*mut c_void, NativeEditorError> {
@@ -70,11 +108,31 @@ impl NativeEditor {
         height: i32,
         title: &str,
     ) -> Result<Self, NativeEditorError> {
+        Self::open_with_resize_callback(content, width, height, title, std::ptr::null_mut(), None)
+    }
+
+    /// Opens a window and forwards user-driven size changes to the plug-in view.
+    #[cfg(target_os = "macos")]
+    pub fn open_with_resize_callback(
+        content: *mut c_void,
+        width: i32,
+        height: i32,
+        title: &str,
+        resize_context: *mut c_void,
+        resize_callback: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+    ) -> Result<Self, NativeEditorError> {
         let title = title.replace(['\0', '\n', '\r'], " ");
         let title =
             std::ffi::CString::new(title).map_err(|_| NativeEditorError::OperationFailed)?;
         let raw = unsafe {
-            platform::float_native_editor_open(content, width.max(1), height.max(1), title.as_ptr())
+            platform::float_native_editor_open(
+                content,
+                width.max(1),
+                height.max(1),
+                title.as_ptr(),
+                resize_context,
+                resize_callback,
+            )
         };
         (!raw.is_null())
             .then_some(Self { raw })
@@ -136,6 +194,44 @@ impl NativeEditor {
     /// Has no native event loop to service on this platform.
     #[cfg(not(target_os = "macos"))]
     pub fn pump_events() {}
+
+    /// Runs the child's main run loop once without touching `NSApplication`.
+    ///
+    /// Used while the main thread waits for a plug-in worker, so main-queue
+    /// work that the plug-in dispatches from that worker can complete instead
+    /// of deadlocking until the request times out.
+    #[cfg(target_os = "macos")]
+    pub fn pump_main_run_loop() {
+        unsafe { platform::float_native_main_run_loop_pump() }
+    }
+
+    /// Has no main run loop to service on this platform.
+    #[cfg(not(target_os = "macos"))]
+    pub fn pump_main_run_loop() {}
+
+    /// Terminates the child without running atexit handlers or static destructors.
+    #[cfg(target_os = "macos")]
+    pub fn fast_exit(code: i32) -> ! {
+        unsafe { platform::float_native_fast_exit(code) }
+    }
+
+    /// Terminates the child; platforms without the macOS vendor-destructor
+    /// hazards use the ordinary exit path.
+    #[cfg(not(target_os = "macos"))]
+    pub fn fast_exit(code: i32) -> ! {
+        std::process::exit(code)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::NativeEditor;
+
+    #[test]
+    fn prepare_appkit_selects_accessory_policy() {
+        NativeEditor::prepare_appkit();
+        assert_eq!(NativeEditor::activation_policy(), Some(1));
+    }
 }
 
 #[cfg(target_os = "macos")]

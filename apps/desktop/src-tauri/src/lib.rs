@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use float_engine::EngineServiceThread;
 use float_tools::{BridgeServer, HttpAuthRegistry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 use crate::boot::{
@@ -74,6 +74,35 @@ pub(crate) fn config_dir_for_app<R: tauri::Runtime>(
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct WindowGeometry {
+    width: f64,
+    height: f64,
+}
+
+fn window_state_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
+    config_dir_for_app(app)
+        .ok()
+        .map(|dir| dir.join("window_geometry.json"))
+}
+
+fn load_window_geometry<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<WindowGeometry> {
+    let path = window_state_path(app)?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn save_window_geometry<R: tauri::Runtime>(app: &tauri::AppHandle<R>, geom: WindowGeometry) {
+    if let Some(path) = window_state_path(app)
+        && let Ok(json) = serde_json::to_vec_pretty(&geom)
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, json);
+    }
+}
+
 /// Lifecycle phase of the project startup hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,6 +122,8 @@ pub enum StartupPhase {
 pub struct StartupState {
     /// Current startup lifecycle phase.
     pub phase: StartupPhase,
+    /// Launch requested dialog-free operation, including the frontend welcome screen.
+    pub non_interactive: bool,
     /// Last startup error, if any.
     pub error: Option<String>,
 }
@@ -118,6 +149,7 @@ impl Default for StartupState {
     fn default() -> Self {
         Self {
             phase: StartupPhase::Loading,
+            non_interactive: false,
             error: None,
         }
     }
@@ -158,7 +190,8 @@ impl LaunchDocument {
 
     pub(crate) fn set_state(&self, phase: StartupPhase, error: Option<String>) {
         if let Ok(mut state) = self.state.lock() {
-            *state = StartupState { phase, error };
+            state.phase = phase;
+            state.error = error;
         }
         self.ready.notify_all();
     }
@@ -169,6 +202,7 @@ impl LaunchDocument {
             .map(|state| state.clone())
             .unwrap_or_else(|_| StartupState {
                 phase: StartupPhase::Error,
+                non_interactive: false,
                 error: Some("startup state unavailable".to_owned()),
             })
     }
@@ -536,6 +570,9 @@ pub fn run() {
     }
 
     let launch_document = Arc::new(LaunchDocument::default());
+    if let Ok(mut state) = launch_document.state.lock() {
+        state.non_interactive = !args.dialogs_allowed();
+    }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::clone(&launch_document))
@@ -558,6 +595,30 @@ pub fn run() {
     builder
         .setup(move |app| {
             let app_handle = app.handle().clone();
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(geom) = load_window_geometry(&app_handle)
+                    && geom.width.is_finite()
+                    && geom.height.is_finite()
+                    && (960.0..=16_384.0).contains(&geom.width)
+                    && (640.0..=16_384.0).contains(&geom.height)
+                {
+                    let _ = window.set_size(tauri::LogicalSize::new(geom.width, geom.height));
+                }
+                let handle_for_resize = app_handle.clone();
+                let win = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Resized(_) = event
+                        && let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor())
+                    {
+                        let logical = size.to_logical::<f64>(scale);
+                        let geom = WindowGeometry {
+                            width: logical.width,
+                            height: logical.height,
+                        };
+                        save_window_geometry(&handle_for_resize, geom);
+                    }
+                });
+            }
             let startup_document = Arc::clone(&startup_document);
             let startup_args = startup_args.clone();
             std::thread::Builder::new()
@@ -1132,7 +1193,8 @@ fn initialize_selected_runtime(
                 &facade,
                 options.config_dir.clone(),
             )
-            .with_mirror_sink(Arc::new(app.clone())),
+            .with_mirror_sink(Arc::new(app.clone()))
+            .with_app_handle(app.clone()),
         ) {
             Ok(server) => server,
             Err(error) => {

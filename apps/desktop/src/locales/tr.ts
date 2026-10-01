@@ -429,6 +429,8 @@ export const tr: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Kanal basıncı",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC numarası",
 
   "clip.title": "Klip",
@@ -763,6 +765,7 @@ export const tr: Record<MessageKey, string> = {
   "hub.loadingProject": "Proje açılıyor…",
   "hub.creatingProject": "Yeni proje oluşturuluyor…",
   "hub.loadingEngine": "Ses motoru hazırlanıyor…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Başlatma hatası",
   "hub.retry": "Yeniden dene",
   "hub.backToHub": "Ana sayfaya dön",
@@ -812,6 +815,9 @@ export const tr: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Parametre güncellenemedi. Önceki değere geri dönüldü.",
   "pluginEditor.loading": "Eklenti düzenleyici yükleniyor…",
   "pluginEditor.noParameters": "Bu eklenti için düzenlenebilir parametre yok.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Eklenti düzenleyici açılamadı: {message}",
+  "pluginEditor.fallbackNotice": "Yerel düzenleyici kullanılamıyor. Genel parametre düzenleyici gösteriliyor.",
 
   "settings.tabPlugins": "Eklentiler",
   "plugins.searchPlaceholder": "Eklenti ara…",

@@ -4,6 +4,7 @@ import { Icon } from "./Icon";
 import Knob, { formatPan } from "./Knob";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
+import { getParamDisplayName } from "./PluginEditorPage";
 import { useI18n } from "../i18n";
 
 interface Props {
@@ -329,12 +330,20 @@ export default function TrackHeader({
       <PeakMeter trackId={track.track_id} orientation="horizontal" />
       {expanded && (
         <div className="track-automation-headers" style={{ borderTop: "1px solid var(--line)", padding: "4px 8px 4px 12px", background: "var(--surface-2)" }}>
-          {(track.automation ?? []).map((lane) => {
+          {(track.automation ?? []).map((lane, index) => {
             const paramId = lane.target.param_id;
             const instanceId = lane.target.instance_id;
             const fullId = `${instanceId}:${paramId}`;
-            const meta = parameterMetadata.find((m) => m.id === fullId);
-            const label = meta ? `${meta.name}` : paramId;
+            const metadataIndex = parameterMetadata.findIndex((m) => m.id === fullId);
+            const meta = metadataIndex >= 0 ? parameterMetadata[metadataIndex] : undefined;
+            const label = getParamDisplayName(
+              "external",
+              "",
+              paramId,
+              meta ? `${meta.name}` : paramId,
+              t,
+              metadataIndex >= 0 ? metadataIndex + 1 : index + 1,
+            );
             const rangeStr = meta ? `[${meta.minimum}..${meta.maximum}]` : "[0..1]";
             
             return (

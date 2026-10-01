@@ -396,6 +396,53 @@ pub struct Note {
     pub key: u8,
     /// MIDI note-on velocity.
     pub velocity: u8,
+    /// MIDI channel in `0..=15`. Defaults to channel 0.
+    #[serde(default)]
+    pub channel: u8,
+}
+
+impl Note {
+    /// Constructs a note on default channel 0.
+    pub const fn new(start: BeatTick, len: BeatTick, key: u8, velocity: u8) -> Self {
+        Self {
+            start,
+            len,
+            key,
+            velocity,
+            channel: 0,
+        }
+    }
+
+    /// Constructs a note with an explicit MIDI channel in `0..=15`.
+    pub const fn with_channel(
+        start: BeatTick,
+        len: BeatTick,
+        key: u8,
+        velocity: u8,
+        channel: u8,
+    ) -> Self {
+        Self {
+            start,
+            len,
+            key,
+            velocity,
+            channel,
+        }
+    }
+
+    /// Validates note position, length, and channel.
+    pub fn validate(self) -> Result<(), ClipModelError> {
+        self.start.validate()?;
+        self.len.validate()?;
+        if self.channel > 15 {
+            return Err(ClipModelError::InvalidMidiValue {
+                field: "MIDI channel",
+                value: u16::from(self.channel),
+                maximum: 15,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One non-note MIDI expression event stored in a MIDI clip.
@@ -418,6 +465,11 @@ pub enum MidiEventKind {
     ChannelPressure {
         /// Seven-bit pressure value.
         value: u8,
+    },
+    /// Seven-bit MIDI program change in `0..=127`.
+    ProgramChange {
+        /// Seven-bit program number.
+        program: u8,
     },
 }
 
@@ -444,6 +496,13 @@ impl MidiEventKind {
                     maximum: 127,
                 })
             }
+            Self::ProgramChange { program } if program > 127 => {
+                Err(ClipModelError::InvalidMidiValue {
+                    field: "MIDI program change",
+                    value: u16::from(program),
+                    maximum: 127,
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -459,9 +518,19 @@ impl MidiEventKind {
             Self::ChannelPressure { .. } if value <= 127 => {
                 Self::ChannelPressure { value: value as u8 }
             }
+            Self::ProgramChange { .. } if value <= 127 => Self::ProgramChange {
+                program: value as u8,
+            },
             Self::ControlChange { .. } | Self::ChannelPressure { .. } => {
                 return Err(ClipModelError::InvalidMidiValue {
                     field: "MIDI controller value",
+                    value,
+                    maximum: 127,
+                });
+            }
+            Self::ProgramChange { .. } => {
+                return Err(ClipModelError::InvalidMidiValue {
+                    field: "MIDI program change",
                     value,
                     maximum: 127,
                 });
@@ -476,6 +545,7 @@ impl MidiEventKind {
         match self {
             Self::PitchBend { value } => value,
             Self::ControlChange { value, .. } | Self::ChannelPressure { value } => value as u16,
+            Self::ProgramChange { program } => program as u16,
         }
     }
 }
@@ -487,12 +557,36 @@ pub struct MidiEvent {
     pub at: BeatTick,
     /// Typed MIDI event payload.
     pub kind: MidiEventKind,
+    /// MIDI channel in `0..=15`. Defaults to channel 0.
+    #[serde(default)]
+    pub channel: u8,
 }
 
 impl MidiEvent {
-    /// Validates the position and typed value range.
+    /// Constructs an event on default channel 0.
+    pub const fn new(at: BeatTick, kind: MidiEventKind) -> Self {
+        Self {
+            at,
+            kind,
+            channel: 0,
+        }
+    }
+
+    /// Constructs an event with an explicit MIDI channel in `0..=15`.
+    pub const fn with_channel(at: BeatTick, kind: MidiEventKind, channel: u8) -> Self {
+        Self { at, kind, channel }
+    }
+
+    /// Validates the position, channel, and typed value range.
     pub fn validate(self) -> Result<(), ClipModelError> {
         self.at.validate()?;
+        if self.channel > 15 {
+            return Err(ClipModelError::InvalidMidiValue {
+                field: "MIDI channel",
+                value: u16::from(self.channel),
+                maximum: 15,
+            });
+        }
         self.kind.validate()
     }
 }
@@ -511,6 +605,21 @@ pub struct MidiClipContent {
     pub local_len: BeatTick,
 }
 
+impl MidiClipContent {
+    /// Validates notes, events, and musical bounds.
+    pub fn validate(&self) -> Result<(), ClipModelError> {
+        self.local_start.validate()?;
+        self.local_len.validate()?;
+        for note in &self.notes {
+            note.validate()?;
+        }
+        for event in &self.events {
+            event.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// v3.3 §1.2: source content separated from timeline placement and extent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -526,18 +635,7 @@ impl ClipContent {
     pub fn validate(&self) -> Result<(), ClipModelError> {
         match self {
             Self::Audio(audio) => audio.validate(),
-            Self::Midi(midi) => {
-                midi.local_start.validate()?;
-                midi.local_len.validate()?;
-                for note in &midi.notes {
-                    note.start.validate()?;
-                    note.len.validate()?;
-                }
-                for event in &midi.events {
-                    event.validate()?;
-                }
-                Ok(())
-            }
+            Self::Midi(midi) => midi.validate(),
         }
     }
 }

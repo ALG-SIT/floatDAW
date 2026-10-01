@@ -437,6 +437,8 @@ export const ja: Record<MessageKey, string> = {
   "piano.pitchBend": "ピッチベンド",
   "piano.controlChange": "コントロールチェンジ",
   "piano.channelPressure": "チャンネルプレッシャー",
+  "piano.programChange": "プログラムチェンジ",
+  "piano.midiChannel": "MIDIチャンネル",
   "piano.ccNumber": "CC番号",
 
   // Clip Inspector
@@ -865,6 +867,7 @@ export const ja: Record<MessageKey, string> = {
   "hub.loadingProject": "プロジェクトを開いています…",
   "hub.creatingProject": "新規プロジェクトを作成しています…",
   "hub.loadingEngine": "オーディオエンジンを準備しています…",
+  "hub.loadingSlow": "外部ドライブのアクセス許可ダイアログが開いていないか確認してください。大きな音源の読み込みにも時間がかかります。",
   "hub.startupError": "起動エラー",
   "hub.retry": "再試行",
   "hub.backToHub": "スタート画面に戻る",
@@ -918,6 +921,9 @@ export const ja: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "パラメータの更新に失敗したため、直前の値に戻しました。",
   "pluginEditor.loading": "プラグインエディタを読み込み中…",
   "pluginEditor.noParameters": "編集可能なパラメータがありません。",
+  "pluginEditor.parameterNumber": "パラメータ {number}",
+  "pluginEditor.openFailed": "プラグインエディタを開けませんでした: {message}",
+  "pluginEditor.fallbackNotice": "ネイティブエディタを利用できないため、汎用パラメータ画面を表示しています。",
 
   // Plugins Settings Tab
   "settings.tabPlugins": "プラグイン",

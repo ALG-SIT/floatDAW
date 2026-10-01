@@ -10,10 +10,10 @@ use crate::events::EventSink;
 use float_core::{
     ActionId, ActionSource, Actor, AddClip, AddMediaAsset, AddTrack, ApplyContext,
     AudioClipContent, Batch, BeatTick, ClipContent, ClipExtent, ClipId, ClipPlacement, Command,
-    CommandImpl, CommandPolicy, DeleteClip, MediaId, MidiClipContent, MixerState, PermissionClass,
-    PermissionLevel, Project, ProjectRevision, SampleTime, SetLoopRegion, StretchMode,
-    TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState, TrackParam,
-    command_capability,
+    CommandImpl, CommandPolicy, DeleteClip, InstanceId, MediaId, MidiClipContent, MixerState,
+    PermissionClass, PermissionLevel, Project, ProjectRevision, SampleTime, SetLoopRegion,
+    StretchMode, TICKS_PER_QUARTER, Timestamp, Track, TrackId, TrackKind, TrackMixState,
+    TrackParam, command_capability,
 };
 use float_engine::{
     AudioCaptureMonitor, AudioInputAdapter, AudioInputStream, AudioRecordingWriter, CpalBackend,
@@ -1436,9 +1436,9 @@ impl DesktopFacade {
         Ok(self.service.preview_track_param(track, value)?)
     }
 
-    /// Manually retries sandbox plug-in instantiation without changing project data.
-    pub fn reinstantiate_plugins(&self) -> Result<u64, DesktopError> {
-        Ok(self.service.reinstantiate_plugins()?.get())
+    /// Retries one selected sandbox plug-in, or only unhealthy plug-ins when omitted.
+    pub fn reinstantiate_plugins(&self, instance: Option<InstanceId>) -> Result<u64, DesktopError> {
+        Ok(self.service.reinstantiate_plugin(instance)?.get())
     }
 
     /// Applies a destructive batch only with an internally supplied confirmation result.

@@ -81,6 +81,60 @@ pub struct Vst3OutputBus<'a> {
     pub right: &'a mut [f32],
 }
 
+/// Host playback and transport state passed to a VST3 process context.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vst3TransportContext {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Tempo in BPM.
+    pub tempo: f64,
+    /// Absolute project time in samples.
+    pub project_time_samples: i64,
+    /// Musical position in beats (ppq).
+    pub project_time_music: f64,
+    /// Measure downbeat in beats.
+    pub bar_position_music: f64,
+    /// Loop cycle start in beats.
+    pub cycle_start_music: f64,
+    /// Loop cycle end in beats.
+    pub cycle_end_music: f64,
+    /// Time signature numerator (e.g. 4).
+    pub time_sig_numerator: i32,
+    /// Time signature denominator (e.g. 4).
+    pub time_sig_denominator: i32,
+    /// Transport state flags.
+    pub flags: u32,
+}
+
+impl Vst3TransportContext {
+    /// Flag indicating playback is active.
+    pub const FLAG_PLAYING: u32 = 1 << 0;
+    /// Flag indicating recording is active.
+    pub const FLAG_RECORDING: u32 = 1 << 1;
+    /// Flag indicating loop cycling is active.
+    pub const FLAG_CYCLING: u32 = 1 << 2;
+    /// Flag indicating musical timeline, tempo, and meter values are valid.
+    pub const FLAG_VALID: u32 = 1 << 3;
+}
+
+impl Default for Vst3TransportContext {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            tempo: 120.0,
+            project_time_samples: 0,
+            project_time_music: 0.0,
+            bar_position_music: 0.0,
+            cycle_start_music: 0.0,
+            cycle_end_music: 0.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            flags: Self::FLAG_VALID,
+        }
+    }
+}
+
 /// Environment variable pointing at a local Steinberg VST3 SDK checkout.
 pub const VST3_SDK_DIR_ENV: &str = "STEINBERG_VST3_SDK_DIR";
 /// Environment variable pointing at a CMake build directory containing examples.
@@ -415,6 +469,18 @@ impl Vst3Processor {
         ffi::restart_component(self.owner.raw);
     }
 
+    /// Clears processor history by cycling processing and active state.
+    ///
+    /// The component state is not replaced, so sample-based instruments keep
+    /// their loaded programs while their delay/voice history is reset.
+    pub fn reset(&mut self) -> Result<(), Vst3Error> {
+        ffi::restart_component_result(self.owner.raw)
+            .then_some(())
+            .ok_or_else(|| Vst3Error::Runtime {
+                reason: "failed to reset VST3 processor".to_owned(),
+            })
+    }
+
     /// Sets a normalized VST3 parameter value.
     pub fn set_parameter_normalized(
         &mut self,
@@ -484,6 +550,11 @@ impl Vst3Processor {
     /// Accumulates one sample-accurate raw MIDI channel event for the next block.
     pub fn add_midi_event(&mut self, sample_offset: i32, status: u8, data1: u8, data2: u8) -> bool {
         ffi::add_midi_event(self.owner.raw, sample_offset, status, data1, data2)
+    }
+
+    /// Sets host playback and transport state for the next processing block.
+    pub fn set_transport_context(&mut self, context: &Vst3TransportContext) -> bool {
+        ffi::set_transport_context(self.owner.raw, context)
     }
 
     /// Returns the number of parameters.
@@ -956,6 +1027,10 @@ mod ffi {
             data1: c_uchar,
             data2: c_uchar,
         ) -> c_int;
+        fn float_vst3_set_transport_context(
+            handle: *mut FloatVst3Handle,
+            context: *const super::Vst3TransportContext,
+        ) -> c_int;
         #[cfg(test)]
         fn float_vst3_decode_midi_controller(
             status: c_uchar,
@@ -1303,6 +1378,14 @@ mod ffi {
     ) -> bool {
         // SAFETY: raw is live and the bridge copies this value into fixed storage.
         unsafe { float_vst3_add_midi_event(raw, sample_offset, status, data1, data2) != 0 }
+    }
+
+    pub fn set_transport_context(
+        raw: *mut FloatVst3Handle,
+        context: &super::Vst3TransportContext,
+    ) -> bool {
+        // SAFETY: raw is live and context is a valid borrowed pointer for the duration of the call.
+        unsafe { float_vst3_set_transport_context(raw, context as *const _) != 0 }
     }
 
     #[cfg(test)]
@@ -1773,10 +1856,17 @@ mod ffi {
     ) -> bool {
         false
     }
+    pub fn set_transport_context(
+        _raw: *mut FloatVst3Handle,
+        _context: &super::Vst3TransportContext,
+    ) -> bool {
+        false
+    }
     #[cfg(test)]
     pub fn decode_midi_controller(status: u8, data1: u8, data2: u8) -> Option<(i16, f64)> {
         match status & 0xf0 {
             0xb0 => Some((i16::from(data1 & 0x7f), f64::from(data2 & 0x7f) / 127.0)),
+            0xc0 => Some((130, f64::from(data1 & 0x7f) / 127.0)),
             0xd0 => Some((128, f64::from(data1 & 0x7f) / 127.0)),
             0xe0 => Some((
                 129,
@@ -2057,10 +2147,24 @@ mod tests {
         assert_eq!(cc_controller, 64);
         assert_eq!(cc_value, 1.0);
 
+        let (pc_controller, pc_value) = ffi::decode_midi_controller(0xC0, 42, 0).unwrap();
+        assert_eq!(pc_controller, 130);
+        assert!((pc_value - 42.0 / 127.0).abs() < f64::EPSILON);
+
         let (pressure_controller, pressure_value) =
             ffi::decode_midi_controller(0xD0, 99, 0).unwrap();
         assert_eq!(pressure_controller, 128);
         assert!((pressure_value - 99.0 / 127.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn transport_context_defaults_and_flags() {
+        let transport = Vst3TransportContext::default();
+        assert_eq!(transport.tempo, 120.0);
+        assert_eq!(transport.sample_rate, 48_000.0);
+        assert_eq!(transport.time_sig_numerator, 4);
+        assert_eq!(transport.time_sig_denominator, 4);
+        assert_eq!(transport.flags, Vst3TransportContext::FLAG_VALID);
     }
 
     #[test]

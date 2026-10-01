@@ -98,6 +98,8 @@ pub struct RetainedParameterEvent {
 pub struct RetainedNoteEvent {
     /// Direct `clap_event_header.time` block offset.
     pub sample_offset: u32,
+    /// Zero-based MIDI channel.
+    pub channel: u8,
     /// MIDI key number.
     pub key: u8,
     /// MIDI velocity; ignored for note-off.
@@ -111,6 +113,8 @@ pub struct RetainedNoteEvent {
 pub struct RetainedMidiEvent {
     /// Direct `clap_event_header.time` block offset.
     pub sample_offset: u32,
+    /// Zero-based MIDI channel for CLAP note events.
+    pub channel: u8,
     /// CLAP-native note or raw MIDI payload.
     pub message: RetainedMidiMessage,
 }
@@ -411,6 +415,7 @@ impl RetainedClapChain {
             processor,
             RetainedMidiEvent {
                 sample_offset: event.sample_offset,
+                channel: event.channel.min(15),
                 message: if event.note_on {
                     RetainedMidiMessage::NoteOn {
                         key: event.key.min(127),
@@ -814,7 +819,12 @@ impl RetainedClapProcessor {
                 let event = midi_events[note_index];
                 match event.message {
                     RetainedMidiMessage::NoteOn { key, velocity } => {
-                        let target = Pckn::new(0_u16, 0_u16, u16::from(key), u32::from(key));
+                        let target = Pckn::new(
+                            0_u16,
+                            u16::from(event.channel.min(15)),
+                            u16::from(key),
+                            u32::from(key),
+                        );
                         runtime.input_events.push(&NoteOnEvent::new(
                             event.sample_offset,
                             target,
@@ -822,7 +832,12 @@ impl RetainedClapProcessor {
                         ));
                     }
                     RetainedMidiMessage::NoteOff { key } => {
-                        let target = Pckn::new(0_u16, 0_u16, u16::from(key), u32::from(key));
+                        let target = Pckn::new(
+                            0_u16,
+                            u16::from(event.channel.min(15)),
+                            u16::from(key),
+                            u32::from(key),
+                        );
                         runtime.input_events.push(&NoteOffEvent::new(
                             event.sample_offset,
                             target,
@@ -1080,6 +1095,7 @@ mod tests {
     fn retained_pitch_bend_and_cc_become_raw_clap_midi_events() {
         let pitch_bend = clap_midi_event(RetainedMidiEvent {
             sample_offset: 17,
+            channel: 0,
             message: RetainedMidiMessage::Raw([0xE0, 0x00, 0x40]),
         });
         assert_eq!(pitch_bend.header().time(), 17);
@@ -1087,6 +1103,7 @@ mod tests {
 
         let control_change = clap_midi_event(RetainedMidiEvent {
             sample_offset: 23,
+            channel: 0,
             message: RetainedMidiMessage::Raw([0xB0, 64, 127]),
         });
         assert_eq!(control_change.header().time(), 23);

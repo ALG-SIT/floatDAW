@@ -53,6 +53,10 @@ impl CallbackTimingProbe {
     }
 
     /// Records one backend-native callback invocation timestamp without allocation or locking.
+    ///
+    /// Arrival intervals fluctuate around one period even when every callback
+    /// completes. Only an interval spanning at least two periods proves that
+    /// an entire scheduled callback period was missed.
     pub fn record_timestamp(&self, timestamp_ns: u64, deadline_ns: u64) {
         let previous = self
             .inner
@@ -61,14 +65,20 @@ impl CallbackTimingProbe {
         if previous == 0 || timestamp_ns < previous {
             return;
         }
-        self.record_measurement(timestamp_ns - previous, deadline_ns);
+        let interval_ns = timestamp_ns - previous;
+        let skipped_period = deadline_ns > 0 && interval_ns >= deadline_ns.saturating_mul(2);
+        self.record_sample(interval_ns, skipped_period);
     }
 
     /// Records one already-measured callback duration or interval without allocation or locking.
     pub(crate) fn record_measurement(&self, measured_ns: u64, deadline_ns: u64) {
+        self.record_sample(measured_ns, deadline_ns > 0 && measured_ns > deadline_ns);
+    }
+
+    fn record_sample(&self, measured_ns: u64, xrun: bool) {
         let index = self.inner.write_index.fetch_add(1, Ordering::Relaxed);
         self.inner.intervals[index % TIMING_CAPACITY].store(measured_ns, Ordering::Release);
-        if deadline_ns > 0 && measured_ns > deadline_ns {
+        if xrun {
             self.inner.xrun_count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -117,14 +127,24 @@ mod tests {
     #[test]
     fn synthetic_timestamps_report_percentiles_and_xruns() {
         let probe = CallbackTimingProbe::new();
-        for timestamp in [1_000, 2_000, 3_100, 4_100, 7_000] {
+        for timestamp in [1_000, 2_000, 3_100, 4_100, 7_200] {
             probe.record_timestamp(timestamp, 1_500);
         }
         let summary = probe.summary();
         assert_eq!(summary.sample_count, 4);
         assert_eq!(summary.median_ns, 1_000);
         assert_eq!(summary.p99_ns, 1_100);
-        assert_eq!(summary.max_ns, 2_900);
+        assert_eq!(summary.max_ns, 3_100);
         assert_eq!(summary.xrun_count, 1);
+    }
+
+    #[test]
+    fn arrival_jitter_above_one_period_is_not_a_processing_xrun() {
+        let probe = CallbackTimingProbe::new();
+        probe.record_timestamp(1_000_000, 1_000_000);
+        probe.record_timestamp(2_000_001, 1_000_000);
+        assert_eq!(probe.summary().xrun_count, 0);
+        probe.record_measurement(1_000_001, 1_000_000);
+        assert_eq!(probe.summary().xrun_count, 1);
     }
 }

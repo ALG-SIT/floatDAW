@@ -52,7 +52,10 @@ impl NativeEditors {
         }
         sessions.remove(&instance);
         if editor.open(&state.name).is_err() {
-            return Ok(false);
+            // Do not silently replace a failed native editor with generic controls.
+            // Sandbox errors can contain child-process details and are intentionally
+            // reduced to a user-safe message at this boundary.
+            return Err("native plugin editor could not be opened".into());
         }
         let id = uuid::Uuid::new_v4();
         let stop = Arc::new(AtomicBool::new(false));
