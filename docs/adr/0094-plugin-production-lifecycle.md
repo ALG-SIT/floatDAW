@@ -26,8 +26,9 @@ Retry accepts an optional instance ID and preserves healthy instances. The Servi
 collects retired graphs periodically off the audio callback, including when there
 are no new commands. Child processes exit after parent loss; their AppKit activation
 policy is Accessory before vendor initialization and remains so throughout their
-lifetime. This keeps helper processes out of the Dock while retaining child-owned
-native windows.
+lifetime. Accessory policy alone did not prevent Codex identity inheritance when a raw
+helper was launched. Distributed helpers additionally need their own agent app
+bundle, as specified below, while retaining child-owned native windows.
 
 Offline rendering owns a separate serialized graph, never sharing its processors
 with real-time playback. Loaded foreign instances can be retained for subsequent
@@ -82,3 +83,84 @@ Sandbox underrun counts are surfaced separately from device xruns. Neither a
 healthy process nor zero device xruns proves that plug-in output met its deadline.
 Song delivery uses the offline path, which waits for generated output; RT captures
 require a separate output-continuity check.
+
+## Input-event recovery for skipped blocks
+
+Native workers (VST3, AU) process only the latest published input block. The
+parameter and MIDI events of the blocks they skip used to be lost, and a lost
+note-off leaves a voice sounding forever. Reading a skipped slot without a
+generation check is worse than skipping it: the slot may already be emptied,
+half-rewritten for the next lap, or hold a later generation that would then be
+delivered twice.
+
+Decision:
+
+- Each input event slot carries its generation (shared layout, after the
+  transport-info slots). Publishing sequence `s` invalidates the slot `s + 1`
+  will use — generation 0, then counts emptied — *before* the parent's local
+  sequence advances, and tags slot `s` only after its payload is written.
+  Children validate the generation before and after copying, like the output
+  ring, and discard a stale or mixed copy.
+- A child replays the events of skipped blocks that are still intact (at most
+  six behind the latest) at offset 0 in order, then the latest block's events at
+  their offsets. Skipped parameter changes collapse to the last value per id.
+  Skipped audio is not processed: an already late child must not take on more.
+- Each child tracks the notes and sustain it has delivered. If any skipped block
+  cannot be recovered, it releases all of them with explicit note-offs and
+  sustain-off. CC 120/123 alone is insufficient because VST3 plug-ins receive
+  CCs only through their controller mapping; incoming CC 120/123 also produce
+  explicit note-offs for that channel. Releasing notes that were legitimately
+  still held is accepted over leaving any voice stuck.
+- Per block the bridge holds at most 256 MIDI events (the VST3 event list size).
+  Releases are never dropped; one that does not fit is owed and sent first in
+  the next block. Non-release events from skipped blocks yield room to the
+  latest block; whatever still does not fit is dropped and counted.
+- Recovered, lost and dropped counts are exposed through
+  `SandboxGainChain::input_event_diagnostics`.
+
+The layout grows, so parent and sidecar must again come from the same build. A
+child refuses a shared-memory file shorter than its layout instead of faulting.
+The deterministic tenant `builtin-test:dev.floatdaw.sandbox-midi-probe` consumes
+events through the same collector and reports sounding voices as its output, so
+the recovery is tested across a real process boundary with a stalled child.
+
+
+## Deadline health, owned shutdown, and distributed helper identity
+
+A cumulative underrun is diagnostic evidence of a missed deadline, not evidence
+that a process stopped making progress. A fresh heartbeat keeps a live process
+available after an isolated underrun; only process failure or heartbeat timeout
+latches the unhealthy bypass. This removes the extra monitoring-period silence
+that amplified a short miss. It does not claim that all native plug-ins meet every
+RT deadline, and lifetime underrun counts remain visible.
+
+Explicit runtime shutdown is serialized across callers. It stops imports and
+owned periodic workers, stops/drops the audio backend, then joins the Service so
+RT graphs, the separate offline graph/pool, and their children are released before
+shutdown completes. The automation RPC acknowledges the shutdown request; process
+exit and child inventory are checked separately. The session guard is closed only on successful shutdown. Drop
+still releases resources, but deliberately leaves unclean-session recovery
+semantics. A service shutdown failure remains a failure on later attempts.
+The existing handoff rollback path still closes its session before spawning the
+replacement; making handoff quiesce/restart transactional is separate work.
+
+macOS distribution places a separately signed `FloatPluginHost.app` in
+`Contents/Helpers`, with `com.floatdaw.plugin-host` and `LSUIElement=true`.
+The helper has its own library-validation entitlement to load installed vendor
+plug-ins. Tauri's outer app signature seals the already signed helper. The bundled
+main executable chooses this helper automatically; explicit environment overrides
+remain supported, while development executables use their matching Cargo profile
+to avoid launching a stale release helper during debug tests.
+
+Generated external binaries and the helper are referenced only by the generated
+bundle configuration consumed by `npm run bundle`. Ordinary Cargo/CI builds do
+not require generated packaging inputs in a fresh checkout. Ad-hoc packaging does
+not establish notarization, Gatekeeper acceptance, or durable TCC consent.
+
+
+Callback timing reports additionally identify `ArrivalInterval` versus
+`ProcessingDuration`. The former measures backend scheduling gaps; it is not the
+CPU cost of the callback. Backend summary publication uses a lifetime measurement
+sequence, not the retained ring size, so monitoring continues after 4096 samples.
+The total xrun metric still combines the relevant backend/processing/worker/media
+failure counters; it is not a hardware-only diagnosis.
