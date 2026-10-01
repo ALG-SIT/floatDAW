@@ -229,3 +229,4 @@ Linux専用分岐で指摘された未使用のAppKit policy no-opと不要なre
 - 次回の失敗を追跡できるよう、CIの既存artifact保存へPlaywrightのtrace/video/screenshot/reportを追加した。
 - Linux CI run `36862952627`でブラウザー26件が全成功（2.5分）。変更前run `36860212553`では書き出し・狭幅設定が30秒deadlineで3回とも失敗した。同じLinux/Chromium/SwiftShaderの後続ログでは各検査が約6.9秒・約3.7秒で完了（次のtest開始との差、teardown含む）。native WKWebViewの性能比較は実施していない。
 - 続くレイアウト検査は初期dockをMixerと仮定していたが、現行コードの初期dockはClip。検査がMixerを明示的に開き、channel-strip表示を待ってから従来のoverflow測定を行うよう修正。実backend＋Chromiumの`ui_layout_check.sh`はMixer/Device Chainともviolations 0で成功し、終了を確認した。
+- Opus最終レビューで、モデル一覧の非同期取得完了時に古いcallbackが一般/Audio設定を巻き戻す回帰リスクを検出。取得中に用語モードを変更する実Reactテストで修正前の巻き戻りを再現し、最新の設定refにAI変更を合成して保存するよう修正。二重保存防止と取得中の設定保持を両方検証し、Chromium27件、build、Vitest435件は成功。

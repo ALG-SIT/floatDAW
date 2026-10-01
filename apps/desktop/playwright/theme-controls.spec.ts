@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installTauriFixture } from './tauriFixture';
-import type { TrackDetail } from '../src/types';
+import type { AppSettings, TrackDetail } from '../src/types';
 
 test.use({ viewport: { width: 1440, height: 960 }, launchOptions: { args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] } });
 const track: TrackDetail = { track_id: 'keys', kind: 'midi', name: 'Keys', gain_db: 0, pan: 0, mute: false, solo: false,
@@ -33,6 +33,41 @@ test('one AI provider edit persists settings once under StrictMode', async ({ pa
   await page.locator('#settings-ai-provider').selectOption('ollama');
   await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_settings_save_count'))).toBe(1);
+});
+
+test('model lookup completion preserves general settings edited while waiting', async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const original = window.__TAURI_INTERNALS__!.invoke;
+    let terminology = 'friendly';
+    window.__TAURI_INTERNALS__!.invoke = async (command, args) => {
+      if (command === 'get_app_settings') {
+        const settings = await original(command, args) as AppSettings;
+        return { ...settings, ai: { ...settings.ai, provider: 'ollama' } };
+      }
+      if (command === 'list_ai_models') {
+        await new Promise<void>(resolve => window.addEventListener('finish-model-lookup', () => resolve(), { once: true }));
+        return [{ id: 'fixture-model' }];
+      }
+      if (command === 'set_app_settings') terminology = (args!.settings as AppSettings).general.terminology_mode;
+      if (command === 'test_saved_terminology') return terminology;
+      return original(command, args);
+    };
+  });
+  await page.goto('/');
+  await page.locator('.settings-button').click();
+  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Fetch models', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Fetching…', exact: true })).toBeDisabled();
+  await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+  await page.locator('#settings-terminology').selectOption('technical');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-model-lookup')));
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await expect(page.locator('#settings-ai-model')).toHaveValue('fixture-model');
+  await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+  await expect(page.locator('#settings-terminology')).toHaveValue('technical');
+  expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_saved_terminology'))).toBe('technical');
 });
 
 for (const tab of ['General', 'Audio', 'AI Assistant']) {
