@@ -52,6 +52,12 @@ Float DAWは「AIが操作できるDAW」ではなく、「人間とAIが同じ�
 5. 振る舞い、schema、権限境界、運用手順が変わる場合はREADME、ADR、関連文書を同じPRで更新する。
 6. 生成物やローカル状態（`target/`、`node_modules/`、`dist/`、`tmp/`、`artifacts/`、`.floatdaw/`、プロジェクト実データ）をコミットしない。
 
+## 楽曲調査・制作記録の保存先
+
+参考曲の調査、試聴・分析メモ、作曲・編曲の意図、音色やミックスの設定履歴、個別楽曲の制作・納品ログは、Obsidian Vaultの既存の `02_Areas/music-production/` で管理する。リポジトリの `docs/`、`tmp/`、`artifacts/` をこれらの継続的な保存先にせず、Float DAWのコミットへ含めない。音声、プロジェクト実データ、一時的な機械ログは既存の生成物ルールに従う。
+
+リポジトリの `docs/reports/` には、Float DAWの開発に必要な不具合、再現手順、検証条件、測定結果、既知の制約を残す。制作記録と混在した場合は制作部分をVaultへ分け、開発レポートは個人のVaultを参照しなくても理解できる内容にする。製品に同梱するデモの仕様・検証や設計判断は、開発文書としてリポジトリで管理する。
+
 ## worktreeと依存関係
 
 - Git worktreeは隔離された作業ディレクトリとして扱う。`node_modules/`、Rustの`target/`、Python venv、生成物はworktree間で共有・流用した前提にしない。
