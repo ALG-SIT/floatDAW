@@ -87,7 +87,20 @@ FLOAT_CONFIG_DIR="$CONFIG" "$FLOATCTL" --project "$PROJECT" apply_batch \
 floatui open >/dev/null
 OPENED=1
 
-# 1. Inspect initial Mixer view (track-header, channel-strip, ci-panel)
+# 1. Open Mixer explicitly: the current initial dock is Clip, not Mixer.
+floatui eval '(async () => {
+  const tabs = Array.from(document.querySelectorAll(".deck-tabs button[role=\"tab\"]"));
+  const mixerTab = tabs.find(b => b.textContent && (b.textContent.toLowerCase().includes("mixer") || b.textContent.includes("ミキサー"))) || tabs[0];
+  if (!mixerTab) throw new Error("Mixer tab not found");
+  mixerTab.click();
+  const deadline = Date.now() + 5000;
+  while (!document.querySelector(".channel-strip")) {
+    if (Date.now() >= deadline) throw new Error("Mixer did not reveal a channel strip");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+})()' >/dev/null
+
+# Inspect Mixer view (track-header, channel-strip, ci-panel)
 REPORT_MIXER=$(floatui eval '(() => {
   const requiredPanels = ["track-header", "channel-strip", "ci-panel"];
   const bad = [];

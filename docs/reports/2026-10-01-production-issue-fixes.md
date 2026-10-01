@@ -227,3 +227,5 @@ Linux専用分岐で指摘された未使用のAppKit policy no-opと不要なre
 - StrictModeの実React UIで、AI providerを1回変更すると`set_app_settings`が2回呼ばれることを回帰テストで再現。state updater内の保存副作用を除き、イベントハンドラーから1回だけ保存する。修正後は1回の呼び出しを確認。
 - Linux/SwiftShaderのCIでは書き出しと狭幅設定の操作・描画待機で時間切れが残った。Opus読み取りレビューの負荷仮説を検証するため、WebGLタイムライン全体にかかるモーダル背景のblurと、設定footerの二重blurを除去。scrimは維持し、footerは不透明なsurfaceへ変更した。ローカルChromium26件、build、Vitest435件は成功。Linuxの最終結果はPRの最新checksを正とし、Mac成功だけをCI成功扱いしない。
 - 次回の失敗を追跡できるよう、CIの既存artifact保存へPlaywrightのtrace/video/screenshot/reportを追加した。
+- Linux CI run `36862952627`でブラウザー26件が全成功（2.5分）。変更前run `36860212553`では書き出し・狭幅設定が30秒deadlineで3回とも失敗した。同じLinux/Chromium/SwiftShaderの後続ログでは各検査が約6.9秒・約3.7秒で完了（次のtest開始との差、teardown含む）。native WKWebViewの性能比較は実施していない。
+- 続くレイアウト検査は初期dockをMixerと仮定していたが、現行コードの初期dockはClip。検査がMixerを明示的に開き、channel-strip表示を待ってから従来のoverflow測定を行うよう修正。実backend＋Chromiumの`ui_layout_check.sh`はMixer/Device Chainともviolations 0で成功し、終了を確認した。
