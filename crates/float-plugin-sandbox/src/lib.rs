@@ -12,10 +12,18 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::time::{Duration, Instant};
 
 mod native_editor;
+
+/// Initializes the helper's AppKit policy before a vendor plug-in is loaded.
+///
+/// The child binary calls this at process entry so plug-in code never makes the
+/// sandbox appear as a regular Dock application.
+pub fn initialize_plugin_host_app() {
+    native_editor::NativeEditor::prepare_appkit();
+}
 
 use memmap2::{MmapMut, MmapOptions};
 use thiserror::Error;
@@ -45,8 +53,19 @@ const RESTART_COMPONENT_FLAGS: usize = 48;
 // Component-handler restart requests are raised by the VST3 worker-side SDK
 // callback. The worker acknowledges `RESTART_PAUSE_REQUEST` before the child
 // main thread invokes the SDK lifecycle cycle, then clears it to resume audio.
-const RESTART_PAUSE_REQUEST: u32 = 1 << 4;
-const RESTART_PAUSED: u32 = 1 << 5;
+//
+// The same word carries the plug-in's `Vst::RestartFlags`, which occupy the low
+// bits (kParamTitlesChanged = 1 << 4, kMidiCCAssignmentChanged = 1 << 5, ...).
+// Host control bits therefore live in the top bits; the SDK callback masks the
+// plug-in's value to `VST3_RESTART_PLUGIN_MASK` so it can never raise them.
+// Sharing bits 4 and 5 used to park the worker forever whenever Kontakt 8
+// renamed its parameters after loading an instrument.
+const RESTART_PAUSE_REQUEST: u32 = 1 << 30;
+const RESTART_PAUSED: u32 = 1 << 31;
+/// Bits a plug-in may set through `IComponentHandler::restartComponent`.
+const VST3_RESTART_PLUGIN_MASK: u32 = 0xffff;
+const _: () = assert!(RESTART_PAUSE_REQUEST & VST3_RESTART_PLUGIN_MASK == 0);
+const _: () = assert!(RESTART_PAUSED & VST3_RESTART_PLUGIN_MASK == 0);
 const LATENCY_CLAMPED: usize = 52;
 const RAW_LATENCY_SAMPLES: usize = 56;
 
@@ -76,7 +95,19 @@ const BUS_DESCRIPTOR_SIZE: usize = 32;
 const BUS_RING_SAMPLES: usize = SANDBOX_RING_BLOCKS * MAX_SANDBOX_BLOCK_FRAMES * MAX_BUS_CHANNELS;
 const BUS_INPUT_BASE: usize = BUS_DESCRIPTOR_BASE + MAX_AUDIO_BUSES * BUS_DESCRIPTOR_SIZE;
 const BUS_OUTPUT_BASE: usize = BUS_INPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
-const MAP_LEN: usize = BUS_OUTPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
+/// Size in bytes of one transport info block.
+pub const TRANSPORT_INFO_SIZE: usize = 64;
+const TRANSPORT_DATA_BASE: usize = BUS_OUTPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
+const MAP_LEN: usize = TRANSPORT_DATA_BASE + SANDBOX_RING_BLOCKS * TRANSPORT_INFO_SIZE;
+
+// The transport-info seqlock occupies bytes 52..56 of each 64-byte slot. The
+// final aligned u64 (bytes 56..64) tags the audio payload generation written
+// for that ring slot. Transport-info writes intentionally leave it untouched.
+const OUTPUT_BLOCK_SEQUENCE_OFFSET: usize = 56;
+const _: () = assert!(
+    (TRANSPORT_DATA_BASE + OUTPUT_BLOCK_SEQUENCE_OFFSET)
+        .is_multiple_of(std::mem::align_of::<AtomicU64>())
+);
 
 fn bus_descriptor_offset(direction: SandboxBusDirection, index: usize) -> usize {
     BUS_DESCRIPTOR_BASE + ((direction as usize - 1) * MAX_AUDIO_BUSES + index) * BUS_DESCRIPTOR_SIZE
@@ -98,10 +129,23 @@ const VST3_TENANT: &str = "vst3:bundle";
 const AU_TENANT: &str = "au:audio-component-effect";
 /// Child heartbeat cadence used by sandbox audio loops.
 pub const SANDBOX_HEARTBEAT_PERIOD: Duration = Duration::from_millis(100);
-/// Service-side heartbeat deadline used to classify a live but hung child as crashed.
+/// Service-side heartbeat deadline after which a live child is bypassed as unhealthy.
+///
+/// A stale heartbeat alone is not proof of a hang: sample players stall their
+/// processing thread for seconds while loading an instrument. Past this
+/// deadline the processor is bypassed but the child and its state are kept.
 pub const SANDBOX_HEARTBEAT_DEADLINE: Duration = Duration::from_millis(500);
+/// Heartbeat staleness after which a live child is treated as hung and crashed.
+///
+/// Kontakt 8 loading Studio Drummer's full kit keeps both its processing and
+/// main threads busy for well over ten seconds, so this is deliberately long;
+/// shorter stalls only bypass the processor.
+pub const SANDBOX_HANG_DEADLINE: Duration = Duration::from_secs(90);
 /// Maximum time allowed for a foreign plug-in child to report its ready message.
-pub const SANDBOX_STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// Large sample players (for example Kontakt 8 AU, ~3.9 s cold open measured by
+/// `auval`) routinely exceed a few seconds before their first READY line.
+pub const SANDBOX_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const HEALTH_AVAILABLE: u32 = 1;
 const HEALTH_BYPASSED_UNHEALTHY: u32 = 2;
@@ -313,9 +357,62 @@ pub struct SandboxParameterEvent {
     pub value: f64,
 }
 
+/// Flag indicating transport playback is running.
+pub const TRANSPORT_FLAG_PLAYING: u32 = 1 << 0;
+/// Flag indicating transport recording is active.
+pub const TRANSPORT_FLAG_RECORDING: u32 = 1 << 1;
+/// Flag indicating transport loop / cycle is active.
+pub const TRANSPORT_FLAG_CYCLING: u32 = 1 << 2;
+/// Flag indicating transport musical and tempo data is valid.
+pub const TRANSPORT_FLAG_VALID: u32 = 1 << 3;
+
+/// Real-time transport context transferred to plug-in child processes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct SandboxTransportInfo {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Musical tempo in BPM.
+    pub tempo: f64,
+    /// Project timeline position in audio frames/samples.
+    pub project_time_samples: i64,
+    /// Musical position in quarter-note beats.
+    pub project_time_music: f64,
+    /// Musical position of the start of the current measure/bar in quarter-note beats.
+    pub bar_position_music: f64,
+    /// Time signature numerator (e.g. 4 for 4/4).
+    pub time_sig_numerator: i32,
+    /// Time signature denominator (e.g. 4 for 4/4).
+    pub time_sig_denominator: i32,
+    /// Transport state bitflags (`TRANSPORT_FLAG_PLAYING`, `TRANSPORT_FLAG_RECORDING`, etc.).
+    pub flags: u32,
+    /// Reserved for alignment.
+    pub _reserved: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<SandboxTransportInfo>() == TRANSPORT_INFO_SIZE);
+
+impl Default for SandboxTransportInfo {
+    fn default() -> Self {
+        Self {
+            sample_rate: 44100.0,
+            tempo: 120.0,
+            project_time_samples: 0,
+            project_time_music: 0.0,
+            bar_position_music: 0.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            flags: TRANSPORT_FLAG_VALID,
+            _reserved: [0; 3],
+        }
+    }
+}
+
 /// One sample-accurate MIDI note event delivered across the sandbox bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxNoteEvent {
+    /// Zero-based MIDI channel index (0..=15).
+    pub channel: u8,
     /// Block-local sample offset.
     pub sample_offset: u32,
     /// MIDI key number.
@@ -734,6 +831,7 @@ pub struct SandboxGainChain {
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: AtomicU64,
     output_sequence: AtomicU64,
+    offline_render_base: AtomicU64,
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
     editor_read_sequence: AtomicU64,
@@ -776,12 +874,23 @@ fn read_ready_with_timeout(
             .map(|line| (reader, line));
         let _ = sender.send(result);
     });
-    let Ok(Ok((reader, line))) = receiver.recv_timeout(timeout) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(SandboxError::SharedMemory(
-            "sandbox startup timed out".to_owned(),
-        ));
+    let (reader, line) = match receiver.recv_timeout(timeout) {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(error)) => {
+            let status = child.try_wait().ok().flatten();
+            let _ = child.kill();
+            let final_status = child.wait().ok().or(status);
+            return Err(SandboxError::SharedMemory(format!(
+                "sandbox exited before ready ({final_status:?}): {error}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SandboxError::SharedMemory(
+                "sandbox startup timed out".to_owned(),
+            ));
+        }
     };
     if line.is_empty() {
         let _ = child.kill();
@@ -792,7 +901,15 @@ fn read_ready_with_timeout(
 }
 
 const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
-const SANDBOX_STATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Restoring a sample-player state reloads its instrument (Kontakt reads the
+/// .nki and its sample headers synchronously), which takes tens of seconds for
+/// large libraries.
+const SANDBOX_STATE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Native editor commands run on the child's main thread, which vendor UI
+/// toolkits (Qt, JUCE, NI's GUI) can occupy for seconds: Kontakt 8 needs well
+/// over a second to create its view and blocks while loading an instrument.
+/// Timing out kills the child, so the bound must cover those stalls.
+const SANDBOX_EDITOR_TIMEOUT: Duration = SANDBOX_HANG_DEADLINE;
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -830,7 +947,7 @@ fn control_broker(
         }
         let response = match read_bounded_line(&mut stdout) {
             Ok(Some(response)) if !response.is_empty() => response,
-            Ok(Some(_)) | Ok(None) | Err(_) => break,
+            _ => break,
         };
         if responses.send(response.trim().to_owned()).is_err() {
             break;
@@ -1175,6 +1292,7 @@ impl SandboxGainChain {
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
+            offline_render_base: AtomicU64::new(0),
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
             editor_read_sequence: AtomicU64::new(0),
@@ -1278,6 +1396,44 @@ impl SandboxGainChain {
         Ok(response)
     }
 
+    /// Clears processor history in the child while preserving its loaded state.
+    pub fn reset_for_offline_render(&self) -> Result<(), SandboxError> {
+        let base = self.input_sequence.load(Ordering::Acquire);
+        if self.cross_process && !self.wait_for_output_offline(base) {
+            return Err(SandboxError::Unhealthy);
+        }
+        if !self.cross_process {
+            for sample in self.local_delay_left.iter().chain(&self.local_delay_right) {
+                sample.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            }
+            self.local_delay_cursor.store(0, Ordering::Relaxed);
+            self.last_block_valid.store(false, Ordering::Release);
+            self.last_block_frames.store(0, Ordering::Release);
+        } else {
+            let response = self.send_command_and_wait("reset\n")?;
+            if response != "ok" {
+                return Err(SandboxError::SharedMemory(format!(
+                    "offline processor reset failed: {response}"
+                )));
+            }
+        }
+        self.offline_render_base.store(base, Ordering::Release);
+        self.last_block_valid.store(false, Ordering::Release);
+        self.last_block_frames.store(0, Ordering::Release);
+        // Clear held voices on instruments before the first new render event.
+        // AudioUnitReset/VST3 activation cycling also resets DSP, but some
+        // sample instruments keep voices alive across those lifecycle calls.
+        for channel in 0..16_u8 {
+            for controller in [120_u8, 123_u8] {
+                let _ = self.push_midi_event(SandboxMidiEvent {
+                    sample_offset: 0,
+                    data: [0xB0 | channel, controller, 0],
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Saves the VST3 plug-in state from the child process.
     pub fn save_state(&self) -> Result<Vec<u8>, SandboxError> {
         if !self.cross_process {
@@ -1373,7 +1529,10 @@ impl SandboxGainChain {
             ));
         }
         let title = title.replace(['\n', '\r'], " ");
-        let res = self.send_command_and_wait(&format!("editor_open {title}\n"))?;
+        let res = self.send_command_and_wait_timeout(
+            &format!("editor_open {title}\n"),
+            SANDBOX_EDITOR_TIMEOUT,
+        )?;
         if let Some(rest) = res.strip_prefix("ok ") {
             let mut parts = rest.split_whitespace();
             let width = parts
@@ -1398,7 +1557,7 @@ impl SandboxGainChain {
                 "native editor unavailable".to_owned(),
             ));
         }
-        let res = self.send_command_and_wait("editor_focus\n")?;
+        let res = self.send_command_and_wait_timeout("editor_focus\n", SANDBOX_EDITOR_TIMEOUT)?;
         (res == "ok")
             .then_some(())
             .ok_or_else(|| SandboxError::SharedMemory(format!("editor_focus failed: {res}")))
@@ -1412,7 +1571,7 @@ impl SandboxGainChain {
             ));
         }
         let cmd = format!("editor_resize {} {}\n", width.max(1), height.max(1));
-        let res = self.send_command_and_wait(&cmd)?;
+        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_EDITOR_TIMEOUT)?;
         if res == "ok" {
             Ok(())
         } else {
@@ -1430,7 +1589,7 @@ impl SandboxGainChain {
                 "native editor unavailable".to_owned(),
             ));
         }
-        let res = self.send_command_and_wait("editor_status\n")?;
+        let res = self.send_command_and_wait_timeout("editor_status\n", SANDBOX_EDITOR_TIMEOUT)?;
         if res == "closed" {
             return Ok(None);
         }
@@ -1445,12 +1604,38 @@ impl SandboxGainChain {
         }
     }
 
+    /// Reads the sandbox process's AppKit activation policy, when available.
+    pub fn app_activation_policy(&self) -> Result<Option<i32>, SandboxError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self;
+            return Ok(None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !self.cross_process {
+                return Ok(None);
+            }
+            let response =
+                self.send_command_and_wait_timeout("editor_policy\n", SANDBOX_EDITOR_TIMEOUT)?;
+            let value = response
+                .strip_prefix("ok ")
+                .and_then(|value| value.parse::<i32>().ok());
+            let policy = value.ok_or_else(|| {
+                SandboxError::SharedMemory(
+                    "native editor activation policy query failed".to_owned(),
+                )
+            })?;
+            Ok(Some(policy))
+        }
+    }
+
     /// Closes the editor while keeping the audio processor alive.
     pub fn close_editor(&self) -> Result<(), SandboxError> {
         if !self.cross_process {
             return Ok(());
         }
-        let res = self.send_command_and_wait("editor_close\n")?;
+        let res = self.send_command_and_wait_timeout("editor_close\n", SANDBOX_EDITOR_TIMEOUT)?;
         if res == "ok" {
             Ok(())
         } else {
@@ -1589,6 +1774,14 @@ impl SandboxGainChain {
         PluginHealth::from_code(self.transport.health().load(Ordering::Acquire))
     }
 
+    /// Overrides how long a stale heartbeat is tolerated before the child is
+    /// declared hung. Intended for tests; production uses [`SANDBOX_HANG_DEADLINE`].
+    pub fn set_hang_deadline(&self, deadline: Duration) {
+        if let Ok(mut monitor) = self.monitor.lock() {
+            monitor.hang_deadline = deadline;
+        }
+    }
+
     /// Polls child process and heartbeat state from a non-RT owner.
     pub fn poll_health(&self) -> PluginHealth {
         let current = self.health();
@@ -1628,12 +1821,15 @@ impl SandboxGainChain {
             }
         };
         let heartbeat = self.transport.heartbeat_sequence().load(Ordering::Acquire);
-        if monitor.observe_heartbeat(heartbeat, SANDBOX_HEARTBEAT_DEADLINE) {
+        let stale = monitor.observe_heartbeat(heartbeat);
+        if stale > monitor.hang_deadline {
             self.set_health(PluginHealth::Crashed);
             return PluginHealth::Crashed;
         }
         let underruns = self.underrun_count();
-        let health = if monitor.observe_underruns(underruns) {
+        // Always observe underruns so a stall does not surface as a later burst.
+        let underran = monitor.observe_underruns(underruns);
+        let health = if stale > SANDBOX_HEARTBEAT_DEADLINE || underran {
             PluginHealth::BypassedUnhealthy
         } else {
             PluginHealth::Available
@@ -1730,13 +1926,23 @@ impl SandboxGainChain {
 
     /// Queues one sample-accurate MIDI note event without allocation or locks.
     pub fn push_note_event(&self, event: SandboxNoteEvent) -> bool {
+        let channel = event.channel.min(15);
+        let status = if event.note_on {
+            0x90 | channel
+        } else {
+            0x80 | channel
+        };
         self.push_midi_event(SandboxMidiEvent {
             sample_offset: event.sample_offset,
-            data: if event.note_on {
-                [0x90, event.key.min(127), event.velocity.min(127)]
-            } else {
-                [0x80, event.key.min(127), 0]
-            },
+            data: [
+                status,
+                event.key.min(127),
+                if event.note_on {
+                    event.velocity.min(127)
+                } else {
+                    0
+                },
+            ],
         })
     }
 
@@ -1879,7 +2085,9 @@ impl SandboxGainChain {
             self.clear_output(frames);
             return false;
         }
-        if self.transport.output_sequence().load(Ordering::Acquire) < expected {
+        if self.transport.output_sequence().load(Ordering::Acquire) < expected
+            || !self.transport.has_output_block(expected)
+        {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             self.copy_input_to_output(frames);
             return false;
@@ -1891,6 +2099,12 @@ impl SandboxGainChain {
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         self.transport
             .read_output(expected, previous_frames, &self.output_block);
+        fence(Ordering::SeqCst);
+        if !self.transport.has_output_block(expected) {
+            self.underruns.fetch_add(1, Ordering::AcqRel);
+            self.copy_input_to_output(frames);
+            return false;
+        }
         self.output_sequence.store(expected, Ordering::Release);
         true
     }
@@ -1950,6 +2164,13 @@ impl SandboxGainChain {
         self.process_offline_block_generic(frames, inputs, &mut AtomicSinks(outputs))
     }
 
+    /// Queues transport state for the upcoming audio block without allocation or locks.
+    pub fn push_transport_info(&self, info: SandboxTransportInfo) {
+        let next_sequence = self.input_sequence.load(Ordering::Acquire) + 1;
+        let block = next_sequence as usize % SANDBOX_RING_BLOCKS;
+        self.transport.write_transport_info(block, &info);
+    }
+
     /// Processes engine-owned atomic bus buffers without allocation, locking, or waiting.
     ///
     /// Validation, block counting and results are identical to
@@ -1966,6 +2187,20 @@ impl SandboxGainChain {
             output_frames,
             ready,
         }
+    }
+
+    /// Processes engine-owned atomic bus buffers with explicit transport context without allocation, locking, or waiting.
+    pub fn process_bus_buffers_rt_block_with_transport(
+        &self,
+        frames: usize,
+        inputs: &[SandboxBusBuffer],
+        outputs: &[SandboxBusBuffer],
+        transport_info: Option<&SandboxTransportInfo>,
+    ) -> SandboxBusBlock {
+        if let Some(info) = transport_info {
+            self.push_transport_info(*info);
+        }
+        self.process_bus_buffers_rt_block(frames, inputs, outputs)
     }
 
     fn process_offline_block_generic<S: BusSources + ?Sized, O: BusSinks + ?Sized>(
@@ -2192,12 +2427,14 @@ impl SandboxGainChain {
             }
         }
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
-        if expected == 0 {
+        if expected <= self.offline_render_base.load(Ordering::Acquire) {
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
             return false;
         }
-        if self.transport.output_sequence().load(Ordering::Acquire) < expected {
+        if self.transport.output_sequence().load(Ordering::Acquire) < expected
+            || !self.transport.has_output_block(expected)
+        {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
@@ -2223,6 +2460,13 @@ impl SandboxGainChain {
                     outputs.set_right(position, frame, right);
                 }
             }
+        }
+        fence(Ordering::SeqCst);
+        if !self.transport.has_output_block(expected) {
+            self.underruns.fetch_add(1, Ordering::AcqRel);
+            outputs.zero(output_frames);
+            self.last_block_valid.store(true, Ordering::Release);
+            return false;
         }
         self.output_sequence.store(expected, Ordering::Release);
         self.last_block_valid.store(true, Ordering::Release);
@@ -2283,7 +2527,7 @@ impl SandboxGainChain {
             self.process_locally(sequence, frames);
         }
         let expected = sequence.saturating_sub(u64::from(SANDBOX_TRANSPORT_LATENCY_BLOCKS));
-        if expected == 0 {
+        if expected <= self.offline_render_base.load(Ordering::Acquire) {
             self.clear_output(frames);
             return false;
         }
@@ -2314,7 +2558,7 @@ impl SandboxGainChain {
             }
             std::thread::yield_now();
         }
-        true
+        self.transport.has_output_block(expected)
     }
 
     /// Returns one stereo output frame from the last processed block.
@@ -2365,6 +2609,7 @@ impl SandboxGainChain {
     }
 
     fn process_locally(&self, sequence: u64, frames: usize) {
+        self.transport.begin_output_block(sequence);
         let gain = f64::from_bits(self.transport.gain_bits().load(Ordering::Acquire)) as f32;
         let delay = self
             .transport
@@ -2397,9 +2642,7 @@ impl SandboxGainChain {
                     .store(output.to_bits(), Ordering::Release);
             }
         }
-        self.transport
-            .output_sequence()
-            .store(sequence, Ordering::Release);
+        self.transport.publish_output_block(sequence);
     }
 }
 
@@ -2470,6 +2713,7 @@ enum PluginWorkerCommand {
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
+    Reset(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowClosed,
     Quit(std::sync::mpsc::SyncSender<String>),
@@ -2480,6 +2724,36 @@ fn worker_request(
     command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
 ) -> String {
     worker_request_timeout(tx, command, SANDBOX_CONTROL_TIMEOUT)
+}
+
+/// Waits for a state request while servicing the child's main run loop.
+///
+/// Plug-ins such as Kontakt 8 (AU) restore state by dispatching work onto the
+/// main queue and waiting for it from the calling thread. Blocking the main
+/// thread in `recv_timeout` deadlocks that handshake until the timeout fires.
+fn worker_request_pumping(
+    tx: &std::sync::mpsc::SyncSender<PluginWorkerCommand>,
+    command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
+    timeout: Duration,
+) -> String {
+    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.try_send(command(response_tx)).is_err() {
+        return "error worker_busy".to_owned();
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match response_rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(response) => return response,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return "error worker_timeout".to_owned();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= deadline {
+            return "error worker_timeout".to_owned();
+        }
+        native_editor::NativeEditor::pump_main_run_loop();
+    }
 }
 
 fn worker_request_timeout(
@@ -2494,6 +2768,22 @@ fn worker_request_timeout(
     response_rx
         .recv_timeout(timeout)
         .unwrap_or_else(|_| "error worker_timeout".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn float_native_vst3_resize(
+    context: *mut std::ffi::c_void,
+    width: i32,
+    height: i32,
+) -> i32 {
+    // `context` is the live IPlugView pointer. The callback runs on the child
+    // AppKit thread and the view remains owned by `active_view` until close.
+    unsafe { float_vst3_view_on_size(context, width, height) }
 }
 
 #[cfg(any(feature = "vst3-child", feature = "au-child"))]
@@ -2543,13 +2833,34 @@ impl ParentWatch {
         self.last_check = Instant::now();
         #[cfg(unix)]
         {
-            std::os::unix::process::parent_id() != self.parent
+            let current_parent = std::os::unix::process::parent_id();
+            current_parent != self.parent || current_parent == 1
         }
         #[cfg(not(unix))]
         {
             false
         }
     }
+}
+
+/// Ends a foreign plug-in child after its host loop returned.
+///
+/// Plug-in state has been handed back and the processor torn down by then, so
+/// nothing is lost by skipping static destructors. Running them is what left
+/// Kontakt 8 children crashing in `QApplication::~QApplication` or blocked
+/// forever in `BAppModule::deInit` after the DAW had exited.
+pub fn exit_plugin_child(result: Result<(), SandboxError>) -> ! {
+    use std::io::Write as _;
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("float-plugin-host: {error}");
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    native_editor::NativeEditor::fast_exit(code)
 }
 
 /// Runs the deterministic audio child loop.
@@ -2592,6 +2903,15 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
                         .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
                     "ok".to_owned()
                 }
+                "reset" => {
+                    delay = FixedDelay::new(
+                        transport
+                            .child_delay_samples()
+                            .load(Ordering::Acquire)
+                            .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
+                    );
+                    "ok".to_owned()
+                }
                 "save" => {
                     let mut state = Vec::with_capacity(12);
                     state.extend_from_slice(b"FDGS");
@@ -2632,6 +2952,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             continue;
         }
         idle.woke();
+        transport.begin_output_block(sequence);
         let frames = transport
             .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
             .load(Ordering::Acquire)
@@ -2657,9 +2978,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
         // must see the same block as the legacy stereo transport. Without this
         // mirror every bus-API caller received silence.
         transport.mirror_legacy_output_to_bus(sequence, frames.min(MAX_SANDBOX_BLOCK_FRAMES), 0);
-        transport
-            .output_sequence()
-            .store(sequence, Ordering::Release);
+        transport.publish_output_block(sequence);
         last_sequence = sequence;
     }
     Ok(())
@@ -2780,6 +3099,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
             continue;
         }
         idle.woke();
+        transport.begin_output_block(sequence);
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
         let frames = transport
             .input_frame_count(block)
@@ -2795,9 +3115,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
         transport.write_bus_output(sequence, 0, 2, frames, &output_left, &output_right);
         transport.write_bus_output(sequence, 1, 1, frames, &auxiliary, &[]);
         transport.write_legacy_output_from_bus(sequence, frames, &output_left, &output_right);
-        transport
-            .output_sequence()
-            .store(sequence, Ordering::Release);
+        transport.publish_output_block(sequence);
         last_sequence = sequence;
     }
     Ok(())
@@ -2928,6 +3246,13 @@ fn run_vst3_processor_worker(
                         "error restore_queue_full".to_owned()
                     });
                 }
+                PluginWorkerCommand::Reset(response) => {
+                    let result = processor.reset().map_err(|error| error.to_string());
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
                         kind: SandboxEditorEventKind::WindowClosed,
@@ -2978,10 +3303,25 @@ fn run_vst3_processor_worker(
             continue;
         }
         idle.woke();
+        transport.begin_output_block(sequence);
         let frames = transport
             .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
+        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let transport_info = transport.read_transport_info(input_block);
+        processor.set_transport_context(&float_vst3::Vst3TransportContext {
+            sample_rate: transport_info.sample_rate,
+            tempo: transport_info.tempo,
+            project_time_samples: transport_info.project_time_samples,
+            project_time_music: transport_info.project_time_music,
+            bar_position_music: transport_info.bar_position_music,
+            cycle_start_music: 0.0,
+            cycle_end_music: 0.0,
+            time_sig_numerator: transport_info.time_sig_numerator,
+            time_sig_denominator: transport_info.time_sig_denominator,
+            flags: transport_info.flags,
+        });
         processor.clear_parameter_changes();
         processor.clear_note_events();
         for slot in &mut pending_restores {
@@ -2990,7 +3330,6 @@ fn run_vst3_processor_worker(
             };
             processor.add_parameter_change(parameter_id, 0, value);
         }
-        let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
         let param_count = transport
             .param_event_count(input_block)
             .load(Ordering::Acquire)
@@ -3103,9 +3442,7 @@ fn run_vst3_processor_worker(
                 }
             }
         }
-        transport
-            .output_sequence()
-            .store(sequence, Ordering::Release);
+        transport.publish_output_block(sequence);
         last_sequence = sequence;
     }
     Ok(())
@@ -3115,7 +3452,10 @@ fn pause_vst3_worker(transport: &SandboxTransport) -> Result<(), SandboxError> {
     transport
         .restart_component_flags()
         .fetch_or(RESTART_PAUSE_REQUEST, Ordering::AcqRel);
-    let deadline = Instant::now() + SANDBOX_CONTROL_TIMEOUT;
+    // The worker can sit inside the plug-in's process call for seconds while a
+    // sample player loads an instrument; only a stall past the hang deadline
+    // is a failure.
+    let deadline = Instant::now() + SANDBOX_HANG_DEADLINE;
     while transport.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
         native_editor::NativeEditor::pump_events();
         if !child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
@@ -3194,10 +3534,18 @@ pub fn run_vst3_audio_child_with_options(
     class_id: Option<&str>,
     options: SandboxPrepareOptions,
 ) -> Result<(), SandboxError> {
+    #[cfg(target_os = "macos")]
+    native_editor::NativeEditor::prepare_appkit();
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
+    // Sample players such as Kontakt 8 log to stdout while restoring state; the
+    // parent must never read those lines as protocol responses.
+    #[cfg(target_os = "macos")]
+    let mut protocol_stdout = separate_plugin_stdout()?;
+    #[cfg(not(target_os = "macos"))]
+    let mut protocol_stdout = std::io::stdout();
     transport
         .restart_component_flags()
         .store(0, Ordering::Release);
@@ -3210,6 +3558,8 @@ pub fn run_vst3_audio_child_with_options(
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    #[cfg(target_os = "macos")]
+    native_editor::NativeEditor::prepare_appkit();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
         Some(native_editor_event_callback),
@@ -3251,12 +3601,19 @@ pub fn run_vst3_audio_child_with_options(
         accepts_midi: processor.event_input_bus_count() > 0,
         is_instrument: processor.audio_input_bus_count() == 0,
     };
-    println!("ready {}", serde_json::to_string(&msg).unwrap());
-    std::io::stdout().flush()?;
+    writeln!(
+        protocol_stdout,
+        "ready {}",
+        serde_json::to_string(&msg).unwrap()
+    )?;
+    protocol_stdout.flush()?;
     let (worker_tx, worker_rx) = std::sync::mpsc::sync_channel(8);
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
         let result = run_vst3_processor_worker(transport, processor, worker_rx);
+        if let Err(error) = &result {
+            eprintln!("float-plugin-host: processor worker stopped: {error}");
+        }
         if result.is_err()
             && let Ok(observer) = SandboxTransport::open_observer(&worker_path)
         {
@@ -3277,6 +3634,8 @@ pub fn run_vst3_audio_child_with_options(
     let mut active_editor: Option<native_editor::NativeEditor> = None;
     let mut parent = ParentWatch::new();
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
+        #[cfg(target_os = "macos")]
+        native_editor::NativeEditor::maintain_accessory_policy();
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -3285,12 +3644,13 @@ pub fn run_vst3_audio_child_with_options(
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
-        if service_vst3_restart_on_main(&editor_host, &observer).is_err()
-            // The controller is independent of the optional native view. Drain
-            // before view creation and after close so host notifications remain
-            // available to SDK control and latency tests.
-            || service_vst3_parameter_changes_on_main(&editor_host).is_err()
+        // The controller is independent of the optional native view. Drain
+        // before view creation and after close so host notifications remain
+        // available to SDK control and latency tests.
+        if let Err(error) = service_vst3_restart_on_main(&editor_host, &observer)
+            .and_then(|()| service_vst3_parameter_changes_on_main(&editor_host))
         {
+            eprintln!("float-plugin-host: VST3 control service failed: {error}");
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
         }
@@ -3325,6 +3685,7 @@ pub fn run_vst3_audio_child_with_options(
                     }
                     response
                 }
+                "reset" => worker_request(&worker_tx, PluginWorkerCommand::Reset),
                 "save" => match pause_vst3_worker(&observer) {
                     Ok(()) => {
                         let result = editor_host
@@ -3410,7 +3771,14 @@ pub fn run_vst3_audio_child_with_options(
                                             native_editor::NativeEditorError::OperationFailed,
                                         );
                                     }
-                                    native_editor::NativeEditor::open(content, width, height, arg)
+                                    native_editor::NativeEditor::open_with_resize_callback(
+                                        content,
+                                        width,
+                                        height,
+                                        arg,
+                                        view.as_raw(),
+                                        Some(float_native_vst3_resize),
+                                    )
                                 }) {
                                 Ok(editor) => {
                                     active_editor = Some(editor);
@@ -3440,10 +3808,7 @@ pub fn run_vst3_audio_child_with_options(
                     let width = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     let height = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     match (active_view.as_ref(), active_editor.as_ref()) {
-                        (Some(view), Some(editor))
-                            if view.on_size(width, height).is_ok()
-                                && editor.resize(width, height).is_ok() =>
-                        {
+                        (Some(_view), Some(editor)) if editor.resize(width, height).is_ok() => {
                             "ok".to_owned()
                         }
                         _ => "error resize_failed".to_owned(),
@@ -3453,6 +3818,10 @@ pub fn run_vst3_audio_child_with_options(
                     .as_ref()
                     .and_then(native_editor::NativeEditor::status)
                     .map_or_else(|| "closed".to_owned(), |(w, h)| format!("open {w} {h}")),
+                "editor_policy" => native_editor::NativeEditor::activation_policy().map_or_else(
+                    || "error unavailable".to_owned(),
+                    |policy| format!("ok {policy}"),
+                ),
                 "editor_close" => {
                     active_editor = None;
                     if let Some(view) = active_view.as_ref() {
@@ -3462,8 +3831,8 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            println!("{response}");
-            std::io::stdout().flush()?;
+            writeln!(protocol_stdout, "{response}")?;
+            protocol_stdout.flush()?;
             if action == "quit" {
                 break;
             }
@@ -3552,6 +3921,13 @@ fn run_au_processor_worker(
                         Err(error) => format!("error {error}"),
                     });
                 }
+                PluginWorkerCommand::Reset(response) => {
+                    let result = processor.reset().map_err(|error| error.to_string());
+                    let _ = response.send(match result {
+                        Ok(()) => "ok".to_owned(),
+                        Err(error) => format!("error {error}"),
+                    });
+                }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
                         kind: SandboxEditorEventKind::WindowClosed,
@@ -3581,11 +3957,27 @@ fn run_au_processor_worker(
             continue;
         }
         idle.woke();
+        transport.begin_output_block(sequence);
         let frames = transport
             .input_frame_count(sequence as usize % SANDBOX_RING_BLOCKS)
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let transport_info = transport.read_transport_info(input_block);
+        processor.set_transport_context(&float_au::AuTransportContext {
+            sample_rate: transport_info.sample_rate,
+            tempo: transport_info.tempo,
+            current_sample: transport_info.project_time_samples as f64,
+            current_beat: transport_info.project_time_music,
+            bar_start_beat: transport_info.bar_position_music,
+            cycle_start_beat: 0.0,
+            cycle_end_beat: 0.0,
+            time_sig_numerator: transport_info.time_sig_numerator as f32,
+            time_sig_denominator: transport_info.time_sig_denominator as u32,
+            playing: transport_info.flags & TRANSPORT_FLAG_PLAYING != 0,
+            recording: transport_info.flags & TRANSPORT_FLAG_RECORDING != 0,
+            cycling: transport_info.flags & TRANSPORT_FLAG_CYCLING != 0,
+        });
         let param_count = transport
             .param_event_count(input_block)
             .load(Ordering::Acquire)
@@ -3695,9 +4087,7 @@ fn run_au_processor_worker(
                 }
             }
         }
-        transport
-            .output_sequence()
-            .store(sequence, Ordering::Release);
+        transport.publish_output_block(sequence);
         last_sequence = sequence;
     }
     Ok(())
@@ -3711,7 +4101,7 @@ fn run_au_processor_worker(
 /// that protocol and redirect plugin-inherited stdout to stderr before loading
 /// the component.
 #[cfg(target_os = "macos")]
-fn separate_au_plugin_stdout() -> io::Result<File> {
+fn separate_plugin_stdout() -> io::Result<File> {
     use std::os::fd::FromRawFd;
 
     // SAFETY: `dup` only reads the valid stdout descriptor and returns a new
@@ -3751,12 +4141,14 @@ pub fn run_au_audio_child_with_options(
     component_id: &str,
     options: SandboxPrepareOptions,
 ) -> Result<(), SandboxError> {
+    #[cfg(target_os = "macos")]
+    native_editor::NativeEditor::prepare_appkit();
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
     let transport = Box::pin(SandboxTransport::open(&path)?);
     let observer = SandboxTransport::open_observer(&path)?;
     #[cfg(target_os = "macos")]
-    let mut protocol_stdout = separate_au_plugin_stdout()?;
+    let mut protocol_stdout = separate_plugin_stdout()?;
     #[cfg(not(target_os = "macos"))]
     let mut protocol_stdout = std::io::stdout();
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
@@ -3767,6 +4159,8 @@ pub fn run_au_audio_child_with_options(
         options.max_block_frames as u32,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    #[cfg(target_os = "macos")]
+    native_editor::NativeEditor::prepare_appkit();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
         Some(native_editor_event_callback),
@@ -3811,6 +4205,9 @@ pub fn run_au_audio_child_with_options(
     let worker_path = observer.path().to_path_buf();
     let worker = std::thread::spawn(move || {
         let result = run_au_processor_worker(transport, processor, worker_rx);
+        if let Err(error) = &result {
+            eprintln!("float-plugin-host: processor worker stopped: {error}");
+        }
         if result.is_err()
             && let Ok(observer) = SandboxTransport::open_observer(&worker_path)
         {
@@ -3831,6 +4228,8 @@ pub fn run_au_audio_child_with_options(
     let mut active_editor: Option<native_editor::NativeEditor> = None;
     let mut parent = ParentWatch::new();
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
+        #[cfg(target_os = "macos")]
+        native_editor::NativeEditor::maintain_accessory_policy();
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -3864,12 +4263,17 @@ pub fn run_au_audio_child_with_options(
                     active_editor = None;
                     response
                 }
-                "save" => worker_request_timeout(
+                "reset" => worker_request_pumping(
+                    &worker_tx,
+                    PluginWorkerCommand::Reset,
+                    SANDBOX_CONTROL_TIMEOUT,
+                ),
+                "save" => worker_request_pumping(
                     &worker_tx,
                     |tx| PluginWorkerCommand::Save(PathBuf::from(arg), tx),
                     SANDBOX_STATE_TIMEOUT,
                 ),
-                "load" => worker_request_timeout(
+                "load" => worker_request_pumping(
                     &worker_tx,
                     |tx| PluginWorkerCommand::Load(PathBuf::from(arg), tx),
                     SANDBOX_STATE_TIMEOUT,
@@ -3978,6 +4382,10 @@ pub fn run_au_audio_child_with_options(
                     .as_ref()
                     .and_then(native_editor::NativeEditor::status)
                     .map_or_else(|| "closed".to_owned(), |(w, h)| format!("open {w} {h}")),
+                "editor_policy" => native_editor::NativeEditor::activation_policy().map_or_else(
+                    || "error unavailable".to_owned(),
+                    |policy| format!("ok {policy}"),
+                ),
                 "editor_close" => {
                     active_editor = None;
                     "ok".to_owned()
@@ -4138,6 +4546,9 @@ impl SandboxTransport {
             self.param_event_count(block).store(0, Ordering::Release);
             self.note_event_count(block).store(0, Ordering::Release);
             self.input_frame_count(block).store(0, Ordering::Release);
+            self.write_transport_info(block, &SandboxTransportInfo::default());
+            self.output_block_sequence(block)
+                .store(0, Ordering::Release);
         }
         for sample in 0..RING_SAMPLES {
             self.input_sample(0, sample)
@@ -4419,6 +4830,26 @@ impl SandboxTransport {
         self.input_sequence().store(sequence, Ordering::Release);
     }
 
+    /// Publishes a completed output payload after every output bus is stored.
+    fn publish_output_block(&self, sequence: u64) {
+        self.output_block_sequence(sequence as usize % SANDBOX_RING_BLOCKS)
+            .store(sequence, Ordering::SeqCst);
+        self.output_sequence().store(sequence, Ordering::Release);
+    }
+
+    /// Invalidates a reused ring slot before the child starts rewriting its payload.
+    fn begin_output_block(&self, sequence: u64) {
+        self.output_block_sequence(sequence as usize % SANDBOX_RING_BLOCKS)
+            .swap(0, Ordering::SeqCst);
+    }
+
+    /// Whether this exact generation, rather than a stale ring-slot reuse, exists.
+    fn has_output_block(&self, sequence: u64) -> bool {
+        self.output_block_sequence(sequence as usize % SANDBOX_RING_BLOCKS)
+            .load(Ordering::SeqCst)
+            == sequence
+    }
+
     fn write_legacy_output_from_bus(
         &self,
         sequence: u64,
@@ -4472,6 +4903,13 @@ impl SandboxTransport {
 
     fn output_sequence(&self) -> &AtomicU64 {
         self.atomic_u64(OUTPUT_SEQUENCE)
+    }
+
+    fn output_block_sequence(&self, block: usize) -> &AtomicU64 {
+        debug_assert!(block < SANDBOX_RING_BLOCKS);
+        let offset =
+            TRANSPORT_DATA_BASE + block * TRANSPORT_INFO_SIZE + OUTPUT_BLOCK_SEQUENCE_OFFSET;
+        self.atomic_u64(offset)
     }
 
     fn input_frames(&self) -> &AtomicU32 {
@@ -4680,12 +5118,82 @@ impl SandboxTransport {
                 .cast::<std::sync::atomic::AtomicI32>())
         }
     }
+
+    /// Stores the transport info for the given ring block.
+    ///
+    /// Each ring slot must have a single writer. Callers must serialize writes
+    /// to the same slot; readers may run concurrently in another process.
+    pub fn write_transport_info(&self, block: usize, info: &SandboxTransportInfo) {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        let offset = TRANSPORT_DATA_BASE + block * TRANSPORT_INFO_SIZE;
+        assert!(offset + TRANSPORT_INFO_SIZE <= self.mmap.len());
+        // The last reserved word is a per-slot seqlock. `write_transport_info` has
+        // one producer per ring slot; atomics make reuse race-free across processes.
+        let sequence = self.atomic_u32(offset + 52);
+        let even = sequence.load(Ordering::SeqCst) & !1;
+        sequence.store(even.wrapping_add(1), Ordering::SeqCst);
+        self.atomic_u64(offset)
+            .store(info.sample_rate.to_bits(), Ordering::SeqCst);
+        self.atomic_u64(offset + 8)
+            .store(info.tempo.to_bits(), Ordering::SeqCst);
+        self.atomic_u64(offset + 16)
+            .store(info.project_time_samples as u64, Ordering::SeqCst);
+        self.atomic_u64(offset + 24)
+            .store(info.project_time_music.to_bits(), Ordering::SeqCst);
+        self.atomic_u64(offset + 32)
+            .store(info.bar_position_music.to_bits(), Ordering::SeqCst);
+        self.atomic_i32(offset + 40)
+            .store(info.time_sig_numerator, Ordering::SeqCst);
+        self.atomic_i32(offset + 44)
+            .store(info.time_sig_denominator, Ordering::SeqCst);
+        self.atomic_u32(offset + 48)
+            .store(info.flags, Ordering::SeqCst);
+        sequence.store(even.wrapping_add(2), Ordering::SeqCst);
+    }
+
+    /// Reads the transport info for the given ring block.
+    pub fn read_transport_info(&self, block: usize) -> SandboxTransportInfo {
+        assert!(block < SANDBOX_RING_BLOCKS);
+        let offset = TRANSPORT_DATA_BASE + block * TRANSPORT_INFO_SIZE;
+        assert!(offset + TRANSPORT_INFO_SIZE <= self.mmap.len());
+        let sequence = self.atomic_u32(offset + 52);
+        for _ in 0..4 {
+            let before = sequence.load(Ordering::SeqCst);
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let info = SandboxTransportInfo {
+                sample_rate: f64::from_bits(self.atomic_u64(offset).load(Ordering::SeqCst)),
+                tempo: f64::from_bits(self.atomic_u64(offset + 8).load(Ordering::SeqCst)),
+                project_time_samples: self.atomic_u64(offset + 16).load(Ordering::SeqCst) as i64,
+                project_time_music: f64::from_bits(
+                    self.atomic_u64(offset + 24).load(Ordering::SeqCst),
+                ),
+                bar_position_music: f64::from_bits(
+                    self.atomic_u64(offset + 32).load(Ordering::SeqCst),
+                ),
+                time_sig_numerator: self.atomic_i32(offset + 40).load(Ordering::SeqCst),
+                time_sig_denominator: self.atomic_i32(offset + 44).load(Ordering::SeqCst),
+                flags: self.atomic_u32(offset + 48).load(Ordering::SeqCst),
+                _reserved: [0; 3],
+            };
+            let after = sequence.load(Ordering::SeqCst);
+            if before == after {
+                return info;
+            }
+        }
+        // Bounded, lock-free read: if a producer is continually replacing this slot,
+        // return a coherent default context rather than an inconsistent time-info.
+        SandboxTransportInfo::default()
+    }
 }
 
 struct SandboxHealthMonitor {
     last_heartbeat_sequence: u64,
     last_heartbeat_at: Instant,
     last_underruns: u64,
+    hang_deadline: Duration,
 }
 
 impl SandboxHealthMonitor {
@@ -4694,16 +5202,18 @@ impl SandboxHealthMonitor {
             last_heartbeat_sequence: 1,
             last_heartbeat_at: Instant::now(),
             last_underruns: 0,
+            hang_deadline: SANDBOX_HANG_DEADLINE,
         }
     }
 
-    fn observe_heartbeat(&mut self, sequence: u64, deadline: Duration) -> bool {
+    /// Returns how long the child heartbeat has been unchanged.
+    fn observe_heartbeat(&mut self, sequence: u64) -> Duration {
         if sequence != self.last_heartbeat_sequence {
             self.last_heartbeat_sequence = sequence;
             self.last_heartbeat_at = Instant::now();
-            return false;
+            return Duration::ZERO;
         }
-        self.last_heartbeat_at.elapsed() > deadline
+        self.last_heartbeat_at.elapsed()
     }
 
     fn observe_underruns(&mut self, underruns: u64) -> bool {
@@ -4953,6 +5463,156 @@ fn discover_host_binary() -> Option<PathBuf> {
 mod editor_event_tests {
     use super::*;
 
+    fn transport_fixture(sequence: u32) -> SandboxTransportInfo {
+        SandboxTransportInfo {
+            sample_rate: 44_100.0 + f64::from(sequence),
+            tempo: 60.0 + f64::from(sequence),
+            project_time_samples: i64::from(sequence) * 1_000,
+            project_time_music: f64::from(sequence),
+            bar_position_music: f64::from(sequence) * 2.0,
+            time_sig_numerator: sequence as i32,
+            time_sig_denominator: 4,
+            flags: TRANSPORT_FLAG_VALID | (sequence << 8),
+            _reserved: [0; 3],
+        }
+    }
+
+    #[test]
+    fn transport_info_atomic_slot_roundtrips_all_fields() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        let info = transport_fixture(7);
+        transport.write_transport_info(2, &info);
+        assert_eq!(transport.read_transport_info(2), info);
+    }
+
+    #[test]
+    fn output_ring_rejects_a_stale_generation_when_global_sequence_has_advanced() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        let old_left = [0.75_f32; 4];
+        let old_right = [-0.75_f32; 4];
+        transport.write_bus_output(1, 0, 2, 4, &old_left, &old_right);
+        transport.publish_output_block(1);
+
+        // Sequence 9 reuses the same ring slot as sequence 1. Simulate a worker
+        // that has advanced its global sequence without producing slot 9.
+        transport.output_sequence().store(9, Ordering::Release);
+        assert!(transport.output_sequence().load(Ordering::Acquire) >= 9);
+        assert!(!transport.has_output_block(9));
+        assert!(transport.has_output_block(1));
+
+        transport.begin_output_block(9);
+        assert!(!transport.has_output_block(1));
+        assert!(!transport.has_output_block(9));
+        transport.write_bus_output(9, 0, 2, 4, &old_left, &old_right);
+        transport.publish_output_block(9);
+        assert!(transport.has_output_block(9));
+
+        // Updating transport context does not clobber the audio generation tag.
+        transport.write_transport_info(1, &SandboxTransportInfo::default());
+        assert!(transport.has_output_block(9));
+    }
+
+    #[test]
+    fn rt_bus_reader_discards_stale_payload_even_when_global_sequence_is_ahead() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let frames = chain.block_frames();
+        let input = SandboxBusBuffer::new(0, 2, frames);
+        let output = SandboxBusBuffer::new(0, 2, frames);
+
+        // Slot 1 still contains an old generation. At local input sequence 9,
+        // the next input is 10 and the fixed-latency reader expects output 9.
+        let stale_left = vec![0.9_f32; frames];
+        let stale_right = vec![-0.9_f32; frames];
+        chain
+            .transport
+            .write_bus_output(1, 0, 2, frames, &stale_left, &stale_right);
+        chain.transport.publish_output_block(1);
+        chain.input_sequence.store(9, Ordering::Release);
+        chain.last_block_frames.store(frames, Ordering::Release);
+        chain.last_block_valid.store(true, Ordering::Release);
+
+        let result = chain.process_bus_buffers_rt_block(
+            frames,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&output),
+        );
+
+        assert!(!result.ready, "stale slot must be treated as an underrun");
+        assert_eq!(chain.underrun_count(), 1);
+        assert!(
+            output
+                .left()
+                .iter()
+                .all(|sample| f32::from_bits(sample.load(Ordering::Acquire)) == 0.0)
+        );
+        assert!(
+            output
+                .right()
+                .iter()
+                .all(|sample| f32::from_bits(sample.load(Ordering::Acquire)) == 0.0)
+        );
+    }
+
+    #[test]
+    fn output_ring_never_accepts_a_payload_during_concurrent_slot_reuse() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for sequence in 1..=20_000_u64 {
+                    transport.begin_output_block(sequence);
+                    let value = sequence as f32;
+                    let left = [value; 16];
+                    let right = [-value; 16];
+                    transport.write_bus_output(sequence, 0, 2, 16, &left, &right);
+                    transport.publish_output_block(sequence);
+                }
+            });
+            for _ in 0..20_000 {
+                let sequence = transport.output_sequence().load(Ordering::Acquire);
+                if sequence == 0 || !transport.has_output_block(sequence) {
+                    continue;
+                }
+                let mut samples = [(0.0, 0.0); 16];
+                for (frame, sample) in samples.iter_mut().enumerate() {
+                    *sample = transport.bus_output_frame(sequence, 0, frame);
+                }
+                fence(Ordering::SeqCst);
+                if transport.has_output_block(sequence) {
+                    let expected = sequence as f32;
+                    assert!(
+                        samples
+                            .iter()
+                            .all(|&(left, right)| { left == expected && right == -expected })
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn transport_info_slot_never_exposes_a_torn_snapshot_during_reuse() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        let first = transport_fixture(1);
+        let second = transport_fixture(2);
+        transport.write_transport_info(0, &first);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for index in 0..50_000 {
+                    transport
+                        .write_transport_info(0, if index & 1 == 0 { &second } else { &first });
+                }
+            });
+            for _ in 0..50_000 {
+                let snapshot = transport.read_transport_info(0);
+                assert!(
+                    snapshot == first
+                        || snapshot == second
+                        || snapshot == SandboxTransportInfo::default()
+                );
+            }
+        });
+    }
+
     #[test]
     fn editor_ring_is_bounded_and_reports_overwrite() {
         let transport = SandboxTransport::anonymous(0).unwrap();
@@ -5188,6 +5848,26 @@ mod plugin_state_restore_tests {
 #[cfg(test)]
 mod bounded_control_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn early_child_exit_is_reported_without_waiting_for_startup_deadline() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let started = Instant::now();
+        let result = read_ready_with_timeout(child, stdin, stdout, Duration::from_secs(30));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("exited before ready"), "{error}");
+        assert!(!error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[test]
     fn oversized_line_stops_reading_at_bound_instead_of_allocating_the_stream() {
         let mut source = io::Cursor::new(vec![b'x'; MAX_CONTROL_LINE_BYTES * 4]);
@@ -5211,7 +5891,7 @@ mod bounded_control_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod au_stdout_isolation_tests {
-    use super::separate_au_plugin_stdout;
+    use super::separate_plugin_stdout;
     use std::io::Write;
     use std::process::Command;
 
@@ -5222,7 +5902,7 @@ mod au_stdout_isolation_tests {
         const PROTOCOL: &str = "AU_PROTOCOL_STDOUT_MARKER";
 
         if std::env::var_os(CHILD_MARKER).is_some() {
-            let mut protocol = separate_au_plugin_stdout().expect("split AU stdout");
+            let mut protocol = separate_plugin_stdout().expect("split AU stdout");
             println!("{NOISE}");
             writeln!(protocol, "{PROTOCOL}").expect("write protocol marker");
             protocol.flush().expect("flush protocol marker");

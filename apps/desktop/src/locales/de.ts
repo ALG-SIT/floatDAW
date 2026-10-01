@@ -437,6 +437,8 @@ export const de: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch-Bend",
   "piano.controlChange": "Control-Change",
   "piano.channelPressure": "Kanal-Pressure",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC-Nummer",
 
   // Clip Inspector
@@ -748,6 +750,7 @@ export const de: Record<MessageKey, string> = {
   "hub.loadingProject": "Projekt wird geöffnet…",
   "hub.creatingProject": "Neues Projekt wird erstellt…",
   "hub.loadingEngine": "Audio-Engine wird vorbereitet…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Startfehler",
   "hub.retry": "Wiederholen",
   "hub.backToHub": "Zurück zur Startseite",
@@ -801,6 +804,9 @@ export const de: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Parameter konnte nicht aktualisiert werden. Auf vorherigen Wert zurückgesetzt.",
   "pluginEditor.loading": "Plugin-Editor wird geladen…",
   "pluginEditor.noParameters": "Keine bearbeitbaren Parameter für dieses Plugin verfügbar.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Plugin-Editor konnte nicht geöffnet werden: {message}",
+  "pluginEditor.fallbackNotice": "Nativer Editor nicht verfügbar. Generischer Parameter-Editor wird angezeigt.",
 
   // Plugins Settings Tab
   "settings.tabPlugins": "Plugins",

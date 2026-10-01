@@ -59,6 +59,14 @@ export function StartupShell({
     null,
   );
 
+  const [loadingSlow, setLoadingSlow] = useState(false);
+  useEffect(() => {
+    setLoadingSlow(false);
+    if (startupState.phase !== "loading") return;
+    const slowTimer = setTimeout(() => setLoadingSlow(true), 15_000);
+    return () => clearTimeout(slowTimer);
+  }, [startupState.phase]);
+
   const activeRef = useRef(true);
   const inFlightRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -302,7 +310,7 @@ export function StartupShell({
 
   // 1. Ready phase -> Mount the full existing DAW App!
   if (startupState.phase === "ready") {
-    return <App />;
+    return <App skipProjectStart={startupState.non_interactive ?? false} />;
   }
 
   // 2. Loading phase -> Elegant loading screen without fake cancel
@@ -322,7 +330,9 @@ export function StartupShell({
             <Icon name="loader" size={28} />
           </div>
           <h2>{loadingMessage}</h2>
-          <p className="startup-loading-hint">{t("hub.loadingEngine")}</p>
+          <p className="startup-loading-hint" role="status">
+            {t(loadingSlow ? "hub.loadingSlow" : "hub.loadingEngine")}
+          </p>
         </div>
       </div>
     );

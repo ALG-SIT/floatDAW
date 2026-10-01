@@ -515,9 +515,6 @@ pub fn recorded_midi_content(
     for event in events {
         let channel = event.status & 0x0f;
         let message = event.status & 0xf0;
-        if (0x80..=0xe0).contains(&message) && channel != 0 {
-            return Err(RecordingError::UnsupportedMidiChannel(channel + 1));
-        }
         match message {
             0x90 if event.data2 != 0 => {
                 active
@@ -539,6 +536,7 @@ pub fn recorded_midi_content(
                         tempo_map,
                         event.data1,
                         velocity,
+                        channel,
                     )?);
                 }
             }
@@ -546,15 +544,26 @@ pub fn recorded_midi_content(
                 event.sample_offset,
                 record_start_sample,
                 tempo_map,
+                channel,
                 MidiEventKind::ControlChange {
                     controller: event.data1.min(127),
                     value: event.data2.min(127),
+                },
+            )?),
+            0xc0 => controller_events.push(midi_event_from_samples(
+                event.sample_offset,
+                record_start_sample,
+                tempo_map,
+                channel,
+                MidiEventKind::ProgramChange {
+                    program: event.data1.min(127),
                 },
             )?),
             0xe0 => controller_events.push(midi_event_from_samples(
                 event.sample_offset,
                 record_start_sample,
                 tempo_map,
+                channel,
                 MidiEventKind::PitchBend {
                     value: u16::from(event.data1.min(127)) | (u16::from(event.data2.min(127)) << 7),
                 },
@@ -563,6 +572,7 @@ pub fn recorded_midi_content(
                 event.sample_offset,
                 record_start_sample,
                 tempo_map,
+                channel,
                 MidiEventKind::ChannelPressure {
                     value: event.data1.min(127),
                 },
@@ -570,7 +580,7 @@ pub fn recorded_midi_content(
             _ => {}
         }
     }
-    for ((_, key), queue) in active {
+    for ((channel, key), queue) in active {
         for (on, velocity) in queue {
             notes.push(note_from_samples(
                 on,
@@ -579,6 +589,7 @@ pub fn recorded_midi_content(
                 tempo_map,
                 key,
                 velocity,
+                channel,
             )?);
         }
     }
@@ -606,6 +617,7 @@ fn midi_event_from_samples(
     offset: u64,
     start: u64,
     tempo_map: &TempoMap,
+    channel: u8,
     kind: MidiEventKind,
 ) -> Result<MidiEvent, RecordingError> {
     let origin = sample_offset_to_tick(0, start, tempo_map)?;
@@ -613,6 +625,7 @@ fn midi_event_from_samples(
     Ok(MidiEvent {
         at: BeatTick::new(at).map_err(|_| RecordingError::MidiTime)?,
         kind,
+        channel,
     })
 }
 
@@ -634,6 +647,7 @@ fn note_from_samples(
     tempo_map: &TempoMap,
     key: u8,
     velocity: u8,
+    channel: u8,
 ) -> Result<Note, RecordingError> {
     let origin = sample_offset_to_tick(0, start, tempo_map)?;
     let on_tick = sample_offset_to_tick(on, start, tempo_map)?.saturating_sub(origin);
@@ -644,6 +658,7 @@ fn note_from_samples(
             .map_err(|_| RecordingError::MidiTime)?,
         key,
         velocity,
+        channel,
     })
 }
 

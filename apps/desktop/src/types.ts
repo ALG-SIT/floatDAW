@@ -113,6 +113,8 @@ export type ClipContent =
   | { type: "midi"; value: MidiClipContent };
 
 export interface MidiNote {
+  /** Zero-based MIDI channel; omitted legacy notes use channel 0. */
+  channel?: number;
   start: number;
   len: number;
   key: number;
@@ -120,6 +122,7 @@ export interface MidiNote {
 }
 
 export interface MidiEvent {
+  channel?: number;
   at: number;
   kind: MidiEventKind;
 }
@@ -127,7 +130,8 @@ export interface MidiEvent {
 export type MidiEventKind =
   | { kind: "pitch_bend"; value: number }
   | { kind: "control_change"; controller: number; value: number }
-  | { kind: "channel_pressure"; value: number };
+  | { kind: "channel_pressure"; value: number }
+  | { kind: "program_change"; program: number };
 
 export interface MidiClipContent {
   notes: MidiNote[];
@@ -234,8 +238,10 @@ export type PluginHealthStatus =
 export interface PluginHealthView {
   instance_id: string;
   status: PluginHealthStatus;
+  reason?: string | null;
   latency_clamped?: boolean;
   raw_latency?: number;
+  underruns?: number;
 }
 
 export interface EffectInstance {
@@ -832,6 +838,7 @@ export type StartupPhase = "hub" | "loading" | "ready" | "error";
 export interface StartupState {
   phase: StartupPhase;
   error: string | null;
+  non_interactive?: boolean;
 }
 
 export interface StartupProjectChoice {

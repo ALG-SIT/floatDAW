@@ -37,7 +37,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use float_core::{ActionId, ActionSource, Batch, ClipId, MediaId, TrackId, TrackParam};
+use float_core::{ActionId, ActionSource, Batch, ClipId, InstanceId, MediaId, TrackId, TrackParam};
 use float_engine::{InjectedMidiEvent, OutputCaptureReport, OutputCaptureSession};
 use float_tools::SampleRange;
 use serde::{Deserialize, Serialize};
@@ -86,12 +86,20 @@ pub struct AutomationConfig {
     pub config_dir: PathBuf,
     /// Shell sink (e.g. the webview) that RPC-initiated progress events are mirrored to.
     pub mirror_sink: Option<Arc<dyn DynEventSink>>,
+    /// Desktop shell handle used by GUI automation for native and detached editor windows.
+    pub app_handle: Option<tauri::AppHandle>,
 }
 
 impl AutomationConfig {
     /// Mirrors RPC-initiated import/export progress into `sink` as well as RPC subscribers.
     pub fn with_mirror_sink(mut self, sink: Arc<dyn DynEventSink>) -> Self {
         self.mirror_sink = Some(sink);
+        self
+    }
+
+    /// Enables GUI-only RPC operations that need the desktop window manager.
+    pub fn with_app_handle(mut self, app: tauri::AppHandle) -> Self {
+        self.app_handle = Some(app);
         self
     }
 
@@ -107,6 +115,7 @@ impl AutomationConfig {
             project_dir,
             config_dir,
             mirror_sink: None,
+            app_handle: None,
         }
     }
 }
@@ -124,6 +133,7 @@ pub struct AutomationContext {
     ai_provider: Arc<dyn crate::ai_provider::AiProvider>,
     ai_registry: crate::ai_provider::AiRequestRegistry,
     catalog: crate::plugin_catalog::PluginCatalogManager,
+    app_handle: Option<tauri::AppHandle>,
 }
 
 impl AutomationContext {
@@ -432,14 +442,33 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "wait_until_ready" => ok(Value::Null),
         "get_startup_state" => ok(crate::StartupState {
             phase: crate::StartupPhase::Ready,
+            non_interactive: true,
             error: None,
         }),
         "choose_startup_project" => Err(RpcError::new(
             "startup hub is no longer active after project runtime is ready",
         )),
-        "open_plugin_editor" | "close_plugin_editor" => Err(RpcError::new(
-            "native editor windows require the desktop shell",
-        )),
+        "open_plugin_editor" => {
+            let app = ctx
+                .app_handle
+                .as_ref()
+                .ok_or_else(|| RpcError::new("plugin editor windows require the desktop shell"))?;
+            let instance = param(params, "instance_id")?;
+            crate::plugin_editors::open(app, facade, instance)
+                .map_err(RpcError::new)
+                .and_then(|opened| {
+                    serde_json::to_value(opened).map_err(|error| RpcError::new(error.to_string()))
+                })
+        }
+        "close_plugin_editor" => {
+            let app = ctx
+                .app_handle
+                .as_ref()
+                .ok_or_else(|| RpcError::new("plugin editor windows require the desktop shell"))?;
+            crate::plugin_editors::close(app, param(params, "instance_id")?)
+                .map_err(RpcError::new)?;
+            ok(Value::Null)
+        }
         "get_plugin_editor_state" => ok(facade.plugin_editor_state(param(params, "instance_id")?)?),
         "get_plugin_editor_meters" => {
             ok(facade.plugin_editor_meters(param(params, "instance_id")?)?)
@@ -732,7 +761,10 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 ))
             }
         }
-        "reinstantiate_plugins" => ok(facade.reinstantiate_plugins()?),
+        "reinstantiate_plugins" => {
+            let instance_id: Option<InstanceId> = param_opt(params, "instance_id")?;
+            ok(facade.reinstantiate_plugins(instance_id)?)
+        }
         "subscribe_events" => ok(json!({"event_name":"float://event", "transport_hz":15})),
         "import_media" => {
             let path: String = param(params, "path")
@@ -1265,6 +1297,7 @@ impl AutomationServer {
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
             catalog: crate::plugin_catalog::PluginCatalogManager::default(),
+            app_handle: config.app_handle.clone(),
         });
         let http = match config.http_port {
             Some(port) => Some(AutomationHttpServer::start(
@@ -1339,6 +1372,7 @@ impl AutomationServer {
             ai_provider: Arc::new(crate::ai_provider::RealAiProvider),
             ai_registry: crate::ai_provider::AiRequestRegistry::new(),
             catalog: crate::plugin_catalog::PluginCatalogManager::default(),
+            app_handle: config.app_handle.clone(),
         });
         let http = AutomationHttpServer::start(
             Arc::clone(&ctx),

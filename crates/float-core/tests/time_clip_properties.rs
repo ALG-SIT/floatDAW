@@ -94,15 +94,15 @@ fn arb_content() -> impl Strategy<Value = ClipContent> {
         },
     );
 
-    let note =
-        (arb_beat(), arb_beat(), 0..=127u8, 0..=127u8).prop_map(|(start, len, key, velocity)| {
-            Note {
-                start,
-                len,
-                key,
-                velocity,
-            }
-        });
+    let note = (arb_beat(), arb_beat(), 0..=127u8, 0..=127u8, 0..=15u8).prop_map(
+        |(start, len, key, velocity, channel)| Note {
+            start,
+            len,
+            key,
+            velocity,
+            channel,
+        },
+    );
     let midi = (prop::collection::vec(note, 0..8), arb_beat(), arb_beat()).prop_map(
         |(notes, local_start, local_len)| {
             ClipContent::Midi(MidiClipContent {

@@ -131,6 +131,19 @@
   font-size: 14px;
 }
 
+/* Fallback notice banner */
+.plugin-editor-fallback-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--surface-2, #292c34);
+  border-bottom: 1px solid var(--line, #33363f);
+  color: var(--text-secondary, #9da3af);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
 /* Body / Parameter Grid */
 .plugin-editor-body {
   flex: 1;

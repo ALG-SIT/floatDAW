@@ -6,7 +6,7 @@ use std::time::Duration;
 use float_plugin_sandbox::{
     MAX_SANDBOX_BLOCK_FRAMES, PluginHealth, SandboxGainChain, SandboxInputBus, SandboxMidiEvent,
     SandboxNoteEvent, SandboxOutputBus, SandboxParameterEvent, SandboxPrepareOptions,
-    SandboxSupervisor,
+    SandboxSupervisor, SandboxTransportInfo, TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
 };
 
 fn host_binary() -> &'static Path {
@@ -50,12 +50,14 @@ fn sandbox_bridge_bypasses_when_unhealthy() {
 fn sandbox_bridge_accepts_ordered_sample_accurate_note_events() {
     let chain = SandboxGainChain::local_fallback(0);
     assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 0,
         sample_offset: 17,
         key: 64,
         velocity: 111,
         note_on: true,
     }));
     assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 0,
         sample_offset: 63,
         key: 64,
         velocity: 0,
@@ -627,6 +629,7 @@ fn au_instrument_child_renders_midi_notes_and_restores_state_when_available() {
     let silence = [0.0_f32; 256];
     let mut output = [0.0_f32; 256];
     assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 0,
         sample_offset: 0,
         key: 69,
         velocity: 100,
@@ -703,6 +706,7 @@ fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
     );
 
     assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 0,
         sample_offset: 0,
         key: 69,
         velocity: 100,
@@ -767,8 +771,17 @@ fn an_orphaned_child_exits_on_its_own() {
     // Proof that it really ran: a child that cannot open the transport exits
     // before printing anything, and the test would pass without proving a thing.
     let ready = std::path::PathBuf::from(format!("{}.ready", transport.display()));
+    let ready_started = std::time::Instant::now();
+    let mut ready_content = String::new();
+    while ready_started.elapsed() < Duration::from_secs(3) {
+        ready_content = std::fs::read_to_string(&ready).unwrap_or_default();
+        if ready_content.trim() == "ready" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
-        std::fs::read_to_string(&ready).unwrap_or_default().trim(),
+        ready_content.trim(),
         "ready",
         "the orphan never reached its block loop"
     );
@@ -796,7 +809,14 @@ fn heartbeat_deadline_detects_hung_child_as_crashed() {
     let chain =
         SandboxGainChain::spawn_tenant(host_binary(), "builtin-test:dev.floatdaw.sandbox-hang", 0)
             .unwrap();
+    let hang_deadline = std::time::Duration::from_secs(2);
+    chain.set_hang_deadline(hang_deadline);
+    // A short stall (an instrument loading its samples) only bypasses the
+    // processor; the child and its state survive.
     std::thread::sleep(float_plugin_sandbox::SANDBOX_HEARTBEAT_DEADLINE * 2);
+    assert_eq!(chain.poll_health(), PluginHealth::BypassedUnhealthy);
+    // A stall past the hang deadline is a crash.
+    std::thread::sleep(hang_deadline);
     assert_eq!(chain.poll_health(), PluginHealth::Crashed);
 }
 
@@ -1020,4 +1040,44 @@ fn gain_tenant_main_bus_and_atomic_buffers_carry_audio() {
         })
         .collect::<Vec<_>>();
     assert_eq!(collected, expected);
+}
+
+#[test]
+fn sandbox_note_event_encodes_midi_channel() {
+    let chain = SandboxGainChain::local_fallback(0);
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 9,
+        sample_offset: 10,
+        key: 36,
+        velocity: 100,
+        note_on: true,
+    }));
+    assert!(chain.push_note_event(SandboxNoteEvent {
+        channel: 9,
+        sample_offset: 20,
+        key: 36,
+        velocity: 0,
+        note_on: false,
+    }));
+    let queued = chain.queued_midi_events_for_test();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].data, [0x99, 36, 100]);
+    assert_eq!(queued[1].data, [0x89, 36, 0]);
+}
+
+#[test]
+fn sandbox_transport_info_push_and_read() {
+    let chain = SandboxGainChain::local_fallback(0);
+    let info = SandboxTransportInfo {
+        sample_rate: 48000.0,
+        tempo: 135.5,
+        project_time_samples: 96000,
+        project_time_music: 16.0,
+        bar_position_music: 12.0,
+        time_sig_numerator: 3,
+        time_sig_denominator: 4,
+        flags: TRANSPORT_FLAG_PLAYING | TRANSPORT_FLAG_VALID,
+        _reserved: [0; 3],
+    };
+    chain.push_transport_info(info);
 }

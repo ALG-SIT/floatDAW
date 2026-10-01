@@ -429,6 +429,8 @@ export const es: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Presión de canal",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "Número de CC",
 
   "clip.title": "Clip",
@@ -763,6 +765,7 @@ export const es: Record<MessageKey, string> = {
   "hub.loadingProject": "Abriendo proyecto…",
   "hub.creatingProject": "Creando proyecto nuevo…",
   "hub.loadingEngine": "Preparando el motor de audio…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Error de inicio",
   "hub.retry": "Reintentar",
   "hub.backToHub": "Volver al inicio",
@@ -812,6 +815,9 @@ export const es: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "No se pudo actualizar el parámetro. Se restauró el valor anterior.",
   "pluginEditor.loading": "Cargando editor de plugin…",
   "pluginEditor.noParameters": "Este plugin no tiene parámetros editables.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Error al abrir el editor de plugin: {message}",
+  "pluginEditor.fallbackNotice": "El editor nativo no está disponible. Mostrando el editor de parámetros genérico.",
 
   "settings.tabPlugins": "Plugins",
   "plugins.searchPlaceholder": "Buscar plugins…",

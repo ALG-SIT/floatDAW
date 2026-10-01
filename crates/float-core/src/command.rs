@@ -4707,6 +4707,7 @@ fn split_midi(
                     len: BeatTick::new(len)?,
                     key: note.key,
                     velocity: note.velocity,
+                    channel: note.channel,
                 });
             }
         }
@@ -4719,6 +4720,7 @@ fn split_midi(
                     len: BeatTick::new(len)?,
                     key: note.key,
                     velocity: note.velocity,
+                    channel: note.channel,
                 });
             }
         }
@@ -4733,6 +4735,7 @@ fn split_midi(
             right_events.push(MidiEvent {
                 at: BeatTick::new(event.at.get() - split)?,
                 kind: event.kind,
+                channel: event.channel,
             });
         }
     }
@@ -4756,6 +4759,7 @@ fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), Comma
                 len: BeatTick::new(end - start.max(removed))?,
                 key: note.key,
                 velocity: note.velocity,
+                channel: note.channel,
             });
         }
     }
@@ -4768,6 +4772,7 @@ fn trim_midi_start(midi: &mut MidiClipContent, removed: i64) -> Result<(), Comma
             Ok(MidiEvent {
                 at: BeatTick::new(event.at.get() - removed)?,
                 kind: event.kind,
+                channel: event.channel,
             })
         })
         .collect::<Result<Vec<_>, CommandError>>()?;
@@ -4787,6 +4792,7 @@ fn trim_midi_end(midi: &mut MidiClipContent, retained: i64) -> Result<(), Comman
                 len: BeatTick::new(end.min(retained) - start)?,
                 key: note.key,
                 velocity: note.velocity,
+                channel: note.channel,
             });
         }
     }

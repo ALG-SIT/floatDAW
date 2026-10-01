@@ -148,6 +148,7 @@ import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
 import type { AbstractControl } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
+import { formatPluginIdName, cleanParamName } from "./components/PluginEditorPage";
 import {
   markCommandIssued,
   markCommandSettled,
@@ -195,6 +196,7 @@ import type {
   MasterSpectrumView,
   LoopEntry,
   PluginCatalogEntry,
+  PluginCatalogSnapshot,
   PluginBusLayout,
   PluginBusPort,
   SendRoute,
@@ -602,6 +604,7 @@ export function PluginHealthIndicator({
   return (
     <span className={`plugin-health ${status}${isClamped ? " clamped" : ""}`}>
       {label} · {detail}
+      {healthEntry?.reason && ` (${healthEntry.reason})`}
       {isClamped && t("plugin.latencyWarning", { rawLatency })}
     </span>
   );
@@ -660,14 +663,17 @@ export function metadataForEffect(
   for (const item of metadata) {
     const prefix = `${effect.id}:`;
     if (item.id.startsWith(prefix)) {
-      byParam.set(item.id.slice(prefix.length), item);
+      byParam.set(item.id.slice(prefix.length), {
+        ...item,
+        name: cleanParamName(item.name),
+      });
     }
   }
   for (const [paramId, value] of Object.entries(effect.params)) {
     if (!byParam.has(paramId)) {
       byParam.set(paramId, {
         id: paramId,
-        name: paramId,
+        name: cleanParamName(paramId),
         unit: "plain",
         minimum: Math.min(0, value),
         maximum: Math.max(1, value),
@@ -1274,13 +1280,13 @@ function MediaIssuesBanner({
   );
 }
 
-export default function App() {
+export default function App({ skipProjectStart = false }: { skipProjectStart?: boolean } = {}) {
   const [ui, dispatch] = useReducer(reduceUiState, initialUiState);
   const timelineRef = useRef<TimelineRef | null>(null);
   const pendingTimelineSource = useRef<"ui" | "keyboard">("ui");
   const { t, setLanguage } = useI18n();
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
-  const [showProjectStart, setShowProjectStart] = useState(true);
+  const [showProjectStart, setShowProjectStart] = useState(!skipProjectStart);
   const [loopEntries, setLoopEntries] = useState<LoopEntry[]>([]);
   const [aiPrompt, setAiPrompt] = useState("");
   const aiPromptRef = useRef<HTMLTextAreaElement>(null);
@@ -1398,6 +1404,7 @@ export default function App() {
   const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
+  const [pluginNames, setPluginNames] = useState<PluginCatalogEntry[]>([]);
   const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
@@ -1898,12 +1905,14 @@ export default function App() {
   }, []);
 
   const refreshExpensiveMetadata = useCallback(async () => {
-    const [semantic, parameters] = await Promise.all([
+    const [semantic, parameters, catalog] = await Promise.all([
       invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
       invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => []),
+      invoke<PluginCatalogSnapshot>("get_plugin_catalog").catch(() => null),
     ]);
     setSemanticSummary(semantic);
     setParameterMetadata(parameters);
+    setPluginNames(catalog?.plugins ?? []);
   }, []);
 
   const run = useCallback(
@@ -2252,13 +2261,20 @@ export default function App() {
     [refresh, t],
   );
 
-  const handleOpenPluginEditor = useCallback(async (instanceId: string) => {
-    try {
-      await invoke("open_plugin_editor", { instanceId });
-    } catch (error) {
-      console.error("Failed to open plugin editor:", error);
-    }
-  }, []);
+  const handleOpenPluginEditor = useCallback(
+    async (instanceId: string) => {
+      try {
+        await invoke("open_plugin_editor", { instanceId });
+      } catch (error) {
+        console.error("Failed to open plugin editor:", error);
+        dispatch({
+          type: "error",
+          error: t("pluginEditor.openFailed", { message: errorMessage(error) }),
+        });
+      }
+    },
+    [dispatch, t],
+  );
 
   const handleInsertPluginFromCatalog = useCallback(
     (plugin: PluginCatalogEntry) => {
@@ -3908,7 +3924,8 @@ export default function App() {
                           ? t(BUILTIN_INSTRUMENT_TITLES[effect.plugin_id.id as keyof typeof BUILTIN_INSTRUMENT_TITLES])
                           : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)
                             ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`)
-                            : effect.plugin_id.id)}
+                            : pluginNames.find(plugin => plugin.id === `${effect.plugin_id.backend}:${effect.plugin_id.id}`)?.name
+                              ?? formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id))}
                       </strong>
                       <div className="device-actions">
                         <button
@@ -3926,7 +3943,7 @@ export default function App() {
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
                       <button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
-                      {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins"))}>{t("device.retry")}</button>}
+                      {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
                       
                       {isDynamics && (
                         <GainReductionMeter instanceId={effect.id} />

@@ -32,6 +32,31 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).toContain('max="6"');
 });
 
+it("uses ordinal labels for automation lanes without provider names", () => {
+  const trackWithAutomation: TrackDetail = {
+    ...track,
+    automation: [{
+      id: "lane-1",
+      target: {
+        instance_id: "plugin-1",
+        stable_slot_id: "slot-1",
+        plugin_id: { backend: "vst3", id: "vst3:unknown" },
+        param_id: "opaque-param-id",
+      },
+      timebase: "musical",
+      state: { state: "active" },
+      points: [],
+    }],
+  };
+  const html = renderToString(<TrackHeader
+    {...defaultProps}
+    track={trackWithAutomation}
+    expanded
+  />);
+  expect(html).toContain("Parameter 1");
+  expect(html).not.toContain("opaque-param-id");
+});
+
 describe("context menu (B: expanded menu items)", () => {
   it("context menu markup is rendered when menu state is true (SSR snapshot with forced state)", () => {
     // We test the structure by checking the closed state renders the … button
@@ -74,4 +99,3 @@ describe("layout regression (A: overflow fix)", () => {
     expect(meterIdx).toBeGreaterThan(controlsIdx);
   });
 });
-

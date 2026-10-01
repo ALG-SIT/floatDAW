@@ -176,6 +176,7 @@ fn generated_project(
                 len: BeatTick::new(beat_len / 4).unwrap(),
                 key: 64,
                 velocity: 100,
+                channel: 0,
             }],
             events: Vec::new(),
             local_start: BeatTick::ZERO,
@@ -404,7 +405,7 @@ fn schema_five_midi_clip_without_events_migrates_to_empty_events() {
 }
 
 #[test]
-fn midi_expression_events_round_trip_in_schema_six() {
+fn midi_channels_and_program_change_round_trip_in_current_schema() {
     let project = generated_project(680, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
     let bytes = serialize_project_json(&project, ProjectRevision::new(680), "0.1.0").unwrap();
     let mut json: Value = serde_json::from_slice(&bytes).unwrap();
@@ -412,6 +413,7 @@ fn midi_expression_events_round_trip_in_schema_six() {
         MidiEvent {
             at: BeatTick::new(120).unwrap(),
             kind: MidiEventKind::PitchBend { value: 12_000 },
+            channel: 0,
         },
         MidiEvent {
             at: BeatTick::new(240).unwrap(),
@@ -419,6 +421,12 @@ fn midi_expression_events_round_trip_in_schema_six() {
                 controller: 64,
                 value: 127,
             },
+            channel: 0,
+        },
+        MidiEvent {
+            at: BeatTick::new(360).unwrap(),
+            kind: MidiEventKind::ProgramChange { program: 42 },
+            channel: 9,
         },
     ];
     json["tracks"][3]["clips"][0]["content"]["value"]["events"] =
@@ -803,5 +811,38 @@ fn schema_mismatch_enters_recovery_in_phase0() {
                 supported: SCHEMA_VERSION,
             },
         }
+    );
+}
+
+#[test]
+fn schema_nine_channel_less_midi_defaults_to_channel_one_and_upgrades() {
+    let project = generated_project(94, 120.0, 1.0, -3.0, 0.0, 0, 960, 0, 3_840);
+    let mut json: Value = serde_json::from_slice(
+        &serialize_project_json(&project, ProjectRevision::new(94), "0.1.0").unwrap(),
+    )
+    .unwrap();
+    json["schema_version"] = Value::from(9);
+    let midi = &mut json["tracks"][3]["clips"][0]["content"]["value"];
+    for note in midi["notes"].as_array_mut().unwrap() {
+        note.as_object_mut().unwrap().remove("channel");
+    }
+    midi["events"] =
+        serde_json::json!([{"at":120,"kind":{"kind":"control_change","controller":1,"value":64}}]);
+    let loaded = deserialize_project_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(loaded.project().meta().schema_version(), 10);
+    let ClipContent::Midi(midi) = &loaded.project().tracks()[3].clips()[0].content else {
+        panic!("expected MIDI clip");
+    };
+    assert!(midi.notes.iter().all(|note| note.channel == 0));
+    assert_eq!(midi.events[0].channel, 0);
+    let encoded =
+        serialize_project_json(loaded.project(), loaded.revision(), loaded.app_version()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&encoded).unwrap()["schema_version"],
+        10
+    );
+    assert_eq!(
+        deserialize_project_json(&encoded).unwrap().project(),
+        loaded.project()
     );
 }

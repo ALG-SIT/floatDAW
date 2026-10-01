@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// v3.3 §6 Phase 0 project schema version.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
+/// Schema before per-event MIDI channels and Program Change.
+const PRE_PROGRAM_CHANGE_SCHEMA_VERSION: u32 = 9;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PRE_FADER_SCHEMA_VERSION: u32 = 2;
 const ROUTING_SCHEMA_VERSION: u32 = 3;
@@ -31,6 +33,7 @@ fn supported_schema(version: u32) -> bool {
             | AUTOMATION_SCHEMA_VERSION
             | MIDI_EXPRESSION_SCHEMA_VERSION
             | PRE_PLUGIN_MEDIA_SCHEMA_VERSION
+            | PRE_PROGRAM_CHANGE_SCHEMA_VERSION
             | SCHEMA_VERSION
     )
 }

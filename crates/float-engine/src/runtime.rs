@@ -12,7 +12,7 @@ use crate::transport::{TransportState, transport_pair};
 use crate::{
     CallbackTimingProbe, CallbackTimingSummary, CompiledGraph, DeadlineWorkerPool,
     GainReductionSnapshot, InstanceMeterSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot,
-    PluginHealthSnapshot, RtCallback, TransportControl, WorkerPoolConfig,
+    PluginHealthSnapshot, RtCallback, TransportControl, TransportRenderContext, WorkerPoolConfig,
 };
 use float_core::{BeatTick, InstanceId, Project, SampleTime, TrackId};
 
@@ -668,7 +668,17 @@ impl RtProcessor {
         // heard, and so a preview gesture is audible with the transport parked.
         active.set_timeline_idle(!playing);
         if !playing {
-            active.render_block(position, output, &mut self.events);
+            active.render_block(
+                position,
+                output,
+                &mut self.events,
+                TransportRenderContext {
+                    playing: false,
+                    loop_enabled,
+                    loop_start,
+                    loop_end,
+                },
+            );
             return;
         }
         let declick_samples = active.declick_ramp_samples();
@@ -709,7 +719,17 @@ impl RtProcessor {
                     self.events.peek().is_none() && pool.try_render(active, position, chunk_output)
                 });
                 if !rendered_by_workers {
-                    active.render_block(position, chunk_output, &mut self.events);
+                    active.render_block(
+                        position,
+                        chunk_output,
+                        &mut self.events,
+                        TransportRenderContext {
+                            playing: true,
+                            loop_enabled,
+                            loop_start,
+                            loop_end,
+                        },
+                    );
                 } else {
                     active.capture_master_output(chunk_output);
                 }

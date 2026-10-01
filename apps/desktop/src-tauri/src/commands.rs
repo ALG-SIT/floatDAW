@@ -1,4 +1,4 @@
-use float_core::{ActionId, ActionSource, Batch, ClipId, MediaId, TrackId, TrackParam};
+use float_core::{ActionId, ActionSource, Batch, ClipId, InstanceId, MediaId, TrackId, TrackParam};
 use float_tools::{
     CommitView, ComparePreviewResult, DraftView, HttpGrant, ParameterMetadata, PreviewResult,
     ProposalResult, RejectDraftResult, SampleRange, TransportStateView,
@@ -344,8 +344,14 @@ pub async fn get_plugin_bus_layouts(
 }
 
 #[tauri::command]
-pub async fn reinstantiate_plugins(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
-    state.facade.reinstantiate_plugins().map_err(error_string)
+pub async fn reinstantiate_plugins(
+    state: State<'_, Arc<DesktopRuntime>>,
+    instance_id: Option<InstanceId>,
+) -> Result<u64, String> {
+    state
+        .facade
+        .reinstantiate_plugins(instance_id)
+        .map_err(error_string)
 }
 
 #[tauri::command]
@@ -1935,6 +1941,7 @@ fn song_part_issues(
             len: float_core::BeatTick::new(length).unwrap_or(float_core::BeatTick::ZERO),
             key: note.pitch,
             velocity: note.velocity,
+            channel: 0,
         });
     }
     let _ = validate_music_notes(

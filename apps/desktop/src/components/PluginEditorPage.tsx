@@ -84,6 +84,32 @@ export function getBackendLabel(
   return backend.toUpperCase();
 }
 
+/** Format plugin identifier into a clean display name if path or 4-char code */
+export function formatPluginIdName(backend: string, id: string): string {
+  const lower = (backend || "").toLowerCase();
+  if (lower === "vst3") {
+    const cleaned = id.replace(/\\/g, "/");
+    const fileName = cleaned.split("/").filter(Boolean).pop() ?? id;
+    return fileName.replace(/\.vst3$/i, "");
+  }
+  if (lower === "au") {
+    const parts = id.split(":");
+    if (parts.length >= 2) {
+      return `AU: ${parts[1]}`;
+    }
+  }
+  return id;
+}
+
+/** Clean up parameter name by stripping trailing UUID or raw index suffixes */
+export function cleanParamName(name: string): string {
+  if (!name) return "";
+  const cleaned = name
+    .replace(/\s*\([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\)$/, "")
+    .trim();
+  return cleaned || name;
+}
+
 /** Get localized plugin display name, requiring exact backend builtin for built-in effects/synth */
 export function getPluginDisplayName(
   backend: string,
@@ -103,7 +129,17 @@ export function getPluginDisplayName(
     }
   }
 
-  return name || id;
+  if (
+    name &&
+    name !== id &&
+    !name.startsWith("aumu:") &&
+    !name.startsWith("aufx:") &&
+    !name.toLowerCase().endsWith(".vst3")
+  ) {
+    return name;
+  }
+
+  return formatPluginIdName(backend, id);
 }
 
 /** Get localized parameter label for built-in audio effects and synth */
@@ -113,6 +149,7 @@ export function getParamDisplayName(
   paramId: string,
   paramName: string,
   t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+  ordinal = 1,
 ): string {
   if (isExactBuiltin(backend)) {
     const key = BUILTIN_PARAM_I18N_KEYS[paramId];
@@ -120,7 +157,17 @@ export function getParamDisplayName(
       return t(key);
     }
   }
-  return paramName || paramId;
+  const cleaned = cleanParamName(paramName);
+  const rawIndex = cleaned.match(/^#(\d+)$/);
+  if (rawIndex) {
+    return t("pluginEditor.parameterNumber", {
+      number: Number(rawIndex[1]) + 1,
+    });
+  }
+  if (!cleaned || cleaned === paramId) {
+    return t("pluginEditor.parameterNumber", { number: ordinal });
+  }
+  return cleaned;
 }
 
 /** Filter internal units like "normalized" or "choice" */
@@ -446,6 +493,13 @@ export function PluginEditorPage({
         </div>
       </header>
 
+      {!isExactBuiltin(state.plugin_id.backend) && (
+        <div className="plugin-editor-fallback-banner" role="status">
+          <Icon name="info" size={16} />
+          <span>{t("pluginEditor.fallbackNotice")}</span>
+        </div>
+      )}
+
       {errorMessage && (
         <div className="plugin-editor-error-banner" role="alert">
           <Icon name="alert" />
@@ -480,13 +534,14 @@ export function PluginEditorPage({
           </p>
         ) : (
           <div className="plugin-editor-param-grid">
-            {state.parameters.map((param) => {
+            {state.parameters.map((param, index) => {
               const label = getParamDisplayName(
                 state.plugin_id.backend,
                 state.plugin_id.id,
                 param.id,
                 param.name,
                 t,
+                index + 1,
               );
               const cleanUnit = sanitizeUnit(param.unit);
 

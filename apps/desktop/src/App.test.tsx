@@ -110,6 +110,10 @@ function previewWithAudioLengths(baseLength: number, proposedLength: number): Co
 }
 
 describe("PluginHealthIndicator", () => {
+  it("shows a sanitized failure code on an unavailable instance", () => {
+    const html = renderToString(<PluginHealthIndicator healthEntry={{ instance_id: "test-id", status: "unavailable", reason: "plugin_state_load_failed" }} />);
+    expect(html).toContain("plugin_state_load_failed");
+  });
   it("renders correctly for available status without clamp", () => {
     const healthEntry: PluginHealthView = {
       instance_id: "test-id",

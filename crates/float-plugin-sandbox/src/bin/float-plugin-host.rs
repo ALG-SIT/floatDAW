@@ -25,6 +25,7 @@ fn preparation_options(args: &[String]) -> float_plugin_sandbox::SandboxPrepareO
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    float_plugin_sandbox::initialize_plugin_host_app();
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.len() < 2 || args[0] != "--tenant" {
         std::process::exit(2);
@@ -33,22 +34,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--vst3-bundle" {
         // `--vst3-class` selects one Audio Module Class of a multi-class bundle.
         let class_id = option_value(&args, "--vst3-class");
-        return float_plugin_sandbox::run_vst3_audio_child_with_options(
-            &args[3],
-            &args[5],
-            class_id,
-            preparation_options(&args),
-        )
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        float_plugin_sandbox::exit_plugin_child(
+            float_plugin_sandbox::run_vst3_audio_child_with_options(
+                &args[3],
+                &args[5],
+                class_id,
+                preparation_options(&args),
+            ),
+        );
     }
     #[cfg(feature = "au-child")]
     if args.len() >= 6 && args[2] == "--audio-shm" && args[4] == "--au-id" {
-        return float_plugin_sandbox::run_au_audio_child_with_options(
-            &args[3],
-            &args[5],
-            preparation_options(&args),
-        )
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>);
+        float_plugin_sandbox::exit_plugin_child(
+            float_plugin_sandbox::run_au_audio_child_with_options(
+                &args[3],
+                &args[5],
+                preparation_options(&args),
+            ),
+        );
     }
     if args.len() == 4 && args[2] == "--audio-shm" {
         if args[1] == "builtin-test:dev.floatdaw.sandbox-hang" {

@@ -429,6 +429,8 @@ export const zhHant: Record<MessageKey, string> = {
   "piano.pitchBend": "滑音",
   "piano.controlChange": "控制變更",
   "piano.channelPressure": "通道觸後",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC 編號",
 
   "clip.title": "片段",
@@ -763,6 +765,7 @@ export const zhHant: Record<MessageKey, string> = {
   "hub.loadingProject": "正在打開專案⋯",
   "hub.creatingProject": "正在建立新專案⋯",
   "hub.loadingEngine": "正在準備音訊引擎⋯",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "啟動錯誤",
   "hub.retry": "重試",
   "hub.backToHub": "返回首頁",
@@ -812,6 +815,9 @@ export const zhHant: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "更新參數失敗，已還原為先前的值。",
   "pluginEditor.loading": "正在載入外掛程式編輯器⋯",
   "pluginEditor.noParameters": "此外掛程式沒有可編輯的參數。",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "開啟外掛程式編輯器失敗: {message}",
+  "pluginEditor.fallbackNotice": "原生編輯器無法使用，正在顯示一般參數編輯器。",
 
   "settings.tabPlugins": "外掛程式",
   "plugins.searchPlaceholder": "搜尋外掛程式⋯",

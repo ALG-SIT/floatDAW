@@ -9,7 +9,7 @@ import type { ProjectTemplateEntry, StartupState } from "../types";
 
 // Mock App component so App editor mount can be asserted easily
 vi.mock("../App", () => ({
-  default: () => <div data-testid="daw-app-editor">DAW App Editor Mounted</div>,
+  default: ({ skipProjectStart }: { skipProjectStart?: boolean }) => <div data-testid="daw-app-editor" data-skip-start={String(skipProjectStart)}>DAW App Editor Mounted</div>,
 }));
 
 // Mock Tauri invoke
@@ -51,6 +51,12 @@ describe("StartupShell", () => {
     });
   };
 
+  it("passes the actual non-interactive launch flag into the ready editor", async () => {
+    await renderShell({ initialState: { phase: "ready", error: null, non_interactive: true }, disablePolling: true });
+    expect(container.querySelector('[data-testid="daw-app-editor"]')?.getAttribute("data-skip-start")).toBe("true");
+    await act(async () => { root.unmount(); });
+  });
+
   it("renders StartupHub when startup state is hub", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_startup_state") {
@@ -65,6 +71,19 @@ describe("StartupShell", () => {
 
     expect(container.querySelector('[data-testid="startup-hub"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="daw-app-editor"]')).toBeNull();
+  });
+
+  it("explains drive permissions and sample loading after a slow startup", async () => {
+    vi.useFakeTimers();
+    try {
+      await renderShell({ initialState: { phase: "loading", error: null }, disablePolling: true });
+      expect(container.textContent).not.toContain("drive access permission");
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      expect(container.querySelector('[role="status"]')?.textContent).toContain("drive access permission");
+      await act(async () => { root.unmount(); });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders Loading view without fake cancel button when startup state is loading", async () => {

@@ -429,6 +429,8 @@ export const vi: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Áp lực kênh",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "Số CC",
 
   "clip.title": "Clip",
@@ -763,6 +765,7 @@ export const vi: Record<MessageKey, string> = {
   "hub.loadingProject": "Đang mở dự án…",
   "hub.creatingProject": "Đang tạo dự án mới…",
   "hub.loadingEngine": "Đang chuẩn bị bộ máy âm thanh…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Lỗi khởi động",
   "hub.retry": "Thử lại",
   "hub.backToHub": "Về trang chủ",
@@ -812,6 +815,9 @@ export const vi: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Không thể cập nhật tham số. Đã khôi phục giá trị trước đó.",
   "pluginEditor.loading": "Đang tải trình chỉnh sửa plugin…",
   "pluginEditor.noParameters": "Plugin này không có tham số có thể chỉnh sửa.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Không thể mở trình chỉnh sửa plugin: {message}",
+  "pluginEditor.fallbackNotice": "Trình chỉnh sửa gốc không khả dụng. Đang hiển thị trình chỉnh sửa tham số chung.",
 
   "settings.tabPlugins": "Plugin",
   "plugins.searchPlaceholder": "Tìm plugin…",

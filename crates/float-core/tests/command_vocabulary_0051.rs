@@ -37,6 +37,7 @@ fn note(start: i64, len: i64, key: u8, velocity: u8) -> Note {
         len: BeatTick::new(len).unwrap(),
         key,
         velocity,
+        channel: 0,
     }
 }
 

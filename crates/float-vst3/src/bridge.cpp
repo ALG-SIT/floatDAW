@@ -59,6 +59,19 @@ struct FloatVst3OutputBus {
     float* right;
 };
 
+struct FloatVst3TransportContext {
+    double sample_rate;
+    double tempo;
+    int64_t project_time_samples;
+    double project_time_music;
+    double bar_position_music;
+    double cycle_start_music;
+    double cycle_end_music;
+    int32_t time_sig_numerator;
+    int32_t time_sig_denominator;
+    uint32_t flags;
+};
+
 extern "C" void copy_tchar_to_utf8(const TChar* src, char* dst, size_t dst_len);
 
 namespace {
@@ -444,7 +457,10 @@ public:
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
         if (restart_flags) {
-            restart_flags->fetch_or(flags);
+            // Only the SDK-defined restart bits; the host keeps its own
+            // control bits (worker pause handshake) in the upper half.
+            constexpr uint32_t kPluginRestartMask = 0xffffu;
+            restart_flags->fetch_or(static_cast<uint32_t>(flags) & kPluginRestartMask);
         }
         return kResultOk;
     }
@@ -502,7 +518,7 @@ struct FloatVst3Handle {
     std::atomic<uint64_t> output_parameter_write_sequence {0};
     std::atomic<uint64_t> output_parameter_read_sequence {0};
     std::atomic<uint64_t> output_parameter_overflow_count {0};
-    ParamID midi_mapping[kCountCtrlNumber] {};
+    ParamID midi_mapping[16][kCountCtrlNumber + 1] {};
     class InputEvents final : public IEventList {
     public:
         tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -542,6 +558,11 @@ struct FloatVst3Handle {
     uint32_t latency {0};
     int32 audio_input_buses {0};
     int32 audio_output_buses {0};
+    // Bus counts the component declares. Sample players such as Kontakt 8
+    // declare dozens of optional output buses; only the first kMaxAudioBuses
+    // are hosted and the remainder stay inactive.
+    int32 declared_input_buses {0};
+    int32 declared_output_buses {0};
     FloatVst3BusInfo input_bus_info[kMaxAudioBuses] {};
     FloatVst3BusInfo output_bus_info[kMaxAudioBuses] {};
     std::atomic<uint32_t>* restart_flags {nullptr};
@@ -673,6 +694,11 @@ bool decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
         value = static_cast<ParamValue>(data2 & 0x7F) / 127.0;
         return true;
     }
+    if (message == 0xC0) {
+        controller = static_cast<CtrlNumber>(kCtrlProgramChange);
+        value = static_cast<ParamValue>(data1 & 0x7F) / 127.0;
+        return true;
+    }
     if (message == 0xD0) {
         controller = kAfterTouch;
         value = static_cast<ParamValue>(data1 & 0x7F) / 127.0;
@@ -689,13 +715,14 @@ bool decode_midi_controller(uint8_t status, uint8_t data1, uint8_t data2,
 }
 
 bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
-    handle.audio_input_buses = handle.component->getBusCount(kAudio, kInput);
-    handle.audio_output_buses = handle.component->getBusCount(kAudio, kOutput);
-    if (handle.audio_input_buses < 0 || handle.audio_output_buses < 0 ||
-        handle.audio_input_buses > kMaxAudioBuses || handle.audio_output_buses > kMaxAudioBuses) {
-        error = "component declares too many audio buses";
+    handle.declared_input_buses = handle.component->getBusCount(kAudio, kInput);
+    handle.declared_output_buses = handle.component->getBusCount(kAudio, kOutput);
+    if (handle.declared_input_buses < 0 || handle.declared_output_buses < 0) {
+        error = "component declares a negative audio bus count";
         return false;
     }
+    handle.audio_input_buses = std::min<int32>(handle.declared_input_buses, kMaxAudioBuses);
+    handle.audio_output_buses = std::min<int32>(handle.declared_output_buses, kMaxAudioBuses);
     for (int32 direction = 0; direction < 2; ++direction) {
         const auto bus_direction = direction == 0 ? kInput : kOutput;
         const int32 count = direction == 0 ? handle.audio_input_buses : handle.audio_output_buses;
@@ -727,7 +754,9 @@ bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
 }
 
 bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
-    std::fill(handle.midi_mapping, handle.midi_mapping + kCountCtrlNumber, kNoParamId);
+    for (int32_t ch = 0; ch < 16; ++ch) {
+        std::fill(handle.midi_mapping[ch], handle.midi_mapping[ch] + kCountCtrlNumber + 1, kNoParamId);
+    }
     if (handle.component->initialize(&handle.host_application) != kResultOk) {
         error = "IComponent::initialize failed";
         return false;
@@ -769,11 +798,13 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         IMidiMapping* mapping = nullptr;
         if (handle.controller->queryInterface(
                 IMidiMapping::iid, reinterpret_cast<void**>(&mapping)) == kResultOk) {
-            for (int32 controller = 0; controller < kCountCtrlNumber; ++controller) {
-                ParamID parameter = kNoParamId;
-                if (mapping->getMidiControllerAssignment(
-                        0, 0, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
-                    handle.midi_mapping[controller] = parameter;
+            for (int16 channel = 0; channel < 16; ++channel) {
+                for (int32 controller = 0; controller <= kCtrlProgramChange; ++controller) {
+                    ParamID parameter = kNoParamId;
+                    if (mapping->getMidiControllerAssignment(
+                            0, channel, static_cast<CtrlNumber>(controller), parameter) == kResultTrue) {
+                        handle.midi_mapping[channel][controller] = parameter;
+                    }
                 }
             }
             mapping->release();
@@ -795,17 +826,27 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
         return false;
     }
     const int32 event_input_buses = handle.component->getBusCount(kEvent, kInput);
-    SpeakerArrangement inputs[kMaxAudioBuses] {};
-    SpeakerArrangement outputs[kMaxAudioBuses] {};
-    for (int32 bus = 0; bus < handle.audio_input_buses; ++bus) {
-        inputs[bus] = handle.input_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    // setBusArrangements describes every declared bus; buses beyond the hosted
+    // range keep the arrangement the plug-in already reports.
+    std::vector<SpeakerArrangement> inputs(static_cast<size_t>(handle.declared_input_buses));
+    std::vector<SpeakerArrangement> outputs(static_cast<size_t>(handle.declared_output_buses));
+    for (int32 bus = 0; bus < handle.declared_input_buses; ++bus) {
+        if (bus < handle.audio_input_buses) {
+            inputs[bus] = handle.input_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+        } else if (handle.processor->getBusArrangement(kInput, bus, inputs[bus]) != kResultOk) {
+            inputs[bus] = SpeakerArr::kStereo;
+        }
     }
-    for (int32 bus = 0; bus < handle.audio_output_buses; ++bus) {
-        outputs[bus] = handle.output_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+    for (int32 bus = 0; bus < handle.declared_output_buses; ++bus) {
+        if (bus < handle.audio_output_buses) {
+            outputs[bus] = handle.output_bus_info[bus].channels == 1 ? SpeakerArr::kMono : SpeakerArr::kStereo;
+        } else if (handle.processor->getBusArrangement(kOutput, bus, outputs[bus]) != kResultOk) {
+            outputs[bus] = SpeakerArr::kStereo;
+        }
     }
     if (handle.processor->setBusArrangements(
-            handle.audio_input_buses ? inputs : nullptr, handle.audio_input_buses,
-            handle.audio_output_buses ? outputs : nullptr, handle.audio_output_buses) != kResultOk) {
+            inputs.empty() ? nullptr : inputs.data(), handle.declared_input_buses,
+            outputs.empty() ? nullptr : outputs.data(), handle.declared_output_buses) != kResultOk) {
         error = "VST3 rejected its reported audio bus arrangements";
         return false;
     }
@@ -1299,13 +1340,19 @@ int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset
                                   uint8_t status, uint8_t data1, uint8_t data2) {
     if (!handle || sample_offset < 0) return 0;
     const uint8_t message = status & 0xF0;
+    const uint8_t channel = status & 0x0F;
+    if (channel >= 16) return 0;
     CtrlNumber controller = 0;
     ParamValue value = 0.0;
     if (decode_midi_controller(status, data1, data2, controller, value)) {
-        const ParamID parameter = handle->midi_mapping[controller];
-        if (parameter == kNoParamId) return 0;
-        handle->input_params.add_change(parameter, sample_offset, value);
-        return 1;
+        if (controller <= kCtrlProgramChange) {
+            const ParamID parameter = handle->midi_mapping[channel][controller];
+            if (parameter != kNoParamId) {
+                handle->input_params.add_change(parameter, sample_offset, value);
+                return 1;
+            }
+        }
+        return 0;
     }
     if (message != 0x80 && message != 0x90) return 0;
     Event event {};
@@ -1315,7 +1362,7 @@ int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset
     event.flags = Event::kIsLive;
     if (message == 0x90 && data2 != 0) {
         event.type = Event::kNoteOnEvent;
-        event.noteOn.channel = 0;
+        event.noteOn.channel = channel;
         event.noteOn.pitch = data1 & 0x7F;
         event.noteOn.tuning = 0.0f;
         event.noteOn.velocity = static_cast<float>(data2 & 0x7F) / 127.0f;
@@ -1323,7 +1370,7 @@ int32_t float_vst3_add_midi_event(FloatVst3Handle* handle, int32_t sample_offset
         event.noteOn.noteId = data1 & 0x7F;
     } else {
         event.type = Event::kNoteOffEvent;
-        event.noteOff.channel = 0;
+        event.noteOff.channel = channel;
         event.noteOff.pitch = data1 & 0x7F;
         event.noteOff.tuning = 0.0f;
         event.noteOff.velocity = 0.0f;
@@ -1340,6 +1387,33 @@ int32_t float_vst3_decode_midi_controller(uint8_t status, uint8_t data1, uint8_t
     if (!decode_midi_controller(status, data1, data2, decoded_controller, decoded_value)) return 0;
     *controller = decoded_controller;
     *normalized = decoded_value;
+    return 1;
+}
+
+int32_t float_vst3_set_transport_context(FloatVst3Handle* handle,
+                                         const FloatVst3TransportContext* context) {
+    if (!handle || !context) return 0;
+    if (context->sample_rate > 0.0) {
+        handle->context.sampleRate = context->sample_rate;
+    }
+    handle->context.tempo = context->tempo > 0.0 ? context->tempo : 120.0;
+    handle->context.projectTimeSamples = context->project_time_samples;
+    handle->context.projectTimeMusic = context->project_time_music;
+    handle->context.barPositionMusic = context->bar_position_music;
+    handle->context.cycleStartMusic = context->cycle_start_music;
+    handle->context.cycleEndMusic = context->cycle_end_music;
+    handle->context.timeSigNumerator = context->time_sig_numerator > 0 ? context->time_sig_numerator : 4;
+    handle->context.timeSigDenominator = context->time_sig_denominator > 0 ? context->time_sig_denominator : 4;
+
+    uint32_t state = ProcessContext::kSystemTimeValid;
+    if (context->flags & 1) state |= ProcessContext::kPlaying;
+    if (context->flags & 2) state |= ProcessContext::kRecording;
+    if (context->flags & 4) state |= ProcessContext::kCycleActive | ProcessContext::kCycleValid;
+    if (context->flags & 8) {
+        state |= ProcessContext::kTempoValid | ProcessContext::kProjectTimeMusicValid |
+                 ProcessContext::kBarPositionValid | ProcessContext::kTimeSigValid;
+    }
+    handle->context.state = state;
     return 1;
 }
 
@@ -1374,12 +1448,10 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
     }
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     handle->context.systemTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-    handle->context.projectTimeSamples += frames;
-    // Do not advertise project musical time, tempo, or meter here. The
-    // sandbox transport carries audio samples and MIDI events, but does not
-    // currently provide those transport values to the VST3 process context.
-    // The SDK validity flags must only describe fields the host actually has.
-    handle->context.state = ProcessContext::kPlaying | ProcessContext::kSystemTimeValid;
+    if (!(handle->context.state & ProcessContext::kProjectTimeMusicValid)) {
+        handle->context.projectTimeSamples += frames;
+        handle->context.state = ProcessContext::kPlaying | ProcessContext::kSystemTimeValid;
+    }
 
     ProcessData data {};
     data.processMode = kRealtime;

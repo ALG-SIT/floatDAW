@@ -437,6 +437,8 @@ export const ko: Record<MessageKey, string> = {
   "piano.pitchBend": "피치 벤드",
   "piano.controlChange": "컨트롤 체인지",
   "piano.channelPressure": "채널 프레셔",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC 번호",
 
   // Clip Inspector
@@ -748,6 +750,7 @@ export const ko: Record<MessageKey, string> = {
   "hub.loadingProject": "프로젝트를 여는 중…",
   "hub.creatingProject": "새 프로젝트를 만드는 중…",
   "hub.loadingEngine": "오디오 엔진을 준비하는 중…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "시작 오류",
   "hub.retry": "다시 시도",
   "hub.backToHub": "허브로 돌아가기",
@@ -801,6 +804,9 @@ export const ko: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "매개변수 업데이트에 실패하여 이전 값으로 복원되었습니다.",
   "pluginEditor.loading": "플러그인 편집기 로드 중…",
   "pluginEditor.noParameters": "편집 가능한 매개변수가 없습니다.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "플러그인 에디터를 열지 못했습니다: {message}",
+  "pluginEditor.fallbackNotice": "기본 에디터를 사용할 수 없어 범용 매개변수 에디터를 표시합니다.",
 
   // Plugins Settings Tab
   "settings.tabPlugins": "플러그인",

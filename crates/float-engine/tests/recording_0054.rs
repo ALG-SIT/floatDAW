@@ -308,13 +308,15 @@ fn midi_recording_keeps_controllers_expression_and_overlapping_same_key_notes() 
         MidiEventKind::ChannelPressure { value: 80 }
     ));
 
-    let wrong_channel = [MidiInputEvent {
+    let other_channel = [MidiInputEvent {
         sample_offset: 0,
         status: 0x91,
         data1: 60,
         data2: 100,
     }];
-    assert!(recorded_midi_content(&wrong_channel, 0, 1, project().meta().tempo_map()).is_err());
+    let (_, content) =
+        recorded_midi_content(&other_channel, 0, 1, project().meta().tempo_map()).unwrap();
+    assert_eq!(content.notes[0].channel, 1);
 }
 
 #[test]
@@ -329,4 +331,59 @@ fn count_in_uses_project_meter_and_tempo_without_moving_clip_start() {
         192_000
     );
     assert_eq!(RecordingStatus::default().count_in_bars, 0);
+}
+
+#[test]
+fn recording_preserves_channels_and_program_changes() {
+    let events = [
+        MidiInputEvent {
+            sample_offset: 0,
+            status: 0x90,
+            data1: 60,
+            data2: 90,
+        },
+        MidiInputEvent {
+            sample_offset: 0,
+            status: 0x9f,
+            data1: 60,
+            data2: 100,
+        },
+        MidiInputEvent {
+            sample_offset: 10,
+            status: 0xcf,
+            data1: 42,
+            data2: 0,
+        },
+        MidiInputEvent {
+            sample_offset: 20,
+            status: 0xbf,
+            data1: 1,
+            data2: 70,
+        },
+        MidiInputEvent {
+            sample_offset: 100,
+            status: 0x80,
+            data1: 60,
+            data2: 0,
+        },
+        MidiInputEvent {
+            sample_offset: 200,
+            status: 0x8f,
+            data1: 60,
+            data2: 0,
+        },
+    ];
+    let (_, content) =
+        recorded_midi_content(&events, 0, 250, project().meta().tempo_map()).unwrap();
+    assert_eq!(content.notes.len(), 2);
+    let first = content.notes.iter().find(|n| n.channel == 0).unwrap();
+    let last = content.notes.iter().find(|n| n.channel == 15).unwrap();
+    assert!(first.len < last.len);
+    assert_eq!(last.velocity, 100);
+    assert_eq!(content.events[0].channel, 15);
+    assert!(matches!(
+        content.events[0].kind,
+        MidiEventKind::ProgramChange { program: 42 }
+    ));
+    assert_eq!(content.events[1].channel, 15);
 }

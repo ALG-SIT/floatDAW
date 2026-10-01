@@ -664,6 +664,24 @@ impl RtPluginProcessor {
         }
     }
 
+    /// Clears stateful DSP and instrument history without changing parameters or loaded samples.
+    pub fn reset_state(&self) {
+        match self {
+            Self::Eq(processor) => processor.reset(),
+            Self::Compressor(processor) => processor.reset(),
+            Self::Synth(processor) => processor.reset(),
+            Self::DrumSynth(processor) => processor.reset(),
+            Self::Sampler(processor) => processor.reset(),
+            Self::StereoDelay(processor) => processor.reset(),
+            Self::Reverb(processor) => processor.reset(),
+            Self::Limiter(processor) => processor.reset(),
+            Self::Saturator(processor) => processor.reset(),
+            Self::Chorus(processor) => processor.reset(),
+            Self::NoiseGate(processor) => processor.reset(),
+            Self::Delay(processor) => processor.reset(),
+        }
+    }
+
     /// Updates project tempo for processors that support tempo synchronization.
     pub fn set_tempo(&self, bpm: f64) {
         if let Self::StereoDelay(processor) = self {
@@ -749,6 +767,12 @@ impl RtThreeBandEq {
         true
     }
 
+    fn reset(&self) {
+        for state in self.low_state.iter().chain(&self.high_state) {
+            state.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
         let low_gain = db_to_linear(f64::from_bits(self.low_gain_db.load(Ordering::Acquire)));
         let mid_gain = db_to_linear(f64::from_bits(self.mid_gain_db.load(Ordering::Acquire)));
@@ -806,6 +830,12 @@ impl RtCompressor {
         };
         target.store(value.to_bits(), Ordering::Release);
         true
+    }
+
+    fn reset(&self) {
+        self.envelope.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.minimum_reduction_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     fn process_frame(&self, left: &mut f32, right: &mut f32) {
@@ -874,6 +904,13 @@ impl RtDelay {
         *right = f32::from_bits(delayed_right);
         self.position
             .store((position + 2) % self.samples.len(), Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        for sample in &self.samples {
+            sample.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        self.position.store(0, Ordering::Relaxed);
     }
 }
 

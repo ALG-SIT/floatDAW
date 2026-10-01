@@ -7,6 +7,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use thiserror::Error;
 
 /// Four-character AudioUnit type/subtype/manufacturer code.
@@ -220,6 +221,153 @@ pub struct AuMidiEvent {
     pub sample_offset: u32,
 }
 
+/// Host playback and transport state passed to an Audio Unit via host callbacks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuTransportContext {
+    /// Sample rate in Hz.
+    pub sample_rate: f64,
+    /// Tempo in BPM.
+    pub tempo: f64,
+    /// Absolute timeline sample position.
+    pub current_sample: f64,
+    /// Musical position in beats (ppq).
+    pub current_beat: f64,
+    /// Current measure downbeat position in beats.
+    pub bar_start_beat: f64,
+    /// Loop cycle start in beats.
+    pub cycle_start_beat: f64,
+    /// Loop cycle end in beats.
+    pub cycle_end_beat: f64,
+    /// Time signature numerator (e.g. 4.0).
+    pub time_sig_numerator: f32,
+    /// Time signature denominator (e.g. 4).
+    pub time_sig_denominator: u32,
+    /// Whether playback is running.
+    pub playing: bool,
+    /// Whether recording is running.
+    pub recording: bool,
+    /// Whether loop cycling is running.
+    pub cycling: bool,
+}
+
+impl Default for AuTransportContext {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            tempo: 120.0,
+            current_sample: 0.0,
+            current_beat: 0.0,
+            bar_start_beat: 0.0,
+            cycle_start_beat: 0.0,
+            cycle_end_beat: 0.0,
+            time_sig_numerator: 4.0,
+            time_sig_denominator: 4,
+            playing: true,
+            recording: false,
+            cycling: false,
+        }
+    }
+}
+
+/// Stable, race-free storage for host callbacks that may run on a vendor-owned thread.
+/// The context writer is serialized by `&mut AuProcessorInner`; readers are bounded.
+struct AtomicAuTransportContext {
+    sequence: AtomicU64,
+    sample_rate: AtomicU64,
+    tempo: AtomicU64,
+    current_sample: AtomicU64,
+    current_beat: AtomicU64,
+    bar_start_beat: AtomicU64,
+    cycle_start_beat: AtomicU64,
+    cycle_end_beat: AtomicU64,
+    time_sig_numerator: AtomicU32,
+    time_sig_denominator: AtomicU32,
+    playing: AtomicU8,
+    recording: AtomicU8,
+    cycling: AtomicU8,
+}
+
+impl AtomicAuTransportContext {
+    fn new(context: AuTransportContext) -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            sample_rate: AtomicU64::new(context.sample_rate.to_bits()),
+            tempo: AtomicU64::new(context.tempo.to_bits()),
+            current_sample: AtomicU64::new(context.current_sample.to_bits()),
+            current_beat: AtomicU64::new(context.current_beat.to_bits()),
+            bar_start_beat: AtomicU64::new(context.bar_start_beat.to_bits()),
+            cycle_start_beat: AtomicU64::new(context.cycle_start_beat.to_bits()),
+            cycle_end_beat: AtomicU64::new(context.cycle_end_beat.to_bits()),
+            time_sig_numerator: AtomicU32::new(context.time_sig_numerator.to_bits()),
+            time_sig_denominator: AtomicU32::new(context.time_sig_denominator),
+            playing: AtomicU8::new(u8::from(context.playing)),
+            recording: AtomicU8::new(u8::from(context.recording)),
+            cycling: AtomicU8::new(u8::from(context.cycling)),
+        }
+    }
+
+    fn store(&self, context: AuTransportContext) {
+        // A single mutable processor owns writes. The sequence brackets the atomic
+        // payload so foreign callback readers can reject an overlapping update.
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.sample_rate
+            .store(context.sample_rate.to_bits(), Ordering::SeqCst);
+        self.tempo.store(context.tempo.to_bits(), Ordering::SeqCst);
+        self.current_sample
+            .store(context.current_sample.to_bits(), Ordering::SeqCst);
+        self.current_beat
+            .store(context.current_beat.to_bits(), Ordering::SeqCst);
+        self.bar_start_beat
+            .store(context.bar_start_beat.to_bits(), Ordering::SeqCst);
+        self.cycle_start_beat
+            .store(context.cycle_start_beat.to_bits(), Ordering::SeqCst);
+        self.cycle_end_beat
+            .store(context.cycle_end_beat.to_bits(), Ordering::SeqCst);
+        self.time_sig_numerator
+            .store(context.time_sig_numerator.to_bits(), Ordering::SeqCst);
+        self.time_sig_denominator
+            .store(context.time_sig_denominator, Ordering::SeqCst);
+        self.playing
+            .store(u8::from(context.playing), Ordering::SeqCst);
+        self.recording
+            .store(u8::from(context.recording), Ordering::SeqCst);
+        self.cycling
+            .store(u8::from(context.cycling), Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> AuTransportContext {
+        for _ in 0..4 {
+            let before = self.sequence.load(Ordering::SeqCst);
+            if before & 1 != 0 {
+                continue;
+            }
+            let context = AuTransportContext {
+                sample_rate: f64::from_bits(self.sample_rate.load(Ordering::SeqCst)),
+                tempo: f64::from_bits(self.tempo.load(Ordering::SeqCst)),
+                current_sample: f64::from_bits(self.current_sample.load(Ordering::SeqCst)),
+                current_beat: f64::from_bits(self.current_beat.load(Ordering::SeqCst)),
+                bar_start_beat: f64::from_bits(self.bar_start_beat.load(Ordering::SeqCst)),
+                cycle_start_beat: f64::from_bits(self.cycle_start_beat.load(Ordering::SeqCst)),
+                cycle_end_beat: f64::from_bits(self.cycle_end_beat.load(Ordering::SeqCst)),
+                time_sig_numerator: f32::from_bits(self.time_sig_numerator.load(Ordering::SeqCst)),
+                time_sig_denominator: self.time_sig_denominator.load(Ordering::SeqCst),
+                playing: self.playing.load(Ordering::SeqCst) != 0,
+                recording: self.recording.load(Ordering::SeqCst) != 0,
+                cycling: self.cycling.load(Ordering::SeqCst) != 0,
+            };
+            let after = self.sequence.load(Ordering::SeqCst);
+            if before == after {
+                return context;
+            }
+        }
+        // Never block an AudioUnit callback. A brief writer overlap yields a coherent
+        // default context; every payload access above remains atomic and race-free.
+        AuTransportContext::default()
+    }
+}
+
 /// Audio Unit hosting failure.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum AuError {
@@ -426,6 +574,11 @@ impl AuProcessor {
         })
     }
 
+    /// Clears accumulated DSP history while retaining the loaded AU state.
+    pub fn reset(&mut self) -> Result<(), AuError> {
+        self.inner_mut().reset()
+    }
+
     fn inner(&self) -> &platform::AuProcessorInner {
         // SAFETY: immutable access is used for metadata only; the child
         // protocol serializes processing and editor control operations.
@@ -562,6 +715,11 @@ impl AuProcessor {
             event.sample_offset,
         )
     }
+
+    /// Sets host playback and transport state for Audio Unit host callbacks.
+    pub fn set_transport_context(&mut self, context: &AuTransportContext) {
+        self.inner_mut().set_transport_context(context);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -593,6 +751,7 @@ mod platform {
     const K_AUDIO_UNIT_PROPERTY_LATENCY: u32 = 12;
     const K_AUDIO_UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
     const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
+    const K_AUDIO_UNIT_PROPERTY_HOST_CALLBACKS: u32 = 3017;
     const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0;
     const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
     const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
@@ -637,6 +796,39 @@ mod platform {
     struct AudioBufferList2 {
         mNumberBuffers: u32,
         mBuffers: [AudioBuffer; 2],
+    }
+
+    #[repr(C)]
+    struct HostCallbackInfo {
+        hostUserData: *mut c_void,
+        transportStateProc: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut u8,
+                *mut u8,
+                *mut u8,
+                *mut f64,
+                *mut u8,
+                *mut f64,
+                *mut f64,
+            ) -> OSStatus,
+        >,
+        transportStateProc2: Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut u8,
+                *mut u8,
+                *mut u8,
+                *mut f64,
+                *mut u8,
+                *mut f64,
+                *mut f64,
+            ) -> OSStatus,
+        >,
+        beatAndTempoProc: Option<unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64) -> OSStatus>,
+        musicalTimeLocationProc: Option<
+            unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mut u32, *mut f64) -> OSStatus,
+        >,
     }
 
     #[repr(C)]
@@ -741,6 +933,7 @@ mod platform {
         fn AudioComponentInstanceDispose(inInstance: AudioUnit) -> OSStatus;
         fn AudioUnitInitialize(inUnit: AudioUnit) -> OSStatus;
         fn AudioUnitUninitialize(inUnit: AudioUnit) -> OSStatus;
+        fn AudioUnitReset(inUnit: AudioUnit, inScope: u32, inElement: u32) -> OSStatus;
         fn AudioUnitSetProperty(
             inUnit: AudioUnit,
             inID: u32,
@@ -892,6 +1085,7 @@ mod platform {
     pub struct AuProcessorInner {
         unit: NonNull<c_void>,
         context: Box<InputContext>,
+        transport_context: Box<super::AtomicAuTransportContext>,
         sample_time: f64,
         sample_rate: f64,
         has_audio_input: bool,
@@ -902,6 +1096,14 @@ mod platform {
     }
 
     impl AuProcessorInner {
+        pub fn reset(&mut self) -> Result<(), AuError> {
+            // Resetting AU DSP history preserves loaded instrument/program state.
+            check(
+                unsafe { AudioUnitReset(self.unit.as_ptr(), 0, 0) },
+                "AudioUnitReset",
+            )
+        }
+
         pub fn editor_host_unit(&self) -> *mut c_void {
             self.unit.as_ptr()
         }
@@ -1024,6 +1226,9 @@ mod platform {
                 context: Box::new(InputContext {
                     buses: [InputBusRef::default(); MAX_AUDIO_BUSES],
                 }),
+                transport_context: Box::new(super::AtomicAuTransportContext::new(
+                    super::AuTransportContext::default(),
+                )),
                 sample_time: 0.0,
                 sample_rate,
                 has_audio_input: input_count > 0 && !descriptor.is_instrument(),
@@ -1092,6 +1297,30 @@ mod platform {
                     )?;
                 }
             }
+
+            let host_callbacks = HostCallbackInfo {
+                hostUserData: (&*self.transport_context as *const super::AtomicAuTransportContext)
+                    .cast_mut()
+                    .cast(),
+                transportStateProc: Some(au_transport_state_callback),
+                transportStateProc2: Some(au_transport_state2_callback),
+                beatAndTempoProc: Some(au_beat_and_tempo_callback),
+                musicalTimeLocationProc: Some(au_musical_time_location_callback),
+            };
+            let host_callback_size = u32::try_from(std::mem::size_of::<HostCallbackInfo>())
+                .map_err(|_| AuError::InvalidBuffer)?;
+            // SAFETY: host_callbacks is a valid HostCallbackInfo and transport_context outlives the AudioUnit.
+            let _ = unsafe {
+                AudioUnitSetProperty(
+                    self.unit.as_ptr(),
+                    K_AUDIO_UNIT_PROPERTY_HOST_CALLBACKS,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    0,
+                    (&host_callbacks as *const HostCallbackInfo).cast(),
+                    host_callback_size,
+                )
+            };
+
             // SAFETY: unit is fully configured.
             check(
                 unsafe { AudioUnitInitialize(self.unit.as_ptr()) },
@@ -1608,6 +1837,138 @@ mod platform {
                 "MusicDeviceMIDIEvent",
             )
         }
+
+        pub fn set_transport_context(&mut self, context: &super::AuTransportContext) {
+            self.transport_context.store(*context);
+            self.sample_time = context.current_sample;
+        }
+    }
+
+    unsafe extern "C" fn au_transport_state_callback(
+        host_user_data: *mut c_void,
+        out_is_playing: *mut u8,
+        out_is_recording: *mut u8,
+        out_transport_changed: *mut u8,
+        out_current_sample: *mut f64,
+        out_is_cycling: *mut u8,
+        out_cycle_start_beat: *mut f64,
+        out_cycle_end_beat: *mut f64,
+    ) -> OSStatus {
+        if host_user_data.is_null() {
+            return -1;
+        }
+        // SAFETY: hostUserData points to the boxed atomic context installed before
+        // AudioUnit initialization; it remains alive until after unit disposal.
+        let ctx =
+            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
+        if !out_is_playing.is_null() {
+            unsafe { *out_is_playing = if ctx.playing { 1 } else { 0 } };
+        }
+        if !out_is_recording.is_null() {
+            unsafe { *out_is_recording = if ctx.recording { 1 } else { 0 } };
+        }
+        if !out_transport_changed.is_null() {
+            unsafe { *out_transport_changed = 0 };
+        }
+        if !out_current_sample.is_null() {
+            unsafe { *out_current_sample = ctx.current_sample };
+        }
+        if !out_is_cycling.is_null() {
+            unsafe { *out_is_cycling = if ctx.cycling { 1 } else { 0 } };
+        }
+        if !out_cycle_start_beat.is_null() {
+            unsafe { *out_cycle_start_beat = ctx.cycle_start_beat };
+        }
+        if !out_cycle_end_beat.is_null() {
+            unsafe { *out_cycle_end_beat = ctx.cycle_end_beat };
+        }
+        NO_ERR
+    }
+
+    unsafe extern "C" fn au_transport_state2_callback(
+        host_user_data: *mut c_void,
+        out_is_playing: *mut u8,
+        out_is_recording: *mut u8,
+        out_transport_changed: *mut u8,
+        out_current_sample: *mut f64,
+        out_is_cycling: *mut u8,
+        out_cycle_start_beat: *mut f64,
+        out_cycle_end_beat: *mut f64,
+    ) -> OSStatus {
+        unsafe {
+            au_transport_state_callback(
+                host_user_data,
+                out_is_playing,
+                out_is_recording,
+                out_transport_changed,
+                out_current_sample,
+                out_is_cycling,
+                out_cycle_start_beat,
+                out_cycle_end_beat,
+            )
+        }
+    }
+
+    unsafe extern "C" fn au_beat_and_tempo_callback(
+        host_user_data: *mut c_void,
+        out_current_beat: *mut f64,
+        out_current_tempo: *mut f64,
+    ) -> OSStatus {
+        if host_user_data.is_null() {
+            return -1;
+        }
+        // SAFETY: hostUserData points to the boxed atomic context installed before
+        // AudioUnit initialization; it remains alive until after unit disposal.
+        let ctx =
+            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
+        if !out_current_beat.is_null() {
+            unsafe { *out_current_beat = ctx.current_beat };
+        }
+        if !out_current_tempo.is_null() {
+            unsafe { *out_current_tempo = ctx.tempo };
+        }
+        NO_ERR
+    }
+
+    unsafe extern "C" fn au_musical_time_location_callback(
+        host_user_data: *mut c_void,
+        out_delta_sample_offset_to_next_beat: *mut u32,
+        out_time_sig_numerator: *mut f32,
+        out_time_sig_denominator: *mut u32,
+        out_current_measure_down_beat: *mut f64,
+    ) -> OSStatus {
+        if host_user_data.is_null() {
+            return -1;
+        }
+        // SAFETY: hostUserData points to the boxed atomic context installed before
+        // AudioUnit initialization; it remains alive until after unit disposal.
+        let ctx =
+            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
+        if !out_delta_sample_offset_to_next_beat.is_null() {
+            let samples_per_beat = if ctx.tempo > 0.0 {
+                (60.0 / ctx.tempo) * ctx.sample_rate
+            } else {
+                ctx.sample_rate
+            };
+            let beat_fraction = ctx.current_beat.fract().abs();
+            let remaining_beat = if beat_fraction > 0.0 {
+                1.0 - beat_fraction
+            } else {
+                0.0
+            };
+            let delta_samples = (remaining_beat * samples_per_beat).round().max(0.0) as u32;
+            unsafe { *out_delta_sample_offset_to_next_beat = delta_samples };
+        }
+        if !out_time_sig_numerator.is_null() {
+            unsafe { *out_time_sig_numerator = ctx.time_sig_numerator };
+        }
+        if !out_time_sig_denominator.is_null() {
+            unsafe { *out_time_sig_denominator = ctx.time_sig_denominator };
+        }
+        if !out_current_measure_down_beat.is_null() {
+            unsafe { *out_current_measure_down_beat = ctx.bar_start_beat };
+        }
+        NO_ERR
     }
 
     impl Drop for AuProcessorInner {
@@ -1816,6 +2177,10 @@ mod platform {
     pub struct AuProcessorInner;
 
     impl AuProcessorInner {
+        pub fn reset(&mut self) -> Result<(), AuError> {
+            Ok(())
+        }
+
         pub fn editor_host_unit(&self) -> *mut std::ffi::c_void {
             std::ptr::null_mut()
         }
@@ -1907,6 +2272,8 @@ mod platform {
         ) -> Result<(), AuError> {
             Err(AuError::Unavailable)
         }
+
+        pub fn set_transport_context(&mut self, _context: &super::AuTransportContext) {}
     }
 }
 
@@ -1957,6 +2324,80 @@ mod tests {
             ),
             (0xB0, 64, 127)
         );
+        let program_change = AuMidiEvent {
+            status: 0xC5, // Channel 6
+            data1: 42,
+            data2: 0,
+            sample_offset: 31,
+        };
+        assert_eq!(
+            (
+                program_change.status,
+                program_change.data1,
+                program_change.data2,
+            ),
+            (0xC5, 42, 0)
+        );
+    }
+
+    #[test]
+    fn transport_context_defaults() {
+        let transport = AuTransportContext::default();
+        assert_eq!(transport.tempo, 120.0);
+        assert_eq!(transport.sample_rate, 48_000.0);
+        assert_eq!(transport.time_sig_numerator, 4.0);
+        assert_eq!(transport.time_sig_denominator, 4);
+        assert!(transport.playing);
+        assert!(!transport.recording);
+        assert!(!transport.cycling);
+    }
+
+    #[test]
+    fn atomic_transport_snapshot_is_coherent_during_updates() {
+        let first = AuTransportContext {
+            sample_rate: 48_000.0,
+            tempo: 120.0,
+            current_sample: 12_000.0,
+            current_beat: 1.0,
+            bar_start_beat: 0.0,
+            cycle_start_beat: 2.0,
+            cycle_end_beat: 6.0,
+            time_sig_numerator: 4.0,
+            time_sig_denominator: 4,
+            playing: true,
+            recording: false,
+            cycling: true,
+        };
+        let second = AuTransportContext {
+            sample_rate: 96_000.0,
+            tempo: 90.0,
+            current_sample: 24_000.0,
+            current_beat: 3.0,
+            bar_start_beat: 2.0,
+            cycle_start_beat: 4.0,
+            cycle_end_beat: 8.0,
+            time_sig_numerator: 3.0,
+            time_sig_denominator: 8,
+            playing: false,
+            recording: true,
+            cycling: false,
+        };
+        let atomic = std::sync::Arc::new(AtomicAuTransportContext::new(first));
+        let writer = Arc::clone(&atomic);
+        let thread = std::thread::spawn(move || {
+            for index in 0..50_000 {
+                writer.store(if index & 1 == 0 { second } else { first });
+            }
+        });
+        for _ in 0..50_000 {
+            let snapshot = atomic.snapshot();
+            assert!(
+                snapshot == first
+                    || snapshot == second
+                    || snapshot == AuTransportContext::default()
+            );
+        }
+        thread.join().unwrap();
     }
 
     #[test]

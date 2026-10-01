@@ -429,6 +429,8 @@ export const da: Record<MessageKey, string> = {
   "piano.pitchBend": "Pitch bend",
   "piano.controlChange": "Control change",
   "piano.channelPressure": "Kanaltryk",
+  "piano.programChange": "Program Change",
+  "piano.midiChannel": "MIDI channel",
   "piano.ccNumber": "CC-nummer",
 
   "clip.title": "Klip",
@@ -763,6 +765,7 @@ export const da: Record<MessageKey, string> = {
   "hub.loadingProject": "Åbner projekt…",
   "hub.creatingProject": "Opretter nyt projekt…",
   "hub.loadingEngine": "Forbereder lydmotor…",
+  "hub.loadingSlow": "Check for a drive access permission dialog. Large sample libraries can also take time to load.",
   "hub.startupError": "Fejl ved opstart",
   "hub.retry": "Prøv igen",
   "hub.backToHub": "Tilbage til start",
@@ -812,6 +815,9 @@ export const da: Record<MessageKey, string> = {
   "pluginEditor.errorRollback": "Kunne ikke opdatere parameteren. Den forrige værdi er gendannet.",
   "pluginEditor.loading": "Indlæser plugin-editor…",
   "pluginEditor.noParameters": "Ingen redigerbare parametre tilgængelige for dette plugin.",
+  "pluginEditor.parameterNumber": "Parameter {number}",
+  "pluginEditor.openFailed": "Kunne ikke åbne plugin-editor: {message}",
+  "pluginEditor.fallbackNotice": "Indbygget editor er utilgængelig. Viser generisk parameter-editor.",
 
   "settings.tabPlugins": "Plugins",
   "plugins.searchPlaceholder": "Søg efter plugins…",
