@@ -73,6 +73,14 @@ npm run tauri dev
 
 `npm run tauri dev`は内部で`npm run dev`（Vite、ポート1420）と`cargo run`（`default-run = "float-desktop"`）を起動します。起動しない場合は、ポート1420を使っている別のdev serverや、`cargo run`が`could not determine which binary to run`と出力していないか（`apps/desktop/src-tauri/Cargo.toml`の`default-run`）を確認してください。GUIなしで起動・操作する手順は`docs/ai/agent_verification_guide.md`（`floatctl launch`）を参照してください。
 
+macOSでAU/VSTを使う開発GUIは、`apps/desktop`から次の経路で起動できます。releaseのUIを埋め込み、Float本体とDock非表示のプラグインhostを独立したアプリ識別子で梱包します。
+
+```bash
+npm run gui:launch -- --project /absolute/project.floatproj --non-interactive
+```
+
+Codex等からraw `float-desktop` を直接GUI起動すると、親アプリの識別が引き継がれDockに同じアイコンが増える場合があります。詳しい検証条件と既知の制約は[GUIプラグイン監査](docs/reports/2026-10-01-gui-plugin-performance-ux.md)を参照してください。
+
 フロントエンドだけをブラウザで起動する場合は`apps/desktop`で`npm run dev`を実行します。Tauri IPCを必要とする機能はデスクトップ起動時に確認してください。
 
 ## 配布用ビルド

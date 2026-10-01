@@ -164,3 +164,37 @@ CPU cost of the callback. Backend summary publication uses a lifetime measuremen
 sequence, not the retained ring size, so monitoring continues after 4096 samples.
 The total xrun metric still combines the relevant backend/processing/worker/media
 failure counters; it is not a hardware-only diagnosis.
+
+
+## GUI Service waits and editor polling (2026-10-01)
+
+Tauri async commands must yield while waiting synchronously on the serialized
+Service. Save, retry, edit, Undo/Redo and instance editor calls dispatch their
+Facade operation to a blocking worker; authorization stays before dispatch and
+CommandBus/revision fences stay inside the transaction. This frees the async
+executor, not the Service itself: a long vendor state capture still serializes
+subsequent Service requests.
+
+Editor lifetime/meter checks use instance existence/revision queries without
+copying all foreign metadata or polling every child's health. Editor state may
+be omitted when both project revision and published graph generation match.
+Graph generation invalidates a cache after retry even when project revision is
+unchanged. It is runtime data, not a persisted schema change.
+
+Proposal validation adopts only unchanged foreign processors; mutable built-in
+processors are excluded so rejected drafts cannot change live DSP. The Service
+regression checks processor identity and absence of a project commit.
+
+macOS development GUI launches also need independent main/helper bundles. The
+local launcher embeds frontend assets with `custom-protocol`, builds matching
+sidecars, and signs the helper before the outer app. Profile helper discovery
+validates a SHA-256 stamp of its pre-sign source against the current raw helper;
+byte changes from codesign do not imply a stale build. Exact binary matching
+remains a fallback for legacy unstamped copies. Neither ad-hoc local packaging
+nor the stamp establishes notarization or durable TCC consent.
+
+A scan reporting deadline does not cancel AU/CLAP discovery. Keep a single scan
+worker and explain wait/restart when it times out; never reclaim its slot merely
+by changing a scan ID, which would permit unbounded abandoned threads.
+
+Validation: `docs/reports/2026-10-01-gui-plugin-performance-ux.md`.
