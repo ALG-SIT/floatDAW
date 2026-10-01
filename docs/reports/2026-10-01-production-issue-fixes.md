@@ -217,3 +217,6 @@ PR #16の初回Linux CIで、Rust 1.98のClippyがtrue-peak補間器の
 DSP回帰テスト、既存toolchainのClippy、Rust 1.98のworkspace全target
 Clippyは成功。新しいwarningをallowや閾値変更で隠していない。
 GitHubの最終結果はPRの最新checksを参照する。
+
+Linux専用分岐で指摘された未使用のAppKit policy no-opと不要なreturnも
+修正。macOSのみのpolicy維持処理と非macOSのNone応答は維持している。

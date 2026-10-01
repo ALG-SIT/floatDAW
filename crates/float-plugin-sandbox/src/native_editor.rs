@@ -74,10 +74,6 @@ impl NativeEditor {
     #[cfg(not(target_os = "macos"))]
     pub fn prepare_appkit() {}
 
-    /// No AppKit activation policy exists on non-macOS child processes.
-    #[cfg(not(target_os = "macos"))]
-    pub fn maintain_accessory_policy() {}
-
     /// Returns `None` when the process has no AppKit activation policy.
     #[cfg(not(target_os = "macos"))]
     pub fn activation_policy() -> Option<i32> {

@@ -1626,7 +1626,7 @@ impl SandboxGainChain {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = self;
-            return Ok(None);
+            Ok(None)
         }
         #[cfg(target_os = "macos")]
         {
