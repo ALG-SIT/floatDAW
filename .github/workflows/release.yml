@@ -56,7 +56,7 @@ jobs:
       # bundle.targets = "all" がホストに対応する形式（NSIS の .exe と MSI）
       # だけを選ぶ。`e2e` feature はテスト専用なので既定 feature のまま。
       - name: Build installers
-        run: npm run tauri -- build
+        run: npm run bundle
         working-directory: apps/desktop
 
       # 成果物は workspace ルートの target/ に出る。

@@ -77,7 +77,7 @@ npm run tauri dev
 
 ## 配布用ビルド
 
-`apps/desktop`で`npm run bundle`を実行すると、プラグインホストとVST3スキャナをreleaseビルドしてTauriのsidecarとして同梱し、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。`tauri build`を直接実行するとsidecarの準備が省かれるため、配布用には`npm run bundle`を使ってください。
+`apps/desktop`で`npm run bundle`を実行すると、プラグインホストとVST3スキャナをreleaseビルドしてTauriのsidecarとして同梱し、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。macOSではプラグインホストをDock非表示の独立アプリバンドル（`FloatPluginHost.app`）として`Contents/Helpers`へ同梱するため、macOS bundleの生成には必ず`npm run bundle`を指定してください（内部で`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`を`tauri build --config`で読み込みます）。sidecarとmacOS helperの設定は生成済みファイルを用いる梱包時だけ適用し、通常の`cargo build` / `cargo test`は生成物なしで実行できます。インストーラー生成には各OSとも`npm run bundle`を使用してください。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。
 
 Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。
 
