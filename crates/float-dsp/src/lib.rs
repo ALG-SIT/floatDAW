@@ -2877,12 +2877,12 @@ fn true_peak_oversampled(samples: &[f64]) -> f64 {
         .map(|sample| sample.abs())
         .fold(0.0, f64::max);
     for frame in 0..samples.len().saturating_add(12) {
-        for phase in 0..FACTOR {
+        for (weights, &length) in phase_weights.iter().zip(&phase_lengths) {
             let mut value = 0.0;
-            for tap in 0..phase_lengths[phase] {
+            for (tap, &weight) in weights.iter().take(length).enumerate() {
                 let source = frame as isize - tap as isize;
                 if source >= 0 && (source as usize) < samples.len() {
-                    value += samples[source as usize] * phase_weights[phase][tap];
+                    value += samples[source as usize] * weight;
                 }
             }
             peak = peak.max(value.abs());

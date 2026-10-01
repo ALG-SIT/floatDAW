@@ -208,3 +208,12 @@ context12611との対応はその同時刻のStartIO/StopIO記録で照合した
 [FFmpeg ebur128](https://github.com/FFmpeg/FFmpeg/blob/master/libavfilter/ebur128.c)を参照。
 macOS bundle構造・signing処理はTauri CLI 2.11.2のbundlerを確認し、
 生成物のcodesignとhelper entitlementを別途実測した。
+
+
+## PRでのCI互換性修正
+
+PR #16の初回Linux CIで、Rust 1.98のClippyがtrue-peak補間器の
+添字ループを指摘した。補間phase/tapの加算順序を保ったiterator形式へ変更。
+DSP回帰テスト、既存toolchainのClippy、Rust 1.98のworkspace全target
+Clippyは成功。新しいwarningをallowや閾値変更で隠していない。
+GitHubの最終結果はPRの最新checksを参照する。
