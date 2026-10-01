@@ -27,6 +27,18 @@ use crate::facade::{
     TransportAction,
 };
 
+// Facade calls wait synchronously for the serialized Service thread. Foreign
+// plug-in initialization and state capture can take seconds; never occupy an
+// async executor thread while waiting, even for nominally cheap snapshots.
+async fn run_service_call<T: Send + 'static>(
+    operation: &'static str,
+    call: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(call)
+        .await
+        .map_err(|_| format!("{operation} worker failed"))?
+}
+
 const EVENT_NAME: &str = "float://event";
 
 #[derive(Clone, Debug, Serialize)]
@@ -221,12 +233,16 @@ pub async fn save_project_template(
     name: String,
     description: String,
 ) -> Result<float_tools::ProjectTemplateEntry, String> {
-    save_template_snapshot(
-        &state,
-        &crate::config_dir_for_app(&app)?,
-        &name,
-        &description,
-    )
+    let runtime = Arc::clone(state.inner());
+    run_service_call("save_project_template", move || {
+        save_template_snapshot(
+            &runtime,
+            &crate::config_dir_for_app(&app)?,
+            &name,
+            &description,
+        )
+    })
+    .await
 }
 
 pub(crate) fn save_template_snapshot(
@@ -285,15 +301,18 @@ pub async fn apply_batch(
     action_id: Option<String>,
     base_revision: Option<u64>,
 ) -> Result<CommitView, String> {
-    state
-        .facade
-        .apply_batch_with_metadata(
-            batch,
-            source.unwrap_or(ActionSource::Ui),
-            action_id.map(ActionId::new),
-            base_revision,
-        )
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("apply_batch", move || {
+        facade
+            .apply_batch_with_metadata(
+                batch,
+                source.unwrap_or(ActionSource::Ui),
+                action_id.map(ActionId::new),
+                base_revision,
+            )
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -301,10 +320,13 @@ pub async fn apply_internal_arrangement_batch(
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<CommitView, String> {
-    state
-        .facade
-        .apply_internal_arrangement_batch(batch)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("apply_internal_arrangement_batch", move || {
+        facade
+            .apply_internal_arrangement_batch(batch)
+            .map_err(error_string)
+    })
+    .await
 }
 
 /// Updates only the active graph's track target atomics.
@@ -314,21 +336,28 @@ pub async fn preview_track_param(
     track: TrackId,
     value: TrackParam,
 ) -> Result<(), String> {
-    match state
-        .facade
-        .preview_track_param(track, value)
-        .map_err(error_string)?
-    {
-        true => Ok(()),
-        false => Err("track parameter is not previewable in the active graph".to_owned()),
-    }
+    let facade = state.facade.clone();
+    run_service_call("preview_track_param", move || {
+        match facade
+            .preview_track_param(track, value)
+            .map_err(error_string)?
+        {
+            true => Ok(()),
+            false => Err("track parameter is not previewable in the active graph".to_owned()),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn query_state(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopStateView, String> {
-    state.facade.query_state().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_state", move || {
+        facade.query_state().map_err(error_string)
+    })
+    .await
 }
 
 /// Returns live negotiated audio bus layouts for hosted plug-ins.
@@ -348,10 +377,13 @@ pub async fn reinstantiate_plugins(
     state: State<'_, Arc<DesktopRuntime>>,
     instance_id: Option<InstanceId>,
 ) -> Result<u64, String> {
-    state
-        .facade
-        .reinstantiate_plugins(instance_id)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("reinstantiate_plugins", move || {
+        facade
+            .reinstantiate_plugins(instance_id)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -463,7 +495,11 @@ pub async fn create_midi_clip(
 
 #[tauri::command]
 pub async fn save_project(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
-    state.facade.save_project().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("save_project", move || {
+        facade.save_project().map_err(error_string)
+    })
+    .await
 }
 
 /// v3 §10.2 Phase 1: applies one non-relink missing-file resolver decision.
@@ -943,7 +979,8 @@ pub async fn undo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<HistoryMoveView>, String> {
-    match state.facade.undo(false) {
+    let facade = state.facade.clone();
+    run_service_call("undo", move || match facade.undo(false) {
         Ok(result) => Ok(Some(result)),
         Err(error) if requires_confirmation(&error) => {
             if !native_confirmation(
@@ -953,10 +990,11 @@ pub async fn undo(
             ) {
                 return Ok(None);
             }
-            state.facade.undo(true).map(Some).map_err(error_string)
+            facade.undo(true).map(Some).map_err(error_string)
         }
         Err(error) => Err(error_string(error)),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -964,7 +1002,8 @@ pub async fn redo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<HistoryMoveView>, String> {
-    match state.facade.redo(false) {
+    let facade = state.facade.clone();
+    run_service_call("redo", move || match facade.redo(false) {
         Ok(result) => Ok(Some(result)),
         Err(error) if requires_confirmation(&error) => {
             if !native_confirmation(
@@ -974,10 +1013,11 @@ pub async fn redo(
             ) {
                 return Ok(None);
             }
-            state.facade.redo(true).map(Some).map_err(error_string)
+            facade.redo(true).map(Some).map_err(error_string)
         }
         Err(error) => Err(error_string(error)),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2671,6 +2711,30 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn slow_service_call_yields_the_async_executor_and_preserves_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let pending = run_service_call("slow save", move || {
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                Err::<(), _>("capture failed".to_owned())
+            });
+            tokio::pin!(pending);
+            // If the call runs inline, this executor cannot poll its timer and
+            // cannot release the synchronous Service wait.
+            tokio::select! {
+                result = &mut pending => panic!("wait unexpectedly finished: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            release.send(()).unwrap();
+            assert_eq!(pending.await, Err("capture failed".to_owned()));
+        });
+    }
+
+    #[test]
     fn cancelled_response_never_reaches_the_proposal_sink() {
         let token = tokio_util::sync::CancellationToken::new();
         token.cancel();
@@ -2879,9 +2943,15 @@ pub async fn get_plugin_editor_state(
     window: tauri::WebviewWindow,
     state: State<'_, Arc<DesktopRuntime>>,
     instance_id: float_core::InstanceId,
-) -> Result<crate::facade::PluginEditorState, String> {
+    known_revision: Option<u64>,
+    known_generation: Option<u64>,
+) -> Result<Option<crate::facade::PluginEditorState>, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state.facade.plugin_editor_state(instance_id)
+    let facade = state.facade.clone();
+    run_service_call("get_plugin_editor_state", move || {
+        facade.plugin_editor_state_if_changed(instance_id, known_revision, known_generation)
+    })
+    .await
 }
 
 /// Reads live levels, gain reduction and analyzer data for the editor's own instance.
@@ -2892,7 +2962,11 @@ pub async fn get_plugin_editor_meters(
     instance_id: float_core::InstanceId,
 ) -> Result<crate::facade::PluginEditorMeters, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state.facade.plugin_editor_meters(instance_id)
+    let facade = state.facade.clone();
+    run_service_call("get_plugin_editor_meters", move || {
+        facade.plugin_editor_meters(instance_id)
+    })
+    .await
 }
 
 /// Auditions a built-in parameter mid-gesture; project state changes only on commit.
@@ -2905,9 +2979,11 @@ pub async fn preview_plugin_editor_parameter(
     value: f64,
 ) -> Result<bool, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state
-        .facade
-        .preview_plugin_editor_parameter(instance_id, param_id, value)
+    let facade = state.facade.clone();
+    run_service_call("preview_plugin_editor_parameter", move || {
+        facade.preview_plugin_editor_parameter(instance_id, param_id, value)
+    })
+    .await
 }
 
 /// Plays one note on a built-in instrument so the user can hear a pad or key.
@@ -2922,9 +2998,11 @@ pub async fn trigger_instrument_note(
     velocity: u8,
 ) -> Result<bool, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state
-        .facade
-        .trigger_instrument_note(instance_id, note, velocity)
+    let facade = state.facade.clone();
+    run_service_call("trigger_instrument_note", move || {
+        facade.trigger_instrument_note(instance_id, note, velocity)
+    })
+    .await
 }
 
 /// Loads one audio file into a media slot of a built-in instrument.
@@ -2940,11 +3018,14 @@ pub async fn load_instrument_sample(
     path: String,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let assignments = [(slot, std::path::PathBuf::from(path))];
-    state
-        .facade
-        .load_instrument_media(instance_id, &assignments, "Load sample")
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("load_instrument_sample", move || {
+        let assignments = [(slot, std::path::PathBuf::from(path))];
+        facade
+            .load_instrument_media(instance_id, &assignments, "Load sample")
+            .map_err(error_string)
+    })
+    .await
 }
 
 /// Empties one media slot of a built-in instrument and restores its pad defaults.
@@ -2956,10 +3037,13 @@ pub async fn clear_instrument_sample(
     slot: u32,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state
-        .facade
-        .clear_instrument_media(instance_id, slot, "Clear sample")
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("clear_instrument_sample", move || {
+        facade
+            .clear_instrument_media(instance_id, slot, "Clear sample")
+            .map_err(error_string)
+    })
+    .await
 }
 
 /// Loads the bundled CC0 drum kit into a built-in drum instrument.
@@ -2970,15 +3054,17 @@ pub async fn load_factory_drum_kit(
     instance_id: float_core::InstanceId,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let staged = crate::factory_kit::stage_drum_kit().map_err(error_string)?;
-    let result =
-        state
-            .facade
-            .load_instrument_media(instance_id, staged.assignments(), "Load factory kit");
-    // The importer has copied every file by now; dropping the staging directory
-    // after the call keeps the sources alive for exactly as long as it needs them.
-    drop(staged);
-    result.map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("load_factory_drum_kit", move || {
+        let staged = crate::factory_kit::stage_drum_kit().map_err(error_string)?;
+        let result =
+            facade.load_instrument_media(instance_id, staged.assignments(), "Load factory kit");
+        // The importer has copied every file by now; dropping the staging directory
+        // after the call keeps the sources alive for exactly as long as it needs them.
+        drop(staged);
+        result.map_err(error_string)
+    })
+    .await
 }
 
 /// Loads one bundled CC0 starter instrument into a built-in sampler.
@@ -2994,19 +3080,23 @@ pub async fn load_factory_instrument(
     instrument_id: String,
 ) -> Result<CommitView, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    let staged = crate::factory_instruments::stage_factory_instrument(&instrument_id)
-        .map_err(error_string)?;
-    let result = state.facade.load_instrument_zones(
-        instance_id,
-        staged.assignments(),
-        staged.parameters(),
-        staged.clear_slots(),
-        staged.label(),
-    );
-    // The importer has copied the file by now; dropping the staging directory
-    // after the call keeps the source alive for exactly as long as it needs it.
-    drop(staged);
-    result.map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("load_factory_instrument", move || {
+        let staged = crate::factory_instruments::stage_factory_instrument(&instrument_id)
+            .map_err(error_string)?;
+        let result = facade.load_instrument_zones(
+            instance_id,
+            staged.assignments(),
+            staged.parameters(),
+            staged.clear_slots(),
+            staged.label(),
+        );
+        // The importer has copied the file by now; dropping the staging directory
+        // after the call keeps the source alive for exactly as long as it needs it.
+        drop(staged);
+        result.map_err(error_string)
+    })
+    .await
 }
 
 /// Writes one parameter gesture through CommandBus and a revision fence.
@@ -3020,9 +3110,11 @@ pub async fn set_plugin_editor_parameter(
     base_revision: u64,
 ) -> Result<crate::facade::PluginEditorState, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state
-        .facade
-        .set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
+    let facade = state.facade.clone();
+    run_service_call("set_plugin_editor_parameter", move || {
+        facade.set_plugin_editor_parameter(instance_id, param_id, value, base_revision)
+    })
+    .await
 }
 
 /// Applies an instance-scoped preset atomically with a revision fence.
@@ -3035,7 +3127,9 @@ pub async fn set_plugin_editor_parameters(
     base_revision: u64,
 ) -> Result<crate::facade::PluginEditorState, String> {
     crate::plugin_editors::authorize(window.label(), instance_id)?;
-    state
-        .facade
-        .set_plugin_editor_parameters(instance_id, parameters, base_revision)
+    let facade = state.facade.clone();
+    run_service_call("set_plugin_editor_parameters", move || {
+        facade.set_plugin_editor_parameters(instance_id, parameters, base_revision)
+    })
+    .await
 }

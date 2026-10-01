@@ -989,4 +989,9 @@ export const tr: Record<MessageKey, string> = {
   "layout.contextPanels": "Bağlam panelleri",
   "importJob.failed": "İçe aktarma başarısız",
   "importJob.cancelled": "İçe aktarma iptal edildi",
+  "pluginEditor.parameterPages": "Parametre sayfaları",
+  "pluginEditor.previousPage": "Önceki",
+  "pluginEditor.nextPage": "Sonraki",
+  "mixer.inserts": "Eklentiler",
+  "mixer.emptyInsert": "Boş yuva",
 };

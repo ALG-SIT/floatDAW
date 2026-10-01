@@ -2867,6 +2867,8 @@ pub struct PluginEditorParameter {
 /// Small coherent projection for a detached plugin editor.
 #[derive(Clone, Debug, Serialize)]
 pub struct PluginEditorState {
+    /// Runtime generation used to invalidate cached metadata after a retry.
+    pub graph_generation: u64,
     /// Stable instance identifier.
     pub instance_id: float_core::InstanceId,
     /// Processor name.
@@ -2977,7 +2979,9 @@ impl DesktopFacade {
         instance: float_core::InstanceId,
     ) -> Result<PluginEditorMeters, String> {
         // Resolve the instance first so a removed editor target reports "not found".
-        self.plugin_editor_state(instance)?;
+        if !self.plugin_instance_exists(instance)? {
+            return Err("plugin instance not found".to_owned());
+        }
         let snapshot = self
             .service
             .query_instance_meters(instance)
@@ -3052,6 +3056,46 @@ impl DesktopFacade {
             .map_err(|e| e.to_string())
     }
 
+    /// Checks editor lifetime without formatting every hosted parameter.
+    pub(crate) fn plugin_instance_exists(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<bool, String> {
+        self.plugin_instance_revision(instance)
+            .map(|state| state.exists)
+    }
+
+    /// Reads a cheap coherent revision/existence pair for editor polling.
+    pub(crate) fn plugin_instance_revision(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<float_engine::PluginInstanceRevision, String> {
+        self.service
+            .query_plugin_instance_revision(instance)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Returns no payload when both committed state and the live graph are unchanged.
+    pub fn plugin_editor_state_if_changed(
+        &self,
+        instance: float_core::InstanceId,
+        known_revision: Option<u64>,
+        known_generation: Option<u64>,
+    ) -> Result<Option<PluginEditorState>, String> {
+        if known_revision.is_some() && known_generation.is_some() {
+            let current = self.plugin_instance_revision(instance)?;
+            if !current.exists {
+                return Err("plugin instance not found".to_owned());
+            }
+            if known_revision == Some(current.revision.get())
+                && known_generation == Some(current.graph_generation)
+            {
+                return Ok(None);
+            }
+        }
+        self.plugin_editor_state(instance).map(Some)
+    }
+
     /// Reads one instance from one immutable engine snapshot.
     pub fn plugin_editor_state(
         &self,
@@ -3118,6 +3162,7 @@ impl DesktopFacade {
             })
             .collect();
         Ok(PluginEditorState {
+            graph_generation: snapshot.graph_generation(),
             instance_id: instance,
             name: effect.plugin_id().id.clone(),
             plugin_id: effect.plugin_id().clone(),

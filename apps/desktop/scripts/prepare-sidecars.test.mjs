@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
+import { createGuiBundle } from "./launch-gui.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -143,4 +145,27 @@ test("helper is signed before verification, with timestamp only for a signing id
     assert.equal(calls[0][1].includes("--timestamp"), identity !== "-");
     assert.deepEqual(calls[1][1], ["--verify", "--deep", "--strict", "/tmp/FloatPluginHost.app"]);
   }
+});
+
+
+test("GUI development bundle owns main and helper identities with source provenance", () => {
+  const root = mkdtempSync(join(tmpdir(), "float-gui-bundle-"));
+  try {
+    const desktopDir = join(root, "desktop");
+    const profileDir = join(root, "profile");
+    mkdirSync(join(desktopDir, "src-tauri/icons"), { recursive: true });
+    mkdirSync(profileDir);
+    writeFileSync(join(desktopDir, "src-tauri/tauri.conf.json"), JSON.stringify({ version: "0.1.0" }));
+    writeFileSync(join(desktopDir, "src-tauri/icons/icon.icns"), "icon");
+    for (const name of ["float-desktop", "float-plugin-host", "float-vst3-scanner"]) writeFileSync(join(profileDir, name), name, { mode: 0o755 });
+    const result = createGuiBundle({ profileDir, desktopDir });
+    assert.equal(readFileSync(result.executable, "utf8"), "float-desktop");
+    const main = readFileSync(join(result.bundle, "Contents/Info.plist"), "utf8");
+    assert.ok(main.includes("com.floatdaw.desktop.development"));
+    assert.ok(main.includes("<key>LSUIElement</key>\n    <false/>"));
+    const helper = readFileSync(join(result.helper, "Contents/Info.plist"), "utf8");
+    assert.ok(helper.includes("com.floatdaw.plugin-host"));
+    assert.ok(helper.includes("<key>LSUIElement</key>\n    <true/>"));
+    assert.ok(helper.includes(createHash("sha256").update("float-plugin-host").digest("hex")));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -377,7 +377,7 @@ fn method_params() -> Value {
         "get_plugin_bus_layouts":[],
         "choose_startup_project":["kind","path?"], "remove_recent_project":["path"],
         "list_project_templates":[],
-        "get_plugin_editor_state":["instance_id"],
+        "get_plugin_editor_state":["instance_id","known_revision?","known_generation?"],
         "get_plugin_editor_meters":["instance_id"],
         "preview_plugin_editor_parameter":["instance_id","param_id","value"],
         "trigger_instrument_note":["instance_id","note","velocity"],
@@ -469,7 +469,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 .map_err(RpcError::new)?;
             ok(Value::Null)
         }
-        "get_plugin_editor_state" => ok(facade.plugin_editor_state(param(params, "instance_id")?)?),
+        "get_plugin_editor_state" => ok(facade.plugin_editor_state_if_changed(
+            param(params, "instance_id")?,
+            param_opt(params, "known_revision")?,
+            param_opt(params, "known_generation")?,
+        )?),
         "get_plugin_editor_meters" => {
             ok(facade.plugin_editor_meters(param(params, "instance_id")?)?)
         }

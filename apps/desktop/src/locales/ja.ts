@@ -1099,5 +1099,10 @@ export const ja: Record<MessageKey, string> = {
   "layout.editorDetailPanels": "エディタ詳細パネル",
   "layout.contextPanels": "コンテキストパネル",
   "importJob.failed": "インポートに失敗しました",
+  "pluginEditor.parameterPages": "パラメーターのページ",
+  "pluginEditor.previousPage": "前へ",
+  "pluginEditor.nextPage": "次へ",
+  "mixer.inserts": "インサート",
+  "mixer.emptyInsert": "空のスロット",
   "importJob.cancelled": "インポートをキャンセルしました",
 };

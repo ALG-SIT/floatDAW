@@ -989,4 +989,9 @@ export const da: Record<MessageKey, string> = {
   "layout.contextPanels": "Kontekstpaneler",
   "importJob.failed": "Import mislykkedes",
   "importJob.cancelled": "Import annulleret",
+  "pluginEditor.parameterPages": "Parametersider",
+  "pluginEditor.previousPage": "Forrige",
+  "pluginEditor.nextPage": "Næste",
+  "mixer.inserts": "Indsætninger",
+  "mixer.emptyInsert": "Tom plads",
 };

@@ -979,4 +979,9 @@ export const de: Record<MessageKey, string> = {
   "layout.contextPanels": "Kontextbereiche",
   "importJob.failed": "Import fehlgeschlagen",
   "importJob.cancelled": "Import abgebrochen",
+  "pluginEditor.parameterPages": "Parameterseiten",
+  "pluginEditor.previousPage": "Zurück",
+  "pluginEditor.nextPage": "Weiter",
+  "mixer.inserts": "Inserts",
+  "mixer.emptyInsert": "Leerer Slot",
 };

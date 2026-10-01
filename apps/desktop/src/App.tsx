@@ -34,6 +34,7 @@ import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { TrackSends } from "./components/TrackSends";
+import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
@@ -734,6 +735,26 @@ export const BUILTIN_INSTRUMENT_TITLES = {
 
 export function isInstrumentEffect(effect: TrackDetail["effects"][number]): boolean {
   return effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES;
+}
+
+/** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */
+export function getEffectDisplayName(
+  effect: TrackDetail["effects"][number],
+  pluginNames: { id: string; name: string }[],
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string {
+  if (effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES) {
+    return t(BUILTIN_INSTRUMENT_TITLES[effect.plugin_id.id as keyof typeof BUILTIN_INSTRUMENT_TITLES]);
+  }
+  const builtinEffect = BUILTIN_EFFECT_CATALOG.find((item) => item.id === effect.plugin_id.id);
+  if (builtinEffect) {
+    return t(`effect.${builtinEffect.key}.name`);
+  }
+  const matched = pluginNames.find((p) => p.id === `${effect.plugin_id.backend}:${effect.plugin_id.id}`);
+  if (matched?.name) {
+    return matched.name;
+  }
+  return formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id);
 }
 
 export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
@@ -2264,8 +2285,29 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     [refresh, t],
   );
 
+  const [openingPluginEditorId, setOpeningPluginEditorId] = useState<string | null>(null);
+
+  const toggleEffectEnabled = useCallback(
+    (track: TrackDetail, effect: TrackDetail["effects"][number]) => {
+      void applyBatch({
+        label: effect.enabled
+          ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id })
+          : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }),
+        commands: [
+          {
+            kind: "set_effect_enabled",
+            payload: { instance: effect.id, enabled: !effect.enabled },
+          },
+        ],
+      });
+    },
+    [applyBatch, t],
+  );
+
   const handleOpenPluginEditor = useCallback(
     async (instanceId: string) => {
+      if (openingPluginEditorId === instanceId) return;
+      setOpeningPluginEditorId(instanceId);
       try {
         await invoke("open_plugin_editor", { instanceId });
       } catch (error) {
@@ -2274,9 +2316,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           type: "error",
           error: t("pluginEditor.openFailed", { message: errorMessage(error) }),
         });
+      } finally {
+        setOpeningPluginEditorId(null);
       }
     },
-    [dispatch, t],
+    [dispatch, openingPluginEditorId, t],
   );
 
   const handleInsertPluginFromCatalog = useCallback(
@@ -3861,6 +3905,21 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               setLastSelectedClipId(null);
             }}>
               <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
+              <ChannelStripInserts
+                track={track}
+                getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
+                openingPluginEditorId={openingPluginEditorId}
+                onOpenEditor={(trackId, effectId) => {
+                  setSelectedTrackId(trackId);
+                  void handleOpenPluginEditor(effectId);
+                }}
+                onToggleBypass={(tTrack, eEffect) => toggleEffectEnabled(tTrack, eEffect)}
+                onAddEffect={(trackId) => {
+                  setSelectedTrackId(trackId);
+                  setBottomTab("device");
+                  setEffectBrowserOpen(true);
+                }}
+              />
               <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={value => commitMix(track, "pan", value)} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader">
                 <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
@@ -3923,22 +3982,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   return (
                     <article className="rack-device" key={effect.id}>
                       <strong>
-                        {effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES
-                          ? t(BUILTIN_INSTRUMENT_TITLES[effect.plugin_id.id as keyof typeof BUILTIN_INSTRUMENT_TITLES])
-                          : (BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)
-                            ? t(`effect.${BUILTIN_EFFECT_CATALOG.find(item => item.id === effect.plugin_id.id)!.key}.name`)
-                            : pluginNames.find(plugin => plugin.id === `${effect.plugin_id.backend}:${effect.plugin_id.id}`)?.name
-                              ?? formatPluginIdName(effect.plugin_id.backend, effect.plugin_id.id))}
+                        {getEffectDisplayName(effect, pluginNames, t)}
                       </strong>
                       <div className="device-actions">
                         <button
                           type="button"
                           className="btn-open-plugin-editor"
+                          disabled={openingPluginEditorId === effect.id}
                           onClick={() => void handleOpenPluginEditor(effect.id)}
                           aria-label={t("pluginEditor.openInWindow")}
                           title={t("pluginEditor.openInWindow")}
                         >
-                          {t("pluginEditor.openInWindow")}
+                          {openingPluginEditorId === effect.id ? "..." : t("pluginEditor.openInWindow")}
                         </button>
                         <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
                         <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
@@ -3985,6 +4040,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                               step="0.01"
                               value={value}
                               onCommit={(id, val) => commitEffectParam(effect, id, val)}
+                              onPreview={(id, val) => {
+                                invoke("preview_plugin_editor_parameter", { instanceId: effect.id, paramId: id, value: val }).catch(() => {});
+                              }}
                             />
                           ))}
                         </div>

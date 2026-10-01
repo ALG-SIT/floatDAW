@@ -989,4 +989,9 @@ export const nl: Record<MessageKey, string> = {
   "layout.contextPanels": "Contextpanelen",
   "importJob.failed": "Importeren mislukt",
   "importJob.cancelled": "Importeren geannuleerd",
+  "pluginEditor.parameterPages": "Parameterpagina’s",
+  "pluginEditor.previousPage": "Vorige",
+  "pluginEditor.nextPage": "Volgende",
+  "mixer.inserts": "Inserts",
+  "mixer.emptyInsert": "Lege sleuf",
 };

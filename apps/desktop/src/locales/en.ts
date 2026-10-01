@@ -1103,6 +1103,11 @@ export const en = {
 
   // Import Job
   "importJob.failed": "Import failed",
+  "pluginEditor.parameterPages": "Parameter pages",
+  "pluginEditor.previousPage": "Previous",
+  "pluginEditor.nextPage": "Next",
+  "mixer.inserts": "Inserts",
+  "mixer.emptyInsert": "Empty slot",
   "importJob.cancelled": "Import cancelled",
 } as const;
 

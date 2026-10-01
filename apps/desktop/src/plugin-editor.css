@@ -318,3 +318,64 @@
   }
 }
 
+/* Search and Toolbar */
+.plugin-editor-search-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+  gap: 12px;
+}
+
+.plugin-editor-search-wrapper {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  max-width: 320px;
+  background: var(--surface-1, #212328);
+  border: 1px solid var(--line, #33363f);
+  border-radius: 6px;
+  padding: 0 8px;
+}
+
+.plugin-editor-search-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--text-primary, #e0e0e0);
+  font-size: 12px;
+  padding: 6px 8px;
+  outline: none;
+}
+
+.plugin-editor-search-clear {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary, #9da3af);
+  cursor: pointer;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
+.plugin-editor-search-count {
+  font-size: 11px;
+  color: var(--text-secondary, #9da3af);
+  font-family: monospace;
+}
+
+.plugin-editor-retry-btn {
+  background: var(--accent, #3b82f6);
+  border: none;
+  color: #ffffff;
+  padding: 8px 16px;
+  border-radius: 6px;
+  font-weight: 500;
+  cursor: pointer;
+  font-size: 13px;
+  transition: opacity 0.15s ease;
+}
+
+.plugin-editor-retry-btn:hover {
+  opacity: 0.9;
+}

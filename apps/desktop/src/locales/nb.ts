@@ -989,4 +989,9 @@ export const nb: Record<MessageKey, string> = {
   "layout.contextPanels": "Kontekstpaneler",
   "importJob.failed": "Importen mislyktes",
   "importJob.cancelled": "Importen ble avbrutt",
+  "pluginEditor.parameterPages": "Parametersider",
+  "pluginEditor.previousPage": "Forrige",
+  "pluginEditor.nextPage": "Neste",
+  "mixer.inserts": "Innsettinger",
+  "mixer.emptyInsert": "Tom plass",
 };

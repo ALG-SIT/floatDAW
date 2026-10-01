@@ -32,16 +32,22 @@ pub(crate) fn open(
     instance: InstanceId,
 ) -> Result<EditorOpened, String> {
     let state = facade.plugin_editor_state(instance)?;
+    let label = label(instance);
     if app
         .state::<crate::native_plugin_editors::NativeEditors>()
         .open(facade, &state)?
     {
+        // A generic window may already exist from an earlier open while the
+        // native view was unavailable. Yield it so one instance never ends up
+        // with two live editors fighting over revision-fenced gestures.
+        if let Some(stale) = app.get_webview_window(&label) {
+            let _ = stale.close();
+        }
         return Ok(EditorOpened {
             kind: "native",
             window_label: None,
         });
     }
-    let label = label(instance);
     let builtin = state.plugin_id.backend == float_core::PluginBackendKind::BuiltIn;
     if let Some(window) = app.get_webview_window(&label) {
         window
@@ -81,7 +87,7 @@ pub(crate) fn open(
             .name("float-editor-lifecycle".to_owned())
             .spawn(move || {
                 while !closed.load(std::sync::atomic::Ordering::Acquire) {
-                    if facade.plugin_editor_state(instance).is_err() {
+                    if !facade.plugin_instance_exists(instance).unwrap_or(false) {
                         if !closed.load(std::sync::atomic::Ordering::Acquire) {
                             let _ = tracked_window.close();
                         }

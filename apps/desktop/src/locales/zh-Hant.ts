@@ -989,4 +989,9 @@ export const zhHant: Record<MessageKey, string> = {
   "layout.contextPanels": "內容面板",
   "importJob.failed": "匯入失敗",
   "importJob.cancelled": "匯入已取消",
+  "pluginEditor.parameterPages": "參數頁面",
+  "pluginEditor.previousPage": "上一頁",
+  "pluginEditor.nextPage": "下一頁",
+  "mixer.inserts": "插入效果",
+  "mixer.emptyInsert": "空插槽",
 };

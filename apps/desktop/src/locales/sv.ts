@@ -989,4 +989,9 @@ export const sv: Record<MessageKey, string> = {
   "layout.contextPanels": "Kontextpaneler",
   "importJob.failed": "Importen misslyckades",
   "importJob.cancelled": "Importen avbröts",
+  "pluginEditor.parameterPages": "Parametersidor",
+  "pluginEditor.previousPage": "Föregående",
+  "pluginEditor.nextPage": "Nästa",
+  "mixer.inserts": "Infogningar",
+  "mixer.emptyInsert": "Tom plats",
 };

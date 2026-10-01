@@ -12,6 +12,7 @@ import {
   sanitizeUnit,
   formatPluginIdName,
   cleanParamName,
+  computeParamStepAndFormat,
 } from "./PluginEditorPage";
 import { I18nProvider } from "../i18n";
 import { SYNTH_PRESETS } from "./SynthDevice";
@@ -117,6 +118,31 @@ describe("PluginEditorPage", () => {
       );
     });
   };
+
+  it("retains loaded controls when conditional polling returns unchanged", async () => {
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") return ++calls === 1 ? { ...defaultState, graph_generation: 7 } : null;
+      return null;
+    });
+    await renderPage();
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(container.textContent).not.toContain("Plugin Not Found");
+    expect(mockInvoke).toHaveBeenCalledWith("get_plugin_editor_state", { instanceId: "inst-123", knownRevision: 1, knownGeneration: 7 });
+    expect(container.querySelectorAll("input.knob").length).toBeGreaterThan(0);
+  });
+
+  it("bounds large foreign parameter lists and searches across all pages", async () => {
+    const parameters = Array.from({ length: 2000 }, (_, index) => ({ id: `vst3:${index}`, name: `Control ${index}`, unit: "normalized", minimum: 0, maximum: 1, default_value: 0, value: 0 }));
+    mockInvoke.mockImplementation(async (cmd) => cmd === "get_plugin_editor_state" ? { ...defaultState, plugin_id: { backend: "vst3", id: "Massive" }, parameters } : null);
+    await renderPage();
+    expect(container.querySelectorAll("input.knob")).toHaveLength(48);
+    const search = container.querySelector(".plugin-editor-search-input") as HTMLInputElement;
+    await act(async () => { setNativeInputValue(search, "Control 1999"); });
+    expect(container.querySelectorAll("input.knob")).toHaveLength(1);
+    expect(container.textContent).toContain("Control 1999");
+    for (const value of [0, 1]) expect(computeParamStepAndFormat({ ...parameters[0], default_value: value }).step).toBe(0.01);
+  });
 
   it("renders plugin editor state with parameters on initial load", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
@@ -908,5 +934,223 @@ describe("PluginEditorPage", () => {
       expect(sanitizeUnit("ms")).toBe("ms");
       expect(sanitizeUnit(null)).toBeNull();
     });
+
+    it("computeParamStepAndFormat calculates intelligent step and formats for various parameter types", () => {
+      // Frequency parameter
+      const freq = computeParamStepAndFormat({
+        id: "freq",
+        name: "Frequency",
+        unit: "Hz",
+        minimum: 20,
+        maximum: 20000,
+        default_value: 1000,
+        value: 1500,
+      });
+      expect(freq.step).toBe(1);
+      expect(freq.format?.(1500)).toBe("1.50 kHz");
+      expect(freq.format?.(50)).toBe("50 Hz");
+
+      // Milliseconds parameter
+      const ms = computeParamStepAndFormat({
+        id: "decay",
+        name: "Decay",
+        unit: "ms",
+        minimum: 1,
+        maximum: 5000,
+        default_value: 200,
+        value: 200,
+      });
+      expect(ms.step).toBe(1);
+      expect(ms.format?.(250)).toBe("250 ms");
+      expect(ms.format?.(1500)).toBe("1.50 s");
+
+      // dB parameter
+      const db = computeParamStepAndFormat({
+        id: "gain",
+        name: "Gain",
+        unit: "dB",
+        minimum: -24,
+        maximum: 24,
+        default_value: 0,
+        value: 3.5,
+      });
+      expect(db.step).toBe(0.1);
+      expect(db.format?.(3.5)).toBe("+3.5 dB");
+      expect(db.format?.(-6)).toBe("-6.0 dB");
+
+      // Ratio parameter
+      const ratio = computeParamStepAndFormat({
+        id: "ratio",
+        name: "Ratio",
+        unit: ":1",
+        minimum: 1,
+        maximum: 20,
+        default_value: 4,
+        value: 4,
+      });
+      expect(ratio.step).toBe(0.1);
+      expect(ratio.format?.(4)).toBe("4.0:1");
+      expect(ratio.format?.(12)).toBe("12:1");
+
+      // Percentage / normalized parameter
+      const norm = computeParamStepAndFormat({
+        id: "mix",
+        name: "Mix",
+        unit: "normalized",
+        minimum: 0,
+        maximum: 1,
+        default_value: 0.5,
+        value: 0.75,
+      });
+      expect(norm.step).toBe(0.01);
+      expect(norm.format?.(0.75)).toBe("75%");
+
+      // Discrete choice integer parameter
+      const choice = computeParamStepAndFormat({
+        id: "mode",
+        name: "Filter Mode",
+        unit: "choice",
+        minimum: 0,
+        maximum: 3,
+        default_value: 0,
+        value: 1,
+      });
+      expect(choice.step).toBe(1);
+      expect(choice.format?.(2)).toBe("2");
+    });
+  });
+
+  it("handles initial load failure gracefully: shows retry UI and does NOT claim plugin not found", async () => {
+    let callCount = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") {
+        callCount++;
+        if (callCount === 1) {
+          throw new Error("sandbox worker initializing");
+        }
+        return defaultState;
+      }
+      return null;
+    });
+
+    await renderPage();
+
+    // Must NOT claim "Plugin Not Found" or "This plugin instance has been removed or closed"
+    expect(container.textContent).not.toContain("Plugin Not Found");
+    expect(container.textContent).not.toContain("This plugin instance has been removed or closed");
+
+    // Must show failure notice and Retry button
+    expect(container.textContent).toContain("Failed to open plugin editor");
+    expect(container.textContent).toContain("sandbox worker initializing");
+    const retryBtn = container.querySelector(".plugin-editor-retry-btn") as HTMLButtonElement;
+    expect(retryBtn).toBeTruthy();
+
+    // Clicking Retry immediately re-triggers poll and recovers
+    await act(async () => {
+      retryBtn.click();
+    });
+
+    expect(container.textContent).toContain("Float Compressor");
+    expect(container.textContent).not.toContain("Failed to open plugin editor");
+  });
+
+  it("provides search filtering for external plugins with more than 6 parameters", async () => {
+    const multiParamState: PluginEditorState = {
+      instance_id: "ext-multi",
+      name: "Complex VST3",
+      plugin_id: { backend: "vst3", id: "vst3:Vendor.Complex" },
+      enabled: true,
+      revision: 1,
+      media_slots: [],
+      parameters: [
+        { id: "cutoff", name: "Filter Cutoff", unit: "Hz", minimum: 20, maximum: 20000, default_value: 1000, value: 1000 },
+        { id: "resonance", name: "Resonance", unit: "%", minimum: 0, maximum: 100, default_value: 20, value: 20 },
+        { id: "drive", name: "Overdrive", unit: "dB", minimum: 0, maximum: 24, default_value: 0, value: 0 },
+        { id: "attack", name: "Envelope Attack", unit: "ms", minimum: 1, maximum: 2000, default_value: 10, value: 10 },
+        { id: "decay", name: "Envelope Decay", unit: "ms", minimum: 1, maximum: 5000, default_value: 100, value: 100 },
+        { id: "sustain", name: "Envelope Sustain", unit: "normalized", minimum: 0, maximum: 1, default_value: 0.8, value: 0.8 },
+        { id: "release", name: "Envelope Release", unit: "ms", minimum: 1, maximum: 5000, default_value: 200, value: 200 },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") return multiParamState;
+      return null;
+    });
+
+    await renderPage("ext-multi");
+
+    // Search bar is rendered
+    const searchInput = container.querySelector(".plugin-editor-search-input") as HTMLInputElement;
+    expect(searchInput).toBeTruthy();
+    expect(container.querySelectorAll(".plugin-editor-param-item").length).toBe(7);
+
+    // Search for "cutoff"
+    await act(async () => {
+      setNativeInputValue(searchInput, "cutoff");
+    });
+
+    expect(container.querySelectorAll(".plugin-editor-param-item").length).toBe(1);
+    expect(container.textContent).toContain("Filter Cutoff");
+    expect(container.textContent).not.toContain("Envelope Attack");
+
+    // Search for nonexistent param
+    await act(async () => {
+      setNativeInputValue(searchInput, "nonexistent");
+    });
+
+    expect(container.querySelectorAll(".plugin-editor-param-item").length).toBe(0);
+    expect(container.textContent).toContain("No plugins match the current filters.");
+
+    // Clear search
+    const clearBtn = container.querySelector(".plugin-editor-search-clear") as HTMLButtonElement;
+    expect(clearBtn).toBeTruthy();
+    await act(async () => {
+      clearBtn.click();
+    });
+
+    expect(container.querySelectorAll(".plugin-editor-param-item").length).toBe(7);
+  });
+
+  it("commits foreign parameter gestures without requesting unsupported preview", async () => {
+    const extState: PluginEditorState = {
+      instance_id: "ext-audition",
+      name: "Analog Filter VST3",
+      plugin_id: { backend: "vst3", id: "vst3:Vendor.Filter" },
+      enabled: true,
+      revision: 1,
+      media_slots: [],
+      parameters: [
+        { id: "cutoff", name: "Cutoff", unit: "Hz", minimum: 20, maximum: 20000, default_value: 1000, value: 1000 },
+      ],
+    };
+
+    mockInvoke.mockImplementation(async (cmd, args: { instanceId: string; paramId: string }) => {
+      if (cmd === "get_plugin_editor_state") return extState;
+      if (cmd === "set_plugin_editor_parameter") return { ...extState, revision: 2 };
+      if (cmd === "preview_plugin_editor_parameter") {
+        expect(args.instanceId).toBe("ext-audition");
+        expect(args.paramId).toBe("cutoff");
+        return true;
+      }
+      return null;
+    });
+
+    await renderPage("ext-audition");
+
+    const input = container.querySelector("input.knob") as HTMLInputElement;
+    expect(input).toBeTruthy();
+
+    await act(async () => {
+      setNativeInputValue(input, "3500");
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30);
+    });
+
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "preview_plugin_editor_parameter")).toBe(false);
+    await act(async () => { dispatchPointerUp(input); });
+    expect(mockInvoke).toHaveBeenCalledWith("set_plugin_editor_parameter", expect.objectContaining({ instanceId: "ext-audition", paramId: "cutoff", value: 3500 }));
   });
 });

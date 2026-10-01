@@ -903,6 +903,8 @@ export interface PluginEditorMediaSlot {
 }
 
 export interface PluginEditorState {
+  /** Cache invalidation token; older backends omit it. */
+  graph_generation?: number;
   instance_id: string;
   name: string;
   plugin_id: { backend: string; id: string };

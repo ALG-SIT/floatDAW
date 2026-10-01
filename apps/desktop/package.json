@@ -18,7 +18,8 @@
     "e2e:build": "npm run tauri -- build --debug --no-bundle --features e2e --config src-tauri/tauri.test.conf.json",
     "e2e": "wdio run ./e2e/wdio.config.ts",
     "floatui": "node scripts/floatui.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "gui:launch": "node scripts/launch-gui.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.0",

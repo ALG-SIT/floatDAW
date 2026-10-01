@@ -497,4 +497,208 @@ describe("EffectParamSlider", () => {
     // 4. Input should retain the authoritative external value 3000 and not revert to 1000
     expect(input.value).toBe("3000");
   });
+
+  it("auditions parameter in real time via onPreview and flushes before commit", async () => {
+    vi.useFakeTimers();
+    try {
+      const onCommit = vi.fn().mockResolvedValue(true);
+      const onPreview = vi.fn().mockResolvedValue(true);
+
+      await act(async () => {
+        root.render(
+          <EffectParamSlider
+            name="Cutoff"
+            paramId="cutoff"
+            minimum={20}
+            maximum={20000}
+            step={1}
+            value={1000}
+            onCommit={onCommit}
+            onPreview={onPreview}
+          />,
+        );
+      });
+
+      const input = container.querySelector("input[type='range']") as HTMLInputElement;
+
+      // Adjust knob to 2500
+      await act(async () => {
+        setNativeInputValue(input, "2500");
+      });
+
+      // Advance throttle timer (25ms)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+
+      expect(onPreview).toHaveBeenCalledWith("cutoff", 2500);
+
+      // Commit on pointer up
+      await act(async () => {
+        input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      });
+
+      expect(onCommit).toHaveBeenCalledWith("cutoff", 2500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("restores last committed value via onPreview when pointerCancel is triggered", async () => {
+    const onCommit = vi.fn().mockResolvedValue(true);
+    const onPreview = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Cutoff"
+          paramId="cutoff"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={1000}
+          onCommit={onCommit}
+          onPreview={onPreview}
+        />,
+      );
+    });
+
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+
+    // Drag to 4000
+    await act(async () => {
+      setNativeInputValue(input, "4000");
+    });
+
+    // Pointer cancel
+    await act(async () => {
+      input.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true }));
+    });
+
+    // Sound should be restored to last committed value (1000)
+    expect(onPreview).toHaveBeenCalledWith("cutoff", 1000);
+    expect(input.value).toBe("1000");
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("restores sound via onPreview when onCommit is rejected", async () => {
+    const onCommit = vi.fn().mockResolvedValue(false);
+    const onPreview = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Gain"
+          paramId="gain"
+          minimum={-24}
+          maximum={24}
+          step={0.5}
+          value={0}
+          onCommit={onCommit}
+          onPreview={onPreview}
+        />,
+      );
+    });
+
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+
+    await act(async () => {
+      setNativeInputValue(input, "6");
+      input.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    });
+
+    expect(onCommit).toHaveBeenCalledWith("gain", 6);
+    // Reverts display and restores audio
+    expect(input.value).toBe("0");
+    expect(onPreview).toHaveBeenCalledWith("gain", 0);
+  });
+
+  it("respects custom format prop for knob value readout", async () => {
+    const onCommit = vi.fn().mockResolvedValue(true);
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Frequency"
+          paramId="freq"
+          minimum={20}
+          maximum={20000}
+          step={1}
+          value={1500}
+          format={(v) => `${(v / 1000).toFixed(1)} kHz`}
+          onCommit={onCommit}
+        />,
+      );
+    });
+
+    const valueBtn = container.querySelector(".knob-value");
+    expect(valueBtn?.textContent).toBe("1.5 kHz");
+  });
+
+  it("dynamically updates defaultValue on double-click reset", async () => {
+    const onCommit = vi.fn().mockResolvedValue(true);
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Threshold"
+          paramId="thresh"
+          minimum={-60}
+          maximum={0}
+          step={1}
+          value={-10}
+          defaultValue={-20}
+          onCommit={onCommit}
+        />,
+      );
+    });
+
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+
+    // Double click resets to defaultValue (-20)
+    await act(async () => {
+      input.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    expect(onCommit).toHaveBeenCalledWith("thresh", -20);
+    expect(input.value).toBe("-20");
+
+    // External prop update changes defaultValue to -30
+    await act(async () => {
+      root.render(
+        <EffectParamSlider
+          name="Threshold"
+          paramId="thresh"
+          minimum={-60}
+          maximum={0}
+          step={1}
+          value={-10}
+          defaultValue={-30}
+          onCommit={onCommit}
+        />,
+      );
+    });
+
+    await act(async () => {
+      input.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    expect(onCommit).toHaveBeenCalledWith("thresh", -30);
+    expect(input.value).toBe("-30");
+  });
+  it("waits for an active audition before restoring a cancelled gesture", async () => {
+    let finish: () => void = () => undefined;
+    const active = new Promise<void>((resolve) => { finish = resolve; });
+    const onPreview = vi.fn().mockImplementationOnce(() => active).mockRejectedValue(new Error("offline"));
+    await act(async () => {
+      root.render(<EffectParamSlider name="Frequency" paramId="freq" minimum={20} maximum={20000}
+        value={1000} onCommit={() => true} onPreview={onPreview} />);
+    });
+    const input = container.querySelector("input[type='range']") as HTMLInputElement;
+    await act(async () => { setNativeInputValue(input, "5000"); });
+    await act(async () => { input.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true })); });
+    expect(onPreview.mock.calls).toEqual([["freq", 5000]]);
+    await act(async () => { finish(); await active; });
+    expect(onPreview.mock.calls).toEqual([["freq", 5000], ["freq", 1000]]);
+    expect(input.value).toBe("1000");
+  });
+
 });

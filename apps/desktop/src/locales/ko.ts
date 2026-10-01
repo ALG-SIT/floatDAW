@@ -979,4 +979,9 @@ export const ko: Record<MessageKey, string> = {
   "layout.contextPanels": "컨텍스트 패널",
   "importJob.failed": "가져오기 실패",
   "importJob.cancelled": "가져오기 취소됨",
+  "pluginEditor.parameterPages": "매개변수 페이지",
+  "pluginEditor.previousPage": "이전",
+  "pluginEditor.nextPage": "다음",
+  "mixer.inserts": "인서트",
+  "mixer.emptyInsert": "빈 슬롯",
 };

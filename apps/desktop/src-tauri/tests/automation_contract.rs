@@ -71,3 +71,37 @@ fn commands_state_parameters_use_arc_desktop_runtime() {
         );
     }
 }
+
+#[test]
+fn service_waiting_gui_commands_yield_the_async_executor() {
+    let source = include_str!("../src/commands.rs");
+    for name in [
+        "apply_batch",
+        "apply_internal_arrangement_batch",
+        "preview_track_param",
+        "query_state",
+        "reinstantiate_plugins",
+        "save_project",
+        "save_project_template",
+        "undo",
+        "redo",
+        "get_plugin_editor_state",
+        "get_plugin_editor_meters",
+        "preview_plugin_editor_parameter",
+        "trigger_instrument_note",
+        "set_plugin_editor_parameter",
+        "set_plugin_editor_parameters",
+        "load_instrument_sample",
+        "clear_instrument_sample",
+        "load_factory_drum_kit",
+        "load_factory_instrument",
+    ] {
+        let marker = format!("pub async fn {name}(");
+        let command = source.split_once(&marker).unwrap().1;
+        let command = command.split("#[tauri::command]").next().unwrap();
+        assert!(
+            command.contains("run_service_call("),
+            "{name} must offload synchronous Service waits"
+        );
+    }
+}

@@ -989,4 +989,9 @@ export const zhHans: Record<MessageKey, string> = {
   "layout.contextPanels": "上下文面板",
   "importJob.failed": "导入失败",
   "importJob.cancelled": "导入已取消",
+  "pluginEditor.parameterPages": "参数页面",
+  "pluginEditor.previousPage": "上一页",
+  "pluginEditor.nextPage": "下一页",
+  "mixer.inserts": "插入效果",
+  "mixer.emptyInsert": "空插槽",
 };

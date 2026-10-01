@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -9,6 +10,7 @@ export function generateMacInfoPlist({
   bundleName = "FloatPluginHost",
   bundleDisplayName = "Float Plugin Host",
   version = "0.1.0",
+  sourceBinaryHash,
 } = {}) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,6 +32,7 @@ export function generateMacInfoPlist({
     <string>${version}</string>
     <key>CFBundleShortVersionString</key>
     <string>${version}</string>
+    ${sourceBinaryHash ? `<key>FloatSourceBinarySHA256</key>\n    <string>${sourceBinaryHash}</string>` : ""}
     <key>LSUIElement</key>
     <true/>
 </dict>
@@ -48,7 +51,8 @@ export function createMacHostBundle({
   mkdirSync(macosDir, { recursive: true });
 
   const plistPath = join(contentsDir, "Info.plist");
-  const plistContent = generateMacInfoPlist({ bundleIdentifier, version });
+  const sourceBinaryHash = createHash("sha256").update(readFileSync(sourceBinaryPath)).digest("hex");
+  const plistContent = generateMacInfoPlist({ bundleIdentifier, version, sourceBinaryHash });
   writeFileSync(plistPath, plistContent, "utf8");
 
   const targetBinPath = join(macosDir, "float-plugin-host");

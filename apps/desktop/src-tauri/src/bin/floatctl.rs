@@ -211,6 +211,16 @@ impl Connection {
     }
 }
 
+/// Reopens the automation transport after an intentional idle interval.
+///
+/// The Service closes idle sockets, so long capture/record windows must not reuse
+/// their start connection for the final stop command. This is a new connection for
+/// the specific next request, never a retry of a possibly-applied mutation.
+fn reopen_after_idle(discovery: &Discovery, connection: Connection) -> Connection {
+    drop(connection);
+    Connection::open(discovery)
+}
+
 fn launch(args: &[String]) {
     let wait = args.iter().any(|arg| arg == "--wait");
     let exe = std::env::current_exe()
@@ -342,6 +352,7 @@ fn main() {
             );
             connection.must("start_recording", json!({}));
             std::thread::sleep(Duration::from_secs_f64(seconds));
+            connection = reopen_after_idle(&discovery, connection);
             let recording = connection.must("stop_recording", json!({}));
             json!({"recording": recording, "state": connection.must("query_state", json!({}))})
         }
@@ -363,6 +374,7 @@ fn main() {
             connection.must("start_recording", json!({}));
             connection.must("inject_midi", json!({"events": events}));
             std::thread::sleep(Duration::from_secs_f64((max_ms / 1000.0) + 0.01));
+            connection = reopen_after_idle(&discovery, connection);
             let recording = connection.must("stop_recording", json!({}));
             json!({"recording": recording, "state": connection.must("query_state", json!({}))})
         }
@@ -371,6 +383,7 @@ fn main() {
             let seconds: f64 = flag_value(&args, "--seconds").unwrap_or_else(|| usage());
             connection.must("capture_start", json!({"path": path}));
             std::thread::sleep(Duration::from_secs_f64(seconds));
+            connection = reopen_after_idle(&discovery, connection);
             connection.must("capture_stop", json!({}))
         }
         "events" => {
@@ -453,4 +466,70 @@ fn main() {
         }
     };
     println!("{}", serde_json::to_string_pretty(&result).expect("JSON"));
+}
+
+#[cfg(all(test, unix))]
+mod idle_reconnect_tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    fn receive_request(stream: &mut UnixStream, expected_method: &str) -> String {
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], expected_method);
+        assert_eq!(request["token"], "test-token");
+        request["id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn capture_stop_reconnects_after_server_closes_idle_start_socket() {
+        let temp_dir = PathBuf::from("/tmp").join(format!(
+            "fc{}-{}",
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let socket_path = temp_dir.join("automation.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut start_stream, _) = listener.accept().unwrap();
+            let start_id = receive_request(&mut start_stream, "capture_start");
+            writeln!(
+                start_stream,
+                "{}",
+                json!({"id": start_id, "result": {"started": true}})
+            )
+            .unwrap();
+            drop(start_stream); // Represents the runtime's idle-socket timeout.
+
+            let (mut stop_stream, _) = listener.accept().unwrap();
+            let stop_id = receive_request(&mut stop_stream, "capture_stop");
+            writeln!(
+                stop_stream,
+                "{}",
+                json!({"id": stop_id, "result": {"stopped": true}})
+            )
+            .unwrap();
+        });
+
+        let discovery = Discovery {
+            socket_path,
+            token: "test-token".to_owned(),
+        };
+        let mut connection = Connection::open(&discovery);
+        connection.must("capture_start", json!({"path": "capture.wav"}));
+        thread::sleep(Duration::from_millis(20));
+        connection = reopen_after_idle(&discovery, connection);
+        assert_eq!(
+            connection.must("capture_stop", json!({})),
+            json!({"stopped": true})
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(temp_dir).unwrap();
+    }
 }

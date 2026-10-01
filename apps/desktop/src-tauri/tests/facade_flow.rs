@@ -469,6 +469,34 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
         ))
         .unwrap();
     let before = facade.plugin_editor_state(instance).unwrap();
+    assert!(
+        facade
+            .plugin_editor_state_if_changed(
+                instance,
+                Some(before.revision),
+                Some(before.graph_generation)
+            )
+            .unwrap()
+            .is_none()
+    );
+    // Runtime replacement must invalidate metadata even without a project edit.
+    assert!(
+        facade
+            .plugin_editor_state_if_changed(
+                instance,
+                Some(before.revision),
+                Some(before.graph_generation.wrapping_add(1))
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        facade
+            .plugin_editor_state_if_changed(instance, None, None)
+            .unwrap()
+            .is_some()
+    );
+
     let original = before
         .parameters
         .iter()
@@ -569,6 +597,15 @@ fn detached_editor_commits_one_gesture_rejects_stale_values_and_supports_undo() 
     );
     let missing = float_core::InstanceId::from_uuid(Uuid::new_v4());
     assert!(facade.plugin_editor_state(missing).is_err());
+    assert!(
+        facade
+            .plugin_editor_state_if_changed(
+                missing,
+                Some(before.revision),
+                Some(before.graph_generation)
+            )
+            .is_err()
+    );
     assert!(
         facade
             .set_plugin_editor_parameter(missing, "gain_db".into(), -20.0, changed.revision)

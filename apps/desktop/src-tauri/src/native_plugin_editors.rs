@@ -10,7 +10,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone)]
-pub(crate) struct NativeEditors(Arc<Mutex<HashMap<InstanceId, Session>>>);
+pub(crate) struct NativeEditors(Arc<Mutex<HashMap<InstanceId, Session>>>, Arc<Mutex<()>>);
 struct Session {
     id: uuid::Uuid,
     stop: Arc<AtomicBool>,
@@ -25,6 +25,10 @@ impl NativeEditors {
         facade: &DesktopFacade,
         state: &PluginEditorState,
     ) -> Result<bool, String> {
+        let _lifecycle = self
+            .1
+            .lock()
+            .map_err(|_| "plugin editor registry unavailable")?;
         let instance = state.instance_id;
         let Some(editor) = facade.native_plugin_editor(instance)? else {
             return Ok(false);
@@ -98,6 +102,9 @@ impl NativeEditors {
 
     /// Finish pending rollbacks and close views while their project service still exists.
     pub(crate) fn shutdown(&self) {
+        let Ok(_lifecycle) = self.1.lock() else {
+            return;
+        };
         let sessions = self
             .0
             .lock()
@@ -114,17 +121,36 @@ impl NativeEditors {
     }
 
     pub(crate) fn close(&self, instance: InstanceId) -> Result<(), String> {
-        if let Some(session) = self
-            .0
+        let _lifecycle = self
+            .1
             .lock()
-            .map_err(|_| "plugin editor registry unavailable")?
-            .get(&instance)
-        {
-            session.stop.store(true, Ordering::Release);
-            session
-                .editor
-                .close()
-                .map_err(|_| "plugin editor could not be closed")?;
+            .map_err(|_| "plugin editor registry unavailable")?;
+        let pending = {
+            let mut sessions = self
+                .0
+                .lock()
+                .map_err(|_| "plugin editor registry unavailable")?;
+            sessions.get_mut(&instance).map(|session| {
+                session.stop.store(true, Ordering::Release);
+                (session.id, session.editor.clone(), session.worker.take())
+            })
+        };
+        if let Some((id, editor, worker)) = pending {
+            let closed = editor.close();
+            // Keep the closing session registered until its pending gestures
+            // have rolled back. Joining outside the registry lock lets the
+            // supervisor finish without racing a newly opened editor.
+            if let Some(worker) = worker {
+                let _ = worker.join();
+            }
+            if let Ok(mut sessions) = self.0.lock()
+                && sessions
+                    .get(&instance)
+                    .is_some_and(|session| session.id == id)
+            {
+                sessions.remove(&instance);
+            }
+            closed.map_err(|_| "plugin editor could not be closed")?;
         }
         Ok(())
     }
@@ -214,13 +240,19 @@ fn supervise(
                 Ok(Some(_)) => {}
                 _ => break,
             }
-            let Ok(current) = facade.plugin_editor_state(instance) else {
+            let Ok(revision) = facade.plugin_instance_revision(instance) else {
                 break;
             };
+            if !revision.exists {
+                break;
+            }
             if committed
                 .as_ref()
-                .is_none_or(|old| old.revision != current.revision)
+                .is_none_or(|old| old.revision != revision.revision.get())
             {
+                let Ok(current) = facade.plugin_editor_state(instance) else {
+                    break;
+                };
                 // Undo, automation edits and the main window must reach the same controller.
                 // A concurrent project edit invalidates unfinished native proposals.
                 for (id, gesture) in gestures.drain() {
@@ -324,6 +356,7 @@ mod tests {
     use crate::facade::PluginEditorParameter;
     fn state(backend: PluginBackendKind) -> PluginEditorState {
         PluginEditorState {
+            graph_generation: 0,
             instance_id: InstanceId::from_uuid(uuid::Uuid::new_v4()),
             name: "Fixture".into(),
             plugin_id: float_core::PluginId {

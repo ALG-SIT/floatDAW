@@ -989,4 +989,9 @@ export const vi: Record<MessageKey, string> = {
   "layout.contextPanels": "Bảng ngữ cảnh",
   "importJob.failed": "Nhập thất bại",
   "importJob.cancelled": "Đã hủy nhập",
+  "pluginEditor.parameterPages": "Trang tham số",
+  "pluginEditor.previousPage": "Trước",
+  "pluginEditor.nextPage": "Tiếp",
+  "mixer.inserts": "Hiệu ứng chèn",
+  "mixer.emptyInsert": "Ô trống",
 };

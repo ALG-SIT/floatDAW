@@ -123,7 +123,7 @@ export function StartupShell({
       }
       return null;
     } catch (err) {
-      if (!activeRef.current) return null;
+      if (!activeRef.current || typeof window === "undefined") return null;
 
       // Treat failure as actionable error; do not blanket fallback to ready
       const errorMsg = err instanceof Error ? err.message : String(err);
@@ -144,8 +144,9 @@ export function StartupShell({
 
       timerRef.current = setTimeout(async () => {
         timerRef.current = null;
+        if (!activeRef.current || typeof window === "undefined") return;
         const result = await pollOnce();
-        if (!activeRef.current) return;
+        if (!activeRef.current || typeof window === "undefined") return;
 
         // Adaptive polling frequency based on resulting phase:
         // - 'loading': 200ms (fast updates while project loads)

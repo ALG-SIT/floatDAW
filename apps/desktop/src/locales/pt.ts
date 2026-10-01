@@ -990,4 +990,9 @@ export const pt: Record<MessageKey, string> = {
   "layout.contextPanels": "Painéis de contexto",
   "importJob.failed": "Falha na importação",
   "importJob.cancelled": "Importação cancelada",
+  "pluginEditor.parameterPages": "Páginas de parâmetros",
+  "pluginEditor.previousPage": "Anterior",
+  "pluginEditor.nextPage": "Seguinte",
+  "mixer.inserts": "Inserções",
+  "mixer.emptyInsert": "Slot vazio",
 };
