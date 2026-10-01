@@ -365,16 +365,7 @@ fn make_analyze_report(
     for offset in &mut dc_offset {
         *offset /= frames.max(1) as f64;
     }
-    let max_adjacent_step = samples
-        .windows(2)
-        .filter_map(|pair| pair[1].is_finite().then_some((pair[1] - pair[0]).abs()))
-        .fold(0.0, f32::max);
-    let discontinuities = samples
-        .windows(2)
-        .filter(|pair| {
-            pair[0].is_finite() && pair[1].is_finite() && (pair[1] - pair[0]).abs() > 0.5
-        })
-        .count();
+    let (max_adjacent_step, discontinuities) = channel_adjacent_metrics(samples, channel_count);
     let silent = |frame: &[f32]| {
         frame
             .iter()
@@ -410,6 +401,32 @@ fn make_analyze_report(
         trailing_silence_ms: trailing as f64 * 1_000.0 / f64::from(sample_rate),
         analysis: float_dsp::analyze_interleaved(samples, channels, sample_rate, kind),
     }
+}
+
+fn channel_adjacent_metrics(samples: &[f32], channels: usize) -> (f32, usize) {
+    if channels == 0 {
+        return (0.0, 0);
+    }
+    let mut max_step = 0.0_f32;
+    let mut discontinuities = 0;
+    for channel in 0..channels {
+        let values = samples.iter().skip(channel).step_by(channels);
+        let mut previous: Option<f32> = None;
+        for value in values {
+            if let Some(prior) = previous
+                && prior.is_finite()
+                && value.is_finite()
+            {
+                let delta = (*value - prior).abs();
+                max_step = max_step.max(delta);
+                if delta > 0.5 {
+                    discontinuities += 1;
+                }
+            }
+            previous = Some(*value);
+        }
+    }
+    (max_step, discontinuities)
 }
 
 fn compare_wavs(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
@@ -901,4 +918,27 @@ fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> Result<(), hound
 
 fn json_path(path: &Path) -> Result<String, serde_json::Error> {
     serde_json::to_string(&path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channel_adjacent_metrics;
+
+    #[test]
+    fn adjacent_metrics_skip_interleaved_channel_boundaries() {
+        // Each channel is constant. The interleaved sequence changes by 2
+        // between L/R, but there is no temporal change within either channel.
+        assert_eq!(
+            channel_adjacent_metrics(&[1.0, -1.0, 1.0, -1.0], 2),
+            (0.0, 0)
+        );
+    }
+
+    #[test]
+    fn adjacent_metrics_count_each_channel_over_time() {
+        assert_eq!(
+            channel_adjacent_metrics(&[0.0, 0.0, 0.75, 0.0, 0.0, 0.0], 2),
+            (0.75, 2)
+        );
+    }
 }

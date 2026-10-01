@@ -2624,6 +2624,10 @@ pub struct AnalysisSummary {
 }
 
 /// Analyzes interleaved PCM. Empty input is accepted as digital silence.
+///
+/// Loudness channel weights are defined for mono and stereo. The input API
+/// does not carry a channel layout, so multichannel input currently sums every
+/// channel with unity weight and should not be treated as BS.1770 multichannel.
 pub fn analyze_interleaved(
     samples: &[f32],
     channels: u16,
@@ -2636,14 +2640,26 @@ pub fn analyze_interleaved(
     let wants_loudness = matches!(kind, AnalysisKind::Full | AnalysisKind::Loudness);
     let wants_spectrum = matches!(kind, AnalysisKind::Full | AnalysisKind::Spectrum);
     let wants_diagnostics = matches!(kind, AnalysisKind::Full | AnalysisKind::Diagnostics);
+    let channel_samples = (wants_loudness || wants_diagnostics).then(|| {
+        (0..channel_count)
+            .map(|channel| {
+                samples
+                    .chunks_exact(channel_count)
+                    .map(|frame| f64::from(frame[channel]))
+                    .collect()
+            })
+            .collect::<Vec<Vec<f64>>>()
+    });
     AnalysisSummary {
         kind,
         sample_rate,
         channels,
         frames: frames as u64,
-        loudness: wants_loudness.then(|| loudness(&mono, sample_rate)),
+        loudness: wants_loudness
+            .then(|| loudness(channel_samples.as_deref().unwrap(), sample_rate)),
         spectrum: wants_spectrum.then(|| spectrum(&mono, sample_rate)),
-        diagnostics: wants_diagnostics.then(|| diagnostics(&mono, sample_rate)),
+        diagnostics: wants_diagnostics
+            .then(|| diagnostics(channel_samples.as_deref().unwrap(), sample_rate)),
         embedding: None,
     }
 }
@@ -2655,11 +2671,23 @@ fn downmix(samples: &[f32], channels: usize) -> Vec<f64> {
         .collect()
 }
 
-fn loudness(mono: &[f64], sample_rate: u32) -> LoudnessSummary {
-    let weighted = k_weight(mono, sample_rate);
+fn loudness(channels: &[Vec<f64>], sample_rate: u32) -> LoudnessSummary {
+    let weighted: Vec<Vec<f64>> = channels
+        .iter()
+        .map(|channel| k_weight(channel, sample_rate))
+        .collect();
+    let frame_energy: Vec<f64> = (0..channels.first().map_or(0, Vec::len))
+        .map(|frame| {
+            weighted
+                .iter()
+                .map(|channel| channel[frame].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .collect();
     let block = ((sample_rate as f64 * 0.4).round() as usize).max(1);
     let step = ((sample_rate as f64 * 0.1).round() as usize).max(1);
-    let energies = window_energies(&weighted, block, step);
+    let energies = full_window_energies(&frame_energy, block, step);
     let absolute: Vec<f64> = energies
         .iter()
         .copied()
@@ -2673,12 +2701,15 @@ fn loudness(mono: &[f64], sample_rate: u32) -> LoudnessSummary {
         .collect();
     let integrated = mean(&gated);
     let short = ((sample_rate as f64 * 3.0).round() as usize).max(1);
-    let max_short = window_energies(&weighted, short, step)
+    let max_short = full_window_energies(&frame_energy, short, step)
         .into_iter()
         .map(energy_to_lufs)
         .filter(|value| value.is_finite())
         .reduce(f64::max);
-    let true_peak = true_peak_linear(mono);
+    let true_peak = channels
+        .iter()
+        .map(|channel| true_peak_oversampled(channel))
+        .fold(0.0, f64::max);
     LoudnessSummary {
         integrated_lufs: (integrated > 0.0).then(|| energy_to_lufs(integrated)),
         max_short_term_lufs: max_short,
@@ -2741,42 +2772,28 @@ impl Biquad {
 }
 
 fn high_shelf_coefficients(sample_rate: f64, frequency: f64, gain_db: f64, q: f64) -> Coefficients {
-    let a = 10.0_f64.powf(gain_db / 40.0);
-    let omega = 2.0 * std::f64::consts::PI * frequency / sample_rate;
-    let alpha = omega.sin() / (2.0 * q);
-    let beta = 2.0 * a.sqrt() * alpha;
-    let cos = omega.cos();
-    normalize(
-        a * ((a + 1.0) + (a - 1.0) * cos + beta),
-        -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
-        a * ((a + 1.0) + (a - 1.0) * cos - beta),
-        (a + 1.0) - (a - 1.0) * cos + beta,
-        2.0 * ((a - 1.0) - (a + 1.0) * cos),
-        (a + 1.0) - (a - 1.0) * cos - beta,
-    )
+    let k = (std::f64::consts::PI * frequency / sample_rate).tan();
+    let vh = 10.0_f64.powf(gain_db / 20.0);
+    let vb = vh.powf(0.499_666_774_154_541_6);
+    let a0 = 1.0 + k / q + k * k;
+    Coefficients {
+        b0: (vh + vb * k / q + k * k) / a0,
+        b1: 2.0 * (k * k - vh) / a0,
+        b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+    }
 }
 
 fn high_pass_coefficients(sample_rate: f64, frequency: f64, q: f64) -> Coefficients {
-    let omega = 2.0 * std::f64::consts::PI * frequency / sample_rate;
-    let alpha = omega.sin() / (2.0 * q);
-    let cos = omega.cos();
-    normalize(
-        (1.0 + cos) / 2.0,
-        -(1.0 + cos),
-        (1.0 + cos) / 2.0,
-        1.0 + alpha,
-        -2.0 * cos,
-        1.0 - alpha,
-    )
-}
-
-fn normalize(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Coefficients {
+    let k = (std::f64::consts::PI * frequency / sample_rate).tan();
+    let a0 = 1.0 + k / q + k * k;
     Coefficients {
-        b0: b0 / a0,
-        b1: b1 / a0,
-        b2: b2 / a0,
-        a1: a1 / a0,
-        a2: a2 / a0,
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
     }
 }
 
@@ -2803,6 +2820,22 @@ fn window_energies(samples: &[f64], window: usize, step: usize) -> Vec<f64> {
     result
 }
 
+fn full_window_energies(samples: &[f64], window: usize, step: usize) -> Vec<f64> {
+    if window == 0 || step == 0 || samples.len() < window {
+        return Vec::new();
+    }
+    (0..=samples.len() - window)
+        .step_by(step)
+        .map(|start| {
+            samples[start..start + window]
+                .iter()
+                .map(|sample| sample * sample)
+                .sum::<f64>()
+                / window as f64
+        })
+        .collect()
+}
+
 fn energy_to_lufs(energy: f64) -> f64 {
     if energy <= 0.0 {
         f64::NEG_INFINITY
@@ -2819,16 +2852,43 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
-fn true_peak_linear(samples: &[f64]) -> f64 {
-    samples.windows(2).fold(
-        samples.first().copied().unwrap_or(0.0).abs(),
-        |peak, pair| {
-            (1..=4).fold(peak, |candidate, phase| {
-                let t = phase as f64 / 4.0;
-                candidate.max((pair[0] + (pair[1] - pair[0]) * t).abs())
-            })
-        },
-    )
+fn true_peak_oversampled(samples: &[f64]) -> f64 {
+    const TAPS: usize = 49;
+    const FACTOR: usize = 4;
+    let mut phase_weights = [[0.0; 13]; FACTOR];
+    let mut phase_lengths = [0; FACTOR];
+    for tap in 0..TAPS {
+        let distance = tap as f64 - (TAPS as f64 - 1.0) / 2.0;
+        let argument = distance * std::f64::consts::PI / FACTOR as f64;
+        let sinc = if argument.abs() < f64::EPSILON {
+            1.0
+        } else {
+            argument.sin() / argument
+        };
+        let window =
+            0.5 * (1.0 - (2.0 * std::f64::consts::PI * tap as f64 / (TAPS - 1) as f64).cos());
+        let phase = tap % FACTOR;
+        let index = phase_lengths[phase];
+        phase_weights[phase][index] = sinc * window;
+        phase_lengths[phase] += 1;
+    }
+    let mut peak = samples
+        .iter()
+        .map(|sample| sample.abs())
+        .fold(0.0, f64::max);
+    for frame in 0..samples.len().saturating_add(12) {
+        for phase in 0..FACTOR {
+            let mut value = 0.0;
+            for tap in 0..phase_lengths[phase] {
+                let source = frame as isize - tap as isize;
+                if source >= 0 && (source as usize) < samples.len() {
+                    value += samples[source as usize] * phase_weights[phase][tap];
+                }
+            }
+            peak = peak.max(value.abs());
+        }
+    }
+    peak
 }
 
 fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
@@ -2914,16 +2974,25 @@ fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
     }
 }
 
-fn diagnostics(samples: &[f64], sample_rate: u32) -> DiagnosticSummary {
+fn diagnostics(channels: &[Vec<f64>], sample_rate: u32) -> DiagnosticSummary {
     let silence_threshold = 10.0_f64.powf(-60.0 / 20.0);
     let minimum_silence = (sample_rate / 10) as usize;
+    let frames = channels.first().map_or(0, Vec::len);
+    let frame_values: Vec<f64> = (0..frames)
+        .map(|frame| {
+            channels
+                .iter()
+                .map(|channel| channel[frame].abs())
+                .fold(0.0, f64::max)
+        })
+        .collect();
     DiagnosticSummary {
         silence: runs(
-            samples,
+            &frame_values,
             |sample| sample.abs() <= silence_threshold,
             minimum_silence,
         ),
-        clipping: runs(samples, |sample| sample.abs() >= 0.999_969, 3),
+        clipping: runs(&frame_values, |sample| sample >= 0.999_969, 3),
     }
 }
 
@@ -3430,6 +3499,133 @@ mod tests {
         // A -23 dBFS-peak sine has -26.01 dBFS RMS; BS.1770 K-weighting and
         // the -0.691 calibration constant place this vector near -26.3 LUFS.
         assert!((-26.5..=-26.0).contains(&lufs), "{lufs}");
+    }
+
+    #[test]
+    fn bs1770_filter_coefficients_match_48khz_reference() {
+        let shelf = high_shelf_coefficients(
+            48_000.0,
+            1_681.974_450_955_533,
+            3.999_843_853_973_347,
+            0.707_175_236_955_419_6,
+        );
+        assert!((shelf.b0 - 1.535_124_859_586_97).abs() < 1e-12);
+        assert!((shelf.b1 - -2.691_696_189_406_38).abs() < 1e-12);
+        assert!((shelf.b2 - 1.198_392_810_852_85).abs() < 1e-12);
+        assert!((shelf.a1 - -1.690_659_293_182_41).abs() < 1e-12);
+        assert!((shelf.a2 - 0.732_480_774_215_85).abs() < 1e-12);
+        let rlb = high_pass_coefficients(48_000.0, 38.135_470_876_024_44, 0.500_327_037_323_877_3);
+        assert_eq!(rlb.b0, 1.0);
+        assert_eq!(rlb.b1, -2.0);
+        assert_eq!(rlb.b2, 1.0);
+        assert!((rlb.a1 - -1.990_047_454_833_98).abs() < 1e-12);
+        assert!((rlb.a2 - 0.990_072_250_366_21).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stereo_loudness_and_true_peak_preserve_antiphase_channels() {
+        let sample_rate = 48_000_u32;
+        let mono: Vec<f32> = (0..sample_rate * 5)
+            .map(|index| {
+                (0.1_f64
+                    * (2.0 * std::f64::consts::PI * 1_000.0 * f64::from(index)
+                        / f64::from(sample_rate))
+                    .sin()) as f32
+            })
+            .collect();
+        let stereo: Vec<f32> = mono.iter().flat_map(|sample| [*sample, -*sample]).collect();
+        let mono_result = analyze_interleaved(&mono, 1, sample_rate, AnalysisKind::Loudness)
+            .loudness
+            .unwrap();
+        let stereo_result = analyze_interleaved(&stereo, 2, sample_rate, AnalysisKind::Loudness)
+            .loudness
+            .unwrap();
+        assert!(
+            (stereo_result.integrated_lufs.unwrap()
+                - mono_result.integrated_lufs.unwrap()
+                - 3.0103)
+                .abs()
+                < 0.05
+        );
+        assert!(
+            stereo_result.true_peak_dbtp > -23.0,
+            "{}",
+            stereo_result.true_peak_dbtp
+        );
+        assert!((stereo_result.true_peak_dbtp - mono_result.true_peak_dbtp).abs() < 0.01);
+    }
+
+    #[test]
+    fn stereo_diagnostics_do_not_call_antiphase_audio_silence() {
+        let mono = vec![0.1_f32; 10_000];
+        let stereo: Vec<f32> = mono.iter().flat_map(|sample| [*sample, -*sample]).collect();
+        let diagnostics = analyze_interleaved(&stereo, 2, 48_000, AnalysisKind::Diagnostics)
+            .diagnostics
+            .unwrap();
+        assert!(diagnostics.silence.is_empty());
+    }
+
+    #[test]
+    fn loudness_ignores_incomplete_gating_and_short_term_windows() {
+        let sample_rate = 48_000_u32;
+        let samples: Vec<f32> = (0..sample_rate * 2)
+            .map(|index| {
+                (0.25_f64
+                    * (2.0 * std::f64::consts::PI * 1_000.0 * f64::from(index)
+                        / f64::from(sample_rate))
+                    .sin()) as f32
+            })
+            .collect();
+        let below_gate = analyze_interleaved(
+            &samples[..sample_rate as usize * 39 / 100],
+            1,
+            sample_rate,
+            AnalysisKind::Loudness,
+        )
+        .loudness
+        .unwrap();
+        let short = analyze_interleaved(
+            &samples[..sample_rate as usize / 2],
+            1,
+            sample_rate,
+            AnalysisKind::Loudness,
+        )
+        .loudness
+        .unwrap();
+        let medium = analyze_interleaved(&samples, 1, sample_rate, AnalysisKind::Loudness)
+            .loudness
+            .unwrap();
+        assert!(below_gate.integrated_lufs.is_none());
+        assert!(short.integrated_lufs.is_some());
+        assert!(short.max_short_term_lufs.is_none());
+        assert!(medium.integrated_lufs.is_some());
+        assert!(medium.max_short_term_lufs.is_none());
+    }
+
+    #[test]
+    fn true_peak_oversampling_detects_quarter_rate_intersample_peak() {
+        let samples: Vec<f64> = (0..48_000)
+            .map(|index| {
+                (std::f64::consts::PI * index as f64 / 2.0 + std::f64::consts::FRAC_PI_4).sin()
+            })
+            .collect();
+        let sample_peak = samples
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0, f64::max);
+        let true_peak = true_peak_oversampled(&samples);
+        let true_peak_db = linear_to_db(true_peak);
+        assert!(
+            (sample_peak - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9,
+            "sample peak {sample_peak}"
+        );
+        assert!(
+            true_peak > sample_peak,
+            "true peak {true_peak}, sample peak {sample_peak}"
+        );
+        // FFmpeg ebur128=peak=true reports +0.6 dBFS for this 16-bit fixture.
+        // Allow the sub-0.7 dB under-read bound of a 4x oversampled estimate.
+        assert!((0.6 - true_peak_db).abs() < 0.7, "{true_peak_db} dBTP");
     }
 
     #[test]
