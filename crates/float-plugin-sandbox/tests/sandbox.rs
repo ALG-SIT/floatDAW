@@ -1162,6 +1162,9 @@ fn note_off_published_while_the_child_is_behind_still_releases_the_voice() {
     publish_quickly(&chain);
     publish_quickly(&chain);
     publish_quickly(&chain);
+    // Four new blocks yield three skipped blocks: the latest block is
+    // processed normally and is not included in recovered_blocks.
+    publish_quickly(&chain);
     // Publish nothing more until the stall is over, keeping the skipped
     // blocks inside the recoverable ring window.
     std::thread::sleep(Duration::from_millis(200));
