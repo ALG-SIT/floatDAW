@@ -16,13 +16,13 @@ async function open(page: import('@playwright/test').Page) {
   await expect(page.locator('.track-header-title')).toContainText('Keys');
 }
 
-test('settings tabs, provider forms and export share readable light surfaces at desktop and narrow widths', async ({ page }) => {
-  await open(page);
-  await page.locator('.settings-button').click();
-  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
-  await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
-  for (const tab of ['General', 'Audio', 'AI Assistant']) {
+for (const tab of ['General', 'Audio', 'AI Assistant']) {
+  test(`settings ${tab} tab and provider form use readable light surfaces`, async ({ page }) => {
+    await open(page);
+    await page.locator('.settings-button').click();
+    const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+    await expect(dialog).toHaveCSS('color', 'rgb(41, 44, 48)');
+    await expect(dialog.locator('h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
     await dialog.getByRole('tab', { name: tab, exact: true }).click();
     await expect(dialog.getByRole('tab', { name: tab, exact: true })).toHaveCSS('color', 'rgb(255, 255, 255)');
     const inputs = dialog.locator('select');
@@ -35,7 +35,16 @@ test('settings tabs, provider forms and export share readable light surfaces at 
       await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
     }
     await page.screenshot({ path: `../../artifacts/theme-controls/settings-${tab.replace(' ', '-')}.png` });
-  }
+  });
+}
+
+test('settings provider form stays within a narrow viewport after resizing', async ({ page }) => {
+  await open(page);
+  await page.locator('.settings-button').click();
+  const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await page.locator('#settings-ai-provider').selectOption('ollama');
+  await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
   await page.setViewportSize({ width: 760, height: 740 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toBeInViewport();
@@ -44,6 +53,13 @@ test('settings tabs, provider forms and export share readable light surfaces at 
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(760);
   await page.screenshot({ path: '../../artifacts/theme-controls/settings-compact.png' });
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+});
+
+test('export uses readable light surfaces at a narrow width', async ({ page }) => {
+  await open(page);
+  await page.setViewportSize({ width: 760, height: 740 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.getByRole('button', { name: 'Export WAV', exact: true }).click();
   await expect(page.locator('.export-dialog-content h3')).toHaveCSS('color', 'rgb(41, 44, 48)');
   await page.screenshot({ path: '../../artifacts/theme-controls/export.png' });
