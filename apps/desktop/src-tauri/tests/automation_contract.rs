@@ -2,6 +2,244 @@
 
 use std::collections::BTreeSet;
 
+fn headless_rpc(
+    test: impl FnOnce(&float_desktop::DesktopFacade, &float_desktop::automation::AutomationContext),
+) {
+    use float_desktop::automation::{AutomationConfig, AutomationServer};
+    use float_desktop::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("rpc.floatproj");
+    let booted = boot_runtime(
+        &BootOptions {
+            project_dir: project.clone(),
+            force_new: true,
+            app_version: "test".into(),
+            config_dir: directory.path().join("config"),
+            audio: float_desktop::AudioMode::Null,
+        },
+        &NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let runtime = std::sync::Arc::new(booted.runtime);
+    let server = AutomationServer::start(
+        runtime.clone(),
+        Default::default(),
+        AutomationConfig {
+            dir: project.join(".floatdaw"),
+            http_port: Some(0),
+            project_dir: project,
+            config_dir: directory.path().join("config"),
+            mirror_sink: None,
+            app_handle: None,
+        },
+    )
+    .unwrap();
+    test(&booted.facade, &server.context());
+    drop(server);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_reports_clean_and_discarded_state_without_paths_or_final_save() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    for dirty in [false, true] {
+        headless_rpc(|facade, ctx| {
+            if dirty {
+                facade
+                    .apply_batch(float_core::Batch::new(
+                        "Edit",
+                        vec![float_core::Command::AddTrack(float_core::AddTrack {
+                            id: float_core::TrackId::from_uuid(uuid::Uuid::new_v4()),
+                            kind: float_core::TrackKind::Midi,
+                            name: "Unsaved".into(),
+                        })],
+                    ))
+                    .unwrap();
+                facade.autosave(1).unwrap();
+            }
+            let manifest = std::fs::read(facade.project_dir().join("project.json")).unwrap();
+            let described = dispatch(ctx, "describe", &json!({})).unwrap();
+            assert!(
+                described["result_fields"]["shutdown"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("unsaved_changes_discarded"))
+            );
+            let before = float_persist::list_autosaves(facade.project_dir());
+            let response = dispatch(ctx, "shutdown", &json!({})).unwrap();
+            assert_eq!(
+                response,
+                json!({ "shutting_down": true,
+                "unsaved_changes_discarded": dirty, "recovery_location_kind": "project_autosave",
+                "autosave_available": dirty })
+            );
+            assert!(ctx.shutdown_requested());
+            assert_eq!(
+                std::fs::read(facade.project_dir().join("project.json")).unwrap(),
+                manifest
+            );
+            assert_eq!(float_persist::list_autosaves(facade.project_dir()), before);
+        });
+    }
+}
+
+#[test]
+fn sdk_instrument_rpc_rejects_second_instrument_but_allows_effect_and_product_name() {
+    use float_desktop::automation::dispatch;
+    use float_plugin::PluginBackend;
+    use serde_json::json;
+    let Some(bundle) = std::env::var_os("FLOAT_VST3_SYNTH_BUNDLE").map(std::path::PathBuf::from)
+    else {
+        assert!(
+            std::env::var_os("FLOAT_REQUIRE_VST3_SDK").is_none(),
+            "SDK synth bundle required"
+        );
+        return;
+    };
+    let descriptors = float_plugin::Vst3Backend.scan(&[bundle]);
+    let synth = descriptors
+        .iter()
+        .find(|entry| entry.capability == float_plugin::PluginCapability::Instrument)
+        .expect("SDK synth scanned");
+    let effect_bundle = std::env::var_os("FLOAT_VST3_AGAIN_BUNDLE").unwrap();
+    let effects = float_plugin::Vst3Backend.scan(&[effect_bundle.into()]);
+    let effect = effects.first().unwrap();
+    let native = format!("vst3:{}", synth.plugin_id.id);
+    let fx = format!("vst3:{}", effect.plugin_id.id);
+    headless_rpc(|facade, ctx| {
+        let track = uuid::Uuid::new_v4();
+        let instance = uuid::Uuid::new_v4();
+        dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Setup","commands":[
+            {"kind":"add_track","payload":{"id":track,"kind":"midi","name":"SDK"}},
+            {"kind":"insert_effect","payload":{"track":track,"instance":instance,"plugin_id":"builtin:float.synth","at":0}}
+        ]}})).unwrap();
+        let before = facade.query_state().unwrap();
+        let rejected = dispatch(
+            ctx,
+            "apply_batch",
+            &json!({"batch":{"label":"Reject","commands":[
+                {"kind":"add_track","payload":{"id":uuid::Uuid::new_v4(),"kind":"audio","name":"Must roll back"}},
+                {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":native,"at":1}}
+            ]}}),
+        );
+        assert!(rejected.unwrap_err().message.contains("instrument"));
+        let after = facade.query_state().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.tracks.len(), before.tracks.len());
+        let unresolved = dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Missing role","commands":[
+            {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":"vst3:float.not-installed-role-probe","at":1}}
+        ]}})).unwrap_err();
+        assert!(unresolved.message.contains("role is unresolved"));
+        assert_eq!(facade.query_state().unwrap().revision, before.revision);
+        dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Effect","commands":[
+            {"kind":"insert_effect","payload":{"track":track,"instance":uuid::Uuid::new_v4(),"plugin_id":fx,"at":1}}
+        ]}})).unwrap();
+        let second_track = uuid::Uuid::new_v4();
+        let native_instance = uuid::Uuid::new_v4();
+        dispatch(ctx, "apply_batch", &json!({"batch":{"label":"Native alone","commands":[
+            {"kind":"add_track","payload":{"id":second_track,"kind":"midi","name":"Native"}},
+            {"kind":"insert_effect","payload":{"track":second_track,"instance":native_instance,"plugin_id":native,"at":0}}
+        ]}})).unwrap();
+        let editor = dispatch(
+            ctx,
+            "get_plugin_editor_state",
+            &json!({"instance_id":native_instance}),
+        )
+        .unwrap();
+        assert_eq!(editor["name"], synth.name);
+        assert!(!editor["name"].as_str().unwrap().contains(['/', '\\']));
+        dispatch(ctx, "undo", &json!({"approve":true})).unwrap();
+        dispatch(ctx, "redo", &json!({"approve":true})).unwrap();
+        let rejected = dispatch(
+            ctx,
+            "apply_batch",
+            &json!({"batch":{"label":"Reverse order","commands":[
+                {"kind":"insert_effect","payload":{"track":second_track,"instance":uuid::Uuid::new_v4(),"plugin_id":"builtin:float.drums","at":1}}
+            ]}}),
+        );
+        assert!(rejected.is_err());
+    });
+
+    // An old manifest with an unresolved external instrument remains loadable.
+    let directory = tempfile::tempdir().unwrap();
+    let project_dir = directory.path().join("legacy.floatproj");
+    let meta = float_core::ProjectMeta::new(
+        1,
+        float_core::ProjectId::from_uuid(uuid::Uuid::new_v4()),
+        48_000,
+        float_core::TempoMap::constant(48_000, 120.0).unwrap(),
+        float_core::TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let project =
+        float_core::Project::new(meta, Vec::new(), Default::default(), Vec::new()).unwrap();
+    let mut bus = float_core::CommandBus::new(project);
+    // Reproduce the old host's effect classification in the legacy fixture.
+    bus.register_effects([float_core::PluginId {
+        backend: float_core::PluginBackendKind::Vst3,
+        id: synth.plugin_id.id.clone(),
+    }]);
+    let track = float_core::TrackId::from_uuid(uuid::Uuid::new_v4());
+    bus.apply_batch(
+        float_core::Batch::new(
+            "Legacy",
+            vec![
+                float_core::Command::AddTrack(float_core::AddTrack {
+                    id: track,
+                    kind: float_core::TrackKind::Midi,
+                    name: "Legacy".into(),
+                }),
+                float_core::Command::ReplacePluginChain(float_core::ReplacePluginChain {
+                    track,
+                    plugin_ids: vec!["builtin:float.synth".into(), native.clone()],
+                }),
+            ],
+        ),
+        float_core::ApplyContext::execute(
+            float_core::Actor::User,
+            float_core::Timestamp::new(1),
+            float_core::CommandPolicy::for_level(
+                float_core::PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                64,
+            ),
+        )
+        .with_confirmation(true),
+    )
+    .unwrap();
+    float_persist::save_project(&project_dir, bus.project(), bus.revision(), "test").unwrap();
+    let booted = float_desktop::boot::boot_runtime(
+        &float_desktop::boot::BootOptions {
+            project_dir,
+            force_new: false,
+            app_version: "test".into(),
+            config_dir: directory.path().join("config"),
+            audio: float_desktop::AudioMode::Null,
+        },
+        &float_desktop::boot::NonInteractivePrompter::default(),
+    )
+    .unwrap();
+    let state = booted.facade.query_state().unwrap();
+    assert!(state.load_notice.unwrap().contains("multiple instruments"));
+    booted
+        .facade
+        .apply_confirmed_destructive(
+            float_core::Batch::new(
+                "Repair",
+                vec![float_core::Command::ReplacePluginChain(
+                    float_core::ReplacePluginChain {
+                        track,
+                        plugin_ids: vec![native],
+                    },
+                )],
+            ),
+            true,
+        )
+        .unwrap();
+    assert!(booted.facade.query_state().unwrap().load_notice.is_none());
+    booted.runtime.shutdown().unwrap();
+}
+
 #[test]
 fn every_tauri_command_is_registered_for_automation() {
     let source = include_str!("../src/lib.rs");

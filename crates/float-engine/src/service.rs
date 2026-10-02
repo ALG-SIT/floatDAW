@@ -359,6 +359,7 @@ pub enum EngineServiceError {
 /// v3 §6.2 immutable state returned to read-only Tool API queries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineSnapshot {
+    instrument_conflicts: Vec<TrackId>,
     graph_generation: u64,
     project: Project,
     revision: ProjectRevision,
@@ -537,6 +538,10 @@ impl PluginBusLayoutSnapshot {
 }
 
 impl EngineSnapshot {
+    /// Legacy instrument conflicts retained for load warnings and repair.
+    pub fn instrument_conflicts(&self) -> &[TrackId] {
+        &self.instrument_conflicts
+    }
     /// Generation of the live graph paired with this snapshot.
     pub const fn graph_generation(&self) -> u64 {
         self.graph_generation
@@ -844,14 +849,70 @@ fn open_history_writer(project_dir: &Path) -> Option<float_persist::HistoryLogWr
 }
 
 impl EngineService {
+    fn register_catalog_instruments(bus: &mut CommandBus, batch: Option<&Batch>) {
+        let mut plugins = bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .map(|effect| effect.plugin_id().clone())
+            .collect::<Vec<_>>();
+        if let Some(batch) = batch {
+            for command in &batch.commands {
+                let ids: &[String] = match command {
+                    Command::InsertEffect(insert) => std::slice::from_ref(&insert.plugin_id),
+                    Command::ReplacePluginChain(replace) => &replace.plugin_ids,
+                    _ => continue,
+                };
+                for id in ids {
+                    if let Some(id) = id.strip_prefix("vst3:") {
+                        plugins.push(float_core::PluginId {
+                            backend: PluginBackendKind::Vst3,
+                            id: id.into(),
+                        });
+                    }
+                }
+            }
+        }
+        for id in plugins {
+            if id.backend == PluginBackendKind::Vst3
+                && let Some(descriptor) = float_plugin::cached_vst3_descriptor(&id.id)
+            {
+                if descriptor.capability == float_plugin::PluginCapability::Instrument {
+                    bus.register_instruments([id]);
+                } else {
+                    bus.register_effects([id]);
+                }
+            }
+        }
+    }
+
+    fn register_graph_instruments(bus: &mut CommandBus, project: &Project, graph: &CompiledGraph) {
+        let roles = graph.resolved_plugin_roles();
+        for effect in project.tracks().iter().flat_map(|track| track.chain()) {
+            if let Some((_, instrument)) =
+                roles.iter().find(|(instance, _)| *instance == effect.id())
+            {
+                if *instrument {
+                    bus.register_instruments([effect.plugin_id().clone()]);
+                } else {
+                    bus.register_effects([effect.plugin_id().clone()]);
+                }
+            }
+        }
+    }
+
     /// Compiles an initial snapshot and constructs its Service/RT runtime.
     pub fn new(
-        bus: CommandBus,
+        mut bus: CommandBus,
         media: PlaybackMedia,
         event_capacity: usize,
     ) -> Result<Self, EngineServiceError> {
         let compiler = GraphCompiler::new();
+        Self::register_catalog_instruments(&mut bus, None);
         let initial = compiler.compile(bus.project(), &media, 0)?;
+        let project = bus.project().clone();
+        Self::register_graph_instruments(&mut bus, &project, &initial);
         let peaks = media
             .iter()
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
@@ -890,7 +951,7 @@ impl EngineService {
 
     /// Constructs a project runtime without loading app-disabled plugin identifiers.
     pub fn new_with_plugin_exclusions(
-        bus: CommandBus,
+        mut bus: CommandBus,
         media: PlaybackMedia,
         event_capacity: usize,
         project_dir: impl Into<PathBuf>,
@@ -899,7 +960,10 @@ impl EngineService {
         let project_dir = project_dir.into();
         let compiler = GraphCompiler::with_project_dir(project_dir.clone())
             .with_disabled_plugins(disabled_plugins);
+        Self::register_catalog_instruments(&mut bus, None);
         let initial = compiler.compile(bus.project(), &media, 0)?;
+        let project = bus.project().clone();
+        Self::register_graph_instruments(&mut bus, &project, &initial);
         let peaks = media
             .iter()
             .map(|(media_id, buffer)| (*media_id, float_media::PeakPyramid::build(buffer)))
@@ -1029,6 +1093,7 @@ impl EngineService {
     /// Shares the immutable project and retained history for Tool API reads.
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
+            instrument_conflicts: self.bus.instrument_conflicts(),
             graph_generation: self.runtime.graph_generation(),
             project: self.bus.project().clone(),
             revision: self.bus.revision(),
@@ -1328,6 +1393,14 @@ impl EngineService {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        if batch.commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::InsertEffect(_) | Command::ReplacePluginChain(_)
+            )
+        }) {
+            Self::register_catalog_instruments(&mut self.bus, Some(&batch));
+        }
         let proposal_context = ApplyContext::propose(
             context.actor().clone(),
             context.timestamp(),
@@ -1424,6 +1497,10 @@ impl EngineService {
                 )?,
             )
         };
+        if let Some(graph) = &graph {
+            Self::register_graph_instruments(&mut self.bus, draft.project(), graph);
+            self.bus.validate_draft_instruments(&draft)?;
+        }
         let result = self.bus.commit_draft(draft, context)?;
         self.plugin_editor_epochs
             .advance_commands(&gesture_epoch_commands);
@@ -1563,6 +1640,8 @@ impl EngineService {
             self.next_generation,
             &pool,
         )?;
+        let project = self.bus.project().clone();
+        Self::register_graph_instruments(&mut self.bus, &project, &graph);
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
         Ok(())
@@ -1582,6 +1661,7 @@ impl EngineService {
         if context.mode() != ApplyMode::Propose {
             return Err(EngineServiceError::ExecuteContextRequired);
         }
+        Self::register_catalog_instruments(&mut self.bus, Some(&batch));
         let ApplyBatchResult::Proposed(draft) = self.bus.apply_batch(batch, context)? else {
             unreachable!("propose context must return a draft");
         };
@@ -1589,8 +1669,14 @@ impl EngineService {
             .runtime
             .builtin_processor_pool(self.bus.project())
             .without_builtins();
-        self.compiler
-            .compile_reusing(draft.project(), &self.media, self.next_generation, &pool)?;
+        let graph = self.compiler.compile_reusing(
+            draft.project(),
+            &self.media,
+            self.next_generation,
+            &pool,
+        )?;
+        Self::register_graph_instruments(&mut self.bus, draft.project(), &graph);
+        self.bus.validate_draft_instruments(&draft)?;
         Ok(draft)
     }
 
@@ -1636,6 +1722,8 @@ impl EngineService {
             self.next_generation,
             &pool,
         )?;
+        let project = self.bus.project().clone();
+        Self::register_graph_instruments(&mut self.bus, &project, &graph);
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
         *offline_cache = None;
@@ -2827,6 +2915,68 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 #[cfg(test)]
 mod offline_graph_cache_tests {
     use super::*;
+
+    #[test]
+    fn sdk_instrument_role_rejects_propose_only_before_returning_a_draft() {
+        let Some(bundle) = std::env::var_os("FLOAT_VST3_SYNTH_BUNDLE") else {
+            assert!(std::env::var_os("FLOAT_REQUIRE_VST3_SDK").is_none());
+            return;
+        };
+        let track = TrackId::from_uuid(uuid::Uuid::new_v4());
+        let mut service =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        service
+            .apply_batch(
+                Batch::new(
+                    "Setup",
+                    vec![
+                        Command::AddTrack(float_core::AddTrack {
+                            id: track,
+                            kind: float_core::TrackKind::Midi,
+                            name: "Synth".into(),
+                        }),
+                        Command::InsertEffect(float_core::InsertEffect {
+                            track,
+                            instance: InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                            plugin_id: "builtin:float.synth".into(),
+                            at: 0,
+                        }),
+                    ],
+                ),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 64),
+                ),
+            )
+            .unwrap();
+        let before = service.project().clone();
+        let revision = service.revision();
+        let error = service
+            .propose_batch(
+                Batch::new(
+                    "Native proposal",
+                    vec![Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                        plugin_id: format!("vst3:{}", bundle.to_string_lossy()),
+                        at: 1,
+                    })],
+                ),
+                ApplyContext::propose(
+                    Actor::AI {
+                        session_id: "model".into(),
+                    },
+                    Timestamp::new(2),
+                    CommandPolicy::for_level(PermissionLevel::ProposeOnly, 64),
+                ),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, EngineServiceError::Command(CommandError::MultipleInstruments(t)) if t == track)
+        );
+        assert_eq!(service.project(), &before);
+        assert_eq!(service.revision(), revision);
+    }
 
     fn empty_project() -> Project {
         let sample_rate = 48_000;

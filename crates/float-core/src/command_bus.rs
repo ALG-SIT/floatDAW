@@ -410,6 +410,8 @@ impl HistoryMoveResult {
 /// v3 §4 / §3.4: sole mutable owner of project revision and edit history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommandBus {
+    resolved_instruments: Vec<crate::PluginId>,
+    resolved_effects: Vec<crate::PluginId>,
     project: Project,
     revision: ProjectRevision,
     history: Arc<Vec<HistoryEntry>>,
@@ -421,6 +423,8 @@ impl CommandBus {
     /// Creates a bus at revision zero with empty history.
     pub fn new(project: Project) -> Self {
         Self {
+            resolved_instruments: Vec::new(),
+            resolved_effects: Vec::new(),
             project,
             revision: ProjectRevision::ZERO,
             history: Arc::new(Vec::new()),
@@ -432,6 +436,8 @@ impl CommandBus {
     /// Creates a bus from an externally loaded revision without replaying history.
     pub fn with_revision(project: Project, revision: ProjectRevision) -> Self {
         Self {
+            resolved_instruments: Vec::new(),
+            resolved_effects: Vec::new(),
             project,
             revision,
             history: Arc::new(Vec::new()),
@@ -443,6 +449,81 @@ impl CommandBus {
     /// Returns the current immutable project snapshot.
     pub const fn project(&self) -> &Project {
         &self.project
+    }
+
+    /// Records host-resolved instrument roles, never caller/model claims.
+    ///
+    /// This runtime metadata is retained across Undo/Redo and does not modify the
+    /// project or its schema. Core performs no discovery or I/O.
+    pub fn register_instruments(&mut self, plugins: impl IntoIterator<Item = crate::PluginId>) {
+        for plugin in plugins {
+            if !self.resolved_instruments.contains(&plugin) {
+                self.resolved_instruments.push(plugin);
+            }
+        }
+    }
+
+    /// Records host-confirmed effects (including MIDI effects) for unresolved-role checks.
+    pub fn register_effects(&mut self, plugins: impl IntoIterator<Item = crate::PluginId>) {
+        for plugin in plugins {
+            if !self.resolved_effects.contains(&plugin) {
+                self.resolved_effects.push(plugin);
+            }
+        }
+    }
+
+    /// Revalidates a proposal after the host resolves previously unknown roles.
+    pub fn validate_draft_instruments(&self, draft: &Draft) -> Result<(), CommandError> {
+        dry_run_apply(&draft.batch, &self.project, &self.resolved_instruments)?;
+        self.validate_resolved_chains(&draft.batch, draft.project())
+    }
+
+    fn validate_resolved_chains(
+        &self,
+        batch: &Batch,
+        project: &Project,
+    ) -> Result<(), CommandError> {
+        for command in &batch.commands {
+            let track = match command {
+                Command::InsertEffect(insert) => insert.track,
+                Command::ReplacePluginChain(replace) => replace.track,
+                _ => continue,
+            };
+            let Some(track_state) = project.track(track) else {
+                continue;
+            };
+            if track_state.chain().iter().any(|effect| {
+                effect.plugin_id().is_instrument()
+                    || self.resolved_instruments.contains(effect.plugin_id())
+            }) && track_state.chain().iter().any(|effect| {
+                effect.plugin_id().backend != crate::PluginBackendKind::BuiltIn
+                    && !self.resolved_instruments.contains(effect.plugin_id())
+                    && !self.resolved_effects.contains(effect.plugin_id())
+            }) {
+                return Err(CommandError::PluginRoleUnresolved(track));
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists legacy tracks with multiple known instruments without rejecting load.
+    pub fn instrument_conflicts(&self) -> Vec<crate::TrackId> {
+        self.project
+            .tracks()
+            .iter()
+            .filter(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .filter(|effect| {
+                        effect.plugin_id().is_instrument()
+                            || self.resolved_instruments.contains(effect.plugin_id())
+                    })
+                    .count()
+                    > 1
+            })
+            .map(|track| track.id())
+            .collect()
     }
 
     /// Resamples the internal project state to a new sample rate.
@@ -531,7 +612,7 @@ impl CommandBus {
         }
 
         validate_all(&batch, false)?;
-        let draft_project = dry_run_apply(&batch, &self.project)?;
+        let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;
         let structured_diff = build_structured_diff(&batch, &self.project, &draft_project)?;
         check_permission(
             &batch.commands,
@@ -663,7 +744,7 @@ impl CommandBus {
         validate_all(&batch, proposing)?;
 
         // 2. Apply only to a structurally shared draft snapshot.
-        let draft_project = dry_run_apply(&batch, &self.project)?;
+        let draft_project = dry_run_apply(&batch, &self.project, &self.resolved_instruments)?;
 
         // 3. Replay descriptions against drafts to build ordered structured facts.
         let structured_diff = build_structured_diff(&batch, &self.project, &draft_project)?;
@@ -686,6 +767,7 @@ impl CommandBus {
                 project: draft_project,
             }));
         }
+        self.validate_resolved_chains(&batch, &draft_project)?;
         self.commit_atomically(batch, draft_project, structured_diff, context)
             .map(ApplyBatchResult::Committed)
     }
@@ -999,10 +1081,45 @@ fn validate_all(batch: &Batch, proposing: bool) -> Result<(), CommandError> {
     Ok(())
 }
 
-fn dry_run_apply(batch: &Batch, project: &Project) -> Result<Project, CommandError> {
+fn dry_run_apply(
+    batch: &Batch,
+    project: &Project,
+    instruments: &[crate::PluginId],
+) -> Result<Project, CommandError> {
     let mut draft = project.clone();
     for command in &batch.commands {
         apply_command(command, &mut draft)?;
+        let track = match command {
+            Command::InsertEffect(insert) => {
+                let effect = draft
+                    .track(insert.track)
+                    .unwrap()
+                    .chain()
+                    .iter()
+                    .find(|effect| effect.id() == insert.instance)
+                    .unwrap();
+                if !effect.plugin_id().is_instrument() && !instruments.contains(effect.plugin_id())
+                {
+                    continue;
+                }
+                insert.track
+            }
+            Command::ReplacePluginChain(replace) => replace.track,
+            _ => continue,
+        };
+        if draft
+            .track(track)
+            .unwrap()
+            .chain()
+            .iter()
+            .filter(|effect| {
+                effect.plugin_id().is_instrument() || instruments.contains(effect.plugin_id())
+            })
+            .count()
+            > 1
+        {
+            return Err(CommandError::MultipleInstruments(track));
+        }
     }
     Ok(draft)
 }

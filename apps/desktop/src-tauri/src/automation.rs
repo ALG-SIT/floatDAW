@@ -432,12 +432,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "describe" => ok(json!({
             "methods": METHODS,
             "params": method_params(),
+            "result_fields": {"shutdown": ["shutting_down", "unsaved_changes_discarded", "recovery_location_kind", "autosave_available"]},
             "project_dir": facade.project_dir(),
             "app_version": crate::headless::APP_VERSION,
         })),
         "shutdown" => {
+            let unsaved_changes_discarded = facade.has_unsaved_changes()?;
+            let autosave_available =
+                float_persist::latest_valid_autosave(facade.project_dir()).is_some();
             ctx.shutdown.store(true, Ordering::Relaxed);
-            ok(json!({ "shutting_down": true }))
+            ok(json!({
+                "shutting_down": true,
+                "unsaved_changes_discarded": unsaved_changes_discarded,
+                "recovery_location_kind": "project_autosave",
+                "autosave_available": autosave_available,
+            }))
         }
         "wait_until_ready" => ok(Value::Null),
         "get_startup_state" => ok(crate::StartupState {

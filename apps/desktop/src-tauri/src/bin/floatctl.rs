@@ -40,7 +40,7 @@ USAGE
       capture PATH --seconds N      capture_start, wait, capture_stop → report
       events [--count N] [--seconds S]   subscribe and print events as JSON lines
       script FILE                   JSON-lines {\"method\",\"params\"} executed in order
-      shutdown                      ask the runtime to exit
+      shutdown                      exit; report discarded edits and autosave availability
 
 TARGET (one of)
   --project P            read P/.floatdaw/automation.json

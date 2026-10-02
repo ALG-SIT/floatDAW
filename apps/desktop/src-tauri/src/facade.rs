@@ -179,6 +179,20 @@ pub struct PluginBusLayoutView {
 
 pub(crate) fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
     let identifier = plugin_id.id.as_str();
+    if plugin_id.backend == float_core::PluginBackendKind::Vst3
+        && let Some(descriptor) = float_plugin::cached_vst3_descriptor(identifier)
+        && !descriptor.name.trim().is_empty()
+        && !descriptor.name.contains(['/', '\\'])
+    {
+        return descriptor.name;
+    }
+    if plugin_id.backend == float_core::PluginBackendKind::Vst3
+        && let Some(target) = float_plugin::resolve_vst3_target(identifier)
+        && let Some(stem) = target.bundle.file_stem().and_then(|stem| stem.to_str())
+        && !stem.is_empty()
+    {
+        return stem.to_owned();
+    }
     if plugin_id.backend == float_core::PluginBackendKind::BuiltIn {
         return identifier
             .strip_prefix("builtin:")
@@ -244,6 +258,23 @@ fn plugin_bus_layout_views(
 mod plugin_bus_layout_tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn native_name_fallbacks_keep_windows_and_unix_paths_out_of_titles() {
+        for (id, expected) in [
+            (r"C:\private\plug-ins\Massive X.vst3", "Massive X"),
+            ("/private/plug-ins/Product.vst3", "Product"),
+            ("FEDCBA9876543210FEDCBA9876543210", "VST3 plug-in"),
+        ] {
+            assert_eq!(
+                friendly_plugin_name(&float_core::PluginId {
+                    backend: float_core::PluginBackendKind::Vst3,
+                    id: id.into(),
+                }),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn joins_nonempty_live_descriptor_without_exposing_provider_path() {
@@ -1005,7 +1036,19 @@ impl DesktopFacade {
             .view(overview.revision);
         Ok(DesktopStateView {
             project_path: self.project_dir.clone(),
-            load_notice: self.load_notice.clone(),
+            load_notice: if snapshot.instrument_conflicts().is_empty() {
+                self.load_notice.clone()
+            } else {
+                let warning = format!(
+                    "{} track(s) contain multiple instruments; remove or replace an instrument to repair the chain.",
+                    snapshot.instrument_conflicts().len()
+                );
+                Some(
+                    self.load_notice
+                        .as_ref()
+                        .map_or_else(|| warning.clone(), |notice| format!("{notice}\n{warning}")),
+                )
+            },
             revision: overview.revision,
             has_unsaved_changes: save_status.has_unsaved_changes,
             plugin_state_capture_deferred: save_status.plugin_state_capture_deferred,
@@ -3870,7 +3913,11 @@ impl DesktopFacade {
         Ok(PluginEditorState {
             graph_generation: snapshot.graph_generation(),
             instance_id: instance,
-            name: effect.plugin_id().id.clone(),
+            name: if effect.plugin_id().backend == float_core::PluginBackendKind::BuiltIn {
+                effect.plugin_id().id.clone()
+            } else {
+                friendly_plugin_name(effect.plugin_id())
+            },
             plugin_id: effect.plugin_id().clone(),
             enabled: effect.enabled(),
             revision: snapshot.revision().get(),
