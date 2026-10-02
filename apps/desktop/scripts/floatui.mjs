@@ -608,7 +608,7 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
     printHelp();
-    process.exit(0);
+    return;
   }
 
   // Internal daemon invocation
@@ -629,7 +629,8 @@ async function main() {
       }
     }
     if (!statePath || !viteUrl) {
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
     await runDaemon(isHeaded, statePath, isMock, viteUrl);
     return;
@@ -658,7 +659,8 @@ async function main() {
     } else if (arg.startsWith("-")) {
       console.error(`Unknown option: ${arg}`);
       printHelp();
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     } else {
       commandArgs.push(arg);
     }
@@ -667,7 +669,8 @@ async function main() {
   if (commandArgs.length === 0) {
     console.error("No command specified.");
     printHelp();
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
   const command = commandArgs[0];
@@ -695,7 +698,7 @@ async function main() {
     } else {
       console.log(`No active Float DAW UI session found for ${paths.projectPath}`);
     }
-    process.exit(0);
+    return;
   }
 
   // Connect to session
@@ -719,7 +722,8 @@ async function main() {
         const outFile = subArgs[0];
         if (!outFile) {
           console.error("Usage: floatui screenshot <file.png> [--full]");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const fullPage = subArgs.includes("--full");
         const resolvedOut = resolve(process.cwd(), outFile);
@@ -732,7 +736,8 @@ async function main() {
         const data = await callDaemonRpc(daemonPort, "snapshot");
         if (!data.snapshot) {
           console.error("window.__FLOAT_AUTOMATION__.snapshot() returned null or is unavailable.");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         console.log(JSON.stringify(data.snapshot, null, 2));
         break;
@@ -749,7 +754,8 @@ async function main() {
         const data = await callDaemonRpc(daemonPort, "dom", { selector });
         if (data.html === null) {
           console.error(`Selector not found: ${selector}`);
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         console.log(data.html);
         break;
@@ -759,7 +765,8 @@ async function main() {
         const target = subArgs[0];
         if (!target) {
           console.error("Usage: floatui click <data-testid | selector>");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const data = await callDaemonRpc(daemonPort, "click", { target, timeoutMs });
         console.log(`Clicked ${data.clicked}`);
@@ -771,7 +778,8 @@ async function main() {
         const text = subArgs.slice(1).join(" ");
         if (!target || text === undefined) {
           console.error("Usage: floatui type <selector> <text>");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const data = await callDaemonRpc(daemonPort, "type", { target, text, timeoutMs });
         console.log(`Typed into ${data.target}: ${data.text}`);
@@ -782,7 +790,8 @@ async function main() {
         const key = subArgs[0];
         if (!key) {
           console.error("Usage: floatui press <key>");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const data = await callDaemonRpc(daemonPort, "press", { key });
         console.log(`Pressed key: ${data.key}`);
@@ -793,7 +802,8 @@ async function main() {
         const code = subArgs.join(" ");
         if (!code) {
           console.error("Usage: floatui eval <javascript>");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const data = await callDaemonRpc(daemonPort, "eval", { code });
         console.log(typeof data.result === "object" ? JSON.stringify(data.result, null, 2) : String(data.result));
@@ -812,7 +822,8 @@ async function main() {
         const filePath = subArgs[0];
         if (!filePath) {
           console.error("Usage: floatui set-file <path>");
-          process.exit(1);
+          process.exitCode = 1;
+          return;
         }
         const data = await callDaemonRpc(daemonPort, "set-file", { path: filePath });
         console.log(`Set nextFilePath to: ${data.path}`);
@@ -822,17 +833,20 @@ async function main() {
       default:
         console.error(`Unknown command: ${command}`);
         printHelp();
-        process.exit(1);
+        process.exitCode = 1;
+        return;
     }
   } catch (err) {
     console.error(`Error executing '${command}':`, err.message);
-    process.exit(1);
+    process.exitCode = 1;
+    return;
   }
 
-  process.exit(0);
+  // Let detached child handles and HTTP requests finish closing before Node exits.
+  // Forced process.exit() can abort libuv on Windows after a fresh open.
 }
 
 main().catch((err) => {
   console.error("Fatal floatui error:", err);
-  process.exit(1);
+  process.exitCode = 1;
 });

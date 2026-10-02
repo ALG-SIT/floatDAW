@@ -94,6 +94,8 @@ const CHEAP_FACADE_METHODS: &[(&str, &str)] = &[
 
 /// Returns `(name, body)` for every `#[tauri::command]` function in `source`.
 fn tauri_command_bodies(source: &str) -> Vec<(String, String)> {
+    let normalized = source.replace("\r\n", "\n");
+    let source = normalized.as_str();
     let mut out = Vec::new();
     let mut parts = source.split("#[tauri::command]");
     parts.next();
@@ -115,6 +117,8 @@ fn tauri_command_bodies(source: &str) -> Vec<(String, String)> {
 }
 
 fn async_function_body(source: &str, name: &str) -> String {
+    let normalized = source.replace("\r\n", "\n");
+    let source = normalized.as_str();
     let marker = format!("fn {name}(");
     let start = source
         .find(&marker)
@@ -124,6 +128,21 @@ fn async_function_body(source: &str, name: &str) -> String {
         .find("\n}\n")
         .unwrap_or_else(|| panic!("could not find end of async helper {name}"));
     body[..end].to_owned()
+}
+
+#[test]
+fn source_extractors_keep_the_same_boundaries_with_crlf() {
+    let source = "#[tauri::command]\nasync fn save() {\n    run_service_call();\n}\n\nfn helper() {\n    facade.save();\n}\n\n#[tauri::command]\nasync fn query() {\n    run_service_call();\n}\n";
+    let crlf = source.replace('\n', "\r\n");
+    let bodies = tauri_command_bodies(source);
+    assert_eq!(tauri_command_bodies(&crlf), bodies);
+    assert_eq!(bodies.len(), 2);
+    assert!(!bodies[0].1.contains("facade.save"));
+    assert_eq!(
+        async_function_body(&crlf, "save"),
+        async_function_body(source, "save")
+    );
+    assert!(!async_function_body(&crlf, "save").contains("fn helper"));
 }
 
 /// Checks only synchronous Facade method calls. Provider `.await` expressions are intentionally

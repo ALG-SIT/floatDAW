@@ -22,7 +22,8 @@ describe("Vite file watcher", () => {
       await mkdir(cargoTarget, { recursive: true });
       await writeFile(normalFile, "before");
       await writeFile(targetFile, "before");
-      await symlink(cargoTarget, path.join(appRoot, "src-tauri", "target"), "dir");
+      // A junction exercises directory-link exclusion without Windows symlink privileges.
+      await symlink(cargoTarget, path.join(appRoot, "src-tauri", "target"), process.platform === "win32" ? "junction" : "dir");
 
       const loaded = await loadConfigFromFile({ command: "serve", mode: "development" }, configFile);
       expect(loaded).not.toBeNull();

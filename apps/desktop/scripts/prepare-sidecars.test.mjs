@@ -60,8 +60,12 @@ test("createMacHostBundle creates executable bundle with permissions and valid I
 
     assert.equal(readFileSync(targetBinPath, "utf8"), "#!/bin/sh\necho host\n");
     const binStat = statSync(targetBinPath);
-    // Verify executable bits are set (0o755 or at least 0o111)
-    assert.ok((binStat.mode & 0o111) > 0, "executable bits must be set");
+    assert.ok(binStat.isFile(), "bundle executable must be a regular file");
+    // Windows stat does not expose POSIX executable bits. Keep this assertion on
+    // the Unix hosts that build and execute macOS bundles.
+    if (process.platform !== "win32") {
+      assert.ok((binStat.mode & 0o111) > 0, "executable bits must be set");
+    }
 
     const plistContent = readFileSync(plistPath, "utf8");
     assert.ok(plistContent.includes("<key>LSUIElement</key>\n    <true/>"));
