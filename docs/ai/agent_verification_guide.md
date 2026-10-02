@@ -1,0 +1,68 @@
+# エージェントのローカル動作検証
+
+実プロジェクト・個人設定を使わず、生成物は ignored の `tmp/` または OS の一時領域へ置く。
+認証用 discovery の token を報告書・コミットへ転記しない。製品ビルドに `e2e` を有効化しない。
+
+## 準備
+
+```powershell
+# リポジトリルート
+cargo build -p float-desktop -p float-tools --bins
+cd apps/desktop
+npm ci
+npm run build
+cd ../..
+```
+
+Windows は MSVC Build Tools と WebView2 が必要。別 worktree のバイナリや server を使用しない。
+Windows では起動中の exe を再ビルドできないので、Rust のビルド／テスト前に検証用アプリを終了する。
+
+## バックエンドと音声
+
+`FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
+`$env:FLOAT_CONFIG_DIR = "$PWD\tmp\agent-check\config"` と指定する。
+
+```powershell
+target/debug/floatctl.exe launch --project tmp/agent-check/project --new-project --no-audio --http-port 0
+target/debug/floatctl.exe --project tmp/agent-check/project add-track "Acceptance track"
+target/debug/floatctl.exe --project tmp/agent-check/project state
+target/debug/floatctl.exe --project tmp/agent-check/project describe
+```
+
+Windows の RPC は認証付き loopback HTTP、Unix は Unix socket を使用する。discovery は
+`P/.floatdaw/automation.json`。Tauri コマンドと同名のメソッドを JSON params で呼び出せる。
+PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
+`{"method":"…","params":{…}}` をファイルへ書き、`floatctl --project P script FILE` を使う。
+メソッドとパラメータは `describe` と `src-tauri/src/automation.rs` を正とする。
+
+`play` → `capture out.wav --seconds 1` → `stop` で、RT コールバックのマスター出力を保存する。
+`float-audio-lab analyze --wav out.wav --kind full --report-json analysis.json` で数値化する。
+`--no-audio` は実時間ペースの NullBackend。実デバイス確認ではこのフラグを外し、
+`runtime_metrics` のデバイス条件、xrun の試験前後差分も記録する。
+
+標準受け入れは、ビルド後に `scripts/agent_accept.sh --work tmp/agent-check/accept --keep`。
+Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
+ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
+
+## UI
+
+起動したバックエンドと同じ project を指定する。mock を付けずに実状態を検査する。
+
+```powershell
+# apps/desktop から実行。worktree ごとに空きポートを指定
+npm run floatui -- --project ../../tmp/agent-check/project --port 1437 open
+npm run floatui -- --project ../../tmp/agent-check/project click add-audio-track
+npm run floatui -- --project ../../tmp/agent-check/project snapshot
+npm run floatui -- --project ../../tmp/agent-check/project screenshot ../../tmp/agent-check/ui.png
+npm run floatui -- --project ../../tmp/agent-check/project console
+npm run floatui -- --project ../../tmp/agent-check/project close
+```
+
+snapshot の revision、track/clip ID、transport と `floatctl state` を突き合わせる。
+これは Chromium の実 React UI。Windows ネイティブ WebView2 の確認とは区別する。
+ネイティブ起動も `--project P --non-interactive --automation --automation-http-port 0` を指定し、
+回復ダイアログへの人間の応答に依存しない。
+
+終了時は `floatctl --project P shutdown`。検証用 discovery の撤去、app、floatui、Vite の
+残留を確認する。他人のプロセスを停止しない。報告にはコマンド、条件、数値、画像パス、
+未実行範囲を記載する。録音のファイル入力／MIDI 注入は実機入力の合格と区別する。

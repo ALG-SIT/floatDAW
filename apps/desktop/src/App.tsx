@@ -4960,106 +4960,108 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       </div>}
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
-          <div className="export-dialog-content" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
+          <div className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
             <h3 id="export-title">{t("export.title")}</h3>
 
-            <div className="export-field">
-              <label>{t("export.outputPath")}</label>
-              <div className="path-row">
+            <div className="export-fields">
+              <div className="export-field">
+                <label>{t("export.outputPath")}</label>
+                <div className="path-row">
+                  <input
+                    type="text"
+                    value={exportConfig.output_path}
+                    onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
+                    placeholder={t("export.outputPathPlaceholder")}
+                    disabled={isExporting}
+                  />
+                  <button
+                    type="button"
+                    disabled={isExporting}
+                    onClick={async () => {
+                      try {
+                        const res = await invoke<string | null>("plugin:dialog|save", {
+                          options: {
+                            title: t("export.selectPath"),
+                            filters: [{ name: t("export.wavAudioFilter"), extensions: ["wav"] }]
+                          }
+                        });
+                        if (res) {
+                          setExportConfig({ ...exportConfig, output_path: res });
+                        }
+                      } catch (e) {
+                        console.error("Failed to open save dialog:", e);
+                      }
+                    }}
+                  >
+                    {t("export.browse")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="export-field">
+                <label>{t("export.sampleRate")}</label>
+                <select
+                  value={exportConfig.target_hz}
+                  onChange={(e) => setExportConfig({ ...exportConfig, target_hz: parseInt(e.target.value) })}
+                  disabled={isExporting}
+                >
+                  <option value={44100}>44.1 kHz</option>
+                  <option value={48000}>48.0 kHz</option>
+                  <option value={88200}>88.2 kHz</option>
+                  <option value={96000}>96.0 kHz</option>
+                </select>
+              </div>
+
+              <div className="export-field">
+                <label>{t("export.bitDepth")}</label>
+                <select
+                  value={exportConfig.bits_per_sample}
+                  onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
+                  disabled={isExporting}
+                >
+                  <option value={16}>{t("export.bit16")}</option>
+                  <option value={24}>{t("export.bit24")}</option>
+                  <option value={32}>{t("export.bit32")}</option>
+                </select>
+              </div>
+
+              <div className="export-field">
+                <label>{t("export.range")}</label>
+                <select
+                  value={exportConfig.range_kind}
+                  onChange={(e) => setExportConfig({ ...exportConfig, range_kind: e.target.value as "all" | "loop" })}
+                  disabled={isExporting}
+                >
+                  <option value="all">{t("export.rangeAll")}</option>
+                  <option value="loop">{t("export.rangeLoop")}</option>
+                </select>
+              </div>
+
+              <div className="export-field checkbox-field">
                 <input
-                  type="text"
-                  value={exportConfig.output_path}
-                  onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
-                  placeholder={t("export.outputPathPlaceholder")}
+                  type="checkbox"
+                  id="export-is-stem"
+                  checked={exportConfig.is_stem}
+                  onChange={(e) => setExportConfig({ ...exportConfig, is_stem: e.target.checked })}
                   disabled={isExporting}
                 />
-                <button
-                  type="button"
-                  disabled={isExporting}
-                  onClick={async () => {
-                    try {
-                      const res = await invoke<string | null>("plugin:dialog|save", {
-                        options: {
-                          title: t("export.selectPath"),
-                          filters: [{ name: t("export.wavAudioFilter"), extensions: ["wav"] }]
-                        }
-                      });
-                      if (res) {
-                        setExportConfig({ ...exportConfig, output_path: res });
-                      }
-                    } catch (e) {
-                      console.error("Failed to open save dialog:", e);
-                    }
-                  }}
-                >
-                  {t("export.browse")}
-                </button>
+                <label htmlFor="export-is-stem">{t("export.stems")}</label>
               </div>
-            </div>
 
-            <div className="export-field">
-              <label>{t("export.sampleRate")}</label>
-              <select
-                value={exportConfig.target_hz}
-                onChange={(e) => setExportConfig({ ...exportConfig, target_hz: parseInt(e.target.value) })}
-                disabled={isExporting}
-              >
-                <option value={44100}>44.1 kHz</option>
-                <option value={48000}>48.0 kHz</option>
-                <option value={88200}>88.2 kHz</option>
-                <option value={96000}>96.0 kHz</option>
-              </select>
-            </div>
+              <div className="export-field">
+                <label>{t("export.tailSeconds")}</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  step={0.1}
+                  value={exportConfig.tail_seconds}
+                  onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: Number(e.target.value) })}
+                  disabled={isExporting}
+                />
+              </div>
 
-            <div className="export-field">
-              <label>{t("export.bitDepth")}</label>
-              <select
-                value={exportConfig.bits_per_sample}
-                onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
-                disabled={isExporting}
-              >
-                <option value={16}>{t("export.bit16")}</option>
-                <option value={24}>{t("export.bit24")}</option>
-                <option value={32}>{t("export.bit32")}</option>
-              </select>
             </div>
-
-            <div className="export-field">
-              <label>{t("export.range")}</label>
-              <select
-                value={exportConfig.range_kind}
-                onChange={(e) => setExportConfig({ ...exportConfig, range_kind: e.target.value as "all" | "loop" })}
-                disabled={isExporting}
-              >
-                <option value="all">{t("export.rangeAll")}</option>
-                <option value="loop">{t("export.rangeLoop")}</option>
-              </select>
-            </div>
-
-            <div className="export-field checkbox-field">
-              <input
-                type="checkbox"
-                id="export-is-stem"
-                checked={exportConfig.is_stem}
-                onChange={(e) => setExportConfig({ ...exportConfig, is_stem: e.target.checked })}
-                disabled={isExporting}
-              />
-              <label htmlFor="export-is-stem">{t("export.stems")}</label>
-            </div>
-
-            <div className="export-field">
-              <label>{t("export.tailSeconds")}</label>
-              <input
-                type="number"
-                min={0}
-                max={120}
-                step={0.1}
-                value={exportConfig.tail_seconds}
-                onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: Number(e.target.value) })}
-                disabled={isExporting}
-              />
-            </div>
-
             <div className="export-feedback-slot">
             {exportProgress && (
               <div className="export-progress-container">

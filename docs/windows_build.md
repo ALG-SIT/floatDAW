@@ -111,12 +111,23 @@ Windows で動かないこと、および未検証の範囲。
   sidecarを優先する。WindowsでのVST3 SDKロード自体は上記の制約が残る。
 - **ASIO は既定で無効**。`float-engine` の `asio` feature は ASIO SDK を必要とする
   （再配布条件があるため既定から外してある）。既定では WASAPI を使う。
-- **エージェント検証ツールは Unix ソケット前提**。`floatctl` / `agent_accept.sh` は
-  macOS / Linux で動く。Windows での自動受け入れは未整備。
+- **Windows のエージェント検証は認証付き loopback HTTP**。Unix ソケットは使用しない。
+  `floatctl launch --project P --new-project --no-audio --http-port 0` で起動できる。
+  `scripts/agent_accept.sh` は Windows の Git Bash でも実行できる。
+  UI は `npm run floatui -- --project P open` で実バックエンドへ接続する。
+  詳細は [エージェント検証手順](ai/agent_verification_guide.md) を参照。
 
 ## 6. 検証状況
 
-2026-09-21 時点で、この手順で生成したインストーラーを Windows 実機で起動確認していない。
-GitHub Actions が課金停止のため 2026-09-12 以降すべてのジョブが未実行で、最後に
-グリーンだったのは 2026-09-08（`platform-build (windows-latest)` を含む）。
-実機またはCI で確認できたら本節を更新すること。
+2026-10-02、Windows 11 Home でソースからの debug ビルド、ネイティブ WebView2、
+トラック追加、Undo/Redo、保存・再読み込み、48 kHz WASAPI 出力を実機確認した。
+NullBackend の `agent_accept.sh` も成功した。詳細は
+[初回検証](reports/2026-10-02-windows-local-verification.md) と
+[Windows 修正・再検証](reports/2026-10-02-windows-verification-fixes.md) を参照。
+
+同日、release製品ビルドとNSIS/MSIの生成も成功し、開発サーバーなしで同梱UIの
+起動・トラック追加・保存・書き出し画面を確認した。
+[成果物と製品起動の検証記録](reports/2026-10-02-windows-production-build.md)を参照。
+
+インストール・アンインストール、ASIO、外部プラグイン、長時間性能は今回未確認。
+GitHub Actions の実行状況は今回のローカル検証では確認していない。

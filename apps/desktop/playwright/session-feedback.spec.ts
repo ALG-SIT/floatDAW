@@ -31,25 +31,37 @@ test("saving keeps the timeline in place until completion", async ({ page }) => 
   await expect(page.locator(".project-state")).toContainText("Saved");
 });
 
-test("export errors keep controls in place and allow retry", async ({ page }) => {
-  await deferOperation(page, "export_audio");
-  await page.goto("/");
-  await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Export WAV", exact: true }).click();
-  await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
-  const start = page.getByRole("button", { name: "Start Export", exact: true });
-  const position = await start.boundingBox();
-  await page.screenshot({ path: "../../artifacts/ux-session/export-ready.png" });
-  await start.click();
-  await expect(page.getByRole("progressbar", { name: "Export Audio" })).toBeVisible();
-  expect(await start.boundingBox()).toEqual(position);
-  await page.screenshot({ path: "../../artifacts/ux-session/export-working.png" });
-  await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
-  await expect(page.locator(".export-error")).toContainText("Cannot write test output");
-  await expect(start).toBeEnabled();
-  expect(await start.boundingBox()).toEqual(position);
-  await page.screenshot({ path: "../../artifacts/ux-session/export-error.png" });
-});
+for (const height of [720, 640]) {
+  test(`export errors keep controls in place and allow retry at ${height}px`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height });
+    await deferOperation(page, "export_audio");
+    await page.goto("/");
+    await page.getByRole("button", { name: /^Empty project/ }).click();
+    await page.getByRole("button", { name: "Export WAV", exact: true }).click();
+    await page.getByPlaceholder("/path/to/output.wav").fill("/tmp/fixture-output.wav");
+    const start = page.getByRole("button", { name: "Start Export", exact: true });
+    const position = await start.boundingBox();
+    await page.screenshot({ path: `../../artifacts/ux-session/export-ready-${height}.png` });
+    await start.click();
+    await expect(page.getByRole("progressbar", { name: "Export Audio" })).toBeVisible();
+    const progressBounds = await page.getByRole("progressbar", { name: "Export Audio" }).boundingBox();
+    if (!position || !progressBounds) throw new Error("Export controls must have visible bounds");
+    expect(progressBounds.y + progressBounds.height).toBeLessThanOrEqual(position.y);
+    expect(await start.boundingBox()).toEqual(position);
+    await page.screenshot({ path: `../../artifacts/ux-session/export-working-${height}.png` });
+    await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
+    await expect(page.locator(".export-error")).toContainText("Cannot write test output");
+    await expect(start).toBeEnabled();
+    expect(await start.boundingBox()).toEqual(position);
+    await page.screenshot({ path: `../../artifacts/ux-session/export-error-${height}.png` });
+    await start.click();
+    await expect(page.getByRole("progressbar", { name: "Export Audio" })).toBeVisible();
+    expect(await start.boundingBox()).toEqual(position);
+    await page.evaluate(() => window.dispatchEvent(new Event("finish-operation")));
+    await expect(page.locator(".export-error")).toContainText("Cannot write test output");
+    await expect(start).toBeEnabled();
+  });
+}
 
 test("recording and global errors do not shift the timeline", async ({ page }) => {
   await installTauriFixture(page);
