@@ -202,7 +202,12 @@ fn run_audio_host(
     let mut prev_sr = current_sample_rate;
     let mut prev_buffer_size = current_buffer_size;
 
-    let mut project_sr = current_sample_rate;
+    // The graph was compiled at the project's own rate, which an explicit
+    // settings rate may differ from. Start from the real graph rate so that
+    // `open_stream` resamples the project when they differ; assuming the
+    // requested rate here fed a 48 kHz graph to a 96 kHz stream unresampled,
+    // playing every project at double speed.
+    let mut project_sr = graph_sample_rate(&control.service, current_sample_rate);
 
     let open_res = open_stream(
         &mut backend,
@@ -367,7 +372,26 @@ fn run_null_audio_host(
     let mut sample_rate = initial_sample_rate.max(1);
     let mut buffer_size = initial_buffer_size.clamp(1, MAX_PROCESS_BLOCK_FRAMES as u32);
     let mut block = vec![0.0_f32; buffer_size as usize * STEREO];
-    let mut project_sr = sample_rate;
+    // Same rule as the device path: pace the graph at the rate it was compiled
+    // for, resampling the project first when the requested rate differs.
+    let mut project_sr = graph_sample_rate(&service, sample_rate);
+    if sample_rate != project_sr {
+        match service.update_sample_rate(sample_rate) {
+            Ok(_) => project_sr = sample_rate,
+            Err(error) => {
+                record_event(
+                    &status,
+                    BackendEvent::StreamError {
+                        kind: float_engine::AudioErrorKind::UnsupportedConfiguration,
+                        message: format!(
+                            "Graph recompilation failed: {error}; pacing at {project_sr} Hz"
+                        ),
+                    },
+                );
+                sample_rate = project_sr;
+            }
+        }
+    }
     let apply_status = |sample_rate: u32, buffer_size: u32| {
         set_sr_mode_and_actual(
             &status,
@@ -459,6 +483,15 @@ fn run_null_audio_host(
     }
 }
 
+/// Returns the rate the current graph was compiled for, or `fallback` when the
+/// Service thread cannot answer.
+fn graph_sample_rate(service: &EngineServiceThread, fallback: u32) -> u32 {
+    service
+        .snapshot()
+        .map(|snapshot| snapshot.project().meta().sample_rate())
+        .unwrap_or(fallback)
+}
+
 fn open_stream(
     backend: &mut CpalBackend,
     device_id: &Option<String>,
@@ -488,6 +521,28 @@ fn open_stream(
         }
     } else {
         None
+    };
+
+    // Recompile before the callback is built so the output resampler bridges
+    // the rate the graph actually renders at. If the project cannot be
+    // resampled, keep rendering at its own rate rather than losing all output.
+    let mut rate_fallback = None;
+    let sample_rate = if sample_rate == *project_sr {
+        sample_rate
+    } else {
+        match control.service.update_sample_rate(sample_rate) {
+            Ok(_) => {
+                *project_sr = sample_rate;
+                sample_rate
+            }
+            Err(error) => {
+                rate_fallback = Some(format!(
+                    "{sample_rate} Hz not applied ({error}); rendering at {} Hz",
+                    *project_sr
+                ));
+                *project_sr
+            }
+        }
     };
 
     let device_caps = backend
@@ -558,15 +613,6 @@ fn open_stream(
         return Err(error.to_string());
     }
 
-    if sample_rate != *project_sr {
-        if let Err(error) = control.service.update_sample_rate(sample_rate) {
-            let _ = stream.stop();
-            drop(stream);
-            *rt_slot = return_receiver.recv().ok();
-            return Err(format!("Graph recompilation failed: {error}"));
-        }
-        *project_sr = sample_rate;
-    }
     apply_plugin_block_frames(control, engine_frames);
     activated.store(true, Ordering::Release);
 
@@ -574,6 +620,11 @@ fn open_stream(
         format!("Resampled {sample_rate} Hz → {device_sr} Hz output active")
     } else {
         format!("Native {sample_rate} Hz output active")
+    };
+
+    let detail = match rate_fallback {
+        Some(fallback) => format!("{detail}; {fallback}"),
+        None => detail,
     };
 
     let detail = if buffer_size != requested_buffer_size {

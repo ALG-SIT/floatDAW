@@ -425,18 +425,20 @@ impl TempoMap {
         if new_sample_rate == 0 {
             return Err(TimeModelError::ZeroSampleRate);
         }
-        let mut new_segments = Vec::new();
-        let mut current_sample = 0.0;
+        let mut new_segments: Vec<TempoSegment> = Vec::new();
 
-        for (index, segment) in self.segments.iter().enumerate() {
-            let start_sample = if index == 0 {
-                SampleTime::ZERO
-            } else {
-                let previous = &self.segments[index - 1];
-                let delta_ticks = segment.start_beat.get() - previous.start_beat.get();
-                current_sample +=
-                    delta_ticks as f64 * samples_per_tick(new_sample_rate, previous.bpm);
-                SampleTime::new(round_to_i64(current_sample)).unwrap()
+        for segment in &self.segments {
+            // Anchor on the previous rounded anchor exactly as `TempoMap::new`
+            // validates. Rounding a running float total instead drifts by a
+            // sample once enough segments accumulate fractional parts.
+            let start_sample = match new_segments.last() {
+                None => SampleTime::ZERO,
+                Some(previous) => {
+                    let delta_ticks = segment.start_beat.get() - previous.start_beat.get();
+                    SampleTime::new(previous.start_sample.get().saturating_add(round_to_i64(
+                        delta_ticks as f64 * samples_per_tick(new_sample_rate, previous.bpm),
+                    )))?
+                }
             };
 
             new_segments.push(TempoSegment::with_id(
@@ -651,6 +653,40 @@ mod tests {
 
         assert_eq!(map.beat_to_sample(boundary_beat), boundary_sample);
         assert_eq!(map.sample_to_beat(boundary_sample), boundary_beat);
+    }
+
+    #[test]
+    fn resample_anchors_validate_for_many_fractional_segments() {
+        // Tempo map of a production song whose 48 kHz -> 96 kHz resample used to
+        // fail validation with a one-sample anchor drift.
+        let mut map = TempoMap::constant(48_000, 76.0).unwrap();
+        for (beat, bpm) in [
+            (15360000, 170.0),
+            (46080000, 208.0),
+            (184320000, 190.0),
+            (233280000, 116.0),
+            (279360000, 140.0),
+            (325440000, 208.0),
+            (371520000, 180.0),
+            (406080000, 208.0),
+            (504000000, 120.0),
+            (505920000, 100.0),
+            (507840000, 80.0),
+            (509760000, 64.0),
+        ] {
+            map = map
+                .add_change(
+                    TempoChangeId::from_uuid(uuid::Uuid::new_v4()),
+                    BeatTick::new(beat).unwrap(),
+                    bpm,
+                )
+                .unwrap();
+        }
+        for rate in [44_100, 88_200, 96_000, 192_000] {
+            let resampled = map.resample(rate).unwrap();
+            assert_eq!(resampled.sample_rate(), rate);
+            assert_eq!(resampled.segments().len(), map.segments().len());
+        }
     }
 
     #[test]

@@ -112,6 +112,52 @@ fn fresh_project_boots_without_asking_anything() {
 }
 
 #[test]
+fn explicit_audio_rate_resamples_the_graph_it_paces() {
+    // A 48 kHz project opened with an explicit 96 kHz setting used to be paced at
+    // 96 kHz while its graph stayed at 48 kHz, so everything played at double
+    // speed. The host must run the graph at the rate it was compiled for.
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("rate.floatproj");
+    let config = dir.path().join("config");
+    {
+        let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+        let BootedRuntime {
+            runtime, facade, ..
+        } = boot_runtime(&options(&project, &config, true), &prompter).unwrap();
+        assert_eq!(facade.query_state().unwrap().sample_rate, 48_000);
+        facade.save_project().unwrap();
+        runtime.shutdown().unwrap();
+    }
+    let mut settings = float_desktop::settings::AppSettings::default();
+    settings.audio.sample_rate = Some(96_000);
+    float_desktop::settings::save_settings(&config.join("settings.json"), &settings).unwrap();
+
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_runtime(&options(&project, &config, false), &prompter).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = facade.query_state().unwrap();
+        if state.backend.state == "running" {
+            assert_eq!(state.backend.sr_mode.project_sr, 96_000);
+            assert_eq!(
+                state.sample_rate, 96_000,
+                "the graph must be compiled at the rate the host paces"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "audio host never became running: {:?}",
+            state.backend
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn unclean_shutdown_is_resolved_by_policy_not_dialog() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("unclean.floatproj");

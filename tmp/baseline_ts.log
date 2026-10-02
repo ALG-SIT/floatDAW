@@ -1,8 +1,0 @@
-=TSC_DONE=
-[2m Test Files [22m [1m[32m10 passed[39m[22m[90m (10)[39m
-[2m      Tests [22m [1m[32m36 passed[39m[22m[90m (36)[39m
-=VITEST_DONE=
-dist/assets/index-BOZJ1Pu9.js   259.22 kB │ gzip: 80.26 kB
-
-✓ built in 106ms
-=NPMBUILD_DONE=

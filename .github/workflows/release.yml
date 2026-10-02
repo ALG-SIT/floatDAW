@@ -59,9 +59,8 @@ jobs:
         run: npm run bundle
         working-directory: apps/desktop
 
-      # 成果物は workspace ルートの target/ に出る。
-      # apps/desktop/src-tauri/target はそこへの symlink だが、Windows の
-      # git checkout では symlink が通常ファイルになるため経由しない。
+      # 成果物は workspace ルートの target/ に出る（apps/desktop/src-tauri/target
+      # ではない）。
       - name: List bundle output
         shell: bash
         run: ls -R target/release/bundle

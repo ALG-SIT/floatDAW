@@ -15,7 +15,7 @@ apps/desktop/src-tauri/icons/StoreLogo.png
 CLAUDE.local.md
 external/
 test_out.txt
-apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/target
 apps/desktop/src-tauri/binaries/
 
 # Local Float DAW runtime project state
@@ -37,3 +37,4 @@ apps/desktop/playwright-report/
 .env.*
 !.env.example
 !apps/desktop/.env.example
+!apps/desktop/.env.test
