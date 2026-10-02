@@ -1,6 +1,10 @@
 # GUIでのAU/VST3制作：パフォーマンス・UX監査と修正
 
-対象は `main` の `b573aa3` を起点とする現在コード。Coordinatorが実コードと実行結果を確認し、Gemini 3.8 Flash (agy)、Muse Spark 1.3 Contributor (OpenCode)、LunaをWorkerとして並列に使用した。Muse通常枠は残高不足で開始できず、同じ1.3のContributor枠へ切り替えた。Workerの報告はそのまま採用せず、実装・テスト・設計境界を再確認した。
+提案の検証で変更のない外部プラグインを再ロードする問題と、GUIの同期処理がasync executorを占有する問題を修正した。ミキサーのインサート操作、汎用エディターの検索・ページ表示、独立した開発用アプリ識別も追加した。
+
+本書は、`b573aa3`を起点に行った10月1日の監査結果である。その後の保存・Undo、実機停止、非同期の状態取得、最終品質ゲートは[10月2日の監査](2026-10-02-gui-production-audit.md)を参照する。以下の測定値は当日の条件に限定し、最新ビルドの結果とは区別する。
+
+候補の調査にはGemini、Muse、Lunaを使用し、Coordinatorが実コードと実行結果を照合して採否を判断した。
 
 ## 問題一覧
 
@@ -34,7 +38,7 @@
 | G24 | High | 22台の実プラグイン構成ではbuffer/build条件によってRT deadlineを満たせない | 残存：debug/256で停止中にも処理予算超過を観測。release/1024と同条件で評価する。Availableをdeadline PASSとしない |
 | G25 | Medium | 外部generic controlのリアルタイムpreviewが提供されていない | 残存：backendはfalseを返す。無効なpreview要求を送らず、gesture確定時にCommandBusで更新。native vendor editorのgesture経路は別 |
 | G26 | Medium | VST3のnormalized値しか得られずHz/dB等のvendor表示値を再現できない | 残存：物理単位を推測しない。明示的にnormalized domainを保持 |
-| G27 | Medium | 全Service要求の直列化により、長いstate capture中は同じServiceの編集・queryが待つ | 残存：G02はexecutorの占有を解消するがService自体の直列性は維持。captureを別threadへ移すにはvendor ownershipとsave整合の設計が必要 |
+| G27 | Medium | 全Service要求の直列化により、長いstate capture中は同じServiceの編集・queryが待つ | 追加監査で修正：AU/VST captureはbounded non-RT workerへ移しquery/editを解放。CLAP affinityとatomic transport予約、native gesture consumer ack、最新arrangement保存を維持。詳細は2026-10-02追加監査T65–T81。vendor control lockと既存90秒deadlineは残る |
 
 | G28 | High | Cargo GUIがdev frontend URLを参照して白い画面になる | 修正：専用launcherでcustom-protocolを有効にしてfrontendを埋め込む。native WKWebViewで20 tracks/124 clipsの表示を確認 |
 | G29 | Medium | floatctlの10秒以上のcapture/録音がidle socket timeout後に停止要求を送れず、録音が継続する | 修正：意図的な待機後はDiscoveryから再接続。mutationの自動再送はしない。切断するmock serverで回帰検証 |
@@ -58,7 +62,7 @@ FLOAT_CONFIG_DIR=/absolute/task/config npm run gui:launch -- \
   --automation-http-port 0 --no-audio
 ```
 
-releaseのfrontendとRust/sidecarsを構築し、Cargo target/release/gui以下にmain bundleと独立helperを作りad-hoc署名する。`--no-build` は検証済みの既存release成果物を再梱包する場合のみ。installed appを更新しない。raw `float-desktop` でGUIを直接起動すると親アプリ識別継承の条件を再現し得る。headlessの公式経路は引き続きfloatctl。
+releaseのfrontendとRust/sidecarsを構築し、Cargo target/release/gui以下にmain bundleと独立helperを作りad-hoc署名する。10月2日の修正後は、起動ごとのgenerationへ配置する。`--no-build` は検証済みの既存release成果物を再梱包する場合のみ。installed appを更新しない。raw `float-desktop` でGUIを直接起動すると親アプリ識別継承の条件を再現し得る。headlessの公式経路は引き続きfloatctl。
 
 この監査中、raw開発起動でユーザーのDockに大量GPTアイコンを再発させた。所有runtimeをshutdownし、Float本体／host残留0を確認後、Dockを再起動して表示を更新した。固定アプリ・並び順は変更していない。
 
@@ -72,7 +76,7 @@ releaseのfrontendとRust/sidecarsを構築し、Cargo target/release/gui以下�
 - `query-timing.json` はdebug/256時のCLI end-to-end query。`floatctl`のpretty-print出力サイズはHTTP wireサイズではない。CPU競合を含むためrelease性能の改善率には使わない。
 - デバッグruntimeのraw本体はCodexとして認識されCUAでは操作不可だった。独立bundleでnative検証する。Chromiumの実UI表示をWKWebViewのPASSと混同しない。
 
-### 最終ローカル検証
+### 10月1日のローカル検証
 
 - `npm ci`、`npm test`（46 files / 454 Vitest tests＋7 Node tests）、`npm run build` 成功。Viteは既存の大きいbundle/dynamic import警告を出す。
 - `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`PATH=training_venv/bin:$PATH cargo test --workspace` 成功。追加のcustom-protocol featureでもClippy成功。Python依存はtraining/requirements.txtを導入。
@@ -91,6 +95,6 @@ releaseのfrontendとRust/sidecarsを構築し、Cargo target/release/gui以下�
 - 後続10秒capture（別接続start/stop）：482,304 frames、peak 0.8600、RMS 0.1709、dropped 0、non-finite 0、silent frames 0。callback median約1.60ms、p99約3.10ms、buffer予算21.33ms。xrun counterは前後とも1で、この区間の増加0。セッション全体ではworst 29.45msとxrun 1があり、G24は残す。
 - backendがNullなので、CoreAudio実機、256-frame低遅延運用、長時間負荷、全vendor editor操作のPASSは主張しない。音声条件の異なる既存曲renderとのbit-exact比較はしない。
 
-GitHubへのpush/PR作成・Actions実行はしていない。上記はローカル検証。残存G24–G27と緩和G20を完全修正と数えない。
+10月1日の検証終了時点では、GitHubへのpush・PR作成・Actions実行は行っていなかった。残存G24–G26と緩和G20は、その時点での制約である。G27は10月2日の追加監査で修正した。
 
 - 最終のidle timeout修正後、`floatctl capture ... --seconds 10` が480,256 frames / dropped 0 / non-finite 0で正常停止。追加Unix切断mockテスト、最終workspace testとworkspace Clippyも成功。最後にruntimeをshutdownし、Float本体とhostの残留0を確認してDock表示を更新。
