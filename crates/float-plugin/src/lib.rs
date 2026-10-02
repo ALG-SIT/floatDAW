@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1519,6 +1518,7 @@ pub const VST3_SEARCH_PATHS_ENV: &str = "FLOAT_VST3_SEARCH_PATHS";
 /// Cache layout version; a mismatch discards the file instead of misreading it.
 const SCAN_CACHE_VERSION: u32 = 2;
 const BLACKLIST_VERSION: u32 = 2;
+const STAT_FINGERPRINT_PREFIX: &str = "stat-v1:";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct BundleFingerprint {
@@ -1539,8 +1539,22 @@ struct ScanCacheEntry {
 }
 
 impl ScanCacheEntry {
-    fn is_verified_for(&self, fingerprint: &BundleFingerprint) -> bool {
-        self.verified && self.mtime == fingerprint.mtime && self.hash == fingerprint.hash
+    fn matches_and_migrate(&mut self, fingerprint: &BundleFingerprint) -> bool {
+        if !self.verified || self.mtime != fingerprint.mtime {
+            return false;
+        }
+        if self.hash == fingerprint.hash {
+            return true;
+        }
+        if !self.hash.starts_with(STAT_FINGERPRINT_PREFIX) {
+            // Version 2 caches used a whole-bundle content hash. Matching the
+            // bundle mtime was already part of their validity contract, so one
+            // successful legacy entry can be adopted into the cheap stat
+            // scheme without loading foreign code a second time.
+            self.hash.clone_from(&fingerprint.hash);
+            return true;
+        }
+        false
     }
 }
 
@@ -1616,6 +1630,9 @@ fn load_cache(cache_dir: &Path) -> ScanCache {
 }
 
 fn save_cache(cache_dir: &Path, cache: &ScanCache) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
     let path = get_cache_path(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(cache) {
         let _ = std::fs::write(&path, bytes);
@@ -1639,6 +1656,9 @@ fn load_blacklist(cache_dir: &Path) -> Blacklist {
 }
 
 fn save_blacklist(cache_dir: &Path, blacklist: &Blacklist) {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
     let path = get_blacklist_path(cache_dir);
     if let Ok(bytes) = serde_json::to_vec(blacklist) {
         let _ = std::fs::write(&path, bytes);
@@ -1672,55 +1692,48 @@ fn file_mtime_and_hash_until(
         return Ok(None);
     };
     let mtime = since_epoch.as_secs();
-    let hash = hash_path(path, deadline)?;
+    let hash = stat_fingerprint(path, deadline)?;
     Ok(Some(BundleFingerprint { mtime, hash }))
 }
 
-fn hash_path(
+fn stat_fingerprint(
     path: &Path,
     deadline: Option<std::time::Instant>,
 ) -> Result<String, FingerprintError> {
-    fn update_from_file(
-        path: &Path,
-        hasher: &mut blake3::Hasher,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(), FingerprintError> {
-        let mut file = std::fs::File::open(path).map_err(|_| FingerprintError::Io)?;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                return Err(FingerprintError::Deadline);
-            }
-            let count = file.read(&mut buffer).map_err(|_| FingerprintError::Io)?;
-            if count == 0 {
-                return Ok(());
-            }
-            hasher.update(&buffer[..count]);
-        }
+    fn update_field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
 
-    let metadata = std::fs::metadata(path).map_err(|_| FingerprintError::Io)?;
-    if metadata.is_file() {
-        let mut hasher = blake3::Hasher::new();
-        update_from_file(path, &mut hasher, deadline)?;
-        return Ok(hasher.finalize().to_string());
+    fn modified_nanos(metadata: &std::fs::Metadata) -> Result<u128, FingerprintError> {
+        metadata
+            .modified()
+            .map_err(|_| FingerprintError::Io)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .map_err(|_| FingerprintError::Io)
     }
 
     let mut hasher = blake3::Hasher::new();
     let mut stack = vec![path.to_path_buf()];
-    let mut visited_directories = std::collections::BTreeSet::new();
     while let Some(current) = stack.pop() {
         if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
             return Err(FingerprintError::Deadline);
         }
-        let metadata = std::fs::metadata(&current).map_err(|_| FingerprintError::Io)?;
-        hasher.update(current.to_string_lossy().as_bytes());
+        let metadata = std::fs::symlink_metadata(&current).map_err(|_| FingerprintError::Io)?;
+        let relative = current.strip_prefix(path).unwrap_or(&current);
+        update_field(&mut hasher, relative.to_string_lossy().as_bytes());
+        let kind = if metadata.is_file() {
+            b'f'
+        } else if metadata.is_dir() {
+            b'd'
+        } else {
+            b'o'
+        };
+        hasher.update(&[kind]);
         hasher.update(&metadata.len().to_le_bytes());
-        if metadata.is_dir() {
-            let canonical = std::fs::canonicalize(&current).map_err(|_| FingerprintError::Io)?;
-            if !visited_directories.insert(canonical) {
-                continue;
-            }
+        hasher.update(&modified_nanos(&metadata)?.to_le_bytes());
+        if metadata.is_dir() && !is_link_or_reparse_point(&metadata) {
             let mut entries = std::fs::read_dir(&current)
                 .map_err(|_| FingerprintError::Io)?
                 .filter_map(Result::ok)
@@ -1728,11 +1741,9 @@ fn hash_path(
                 .collect::<Vec<_>>();
             entries.sort();
             stack.extend(entries.into_iter().rev());
-        } else if metadata.is_file() {
-            update_from_file(&current, &mut hasher, deadline)?;
         }
     }
-    Ok(hasher.finalize().to_string())
+    Ok(format!("{STAT_FINGERPRINT_PREFIX}{}", hasher.finalize()))
 }
 
 fn discover_scanner_binary() -> PathBuf {
@@ -2009,11 +2020,13 @@ impl Vst3Backend {
             }
             blacklist_dirty |= blacklist.entries.remove(&path_str).is_some();
 
-            if let Some(entry) = cache.entries.get(&path_str)
-                && entry.is_verified_for(&fingerprint)
-            {
-                results.extend(entry.descriptors.iter().cloned());
-                continue;
+            if let Some(entry) = cache.entries.get_mut(&path_str) {
+                let previous_hash = entry.hash.clone();
+                if entry.matches_and_migrate(&fingerprint) {
+                    cache_dirty |= entry.hash != previous_hash;
+                    results.extend(entry.descriptors.iter().cloned());
+                    continue;
+                }
             }
 
             // Perform isolated scan
@@ -3001,6 +3014,8 @@ pub struct Vst3CatalogReport {
     pub failures: Vec<PluginScanFailure>,
     /// Whether the total discovery budget was exhausted.
     pub timed_out: bool,
+    /// Candidates left uninspected when the total discovery budget expired.
+    pub uninspected: usize,
 }
 
 impl Vst3Backend {
@@ -3019,6 +3034,7 @@ impl Vst3Backend {
         for directory in default_vst3_search_paths() {
             if !collect_vst3_bundles(&directory, Some(deadline), &mut visited, &mut paths) {
                 report.timed_out = true;
+                report.uninspected = 1;
                 report.failures.push(PluginScanFailure {
                     bundle: directory,
                     reason: "scan deadline exceeded during bundle discovery".into(),
@@ -3029,6 +3045,7 @@ impl Vst3Backend {
         for path in additional_paths {
             if !collect_vst3_bundles(path, Some(deadline), &mut visited, &mut paths) {
                 report.timed_out = true;
+                report.uninspected = 1;
                 report.failures.push(PluginScanFailure {
                     bundle: path.clone(),
                     reason: "scan deadline exceeded during bundle discovery".into(),
@@ -3043,9 +3060,11 @@ impl Vst3Backend {
         let mut blacklist = load_blacklist(&cache_directory);
         let mut blacklist_dirty = false;
         let scanner = discover_scanner_binary();
-        for path in paths {
+        let candidate_count = paths.len();
+        for (index, path) in paths.into_iter().enumerate() {
             if std::time::Instant::now() >= deadline {
                 report.timed_out = true;
+                report.uninspected = candidate_count - index;
                 report.failures.push(PluginScanFailure {
                     bundle: path,
                     reason: "scan deadline exceeded".into(),
@@ -3065,6 +3084,7 @@ impl Vst3Backend {
                 }
                 Err(FingerprintError::Deadline) => {
                     report.timed_out = true;
+                    report.uninspected = candidate_count - index;
                     report.failures.push(PluginScanFailure {
                         bundle: path,
                         reason: "scan deadline exceeded while fingerprinting".into(),
@@ -3073,8 +3093,8 @@ impl Vst3Backend {
                 }
             };
             let path_key = path.to_string_lossy().into_owned();
-            if let Some(entry) = cache.entries.get(&path_key)
-                && entry.is_verified_for(&fingerprint)
+            if let Some(entry) = cache.entries.get_mut(&path_key)
+                && entry.matches_and_migrate(&fingerprint)
             {
                 report.plugins.extend(entry.descriptors.iter().cloned());
                 continue;
@@ -3090,6 +3110,7 @@ impl Vst3Backend {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 report.timed_out = true;
+                report.uninspected = candidate_count - index;
                 report.failures.push(PluginScanFailure {
                     bundle: path,
                     reason: "scan deadline exceeded".into(),
@@ -3171,28 +3192,60 @@ mod catalog_cache_trust_tests {
             "mtime": 10, "hash": "bundle-a", "descriptors": []
         }))
         .unwrap();
-        assert!(!entry.is_verified_for(&bundle_a));
+        assert!(!entry.matches_and_migrate(&bundle_a));
         entry.verified = true;
-        assert!(entry.is_verified_for(&bundle_a));
-        assert!(!entry.is_verified_for(&BundleFingerprint {
+        assert!(entry.matches_and_migrate(&bundle_a));
+        assert!(!entry.matches_and_migrate(&BundleFingerprint {
             mtime: 11,
             hash: "bundle-a".into(),
         }));
-        assert!(!entry.is_verified_for(&BundleFingerprint {
+        entry.hash = format!("{STAT_FINGERPRINT_PREFIX}bundle-a");
+        assert!(!entry.matches_and_migrate(&BundleFingerprint {
             mtime: 10,
-            hash: "bundle-b".into(),
+            hash: format!("{STAT_FINGERPRINT_PREFIX}bundle-b"),
         }));
     }
 
     #[test]
-    fn streamed_file_fingerprint_preserves_existing_blake3_cache_values() {
+    fn stat_fingerprint_changes_when_the_module_binary_changes() {
         let directory = tempfile::tempdir().unwrap();
         let bundle = directory.path().join("Large.vst3");
-        let bytes = vec![0x5a; 2 * 1024 * 1024 + 17];
-        std::fs::write(&bundle, &bytes).unwrap();
+        let module = bundle.join("Contents/x86_64-win/Large.vst3");
+        std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+        std::fs::write(&module, [0x5a; 16]).unwrap();
 
-        let fingerprint = file_mtime_and_hash(&bundle).unwrap();
-        assert_eq!(fingerprint.hash, blake3::hash(&bytes).to_string());
+        let before = file_mtime_and_hash(&bundle).unwrap();
+        assert!(before.hash.starts_with(STAT_FINGERPRINT_PREFIX));
+        std::fs::write(&module, [0x5a; 17]).unwrap();
+        let after = file_mtime_and_hash(&bundle).unwrap();
+        assert_ne!(before.hash, after.hash);
+    }
+
+    #[test]
+    fn legacy_content_hash_cache_entry_is_adopted_once_without_rescan() {
+        let fingerprint = BundleFingerprint {
+            mtime: 10,
+            hash: format!("{STAT_FINGERPRINT_PREFIX}current"),
+        };
+        let mut entry = ScanCacheEntry {
+            mtime: 10,
+            hash: "0123456789abcdef".repeat(4),
+            verified: true,
+            descriptors: Vec::new(),
+        };
+
+        assert!(entry.matches_and_migrate(&fingerprint));
+        assert_eq!(entry.hash, fingerprint.hash);
+    }
+
+    #[test]
+    fn cache_save_creates_an_isolated_cache_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_directory = directory.path().join("isolated/cache");
+
+        save_cache(&cache_directory, &ScanCache::default());
+
+        assert!(get_cache_path(&cache_directory).is_file());
     }
 
     #[test]

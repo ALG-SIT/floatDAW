@@ -2,7 +2,7 @@
 
 use float_plugin::{
     AuBackend, BackendKind, BuiltInBackend, ClapBackend, PluginBackend, PluginCapability,
-    PluginDescriptor, Vst3Backend,
+    PluginDescriptor, PluginScanFailure, Vst3Backend,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -236,7 +236,13 @@ impl PluginCatalogManager {
                     }
                     let report = Vst3Backend.scan_catalog(&vst3_paths, Duration::from_secs(27));
                     descriptors.extend(report.plugins);
-                    Ok::<_, String>((descriptors, report.failures, report.timed_out, au_error))
+                    Ok::<_, String>((
+                        descriptors,
+                        report.failures,
+                        report.timed_out,
+                        report.uninspected,
+                        au_error,
+                    ))
                 });
                 let Ok(mut state) = manager.state.lock() else {
                     return;
@@ -245,8 +251,11 @@ impl PluginCatalogManager {
                     return;
                 }
                 match result {
-                    Ok(Ok((descriptors, failures, timed_out, au_error))) => {
+                    Ok(Ok((descriptors, failures, timed_out, uninspected, au_error))) => {
                         let mut plugins = catalog_entries(descriptors, &state.disabled);
+                        if timed_out {
+                            merge_previous_partial_vst3(&mut plugins, &state.plugins, &failures);
+                        }
                         for failure in &failures {
                             let id = format!("vst3:{}", failure.bundle.display());
                             plugins.push(PluginCatalogEntry {
@@ -272,14 +281,8 @@ impl PluginCatalogManager {
                         } else {
                             PluginScanPhase::Failed
                         };
-                        state.status.error = au_error.or_else(|| {
-                            (!failures.is_empty()).then(|| {
-                                format!(
-                                    "{} plugin candidates could not be inspected",
-                                    failures.len()
-                                )
-                            })
-                        });
+                        state.status.error =
+                            scan_error_message(timed_out, uninspected, failures.len(), au_error);
                         state.status.discovered = plugins.len();
                         state.plugins = plugins;
                         if let Some(path) = &state.cache_path {
@@ -387,6 +390,49 @@ fn plugin_key(backend: BackendKind, id: &str) -> String {
     format!("{backend}:{id}")
 }
 
+fn merge_previous_partial_vst3(
+    plugins: &mut Vec<PluginCatalogEntry>,
+    previous: &[PluginCatalogEntry],
+    failures: &[PluginScanFailure],
+) {
+    plugins.extend(
+        previous
+            .iter()
+            .filter(|entry| {
+                entry.backend == BackendKind::Vst3
+                    && entry.available
+                    && entry.bundle_path.as_ref().is_some_and(|bundle| {
+                        bundle.exists()
+                            && !failures.iter().any(|failure| {
+                                failure.bundle == *bundle
+                                    && !failure.reason.starts_with("scan deadline exceeded")
+                            })
+                    })
+            })
+            .cloned(),
+    );
+    plugins.sort_by(|left, right| left.id.cmp(&right.id));
+    plugins.dedup_by(|left, right| left.id == right.id);
+}
+
+fn scan_error_message(
+    timed_out: bool,
+    uninspected: usize,
+    failure_count: usize,
+    au_error: Option<String>,
+) -> Option<String> {
+    if timed_out {
+        return Some(format!(
+            "partial plugin catalog: {uninspected} VST3 candidate{} not inspected before the scan deadline",
+            if uninspected == 1 { " was" } else { "s were" }
+        ));
+    }
+    au_error.or_else(|| {
+        (failure_count != 0)
+            .then(|| format!("{failure_count} plugin candidates could not be inspected"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,6 +520,67 @@ mod tests {
             manager
                 .start_scan(&crate::settings::PluginSettings::default())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn completed_timeout_status_explicitly_reports_a_partial_catalog() {
+        let error = scan_error_message(true, 4, 1, None).unwrap();
+        assert_eq!(
+            error,
+            "partial plugin catalog: 4 VST3 candidates were not inspected before the scan deadline"
+        );
+    }
+
+    #[test]
+    fn partial_rescan_keeps_previously_verified_uninspected_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let retained_bundle = temporary.path().join("Retained.vst3");
+        let rejected_bundle = temporary.path().join("Rejected.vst3");
+        std::fs::write(&retained_bundle, b"retained").unwrap();
+        std::fs::write(&rejected_bundle, b"rejected").unwrap();
+        let previous = vec![
+            PluginCatalogEntry {
+                id: "vst3:retained".into(),
+                backend: BackendKind::Vst3,
+                name: "Retained".into(),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: Some(retained_bundle.clone()),
+            },
+            PluginCatalogEntry {
+                id: "vst3:rejected".into(),
+                backend: BackendKind::Vst3,
+                name: "Rejected".into(),
+                role: PluginCapability::Effect,
+                available: true,
+                availability_reason: None,
+                enabled: true,
+                bundle_path: Some(rejected_bundle.clone()),
+            },
+        ];
+        let failures = vec![
+            PluginScanFailure {
+                bundle: retained_bundle,
+                reason: "scan deadline exceeded".into(),
+            },
+            PluginScanFailure {
+                bundle: rejected_bundle,
+                reason: "plugin scanner terminated unexpectedly".into(),
+            },
+        ];
+        let mut current = Vec::new();
+
+        merge_previous_partial_vst3(&mut current, &previous, &failures);
+
+        assert_eq!(
+            current
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vst3:retained"]
         );
     }
 
