@@ -523,6 +523,20 @@ impl ToolApi {
         snapshot: &float_engine::EngineSnapshot,
         track_id: TrackId,
     ) -> ToolResult<TrackDetail> {
+        Self::track_detail_with_health_from(
+            snapshot,
+            track_id,
+            &plugin_health_views(snapshot.plugin_health()),
+        )
+    }
+
+    /// Builds a track detail using health already projected from the same snapshot.
+    /// Bulk readers avoid rebuilding all instances' diagnostics for every track.
+    pub fn track_detail_with_health_from(
+        snapshot: &float_engine::EngineSnapshot,
+        track_id: TrackId,
+        plugin_health: &[PluginHealthView],
+    ) -> ToolResult<TrackDetail> {
         let track = snapshot
             .project()
             .track(track_id)
@@ -536,10 +550,7 @@ impl ToolApi {
             mute: track.mute(),
             solo: track.solo(),
             effects: track.chain().to_vec(),
-            plugin_health: plugin_health_for_effects(
-                &plugin_health_views(snapshot.plugin_health()),
-                track.chain(),
-            ),
+            plugin_health: plugin_health_for_effects(plugin_health, track.chain()),
             automation: track.automation().to_vec(),
             clips: track
                 .clips()
@@ -2523,7 +2534,12 @@ impl ToolApi {
     /// Starts the runtime transport without creating a project Command.
     pub fn transport_play(&self) -> ToolResult<TransportStateView> {
         let transport = self.service.transport();
-        transport.play();
+        if !transport.play() {
+            return Err(ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "Playback is temporarily unavailable while a project handoff or plug-in state save is in progress",
+            ));
+        }
         Ok(TransportStateView::from_transport(&transport))
     }
 
@@ -2537,7 +2553,12 @@ impl ToolApi {
     /// Seeks the runtime transport to an absolute project sample.
     pub fn transport_seek(&self, sample: u64) -> ToolResult<TransportStateView> {
         let transport = self.service.transport();
-        transport.seek(sample);
+        if !transport.seek(sample) {
+            return Err(ToolError::new(
+                ToolErrorCode::NotAvailable,
+                "Seeking is temporarily unavailable while a project handoff is in progress",
+            ));
+        }
         Ok(TransportStateView::from_transport(&transport))
     }
 
@@ -3047,6 +3068,9 @@ pub struct RejectDraftResult {
 pub struct TransportStateView {
     /// Whether timeline advancement is enabled.
     pub playing: bool,
+    /// Whether stopped plug-in state acquisition temporarily reserves transport.
+    #[serde(default)]
+    pub plugin_state_capture_active: bool,
     /// Current absolute project sample.
     pub position_sample: u64,
     /// Whether loop playback is enabled.
@@ -3063,6 +3087,7 @@ impl TransportStateView {
     fn from_transport(transport: &float_engine::TransportControl) -> Self {
         Self {
             playing: transport.is_playing(),
+            plugin_state_capture_active: transport.plugin_state_capture_active(),
             position_sample: transport.position(),
             loop_enabled: transport.loop_enabled(),
             loop_start: transport.loop_start(),
@@ -4227,6 +4252,7 @@ fn summarize_plan_scope(diff: &StructuredDiff) -> String {
             float_core::DiffTarget::Project
             | float_core::DiffTarget::Media(_)
             | float_core::DiffTarget::CreativeIntent(_)
+            | float_core::DiffTarget::AutomationPoint { .. }
             | float_core::DiffTarget::Marker(_)
             | float_core::DiffTarget::TempoChange(_)
             | float_core::DiffTarget::MeterChange(_) => project = true,

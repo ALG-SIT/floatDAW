@@ -277,6 +277,13 @@ pub trait AudioOutputStream {
     fn stop(&self) -> Result<(), AudioError>;
     /// Returns structured runtime events accumulated by the stream.
     fn poll_events(&mut self) -> Vec<BackendEvent>;
+    /// Most recent frame count actually delivered by the host callback.
+    ///
+    /// Hosts may round or change a requested fixed buffer. `None` means the
+    /// adapter has not observed a callback or does not expose this measurement.
+    fn actual_callback_frames(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// v3 §5.1 backend adapter. CPAL is confined to `cpal_backend`.

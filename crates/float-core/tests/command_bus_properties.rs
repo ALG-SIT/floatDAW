@@ -559,9 +559,14 @@ fn snapshot_undo_redo_roundtrip_restores_project_state() {
     assert!(matches!(result, ApplyBatchResult::Committed(_)));
     let after = bus.project().clone();
 
-    bus.undo(&permissive_policy(16), false).unwrap();
+    let policy = permissive_policy(16);
+    assert!(matches!(
+        bus.undo(&policy, false),
+        Err(CommandError::ConfirmationRequired { kind: None })
+    ));
+    bus.undo(&policy, true).unwrap();
     assert_eq!(bus.project(), &before);
-    bus.redo(&permissive_policy(16), false).unwrap();
+    bus.redo(&policy, false).unwrap();
     assert_eq!(bus.project(), &after);
     assert_eq!(bus.revision().get(), 3);
 }
@@ -607,7 +612,12 @@ fn batch_can_add_track_then_add_clip_to_that_track_and_undo_both() {
     assert!(bus.project().clip(clip_id(20)).is_some());
     assert_eq!(bus.history().len(), 1);
 
-    bus.undo(&permissive_policy(16), false).unwrap();
+    let policy = permissive_policy(16);
+    assert!(matches!(
+        bus.undo(&policy, false),
+        Err(CommandError::ConfirmationRequired { kind: None })
+    ));
+    bus.undo(&policy, true).unwrap();
     assert_eq!(bus.project(), &before);
 }
 

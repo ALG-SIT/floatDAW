@@ -23,15 +23,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use autosave::{
-    AUTOSAVE_DIR, AutosaveCandidate, DEFAULT_AUTOSAVE_GENERATIONS, latest_valid_autosave,
-    list_autosaves, write_autosave,
+    AUTOSAVE_DIR, AutosaveCandidate, DEFAULT_AUTOSAVE_GENERATIONS, current_manifest_fingerprint,
+    latest_valid_autosave, list_autosaves, write_autosave, write_autosave_with_base_manifest,
 };
 pub use export::{
     Anonymization, ExportPolicy, Granularity, SharedAnalysisDelta, SharedMetadata,
     SharedOutputFeatures, SharedRecord, anonymize_batch, anonymize_intent, anonymize_string,
     anonymize_uuid, export_journal_records,
 };
-pub use gc::{DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, read_gc_ledger, run_gc};
+pub use gc::{
+    DEFAULT_GC_GRACE_SECONDS, GC_LEDGER, GcEntry, GcReport, RECOVERY_GC_CANDIDATES,
+    RecoveryGcCandidate, read_gc_ledger, record_recovery_plugin_state_candidates, run_gc,
+};
 pub use history_log::{
     HISTORY_LOG, HistoryActorLog, HistoryLogRecord, HistoryLogWriter, ReadHistoryLog,
     append_history_record, read_history_log, repair_history_log,

@@ -5,14 +5,16 @@ use std::fs;
 use std::path::Path;
 
 use float_core::{
-    MediaAsset, MediaId, MediaStorageMode, MixerState, Project, ProjectId, ProjectMeta,
-    ProjectRevision, TempoMap, TimeSignature, Track, TrackId, TrackKind,
+    Actor, ApplyContext, Batch, Command, CommandBus, InsertEffect, LoadPluginPreset, MediaAsset,
+    MediaId, MediaStorageMode, MixerState, PermissionLevel, Project, ProjectId, ProjectMeta,
+    ProjectRevision, TempoMap, TimeSignature, Timestamp, Track, TrackId, TrackKind,
 };
 use float_persist::{
     HistoryActorLog, HistoryLogRecord, LoadDecision, SAVE_STEPS, SaveControl, SaveStep,
     SessionGuard, SessionState, append_history_record, inspect_session, latest_valid_autosave,
-    load_project, read_gc_ledger, read_history_log, repair_history_log, run_gc, save_project,
-    save_project_with_observer, stage_file, write_autosave,
+    load_project, read_gc_ledger, read_history_log, record_recovery_plugin_state_candidates,
+    repair_history_log, run_gc, save_project, save_project_with_observer, stage_file,
+    store_plugin_state, write_autosave,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -419,6 +421,87 @@ fn autosave_rotation_prunes_old_generations() {
 }
 
 #[test]
+fn autosave_reuses_only_an_identical_valid_latest_generation() {
+    let dir = TempDir::new().unwrap();
+    let proxy_ref = "media/proxy/a.wav";
+    write_media_files(dir.path(), proxy_ref);
+    let project = project_with_media("idle", proxy_ref);
+    let first = write_autosave(
+        dir.path(),
+        &project,
+        ProjectRevision::new(5),
+        "test-v1",
+        0,
+        10,
+    )
+    .unwrap();
+
+    // Twenty idle timer ticks preserve the original recovery point and slot count.
+    for sequence in 1..=20 {
+        let reused = write_autosave(
+            dir.path(),
+            &project,
+            ProjectRevision::new(5),
+            "test-v1",
+            sequence,
+            10,
+        )
+        .unwrap();
+        assert_eq!(reused, first);
+        assert_eq!(float_persist::list_autosaves(dir.path()).len(), 1);
+    }
+    assert_eq!(latest_valid_autosave(dir.path()).unwrap().revision.get(), 5);
+
+    // Revision, project bytes, and envelope app version each participate in identity.
+    let changed_revision = write_autosave(
+        dir.path(),
+        &project,
+        ProjectRevision::new(6),
+        "test-v1",
+        21,
+        10,
+    )
+    .unwrap();
+    assert_ne!(changed_revision, first);
+    let changed_bytes = project_with_media("edited at same revision", proxy_ref);
+    let changed_project = write_autosave(
+        dir.path(),
+        &changed_bytes,
+        ProjectRevision::new(6),
+        "test-v1",
+        22,
+        10,
+    )
+    .unwrap();
+    assert_ne!(changed_project, changed_revision);
+    let changed_version = write_autosave(
+        dir.path(),
+        &changed_bytes,
+        ProjectRevision::new(6),
+        "test-v2",
+        23,
+        10,
+    )
+    .unwrap();
+    assert_ne!(changed_version, changed_project);
+
+    // A corrupt newest generation is never reused, even if the intended bytes match.
+    fs::write(&changed_version, b"corrupt").unwrap();
+    let repaired = write_autosave(
+        dir.path(),
+        &changed_bytes,
+        ProjectRevision::new(6),
+        "test-v2",
+        24,
+        10,
+    )
+    .unwrap();
+    assert_ne!(repaired, changed_version);
+    assert_eq!(latest_valid_autosave(dir.path()).unwrap().revision.get(), 6);
+    assert_eq!(float_persist::list_autosaves(dir.path()).len(), 5);
+}
+
+#[test]
 fn autosave_sequence_continues_across_process_restart() {
     let dir = TempDir::new().unwrap();
     let proxy_ref = "media/proxy/a.wav";
@@ -450,6 +533,52 @@ fn autosave_sequence_continues_across_process_restart() {
         20
     );
     assert_eq!(float_persist::list_autosaves(dir.path()).len(), 10);
+}
+
+#[test]
+fn autosave_lineage_is_optional_and_roundtrips_without_changing_project_state() {
+    let dir = TempDir::new().unwrap();
+    let project = project_with_media("lineage", "media/proxy/lineage.wav");
+    save_project(dir.path(), &project, ProjectRevision::new(5), "test").unwrap();
+    let base = float_persist::current_manifest_fingerprint(dir.path())
+        .unwrap()
+        .unwrap();
+    float_persist::write_autosave_with_base_manifest(
+        dir.path(),
+        &project,
+        ProjectRevision::new(5),
+        "test",
+        1,
+        10,
+        Some(base.clone()),
+    )
+    .unwrap();
+
+    let candidate = latest_valid_autosave(dir.path()).unwrap();
+    assert_eq!(candidate.base_manifest_hash.as_deref(), Some(base.as_str()));
+    assert_eq!(
+        candidate.loaded.project().meta().project_id(),
+        project.meta().project_id()
+    );
+    assert_eq!(candidate.loaded.project().tracks(), project.tracks());
+    assert_eq!(candidate.loaded.project().pool(), project.pool());
+    let committed =
+        float_persist::serialize_project_json(&project, ProjectRevision::new(5), "test").unwrap();
+    assert!(
+        !String::from_utf8(committed)
+            .unwrap()
+            .contains("recovery_base_manifest_hash")
+    );
+
+    float_persist::write_autosave(dir.path(), &project, ProjectRevision::new(5), "test", 2, 10)
+        .unwrap();
+    assert_eq!(
+        latest_valid_autosave(dir.path())
+            .unwrap()
+            .base_manifest_hash,
+        None,
+        "legacy API must remain unbound"
+    );
 }
 
 #[test]
@@ -527,5 +656,150 @@ fn gc_refuses_to_run_while_undo_owning_session_is_live() {
     )
     .unwrap();
     assert!(run_gc(dir.path(), 0, 100).is_err());
+    guard.close().unwrap();
+}
+
+#[test]
+fn recovery_only_plugin_candidates_are_durable_and_collected_safely() {
+    let dir = TempDir::new().unwrap();
+    let project = project_with_media("candidate", "media/proxy/a.wav");
+    save_project(dir.path(), &project, ProjectRevision::new(4), "test").unwrap();
+
+    let bytes = b"opaque plugin state captured for autosave";
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    // The ledger is committed before the caller attempts to write the blob. This
+    // protects the crash/failure gap where no autosave or manifest can reference it.
+    record_recovery_plugin_state_candidates(dir.path(), 4, std::slice::from_ref(&hash), 100)
+        .unwrap();
+    let blob_path = dir.path().join(float_persist::PLUGIN_STATE_DIR).join(&hash);
+    assert!(!blob_path.exists());
+    assert_eq!(
+        run_gc(dir.path(), 1_000, 10_000)
+            .unwrap()
+            .kept_pending_save
+            .len(),
+        1
+    );
+
+    // A later save alone does not make an in-grace candidate collectible.
+    store_plugin_state(dir.path(), bytes).unwrap();
+    save_project(dir.path(), &project, ProjectRevision::new(5), "test").unwrap();
+    assert_eq!(
+        run_gc(dir.path(), 1_000, 500).unwrap().kept_in_grace.len(),
+        1
+    );
+
+    // Once unreferenced, outside grace, and older than a committed generation,
+    // the candidate is removed even if the attempted blob write never happened.
+    let report = run_gc(dir.path(), 1_000, 10_000).unwrap();
+    assert_eq!(
+        report.deleted,
+        vec![format!("{}/{}", float_persist::PLUGIN_STATE_DIR, hash)]
+    );
+    assert!(!blob_path.exists());
+}
+
+#[test]
+fn recovery_plugin_candidates_respect_autosave_liveness_and_validate_hashes() {
+    let dir = TempDir::new().unwrap();
+    let project = project_with_media("candidate", "media/proxy/a.wav");
+    save_project(dir.path(), &project, ProjectRevision::new(8), "test").unwrap();
+    let hash = blake3::hash(b"state").to_hex().to_string();
+    record_recovery_plugin_state_candidates(dir.path(), 8, std::slice::from_ref(&hash), 1).unwrap();
+    store_plugin_state(dir.path(), b"state").unwrap();
+
+    let instance = float_core::InstanceId::from_uuid(id(800));
+    let mut bus = CommandBus::new(project.clone());
+    bus.apply_batch(
+        Batch::new(
+            "candidate state",
+            vec![
+                Command::InsertEffect(InsertEffect {
+                    track: TrackId::from_uuid(id(2)),
+                    instance,
+                    plugin_id: "builtin:float.eq".to_owned(),
+                    at: 0,
+                }),
+                Command::LoadPluginPreset(LoadPluginPreset {
+                    instance,
+                    preset_ref: hash.clone(),
+                }),
+            ],
+        ),
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(1),
+            float_core::CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+        ),
+    )
+    .unwrap();
+    write_autosave(
+        dir.path(),
+        bus.project(),
+        ProjectRevision::new(8),
+        "test",
+        1,
+        10,
+    )
+    .unwrap();
+
+    // Candidate syntax is checked before it can enter the durable ledger.
+    assert!(
+        record_recovery_plugin_state_candidates(dir.path(), 8, &["../outside".into()], 1).is_err()
+    );
+
+    // The autosave can be the only remaining reference after the candidate blob was
+    // written, and remains protected even when the grace period has expired.
+    let report = run_gc(dir.path(), 0, 10_000).unwrap();
+    assert_eq!(
+        report.kept_live,
+        vec![format!("{}/{}", float_persist::PLUGIN_STATE_DIR, hash)]
+    );
+    assert!(
+        dir.path()
+            .join(float_persist::PLUGIN_STATE_DIR)
+            .join(&hash)
+            .exists()
+    );
+
+    // Once the projection is committed, the current manifest protects the blob.
+    save_project(dir.path(), bus.project(), ProjectRevision::new(8), "test").unwrap();
+    let report = run_gc(dir.path(), 0, 10_000).unwrap();
+    assert_eq!(
+        report.kept_live,
+        vec![format!("{}/{}", float_persist::PLUGIN_STATE_DIR, hash)]
+    );
+
+    // Re-register and retire that current generation. The backup remains a recovery
+    // source and therefore continues protecting the state reference.
+    record_recovery_plugin_state_candidates(dir.path(), 8, std::slice::from_ref(&hash), 1).unwrap();
+    for autosave in float_persist::list_autosaves(dir.path()) {
+        fs::remove_file(autosave).unwrap();
+    }
+    save_project(dir.path(), &project, ProjectRevision::new(9), "test").unwrap();
+    let report = run_gc(dir.path(), 0, 10_000).unwrap();
+    assert!(
+        report
+            .kept_live
+            .contains(&format!("{}/{}", float_persist::PLUGIN_STATE_DIR, hash))
+    );
+}
+
+#[test]
+fn startup_gc_sweeps_under_its_own_exclusive_lease() {
+    let dir = TempDir::new().unwrap();
+    let project = project_with_media("startup gc", "media/proxy/a.wav");
+    save_project(dir.path(), &project, ProjectRevision::new(9), "test").unwrap();
+    let hash = blake3::hash(b"retired startup state").to_hex().to_string();
+    record_recovery_plugin_state_candidates(dir.path(), 8, std::slice::from_ref(&hash), 1).unwrap();
+    store_plugin_state(dir.path(), b"retired startup state").unwrap();
+    let (guard, _) = SessionGuard::acquire(dir.path(), 100).unwrap();
+    assert!(run_gc(dir.path(), 0, 100).is_err());
+    let report = guard.run_startup_gc(0, 100).unwrap();
+    assert_eq!(
+        report.deleted,
+        vec![format!("{}/{hash}", float_persist::PLUGIN_STATE_DIR)]
+    );
+    assert!(SessionGuard::acquire(dir.path(), 101).is_err());
     guard.close().unwrap();
 }

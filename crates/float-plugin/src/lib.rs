@@ -1892,6 +1892,7 @@ impl PluginBackend for Vst3Backend {
                 chain: float_plugin_sandbox::SandboxGainChain::local_fallback(0),
                 parameters,
                 parameter_values: Mutex::new(BTreeMap::from([("vst3:0".to_owned(), 1.0)])),
+                output_delay: LegacySandboxOutputDelay::default(),
             }));
         }
 
@@ -1927,6 +1928,7 @@ impl PluginBackend for Vst3Backend {
             chain,
             parameters: params,
             parameter_values: Mutex::new(parameter_values),
+            output_delay: LegacySandboxOutputDelay::default(),
         }))
     }
 }
@@ -1973,6 +1975,125 @@ pub struct Vst3Instance {
     chain: float_plugin_sandbox::SandboxGainChain,
     parameters: &'static [ParameterMetadata],
     parameter_values: Mutex<BTreeMap<String, f64>>,
+    output_delay: LegacySandboxOutputDelay,
+}
+
+/// Adapts the sandbox's previous-block output contract to arbitrary callback
+/// sizes while preserving its reported one-block latency. Storage is inline
+/// and bounded so processing never allocates.
+struct LegacySandboxOutputDelay {
+    samples: [f32; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 4],
+    previous_input: [f32; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2],
+    read: usize,
+    write: usize,
+    len_frames: usize,
+    previous_frames: usize,
+}
+
+impl Default for LegacySandboxOutputDelay {
+    fn default() -> Self {
+        let mut delay = Self {
+            samples: [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 4],
+            previous_input: [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2],
+            read: 0,
+            write: 0,
+            len_frames: 0,
+            previous_frames: 0,
+        };
+        for _ in 0..float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES {
+            delay.push_frame(0.0, 0.0);
+        }
+        delay
+    }
+}
+
+impl LegacySandboxOutputDelay {
+    const CAPACITY_FRAMES: usize = float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2;
+
+    fn push_frame(&mut self, left: f32, right: f32) {
+        // Push-then-pop occupancy is at most 256 frames, even when a full
+        // prior block precedes a one-frame current block.
+        if self.len_frames >= Self::CAPACITY_FRAMES {
+            return;
+        }
+        self.samples[self.write * 2] = left;
+        self.samples[self.write * 2 + 1] = right;
+        self.write = (self.write + 1) % Self::CAPACITY_FRAMES;
+        self.len_frames += 1;
+    }
+
+    fn pop_frame(&mut self) -> (f32, f32) {
+        if self.len_frames == 0 {
+            return (0.0, 0.0);
+        }
+        let frame = (self.samples[self.read * 2], self.samples[self.read * 2 + 1]);
+        self.read = (self.read + 1) % Self::CAPACITY_FRAMES;
+        self.len_frames -= 1;
+        frame
+    }
+}
+
+fn queue_previous_block(
+    delay: &mut LegacySandboxOutputDelay,
+    frames: usize,
+    ready: bool,
+    mut output_frame: impl FnMut(usize) -> Option<(f32, f32)>,
+) {
+    if ready {
+        for frame in 0..frames {
+            if let Some((left, right)) = output_frame(frame) {
+                delay.push_frame(left, right);
+            } else {
+                delay.push_frame(0.0, 0.0);
+            }
+        }
+    } else {
+        // Keep the old adapter's dry fallback, but use the preceding input
+        // block so fallback audio follows the same fixed-latency timeline.
+        // The chain's output buffer can contain stale data after an underrun.
+        for frame in 0..frames {
+            delay.push_frame(
+                delay.previous_input[frame * 2],
+                delay.previous_input[frame * 2 + 1],
+            );
+        }
+    }
+}
+
+fn process_legacy_sandbox_audio(
+    chain: &float_plugin_sandbox::SandboxGainChain,
+    delay: &mut LegacySandboxOutputDelay,
+    samples: &mut [f32],
+) {
+    let frames = samples.len() / 2;
+    let mut offset = 0;
+    while offset < frames {
+        let chunk_frames =
+            (frames - offset).min(float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES);
+        let mut input = [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2];
+        input[..chunk_frames * 2]
+            .copy_from_slice(&samples[offset * 2..(offset + chunk_frames) * 2]);
+
+        let _ = chain.begin_block(chunk_frames);
+        for frame in 0..chunk_frames {
+            let _ = chain.set_input_frame(frame, input[frame * 2], input[frame * 2 + 1]);
+        }
+        let ready = chain.process_block_rt(chunk_frames);
+
+        queue_previous_block(delay, delay.previous_frames, ready, |frame| {
+            chain.output_frame(frame)
+        });
+
+        for frame in 0..chunk_frames {
+            let (left, right) = delay.pop_frame();
+            let sample = (offset + frame) * 2;
+            samples[sample] = left;
+            samples[sample + 1] = right;
+        }
+        delay.previous_input[..chunk_frames * 2].copy_from_slice(&input[..chunk_frames * 2]);
+        delay.previous_frames = chunk_frames;
+        offset += chunk_frames;
+    }
 }
 
 impl PluginInstance for Vst3Instance {
@@ -2022,33 +2143,7 @@ impl PluginInstance for Vst3Instance {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        let frames = samples.len() / 2;
-        let mut offset = 0;
-        while offset < frames {
-            let chunk_frames =
-                (frames - offset).min(float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES);
-            let mut input = [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2];
-            let mut output = [0.0; float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES * 2];
-            input[..chunk_frames * 2]
-                .copy_from_slice(&samples[offset * 2..(offset + chunk_frames) * 2]);
-
-            let _ = self.chain.begin_block(chunk_frames);
-            for f in 0..chunk_frames {
-                let _ = self
-                    .chain
-                    .set_input_frame(f, input[f * 2], input[f * 2 + 1]);
-            }
-            self.chain.process_block_rt(chunk_frames);
-            for f in 0..chunk_frames {
-                if let Some((l, r)) = self.chain.output_frame(f) {
-                    output[f * 2] = l;
-                    output[f * 2 + 1] = r;
-                }
-            }
-            samples[offset * 2..(offset + chunk_frames) * 2]
-                .copy_from_slice(&output[..chunk_frames * 2]);
-            offset += chunk_frames;
-        }
+        process_legacy_sandbox_audio(&self.chain, &mut self.output_delay, samples);
     }
 
     fn save_state(&self) -> Result<Vec<u8>, PluginError> {
@@ -2153,6 +2248,7 @@ impl PluginBackend for AuBackend {
             chain,
             parameters: params,
             parameter_values: Mutex::new(parameter_values),
+            output_delay: LegacySandboxOutputDelay::default(),
         }))
     }
 }
@@ -2162,6 +2258,7 @@ pub struct AuInstance {
     chain: float_plugin_sandbox::SandboxGainChain,
     parameters: &'static [ParameterMetadata],
     parameter_values: Mutex<BTreeMap<String, f64>>,
+    output_delay: LegacySandboxOutputDelay,
 }
 
 impl PluginInstance for AuInstance {
@@ -2205,28 +2302,7 @@ impl PluginInstance for AuInstance {
     }
 
     fn process(&mut self, samples: &mut [f32]) {
-        let frames = samples.len() / 2;
-        let mut offset = 0;
-        while offset < frames {
-            let chunk_frames =
-                (frames - offset).min(float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES);
-            let _ = self.chain.begin_block(chunk_frames);
-            for frame in 0..chunk_frames {
-                let sample = (offset + frame) * 2;
-                let _ = self
-                    .chain
-                    .set_input_frame(frame, samples[sample], samples[sample + 1]);
-            }
-            let _ = self.chain.process_block_rt(chunk_frames);
-            for frame in 0..chunk_frames {
-                if let Some((left, right)) = self.chain.output_frame(frame) {
-                    let sample = (offset + frame) * 2;
-                    samples[sample] = left;
-                    samples[sample + 1] = right;
-                }
-            }
-            offset += chunk_frames;
-        }
+        process_legacy_sandbox_audio(&self.chain, &mut self.output_delay, samples);
     }
 
     fn save_state(&self) -> Result<Vec<u8>, PluginError> {
@@ -2537,11 +2613,60 @@ mod tests {
             Err(PluginError::InvalidParameter(parameter)) if parameter == "vst3:0"
         ));
 
-        let mut warmup = [1.0, -1.0, 0.5, -0.5];
-        let mut samples = [0.125, -0.125, 0.25, -0.25];
+        let mut warmup = [1.0, -1.0].repeat(128);
+        let mut samples = [0.125, -0.125].repeat(128);
         instance.process(&mut warmup);
         instance.process(&mut samples);
-        assert_eq!(samples, [0.25, -0.25, 0.125, -0.125]);
+        assert_eq!(samples, [0.25, -0.25].repeat(128));
+    }
+
+    #[test]
+    fn vst3_legacy_adapter_preserves_stream_order_with_fixed_latency() {
+        let backend = Vst3Backend;
+        let id = PluginId {
+            backend: BackendKind::Vst3,
+            id: "mock.vst3.gain".to_owned(),
+        };
+        let mut instance = backend.instantiate(&id, 48_000).unwrap();
+        // Several large and short callbacks exercise the 128-frame chunker,
+        // including variable chunk sizes at callback and final-tail boundaries.
+        let callback_frames = [960, 960, 960, 37, 2, 128, 511, 960];
+        let total_frames: usize = callback_frames.iter().sum();
+        let input: Vec<f32> = (0..total_frames as u32)
+            .flat_map(|frame| [frame as f32, -(frame as f32)])
+            .collect();
+        let mut actual = Vec::with_capacity(input.len());
+        let mut offset_frames = 0;
+        for callback_size in callback_frames {
+            let start = offset_frames * 2;
+            let end = (offset_frames + callback_size) * 2;
+            let mut callback = input[start..end].to_vec();
+            instance.process(&mut callback);
+            actual.extend(callback);
+            offset_frames += callback_size;
+        }
+
+        assert_eq!(&actual[..128 * 2], &[0.0; 128 * 2]);
+        assert_eq!(&actual[128 * 2..], &input[..input.len() - 128 * 2]);
+    }
+
+    #[test]
+    fn legacy_output_delay_uses_delayed_dry_fallback_without_stale_output() {
+        let mut delay = LegacySandboxOutputDelay::default();
+        for _ in 0..float_plugin_sandbox::DEFAULT_SANDBOX_BLOCK_FRAMES {
+            assert_eq!(delay.pop_frame(), (0.0, 0.0));
+        }
+
+        delay.previous_input[..8].copy_from_slice(&[1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]);
+        queue_previous_block(&mut delay, 4, false, |frame| {
+            Some((100.0 + frame as f32, -100.0 - frame as f32))
+        });
+        for frame in 0..4 {
+            assert_eq!(
+                delay.pop_frame(),
+                (frame as f32 + 1.0, -(frame as f32 + 1.0))
+            );
+        }
     }
 
     #[test]

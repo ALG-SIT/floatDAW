@@ -1101,6 +1101,9 @@ fn sandbox_transport_info_push_and_read() {
         time_sig_denominator: 4,
         flags: TRANSPORT_FLAG_PLAYING | TRANSPORT_FLAG_VALID,
         _reserved: [0; 3],
+        cycle_start_music: 4.0,
+        cycle_end_music: 12.0,
+        timeline_epoch: 7,
     };
     chain.push_transport_info(info);
 }

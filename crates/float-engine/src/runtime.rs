@@ -12,9 +12,10 @@ use crate::transport::{TransportState, transport_pair};
 use crate::{
     CallbackTimingProbe, CallbackTimingSummary, CompiledGraph, DeadlineWorkerPool,
     GainReductionSnapshot, InstanceMeterSnapshot, MasterMeterSnapshot, MasterSpectrumSnapshot,
-    PluginHealthSnapshot, RtCallback, TransportControl, TransportRenderContext, WorkerPoolConfig,
+    PluginHealthSnapshot, PluginParameterMap, RtCallback, TransportControl, TransportRenderContext,
+    WorkerPoolConfig,
 };
-use float_core::{BeatTick, InstanceId, Project, SampleTime, TrackId};
+use float_core::{BeatTick, InstanceId, PluginBackendKind, Project, SampleTime, TrackId};
 
 /// Runtime graph retirement and callback counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -73,6 +74,9 @@ struct GraphRuntime {
     retire_plans: Vec<RetirePlan>,
     graph_swaps: u64,
     graphs_retired: u64,
+    /// Static parameter descriptors of the published graph. The map is built once per
+    /// publication and shared by every snapshot instead of deep-cloning names and units.
+    plugin_parameters_cache: std::sync::Mutex<Option<Arc<PluginParameterMap>>>,
 }
 
 struct RtMetricsProbe {
@@ -115,6 +119,7 @@ impl GraphRuntime {
             retire_plans: Vec::new(),
             graph_swaps: 0,
             graphs_retired: 0,
+            plugin_parameters_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -122,6 +127,10 @@ impl GraphRuntime {
         let handle = self.handle.as_ref().expect("runtime handle must exist");
         let graph = Shared::new(handle, graph);
         let retired = self.current.replace(graph);
+        *self
+            .plugin_parameters_cache
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let plan = RetirePlan {
             drop_audit: retired.drop_audit(),
         };
@@ -133,6 +142,14 @@ impl GraphRuntime {
 
     fn update_parameters(&self, project: &float_core::Project) -> bool {
         self.current.get().update_parameters(project)
+    }
+
+    fn can_update_mix_parameters(&self, project: &float_core::Project) -> bool {
+        self.current.get().can_update_mix_parameters(project)
+    }
+
+    fn update_mix_parameters(&self, project: &float_core::Project) -> bool {
+        self.current.get().update_mix_parameters(project)
     }
 
     fn update_effect_parameters(&self, updates: &[(InstanceId, String, f64)]) -> bool {
@@ -165,12 +182,16 @@ impl GraphRuntime {
         graph.plugin_health()
     }
 
-    fn plugin_parameters(
-        &self,
-    ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
-    {
+    fn plugin_parameters(&self) -> Arc<PluginParameterMap> {
+        let mut cache = self
+            .plugin_parameters_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let graph = self.current.get();
-        graph.plugin_parameters()
+        if cache.is_none() {
+            *cache = Some(Arc::new(graph.plugin_parameters()));
+        }
+        Arc::clone(cache.as_ref().expect("parameter cache initialized"))
     }
 
     fn take_track_meters(&self) -> Vec<(TrackId, f32, f32)> {
@@ -221,6 +242,7 @@ impl GraphRuntime {
             mut retire_plans,
             graph_swaps,
             mut graphs_retired,
+            plugin_parameters_cache: _,
         } = self;
         let cell = Arc::try_unwrap(current).map_err(|_| RuntimeShutdownError::RtStillAttached)?;
         let final_graph = cell.into_inner();
@@ -329,6 +351,8 @@ impl PlaybackRuntime {
             transition: OutputTransition::default(),
             active_parameter_revision: 0,
             active_seek_epoch: 0,
+            active_stop_epoch: 0,
+            timeline_epoch: 0,
         })
     }
 
@@ -360,6 +384,8 @@ impl PlaybackRuntime {
                 transition: OutputTransition::default(),
                 active_parameter_revision: 0,
                 active_seek_epoch: 0,
+                active_stop_epoch: 0,
+                timeline_epoch: 0,
             }
         })
     }
@@ -382,6 +408,19 @@ impl PlaybackRuntime {
     /// Updates graph-shape-invariant parameters without replacing the active graph.
     pub fn update_parameters(&self, project: &float_core::Project) -> bool {
         self.graph.update_parameters(project)
+    }
+
+    pub(crate) fn can_update_mix_parameters(&self, project: &float_core::Project) -> bool {
+        self.graph.can_update_mix_parameters(project)
+    }
+
+    pub(crate) fn update_mix_parameters(&self, project: &float_core::Project) -> bool {
+        self.graph.update_mix_parameters(project)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_mix_gain_for_test(&self, track_id: float_core::TrackId) -> Option<f64> {
+        self.graph.current.get().track_mix_gain_for_test(track_id)
     }
 
     /// Updates only parameters explicitly named by one committed effect edit batch.
@@ -458,10 +497,10 @@ impl PlaybackRuntime {
     }
 
     /// Returns dynamic plugin parameters from the published graph.
-    pub fn plugin_parameters(
-        &self,
-    ) -> std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
-    {
+    ///
+    /// The map is shared until the next graph publication; callers must not expect a
+    /// fresh deep copy.
+    pub fn plugin_parameters(&self) -> Arc<PluginParameterMap> {
         self.graph.plugin_parameters()
     }
 
@@ -479,21 +518,54 @@ impl PlaybackRuntime {
         self.graph.current.get().native_plugin_editor(instance)
     }
 
-    /// Stops transport, waits for the one RT callback to leave the graph, and
-    /// captures live external plug-in states on the Service thread.
+    /// Captures live external plug-in states while holding stopped transport.
+    /// If play or recording owns transport, returns all external instances as
+    /// failed without changing transport or contacting plug-in workers.
     pub(crate) fn capture_external_plugin_states(
         &self,
-    ) -> Result<Vec<(InstanceId, Vec<u8>)>, crate::GraphCompileError> {
-        let was_playing = self.transport.is_playing();
-        self.transport.stop();
+        project: &Project,
+    ) -> crate::graph::ExternalPluginStateCapture {
+        let Some(_capture_guard) = self.transport.begin_plugin_state_capture() else {
+            let failed_instances = project
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .filter(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
+                .map(|effect| effect.id())
+                .collect();
+            return crate::graph::ExternalPluginStateCapture {
+                states: Vec::new(),
+                failed_instances,
+            };
+        };
         while self.rt_metrics.callback_active.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        let result = self.graph.current.get().capture_external_plugin_states();
-        if was_playing {
-            self.transport.play();
+        self.graph.current.get().capture_external_plugin_states()
+    }
+
+    pub(crate) fn sandbox_capture_targets(
+        &self,
+        project: &float_core::Project,
+    ) -> Vec<crate::plugin_capture::SandboxCaptureTarget> {
+        self.graph.current.get().sandbox_capture_targets(project)
+    }
+
+    pub(crate) fn matches_sandbox_capture_target(
+        &self,
+        target: &crate::plugin_capture::SandboxCaptureTarget,
+    ) -> bool {
+        self.graph
+            .current
+            .get()
+            .matches_sandbox_capture_target(target)
+    }
+
+    pub(crate) fn capture_hosted_plugin_states(&self) -> crate::graph::ExternalPluginStateCapture {
+        while self.rt_metrics.callback_active.load(Ordering::Acquire) {
+            std::thread::yield_now();
         }
-        result
+        self.graph.current.get().capture_hosted_plugin_states()
     }
 
     /// Drains lock-free post-fader peaks accumulated by the RT graph.
@@ -592,6 +664,8 @@ pub struct RtProcessor {
     transition: OutputTransition,
     active_parameter_revision: u64,
     active_seek_epoch: u64,
+    active_stop_epoch: u64,
+    timeline_epoch: u64,
 }
 
 impl RtProcessor {
@@ -640,9 +714,19 @@ impl RtProcessor {
             return;
         }
         let playing = self.transport.playing();
+        let recording = self.transport.recording();
         let mut position = self.transport.position();
+        let initial_position = position;
         let seek_epoch = self.transport.seek_epoch();
+        let stop_epoch = self.transport.stop_epoch();
+        let stop_changed = stop_epoch != self.active_stop_epoch;
+        if stop_changed {
+            self.active_stop_epoch = stop_epoch;
+        }
         let seek_changed = seek_epoch != self.active_seek_epoch;
+        if seek_changed || stop_changed {
+            self.timeline_epoch = self.timeline_epoch.wrapping_add(1);
+        }
         if seek_changed {
             self.transition.remaining = 0;
             self.transition.initialized = false;
@@ -677,6 +761,9 @@ impl RtProcessor {
         // still runs so an auditioned pad, a live note and a ringing tail are
         // heard, and so a preview gesture is audible with the transport parked.
         active.set_timeline_idle(!playing);
+        if stop_changed {
+            active.request_timeline_stop_release();
+        }
         if !playing {
             active.render_block(
                 position,
@@ -684,9 +771,11 @@ impl RtProcessor {
                 &mut self.events,
                 TransportRenderContext {
                     playing: false,
+                    recording,
                     loop_enabled,
                     loop_start,
                     loop_end,
+                    timeline_epoch: self.timeline_epoch,
                 },
             );
             return;
@@ -716,6 +805,7 @@ impl RtProcessor {
             if loop_enabled && loop_start < loop_end {
                 if position >= loop_end {
                     position = loop_start;
+                    self.timeline_epoch = self.timeline_epoch.wrapping_add(1);
                     self.loop_ramp_in_remaining = declick_samples;
                 }
                 if position < loop_end && position + chunk_frames as u64 > loop_end {
@@ -735,9 +825,11 @@ impl RtProcessor {
                         &mut self.events,
                         TransportRenderContext {
                             playing: true,
+                            recording,
                             loop_enabled,
                             loop_start,
                             loop_end,
+                            timeline_epoch: self.timeline_epoch,
                         },
                     );
                 } else {
@@ -847,6 +939,7 @@ impl RtProcessor {
         // ラップ直後に loop_end に到達している可能性を考慮し、再度ラップ
         if loop_enabled && loop_start < loop_end && position >= loop_end {
             position = loop_start;
+            self.timeline_epoch = self.timeline_epoch.wrapping_add(1);
             self.loop_ramp_in_remaining = declick_samples;
         }
 
@@ -879,7 +972,8 @@ impl RtProcessor {
             self.transition.initialized = true;
         }
 
-        self.transport.advance_to(position);
+        self.transport
+            .advance_if_unchanged(initial_position, position);
         self.processed_blocks = self.processed_blocks.saturating_add(1);
         self.rt_metrics
             .processed_blocks
@@ -930,5 +1024,269 @@ impl Drop for RtProcessor {
         if let Some(active) = self.active_graph.take() {
             active.stop_processing();
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_parameter_cache_tests {
+    use super::*;
+    use crate::{AutomationWrite, BlockEvent, GraphCompiler, PlaybackMedia};
+    use float_core::{
+        AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId,
+        ClipPlacement, Db, EffectInstance, InstanceId, MediaAsset, MediaId, MediaStorageMode,
+        MixerState, PluginBackendKind, PluginId, Project, ProjectId, ProjectMeta, SampleTime,
+        TICKS_PER_QUARTER, TempoMap, TimeSignature, Track, TrackId, TrackKind, TrackMixState,
+    };
+
+    const FOREIGN_ID: u128 = 0x71_001;
+    const BUILTIN_ID: u128 = 0x71_002;
+    const TRACK_ID: u128 = 0x71_003;
+    const CLIP_ID: u128 = 0x71_004;
+    const MEDIA_ID: u128 = 0x71_005;
+    const EXTRA_FOREIGN_ID: u128 = 0x71_006;
+
+    fn project(
+        track_gain: f64,
+        clip_gain: f64,
+        foreign_value: f64,
+        include_extra_foreign: bool,
+    ) -> (Project, PlaybackMedia) {
+        let sample_rate = 48_000;
+        let media_id = MediaId::from_uuid(uuid::Uuid::from_u128(MEDIA_ID));
+        let media = PlaybackMedia::from([(
+            media_id,
+            float_media::MediaBuffer::new(vec![0.25_f32; 256], 2, sample_rate).unwrap(),
+        )]);
+        let clip_len = BeatTick::new(TICKS_PER_QUARTER).unwrap();
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(CLIP_ID)),
+            ClipPlacement::Musical {
+                start: BeatTick::ZERO,
+            },
+            ClipExtent::Musical { len: clip_len },
+            ClipContent::Audio(
+                AudioClipContent::new(
+                    media_id,
+                    SampleTime::ZERO,
+                    128,
+                    float_core::StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::new(clip_gain).unwrap(),
+        )
+        .unwrap();
+
+        let mut foreign = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(FOREIGN_ID)),
+            PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Sandbox gain",
+            0,
+        );
+        foreign.set_param("vst3:0".into(), foreign_value);
+        let builtin = EffectInstance::new(
+            InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID)),
+            PluginId {
+                backend: PluginBackendKind::BuiltIn,
+                id: "float.reverb".into(),
+            },
+            "Reverb",
+            0,
+        );
+        let mut effects = vec![foreign, builtin];
+        if include_extra_foreign {
+            effects.push(EffectInstance::new(
+                InstanceId::from_uuid(uuid::Uuid::from_u128(EXTRA_FOREIGN_ID)),
+                PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "dev.floatdaw.sandbox-gain-test".into(),
+                },
+                "Second sandbox gain",
+                0,
+            ));
+        }
+        let track = Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(TRACK_ID)),
+            TrackKind::Audio,
+            "Audio",
+            vec![clip],
+            effects,
+            Vec::new(),
+            TrackMixState {
+                volume: Db::new(track_gain).unwrap(),
+                ..TrackMixState::default()
+            },
+        );
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                ProjectId::from_uuid(uuid::Uuid::from_u128(FOREIGN_ID + 1)),
+                sample_rate,
+                TempoMap::constant(sample_rate, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "test-proxy",
+                "test-hash",
+                MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+        (project, media)
+    }
+
+    fn runtime(project: &Project, media: &PlaybackMedia) -> PlaybackRuntime {
+        let graph = GraphCompiler::new()
+            .compile(project, media, 1)
+            .expect("compile test project");
+        PlaybackRuntime::new(graph, 32)
+    }
+
+    #[test]
+    fn static_plugin_descriptors_keep_arc_across_mix_and_value_writes() {
+        let (base, media) = project(0.0, 0.0, 0.0, false);
+        let mut runtime = runtime(&base, &media);
+        let initial = runtime.graph.plugin_parameters();
+        let foreign = InstanceId::from_uuid(uuid::Uuid::from_u128(FOREIGN_ID));
+        assert!(initial.contains_key(&foreign));
+
+        let (mix_changed, _) = project(-3.0, -2.0, 0.0, false);
+        assert!(runtime.update_mix_parameters(&mix_changed));
+        let after_mix = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_mix));
+
+        assert!(runtime.update_mix_parameters(&base));
+        let after_mix_undo = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_mix_undo));
+        assert!(runtime.update_mix_parameters(&mix_changed));
+        let after_mix_redo = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_mix_redo));
+
+        assert!(runtime.update_effect_parameters(&[(foreign, "vst3:0".into(), 0.75,)]));
+        let after_effect_write = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_effect_write));
+
+        let revision = runtime.graph.current.get().parameter_revision();
+        let reverb = InstanceId::from_uuid(uuid::Uuid::from_u128(BUILTIN_ID));
+        assert!(runtime.preview_effect_parameter(reverb, "mix", 0.3));
+        assert_eq!(runtime.graph.current.get().parameter_revision(), revision);
+        let after_preview = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_preview));
+
+        let mut rt = runtime.take_rt_processor().expect("RT processor");
+        runtime
+            .event_sender()
+            .send(
+                128,
+                BlockEvent {
+                    sample_offset: 0,
+                    event: crate::RtEvent::SetPluginParam {
+                        instance: foreign,
+                        parameter: crate::event::RtPluginParameter::Vst3ParamId(0),
+                        value: 0.25,
+                        write: AutomationWrite::Commit,
+                    },
+                },
+            )
+            .unwrap();
+        rt.process(&mut [0.0_f32; 256]);
+        let after_rt_write = runtime.graph.plugin_parameters();
+        assert!(Arc::ptr_eq(&initial, &after_rt_write));
+    }
+
+    #[test]
+    fn timeline_epoch_tracks_seek_stop_edges_and_loop_wraps_not_normal_blocks() {
+        let (base, media) = project(0.0, 0.0, 0.0, false);
+        let mut runtime = runtime(&base, &media);
+        let control = runtime.transport();
+        let mut rt = runtime.take_rt_processor().unwrap();
+        let mut output = [0.0_f32; 256];
+        control.play();
+        rt.process(&mut output);
+        let initial = rt.timeline_epoch;
+        rt.process(&mut output);
+        assert_eq!(rt.timeline_epoch, initial);
+        control.seek(0);
+        rt.process(&mut output);
+        assert_eq!(rt.timeline_epoch, initial + 1);
+        control.stop();
+        control.play();
+        rt.process(&mut output);
+        assert_eq!(rt.timeline_epoch, initial + 2);
+        control.set_loop(true, 0, 128);
+        control.seek(0);
+        rt.process(&mut output);
+        assert_eq!(rt.timeline_epoch, initial + 4);
+        rt.process(&mut output);
+        assert_eq!(rt.timeline_epoch, initial + 5);
+    }
+
+    #[test]
+    fn publishing_a_new_graph_rebuilds_static_plugin_descriptors() {
+        let (base, media) = project(0.0, 0.0, 0.0, false);
+        let (expanded, expanded_media) = project(0.0, 0.0, 0.0, true);
+        let mut runtime = runtime(&base, &media);
+        let before = runtime.graph.plugin_parameters();
+        assert_eq!(before.len(), 1);
+
+        let graph = GraphCompiler::new()
+            .compile(&expanded, &expanded_media, 2)
+            .expect("compile expanded project");
+        runtime.graph.publish(graph);
+        let after = runtime.graph.plugin_parameters();
+        let extra = InstanceId::from_uuid(uuid::Uuid::from_u128(EXTRA_FOREIGN_ID));
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(after.contains_key(&extra));
+        assert!(
+            !before.contains_key(&extra),
+            "retained maps remain immutable"
+        );
+    }
+
+    #[test]
+    fn live_capture_refuses_play_or_recording_without_stopping_transport() {
+        let (project, media) = project(0.0, 0.0, 0.0, true);
+        let runtime = runtime(&project, &media);
+        let foreign = InstanceId::from_uuid(uuid::Uuid::from_u128(FOREIGN_ID));
+        let extra = InstanceId::from_uuid(uuid::Uuid::from_u128(EXTRA_FOREIGN_ID));
+
+        let active_capture = runtime
+            .transport
+            .begin_plugin_state_capture()
+            .expect("capture guard");
+        let refused = runtime.capture_external_plugin_states(&project);
+        assert!(refused.states.is_empty());
+        assert_eq!(refused.failed_instances, vec![foreign, extra]);
+        assert!(!runtime.transport.is_playing());
+        drop(active_capture);
+
+        assert!(runtime.transport.play());
+        let refused_while_playing = runtime.capture_external_plugin_states(&project);
+        assert!(refused_while_playing.states.is_empty());
+        assert_eq!(refused_while_playing.failed_instances, vec![foreign, extra]);
+        assert!(runtime.transport.is_playing());
+
+        runtime.transport.stop();
+        let recording = runtime
+            .transport
+            .begin_recording()
+            .expect("recording guard");
+        let refused_while_recording = runtime.capture_external_plugin_states(&project);
+        assert!(refused_while_recording.states.is_empty());
+        assert_eq!(
+            refused_while_recording.failed_instances,
+            vec![foreign, extra]
+        );
+        assert!(runtime.transport.is_recording());
+        drop(recording);
     }
 }

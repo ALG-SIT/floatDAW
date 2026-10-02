@@ -31,6 +31,7 @@ pub use timing::*;
 pub use transport::*;
 pub use worker_pool::*;
 
+mod plugin_capture;
 mod plugin_editor;
 pub use plugin_editor::{
     NativePluginEditor, SandboxEditorEvent, SandboxEditorEventBatch, SandboxEditorEventKind,

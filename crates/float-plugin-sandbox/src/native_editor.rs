@@ -16,8 +16,10 @@ mod platform {
             title: *const c_char,
             resize_context: *mut c_void,
             resize_callback: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
+            show: c_int,
         ) -> *mut c_void;
-        pub fn float_native_editor_release_content(content: *mut c_void);
+        pub fn float_native_editor_show(window: *mut c_void) -> c_int;
+        pub fn float_native_editor_hide(window: *mut c_void) -> c_int;
         pub fn float_native_editor_is_open(
             window: *mut c_void,
             width: *mut c_int,
@@ -90,12 +92,6 @@ impl NativeEditor {
             .ok_or(NativeEditorError::OperationFailed)
     }
 
-    /// Releases a content view when opening its window failed.
-    #[cfg(target_os = "macos")]
-    pub fn release_content(content: *mut c_void) {
-        unsafe { platform::float_native_editor_release_content(content) }
-    }
-
     /// Opens an AppKit window around a plug-in-provided content view.
     #[cfg(target_os = "macos")]
     pub fn open(
@@ -117,6 +113,49 @@ impl NativeEditor {
         resize_context: *mut c_void,
         resize_callback: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
     ) -> Result<Self, NativeEditorError> {
+        Self::open_with_resize_callback_visibility(
+            content,
+            width,
+            height,
+            title,
+            resize_context,
+            resize_callback,
+            true,
+        )
+    }
+
+    /// Creates a window-backed parent view without presenting the window.
+    /// Attach the plug-in view to its content before calling [`Self::show`].
+    #[cfg(target_os = "macos")]
+    pub fn open_hidden_with_resize_callback(
+        content: *mut c_void,
+        width: i32,
+        height: i32,
+        title: &str,
+        resize_context: *mut c_void,
+        resize_callback: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+    ) -> Result<Self, NativeEditorError> {
+        Self::open_with_resize_callback_visibility(
+            content,
+            width,
+            height,
+            title,
+            resize_context,
+            resize_callback,
+            false,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_with_resize_callback_visibility(
+        content: *mut c_void,
+        width: i32,
+        height: i32,
+        title: &str,
+        resize_context: *mut c_void,
+        resize_callback: Option<unsafe extern "C" fn(*mut c_void, i32, i32) -> i32>,
+        show: bool,
+    ) -> Result<Self, NativeEditorError> {
         let title = title.replace(['\0', '\n', '\r'], " ");
         let title =
             std::ffi::CString::new(title).map_err(|_| NativeEditorError::OperationFailed)?;
@@ -128,11 +167,42 @@ impl NativeEditor {
                 title.as_ptr(),
                 resize_context,
                 resize_callback,
+                i32::from(show),
             )
         };
         (!raw.is_null())
             .then_some(Self { raw })
             .ok_or(NativeEditorError::OperationFailed)
+    }
+
+    /// Presents a window previously created by `open_hidden_with_resize_callback`.
+    #[cfg(target_os = "macos")]
+    pub fn show(&self) -> Result<(), NativeEditorError> {
+        (unsafe { platform::float_native_editor_show(self.raw) } != 0)
+            .then_some(())
+            .ok_or(NativeEditorError::OperationFailed)
+    }
+
+    /// Hides the window while retaining its attached plug-in view for reuse.
+    #[cfg(target_os = "macos")]
+    pub fn hide(&self) -> Result<(), NativeEditorError> {
+        (unsafe { platform::float_native_editor_hide(self.raw) } != 0)
+            .then_some(())
+            .ok_or(NativeEditorError::OperationFailed)
+    }
+
+    /// Returns the opaque window handle for a child-thread-only host callback.
+    #[cfg(target_os = "macos")]
+    pub fn raw_handle(&self) -> *mut c_void {
+        self.raw
+    }
+
+    /// Resizes a child-owned window from a VST3 frame callback.
+    ///
+    /// Calls from non-AppKit threads are rejected before the handle is read.
+    #[cfg(target_os = "macos")]
+    pub fn resize_raw(raw: *mut c_void, width: i32, height: i32) -> bool {
+        unsafe { platform::float_native_editor_resize(raw, width.max(1), height.max(1)) != 0 }
     }
 
     /// Returns an editor window's current size when it is visible.

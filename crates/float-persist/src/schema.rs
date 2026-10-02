@@ -86,6 +86,10 @@ pub struct ProjectEnvelope {
     #[serde(default)]
     loop_end: u64,
     project_revision: u64,
+    /// Autosave-only proof of which committed manifest this recovery state extends.
+    /// Omitted from ordinary project saves and ignored by project state reconstruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_base_manifest_hash: Option<String>,
 }
 
 impl ProjectEnvelope {
@@ -94,6 +98,16 @@ impl ProjectEnvelope {
         project: &Project,
         revision: ProjectRevision,
         app_version: impl Into<String>,
+    ) -> Result<Self, SchemaError> {
+        Self::from_project_with_recovery_base(project, revision, app_version, None)
+    }
+
+    /// Builds an autosave envelope linked to the exact committed manifest it extends.
+    pub(crate) fn from_project_with_recovery_base(
+        project: &Project,
+        revision: ProjectRevision,
+        app_version: impl Into<String>,
+        recovery_base_manifest_hash: Option<String>,
     ) -> Result<Self, SchemaError> {
         if !supported_schema(project.meta().schema_version()) {
             return Err(SchemaError::SchemaMismatch {
@@ -125,6 +139,7 @@ impl ProjectEnvelope {
             loop_start: project.loop_region().start(),
             loop_end: project.loop_region().end(),
             project_revision: revision.get(),
+            recovery_base_manifest_hash,
         })
     }
 
@@ -181,6 +196,7 @@ impl ProjectEnvelope {
             project,
             revision: ProjectRevision::new(self.project_revision),
             app_version: self.app_version,
+            recovery_base_manifest_hash: self.recovery_base_manifest_hash,
         })
     }
 }
@@ -191,6 +207,7 @@ pub struct LoadedProject {
     project: Project,
     revision: ProjectRevision,
     app_version: String,
+    recovery_base_manifest_hash: Option<String>,
 }
 
 impl LoadedProject {
@@ -207,6 +224,11 @@ impl LoadedProject {
     /// Returns the application version that wrote the selected snapshot.
     pub fn app_version(&self) -> &str {
         &self.app_version
+    }
+
+    /// Returns the manifest digest attached to an autosave, if present.
+    pub(crate) fn recovery_base_manifest_hash(&self) -> Option<&str> {
+        self.recovery_base_manifest_hash.as_deref()
     }
 
     /// Consumes the load result and returns the reconstructed core project.

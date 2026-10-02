@@ -1430,6 +1430,7 @@ version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
  "basedrop",
+ "blake3",
  "cpal",
  "float-clap-host-adapter",
  "float-core",

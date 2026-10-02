@@ -6,15 +6,15 @@
 
 #![deny(missing_docs)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod native_editor;
 
@@ -67,6 +67,8 @@ const RESTART_PAUSED: u32 = 1 << 31;
 const VST3_RESTART_PLUGIN_MASK: u32 = 0xffff;
 const _: () = assert!(RESTART_PAUSE_REQUEST & VST3_RESTART_PLUGIN_MASK == 0);
 const _: () = assert!(RESTART_PAUSED & VST3_RESTART_PLUGIN_MASK == 0);
+static SANDBOX_DIAGNOSTICS_ENABLED: OnceLock<bool> = OnceLock::new();
+static NEXT_SANDBOX_DIAGNOSTIC_ID: AtomicU64 = AtomicU64::new(1);
 const LATENCY_CLAMPED: usize = 52;
 const RAW_LATENCY_SAMPLES: usize = 56;
 
@@ -97,7 +99,7 @@ const BUS_RING_SAMPLES: usize = SANDBOX_RING_BLOCKS * MAX_SANDBOX_BLOCK_FRAMES *
 const BUS_INPUT_BASE: usize = BUS_DESCRIPTOR_BASE + MAX_AUDIO_BUSES * BUS_DESCRIPTOR_SIZE;
 const BUS_OUTPUT_BASE: usize = BUS_INPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
 /// Size in bytes of one transport info block.
-pub const TRANSPORT_INFO_SIZE: usize = 64;
+pub const TRANSPORT_INFO_SIZE: usize = 88;
 const TRANSPORT_DATA_BASE: usize = BUS_OUTPUT_BASE + MAX_AUDIO_BUSES * BUS_RING_SAMPLES * 4;
 // Per-slot input generation tags. Zero means "being rewritten"; otherwise the
 // slot holds the parameter/note events of exactly that input sequence. Children
@@ -118,7 +120,7 @@ const _: () = assert!(INPUT_GENERATION_BASE.is_multiple_of(std::mem::align_of::<
 /// slot `s + 1` reuses), so `latest - 6` is the oldest slot that can be intact.
 const INPUT_CATCH_UP_WINDOW: u64 = SANDBOX_RING_BLOCKS as u64 - 2;
 
-// The transport-info seqlock occupies bytes 52..56 of each 64-byte slot. The
+// The transport-info seqlock occupies bytes 52..56 of each transport-info slot. The
 // final aligned u64 (bytes 56..64) tags the audio payload generation written
 // for that ring slot. Transport-info writes intentionally leave it untouched.
 const OUTPUT_BLOCK_SEQUENCE_OFFSET: usize = 56;
@@ -175,6 +177,37 @@ const HEALTH_INTENTIONALLY_CLOSED: u32 = 5;
 /// supervisor may restore availability on its next health poll.
 const fn child_process_health_allows_work(value: u32) -> bool {
     value == HEALTH_AVAILABLE || value == HEALTH_BYPASSED_UNHEALTHY
+}
+
+fn mark_crashed_unless_intentionally_closed(health: &AtomicU32) {
+    let mut current = health.load(Ordering::Acquire);
+    while current != HEALTH_INTENTIONALLY_CLOSED {
+        match health.compare_exchange(current, HEALTH_CRASHED, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod child_shutdown_health_tests {
+    use super::{HEALTH_AVAILABLE, HEALTH_CRASHED, HEALTH_INTENTIONALLY_CLOSED};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn expected_shutdown_race_does_not_overwrite_intentionally_closed_health() {
+        let health = AtomicU32::new(HEALTH_INTENTIONALLY_CLOSED);
+        super::mark_crashed_unless_intentionally_closed(&health);
+        assert_eq!(health.load(Ordering::Acquire), HEALTH_INTENTIONALLY_CLOSED);
+    }
+
+    #[test]
+    fn unexpected_control_failure_marks_a_live_child_crashed() {
+        let health = AtomicU32::new(HEALTH_AVAILABLE);
+        super::mark_crashed_unless_intentionally_closed(&health);
+        assert_eq!(health.load(Ordering::Acquire), HEALTH_CRASHED);
+    }
 }
 
 /// Sandbox lifecycle, shared-memory, and IPC failures.
@@ -406,6 +439,12 @@ pub struct SandboxTransportInfo {
     pub flags: u32,
     /// Reserved for alignment.
     pub _reserved: [u32; 3],
+    /// Cycle start in quarter-note beats, valid when CYCLING is set.
+    pub cycle_start_music: f64,
+    /// Cycle end in quarter-note beats, valid when CYCLING is set.
+    pub cycle_end_music: f64,
+    /// Engine timeline relocation epoch, independent of skipped child blocks.
+    pub timeline_epoch: u64,
 }
 
 const _: () = assert!(std::mem::size_of::<SandboxTransportInfo>() == TRANSPORT_INFO_SIZE);
@@ -422,6 +461,9 @@ impl Default for SandboxTransportInfo {
             time_sig_denominator: 4,
             flags: TRANSPORT_FLAG_VALID,
             _reserved: [0; 3],
+            cycle_start_music: 0.0,
+            cycle_end_music: 0.0,
+            timeline_epoch: 0,
         }
     }
 }
@@ -756,6 +798,12 @@ pub enum SandboxEditorEventKind {
     EndEdit = 3,
     /// The native editor window was closed by its title-bar close action.
     WindowClosed = 4,
+    /// A parameter gesture synthesized for one bare value callback began.
+    SyntheticBeginEdit = 5,
+    /// A parameter gesture synthesized for one bare value callback changed.
+    SyntheticPerformEdit = 6,
+    /// A parameter gesture synthesized for one bare value callback ended.
+    SyntheticEndEdit = 7,
 }
 
 impl SandboxEditorEventKind {
@@ -765,8 +813,23 @@ impl SandboxEditorEventKind {
             2 => Some(Self::PerformEdit),
             3 => Some(Self::EndEdit),
             4 => Some(Self::WindowClosed),
+            5 => Some(Self::SyntheticBeginEdit),
+            6 => Some(Self::SyntheticPerformEdit),
+            7 => Some(Self::SyntheticEndEdit),
             _ => None,
         }
+    }
+
+    fn is_perform(self) -> bool {
+        matches!(self, Self::PerformEdit | Self::SyntheticPerformEdit)
+    }
+
+    /// Returns whether the callback phase belongs to a synthesized bare-value gesture.
+    pub const fn is_synthetic(self) -> bool {
+        matches!(
+            self,
+            Self::SyntheticBeginEdit | Self::SyntheticPerformEdit | Self::SyntheticEndEdit
+        )
     }
 }
 
@@ -791,6 +854,44 @@ pub struct SandboxEditorEventBatch {
     pub events: Vec<SandboxEditorEvent>,
     /// Number of events overwritten before the host drained them.
     pub dropped: u64,
+    /// Published event sequence included in this batch. Consumers acknowledge
+    /// it only after applying or rolling back every event through CommandBus.
+    pub publication_sequence: u64,
+    /// A malformed or dropped event left native state uncertain.
+    pub capture_uncertain: bool,
+}
+
+/// Identifies a stable native-editor state boundary for an external-state capture.
+///
+/// A token can only be issued after all currently published editor events have
+/// been drained and no parameter gesture is active. It becomes stale when a
+/// later editor event is published or drained, or when the host restores a
+/// rejected editor value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxEditorCaptureToken {
+    event_sequence: u64,
+    read_sequence: u64,
+    restore_revision: u64,
+}
+
+#[derive(Default)]
+struct SandboxEditorGestureState {
+    active: HashSet<u64>,
+    uncertain: bool,
+    consumer_pending: bool,
+    close_boundary_pending: bool,
+}
+
+struct SandboxEditorRestoreGuard<'a> {
+    active_restores: &'a AtomicUsize,
+    restore_revision: &'a AtomicU64,
+}
+
+impl Drop for SandboxEditorRestoreGuard<'_> {
+    fn drop(&mut self) {
+        self.restore_revision.fetch_add(1, Ordering::AcqRel);
+        self.active_restores.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Parameter metadata exposed from a plugin instance.
@@ -853,6 +954,9 @@ pub struct SandboxGainChain {
     last_block_frames: AtomicUsize,
     last_block_valid: std::sync::atomic::AtomicBool,
     editor_read_sequence: AtomicU64,
+    editor_gesture_state: Mutex<SandboxEditorGestureState>,
+    editor_restore_revision: AtomicU64,
+    active_editor_restores: AtomicUsize,
     last_event_offset: AtomicU32,
     last_event_id: AtomicU32,
     underruns: AtomicU64,
@@ -930,6 +1034,67 @@ const SANDBOX_STATE_TIMEOUT: Duration = Duration::from_secs(90);
 const SANDBOX_EDITOR_TIMEOUT: Duration = SANDBOX_HANG_DEADLINE;
 const MAX_CONTROL_LINE_BYTES: usize = 16 * 1024;
 const MAX_READY_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn sandbox_diagnostics_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn sandbox_diagnostics_enabled() -> bool {
+    *SANDBOX_DIAGNOSTICS_ENABLED.get_or_init(|| {
+        sandbox_diagnostics_requested(std::env::var("FLOAT_SANDBOX_DIAGNOSTICS").ok().as_deref())
+    })
+}
+
+fn next_sandbox_diagnostic_id() -> u64 {
+    NEXT_SANDBOX_DIAGNOSTIC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn diagnostic_epoch_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn sandbox_error_diagnostic_category(
+    error: &SandboxError,
+    command_elapsed: Duration,
+) -> &'static str {
+    match error {
+        SandboxError::Io(_) => "io_error",
+        SandboxError::Unhealthy if command_elapsed >= SANDBOX_STATE_TIMEOUT => "timeout",
+        SandboxError::Unhealthy => "unavailable",
+        SandboxError::SharedMemory(_) | SandboxError::UnknownParameter(_) => "sandbox_error",
+    }
+}
+
+fn plugin_state_response_category(response: &str) -> &'static str {
+    if response == "ok" {
+        "ok"
+    } else {
+        "plugin_error"
+    }
+}
+
+const fn plugin_health_diagnostic_category(health: PluginHealth) -> &'static str {
+    match health {
+        PluginHealth::Available => "available",
+        PluginHealth::BypassedUnhealthy => "bypassed_unhealthy",
+        PluginHealth::Crashed => "crashed",
+        PluginHealth::Unavailable => "unavailable",
+        PluginHealth::IntentionallyClosed => "intentionally_closed",
+    }
+}
+
+struct StateSaveDiagnostic {
+    event_id: u64,
+    started_at: Instant,
+    started_epoch_ms: u128,
+    pid: Option<u32>,
+    heartbeat: u64,
+    underruns: u64,
+    health: &'static str,
+}
 
 fn read_limited_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
     let mut bytes = Vec::with_capacity(256);
@@ -1314,6 +1479,9 @@ impl SandboxGainChain {
             last_block_frames: AtomicUsize::new(0),
             last_block_valid: std::sync::atomic::AtomicBool::new(false),
             editor_read_sequence: AtomicU64::new(0),
+            editor_gesture_state: Mutex::new(SandboxEditorGestureState::default()),
+            editor_restore_revision: AtomicU64::new(0),
+            active_editor_restores: AtomicUsize::new(0),
             last_event_offset: AtomicU32::new(u32::MAX),
             last_event_id: AtomicU32::new(u32::MAX),
             underruns: AtomicU64::new(0),
@@ -1414,6 +1582,54 @@ impl SandboxGainChain {
         Ok(response)
     }
 
+    fn begin_state_save_diagnostic(&self) -> Option<StateSaveDiagnostic> {
+        if !sandbox_diagnostics_enabled() {
+            return None;
+        }
+        let diagnostic = StateSaveDiagnostic {
+            event_id: next_sandbox_diagnostic_id(),
+            started_at: Instant::now(),
+            started_epoch_ms: diagnostic_epoch_millis(),
+            pid: self
+                .child
+                .lock()
+                .ok()
+                .and_then(|child| child.as_ref().map(Child::id)),
+            heartbeat: self.transport.heartbeat_sequence().load(Ordering::Acquire),
+            underruns: self.underrun_count(),
+            health: plugin_health_diagnostic_category(self.health()),
+        };
+        eprintln!(
+            "float_sandbox_diag event={} op=save_state phase=start epoch_ms={} pid={:?} heartbeat={} underruns={} health={}",
+            diagnostic.event_id,
+            diagnostic.started_epoch_ms,
+            diagnostic.pid,
+            diagnostic.heartbeat,
+            diagnostic.underruns,
+            diagnostic.health,
+        );
+        Some(diagnostic)
+    }
+
+    fn finish_state_save_diagnostic(&self, diagnostic: StateSaveDiagnostic, result: &'static str) {
+        let elapsed_ms = diagnostic.started_at.elapsed().as_millis();
+        eprintln!(
+            "float_sandbox_diag event={} op=save_state phase=end start_epoch_ms={} end_epoch_ms={} elapsed_ms={} pid={:?} heartbeat_start={} heartbeat_end={} underruns_start={} underruns_end={} health_start={} health_end={} result={}",
+            diagnostic.event_id,
+            diagnostic.started_epoch_ms,
+            diagnostic_epoch_millis(),
+            elapsed_ms,
+            diagnostic.pid,
+            diagnostic.heartbeat,
+            self.transport.heartbeat_sequence().load(Ordering::Acquire),
+            diagnostic.underruns,
+            self.underrun_count(),
+            diagnostic.health,
+            plugin_health_diagnostic_category(self.health()),
+            result,
+        );
+    }
+
     /// Clears processor history in the child while preserving its loaded state.
     pub fn reset_for_offline_render(&self) -> Result<(), SandboxError> {
         let base = self.input_sequence.load(Ordering::Acquire);
@@ -1457,21 +1673,37 @@ impl SandboxGainChain {
         if !self.cross_process {
             return Ok(Vec::new());
         }
+        let diagnostic = self.begin_state_save_diagnostic();
         let temp_dir = std::env::temp_dir();
         let path = temp_dir.join(format!("vst3-state-save-{}.bin", uuid::Uuid::new_v4()));
         let cmd = format!("save {}\n", path.display());
-        let res = self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT)?;
-        if res == "ok" {
-            let bytes = std::fs::read(&path)?;
-            let _ = std::fs::remove_file(&path);
-            Ok(bytes)
-        } else {
-            let _ = std::fs::remove_file(&path);
-            Err(SandboxError::SharedMemory(format!(
-                "save state failed: {}",
-                res
-            )))
+        let command_started = diagnostic.as_ref().map(|_| Instant::now());
+        let (result_category, result) =
+            match self.send_command_and_wait_timeout(&cmd, SANDBOX_STATE_TIMEOUT) {
+                Err(error) => (
+                    sandbox_error_diagnostic_category(
+                        &error,
+                        command_started.map_or(Duration::ZERO, |started| started.elapsed()),
+                    ),
+                    Err(error),
+                ),
+                Ok(response) if plugin_state_response_category(&response) != "ok" => (
+                    "plugin_error",
+                    Err(SandboxError::SharedMemory(format!(
+                        "save state failed: {}",
+                        response
+                    ))),
+                ),
+                Ok(_) => match std::fs::read(&path) {
+                    Ok(bytes) => ("ok", Ok(bytes)),
+                    Err(error) => ("io_error", Err(SandboxError::Io(error))),
+                },
+            };
+        let _ = std::fs::remove_file(&path);
+        if let Some(diagnostic) = diagnostic {
+            self.finish_state_save_diagnostic(diagnostic, result_category);
         }
+        result
     }
 
     /// Loads the VST3 plug-in state into the child process.
@@ -1655,6 +1887,9 @@ impl SandboxGainChain {
         }
         let res = self.send_command_and_wait_timeout("editor_close\n", SANDBOX_EDITOR_TIMEOUT)?;
         if res == "ok" {
+            // The supervisor owns draining: it must commit queued EndEdit
+            // events (and roll back unfinished gestures) before consuming
+            // WindowClosed. Draining here would discard those CommandBus edits.
             Ok(())
         } else {
             Err(SandboxError::SharedMemory(format!(
@@ -1684,6 +1919,9 @@ impl SandboxGainChain {
                 "native editor unavailable".to_owned(),
             ));
         }
+        // The child may apply the restore even if its response is lost or the
+        // request times out. Invalidate any capture boundary before sending it.
+        let _restore_guard = self.begin_editor_restore();
         let response =
             self.send_command_and_wait(&format!("editor_restore {parameter_id} {value}\n"))?;
         if response == "ok" {
@@ -1701,6 +1939,13 @@ impl SandboxGainChain {
     /// owned memory before this call returns, so the returned batch is safe to
     /// validate and forward through CommandBus.
     pub fn drain_editor_events(&self, max_events: usize) -> SandboxEditorEventBatch {
+        // Serialize host-side drain progress with capture-token checks. The
+        // child producer never takes this mutex; its callback remains bounded
+        // to the existing lock-free shared ring.
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let published = self
             .transport
             .editor_event_sequence()
@@ -1726,9 +1971,237 @@ impl SandboxGainChain {
             events.push(event);
             next = next.saturating_add(1);
         }
+        if dropped != 0 {
+            gesture_state.uncertain = true;
+        }
+        if dropped != 0 || !events.is_empty() {
+            gesture_state.consumer_pending = true;
+        }
+        let mut saw_close_boundary = false;
+        for event in &events {
+            if saw_close_boundary && event.kind != SandboxEditorEventKind::WindowClosed {
+                // The consumer stops at the first close boundary. Any later
+                // parameter callback cannot be safely applied in that session.
+                gesture_state.uncertain = true;
+            }
+            match event.kind {
+                SandboxEditorEventKind::BeginEdit | SandboxEditorEventKind::SyntheticBeginEdit => {
+                    if !gesture_state.active.insert(event.gesture_id) {
+                        gesture_state.uncertain = true;
+                    }
+                    if gesture_state.active.len() > MAX_EDITOR_EVENTS {
+                        gesture_state.uncertain = true;
+                    }
+                }
+                SandboxEditorEventKind::EndEdit | SandboxEditorEventKind::SyntheticEndEdit => {
+                    if !gesture_state.active.remove(&event.gesture_id) {
+                        gesture_state.uncertain = true;
+                    }
+                }
+                SandboxEditorEventKind::WindowClosed => {
+                    // Closing ends the gesture lifecycle. The consumer must
+                    // still commit or roll back tracked gestures before
+                    // capture can resume; prior uncertainty remains latched.
+                    gesture_state.active.clear();
+                    gesture_state.close_boundary_pending = true;
+                    saw_close_boundary = true;
+                }
+                SandboxEditorEventKind::PerformEdit
+                | SandboxEditorEventKind::SyntheticPerformEdit => {
+                    if !event.value.is_finite() || !gesture_state.active.contains(&event.gesture_id)
+                    {
+                        gesture_state.uncertain = true;
+                    }
+                }
+            }
+        }
+        let publication_sequence = next.saturating_sub(1);
         self.editor_read_sequence
-            .store(next.saturating_sub(1), Ordering::Relaxed);
-        SandboxEditorEventBatch { events, dropped }
+            .store(publication_sequence, Ordering::Relaxed);
+        let capture_uncertain = gesture_state.uncertain;
+        SandboxEditorEventBatch {
+            events,
+            dropped,
+            publication_sequence,
+            capture_uncertain,
+        }
+    }
+
+    /// Acknowledges an editor event batch after its CommandBus and rollback
+    /// effects have completed. Active gestures, dropped events, and close
+    /// boundaries require their separate safety paths and cannot be acked here.
+    pub fn acknowledge_editor_events(&self, publication_sequence: u64) -> bool {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read = self.editor_read_sequence.load(Ordering::Acquire);
+        if gesture_state.uncertain
+            || gesture_state.close_boundary_pending
+            || !gesture_state.active.is_empty()
+            || publication_sequence != read
+            || published != read
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        gesture_state.consumer_pending = false;
+        if self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire)
+            != published
+        {
+            gesture_state.consumer_pending = true;
+            return false;
+        }
+        true
+    }
+
+    /// Acknowledges a closed-editor boundary after all tracked gesture commits
+    /// or rollbacks have completed. Pre-existing event loss remains latched.
+    pub fn acknowledge_editor_close(&self, publication_sequence: u64) -> bool {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let published = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read = self.editor_read_sequence.load(Ordering::Acquire);
+        if !gesture_state.close_boundary_pending
+            || gesture_state.uncertain
+            || !gesture_state.active.is_empty()
+            || published != read
+            || publication_sequence != read
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        gesture_state.consumer_pending = false;
+        gesture_state.close_boundary_pending = false;
+        if self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire)
+            != published
+        {
+            gesture_state.uncertain = true;
+            gesture_state.consumer_pending = true;
+            return false;
+        }
+        true
+    }
+
+    /// Keeps external-state capture disabled when the host cannot restore a
+    /// gesture to a committed value it can prove.
+    pub fn mark_editor_capture_uncertain(&self) {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gesture_state.uncertain = true;
+        gesture_state.consumer_pending = true;
+    }
+
+    /// Returns a capture token when the native editor is at a drained,
+    /// gesture-free boundary.
+    ///
+    /// Callers must revalidate the token after reading plug-in state and again
+    /// before committing that state. This detects editor activity visible
+    /// through the sandbox event protocol; it cannot detect vendor UI changes
+    /// that do not emit editor events.
+    pub fn editor_capture_token(&self) -> Option<SandboxEditorCaptureToken> {
+        let gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let event_sequence = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
+        if gesture_state.uncertain
+            || !gesture_state.active.is_empty()
+            || gesture_state.consumer_pending
+            || gesture_state.close_boundary_pending
+            || event_sequence != read_sequence
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        // Close the producer race between the first sequence read and token
+        // construction. A later publish still invalidates the token at the
+        // caller's post-capture recheck.
+        if self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire)
+            != event_sequence
+        {
+            return None;
+        }
+        Some(SandboxEditorCaptureToken {
+            event_sequence,
+            read_sequence,
+            restore_revision: self.editor_restore_revision.load(Ordering::Acquire),
+        })
+    }
+
+    /// Reports a known in-flight editor boundary without treating latched
+    /// uncertainty alone as an active gesture.
+    pub fn editor_has_unsettled_events(&self) -> bool {
+        let gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let event_sequence = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
+        !gesture_state.active.is_empty()
+            || (!gesture_state.uncertain && gesture_state.consumer_pending)
+            || gesture_state.close_boundary_pending
+            || event_sequence != read_sequence
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+    }
+
+    fn begin_editor_restore(&self) -> SandboxEditorRestoreGuard<'_> {
+        self.active_editor_restores.fetch_add(1, Ordering::AcqRel);
+        self.editor_restore_revision.fetch_add(1, Ordering::AcqRel);
+        SandboxEditorRestoreGuard {
+            active_restores: &self.active_editor_restores,
+            restore_revision: &self.editor_restore_revision,
+        }
+    }
+
+    /// Reports whether a previously issued capture token still describes the
+    /// current drained native-editor boundary.
+    pub fn editor_capture_token_is_current(&self, token: SandboxEditorCaptureToken) -> bool {
+        let gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let event_sequence = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
+        !gesture_state.uncertain
+            && gesture_state.active.is_empty()
+            && !gesture_state.consumer_pending
+            && !gesture_state.close_boundary_pending
+            && event_sequence == read_sequence
+            && event_sequence == token.event_sequence
+            && read_sequence == token.read_sequence
+            && self.active_editor_restores.load(Ordering::Acquire) == 0
+            && self.editor_restore_revision.load(Ordering::Acquire) == token.restore_revision
     }
 
     /// Returns the latency reported to PDC.
@@ -1887,25 +2360,30 @@ impl SandboxGainChain {
 
     /// Sends a deliberate child termination request for non-RT graph teardown.
     pub fn shutdown_child(&self) {
+        let _ = self.shutdown_child_with_status();
+    }
+
+    /// Stops the child with the normal bounded teardown, returning whether it
+    /// exited before the supervisor had to force-kill it.
+    pub fn shutdown_child_with_status(&self) -> bool {
         self.mark_intentionally_closed();
         let Ok(mut child) = self.child.lock() else {
-            return;
+            return false;
         };
         if let Some(child) = &mut *child {
             let start = Instant::now();
             let timeout = Duration::from_millis(500);
-            let mut exited = false;
             while start.elapsed() < timeout {
                 if let Ok(Some(_)) = child.try_wait() {
-                    exited = true;
-                    break;
+                    return true;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if !exited {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let _ = child.kill();
+            let _ = child.wait();
+            false
+        } else {
+            true
         }
     }
 
@@ -2104,7 +2582,7 @@ impl SandboxGainChain {
         let sequence = self.advance_input_sequence();
 
         self.transport
-            .write_input(sequence, frames, &self.input_block);
+            .write_input(sequence, frames, &self.input_block, true);
         if !self.cross_process {
             self.process_locally(sequence, frames);
             if let Some(main_output) = self
@@ -2400,6 +2878,7 @@ impl SandboxGainChain {
         let sequence = self.advance_input_sequence();
         self.input_block
             .iter()
+            .take(frames * CHANNELS)
             .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
         for descriptor in self
             .bus_inputs
@@ -2442,8 +2921,11 @@ impl SandboxGainChain {
             self.transport
                 .clear_bus_input(sequence, main_input_index as usize, frames);
         }
+        // The bus API has already written every active bus, including Main.
+        // Publish the compatibility audio block without mirroring Main a
+        // second time into the shared bus ring.
         self.transport
-            .write_input(sequence, frames, &self.input_block);
+            .write_input(sequence, frames, &self.input_block, false);
         if !self.cross_process {
             self.process_locally(sequence, frames);
             if let Some(main_output) = self
@@ -2507,13 +2989,15 @@ impl SandboxGainChain {
 
     fn record_invalid_bus_block(&self, frames: usize) {
         let sequence = self.advance_input_sequence();
+        let frames = frames.min(self.block_frames);
         self.input_block
             .iter()
+            .take(frames * CHANNELS)
             .for_each(|sample| sample.store(0.0_f32.to_bits(), Ordering::Relaxed));
         self.transport
-            .write_input(sequence, frames.min(self.block_frames), &self.input_block);
+            .write_input(sequence, frames, &self.input_block, true);
         if !self.cross_process {
-            self.process_locally(sequence, frames.min(self.block_frames));
+            self.process_locally(sequence, frames);
         }
     }
 
@@ -2540,7 +3024,7 @@ impl SandboxGainChain {
         }
 
         self.transport
-            .write_input(sequence, frames, &self.input_block);
+            .write_input(sequence, frames, &self.input_block, true);
         if !self.cross_process {
             self.process_locally(sequence, frames);
         }
@@ -2734,6 +3218,7 @@ enum PluginWorkerCommand {
     Reset(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowClosed,
+    WindowClosedSync(std::sync::mpsc::SyncSender<String>),
     Quit(std::sync::mpsc::SyncSender<String>),
 }
 
@@ -2788,6 +3273,37 @@ fn worker_request_timeout(
         .unwrap_or_else(|_| "error worker_timeout".to_owned())
 }
 
+fn editor_close_diagnostic_category(response: &str) -> &'static str {
+    match response {
+        "ok" => "ok",
+        "error worker_busy" => "worker_busy",
+        "error worker_timeout" => "worker_timeout",
+        _ => "worker_error",
+    }
+}
+
+#[derive(Default)]
+struct Vst3EditorStageTimings {
+    loop_prefix: Duration,
+    accessory_policy: Duration,
+    main_run_loop: Duration,
+    restart_service: Duration,
+    parameter_service: Duration,
+    editor_events: Duration,
+    command_wait: Duration,
+    view_setup: Duration,
+    window_setup: Duration,
+    frame_attach: Duration,
+    attached_run_loop: Duration,
+    show: Duration,
+    hide: Duration,
+    close_boundary: Duration,
+}
+
+fn diagnostic_ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
@@ -2804,6 +3320,17 @@ unsafe extern "C" fn float_native_vst3_resize(
     unsafe { float_vst3_view_on_size(context, width, height) }
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn float_native_vst3_resize_window(
+    context: *mut std::ffi::c_void,
+    width: i32,
+    height: i32,
+) -> i32 {
+    i32::from(native_editor::NativeEditor::resize_raw(
+        context, width, height,
+    ))
+}
+
 #[cfg(any(feature = "vst3-child", feature = "au-child"))]
 extern "C" fn native_editor_event_callback(
     context: *mut std::ffi::c_void,
@@ -2812,18 +3339,30 @@ extern "C" fn native_editor_event_callback(
     value: f64,
     gesture_id: u64,
 ) {
-    let Some(kind) = SandboxEditorEventKind::from_raw(kind) else {
-        return;
-    };
-    if !value.is_finite() {
-        return;
-    }
     // SAFETY: the callback is installed with the address of the child loop's
     // live SandboxTransport and is cleared when that processor is dropped.
     let transport = unsafe { context.cast::<SandboxTransport>().as_ref() };
     let Some(transport) = transport else {
         return;
     };
+    let Some(kind) = SandboxEditorEventKind::from_raw(kind) else {
+        // Unknown event kinds must invalidate any capture boundary instead of
+        // silently disappearing from the sequence checked by the host.
+        transport.push_unrecognized_editor_event(kind);
+        return;
+    };
+    // Gesture boundaries do not use their value. Preserve them even if a
+    // vendor supplies a non-finite placeholder; PerformEdit is also published
+    // so the host can conservatively reject capture after seeing it.
+    if kind.is_perform() && !value.is_finite() {
+        transport.push_editor_event(SandboxEditorEvent {
+            kind,
+            parameter_id,
+            value,
+            gesture_id,
+        });
+        return;
+    }
     transport.push_editor_event(SandboxEditorEvent {
         kind,
         parameter_id,
@@ -3696,6 +4235,15 @@ fn run_vst3_processor_worker(
                         gesture_id: 0,
                     });
                 }
+                PluginWorkerCommand::WindowClosedSync(response) => {
+                    transport.push_editor_event(SandboxEditorEvent {
+                        kind: SandboxEditorEventKind::WindowClosed,
+                        parameter_id: 0,
+                        value: 0.0,
+                        gesture_id: 0,
+                    });
+                    let _ = response.send("ok".to_owned());
+                }
                 PluginWorkerCommand::Quit(response) => {
                     transport
                         .health()
@@ -3744,15 +4292,19 @@ fn run_vst3_processor_worker(
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
-        let transport_info = transport.read_transport_info(input_block);
+        let Some(transport_info) = transport.try_read_transport_info(input_block) else {
+            // A ring-slot rewrite must not invent a tempo/position for the vendor.
+            // Leave this block unpublished; the parent uses its normal underrun path.
+            continue;
+        };
         processor.set_transport_context(&float_vst3::Vst3TransportContext {
             sample_rate: transport_info.sample_rate,
             tempo: transport_info.tempo,
             project_time_samples: transport_info.project_time_samples,
             project_time_music: transport_info.project_time_music,
             bar_position_music: transport_info.bar_position_music,
-            cycle_start_music: 0.0,
-            cycle_end_music: 0.0,
+            cycle_start_music: transport_info.cycle_start_music,
+            cycle_end_music: transport_info.cycle_end_music,
             time_sig_numerator: transport_info.time_sig_numerator,
             time_sig_denominator: transport_info.time_sig_denominator,
             flags: transport_info.flags,
@@ -3923,20 +4475,185 @@ fn service_vst3_restart_on_main(
     if flags & VST3_RESTART_LATENCY_CHANGED == 0 || flags & RESTART_PAUSE_REQUEST != 0 {
         return Ok(());
     }
-    pause_vst3_worker(transport)?;
+    let diagnostic_id = sandbox_diagnostics_enabled().then(next_sandbox_diagnostic_id);
+    let started_at = diagnostic_id.map(|_| Instant::now());
+    let started_epoch_ms = diagnostic_id.map(|_| diagnostic_epoch_millis());
+    let pid = std::process::id();
+    let old_latency = if diagnostic_id.is_some() {
+        transport.raw_latency_samples().load(Ordering::Acquire)
+    } else {
+        0
+    };
+    if let Some(event_id) = diagnostic_id {
+        eprintln!(
+            "float_sandbox_diag event={} op=vst3_restart phase=start epoch_ms={} pid={} flags={} old_raw_latency={}",
+            event_id,
+            started_epoch_ms.unwrap_or_default(),
+            pid,
+            flags & VST3_RESTART_PLUGIN_MASK,
+            old_latency,
+        );
+    }
+    let pause_started = diagnostic_id.map(|_| Instant::now());
+    if let Err(error) = pause_vst3_worker(transport) {
+        if let (Some(event_id), Some(started_at), Some(pause_started)) =
+            (diagnostic_id, started_at, pause_started)
+        {
+            eprintln!(
+                "float_sandbox_diag event={} op=vst3_restart phase=end start_epoch_ms={} end_epoch_ms={} elapsed_ms={} pause_ms={} cycle_ms=0 pid={} flags={} old_raw_latency={} new_raw_latency={} result=pause_error",
+                event_id,
+                started_epoch_ms.unwrap_or_default(),
+                diagnostic_epoch_millis(),
+                started_at.elapsed().as_millis(),
+                pause_started.elapsed().as_millis(),
+                pid,
+                flags & VST3_RESTART_PLUGIN_MASK,
+                old_latency,
+                transport.raw_latency_samples().load(Ordering::Acquire),
+            );
+        }
+        return Err(error);
+    }
+    let pause_ms = pause_started.map_or(0, |started| started.elapsed().as_millis());
     // Consume only the request observed above. A callback raised during the
     // control-thread restart remains pending for the next main-loop turn.
     transport
         .restart_component_flags()
         .fetch_and(!VST3_RESTART_LATENCY_CHANGED, Ordering::AcqRel);
+    let cycle_started = diagnostic_id.map(|_| Instant::now());
     let result = editor_host
         .restart_component()
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))
         .map(|_| {
             publish_vst3_latency(transport, editor_host.latency_samples());
         });
+    let cycle_ms = cycle_started.map_or(0, |started| started.elapsed().as_millis());
     resume_vst3_worker(transport);
+    if let (Some(event_id), Some(started_at)) = (diagnostic_id, started_at) {
+        eprintln!(
+            "float_sandbox_diag event={} op=vst3_restart phase=end start_epoch_ms={} end_epoch_ms={} elapsed_ms={} pause_ms={} cycle_ms={} pid={} flags={} old_raw_latency={} new_raw_latency={} result={}",
+            event_id,
+            started_epoch_ms.unwrap_or_default(),
+            diagnostic_epoch_millis(),
+            started_at.elapsed().as_millis(),
+            pause_ms,
+            cycle_ms,
+            pid,
+            flags & VST3_RESTART_PLUGIN_MASK,
+            old_latency,
+            transport.raw_latency_samples().load(Ordering::Acquire),
+            if result.is_ok() {
+                "ok"
+            } else {
+                "restart_error"
+            },
+        );
+    }
     result
+}
+
+fn detach_view_before_window_drop(
+    attached: &mut bool,
+    detach_view: impl FnOnce(),
+    drop_window: impl FnOnce(),
+) {
+    if *attached {
+        // Clear first so reentrant close handling cannot issue a second removed().
+        *attached = false;
+        detach_view();
+    }
+    drop_window();
+}
+
+/// Tracks whether an IPlugView is attached to its child-owned AppKit content view.
+struct AttachedVst3View {
+    view: float_vst3::Vst3View,
+    attached: bool,
+}
+
+impl AttachedVst3View {
+    fn new(view: float_vst3::Vst3View) -> Self {
+        Self {
+            view,
+            attached: false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach_to_native_view(
+        &mut self,
+        native_view: *mut std::ffi::c_void,
+        frame_context: *mut std::ffi::c_void,
+    ) -> Result<(), float_vst3::Vst3Error> {
+        // SAFETY: the window stays alive through `removed`; the frame is
+        // deactivated there, and the callback rejects non-AppKit threads.
+        unsafe {
+            self.view
+                .set_native_frame(frame_context, float_native_vst3_resize_window)?;
+        }
+        self.attached = true;
+        if let Err(error) = self.view.attached_to_native_view(native_view) {
+            self.detach();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn close_before_window_drop(&mut self, drop_window: impl FnOnce()) {
+        let view = &self.view;
+        detach_view_before_window_drop(
+            &mut self.attached,
+            || {
+                let _ = view.removed();
+            },
+            drop_window,
+        );
+    }
+
+    fn detach(&mut self) {
+        self.close_before_window_drop(|| {});
+    }
+}
+
+impl std::ops::Deref for AttachedVst3View {
+    type Target = float_vst3::Vst3View;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+impl Drop for AttachedVst3View {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+#[cfg(test)]
+mod vst3_native_view_lifecycle_tests {
+    use super::detach_view_before_window_drop;
+
+    #[test]
+    fn shutdown_detaches_once_before_the_native_window_is_dropped() {
+        let mut attached = true;
+        let events = std::cell::RefCell::new(Vec::new());
+        detach_view_before_window_drop(
+            &mut attached,
+            || events.borrow_mut().push("removed"),
+            || events.borrow_mut().push("window_drop"),
+        );
+        detach_view_before_window_drop(
+            &mut attached,
+            || events.borrow_mut().push("duplicate_removed"),
+            || events.borrow_mut().push("second_window_drop"),
+        );
+
+        assert_eq!(
+            *events.borrow(),
+            ["removed", "window_drop", "second_window_drop"]
+        );
+        assert!(!attached);
+    }
 }
 
 /// Runs an SDK-backed VST3 audio child with explicit project preparation settings.
@@ -4002,7 +4719,6 @@ pub fn run_vst3_audio_child_with_options(
             });
         }
     }
-    let mut active_view: Option<float_vst3::Vst3View> = None;
     #[cfg(target_os = "macos")]
     let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
@@ -4029,7 +4745,7 @@ pub fn run_vst3_audio_child_with_options(
         if result.is_err()
             && let Ok(observer) = SandboxTransport::open_observer(&worker_path)
         {
-            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            mark_crashed_unless_intentionally_closed(observer.health());
         }
         result
     });
@@ -4043,59 +4759,103 @@ pub fn run_vst3_audio_child_with_options(
             }
         }
     });
+    // The one VST3 view/window pair is parked while the UI is closed. At child
+    // shutdown, this declaration/drop order detaches the view before its parent.
     let mut active_editor: Option<native_editor::NativeEditor> = None;
+    let mut active_view: Option<AttachedVst3View> = None;
+    let mut editor_visible = false;
     let mut parent = ParentWatch::new();
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
+        let loop_started = Instant::now();
+        let mut stage_timings = Vst3EditorStageTimings::default();
         #[cfg(target_os = "macos")]
-        native_editor::NativeEditor::maintain_accessory_policy();
+        {
+            let started = Instant::now();
+            native_editor::NativeEditor::maintain_accessory_policy();
+            if sandbox_diagnostics_enabled() {
+                stage_timings.accessory_policy = started.elapsed();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let started = Instant::now();
+            native_editor::NativeEditor::pump_main_run_loop();
+            if sandbox_diagnostics_enabled() {
+                stage_timings.main_run_loop = started.elapsed();
+            }
+        }
         if parent.parent_is_gone() {
-            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            mark_crashed_unless_intentionally_closed(observer.health());
             break;
         }
         if worker.is_finished() {
-            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            mark_crashed_unless_intentionally_closed(observer.health());
             break;
         }
         // The controller is independent of the optional native view. Drain
         // before view creation and after close so host notifications remain
         // available to SDK control and latency tests.
-        if let Err(error) = service_vst3_restart_on_main(&editor_host, &observer)
-            .and_then(|()| service_vst3_parameter_changes_on_main(&editor_host))
-        {
+        let restart_started = Instant::now();
+        let restart_result = service_vst3_restart_on_main(&editor_host, &observer);
+        if sandbox_diagnostics_enabled() {
+            stage_timings.restart_service = restart_started.elapsed();
+        }
+        let parameter_service_started = Instant::now();
+        let service_result =
+            restart_result.and_then(|()| service_vst3_parameter_changes_on_main(&editor_host));
+        if sandbox_diagnostics_enabled() {
+            stage_timings.parameter_service = parameter_service_started.elapsed();
+        }
+        if let Err(error) = service_result {
             eprintln!("float-plugin-host: VST3 control service failed: {error}");
-            observer.health().store(HEALTH_CRASHED, Ordering::Release);
+            mark_crashed_unless_intentionally_closed(observer.health());
             break;
         }
         #[cfg(target_os = "macos")]
-        if active_editor.is_some() {
+        if active_editor.is_some() && editor_visible {
+            let editor_events_started = Instant::now();
             native_editor::NativeEditor::pump_events();
             if active_editor
                 .as_ref()
                 .is_some_and(|editor| editor.status().is_none())
             {
-                active_editor = None;
-                if let Some(view) = active_view.as_ref() {
-                    let _ = view.removed();
+                if let Some(editor) = active_editor.as_ref() {
+                    let _ = editor.hide();
                 }
-                let _ = worker_tx.try_send(PluginWorkerCommand::WindowClosed);
+                editor_visible = false;
+                let _ = worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
+            }
+            if sandbox_diagnostics_enabled() {
+                stage_timings.editor_events = editor_events_started.elapsed();
             }
         }
+        let command_wait_started = Instant::now();
         if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
+            if sandbox_diagnostics_enabled() {
+                stage_timings.loop_prefix = loop_started.elapsed();
+                stage_timings.command_wait = command_wait_started.elapsed();
+            }
             let command = command.trim();
             let mut parts = command.splitn(2, ' ');
             let action = parts.next().unwrap_or("");
             let arg = parts.next().unwrap_or("");
+            let is_editor_operation =
+                matches!(action, "editor_open" | "editor_close") && sandbox_diagnostics_enabled();
+            let diagnostic_id = is_editor_operation.then(next_sandbox_diagnostic_id);
+            let operation_started = Instant::now();
             let response = match action {
                 "quit" => {
-                    let response = worker_request(&worker_tx, PluginWorkerCommand::Quit);
                     observer
                         .health()
                         .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
-                    active_editor = None;
-                    if let Some(view) = active_view.take() {
-                        let _ = view.removed();
+                    if let Some(view) = active_view.as_mut() {
+                        view.close_before_window_drop(|| drop(active_editor.take()));
+                    } else {
+                        active_editor = None;
                     }
-                    response
+                    drop(active_view.take());
+                    editor_visible = false;
+                    worker_request(&worker_tx, PluginWorkerCommand::Quit)
                 }
                 "reset" => worker_request(&worker_tx, PluginWorkerCommand::Reset),
                 "save" => match pause_vst3_worker(&observer) {
@@ -4141,15 +4901,11 @@ pub fn run_vst3_audio_child_with_options(
                         values.next().and_then(|v| v.parse::<f64>().ok()),
                     ) {
                         (Some(id), Some(value)) if value.is_finite() => {
-                            let controller = active_view
-                                .as_ref()
-                                .map(|view| view.restore_parameter_normalized(id, value));
-                            match controller {
-                                Some(Ok(())) => worker_request(&worker_tx, |tx| {
+                            match editor_host.restore_parameter_normalized(id, value) {
+                                Ok(()) => worker_request(&worker_tx, |tx| {
                                     PluginWorkerCommand::RestoreProcessor(id, value, tx)
                                 }),
-                                Some(Err(_)) => "error restore_failed".to_owned(),
-                                None => "error no_view".to_owned(),
+                                Err(_) => "error restore_failed".to_owned(),
                             }
                         }
                         _ => "error invalid_parameter".to_owned(),
@@ -4157,7 +4913,7 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 "view_create" => {
                     if active_view.is_none() {
-                        active_view = editor_host.create_view();
+                        active_view = editor_host.create_view().map(AttachedVst3View::new);
                     }
                     active_view
                         .as_ref()
@@ -4166,50 +4922,119 @@ pub fn run_vst3_audio_child_with_options(
                         .unwrap_or_else(|| "error not_supported".to_owned())
                 }
                 "editor_open" => {
-                    if active_view.is_none() {
-                        active_view = editor_host.create_view();
-                    }
-                    if active_editor.is_some() {
-                        "error already_open".to_owned()
-                    } else if let Some(view) = active_view.as_ref() {
-                        #[cfg(target_os = "macos")]
-                        {
-                            let (width, height) = view.size().unwrap_or((view_width, view_height));
-                            match native_editor::NativeEditor::create_content(width, height)
-                                .and_then(|content| {
-                                    if view.attached_to_native_view(content).is_err() {
-                                        native_editor::NativeEditor::release_content(content);
-                                        return Err(
-                                            native_editor::NativeEditorError::OperationFailed,
-                                        );
-                                    }
-                                    native_editor::NativeEditor::open_with_resize_callback(
-                                        content,
-                                        width,
-                                        height,
-                                        arg,
-                                        view.as_raw(),
-                                        Some(float_native_vst3_resize),
+                    if let Some(editor) = active_editor.as_ref() {
+                        if editor_visible {
+                            "error already_open".to_owned()
+                        } else {
+                            let started = Instant::now();
+                            let shown = editor.show().is_ok();
+                            if is_editor_operation {
+                                stage_timings.show = started.elapsed();
+                            }
+                            if shown {
+                                editor_visible = true;
+                                active_view
+                                    .as_ref()
+                                    .and_then(|view| view.size().ok())
+                                    .map_or_else(
+                                        || "error open_failed".to_owned(),
+                                        |(width, height)| format!("ok {width} {height}"),
                                     )
-                                }) {
-                                Ok(editor) => {
-                                    active_editor = Some(editor);
-                                    format!("ok {width} {height}")
-                                }
-                                Err(_) => "error open_failed".to_owned(),
+                            } else {
+                                "error open_failed".to_owned()
                             }
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let _ = (view, arg);
-                            "error unavailable".to_owned()
-                        }
                     } else {
-                        "error no_view".to_owned()
+                        let view_setup_started = Instant::now();
+                        if active_view.is_none() {
+                            active_view = editor_host.create_view().map(AttachedVst3View::new);
+                        }
+                        if active_view.is_none() {
+                            "error no_view".to_owned()
+                        } else {
+                            #[cfg(target_os = "macos")]
+                            {
+                                let view = active_view.as_mut().expect("view was created above");
+                                let (width, height) =
+                                    view.size().unwrap_or((view_width, view_height));
+                                if is_editor_operation {
+                                    stage_timings.view_setup = view_setup_started.elapsed();
+                                }
+                                let mut opened = None;
+                                let window_setup_started = Instant::now();
+                                if let Ok(content) =
+                                    native_editor::NativeEditor::create_content(width, height)
+                                {
+                                    let editor =
+                                        native_editor::NativeEditor::open_hidden_with_resize_callback(
+                                            content,
+                                            width,
+                                            height,
+                                            arg,
+                                            view.as_raw(),
+                                            Some(float_native_vst3_resize),
+                                        );
+                                    if is_editor_operation {
+                                        stage_timings.window_setup = window_setup_started.elapsed();
+                                    }
+                                    if let Ok(editor) = editor {
+                                        let attach_started = Instant::now();
+                                        let attached = view
+                                            .attach_to_native_view(content, editor.raw_handle())
+                                            .is_ok();
+                                        if is_editor_operation {
+                                            stage_timings.frame_attach = attach_started.elapsed();
+                                        }
+                                        if attached {
+                                            // Let any Metal-layer setup posted during `attached`
+                                            // reach the main run loop before the window is shown.
+                                            let pump_started = Instant::now();
+                                            native_editor::NativeEditor::pump_main_run_loop();
+                                            if is_editor_operation {
+                                                stage_timings.attached_run_loop =
+                                                    pump_started.elapsed();
+                                            }
+                                            let show_started = Instant::now();
+                                            if editor.show().is_ok() {
+                                                if is_editor_operation {
+                                                    stage_timings.show = show_started.elapsed();
+                                                }
+                                                editor_visible = true;
+                                                opened = Some((editor, width, height));
+                                            } else {
+                                                if is_editor_operation {
+                                                    stage_timings.show = show_started.elapsed();
+                                                }
+                                                view.detach();
+                                            }
+                                        } else {
+                                            view.detach();
+                                        }
+                                    }
+                                }
+                                match opened {
+                                    Some((editor, width, height)) => {
+                                        active_editor = Some(editor);
+                                        format!("ok {width} {height}")
+                                    }
+                                    None => {
+                                        active_view.take();
+                                        "error open_failed".to_owned()
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                let _ = arg;
+                                active_view.take();
+                                "error unavailable".to_owned()
+                            }
+                        }
                     }
                 }
                 "editor_focus" => active_editor
                     .as_ref()
+                    .filter(|_| editor_visible)
                     .map(native_editor::NativeEditor::focus)
                     .map_or_else(
                         || "error no_editor".to_owned(),
@@ -4220,7 +5045,9 @@ pub fn run_vst3_audio_child_with_options(
                     let width = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     let height = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                     match (active_view.as_ref(), active_editor.as_ref()) {
-                        (Some(_view), Some(editor)) if editor.resize(width, height).is_ok() => {
+                        (Some(_view), Some(editor))
+                            if editor_visible && editor.resize(width, height).is_ok() =>
+                        {
                             "ok".to_owned()
                         }
                         _ => "error resize_failed".to_owned(),
@@ -4228,6 +5055,7 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 "editor_status" => active_editor
                     .as_ref()
+                    .filter(|_| editor_visible)
                     .and_then(native_editor::NativeEditor::status)
                     .map_or_else(|| "closed".to_owned(), |(w, h)| format!("open {w} {h}")),
                 "editor_policy" => native_editor::NativeEditor::activation_policy().map_or_else(
@@ -4235,26 +5063,88 @@ pub fn run_vst3_audio_child_with_options(
                     |policy| format!("ok {policy}"),
                 ),
                 "editor_close" => {
-                    active_editor = None;
-                    if let Some(view) = active_view.as_ref() {
-                        let _ = view.removed();
+                    if let Some(editor) = active_editor.as_ref() {
+                        let hide_started = Instant::now();
+                        let hidden = editor.hide().is_ok();
+                        if is_editor_operation {
+                            stage_timings.hide = hide_started.elapsed();
+                        }
+                        if !hidden {
+                            "error editor_hide_failed".to_owned()
+                        } else {
+                            editor_visible = false;
+                            let boundary_started = Instant::now();
+                            let boundary =
+                                worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
+                            if is_editor_operation {
+                                stage_timings.close_boundary = boundary_started.elapsed();
+                            }
+                            if boundary == "ok" {
+                                "ok".to_owned()
+                            } else {
+                                "error editor_close_boundary".to_owned()
+                            }
+                        }
+                    } else {
+                        editor_visible = false;
+                        let boundary_started = Instant::now();
+                        let boundary =
+                            worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
+                        if is_editor_operation {
+                            stage_timings.close_boundary = boundary_started.elapsed();
+                        }
+                        if boundary == "ok" {
+                            "ok".to_owned()
+                        } else {
+                            "error editor_close_boundary".to_owned()
+                        }
                     }
-                    "ok".to_owned()
                 }
                 _ => "error unsupported_command".to_owned(),
             };
             writeln!(protocol_stdout, "{response}")?;
             protocol_stdout.flush()?;
+            if let Some(event_id) = diagnostic_id {
+                let result = if response == "ok" || response.starts_with("ok ") {
+                    "ok"
+                } else {
+                    "error"
+                };
+                eprintln!(
+                    "float_sandbox_diag event={} op=vst3_editor phase=end action={} elapsed_ms={:.3} loop_prefix_ms={:.3} accessory_ms={:.3} run_loop_ms={:.3} restart_service_ms={:.3} parameter_service_ms={:.3} editor_events_ms={:.3} command_wait_ms={:.3} view_setup_ms={:.3} window_setup_ms={:.3} frame_attach_ms={:.3} attached_run_loop_ms={:.3} show_ms={:.3} hide_ms={:.3} close_boundary_ms={:.3} result={}",
+                    event_id,
+                    action,
+                    diagnostic_ms(operation_started.elapsed()),
+                    diagnostic_ms(stage_timings.loop_prefix),
+                    diagnostic_ms(stage_timings.accessory_policy),
+                    diagnostic_ms(stage_timings.main_run_loop),
+                    diagnostic_ms(stage_timings.restart_service),
+                    diagnostic_ms(stage_timings.parameter_service),
+                    diagnostic_ms(stage_timings.editor_events),
+                    diagnostic_ms(stage_timings.command_wait),
+                    diagnostic_ms(stage_timings.view_setup),
+                    diagnostic_ms(stage_timings.window_setup),
+                    diagnostic_ms(stage_timings.frame_attach),
+                    diagnostic_ms(stage_timings.attached_run_loop),
+                    diagnostic_ms(stage_timings.show),
+                    diagnostic_ms(stage_timings.hide),
+                    diagnostic_ms(stage_timings.close_boundary),
+                    result,
+                );
+            }
             if action == "quit" {
                 break;
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    drop(active_editor.take());
-    if let Some(view) = active_view.take() {
-        let _ = view.removed();
+    if let Some(view) = active_view.as_mut() {
+        view.close_before_window_drop(|| drop(active_editor.take()));
+    } else {
+        drop(active_editor.take());
     }
+    // Release IPlugView while the controller handle is still retained by
+    // editor_host, then join the worker that owns Vst3Processor.
+    drop(active_view.take());
     if observer.health().load(Ordering::Acquire) == HEALTH_AVAILABLE {
         observer
             .health()
@@ -4349,6 +5239,15 @@ fn run_au_processor_worker(
                         gesture_id: 0,
                     });
                 }
+                PluginWorkerCommand::WindowClosedSync(response) => {
+                    transport.push_editor_event(SandboxEditorEvent {
+                        kind: SandboxEditorEventKind::WindowClosed,
+                        parameter_id: 0,
+                        value: 0.0,
+                        gesture_id: 0,
+                    });
+                    let _ = response.send("ok".to_owned());
+                }
                 PluginWorkerCommand::Quit(response) => {
                     transport
                         .health()
@@ -4376,15 +5275,20 @@ fn run_au_processor_worker(
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
         let input_block = sequence as usize % SANDBOX_RING_BLOCKS;
-        let transport_info = transport.read_transport_info(input_block);
+        let Some(transport_info) = transport.try_read_transport_info(input_block) else {
+            // A ring-slot rewrite must not invent a tempo/position for the vendor.
+            // Leave this block unpublished; the parent uses its normal underrun path.
+            continue;
+        };
         processor.set_transport_context(&float_au::AuTransportContext {
             sample_rate: transport_info.sample_rate,
             tempo: transport_info.tempo,
             current_sample: transport_info.project_time_samples as f64,
             current_beat: transport_info.project_time_music,
             bar_start_beat: transport_info.bar_position_music,
-            cycle_start_beat: 0.0,
-            cycle_end_beat: 0.0,
+            cycle_start_beat: transport_info.cycle_start_music,
+            cycle_end_beat: transport_info.cycle_end_music,
+            timeline_epoch: transport_info.timeline_epoch,
             time_sig_numerator: transport_info.time_sig_numerator as f32,
             time_sig_denominator: transport_info.time_sig_denominator as u32,
             playing: transport_info.flags & TRANSPORT_FLAG_PLAYING != 0,
@@ -4782,7 +5686,19 @@ pub fn run_au_audio_child_with_options(
                 ),
                 "editor_close" => {
                     active_editor = None;
-                    "ok".to_owned()
+                    let boundary =
+                        worker_request(&worker_tx, PluginWorkerCommand::WindowClosedSync);
+                    if sandbox_diagnostics_enabled() {
+                        eprintln!(
+                            "float-plugin-host: editor_close category={}",
+                            editor_close_diagnostic_category(&boundary)
+                        );
+                    }
+                    if boundary == "ok" {
+                        "ok".to_owned()
+                    } else {
+                        "error editor_close_boundary".to_owned()
+                    }
                 }
                 _ => "error unsupported_command".to_owned(),
             };
@@ -5216,22 +6132,30 @@ impl SandboxTransport {
         &self.path
     }
 
-    fn write_input(&self, sequence: u64, frames: usize, input: &[AtomicU32; BLOCK_SAMPLES]) {
+    fn write_input(
+        &self,
+        sequence: u64,
+        frames: usize,
+        input: &[AtomicU32; BLOCK_SAMPLES],
+        mirror_main_bus: bool,
+    ) {
         let block = sequence as usize % SANDBOX_RING_BLOCKS;
         for (sample, value) in input.iter().take(frames * CHANNELS).enumerate() {
             self.input_sample(block, sample)
                 .store(value.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        let main_bus = self
-            .main_bus_index(SandboxBusDirection::Input)
-            .load(Ordering::Acquire);
-        if main_bus < MAX_AUDIO_BUSES as u32 {
-            for frame in 0..frames {
-                let sample = frame * CHANNELS;
-                self.bus_input_sample(main_bus as usize, block, sample)
-                    .store(input[sample].load(Ordering::Relaxed), Ordering::Relaxed);
-                self.bus_input_sample(main_bus as usize, block, sample + 1)
-                    .store(input[sample + 1].load(Ordering::Relaxed), Ordering::Relaxed);
+        if mirror_main_bus {
+            let main_bus = self
+                .main_bus_index(SandboxBusDirection::Input)
+                .load(Ordering::Acquire);
+            if main_bus < MAX_AUDIO_BUSES as u32 {
+                for frame in 0..frames {
+                    let sample = frame * CHANNELS;
+                    self.bus_input_sample(main_bus as usize, block, sample)
+                        .store(input[sample].load(Ordering::Relaxed), Ordering::Relaxed);
+                    self.bus_input_sample(main_bus as usize, block, sample + 1)
+                        .store(input[sample + 1].load(Ordering::Relaxed), Ordering::Relaxed);
+                }
             }
         }
         self.input_frames().store(frames as u32, Ordering::Release);
@@ -5470,18 +6394,31 @@ impl SandboxTransport {
     }
 
     fn push_editor_event(&self, event: SandboxEditorEvent) {
+        self.publish_editor_event(
+            event.kind as u32,
+            event.parameter_id,
+            event.value,
+            event.gesture_id,
+        );
+    }
+
+    fn push_unrecognized_editor_event(&self, raw_kind: u32) {
+        self.publish_editor_event(raw_kind, 0, 0.0, 0);
+    }
+
+    fn publish_editor_event(&self, kind: u32, parameter_id: u32, value: f64, gesture_id: u64) {
         let sequence = self
             .editor_event_sequence()
             .load(Ordering::Relaxed)
             .wrapping_add(1);
         self.editor_event_parameter_id(sequence)
-            .store(event.parameter_id, Ordering::Relaxed);
+            .store(parameter_id, Ordering::Relaxed);
         self.editor_event_value(sequence)
-            .store(event.value.to_bits(), Ordering::Relaxed);
+            .store(value.to_bits(), Ordering::Relaxed);
         self.editor_event_gesture_id(sequence)
-            .store(event.gesture_id, Ordering::Relaxed);
+            .store(gesture_id, Ordering::Relaxed);
         self.editor_event_kind(sequence)
-            .store(event.kind as u32, Ordering::Relaxed);
+            .store(kind, Ordering::Relaxed);
         self.editor_event_slot_sequence(sequence)
             .store(sequence, Ordering::Release);
         self.editor_event_sequence()
@@ -5644,11 +6581,26 @@ impl SandboxTransport {
             .store(info.time_sig_denominator, Ordering::SeqCst);
         self.atomic_u32(offset + 48)
             .store(info.flags, Ordering::SeqCst);
+        self.atomic_u64(offset + 64)
+            .store(info.cycle_start_music.to_bits(), Ordering::SeqCst);
+        self.atomic_u64(offset + 72)
+            .store(info.cycle_end_music.to_bits(), Ordering::SeqCst);
+        self.atomic_u64(offset + 80)
+            .store(info.timeline_epoch, Ordering::SeqCst);
         sequence.store(even.wrapping_add(2), Ordering::SeqCst);
     }
 
     /// Reads the transport info for the given ring block.
+    #[cfg(test)]
     pub fn read_transport_info(&self, block: usize) -> SandboxTransportInfo {
+        self.try_read_transport_info(block).unwrap_or_default()
+    }
+
+    /// Reads a coherent transport snapshot with bounded retries.
+    ///
+    /// Native workers must skip an unavailable snapshot instead of sending a
+    /// made-up default tempo or relocation epoch to a plug-in.
+    pub fn try_read_transport_info(&self, block: usize) -> Option<SandboxTransportInfo> {
         assert!(block < SANDBOX_RING_BLOCKS);
         let offset = TRANSPORT_DATA_BASE + block * TRANSPORT_INFO_SIZE;
         assert!(offset + TRANSPORT_INFO_SIZE <= self.mmap.len());
@@ -5673,15 +6625,21 @@ impl SandboxTransport {
                 time_sig_denominator: self.atomic_i32(offset + 44).load(Ordering::SeqCst),
                 flags: self.atomic_u32(offset + 48).load(Ordering::SeqCst),
                 _reserved: [0; 3],
+                cycle_start_music: f64::from_bits(
+                    self.atomic_u64(offset + 64).load(Ordering::SeqCst),
+                ),
+                cycle_end_music: f64::from_bits(
+                    self.atomic_u64(offset + 72).load(Ordering::SeqCst),
+                ),
+                timeline_epoch: self.atomic_u64(offset + 80).load(Ordering::SeqCst),
             };
             let after = sequence.load(Ordering::SeqCst);
             if before == after {
-                return info;
+                return Some(info);
             }
         }
-        // Bounded, lock-free read: if a producer is continually replacing this slot,
-        // return a coherent default context rather than an inconsistent time-info.
-        SandboxTransportInfo::default()
+        // A producer overlap is unavailable, never a fictitious transport update.
+        None
     }
 }
 
@@ -6380,6 +7338,9 @@ mod editor_event_tests {
             time_sig_denominator: 4,
             flags: TRANSPORT_FLAG_VALID | (sequence << 8),
             _reserved: [0; 3],
+            cycle_start_music: f64::from(sequence) * 4.0,
+            cycle_end_music: f64::from(sequence) * 8.0,
+            timeline_epoch: u64::from(sequence),
         }
     }
 
@@ -6389,6 +7350,18 @@ mod editor_event_tests {
         let info = transport_fixture(7);
         transport.write_transport_info(2, &info);
         assert_eq!(transport.read_transport_info(2), info);
+    }
+
+    #[test]
+    fn native_transport_read_rejects_a_writer_overlap_without_defaulting() {
+        let transport = SandboxTransport::anonymous(0).unwrap();
+        let info = transport_fixture(7);
+        transport.write_transport_info(0, &info);
+        let sequence = transport.atomic_u32(TRANSPORT_DATA_BASE + 52);
+        sequence.fetch_add(1, Ordering::SeqCst);
+        assert!(transport.try_read_transport_info(0).is_none());
+        sequence.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(transport.try_read_transport_info(0), Some(info));
     }
 
     #[test]
@@ -6537,6 +7510,274 @@ mod editor_event_tests {
         assert!(transport.read_editor_event(1).is_none());
     }
 
+    fn editor_event(kind: SandboxEditorEventKind, gesture_id: u64) -> SandboxEditorEvent {
+        SandboxEditorEvent {
+            kind,
+            parameter_id: 9,
+            value: 0.5,
+            gesture_id,
+        }
+    }
+
+    #[test]
+    fn capture_token_requires_all_published_editor_events_to_be_drained() {
+        let chain = SandboxGainChain::local_fallback(0);
+        assert!(chain.editor_capture_token().is_some());
+
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 1));
+        assert!(chain.editor_capture_token().is_none());
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert_eq!(batch.events.len(), 1);
+        // A PerformEdit without its BeginEdit means the host cannot prove that
+        // this was outside an active gesture.
+        assert!(chain.editor_capture_token().is_none());
+    }
+
+    #[test]
+    fn capture_token_tracks_drained_gesture_begin_and_end() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 17));
+        chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.editor_capture_token().is_none());
+
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 17));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 17));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert_eq!(batch.events.len(), 2);
+        assert!(chain.editor_capture_token().is_none());
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        let token = chain.editor_capture_token().expect("gesture ended");
+        assert!(chain.editor_capture_token_is_current(token));
+
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 18));
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn unsettled_event_query_ignores_latched_uncertainty_alone() {
+        let uncertain = SandboxGainChain::local_fallback(0);
+        uncertain.mark_editor_capture_uncertain();
+        assert!(!uncertain.editor_has_unsettled_events());
+
+        let active = SandboxGainChain::local_fallback(0);
+        active
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 18));
+        assert!(active.editor_has_unsettled_events());
+        active.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(active.editor_has_unsettled_events());
+    }
+
+    #[test]
+    fn completed_synthetic_triplet_stays_capture_blocked_until_host_ack() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::SyntheticBeginEdit, 31));
+        chain.transport.push_editor_event(editor_event(
+            SandboxEditorEventKind::SyntheticPerformEdit,
+            31,
+        ));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::SyntheticEndEdit, 31));
+
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert_eq!(batch.events.len(), 3);
+        assert!(batch.events.iter().all(|event| event.kind.is_synthetic()));
+        // The host intentionally withholds this ack while its trailing-window
+        // value is pending, so a capture token cannot race that commit.
+        assert!(chain.editor_capture_token().is_none());
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn event_overflow_keeps_capture_unavailable_until_editor_close_boundary() {
+        let chain = SandboxGainChain::local_fallback(0);
+        for index in 0..=(MAX_EDITOR_EVENTS as u64) {
+            chain
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, index));
+        }
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(batch.dropped > 0);
+        assert!(chain.editor_capture_token().is_none());
+
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.editor_capture_token().is_none());
+        assert!(batch.capture_uncertain);
+        assert!(!chain.acknowledge_editor_close(batch.publication_sequence));
+    }
+
+    #[test]
+    fn unrecognized_published_event_invalidates_capture_until_editor_close() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.transport.push_unrecognized_editor_event(u32::MAX);
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert_eq!(batch.dropped, 1);
+        assert!(chain.editor_capture_token().is_none());
+
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.editor_capture_token().is_none());
+        assert!(batch.capture_uncertain);
+        assert!(!chain.acknowledge_editor_close(batch.publication_sequence));
+    }
+
+    #[test]
+    fn editor_close_preserves_events_for_supervisor_before_close_boundary() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.cross_process = true;
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        chain.control_tx = Mutex::new(Some(command_tx));
+        chain.control_rx = Mutex::new(Some(response_rx));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        let chain = std::sync::Arc::new(chain);
+        assert!(chain.editor_capture_token().is_none());
+
+        let child_transport = std::sync::Arc::clone(&chain);
+        let child = std::thread::spawn(move || {
+            assert_eq!(command_rx.recv().unwrap(), "editor_close\n");
+            child_transport
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+            response_tx.send("ok".to_owned()).unwrap();
+        });
+
+        chain.close_editor().unwrap();
+        child.join().unwrap();
+        assert!(
+            chain.editor_capture_token().is_none(),
+            "close acknowledgement must not let capture race supervisor event handling"
+        );
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].kind, SandboxEditorEventKind::BeginEdit);
+        assert_eq!(batch.events[0].gesture_id, 42);
+        assert_eq!(batch.events[1].kind, SandboxEditorEventKind::WindowClosed);
+        assert!(!batch.capture_uncertain);
+        assert!(chain.editor_capture_token().is_none());
+        assert!(chain.acknowledge_editor_close(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn closed_editor_boundary_requires_consumer_ack_after_drain() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        assert!(!chain.acknowledge_editor_close(1));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!batch.capture_uncertain);
+        assert!(chain.acknowledge_editor_close(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn callbacks_after_close_boundary_keep_capture_uncertain() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 81));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 81));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(batch.capture_uncertain);
+        assert!(!chain.acknowledge_editor_close(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+    }
+
+    #[test]
+    fn uncertain_editor_requires_processor_replacement_for_capture() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.transport.push_unrecognized_editor_event(u32::MAX);
+        chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        let close = editor_event(SandboxEditorEventKind::WindowClosed, 0);
+        chain.transport.push_editor_event(close);
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!chain.acknowledge_editor_close(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+
+        // A newly instantiated processor begins at the project/blob boundary.
+        let replacement = SandboxGainChain::local_fallback(0);
+        assert!(replacement.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn active_restore_blocks_capture_and_completion_invalidates_old_token() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let token = chain.editor_capture_token().expect("initial boundary");
+        let guard = chain.begin_editor_restore();
+        let second_guard = chain.begin_editor_restore();
+        assert!(chain.editor_capture_token().is_none());
+        assert!(!chain.editor_capture_token_is_current(token));
+        drop(guard);
+        assert!(chain.editor_capture_token().is_none());
+        drop(second_guard);
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn direct_restore_keeps_capture_blocked_until_control_response() {
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.cross_process = true;
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        chain.control_tx = Mutex::new(Some(command_tx));
+        chain.control_rx = Mutex::new(Some(response_rx));
+        let chain = std::sync::Arc::new(chain);
+        let token = chain.editor_capture_token().expect("initial boundary");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let child = std::thread::spawn(move || {
+            let command = command_rx.recv().unwrap();
+            assert!(command.starts_with("editor_restore 9 "));
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            response_tx.send("ok".to_owned()).unwrap();
+        });
+
+        let restore_chain = std::sync::Arc::clone(&chain);
+        let restore = std::thread::spawn(move || restore_chain.restore_editor_parameter(9, 0.75));
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("restore command entered control worker");
+        assert!(chain.editor_capture_token().is_none());
+        assert!(!chain.editor_capture_token_is_current(token));
+
+        release_tx.send(()).unwrap();
+        assert!(restore.join().unwrap().is_ok());
+        child.join().unwrap();
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
     #[test]
     fn bus_transport_rejects_unsupported_width_without_publishing() {
         let chain = SandboxGainChain::local_fallback(0);
@@ -6587,6 +7828,58 @@ mod editor_event_tests {
         assert!(!accepted);
         assert_eq!(output[0], 0.0);
         assert_eq!(right[0], 0.0);
+    }
+
+    #[test]
+    #[ignore = "manual parent-side RT transport microbenchmark"]
+    fn benchmark_22_chain_bus_transport_512_frames() {
+        const CHAINS: usize = 22;
+        const FRAMES: usize = 512;
+        const CALLBACKS_PER_TRIAL: usize = 2_000;
+        const TRIALS: usize = 5;
+
+        let chains = (0..CHAINS)
+            .map(|_| {
+                let transport = SandboxTransport::anonymous(0).unwrap();
+                let ready = ReadyMessage {
+                    latency: 0,
+                    parameters: Vec::new(),
+                    bus_inputs: default_bus_descriptors(SandboxBusDirection::Input, true),
+                    bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
+                    accepts_midi: false,
+                    is_instrument: false,
+                };
+                SandboxGainChain::from_transport(transport, ready, FRAMES, None, None, None)
+            })
+            .collect::<Vec<_>>();
+        let inputs = (0..CHAINS)
+            .map(|_| SandboxBusBuffer::new(0, 2, FRAMES))
+            .collect::<Vec<_>>();
+        let outputs = (0..CHAINS)
+            .map(|_| SandboxBusBuffer::new(0, 2, FRAMES))
+            .collect::<Vec<_>>();
+        for input in &inputs {
+            for frame in 0..FRAMES {
+                input.left()[frame].store((frame as f32).to_bits(), Ordering::Relaxed);
+                input.right()[frame].store((-(frame as f32)).to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        let mut elapsed = Vec::with_capacity(TRIALS);
+        for _ in 0..TRIALS {
+            let start = Instant::now();
+            for _ in 0..CALLBACKS_PER_TRIAL {
+                for index in 0..CHAINS {
+                    let _ = chains[index].process_bus_buffers_rt_block(
+                        FRAMES,
+                        std::slice::from_ref(&inputs[index]),
+                        std::slice::from_ref(&outputs[index]),
+                    );
+                }
+            }
+            elapsed.push(start.elapsed().as_nanos() / CALLBACKS_PER_TRIAL as u128);
+        }
+        eprintln!("sandbox_bus_transport_ns_per_22_chain_callback={elapsed:?}");
     }
 
     #[test]
@@ -6661,6 +7954,155 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn bus_publication_preserves_legacy_audio_across_large_small_large_blocks() {
+        const CAPACITY: usize = DEFAULT_SANDBOX_BLOCK_FRAMES;
+        let chain = SandboxGainChain::local_fallback(0);
+        let input = SandboxBusBuffer::new(0, 2, CAPACITY);
+        let output = SandboxBusBuffer::new(0, 2, CAPACITY);
+        let mut left = [0.0_f32; CAPACITY];
+        let mut right = [0.0_f32; CAPACITY];
+
+        // Sequence 9 reuses sequence 1's large-block slot with a smaller
+        // block. Sequence 10 then reuses a prior small-block slot at full size.
+        for (call, frames) in [128, 64, 64, 64, 64, 64, 64, 64, 64, 128]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 1_000.0 + call as f32 * 1_000.0;
+            for frame in 0..frames {
+                input.left()[frame].store((base + frame as f32).to_bits(), Ordering::Relaxed);
+                input.right()[frame].store((-(base + frame as f32)).to_bits(), Ordering::Relaxed);
+            }
+            let result = chain.process_bus_buffers_rt_block(
+                frames,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            );
+            if call == 0 {
+                assert!(!result.ready, "first block is the fixed-latency warmup");
+            } else {
+                assert!(result.ready);
+            }
+
+            let sequence = chain.input_sequence.load(Ordering::Acquire);
+            let block = sequence as usize % SANDBOX_RING_BLOCKS;
+            assert_eq!(
+                chain
+                    .transport
+                    .input_frame_count(block)
+                    .load(Ordering::Acquire) as usize,
+                frames
+            );
+            chain.transport.read_bus_input(
+                sequence,
+                0,
+                2,
+                frames,
+                &mut left[..frames],
+                &mut right[..frames],
+            );
+            for frame in 0..frames {
+                let expected_left = base + frame as f32;
+                let expected_right = -expected_left;
+                assert_eq!(left[frame], expected_left);
+                assert_eq!(right[frame], expected_right);
+                assert_eq!(
+                    f32::from_bits(
+                        chain
+                            .transport
+                            .input_sample(block, frame * CHANNELS)
+                            .load(Ordering::Acquire)
+                    ),
+                    expected_left
+                );
+                assert_eq!(
+                    f32::from_bits(
+                        chain
+                            .transport
+                            .input_sample(block, frame * CHANNELS + 1)
+                            .load(Ordering::Acquire)
+                    ),
+                    expected_right
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bus_publication_without_main_input_keeps_sidechain_and_legacy_silence() {
+        const FRAMES: usize = DEFAULT_SANDBOX_BLOCK_FRAMES;
+        let mut chain = SandboxGainChain::local_fallback(0);
+        chain.bus_inputs = vec![SandboxBusDescriptor {
+            index: 1,
+            direction: SandboxBusDirection::Input,
+            role: SandboxBusRole::Sidechain,
+            channels: 2,
+            active: true,
+            name: "Sidechain".to_owned(),
+        }];
+        let input = SandboxBusBuffer::new(1, 2, FRAMES);
+        let output = SandboxBusBuffer::new(0, 2, FRAMES);
+        for frame in 0..FRAMES {
+            input.left()[frame].store(0.25_f32.to_bits(), Ordering::Relaxed);
+            input.right()[frame].store((-0.5_f32).to_bits(), Ordering::Relaxed);
+        }
+
+        let result = chain.process_bus_buffers_rt_block(
+            FRAMES,
+            std::slice::from_ref(&input),
+            std::slice::from_ref(&output),
+        );
+        assert!(!result.ready, "first block is the fixed-latency warmup");
+        let sequence = chain.input_sequence.load(Ordering::Acquire);
+        let block = sequence as usize % SANDBOX_RING_BLOCKS;
+        let mut left = [0.0_f32; FRAMES];
+        let mut right = [0.0_f32; FRAMES];
+        chain
+            .transport
+            .read_bus_input(sequence, 1, 2, FRAMES, &mut left, &mut right);
+        assert!(left.iter().all(|sample| *sample == 0.25));
+        assert!(right.iter().all(|sample| *sample == -0.5));
+        assert!(left.iter().zip(&right).all(|(l, r)| l != r));
+        assert!(
+            (0..FRAMES * CHANNELS).all(|sample| chain
+                .transport
+                .input_sample(block, sample)
+                .load(Ordering::Acquire)
+                == 0),
+            "legacy stereo input remains silent without a main bus"
+        );
+        assert!(
+            (0..FRAMES * CHANNELS).all(|sample| chain
+                .transport
+                .bus_input_sample(0, block, sample)
+                .load(Ordering::Acquire)
+                == 0),
+            "sidechain publication must not synthesize a main-bus mirror"
+        );
+    }
+
+    #[test]
+    fn legacy_process_block_still_mirrors_main_bus_input() {
+        const FRAMES: usize = 32;
+        let chain = SandboxGainChain::local_fallback(0);
+        for frame in 0..FRAMES {
+            assert!(chain.set_input_frame(frame, frame as f32, -(frame as f32)));
+        }
+
+        assert!(!chain.process_block_rt(FRAMES), "first block is warmup");
+        let sequence = chain.input_sequence.load(Ordering::Acquire);
+        let mut left = [0.0_f32; FRAMES];
+        let mut right = [0.0_f32; FRAMES];
+        chain
+            .transport
+            .read_bus_input(sequence, 0, 2, FRAMES, &mut left, &mut right);
+        for frame in 0..FRAMES {
+            assert_eq!(left[frame], frame as f32);
+            assert_eq!(right[frame], -(frame as f32));
+        }
+    }
+
+    #[test]
     fn native_latency_publication_clamps_pdc_but_keeps_raw_value() {
         let transport = SandboxTransport::anonymous(0).unwrap();
         publish_vst3_latency(&transport, MAX_SANDBOX_LATENCY_SAMPLES as u32 + 17);
@@ -6730,6 +8172,70 @@ mod editor_event_tests {
         transport.read_bus_output(3, 1, 2, 2, &mut left, &mut right);
         assert_eq!(left, [0.6, 0.7]);
         assert_eq!(right, [0.8, 0.9]);
+    }
+}
+
+#[cfg(test)]
+mod sandbox_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_require_the_exact_opt_in_value() {
+        assert!(!sandbox_diagnostics_requested(None));
+        assert!(!sandbox_diagnostics_requested(Some("")));
+        assert!(!sandbox_diagnostics_requested(Some("true")));
+        assert!(!sandbox_diagnostics_requested(Some("0")));
+        assert!(sandbox_diagnostics_requested(Some("1")));
+    }
+
+    #[test]
+    fn diagnostic_categories_never_include_plugin_error_text() {
+        let plugin_error = SandboxError::SharedMemory("vendor detail must stay private".into());
+        let io_error = SandboxError::Io(io::Error::other("private path"));
+
+        assert_eq!(
+            sandbox_error_diagnostic_category(&plugin_error, Duration::ZERO),
+            "sandbox_error"
+        );
+        assert_eq!(
+            sandbox_error_diagnostic_category(&io_error, Duration::ZERO),
+            "io_error"
+        );
+        assert_eq!(
+            sandbox_error_diagnostic_category(&SandboxError::Unhealthy, Duration::ZERO),
+            "unavailable"
+        );
+        assert_eq!(
+            sandbox_error_diagnostic_category(&SandboxError::Unhealthy, SANDBOX_STATE_TIMEOUT),
+            "timeout"
+        );
+        assert_eq!(plugin_state_response_category("ok"), "ok");
+        assert_eq!(
+            plugin_state_response_category("error vendor path / private state"),
+            "plugin_error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod editor_close_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn close_categories_are_fixed_and_safe() {
+        assert_eq!(editor_close_diagnostic_category("ok"), "ok");
+        assert_eq!(
+            editor_close_diagnostic_category("error worker_busy"),
+            "worker_busy"
+        );
+        assert_eq!(
+            editor_close_diagnostic_category("error worker_timeout"),
+            "worker_timeout"
+        );
+        assert_eq!(
+            editor_close_diagnostic_category("error /private/vendor/path"),
+            "worker_error"
+        );
     }
 }
 

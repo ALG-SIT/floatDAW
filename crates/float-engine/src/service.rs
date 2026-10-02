@@ -1,5 +1,42 @@
 //! v3 §2 Engine Service: CommandBus commit, compile, publish, import, and save.
 
+/// Persistence outcome, including runtime state intentionally deferred during playback.
+#[derive(Clone, Debug)]
+pub struct EngineSaveResult {
+    persisted: float_persist::SaveResult,
+    /// Service-assigned completion order, independent of project revision.
+    pub capture_outcome_sequence: u64,
+    /// Vendor state capture was deferred; stop and save to capture editor-only changes.
+    pub plugin_state_capture_deferred: bool,
+    /// At least one external plug-in's newest state could not be captured.
+    pub plugin_state_capture_incomplete: bool,
+}
+
+impl EngineSaveResult {
+    /// Returns the manifest committed atomically by persistence.
+    pub fn manifest(&self) -> &float_persist::CurrentManifest {
+        self.persisted.manifest()
+    }
+}
+
+/// Per-request autosave outcome. An autosave is not a manual save commit point.
+#[derive(Clone, Debug)]
+pub struct EngineAutosaveResult {
+    /// Recovery generation selected by this request, reusing an identical latest snapshot.
+    pub path: PathBuf,
+    /// Service-assigned completion order, independent of caller reply scheduling.
+    pub capture_outcome_sequence: u64,
+    /// Opaque vendor state was deferred during playback or recording.
+    pub plugin_state_capture_deferred: bool,
+    /// At least one current vendor instance could not be captured.
+    pub plugin_state_capture_incomplete: bool,
+    /// A successful recovery autosave contains captured opaque plug-in state
+    /// newer than the committed project manifest. This does not advance the
+    /// live project revision or its manual-save state.
+    pub recovery_ahead_of_manifest: bool,
+}
+
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -10,8 +47,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use float_core::{
     ActionId, ActionSource, Actor, AddMediaAsset, ApplyBatchResult, ApplyContext, ApplyMode, Batch,
     Command, CommandBus, CommandError, CommandImpl, CommandPolicy, CommitResult, Draft,
-    HistoryEntry, HistoryMoveResult, InstanceId, LoadPluginPreset, MediaId, PermissionLevel,
-    PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp, TrackId, TrackParam,
+    HistoryEntry, HistoryMoveResult, InstanceId, LoadPluginPreset, MaintenanceCommitResult,
+    MediaId, PermissionLevel, PluginBackendKind, Project, ProjectError, ProjectRevision, Timestamp,
+    TrackId, TrackParam,
 };
 use float_media::{ImportedMedia, MediaError, MediaImportService};
 use thiserror::Error;
@@ -56,6 +94,89 @@ pub struct ExportConfig {
 
 fn default_export_tail_seconds() -> f32 {
     2.0
+}
+
+fn commands_are_mix_only(commands: &[Command]) -> bool {
+    !commands.is_empty()
+        && commands
+            .iter()
+            .all(|command| matches!(command, Command::SetTrackParam(_) | Command::SetClipGain(_)))
+}
+
+fn history_move_is_mix_only(bus: &CommandBus, undo: bool) -> bool {
+    let entry_index = if undo {
+        bus.history_cursor().checked_sub(1)
+    } else {
+        (bus.history_cursor() < bus.history().len()).then_some(bus.history_cursor())
+    };
+    entry_index
+        .and_then(|index| bus.history().get(index))
+        .is_some_and(|entry| commands_are_mix_only(entry.forward_commands()))
+}
+
+fn projects_differ_only_in_mix(before: &Project, after: &Project) -> bool {
+    before.meta() == after.meta()
+        && before.mixer() == after.mixer()
+        && before.markers() == after.markers()
+        && before.tracks().len() == after.tracks().len()
+        && before.tracks().iter().zip(after.tracks()).all(|(a, b)| {
+            a.id() == b.id()
+                && a.kind() == b.kind()
+                && a.name() == b.name()
+                && a.chain() == b.chain()
+                && a.automation() == b.automation()
+                && a.clips().len() == b.clips().len()
+                && a.clips().iter().zip(b.clips()).all(|(a, b)| {
+                    a.id == b.id
+                        && a.placement == b.placement
+                        && a.extent == b.extent
+                        && a.content == b.content
+                        && a.fades == b.fades
+                        && a.muted == b.muted
+                        && a.color == b.color
+                        && a.reversed == b.reversed
+                })
+        })
+}
+
+fn committed_foreign_parameter_updates(
+    before: &Project,
+    after: &Project,
+) -> Vec<(InstanceId, String, f64)> {
+    let mut updates = Vec::new();
+    let previous_effects = before
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .map(|effect| (effect.id(), effect))
+        .collect::<HashMap<_, _>>();
+    for effect in after.tracks().iter().flat_map(|track| track.chain()) {
+        if !matches!(
+            effect.plugin_id().backend,
+            PluginBackendKind::Vst3 | PluginBackendKind::Au
+        ) {
+            continue;
+        }
+        let Some(previous) = previous_effects.get(&effect.id()) else {
+            continue;
+        };
+        let same_processor_identity = previous.plugin_id() == effect.plugin_id()
+            && previous.stable_slot_id() == effect.stable_slot_id()
+            && previous.state_ref() == effect.state_ref()
+            && previous.latency_samples() == effect.latency_samples()
+            && previous.media_slots() == effect.media_slots();
+        if !same_processor_identity || previous.params().keys().ne(effect.params().keys()) {
+            continue;
+        }
+        updates.extend(
+            effect
+                .params()
+                .iter()
+                .filter(|(parameter, value)| previous.params().get(*parameter) != Some(*value))
+                .map(|(parameter, value)| (effect.id(), parameter.clone(), *value)),
+        );
+    }
+    updates
 }
 
 /// Progress event emitted to UI subscribers during export.
@@ -191,6 +312,12 @@ pub enum EngineServiceError {
     /// `apply_batch` requires an execute context; proposals remain Core-owned.
     #[error("EngineService apply_batch requires ApplyMode::Execute")]
     ExecuteContextRequired,
+    /// A native editor gesture's target parameter, preset lineage, or processor changed.
+    #[error("native plug-in parameter gesture conflicts with a newer edit")]
+    PluginEditorGestureConflict,
+    /// Undo and redo cannot move past a native edit that has not reached history yet.
+    #[error("finish the active native plug-in edit before undo or redo")]
+    PluginEditorGesturePending,
     /// Event validation or queueing failed.
     #[error(transparent)]
     Event(#[from] EventQueueError),
@@ -200,6 +327,30 @@ pub enum EngineServiceError {
     /// The caller cancelled the active export between render blocks.
     #[error("audio export cancelled")]
     ExportCancelled,
+    /// Offline graph/render capacity is occupied by another operation.
+    #[error("offline render is busy; retry later")]
+    OfflineRenderBusy,
+    /// The dedicated offline render worker has stopped unexpectedly.
+    #[error("offline render worker is unavailable")]
+    OfflineRenderWorkerUnavailable,
+    /// The bounded stopped-only plug-in capture is occupied by another snapshot.
+    #[error("plug-in state capture is busy; retry after the current save finishes")]
+    PluginCaptureBusy,
+    /// The project is frozen while a warm-open handoff settles its final snapshot.
+    #[error("project editing is temporarily paused for the project handoff")]
+    ProjectEditsFrozen,
+    /// Another handoff already owns the project edit gate.
+    #[error("project edit gate is already held")]
+    ProjectEditGateAlreadyHeld,
+    /// A save is still applying a captured state snapshot, so the handoff must retry later.
+    #[error("a project save is still settling; retry the handoff after it completes")]
+    ProjectEditGateBusy,
+    /// The old process has sealed project writes immediately before releasing its session lease.
+    #[error("project writes are sealed while the project handoff completes")]
+    ProjectWritesSealed,
+    /// The dedicated plug-in capture worker could not accept an acquisition.
+    #[error("plug-in state capture worker is unavailable")]
+    PluginCaptureWorkerUnavailable,
     /// A sandboxed processor did not recover before offline rendering could start.
     #[error("offline plug-in {0:?} did not become ready before the timeout")]
     OfflinePluginNotReady(InstanceId),
@@ -211,11 +362,10 @@ pub struct EngineSnapshot {
     graph_generation: u64,
     project: Project,
     revision: ProjectRevision,
-    history: Vec<HistoryEntry>,
+    history: Arc<Vec<HistoryEntry>>,
     history_cursor: usize,
     plugin_health: Vec<PluginHealthSnapshot>,
-    plugin_parameters:
-        std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>,
+    plugin_parameters: Arc<crate::PluginParameterMap>,
 }
 
 /// Result of checking one plug-in instance against the committed project.
@@ -227,6 +377,104 @@ pub struct PluginInstanceRevision {
     pub revision: ProjectRevision,
     /// Whether the instance remains in a committed effect chain.
     pub exists: bool,
+}
+
+/// Opaque, Service-issued fence for one native-editor parameter gesture.
+///
+/// The processor handle prevents an editor gesture from being committed to a
+/// replacement processor that reused the same project instance ID.
+#[derive(Clone)]
+pub struct PluginEditorGestureFence {
+    instance: InstanceId,
+    plugin_id: float_core::PluginId,
+    parameter: String,
+    parameter_epoch: u64,
+    preset_epoch: u64,
+    processor: crate::NativePluginEditor,
+}
+
+impl PluginEditorGestureFence {
+    /// Target processor instance for this fence.
+    pub const fn instance(&self) -> InstanceId {
+        self.instance
+    }
+
+    /// Returns whether two opaque fences describe the same target parameter epoch.
+    ///
+    /// This compares the instance, parameter, plug-in identity, parameter and
+    /// explicit-preset epochs, and current processor identity. It deliberately
+    /// ignores global project revisions and parameter values: unrelated project
+    /// edits should not invalidate a target fence, while A→B→A still changes its
+    /// parameter epoch.
+    pub fn same_target_epoch(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.plugin_id == other.plugin_id
+            && self.parameter == other.parameter
+            && self.parameter_epoch == other.parameter_epoch
+            && self.preset_epoch == other.preset_epoch
+            && self.processor.same_processor(&other.processor)
+    }
+}
+
+fn has_unsettled_editor_gesture(states: impl IntoIterator<Item = bool>) -> bool {
+    states.into_iter().any(std::convert::identity)
+}
+
+/// One atomic read of editor state and the fence used to commit its gesture.
+#[derive(Clone)]
+pub struct PluginEditorGestureContext {
+    /// Immutable project and parameter metadata snapshot paired with the fence.
+    pub snapshot: EngineSnapshot,
+    /// Opaque token accepted only while its target parameter/preset/processor remain current.
+    pub fence: PluginEditorGestureFence,
+}
+
+#[derive(Default)]
+struct PluginEditorEpochs {
+    parameters: std::collections::HashMap<(InstanceId, String), u64>,
+    presets: std::collections::HashMap<InstanceId, u64>,
+}
+
+impl PluginEditorEpochs {
+    fn parameter(&self, instance: InstanceId, parameter: &str) -> u64 {
+        self.parameters
+            .get(&(instance, parameter.to_owned()))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn preset(&self, instance: InstanceId) -> u64 {
+        self.presets.get(&instance).copied().unwrap_or_default()
+    }
+
+    fn advance_commands(&mut self, commands: &[Command]) {
+        for command in commands {
+            match command {
+                Command::SetEffectParam(edit) => {
+                    let epoch = self
+                        .parameters
+                        .entry((edit.instance, edit.param_id.clone()))
+                        .or_default();
+                    *epoch = epoch.saturating_add(1);
+                }
+                Command::LoadPluginPreset(edit) => {
+                    let epoch = self.presets.entry(edit.instance).or_default();
+                    *epoch = epoch.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn plugin_editor_fence_matches(
+    fence: &PluginEditorGestureFence,
+    epochs: &PluginEditorEpochs,
+    current_processor: Option<&crate::NativePluginEditor>,
+) -> bool {
+    epochs.parameter(fence.instance, &fence.parameter) == fence.parameter_epoch
+        && epochs.preset(fence.instance) == fence.preset_epoch
+        && current_processor.is_some_and(|current| fence.processor.same_processor(current))
 }
 
 /// Atomic Service-thread read of the committed project and the currently published
@@ -325,10 +573,7 @@ impl EngineSnapshot {
     }
 
     /// Returns dynamic plugin parameters keyed by instance.
-    pub const fn plugin_parameters(
-        &self,
-    ) -> &std::collections::HashMap<InstanceId, Vec<float_plugin_sandbox::SandboxParameterInfo>>
-    {
+    pub fn plugin_parameters(&self) -> &crate::PluginParameterMap {
         &self.plugin_parameters
     }
 }
@@ -351,6 +596,13 @@ pub struct EngineService {
     export_active: Arc<AtomicBool>,
     export_cancel: Arc<AtomicBool>,
     offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
+    /// Only populated while an async capture is pending; monotonically records
+    /// touched instances, including A→B→A, without penalizing arrangement edits.
+    capture_touched_instances: Option<std::collections::HashSet<InstanceId>>,
+    capture_outcome_sequence: u64,
+    plugin_editor_epochs: PluginEditorEpochs,
+    #[cfg(test)]
+    capture_job_override: Option<crate::plugin_capture::CaptureJob>,
 }
 
 struct OfflineGraphCache {
@@ -395,7 +647,21 @@ fn with_offline_graph<T>(
             && entry.max_block_frames == compiler.max_block_frames()
     });
     if !matches {
-        let graph = compiler.compile(project, media, generation)?;
+        // This pool belongs only to the offline graph, never the playing graph.
+        // Adopt unchanged foreign children across edits/stems, but build mutable
+        // built-ins afresh so previous render state cannot leak into the next.
+        let graph = if let Some(previous) = cache
+            .as_ref()
+            .filter(|entry| entry.max_block_frames == compiler.max_block_frames())
+        {
+            let pool = previous
+                .graph
+                .builtin_processor_pool(&previous.project)
+                .without_builtins();
+            compiler.compile_reusing(project, media, generation, &pool)?
+        } else {
+            compiler.compile(project, media, generation)?
+        };
         *cache = Some(OfflineGraphCache {
             project: project.clone(),
             media_signature,
@@ -427,6 +693,140 @@ fn with_offline_graph<T>(
     let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
     entry.graph = next_graph;
     render(&entry.graph)
+}
+
+enum OfflineRenderResponse {
+    Render(mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>),
+    Draft(
+        mpsc::SyncSender<Result<(Draft, OfflineRender), EngineServiceError>>,
+        Draft,
+    ),
+}
+
+struct OfflineRenderJob {
+    project: Project,
+    media: PlaybackMedia,
+    compiler: GraphCompiler,
+    offline_graph: Arc<Mutex<Option<OfflineGraphCache>>>,
+    generation: u64,
+    start_sample: u64,
+    end_sample: u64,
+    started: Option<mpsc::SyncSender<()>>,
+    response: OfflineRenderResponse,
+}
+
+impl OfflineRenderJob {
+    fn send_error(self, error: EngineServiceError) {
+        match self.response {
+            OfflineRenderResponse::Render(response) => {
+                let _ = response.send(Err(error));
+            }
+            OfflineRenderResponse::Draft(response, _) => {
+                let _ = response.send(Err(error));
+            }
+        }
+    }
+
+    fn run(self) {
+        if let Some(started) = &self.started {
+            let _ = started.send(());
+        }
+        let render = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            render_project_snapshot(
+                &self.offline_graph,
+                &self.compiler,
+                &self.project,
+                &self.media,
+                self.generation,
+                self.start_sample,
+                self.end_sample,
+            )
+        }))
+        .unwrap_or(Err(EngineServiceError::OfflineRenderWorkerUnavailable));
+        match self.response {
+            OfflineRenderResponse::Render(response) => {
+                let _ = response.send(render);
+            }
+            OfflineRenderResponse::Draft(response, draft) => {
+                let _ = response.send(render.map(|render| (draft, render)));
+            }
+        }
+    }
+}
+
+fn offline_render_worker(requests: mpsc::Receiver<OfflineRenderJob>) {
+    while let Ok(job) = requests.recv() {
+        job.run();
+    }
+}
+
+fn enqueue_offline_render(
+    service: &EngineService,
+    requests: &mpsc::SyncSender<OfflineRenderJob>,
+    project: Project,
+    start_sample: u64,
+    end_sample: u64,
+    started: Option<mpsc::SyncSender<()>>,
+    response: OfflineRenderResponse,
+) {
+    let job = OfflineRenderJob {
+        project,
+        media: service.media.clone(),
+        compiler: service.compiler.clone(),
+        offline_graph: Arc::clone(&service.offline_graph),
+        generation: service.next_generation,
+        start_sample,
+        end_sample,
+        started,
+        response,
+    };
+    match requests.try_send(job) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(job)) => {
+            job.send_error(EngineServiceError::OfflineRenderBusy);
+        }
+        Err(mpsc::TrySendError::Disconnected(job)) => {
+            job.send_error(EngineServiceError::OfflineRenderWorkerUnavailable);
+        }
+    }
+}
+
+fn render_project_snapshot(
+    offline_graph: &Mutex<Option<OfflineGraphCache>>,
+    compiler: &GraphCompiler,
+    project: &Project,
+    media: &PlaybackMedia,
+    generation: u64,
+    start_sample: u64,
+    end_sample: u64,
+) -> Result<OfflineRender, EngineServiceError> {
+    let frames = end_sample.saturating_sub(start_sample);
+    let frame_count =
+        usize::try_from(frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
+    let mut samples = vec![0.0; frame_count.saturating_mul(2)];
+    with_offline_graph(
+        offline_graph,
+        compiler,
+        project,
+        media,
+        generation,
+        |graph| {
+            let warnings = graph.warnings().to_vec();
+            graph.reset_for_offline_render()?;
+            graph.start_processing();
+            for (block_index, block) in samples.chunks_mut(128 * 2).enumerate() {
+                let block_start = start_sample.saturating_add((block_index * 128) as u64);
+                graph.render_offline_block(block_start, block);
+            }
+            graph.stop_processing();
+            Ok(OfflineRender {
+                start_sample,
+                sample_rate: project.meta().sample_rate(),
+                samples,
+                warnings,
+            })
+        },
+    )
 }
 
 /// Opens the project's background history-log writer, degrading to `None` on failure.
@@ -470,6 +870,11 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            capture_touched_instances: None,
+            capture_outcome_sequence: 0,
+            plugin_editor_epochs: PluginEditorEpochs::default(),
+            #[cfg(test)]
+            capture_job_override: None,
         })
     }
 
@@ -513,6 +918,11 @@ impl EngineService {
             export_active: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
             offline_graph: Arc::new(Mutex::new(None)),
+            capture_touched_instances: None,
+            capture_outcome_sequence: 0,
+            plugin_editor_epochs: PluginEditorEpochs::default(),
+            #[cfg(test)]
+            capture_job_override: None,
         })
     }
 
@@ -537,12 +947,16 @@ impl EngineService {
     }
 
     fn log_committed_entry(&self, revision: ProjectRevision) {
-        if self.history_log_dir.is_none() {
-            return;
-        }
         let Some(entry) = self.bus.history().last() else {
             return;
         };
+        self.log_history_entry(entry, revision);
+    }
+
+    fn log_history_entry(&self, entry: &HistoryEntry, revision: ProjectRevision) {
+        if self.history_log_dir.is_none() {
+            return;
+        }
         let actor = match entry.actor() {
             Actor::User => float_persist::HistoryActorLog::User,
             Actor::AI { session_id } => float_persist::HistoryActorLog::Ai {
@@ -578,6 +992,12 @@ impl EngineService {
             .retain(|subscriber| subscriber.send(revision).is_ok());
     }
 
+    fn mark_capture_parameter_updates(&mut self, updates: &[(InstanceId, String, f64)]) {
+        if let Some(touched) = &mut self.capture_touched_instances {
+            touched.extend(updates.iter().map(|update| update.0));
+        }
+    }
+
     /// Returns the current immutable project snapshot.
     pub fn project(&self) -> &float_core::Project {
         self.bus.project()
@@ -602,17 +1022,143 @@ impl EngineService {
         }
     }
 
-    /// Copies the structurally shared project and retained history for Tool API reads.
+    fn shared_history(&self) -> Arc<Vec<HistoryEntry>> {
+        self.bus.shared_history()
+    }
+
+    /// Shares the immutable project and retained history for Tool API reads.
     pub fn snapshot(&self) -> EngineSnapshot {
         EngineSnapshot {
             graph_generation: self.runtime.graph_generation(),
             project: self.bus.project().clone(),
             revision: self.bus.revision(),
-            history: self.bus.history().to_vec(),
+            history: self.shared_history(),
             history_cursor: self.bus.history_cursor(),
             plugin_health: self.runtime.plugin_health(),
             plugin_parameters: self.runtime.plugin_parameters(),
         }
+    }
+
+    /// Reads editor state and its parameter-specific commit fence atomically.
+    pub fn plugin_editor_gesture_context(
+        &self,
+        instance: InstanceId,
+        parameter: String,
+        expected_processor: &crate::NativePluginEditor,
+    ) -> Result<PluginEditorGestureContext, EngineServiceError> {
+        let processor = self
+            .runtime
+            .native_plugin_editor(instance)
+            .ok_or(EngineServiceError::PluginEditorGestureConflict)?;
+        if !expected_processor.same_processor(&processor) {
+            return Err(EngineServiceError::PluginEditorGestureConflict);
+        }
+        let effect = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .ok_or(EngineServiceError::PluginEditorGestureConflict)?;
+        let backend = effect.plugin_id().backend;
+        if !matches!(backend, PluginBackendKind::Au | PluginBackendKind::Vst3) {
+            return Err(EngineServiceError::PluginEditorGestureConflict);
+        }
+        let metadata = self.runtime.plugin_parameters();
+        let known = metadata.get(&instance).is_some_and(|parameters| {
+            parameters.iter().any(|item| {
+                let id = if backend == PluginBackendKind::Au {
+                    item.id.to_string()
+                } else {
+                    format!("vst3:{}", item.id)
+                };
+                id == parameter
+            })
+        });
+        if !known {
+            return Err(EngineServiceError::PluginEditorGestureConflict);
+        }
+        Ok(PluginEditorGestureContext {
+            snapshot: self.snapshot(),
+            fence: PluginEditorGestureFence {
+                instance,
+                plugin_id: effect.plugin_id().clone(),
+                parameter_epoch: self.plugin_editor_epochs.parameter(instance, &parameter),
+                preset_epoch: self.plugin_editor_epochs.preset(instance),
+                parameter,
+                processor,
+            },
+        })
+    }
+
+    /// Validates and commits a native gesture inside this serialized Service operation.
+    pub fn commit_plugin_editor_gesture(
+        &mut self,
+        fence: PluginEditorGestureFence,
+        value: f64,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceError> {
+        let current_processor = self.runtime.native_plugin_editor(fence.instance);
+        let same_plugin = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == fence.instance)
+            .is_some_and(|effect| effect.plugin_id() == &fence.plugin_id);
+        let valid_range = self
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == fence.instance)
+            .and_then(|effect| {
+                let backend = effect.plugin_id().backend;
+                let parameter_id = fence
+                    .parameter
+                    .strip_prefix("vst3:")
+                    .unwrap_or(&fence.parameter)
+                    .parse::<u32>()
+                    .ok()?;
+                self.runtime
+                    .plugin_parameters()
+                    .get(&fence.instance)?
+                    .iter()
+                    .find(|metadata| metadata.id == parameter_id)
+                    .map(|metadata| {
+                        if backend == PluginBackendKind::Au {
+                            (metadata.min_plain..=metadata.max_plain).contains(&value)
+                        } else {
+                            (0.0..=1.0).contains(&value)
+                        }
+                    })
+            })
+            .unwrap_or(false);
+        if !value.is_finite()
+            || !valid_range
+            || !same_plugin
+            || !plugin_editor_fence_matches(
+                &fence,
+                &self.plugin_editor_epochs,
+                current_processor.as_ref(),
+            )
+        {
+            return Err(EngineServiceError::PluginEditorGestureConflict);
+        }
+        self.apply_batch(
+            Batch::new(
+                "Adjust plugin parameter",
+                vec![Command::SetEffectParam(float_core::SetEffectParam {
+                    instance: fence.instance,
+                    param_id: fence.parameter,
+                    value,
+                })],
+            ),
+            context,
+        )
     }
 
     /// Captures the project chain and live graph bus metadata on the Service thread.
@@ -771,28 +1317,13 @@ impl EngineService {
         batch: Batch,
         context: ApplyContext,
     ) -> Result<CommitResult, EngineServiceError> {
-        self.apply_batch_inner(batch, context, false)
-    }
-
-    fn apply_captured_live_plugin_states(
-        &mut self,
-        batch: Batch,
-        context: ApplyContext,
-    ) -> Result<CommitResult, EngineServiceError> {
-        debug_assert!(
-            batch
-                .commands
-                .iter()
-                .all(|command| matches!(command, Command::LoadPluginPreset(_)))
-        );
-        self.apply_batch_inner(batch, context, true)
+        self.apply_batch_inner(batch, context)
     }
 
     fn apply_batch_inner(
         &mut self,
         batch: Batch,
         context: ApplyContext,
-        processors_already_match: bool,
     ) -> Result<CommitResult, EngineServiceError> {
         if context.mode() != ApplyMode::Execute {
             return Err(EngineServiceError::ExecuteContextRequired);
@@ -816,6 +1347,29 @@ impl EngineService {
                         | Command::SetCreativeIntentVector(_)
                 )
         });
+        let mix_only = commands_are_mix_only(&batch.commands);
+        let capture_edits = batch
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::SetEffectParam(edit) => Some(edit.instance),
+                Command::SetEffectEnabled(edit) => Some(edit.instance),
+                Command::SetPluginMedia(edit) => Some(edit.instance),
+                Command::LoadPluginPreset(edit) => Some(edit.instance),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let gesture_epoch_commands = batch
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    Command::SetEffectParam(_) | Command::LoadPluginPreset(_)
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let effect_updates = batch
             .commands
             .iter()
@@ -838,24 +1392,53 @@ impl EngineService {
         else {
             unreachable!("propose context must return a draft");
         };
-        let graph = if parameter_only || processors_already_match {
+        let foreign_parameter_updates = if mix_only {
+            Vec::new()
+        } else {
+            committed_foreign_parameter_updates(self.bus.project(), draft.project())
+        };
+        let graph = if mix_only && !self.runtime.can_update_mix_parameters(draft.project()) {
+            Some(
+                self.compiler.compile_reusing(
+                    draft.project(),
+                    &self.media,
+                    self.next_generation,
+                    &self
+                        .runtime
+                        .builtin_processor_pool(self.bus.project())
+                        .with_foreign_mutable_updates(),
+                )?,
+            )
+        } else if parameter_only {
             None
         } else {
-            Some(self.compiler.compile_reusing(
-                draft.project(),
-                &self.media,
-                self.next_generation,
-                &self.runtime.builtin_processor_pool(self.bus.project()),
-            )?)
+            Some(
+                self.compiler.compile_reusing(
+                    draft.project(),
+                    &self.media,
+                    self.next_generation,
+                    &self
+                        .runtime
+                        .builtin_processor_pool(self.bus.project())
+                        .with_foreign_mutable_updates(),
+                )?,
+            )
         };
         let result = self.bus.commit_draft(draft, context)?;
+        self.plugin_editor_epochs
+            .advance_commands(&gesture_epoch_commands);
+        if let Some(touched) = &mut self.capture_touched_instances {
+            touched.extend(capture_edits);
+        }
         if let Some(graph) = graph {
             self.runtime.publish(graph);
             self.next_generation = self.next_generation.saturating_add(1);
-        } else if processors_already_match {
-            // Captured plugin blobs describe the processors already running. The
-            // commit updates their persisted references, so recompiling here would
-            // needlessly restart large sample libraries during save/autosave.
+            self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else if mix_only {
+            // Shape was preflighted before CommandBus commit. This path only writes
+            // track/clip mix atomics and never replays plug-in parameter queues.
+            let _updated = self.runtime.update_mix_parameters(self.bus.project());
+            debug_assert!(_updated);
         } else if effect_updates
             .as_ref()
             .is_some_and(|updates| self.apply_effect_updates(updates))
@@ -869,14 +1452,22 @@ impl EngineService {
         } else if !self.runtime.update_parameters(self.bus.project()) {
             // Past the commit, so the committed project is both what the live
             // processors must reach and what they are allowed to be written to.
-            let graph = self.compiler.compile_reusing(
-                self.bus.project(),
-                &self.media,
-                self.next_generation,
-                &self.runtime.builtin_processor_pool(self.bus.project()),
-            )?;
-            self.runtime.publish(graph);
-            self.next_generation = self.next_generation.saturating_add(1);
+            let failed_foreign_targets = effect_updates
+                .as_deref()
+                .map(|updates| self.available_foreign_parameter_targets(updates))
+                .unwrap_or_default();
+            if failed_foreign_targets.is_empty() {
+                let graph = self.compiler.compile_reusing(
+                    self.bus.project(),
+                    &self.media,
+                    self.next_generation,
+                    &self.runtime.builtin_processor_pool(self.bus.project()),
+                )?;
+                self.runtime.publish(graph);
+                self.next_generation = self.next_generation.saturating_add(1);
+            } else {
+                self.rebuild_foreign_parameter_targets(&failed_foreign_targets)?;
+            }
         }
         self.log_committed_entry(result.revision());
         self.notify_revision();
@@ -925,6 +1516,58 @@ impl EngineService {
         self.runtime.update_effect_parameters(&external)
     }
 
+    fn apply_committed_foreign_parameter_updates(
+        &mut self,
+        updates: &[(InstanceId, String, f64)],
+    ) -> Result<(), EngineServiceError> {
+        let available_targets = self.available_foreign_parameter_targets(updates);
+        let updates = updates
+            .iter()
+            .filter(|(instance, _, _)| available_targets.contains(instance))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !updates.is_empty() && !self.runtime.update_effect_parameters(&updates) {
+            self.rebuild_foreign_parameter_targets(&available_targets)?;
+        }
+        Ok(())
+    }
+
+    fn available_foreign_parameter_targets(
+        &self,
+        updates: &[(InstanceId, String, f64)],
+    ) -> Vec<InstanceId> {
+        let mut targets = updates
+            .iter()
+            .filter_map(|(instance, _, _)| {
+                self.runtime
+                    .native_plugin_editor(*instance)
+                    .map(|_| *instance)
+            })
+            .collect::<Vec<_>>();
+        targets.sort_unstable_by_key(|instance| instance.as_uuid());
+        targets.dedup();
+        targets
+    }
+
+    fn rebuild_foreign_parameter_targets(
+        &mut self,
+        instances: &[InstanceId],
+    ) -> Result<(), EngineServiceError> {
+        let pool = self
+            .runtime
+            .builtin_processor_pool(self.bus.project())
+            .without_foreign_instances(instances.iter().copied());
+        let graph = self.compiler.compile_reusing(
+            self.bus.project(),
+            &self.media,
+            self.next_generation,
+            &pool,
+        )?;
+        self.runtime.publish(graph);
+        self.next_generation = self.next_generation.saturating_add(1);
+        Ok(())
+    }
+
     /// Writes a live compiled-graph target without CommandBus or project-state mutation.
     pub fn preview_track_param(&self, track: TrackId, value: &TrackParam) -> bool {
         self.runtime.preview_track_param(track, value)
@@ -964,6 +1607,15 @@ impl EngineService {
         &mut self,
         instance: Option<InstanceId>,
     ) -> Result<ProjectRevision, EngineServiceError> {
+        // Export may hold this mutex while rendering a long project. Refuse before
+        // compiling or publishing so a UI retry never stalls the Service thread.
+        let mut offline_cache = match self.offline_graph.try_lock() {
+            Ok(cache) => cache,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(EngineServiceError::OfflineRenderBusy);
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
         let retry_instances = if let Some(instance) = instance {
             vec![instance]
         } else {
@@ -986,10 +1638,7 @@ impl EngineService {
         )?;
         self.runtime.publish(graph);
         self.next_generation = self.next_generation.saturating_add(1);
-        *self
-            .offline_graph
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *offline_cache = None;
         Ok(self.bus.revision())
     }
 
@@ -1054,32 +1703,14 @@ impl EngineService {
         start_sample: u64,
         end_sample: u64,
     ) -> Result<OfflineRender, EngineServiceError> {
-        let frames = end_sample.saturating_sub(start_sample);
-        let frame_count =
-            usize::try_from(frames).map_err(|_| GraphCompileError::InvalidTimelineRange)?;
-        let mut samples = vec![0.0; frame_count.saturating_mul(2)];
-        with_offline_graph(
+        render_project_snapshot(
             &self.offline_graph,
             &self.compiler,
             project,
             &self.media,
             self.next_generation,
-            |graph| {
-                let warnings = graph.warnings().to_vec();
-                graph.reset_for_offline_render()?;
-                graph.start_processing();
-                for (block_index, block) in samples.chunks_mut(128 * 2).enumerate() {
-                    let block_start = start_sample.saturating_add((block_index * 128) as u64);
-                    graph.render_offline_block(block_start, block);
-                }
-                graph.stop_processing();
-                Ok(OfflineRender {
-                    start_sample,
-                    sample_rate: project.meta().sample_rate(),
-                    samples,
-                    warnings,
-                })
-            },
+            start_sample,
+            end_sample,
         )
     }
 
@@ -1494,19 +2125,69 @@ impl EngineService {
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<HistoryMoveResult, EngineServiceError> {
+        self.ensure_no_unsettled_native_editor_gestures()?;
+        let epoch_commands = self
+            .bus
+            .history()
+            .get(self.bus.history_cursor().saturating_sub(1))
+            .map(|entry| entry.forward_commands().to_vec())
+            .unwrap_or_default();
+        let mix_only = history_move_is_mix_only(&self.bus, true);
         let mut candidate = self.bus.clone();
         let result = candidate.undo(policy, confirmed)?;
-        let graph = self.compiler.compile_reusing(
-            candidate.project(),
-            &self.media,
-            self.next_generation,
-            &self.runtime.builtin_processor_pool(self.bus.project()),
-        )?;
+        let mix_only =
+            mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
+        let foreign_parameter_updates = if mix_only {
+            Vec::new()
+        } else {
+            committed_foreign_parameter_updates(self.bus.project(), candidate.project())
+        };
+        let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
+            None
+        } else {
+            Some(
+                self.compiler.compile_reusing(
+                    candidate.project(),
+                    &self.media,
+                    self.next_generation,
+                    &self
+                        .runtime
+                        .builtin_processor_pool(self.bus.project())
+                        .with_foreign_mutable_updates(),
+                )?,
+            )
+        };
         self.bus = candidate;
-        self.runtime.publish(graph);
-        self.next_generation = self.next_generation.saturating_add(1);
+        self.plugin_editor_epochs.advance_commands(&epoch_commands);
+        self.mark_capture_parameter_updates(&foreign_parameter_updates);
+        if let Some(graph) = graph {
+            self.runtime.publish(graph);
+            self.next_generation = self.next_generation.saturating_add(1);
+            self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else {
+            debug_assert!(mix_only);
+            let _updated = self.runtime.update_mix_parameters(self.bus.project());
+            debug_assert!(_updated);
+        }
         self.notify_revision();
         Ok(result)
+    }
+
+    /// Applies one snapshot undo only if the committed project revision still matches `expected`.
+    ///
+    /// The check and history move run in one serialized Service request so an approval obtained
+    /// before a confirmation prompt cannot be applied to a newer history entry.
+    pub fn undo_at_revision(
+        &mut self,
+        expected: u64,
+        policy: &CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceError> {
+        let current = self.bus.revision().get();
+        if current != expected {
+            return Err(CommandError::StaleHistoryMove { expected, current }.into());
+        }
+        self.undo(policy, confirmed)
     }
 
     /// Applies one snapshot redo only after the candidate graph compiles.
@@ -1515,19 +2196,81 @@ impl EngineService {
         policy: &CommandPolicy,
         confirmed: bool,
     ) -> Result<HistoryMoveResult, EngineServiceError> {
+        self.ensure_no_unsettled_native_editor_gestures()?;
+        let epoch_commands = self
+            .bus
+            .history()
+            .get(self.bus.history_cursor())
+            .map(|entry| entry.forward_commands().to_vec())
+            .unwrap_or_default();
+        let mix_only = history_move_is_mix_only(&self.bus, false);
         let mut candidate = self.bus.clone();
         let result = candidate.redo(policy, confirmed)?;
-        let graph = self.compiler.compile_reusing(
-            candidate.project(),
-            &self.media,
-            self.next_generation,
-            &self.runtime.builtin_processor_pool(self.bus.project()),
-        )?;
+        let mix_only =
+            mix_only && projects_differ_only_in_mix(self.bus.project(), candidate.project());
+        let foreign_parameter_updates = if mix_only {
+            Vec::new()
+        } else {
+            committed_foreign_parameter_updates(self.bus.project(), candidate.project())
+        };
+        let graph = if mix_only && self.runtime.can_update_mix_parameters(candidate.project()) {
+            None
+        } else {
+            Some(
+                self.compiler.compile_reusing(
+                    candidate.project(),
+                    &self.media,
+                    self.next_generation,
+                    &self
+                        .runtime
+                        .builtin_processor_pool(self.bus.project())
+                        .with_foreign_mutable_updates(),
+                )?,
+            )
+        };
         self.bus = candidate;
-        self.runtime.publish(graph);
-        self.next_generation = self.next_generation.saturating_add(1);
+        self.plugin_editor_epochs.advance_commands(&epoch_commands);
+        self.mark_capture_parameter_updates(&foreign_parameter_updates);
+        if let Some(graph) = graph {
+            self.runtime.publish(graph);
+            self.next_generation = self.next_generation.saturating_add(1);
+            self.apply_committed_foreign_parameter_updates(&foreign_parameter_updates)?;
+        } else {
+            debug_assert!(mix_only);
+            let _updated = self.runtime.update_mix_parameters(self.bus.project());
+            debug_assert!(_updated);
+        }
         self.notify_revision();
         Ok(result)
+    }
+
+    /// Applies one snapshot redo only if the committed project revision still matches `expected`.
+    ///
+    /// The check and history move run in one serialized Service request so an approval obtained
+    /// before a confirmation prompt cannot be applied to a newer history entry.
+    pub fn redo_at_revision(
+        &mut self,
+        expected: u64,
+        policy: &CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceError> {
+        let current = self.bus.revision().get();
+        if current != expected {
+            return Err(CommandError::StaleHistoryMove { expected, current }.into());
+        }
+        self.redo(policy, confirmed)
+    }
+
+    fn ensure_no_unsettled_native_editor_gestures(&self) -> Result<(), EngineServiceError> {
+        let targets = self.runtime.sandbox_capture_targets(self.bus.project());
+        if has_unsettled_editor_gesture(
+            targets
+                .iter()
+                .map(|target| target.chain.editor_has_unsettled_events()),
+        ) {
+            return Err(EngineServiceError::PluginEditorGesturePending);
+        }
+        Ok(())
     }
 
     /// Adds or replaces one already loaded project-rate proxy before recompilation.
@@ -1616,22 +2359,57 @@ impl EngineService {
         &mut self,
         project_dir: impl AsRef<Path>,
         app_version: &str,
-    ) -> Result<float_persist::SaveResult, EngineServiceError> {
+    ) -> Result<EngineSaveResult, EngineServiceError> {
         // Capturing opaque native state may take seconds and must never pause
         // a live transport. The already persisted state_ref remains valid;
         // an explicit save after stopping captures the newest plug-in UI state.
-        if !self.runtime.transport().is_playing() {
-            self.persist_live_plugin_states(project_dir.as_ref())?;
-        }
+        let active =
+            self.runtime.transport().is_playing() || self.runtime.transport().is_recording();
+        let plugin_state_capture_deferred = active
+            && self.bus.project().tracks().iter().any(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .any(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
+            });
+        let plugin_state_capture_incomplete = if !active {
+            !self
+                .persist_live_plugin_states(project_dir.as_ref())?
+                .is_empty()
+        } else {
+            false
+        };
+        self.persist_project_snapshot(
+            project_dir.as_ref(),
+            app_version,
+            plugin_state_capture_deferred,
+            plugin_state_capture_incomplete,
+        )
+    }
+
+    fn persist_project_snapshot(
+        &mut self,
+        project_dir: &Path,
+        app_version: &str,
+        plugin_state_capture_deferred: bool,
+        plugin_state_capture_incomplete: bool,
+    ) -> Result<EngineSaveResult, EngineServiceError> {
         // An explicit save is the point where the caller already expects durability,
         // so settle the background history log against the same project state.
         self.flush_history_log();
-        Ok(float_persist::save_project(
+        let persisted = float_persist::save_project(
             project_dir,
             self.bus.project(),
             self.bus.revision(),
             app_version,
-        )?)
+        )?;
+        self.capture_outcome_sequence = self.capture_outcome_sequence.saturating_add(1);
+        Ok(EngineSaveResult {
+            persisted,
+            capture_outcome_sequence: self.capture_outcome_sequence,
+            plugin_state_capture_deferred,
+            plugin_state_capture_incomplete,
+        })
     }
 
     /// v3 §8 Phase 1: writes one rotating autosave generation (never the commit point).
@@ -1642,69 +2420,222 @@ impl EngineService {
         sequence: u64,
         max_generations: usize,
     ) -> Result<PathBuf, EngineServiceError> {
+        Ok(self
+            .autosave_project_status(project_dir, app_version, sequence, max_generations)?
+            .path)
+    }
+
+    /// Writes an autosave without discarding this request's capture outcome.
+    pub fn autosave_project_status(
+        &mut self,
+        project_dir: impl AsRef<Path>,
+        app_version: &str,
+        sequence: u64,
+        max_generations: usize,
+    ) -> Result<EngineAutosaveResult, EngineServiceError> {
+        let project_dir = project_dir.as_ref();
+        let base_manifest_hash = float_persist::current_manifest_fingerprint(project_dir)?;
+        self.autosave_project_status_with_base_manifest(
+            project_dir,
+            app_version,
+            sequence,
+            max_generations,
+            base_manifest_hash,
+        )
+    }
+
+    fn autosave_project_status_with_base_manifest(
+        &mut self,
+        project_dir: &Path,
+        app_version: &str,
+        sequence: u64,
+        max_generations: usize,
+        base_manifest_hash: Option<String>,
+    ) -> Result<EngineAutosaveResult, EngineServiceError> {
         // Capturing native plug-in state is a blocking control-plane operation.
         // During playback, save the latest committed project and retain each
         // plug-in's last persisted state reference instead of stopping transport.
-        if !self.runtime.transport().is_playing() {
-            self.persist_live_plugin_states(project_dir.as_ref())?;
-        }
-        Ok(float_persist::write_autosave(
+        let active =
+            self.runtime.transport().is_playing() || self.runtime.transport().is_recording();
+        let mut autosave_bus = self.bus.clone();
+        let (incomplete, recovery_ahead_of_manifest) = if active {
+            (false, false)
+        } else {
+            let captured = self
+                .runtime
+                .capture_external_plugin_states(self.bus.project());
+            let (failed_instances, _, recovery_ahead) =
+                Self::persist_captured_plugin_states_to_bus(
+                    project_dir,
+                    &captured,
+                    &mut autosave_bus,
+                    true,
+                )?;
+            (!failed_instances.is_empty(), recovery_ahead)
+        };
+        let deferred = active
+            && self.bus.project().tracks().iter().any(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .any(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
+            });
+        let path = float_persist::write_autosave_with_base_manifest(
             project_dir,
-            self.bus.project(),
+            autosave_bus.project(),
             self.bus.revision(),
             app_version,
             sequence,
             max_generations,
-        )?)
+            base_manifest_hash,
+        )?;
+        self.capture_outcome_sequence = self.capture_outcome_sequence.saturating_add(1);
+        Ok(EngineAutosaveResult {
+            path,
+            capture_outcome_sequence: self.capture_outcome_sequence,
+            plugin_state_capture_deferred: deferred,
+            plugin_state_capture_incomplete: incomplete,
+            recovery_ahead_of_manifest,
+        })
     }
 
-    fn persist_live_plugin_states(&mut self, project_dir: &Path) -> Result<(), EngineServiceError> {
-        let was_playing = self.runtime.transport().is_playing();
-        self.runtime.transport().stop();
-        let result = (|| {
-            let captured = self.runtime.capture_external_plugin_states()?;
-            let mut commands = Vec::new();
-            for (instance, bytes) in captured {
-                let state_ref = float_persist::store_plugin_state(project_dir, &bytes)?;
-                let current_hash = self
-                    .bus
-                    .project()
-                    .tracks()
-                    .iter()
-                    .flat_map(|track| track.chain())
-                    .find(|effect| effect.id() == instance)
-                    .and_then(|effect| effect.state_ref())
-                    .map(|state_ref| state_ref.hash.as_str());
-                if current_hash == Some(state_ref.hash.as_str()) {
-                    continue;
-                }
-                commands.push(Command::LoadPluginPreset(LoadPluginPreset {
-                    instance,
-                    preset_ref: state_ref.hash,
-                }));
+    fn persist_live_plugin_states(
+        &mut self,
+        project_dir: &Path,
+    ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        let captured = self
+            .runtime
+            .capture_external_plugin_states(self.bus.project());
+        self.persist_captured_live_plugin_states(project_dir, &captured)
+    }
+
+    fn persist_captured_live_plugin_states(
+        &mut self,
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+    ) -> Result<Vec<InstanceId>, EngineServiceError> {
+        let (failed_instances, result, _) = Self::persist_captured_plugin_states_to_bus(
+            project_dir,
+            captured,
+            &mut self.bus,
+            false,
+        )?;
+        if let Some(result) = result {
+            self.log_history_entry(result.audit_entry(), result.revision());
+            self.notify_revision();
+        }
+        Ok(failed_instances)
+    }
+
+    /// Persists captured blobs and applies their refs to the supplied bus.
+    /// Autosave passes a detached CommandBus clone; manual Save passes the live bus.
+    fn persist_captured_plugin_states_to_bus(
+        project_dir: &Path,
+        captured: &crate::graph::ExternalPluginStateCapture,
+        bus: &mut CommandBus,
+        recovery_projection: bool,
+    ) -> Result<(Vec<InstanceId>, Option<MaintenanceCommitResult>, bool), EngineServiceError> {
+        let mut failed_instances = captured.failed_instances.clone();
+        let successful_instances = captured
+            .states
+            .iter()
+            .map(|(instance, _)| *instance)
+            .collect::<std::collections::HashSet<_>>();
+        // A degraded processor may have no runtime node at all. Report it as
+        // incomplete while leaving its last persisted state_ref untouched.
+        for effect in bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .filter(|effect| effect.plugin_id().backend != PluginBackendKind::BuiltIn)
+        {
+            if !successful_instances.contains(&effect.id()) {
+                failed_instances.push(effect.id());
             }
-            if commands.is_empty() {
-                return Ok(());
-            }
+        }
+        failed_instances.sort_by_key(|instance| instance.as_uuid());
+        failed_instances.dedup();
+
+        // Record candidate hashes before writing any blob. If a later blob or
+        // autosave write fails, GC can still reclaim the unreferenced payload
+        // after the normal grace period and a later committed save.
+        let candidate_hashes = captured
+            .states
+            .iter()
+            .map(|(_, bytes)| blake3::hash(bytes).to_hex().to_string())
+            .collect::<Vec<_>>();
+        let mut recovery_candidates_recorded = candidate_hashes.is_empty();
+        if !candidate_hashes.is_empty() {
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_millis()
-                .min(i64::MAX as u128) as i64;
-            let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
-            let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
-                .with_source(ActionSource::Ui)
-                .with_action_id(ActionId::new("persistence.capture_plugin_state"));
-            self.apply_captured_live_plugin_states(
-                Batch::new("Capture live plug-in state", commands),
-                context,
-            )?;
-            Ok(())
-        })();
-        if was_playing {
-            self.runtime.transport().play();
+                .as_secs()
+                .min(i64::MAX as u64) as i64;
+            recovery_candidates_recorded = float_persist::record_recovery_plugin_state_candidates(
+                project_dir,
+                bus.revision().get(),
+                &candidate_hashes,
+                timestamp,
+            )
+            .is_ok();
+            if !recovery_candidates_recorded {
+                failed_instances.extend(captured.states.iter().map(|(instance, _)| *instance));
+            }
         }
-        result
+
+        let mut commands = Vec::new();
+        let mut recovery_ahead_of_manifest = false;
+        for (instance, bytes) in &captured.states {
+            let instance = *instance;
+            if !recovery_candidates_recorded {
+                continue;
+            }
+            let state_ref = match float_persist::store_plugin_state(project_dir, bytes) {
+                Ok(state_ref) => state_ref,
+                Err(_) => {
+                    // Blob storage failure must not discard arrangement recovery.
+                    // Retain this instance's previous reference and report incomplete.
+                    failed_instances.push(instance);
+                    continue;
+                }
+            };
+            let current_hash = bus
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == instance)
+                .and_then(|effect| effect.state_ref())
+                .map(|state_ref| state_ref.hash.as_str());
+            if current_hash == Some(state_ref.hash.as_str()) {
+                continue;
+            }
+            recovery_ahead_of_manifest |= recovery_projection;
+            commands.push(Command::LoadPluginPreset(LoadPluginPreset {
+                instance,
+                preset_ref: state_ref.hash,
+            }));
+        }
+        failed_instances.sort_by_key(|instance| instance.as_uuid());
+        failed_instances.dedup();
+        if commands.is_empty() {
+            return Ok((failed_instances, None, recovery_ahead_of_manifest));
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, commands.len());
+        let context = ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy)
+            .with_source(ActionSource::Ui)
+            .with_action_id(ActionId::new("persistence.capture_plugin_state"));
+        let result = bus.apply_plugin_state_maintenance(
+            Batch::new("Capture live plug-in state", commands),
+            context,
+        )?;
+        Ok((failed_instances, Some(result), recovery_ahead_of_manifest))
     }
 
     /// Returns decimated min/max peak pairs as raw f32 bytes for the given media and range.
@@ -1887,6 +2818,121 @@ mod offline_graph_cache_tests {
         .unwrap()
     }
 
+    fn project_with_track() -> (Project, TrackId) {
+        let project = empty_project();
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x9_104));
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Audio,
+            "Render worker test",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            project.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        (project, track_id)
+    }
+
+    #[test]
+    fn approved_undo_rejects_a_newer_history_revision() {
+        let service =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        let (service, runtime) = EngineServiceThread::spawn(service).unwrap();
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+        let add_track = |id| {
+            Batch::new(
+                "Add track",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(uuid::Uuid::from_u128(id)),
+                    kind: float_core::TrackKind::Audio,
+                    name: format!("Track {id}"),
+                })],
+            )
+        };
+        service
+            .apply_batch(add_track(0x901), service_user_context(1, policy.clone()))
+            .unwrap();
+
+        let approved_revision = service.snapshot().unwrap().revision().get();
+        assert!(matches!(
+            service.undo_at_revision(approved_revision, policy.clone(), false),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Command(CommandError::ConfirmationRequired {
+                    kind: Some(float_core::CommandKind::DeleteTrack)
+                })
+            ))
+        ));
+
+        // This is a second committed edit while the native confirmation prompt is open.
+        service
+            .apply_batch(add_track(0x902), service_user_context(2, policy.clone()))
+            .unwrap();
+        assert!(matches!(
+            service.undo_at_revision(approved_revision, policy.clone(), true),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Command(CommandError::StaleHistoryMove {
+                    expected,
+                    current
+                })
+            )) if expected == approved_revision && current > expected
+        ));
+
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.revision().get(), approved_revision + 1);
+        assert_eq!(snapshot.project().tracks().len(), 2);
+        assert_eq!(snapshot.history().len(), 2);
+
+        // Repeat the race on Redo: an intervening commit truncates the former redo target.
+        let second_track = TrackId::from_uuid(uuid::Uuid::from_u128(0x902));
+        service
+            .apply_batch(
+                Batch::new(
+                    "Delete track",
+                    vec![Command::DeleteTrack(float_core::DeleteTrack {
+                        track: second_track,
+                    })],
+                ),
+                service_user_context(3, policy.clone()).with_confirmation(true),
+            )
+            .unwrap();
+        service.undo(policy.clone(), true).unwrap();
+        let approved_redo_revision = service.snapshot().unwrap().revision().get();
+        assert!(matches!(
+            service.redo_at_revision(approved_redo_revision, policy.clone(), false),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Command(CommandError::ConfirmationRequired {
+                    kind: Some(float_core::CommandKind::DeleteTrack)
+                })
+            ))
+        ));
+        service
+            .apply_batch(add_track(0x903), service_user_context(4, policy.clone()))
+            .unwrap();
+        assert!(matches!(
+            service.redo_at_revision(approved_redo_revision, policy, true),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::Command(CommandError::StaleHistoryMove {
+                    expected,
+                    current
+                })
+            )) if expected == approved_redo_revision && current > expected
+        ));
+        let snapshot = service.snapshot().unwrap();
+        assert_eq!(snapshot.project().tracks().len(), 3);
+        assert_eq!(snapshot.history().len(), 3);
+
+        drop(runtime);
+        service.shutdown().unwrap();
+    }
+
     #[test]
     fn matching_offline_project_reuses_graph_and_compiler_change_rebuilds_it() {
         let project = empty_project();
@@ -1918,6 +2964,984 @@ mod offline_graph_cache_tests {
             "matching project reuses processors in a fresh graph"
         );
         assert_eq!(changed, 5);
+    }
+
+    #[test]
+    fn service_preview_render_matches_direct_render_and_returns_draft() {
+        let (project, _) = project_with_track();
+        let service =
+            EngineService::new(CommandBus::new(project.clone()), PlaybackMedia::new(), 16).unwrap();
+        let direct = service.render_project(&project, 0, 257).unwrap();
+        let (thread, rt) = EngineServiceThread::spawn(service).unwrap();
+        let asynchronous = thread.render_current(0, 257).unwrap();
+        assert_eq!(asynchronous, direct);
+
+        let draft = thread
+            .render_draft(
+                Batch::new(
+                    "preview added track",
+                    vec![Command::AddTrack(float_core::AddTrack {
+                        id: TrackId::from_uuid(uuid::Uuid::from_u128(0x9_105)),
+                        kind: float_core::TrackKind::Audio,
+                        name: "Draft track".into(),
+                    })],
+                ),
+                ApplyContext::propose(
+                    Actor::User,
+                    Timestamp::new(1),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+                0,
+                257,
+            )
+            .unwrap();
+        assert_eq!(draft.0.project().tracks().len(), 2);
+        assert_eq!(draft.1, direct);
+        assert_eq!(thread.snapshot().unwrap().project().tracks().len(), 1);
+        drop(rt);
+        thread.shutdown().unwrap();
+    }
+
+    #[test]
+    fn blocked_preview_worker_does_not_block_service_and_rejects_full_queue() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let (project, track_id) = project_with_track();
+        let service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let offline_graph = Arc::clone(&service.offline_graph);
+        let (thread, rt) = EngineServiceThread::spawn(service).unwrap();
+        let thread = Arc::new(thread);
+        let cache_guard = offline_graph.lock().unwrap();
+
+        let (first_response, first_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::RenderCurrent {
+                start_sample: 0,
+                end_sample: 128,
+                started: None,
+                response: first_response,
+            })
+            .unwrap();
+        let (snapshot_response, snapshot_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::Snapshot {
+                response: snapshot_response,
+            })
+            .unwrap();
+        assert_eq!(
+            snapshot_result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .revision(),
+            ProjectRevision::default()
+        );
+
+        let (render_results, render_result_rx) = mpsc::channel();
+        let mut render_handles = Vec::new();
+        for _ in 0..8 {
+            let service_thread = Arc::clone(&thread);
+            let results = render_results.clone();
+            render_handles.push(thread::spawn(move || {
+                let result = service_thread.render_current(0, 128);
+                let _ = results.send(result);
+            }));
+        }
+        drop(render_results);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut busy_seen = false;
+        let mut received_render_results = 0;
+        while Instant::now() < deadline && !busy_seen {
+            if let Ok(result) = render_result_rx.recv_timeout(Duration::from_millis(50)) {
+                received_render_results += 1;
+                busy_seen = matches!(
+                    result,
+                    Err(EngineServiceThreadError::Service(
+                        EngineServiceError::OfflineRenderBusy
+                    ))
+                );
+            }
+        }
+        assert!(busy_seen, "full offline render queue must fail promptly");
+
+        let (query_response, query_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::Snapshot {
+                response: query_response,
+            })
+            .unwrap();
+        assert_eq!(
+            query_result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .revision(),
+            ProjectRevision::default()
+        );
+
+        let (commit_response, commit_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::Apply {
+                batch: Batch::new(
+                    "commit during offline preview",
+                    vec![Command::SetTrackParam(float_core::SetTrackParam {
+                        track: track_id,
+                        value: TrackParam::Mute(true),
+                    })],
+                ),
+                context: ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(2),
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+                response: commit_response,
+            })
+            .unwrap();
+        assert_eq!(
+            commit_result
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap()
+                .revision(),
+            ProjectRevision::new(1)
+        );
+
+        drop(cache_guard);
+        assert!(
+            first_result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_ok()
+        );
+        for _ in received_render_results..render_handles.len() {
+            let _ = render_result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+        }
+        for handle in render_handles {
+            handle.join().unwrap();
+        }
+        drop(rt);
+        match Arc::try_unwrap(thread) {
+            Ok(thread) => thread.shutdown().unwrap(),
+            Err(_) => panic!("render test retained a Service thread handle"),
+        };
+    }
+
+    #[test]
+    fn shutdown_drains_waiting_and_queued_preview_renders_before_runtime_teardown() {
+        use std::sync::mpsc;
+
+        let service =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        let offline_graph = Arc::clone(&service.offline_graph);
+        let (thread, rt) = EngineServiceThread::spawn(service).unwrap();
+        let thread = Arc::new(thread);
+        let cache_guard = offline_graph.lock().unwrap();
+
+        let (started_sender, started_receiver) = mpsc::sync_channel(1);
+        let (first_response, first_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::RenderCurrent {
+                start_sample: 0,
+                end_sample: 128,
+                started: Some(started_sender),
+                response: first_response,
+            })
+            .unwrap();
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker did not start the first render");
+
+        let (second_response, second_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::RenderCurrent {
+                start_sample: 128,
+                end_sample: 256,
+                started: None,
+                response: second_response,
+            })
+            .unwrap();
+        let (snapshot_response, snapshot_result) = mpsc::sync_channel(1);
+        thread
+            .requests
+            .send(ServiceRequest::Snapshot {
+                response: snapshot_response,
+            })
+            .unwrap();
+        snapshot_result
+            .recv_timeout(Duration::from_secs(1))
+            .expect("Service must remain responsive while the worker waits on the cache");
+
+        drop(rt);
+        let shutdown_thread = Arc::clone(&thread);
+        let (shutdown_done, shutdown_result) = mpsc::sync_channel(1);
+        let shutdown_handle = thread::spawn(move || {
+            let result = shutdown_thread.shutdown_shared();
+            let _ = shutdown_done.send(result);
+        });
+        assert!(
+            shutdown_result
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "shutdown must wait while the offline worker owns a queued render"
+        );
+
+        drop(cache_guard);
+        assert!(
+            first_result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            second_result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_ok()
+        );
+        shutdown_result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("service shutdown must complete after queued renders drain")
+            .unwrap();
+        shutdown_handle.join().unwrap();
+        assert!(Arc::try_unwrap(thread).is_ok());
+    }
+
+    #[test]
+    fn unrelated_offline_edit_retains_foreign_processor_but_parameter_change_replaces_it() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Foreign test processor",
+            0,
+        );
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Audio,
+            "FX",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let media = PlaybackMedia::new();
+        let compiler = GraphCompiler::new();
+        let cache = Mutex::new(None);
+        let first = with_offline_graph(&cache, &compiler, &project, &media, 1, |graph| {
+            Ok(graph.native_plugin_editor(instance).unwrap())
+        })
+        .unwrap();
+        let mut bus = CommandBus::new(project);
+        let ctx = service_user_context(
+            0,
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+        );
+        bus.apply_batch(
+            Batch::new(
+                "unrelated track",
+                vec![Command::AddTrack(float_core::AddTrack {
+                    id: TrackId::from_uuid(uuid::Uuid::new_v4()),
+                    kind: float_core::TrackKind::Audio,
+                    name: "New audio".into(),
+                })],
+            ),
+            ctx.clone(),
+        )
+        .unwrap();
+        let same = with_offline_graph(&cache, &compiler, bus.project(), &media, 2, |graph| {
+            Ok(graph.native_plugin_editor(instance).unwrap())
+        })
+        .unwrap();
+        assert!(
+            first.same_processor(&same),
+            "unrelated edits must not respawn offline plug-ins"
+        );
+        bus.apply_batch(
+            Batch::new(
+                "parameter",
+                vec![Command::SetEffectParam(float_core::SetEffectParam {
+                    instance,
+                    param_id: "vst3:0".into(),
+                    value: 0.5,
+                })],
+            ),
+            ctx,
+        )
+        .unwrap();
+        let changed = with_offline_graph(&cache, &compiler, bus.project(), &media, 3, |graph| {
+            Ok(graph.native_plugin_editor(instance).unwrap())
+        })
+        .unwrap();
+        assert!(
+            !first.same_processor(&changed),
+            "changed foreign state must not be adopted"
+        );
+    }
+
+    #[test]
+    fn snapshots_share_metadata_and_history_until_graph_or_revision_changes() {
+        let mut service =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        let first = service.snapshot();
+        let second = service.snapshot();
+        assert!(Arc::ptr_eq(
+            &first.plugin_parameters,
+            &second.plugin_parameters
+        ));
+        assert!(Arc::ptr_eq(&first.history, &second.history));
+        assert!(Arc::ptr_eq(&first.history, &service.bus.shared_history()));
+        service
+            .apply_batch(
+                Batch::new(
+                    "add",
+                    vec![Command::AddTrack(float_core::AddTrack {
+                        id: TrackId::from_uuid(uuid::Uuid::new_v4()),
+                        kind: float_core::TrackKind::Audio,
+                        name: "Audio".into(),
+                    })],
+                ),
+                service_user_context(
+                    0,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+            )
+            .unwrap();
+        let changed = service.snapshot();
+        assert!(!Arc::ptr_eq(
+            &second.plugin_parameters,
+            &changed.plugin_parameters
+        ));
+        assert!(!Arc::ptr_eq(&second.history, &changed.history));
+        assert!(!Arc::ptr_eq(&second.history, &service.bus.shared_history()));
+        assert!(
+            first.history.is_empty(),
+            "retained snapshots must remain immutable"
+        );
+        assert_eq!(changed.history.len(), 1);
+    }
+
+    #[test]
+    fn plugin_parameter_metadata_cache_survives_in_place_parameter_commit() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x910));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x911)),
+            float_core::TrackKind::Audio,
+            "Foreign",
+            Vec::new(),
+            vec![float_core::EffectInstance::new(
+                instance,
+                float_core::PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "dev.floatdaw.sandbox-gain-test".into(),
+                },
+                "Sandbox gain",
+                0,
+            )],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let before = service.snapshot();
+        assert!(before.plugin_parameters().contains_key(&instance));
+        let old_metadata = Arc::clone(&before.plugin_parameters);
+        let graph_generation = before.graph_generation();
+
+        service
+            .apply_batch(
+                Batch::new(
+                    "set foreign parameter",
+                    vec![Command::SetEffectParam(float_core::SetEffectParam {
+                        instance,
+                        param_id: "vst3:0".into(),
+                        value: 0.5,
+                    })],
+                ),
+                service_user_context(
+                    1,
+                    CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                ),
+            )
+            .unwrap();
+
+        let after = service.snapshot();
+        assert_eq!(after.graph_generation(), graph_generation);
+        assert!(Arc::ptr_eq(&old_metadata, &after.plugin_parameters));
+        assert_eq!(
+            after.project().tracks()[0].chain()[0]
+                .params()
+                .get("vst3:0"),
+            Some(&0.5),
+        );
+    }
+
+    #[test]
+    fn mixed_structural_parameter_commit_and_undo_redo_reuse_foreign_processor() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x917));
+        let mut effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Foreign",
+            0,
+        );
+        effect.set_param("vst3:0".into(), 0.25);
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x918)),
+            float_core::TrackKind::Audio,
+            "Foreign",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let original = service.runtime.native_plugin_editor(instance).unwrap();
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+
+        service
+            .apply_batch(
+                Batch::new(
+                    "structural edit and parameter update",
+                    vec![
+                        Command::AddTrack(float_core::AddTrack {
+                            id: TrackId::from_uuid(uuid::Uuid::from_u128(0x919)),
+                            kind: float_core::TrackKind::Audio,
+                            name: "New audio".into(),
+                        }),
+                        Command::SetEffectParam(float_core::SetEffectParam {
+                            instance,
+                            param_id: "vst3:0".into(),
+                            value: 0.5,
+                        }),
+                        Command::SetEffectEnabled(float_core::SetEffectEnabled {
+                            instance,
+                            enabled: false,
+                        }),
+                    ],
+                ),
+                service_user_context(1, policy.clone()).with_confirmation(true),
+            )
+            .unwrap();
+        let after_commit = service.runtime.native_plugin_editor(instance).unwrap();
+        assert!(original.same_processor(&after_commit));
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .params()
+                .get("vst3:0"),
+            Some(&0.5)
+        );
+        assert!(!service.project().tracks()[0].chain()[0].enabled());
+
+        service.undo(&policy, true).unwrap();
+        let after_undo = service.runtime.native_plugin_editor(instance).unwrap();
+        assert!(original.same_processor(&after_undo));
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .params()
+                .get("vst3:0"),
+            Some(&0.25)
+        );
+        assert!(service.project().tracks()[0].chain()[0].enabled());
+
+        service.redo(&policy, true).unwrap();
+        let after_redo = service.runtime.native_plugin_editor(instance).unwrap();
+        assert!(original.same_processor(&after_redo));
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .params()
+                .get("vst3:0"),
+            Some(&0.5)
+        );
+        assert!(!service.project().tracks()[0].chain()[0].enabled());
+    }
+
+    #[test]
+    fn full_foreign_parameter_queue_recreates_only_the_unapplied_target() {
+        let target = InstanceId::from_uuid(uuid::Uuid::from_u128(0x920));
+        let unaffected = InstanceId::from_uuid(uuid::Uuid::from_u128(0x921));
+        let mut target_effect = float_core::EffectInstance::new(
+            target,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Target",
+            0,
+        );
+        target_effect.set_param("vst3:1".into(), 0.25);
+        let unaffected_effect = float_core::EffectInstance::new(
+            unaffected,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Unaffected",
+            1,
+        );
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x922)),
+            float_core::TrackKind::Audio,
+            "Foreign effects",
+            Vec::new(),
+            vec![target_effect, unaffected_effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let original_target = service.runtime.native_plugin_editor(target).unwrap();
+        let original_unaffected = service.runtime.native_plugin_editor(unaffected).unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+
+        for value in 0..256 {
+            service
+                .apply_batch(
+                    Batch::new(
+                        "fill sandbox parameter event ring",
+                        vec![Command::SetEffectParam(float_core::SetEffectParam {
+                            instance: target,
+                            param_id: "vst3:1".into(),
+                            value: value as f64 / 255.0,
+                        })],
+                    ),
+                    service_user_context(i64::from(value) + 1, policy.clone()),
+                )
+                .unwrap();
+        }
+
+        let rebuilt_target = service.runtime.native_plugin_editor(target).unwrap();
+        let retained_unaffected = service.runtime.native_plugin_editor(unaffected).unwrap();
+        assert!(!original_target.same_processor(&rebuilt_target));
+        assert!(original_unaffected.same_processor(&retained_unaffected));
+        assert_eq!(
+            service.project().tracks()[0].chain()[0]
+                .params()
+                .get("vst3:1"),
+            Some(&(255.0 / 255.0))
+        );
+    }
+
+    #[test]
+    fn track_mix_commit_undo_redo_do_not_replay_full_foreign_parameter_queues() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x940));
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x941));
+        let mut effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Drums",
+            0,
+        );
+        effect.set_param("vst3:1".into(), 0.25);
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Audio,
+            "Drums",
+            Vec::new(),
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let base = empty_project();
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        let mut queue_saturated = false;
+        for _ in 0..=float_plugin_sandbox::MAX_BLOCK_PARAM_EVENTS {
+            if !editor
+                .chain
+                .push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+                    sample_offset: 0,
+                    parameter_id: 1,
+                    value: 0.75,
+                })
+            {
+                queue_saturated = true;
+                break;
+            }
+        }
+        assert!(
+            queue_saturated,
+            "test must saturate the foreign parameter queue"
+        );
+
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        let initial_generation = service.runtime.graph_generation();
+        service
+            .apply_batch(
+                Batch::new(
+                    "set Drums gain",
+                    vec![Command::SetTrackParam(float_core::SetTrackParam {
+                        track: track_id,
+                        value: TrackParam::Volume(float_core::Db::new(-4.0).unwrap()),
+                    })],
+                ),
+                service_user_context(10, policy.clone()),
+            )
+            .unwrap();
+        assert_eq!(service.runtime.graph_generation(), initial_generation);
+        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        assert_eq!(service.project().tracks()[0].volume().get(), -4.0);
+        assert_eq!(
+            service.runtime.track_mix_gain_for_test(track_id),
+            Some(-4.0)
+        );
+
+        service.undo(&policy, true).unwrap();
+        assert_eq!(service.runtime.graph_generation(), initial_generation);
+        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        assert_eq!(service.project().tracks()[0].volume().get(), 0.0);
+        assert_eq!(service.runtime.track_mix_gain_for_test(track_id), Some(0.0));
+
+        service.redo(&policy, true).unwrap();
+        assert_eq!(service.runtime.graph_generation(), initial_generation);
+        assert!(editor.same_processor(&service.runtime.native_plugin_editor(instance).unwrap()));
+        assert_eq!(service.project().tracks()[0].volume().get(), -4.0);
+        assert_eq!(
+            service.runtime.track_mix_gain_for_test(track_id),
+            Some(-4.0)
+        );
+
+        // A structural history entry must still publish a replacement graph.
+        let structural_policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "add audio track",
+                    vec![Command::AddTrack(float_core::AddTrack {
+                        id: TrackId::from_uuid(uuid::Uuid::from_u128(0x942)),
+                        kind: float_core::TrackKind::Audio,
+                        name: "New track".into(),
+                    })],
+                ),
+                service_user_context(11, structural_policy.clone()).with_confirmation(true),
+            )
+            .unwrap();
+        let structural_generation = service.runtime.graph_generation();
+        assert_eq!(structural_generation, initial_generation + 1);
+        service.undo(&structural_policy, true).unwrap();
+        assert_eq!(
+            service.runtime.graph_generation(),
+            structural_generation + 1
+        );
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn clip_gain_commit_undo_redo_update_the_existing_graph() {
+        let base = empty_project();
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0x943));
+        let clip_id = float_core::ClipId::from_uuid(uuid::Uuid::from_u128(0x944));
+        let beat_len = float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap();
+        let clip = float_core::Clip::new(
+            clip_id,
+            float_core::ClipPlacement::Musical {
+                start: float_core::BeatTick::ZERO,
+            },
+            float_core::ClipExtent::Musical { len: beat_len },
+            float_core::ClipContent::Midi(float_core::MidiClipContent {
+                notes: Vec::new(),
+                events: Vec::new(),
+                local_start: float_core::BeatTick::ZERO,
+                local_len: beat_len,
+            }),
+            float_core::ClipFades::default(),
+            float_core::Db::UNITY,
+        )
+        .unwrap();
+        let track = float_core::Track::with_clips(
+            track_id,
+            float_core::TrackKind::Midi,
+            "MIDI",
+            vec![clip],
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            base.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut service =
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap();
+        let generation = service.runtime.graph_generation();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new(
+                    "set clip gain",
+                    vec![Command::SetClipGain(float_core::SetClipGain {
+                        clip: clip_id,
+                        gain: float_core::Db::new(-6.0).unwrap(),
+                    })],
+                ),
+                service_user_context(20, policy.clone()),
+            )
+            .unwrap();
+        assert_eq!(service.runtime.graph_generation(), generation);
+        assert_eq!(service.project().tracks()[0].clips()[0].gain.get(), -6.0);
+
+        service.undo(&policy, true).unwrap();
+        assert_eq!(service.runtime.graph_generation(), generation);
+        assert_eq!(service.project().tracks()[0].clips()[0].gain.get(), 0.0);
+
+        service.redo(&policy, true).unwrap();
+        assert_eq!(service.runtime.graph_generation(), generation);
+        assert_eq!(service.project().tracks()[0].clips()[0].gain.get(), -6.0);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unavailable_foreign_state_does_not_block_save_or_autosave() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x914));
+        let healthy_instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x916));
+        let plugin_id = "dev.floatdaw.missing-save-test";
+        let healthy_plugin_id = "dev.floatdaw.sandbox-gain-test";
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x915)),
+            float_core::TrackKind::Audio,
+            "Unavailable foreign",
+            Vec::new(),
+            vec![
+                float_core::EffectInstance::new(
+                    healthy_instance,
+                    float_core::PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: healthy_plugin_id.into(),
+                    },
+                    "Healthy plug-in",
+                    0,
+                ),
+                float_core::EffectInstance::new(
+                    instance,
+                    float_core::PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: plugin_id.into(),
+                    },
+                    "Missing plug-in",
+                    0,
+                ),
+            ],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let prior_ref =
+            float_persist::store_plugin_state(directory.path(), b"last-known-state").unwrap();
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "seed last known plug-in state",
+                vec![Command::LoadPluginPreset(LoadPluginPreset {
+                    instance,
+                    preset_ref: prior_ref.hash.clone(),
+                })],
+            ),
+            service_user_context(
+                0,
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+            ),
+        )
+        .unwrap();
+        let mut service = EngineService::new_with_plugin_exclusions(
+            bus,
+            PlaybackMedia::new(),
+            16,
+            directory.path(),
+            vec![format!("vst3:{plugin_id}")],
+        )
+        .unwrap();
+
+        let saved = service.save_project(directory.path(), "test").unwrap();
+        assert!(saved.plugin_state_capture_incomplete);
+        assert!(!saved.plugin_state_capture_deferred);
+        // The healthy instance was captured and committed in the same save.
+        assert!(
+            service.project().tracks()[0].chain()[0]
+                .state_ref()
+                .is_some()
+        );
+        assert_eq!(
+            service.project().tracks()[0].chain()[1]
+                .state_ref()
+                .unwrap()
+                .hash,
+            prior_ref.hash,
+        );
+
+        let autosave = service
+            .autosave_project(directory.path(), "test", 1, 2)
+            .unwrap();
+        assert!(
+            autosave.exists(),
+            "timeline autosave should still be written"
+        );
+        assert_eq!(
+            service.project().tracks()[0].chain()[1]
+                .state_ref()
+                .unwrap()
+                .hash,
+            prior_ref.hash,
+        );
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn plugin_reinstantiation_refuses_while_export_owns_offline_cache() {
+        let mut service =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        let revision = service.revision();
+        let offline_graph = Arc::clone(&service.offline_graph);
+        let cache_guard = offline_graph.lock().unwrap();
+
+        assert!(matches!(
+            service.reinstantiate_plugins(),
+            Err(EngineServiceError::OfflineRenderBusy)
+        ));
+        assert_eq!(service.revision(), revision);
+        drop(cache_guard);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
+    fn saving_during_playback_defers_foreign_state_without_stopping_transport() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0x912));
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::from_u128(0x913)),
+            float_core::TrackKind::Audio,
+            "Foreign",
+            Vec::new(),
+            vec![float_core::EffectInstance::new(
+                instance,
+                float_core::PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "dev.floatdaw.sandbox-gain-test".into(),
+                },
+                "Sandbox gain",
+                0,
+            )],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let empty = empty_project();
+        let project = Project::new(
+            empty.meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let foreign_dir = tempfile::tempdir().unwrap();
+        let mut foreign = EngineService::new_with_project_dir(
+            CommandBus::new(project),
+            PlaybackMedia::new(),
+            16,
+            foreign_dir.path(),
+        )
+        .unwrap();
+
+        foreign.transport().play();
+        let playing_save = foreign.save_project(foreign_dir.path(), "test").unwrap();
+        assert!(playing_save.plugin_state_capture_deferred);
+        assert!(foreign.transport().is_playing());
+
+        foreign.transport().stop();
+        let live_processor = foreign.runtime.native_plugin_editor(instance).unwrap();
+        let stopped_save = foreign.save_project(foreign_dir.path(), "test").unwrap();
+        assert!(!stopped_save.plugin_state_capture_deferred);
+        assert!(!stopped_save.plugin_state_capture_incomplete);
+        assert!(
+            foreign.project().tracks()[0].chain()[0]
+                .state_ref()
+                .is_some()
+        );
+        assert!(
+            live_processor.same_processor(&foreign.runtime.native_plugin_editor(instance).unwrap())
+        );
+        assert_eq!(foreign.bus.history_cursor(), 0);
+        assert!(foreign.bus.history().is_empty());
+        let capture_audit = float_persist::read_history_log(foreign_dir.path());
+        assert_eq!(capture_audit.records.len(), 1);
+        assert_eq!(capture_audit.records[0].label, "Capture live plug-in state");
+        assert_eq!(capture_audit.records[0].entry_id, 1);
+        foreign.shutdown().unwrap();
+
+        let mut ordinary =
+            EngineService::new(CommandBus::new(empty_project()), PlaybackMedia::new(), 16).unwrap();
+        let ordinary_dir = tempfile::tempdir().unwrap();
+        ordinary.transport().play();
+        let ordinary_save = ordinary.save_project(ordinary_dir.path(), "test").unwrap();
+        assert!(!ordinary_save.plugin_state_capture_deferred);
+        assert!(ordinary.transport().is_playing());
+        ordinary.shutdown().unwrap();
     }
 }
 
@@ -2069,6 +4093,13 @@ pub enum EngineServiceThreadError {
 }
 
 enum ServiceRequest {
+    SetProjectEditsFrozen {
+        frozen: bool,
+        response: Option<mpsc::SyncSender<Result<(), EngineServiceError>>>,
+    },
+    SealProjectForHandoff {
+        response: mpsc::SyncSender<Result<(), EngineServiceError>>,
+    },
     Snapshot {
         response: mpsc::SyncSender<EngineSnapshot>,
     },
@@ -2164,7 +4195,19 @@ enum ServiceRequest {
         confirmed: bool,
         response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
     },
+    UndoAtRevision {
+        expected: u64,
+        policy: CommandPolicy,
+        confirmed: bool,
+        response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
+    },
     Redo {
+        policy: CommandPolicy,
+        confirmed: bool,
+        response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
+    },
+    RedoAtRevision {
+        expected: u64,
         policy: CommandPolicy,
         confirmed: bool,
         response: mpsc::SyncSender<Result<HistoryMoveResult, EngineServiceError>>,
@@ -2177,14 +4220,15 @@ enum ServiceRequest {
     Save {
         project_dir: PathBuf,
         app_version: String,
-        response: mpsc::SyncSender<Result<float_persist::SaveResult, EngineServiceError>>,
+        response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
     },
     Autosave {
         project_dir: PathBuf,
+        base_manifest_hash: Option<String>,
         app_version: String,
         sequence: u64,
         max_generations: usize,
-        response: mpsc::SyncSender<Result<PathBuf, EngineServiceError>>,
+        response: mpsc::SyncSender<Result<EngineAutosaveResult, EngineServiceError>>,
     },
     QueryPeaks {
         media_id: MediaId,
@@ -2203,6 +4247,7 @@ enum ServiceRequest {
     RenderCurrent {
         start_sample: u64,
         end_sample: u64,
+        started: Option<mpsc::SyncSender<()>>,
         response: mpsc::SyncSender<Result<OfflineRender, EngineServiceError>>,
     },
     RenderProject {
@@ -2225,6 +4270,18 @@ enum ServiceRequest {
     NativePluginEditor {
         instance: InstanceId,
         response: mpsc::SyncSender<Option<crate::NativePluginEditor>>,
+    },
+    PluginEditorGestureContext {
+        instance: InstanceId,
+        parameter: String,
+        expected_processor: crate::NativePluginEditor,
+        response: mpsc::SyncSender<Result<PluginEditorGestureContext, EngineServiceError>>,
+    },
+    CommitPluginEditorGesture {
+        fence: PluginEditorGestureFence,
+        value: f64,
+        context: ApplyContext,
+        response: mpsc::SyncSender<Result<CommitResult, EngineServiceError>>,
     },
     ReinstantiatePlugins {
         instance: Option<InstanceId>,
@@ -2270,6 +4327,65 @@ pub struct EngineServiceThread {
     output_tap: crate::OutputTap,
 }
 
+/// Holds the Service-thread edit gate until released or dropped.
+///
+/// The gate is serialized with project mutation requests. Requests already ahead of the freeze
+/// complete before acquisition returns; later edits are rejected until this guard is released.
+/// Manual Save remains available so a handoff can persist the final settled snapshot.
+pub struct ProjectEditGate {
+    requests: mpsc::Sender<ServiceRequest>,
+    active: bool,
+}
+
+impl ProjectEditGate {
+    /// Seals all project writes after the final manual save and before releasing the session.
+    ///
+    /// The Service thread serializes this transition with save/capture work. If a capture is
+    /// still pending, sealing fails so the caller can keep the session and retry safely.
+    pub fn seal_for_handoff(&self) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SealProjectForHandoff { response })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
+        Ok(())
+    }
+
+    /// Re-enables project editing and waits until the Service thread accepts the transition.
+    pub fn release(mut self) -> Result<(), EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SetProjectEditsFrozen {
+                frozen: false,
+                response: Some(response),
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
+        self.active = false;
+        Ok(())
+    }
+
+    /// Leaves the Service thread frozen when the owning process is exiting.
+    pub fn keep_frozen(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProjectEditGate {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.requests.send(ServiceRequest::SetProjectEditsFrozen {
+                frozen: false,
+                response: None,
+            });
+        }
+    }
+}
+
 impl EngineServiceThread {
     /// Starts a dedicated Service thread and returns its detached RT processor.
     pub fn spawn(
@@ -2281,10 +4397,28 @@ impl EngineServiceThread {
         let transport = service.transport();
         let output_tap = service.output_tap();
         let (requests, receiver) = mpsc::channel();
+        let (offline_render_requests, offline_render_receiver) = mpsc::sync_channel(1);
+        let offline_render_join = thread::Builder::new()
+            .name("float-offline-render".to_owned())
+            .spawn(move || offline_render_worker(offline_render_receiver))
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        let capture_worker = crate::plugin_capture::PluginCaptureWorker::spawn()
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
         let join = thread::Builder::new()
             .name("float-audio-service".to_owned())
-            .spawn(move || service_thread_loop(service, receiver))
-            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+            .spawn(move || {
+                service_thread_loop(
+                    service,
+                    receiver,
+                    offline_render_requests,
+                    offline_render_join,
+                    capture_worker,
+                )
+            });
+        let join = match join {
+            Ok(join) => join,
+            Err(_) => return Err(EngineServiceThreadError::Disconnected),
+        };
         Ok((
             Self {
                 requests,
@@ -2300,6 +4434,27 @@ impl EngineServiceThread {
     /// Returns runtime-only transport control shared with RT.
     pub fn transport(&self) -> TransportControl {
         self.transport.clone()
+    }
+
+    /// Freezes project mutations at the serialized Service boundary.
+    ///
+    /// Use after native editor gestures have been flushed. Dropping or explicitly releasing the
+    /// returned guard re-enables editing.
+    pub fn freeze_project_edits(&self) -> Result<ProjectEditGate, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::SetProjectEditsFrozen {
+                frozen: true,
+                response: Some(response),
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??;
+        Ok(ProjectEditGate {
+            requests: self.requests.clone(),
+            active: true,
+        })
     }
 
     /// Returns the master output tap handle shared with the RT processor.
@@ -2616,6 +4771,27 @@ impl EngineServiceThread {
             .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
+    /// Applies one snapshot undo on the Service thread if its revision fence still matches.
+    pub fn undo_at_revision(
+        &self,
+        expected: u64,
+        policy: CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::UndoAtRevision {
+                expected,
+                policy,
+                confirmed,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
     /// Applies one snapshot redo on the Service thread.
     pub fn redo(
         &self,
@@ -2625,6 +4801,27 @@ impl EngineServiceThread {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Redo {
+                policy,
+                confirmed,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Applies one snapshot redo on the Service thread if its revision fence still matches.
+    pub fn redo_at_revision(
+        &self,
+        expected: u64,
+        policy: CommandPolicy,
+        confirmed: bool,
+    ) -> Result<HistoryMoveResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::RedoAtRevision {
+                expected,
                 policy,
                 confirmed,
                 response,
@@ -2661,7 +4858,7 @@ impl EngineServiceThread {
         &self,
         project_dir: impl Into<PathBuf>,
         app_version: impl Into<String>,
-    ) -> Result<float_persist::SaveResult, EngineServiceThreadError> {
+    ) -> Result<EngineSaveResult, EngineServiceThreadError> {
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Save {
@@ -2683,10 +4880,27 @@ impl EngineServiceThread {
         sequence: u64,
         max_generations: usize,
     ) -> Result<PathBuf, EngineServiceThreadError> {
+        Ok(self
+            .autosave_project_status(project_dir, app_version, sequence, max_generations)?
+            .path)
+    }
+
+    /// Returns this autosave request's capture outcome as well as its path.
+    pub fn autosave_project_status(
+        &self,
+        project_dir: impl AsRef<Path>,
+        app_version: impl Into<String>,
+        sequence: u64,
+        max_generations: usize,
+    ) -> Result<EngineAutosaveResult, EngineServiceThreadError> {
+        let project_dir = project_dir.as_ref().to_path_buf();
+        let base_manifest_hash = float_persist::current_manifest_fingerprint(&project_dir)
+            .map_err(EngineServiceError::from)?;
         let (response, result) = mpsc::sync_channel(1);
         self.requests
             .send(ServiceRequest::Autosave {
-                project_dir: project_dir.as_ref().to_path_buf(),
+                project_dir,
+                base_manifest_hash,
                 app_version: app_version.into(),
                 sequence,
                 max_generations,
@@ -2868,6 +5082,7 @@ impl EngineServiceThread {
             .send(ServiceRequest::RenderCurrent {
                 start_sample,
                 end_sample,
+                started: None,
                 response,
             })
             .map_err(|_| EngineServiceThreadError::Disconnected)?;
@@ -2946,6 +5161,48 @@ impl EngineServiceThread {
         result
             .recv()
             .map_err(|_| EngineServiceThreadError::Disconnected)
+    }
+
+    /// Atomically reads editor state and creates its serialized per-parameter fence.
+    pub fn plugin_editor_gesture_context(
+        &self,
+        instance: InstanceId,
+        parameter: String,
+        expected_processor: crate::NativePluginEditor,
+    ) -> Result<PluginEditorGestureContext, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::PluginEditorGestureContext {
+                instance,
+                parameter,
+                expected_processor,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
+    }
+
+    /// Validates a gesture fence and commits it atomically on the Service thread.
+    pub fn commit_plugin_editor_gesture(
+        &self,
+        fence: PluginEditorGestureFence,
+        value: f64,
+        context: ApplyContext,
+    ) -> Result<CommitResult, EngineServiceThreadError> {
+        let (response, result) = mpsc::sync_channel(1);
+        self.requests
+            .send(ServiceRequest::CommitPluginEditorGesture {
+                fence,
+                value,
+                context,
+                response,
+            })
+            .map_err(|_| EngineServiceThreadError::Disconnected)?;
+        Ok(result
+            .recv()
+            .map_err(|_| EngineServiceThreadError::Disconnected)??)
     }
 
     /// Recompiles and republishes the current project without a project edit.
@@ -3057,8 +5314,320 @@ impl Drop for EngineServiceThread {
     }
 }
 
-fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<ServiceRequest>) {
+const MAX_PENDING_SAVE_RESPONDERS: usize = 8;
+
+enum PendingSaveIntent {
+    Save {
+        project_dir: PathBuf,
+        app_version: String,
+        response: mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
+    },
+    Autosave {
+        project_dir: PathBuf,
+        base_manifest_hash: Option<String>,
+        app_version: String,
+        sequence: u64,
+        max_generations: usize,
+        response: mpsc::SyncSender<Result<EngineAutosaveResult, EngineServiceError>>,
+    },
+}
+
+enum PreparedSaveReply {
+    Save(
+        mpsc::SyncSender<Result<EngineSaveResult, EngineServiceError>>,
+        Result<EngineSaveResult, EngineServiceError>,
+    ),
+    Autosave(
+        mpsc::SyncSender<Result<EngineAutosaveResult, EngineServiceError>>,
+        Result<EngineAutosaveResult, EngineServiceError>,
+    ),
+}
+
+impl PreparedSaveReply {
+    fn send(self) {
+        match self {
+            Self::Save(response, result) => {
+                let _ = response.send(result);
+            }
+            Self::Autosave(response, result) => {
+                let _ = response.send(result);
+            }
+        }
+    }
+}
+
+impl PendingSaveIntent {
+    fn fail(self, error: EngineServiceError) {
+        match self {
+            Self::Save { response, .. } => {
+                let _ = response.send(Err(error));
+            }
+            Self::Autosave { response, .. } => {
+                let _ = response.send(Err(error));
+            }
+        }
+    }
+
+    fn inline(self, service: &mut EngineService) {
+        match self {
+            Self::Save {
+                project_dir,
+                app_version,
+                response,
+            } => {
+                let _ = response.send(service.save_project(project_dir, &app_version));
+            }
+            Self::Autosave {
+                project_dir,
+                base_manifest_hash,
+                app_version,
+                sequence,
+                max_generations,
+                response,
+            } => {
+                let _ = response.send(service.autosave_project_status_with_base_manifest(
+                    &project_dir,
+                    &app_version,
+                    sequence,
+                    max_generations,
+                    base_manifest_hash,
+                ));
+            }
+        }
+    }
+
+    fn prepare(
+        self,
+        service: &mut EngineService,
+        captured: &crate::graph::ExternalPluginStateCapture,
+    ) -> PreparedSaveReply {
+        match self {
+            Self::Save {
+                project_dir,
+                app_version,
+                response,
+            } => {
+                let result = service
+                    .persist_captured_live_plugin_states(&project_dir, captured)
+                    .and_then(|failed| {
+                        service.persist_project_snapshot(
+                            &project_dir,
+                            &app_version,
+                            false,
+                            !failed.is_empty(),
+                        )
+                    });
+                PreparedSaveReply::Save(response, result)
+            }
+            Self::Autosave {
+                project_dir,
+                base_manifest_hash,
+                app_version,
+                sequence,
+                max_generations,
+                response,
+            } => {
+                let mut autosave_bus = service.bus.clone();
+                let result = EngineService::persist_captured_plugin_states_to_bus(
+                    &project_dir,
+                    captured,
+                    &mut autosave_bus,
+                    true,
+                )
+                .and_then(|(failed, _, recovery_ahead_of_manifest)| {
+                    float_persist::write_autosave_with_base_manifest(
+                        &project_dir,
+                        autosave_bus.project(),
+                        service.bus.revision(),
+                        &app_version,
+                        sequence,
+                        max_generations,
+                        base_manifest_hash,
+                    )
+                    .map(|path| {
+                        service.capture_outcome_sequence =
+                            service.capture_outcome_sequence.saturating_add(1);
+                        EngineAutosaveResult {
+                            path,
+                            capture_outcome_sequence: service.capture_outcome_sequence,
+                            plugin_state_capture_deferred: false,
+                            plugin_state_capture_incomplete: !failed.is_empty(),
+                            recovery_ahead_of_manifest,
+                        }
+                    })
+                    .map_err(EngineServiceError::from)
+                });
+                PreparedSaveReply::Autosave(response, result)
+            }
+        }
+    }
+}
+
+struct PendingPluginCapture {
+    origins: Vec<crate::plugin_capture::SandboxCaptureTarget>,
+    intents: Vec<PendingSaveIntent>,
+    transport_guard: crate::transport::PluginStateCaptureGuard,
+}
+
+fn capture_target_is_current(
+    service: &EngineService,
+    origin: &crate::plugin_capture::SandboxCaptureTarget,
+) -> bool {
+    if !origin
+        .editor_token
+        .is_some_and(|token| origin.chain.editor_capture_token_is_current(token))
+        || service
+            .capture_touched_instances
+            .as_ref()
+            .is_some_and(|touched| touched.contains(&origin.effect.id()))
+    {
+        return false;
+    }
+    service
+        .bus
+        .project()
+        .tracks()
+        .iter()
+        .flat_map(|track| track.chain())
+        .find(|effect| effect.id() == origin.effect.id())
+        == Some(&origin.effect)
+        && service.runtime.matches_sandbox_capture_target(origin)
+}
+
+fn dispatch_plugin_capture(
+    service: &mut EngineService,
+    worker: &mut crate::plugin_capture::PluginCaptureWorker,
+    pending: &mut Option<PendingPluginCapture>,
+    intent: PendingSaveIntent,
+) {
+    if let Some(current) = pending.as_mut() {
+        let same_targets = current.origins.len()
+            == service
+                .runtime
+                .sandbox_capture_targets(service.bus.project())
+                .len()
+            && current
+                .origins
+                .iter()
+                .all(|origin| capture_target_is_current(service, origin));
+        if same_targets && current.intents.len() < MAX_PENDING_SAVE_RESPONDERS {
+            current.intents.push(intent);
+        } else {
+            intent.fail(EngineServiceError::PluginCaptureBusy);
+        }
+        return;
+    }
+    let origins = service
+        .runtime
+        .sandbox_capture_targets(service.bus.project());
+    if origins.is_empty()
+        || service.runtime.transport().is_playing()
+        || service.runtime.transport().is_recording()
+    {
+        intent.inline(service);
+        return;
+    }
+    let Some(transport_guard) = service.runtime.transport().begin_plugin_state_capture() else {
+        // Play may win the atomic reservation race. Save then uses its normal deferred path.
+        if service.runtime.transport().is_playing() || service.runtime.transport().is_recording() {
+            intent.inline(service);
+        } else {
+            intent.fail(EngineServiceError::PluginCaptureBusy);
+        }
+        return;
+    };
+    let job_targets = origins.clone();
+    let cancelled = worker.cancellation();
+    let job: crate::plugin_capture::CaptureJob =
+        Box::new(move || crate::plugin_capture::capture_sandbox_targets(&job_targets, &cancelled));
+    #[cfg(test)]
+    let job = service.capture_job_override.take().unwrap_or(job);
+    if worker.start(job).is_err() {
+        drop(transport_guard);
+        intent.fail(EngineServiceError::PluginCaptureWorkerUnavailable);
+        return;
+    }
+    service.capture_touched_instances = Some(std::collections::HashSet::new());
+    *pending = Some(PendingPluginCapture {
+        origins,
+        intents: vec![intent],
+        transport_guard,
+    });
+}
+
+fn finish_plugin_capture(
+    service: &mut EngineService,
+    pending: PendingPluginCapture,
+    result: crate::plugin_capture::CaptureResult,
+) {
+    let mut captured = result.unwrap_or_else(|_| crate::graph::ExternalPluginStateCapture {
+        states: Vec::new(),
+        failed_instances: pending
+            .origins
+            .iter()
+            .map(|origin| origin.effect.id())
+            .collect(),
+    });
+    // An opaque blob may only be adopted by the exact retained processor and
+    // unchanged committed effect. Arrangement edits do not invalidate it.
+    captured.states.retain(|(instance, _)| {
+        let matches = pending
+            .origins
+            .iter()
+            .find(|origin| origin.effect.id() == *instance)
+            .is_some_and(|origin| capture_target_is_current(service, origin));
+        if !matches {
+            captured.failed_instances.push(*instance);
+        }
+        matches
+    });
+    // CLAP affinity stays on the Service thread and uses the current graph,
+    // after all sandbox waits have finished. It never crosses to the worker.
+    let hosted = service.runtime.capture_hosted_plugin_states();
+    captured.states.extend(hosted.states);
+    captured.failed_instances.extend(hosted.failed_instances);
+    captured.failed_instances.retain(|instance| {
+        service
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .any(|effect| {
+                effect.id() == *instance && effect.plugin_id().backend != PluginBackendKind::BuiltIn
+            })
+    });
+    service.capture_touched_instances = None;
+    let replies = pending
+        .intents
+        .into_iter()
+        .map(|intent| intent.prepare(service, &captured))
+        .collect::<Vec<_>>();
+    // A completed Save must already permit Play; do not release the guard after
+    // sending a reply, which could briefly reject a user's immediate next action.
+    drop(pending.transport_guard);
+    for reply in replies {
+        reply.send();
+    }
+}
+
+fn service_thread_loop(
+    mut service: EngineService,
+    requests: mpsc::Receiver<ServiceRequest>,
+    offline_render_requests: mpsc::SyncSender<OfflineRenderJob>,
+    offline_render_join: JoinHandle<()>,
+    mut capture_worker: crate::plugin_capture::PluginCaptureWorker,
+) {
+    let mut shutdown_response = None;
+    let mut pending_capture = None;
+    let mut project_edits_frozen = false;
+    let mut project_writes_sealed = false;
     loop {
+        if let Some(result) = capture_worker.poll()
+            && let Some(pending) = pending_capture.take()
+        {
+            finish_plugin_capture(&mut service, pending, result);
+        }
         let request = match requests.recv_timeout(Duration::from_millis(100)) {
             Ok(request) => request,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3068,6 +5637,34 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match request {
+            ServiceRequest::SetProjectEditsFrozen { frozen, response } => {
+                let result = if frozen && project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditGateAlreadyHeld)
+                } else if frozen
+                    && (pending_capture.is_some() || !service.transport().begin_handoff_freeze())
+                {
+                    Err(EngineServiceError::ProjectEditGateBusy)
+                } else {
+                    if !frozen {
+                        service.transport().end_handoff_freeze();
+                        project_writes_sealed = false;
+                    }
+                    project_edits_frozen = frozen;
+                    Ok(())
+                };
+                if let Some(response) = response {
+                    let _ = response.send(result);
+                }
+            }
+            ServiceRequest::SealProjectForHandoff { response } => {
+                let result = if !project_edits_frozen || pending_capture.is_some() {
+                    Err(EngineServiceError::ProjectEditGateBusy)
+                } else {
+                    project_writes_sealed = true;
+                    Ok(())
+                };
+                let _ = response.send(result);
+            }
             ServiceRequest::Snapshot { response } => {
                 let _ = response.send(service.snapshot());
             }
@@ -3088,21 +5685,32 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.propose_batch(batch, context));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.propose_batch(batch, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::Apply {
                 batch,
                 context,
                 response,
             } => {
-                let _ = response.send(service.apply_batch(batch, context));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.apply_batch(batch, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::PreviewTrackParam {
                 track,
                 value,
                 response,
             } => {
-                let _ = response.send(service.preview_track_param(track, &value));
+                let _ = response
+                    .send(!project_edits_frozen && service.preview_track_param(track, &value));
             }
             ServiceRequest::PreviewEffectParameter {
                 instance,
@@ -3110,8 +5718,10 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 value,
                 response,
             } => {
-                let _ =
-                    response.send(service.preview_effect_parameter(instance, &parameter, value));
+                let _ = response.send(
+                    !project_edits_frozen
+                        && service.preview_effect_parameter(instance, &parameter, value),
+                );
             }
             ServiceRequest::TriggerInstrumentNote {
                 instance,
@@ -3119,7 +5729,10 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 velocity,
                 response,
             } => {
-                let _ = response.send(service.trigger_instrument_note(instance, note, velocity));
+                let _ = response.send(
+                    !project_edits_frozen
+                        && service.trigger_instrument_note(instance, note, velocity),
+                );
             }
             ServiceRequest::QueryInstanceMeters { instance, response } => {
                 let _ = response.send(service.instance_meters(instance));
@@ -3130,11 +5743,12 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.apply_batch_at_revision(
-                    batch,
-                    expected_revision,
-                    context,
-                ));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.apply_batch_at_revision(batch, expected_revision, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::Import {
                 importer,
@@ -3143,7 +5757,12 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.import_wav(&importer, source, media_id, context));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.import_wav(&importer, source, media_id, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::ApplyImported {
                 imported,
@@ -3151,7 +5770,12 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.apply_imported_media(*imported, batch, context));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.apply_imported_media(*imported, batch, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::ApplyImportedMany {
                 imported,
@@ -3159,7 +5783,12 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 context,
                 response,
             } => {
-                let _ = response.send(service.apply_imported_media_many(imported, batch, context));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.apply_imported_media_many(imported, batch, context)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::RegisterPeaks {
                 media_id,
@@ -3174,14 +5803,50 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 confirmed,
                 response,
             } => {
-                let _ = response.send(service.undo(&policy, confirmed));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.undo(&policy, confirmed)
+                };
+                let _ = response.send(result);
+            }
+            ServiceRequest::UndoAtRevision {
+                expected,
+                policy,
+                confirmed,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.undo_at_revision(expected, &policy, confirmed)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::Redo {
                 policy,
                 confirmed,
                 response,
             } => {
-                let _ = response.send(service.redo(&policy, confirmed));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.redo(&policy, confirmed)
+                };
+                let _ = response.send(result);
+            }
+            ServiceRequest::RedoAtRevision {
+                expected,
+                policy,
+                confirmed,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.redo_at_revision(expected, &policy, confirmed)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::SendEvent {
                 block_frames,
@@ -3195,21 +5860,48 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 app_version,
                 response,
             } => {
-                let _ = response.send(service.save_project(project_dir, &app_version));
+                if project_writes_sealed {
+                    let _ = response.send(Err(EngineServiceError::ProjectWritesSealed));
+                } else {
+                    dispatch_plugin_capture(
+                        &mut service,
+                        &mut capture_worker,
+                        &mut pending_capture,
+                        PendingSaveIntent::Save {
+                            project_dir,
+                            app_version,
+                            response,
+                        },
+                    );
+                }
             }
             ServiceRequest::Autosave {
                 project_dir,
+                base_manifest_hash,
                 app_version,
                 sequence,
                 max_generations,
                 response,
             } => {
-                let _ = response.send(service.autosave_project(
-                    project_dir,
-                    &app_version,
-                    sequence,
-                    max_generations,
-                ));
+                if project_writes_sealed {
+                    let _ = response.send(Err(EngineServiceError::ProjectWritesSealed));
+                } else if project_edits_frozen {
+                    let _ = response.send(Err(EngineServiceError::ProjectEditsFrozen));
+                } else {
+                    dispatch_plugin_capture(
+                        &mut service,
+                        &mut capture_worker,
+                        &mut pending_capture,
+                        PendingSaveIntent::Autosave {
+                            project_dir,
+                            base_manifest_hash,
+                            app_version,
+                            sequence,
+                            max_generations,
+                            response,
+                        },
+                    );
+                }
             }
             ServiceRequest::QueryPeaks {
                 media_id,
@@ -3245,9 +5937,18 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::RenderCurrent {
                 start_sample,
                 end_sample,
+                started,
                 response,
             } => {
-                let _ = response.send(service.render_current(start_sample, end_sample));
+                enqueue_offline_render(
+                    &service,
+                    &offline_render_requests,
+                    service.project().clone(),
+                    start_sample,
+                    end_sample,
+                    started,
+                    OfflineRenderResponse::Render(response),
+                );
             }
             ServiceRequest::RenderProject {
                 project,
@@ -3255,7 +5956,15 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 end_sample,
                 response,
             } => {
-                let _ = response.send(service.render_project(&project, start_sample, end_sample));
+                enqueue_offline_render(
+                    &service,
+                    &offline_render_requests,
+                    project,
+                    start_sample,
+                    end_sample,
+                    None,
+                    OfflineRenderResponse::Render(response),
+                );
             }
             ServiceRequest::RenderDraft {
                 batch,
@@ -3263,10 +5972,20 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 start_sample,
                 end_sample,
                 response,
-            } => {
-                let _ =
-                    response.send(service.render_draft(batch, context, start_sample, end_sample));
-            }
+            } => match service.propose_batch(batch, context) {
+                Ok(draft) => enqueue_offline_render(
+                    &service,
+                    &offline_render_requests,
+                    draft.project().clone(),
+                    start_sample,
+                    end_sample,
+                    None,
+                    OfflineRenderResponse::Draft(response, draft),
+                ),
+                Err(error) => {
+                    let _ = response.send(Err(error));
+                }
+            },
             ServiceRequest::RecordCallbackTiming { timing, response } => {
                 service.record_callback_timing(timing);
                 let _ = response.send(());
@@ -3274,14 +5993,49 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
             ServiceRequest::NativePluginEditor { instance, response } => {
                 let _ = response.send(service.runtime.native_plugin_editor(instance));
             }
+            ServiceRequest::PluginEditorGestureContext {
+                instance,
+                parameter,
+                expected_processor,
+                response,
+            } => {
+                let _ = response.send(service.plugin_editor_gesture_context(
+                    instance,
+                    parameter,
+                    &expected_processor,
+                ));
+            }
+            ServiceRequest::CommitPluginEditorGesture {
+                fence,
+                value,
+                context,
+                response,
+            } => {
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.commit_plugin_editor_gesture(fence, value, context)
+                };
+                let _ = response.send(result);
+            }
             ServiceRequest::ReinstantiatePlugins { instance, response } => {
-                let _ = response.send(service.reinstantiate_plugin(instance));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.reinstantiate_plugin(instance)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::UpdateSampleRate {
                 sample_rate,
                 response,
             } => {
-                let _ = response.send(service.update_sample_rate(sample_rate));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.update_sample_rate(sample_rate)
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::Collect => service.collect_retired(),
             ServiceRequest::RuntimeMetrics { response } => {
@@ -3293,12 +6047,17 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
                 timestamp_ms,
                 response,
             } => {
-                service.record_preference(intent_id, action, timestamp_ms);
-                let _ = response.send(Ok(()));
+                let result = if project_edits_frozen {
+                    Err(EngineServiceError::ProjectEditsFrozen)
+                } else {
+                    service.record_preference(intent_id, action, timestamp_ms);
+                    Ok(())
+                };
+                let _ = response.send(result);
             }
             ServiceRequest::Shutdown { response } => {
-                let _ = response.send(service.shutdown());
-                return;
+                shutdown_response = Some(response);
+                break;
             }
             ServiceRequest::ExportAudio {
                 config,
@@ -3314,7 +6073,1089 @@ fn service_thread_loop(mut service: EngineService, requests: mpsc::Receiver<Serv
         // A graph published by the request may still be held by an in-flight RT
         // callback. Collect again after the request and on the next timer tick so
         // retired sandbox children are closed as soon as the callback releases it.
+        if let Some(pending) = &pending_capture {
+            let changed = pending
+                .origins
+                .iter()
+                .filter(|origin| !capture_target_is_current(&service, origin))
+                .map(|origin| origin.effect.id())
+                .collect::<Vec<_>>();
+            if let Some(touched) = &mut service.capture_touched_instances {
+                touched.extend(changed);
+            }
+        }
         service.collect_retired();
     }
-    let _ = service.shutdown();
+    let capture_joined = capture_worker.shutdown();
+    // An accepted capture may have completed as Shutdown arrived. Preserve its
+    // durable save outcome instead of discarding a ready result during teardown.
+    if let Some(result) = capture_worker.poll()
+        && let Some(pending) = pending_capture.take()
+    {
+        finish_plugin_capture(&mut service, pending, result);
+    }
+    if let Some(pending) = pending_capture {
+        service.capture_touched_instances = None;
+        drop(pending.transport_guard);
+        for intent in pending.intents {
+            intent.fail(EngineServiceError::PluginCaptureWorkerUnavailable);
+        }
+    }
+    drop(offline_render_requests);
+    let worker_joined = offline_render_join.join().is_ok();
+    let shutdown_result = service.shutdown();
+    let shutdown_result = if !capture_joined {
+        Err(EngineServiceError::PluginCaptureWorkerUnavailable)
+    } else if worker_joined {
+        shutdown_result
+    } else {
+        Err(EngineServiceError::OfflineRenderWorkerUnavailable)
+    };
+    if let Some(response) = shutdown_response {
+        let _ = response.send(shutdown_result);
+    }
+}
+
+#[cfg(test)]
+mod async_plugin_capture_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn native_editor_history_guard_rejects_any_unsettled_target() {
+        assert!(!has_unsettled_editor_gesture([false, false]));
+        assert!(has_unsettled_editor_gesture([false, true, false]));
+    }
+
+    #[test]
+    fn editor_epochs_allow_xy_and_unrelated_instance_edits_but_reject_aba_and_preset_replay() {
+        let one = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
+        let two = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac03));
+        let mut epochs = PluginEditorEpochs::default();
+        let x = epochs.parameter(one, "vst3:1");
+        let y = epochs.parameter(one, "vst3:2");
+        let other = epochs.parameter(two, "vst3:1");
+        let preset = epochs.preset(one);
+        let processor = crate::NativePluginEditor {
+            chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+        };
+        let fence = PluginEditorGestureFence {
+            instance: one,
+            plugin_id: float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "fixture".into(),
+            },
+            parameter: "vst3:1".into(),
+            parameter_epoch: x,
+            preset_epoch: preset,
+            processor: processor.clone(),
+        };
+        assert!(plugin_editor_fence_matches(
+            &fence,
+            &epochs,
+            Some(&processor)
+        ));
+
+        epochs.advance_commands(&[
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: one,
+                param_id: "vst3:2".into(),
+                value: 0.75,
+            }),
+            Command::RenameTrack(float_core::RenameTrack {
+                track: TrackId::from_uuid(uuid::Uuid::from_u128(0xac01)),
+                name: "Renamed".into(),
+            }),
+        ]);
+        assert_eq!(epochs.parameter(one, "vst3:1"), x);
+        assert_ne!(epochs.parameter(one, "vst3:2"), y);
+        assert_eq!(epochs.parameter(two, "vst3:1"), other);
+        assert_eq!(epochs.preset(one), preset);
+        assert!(plugin_editor_fence_matches(
+            &fence,
+            &epochs,
+            Some(&processor)
+        ));
+
+        // A→B→A still advances twice, even though the final numeric value can match.
+        for value in [0.5, 0.25] {
+            epochs.advance_commands(&[Command::SetEffectParam(float_core::SetEffectParam {
+                instance: one,
+                param_id: "vst3:1".into(),
+                value,
+            })]);
+        }
+        assert_ne!(epochs.parameter(one, "vst3:1"), x);
+        assert!(!plugin_editor_fence_matches(
+            &fence,
+            &epochs,
+            Some(&processor)
+        ));
+
+        let preset_fence = PluginEditorGestureFence {
+            instance: one,
+            plugin_id: float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "fixture".into(),
+            },
+            parameter: "vst3:1".into(),
+            parameter_epoch: epochs.parameter(one, "vst3:1"),
+            preset_epoch: preset,
+            processor: processor.clone(),
+        };
+        epochs.advance_commands(&[Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: one,
+            preset_ref: "fixture".into(),
+        })]);
+        // Undo/redo carries the same forward preset command and remains fenced.
+        epochs.advance_commands(&[Command::LoadPluginPreset(float_core::LoadPluginPreset {
+            instance: one,
+            preset_ref: "fixture".into(),
+        })]);
+        assert_ne!(epochs.preset(one), preset);
+        assert!(!plugin_editor_fence_matches(
+            &preset_fence,
+            &epochs,
+            Some(&processor)
+        ));
+    }
+
+    #[test]
+    fn editor_fence_rejects_replaced_processor_even_when_epochs_match() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
+        let original = crate::NativePluginEditor {
+            chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+        };
+        let replacement = crate::NativePluginEditor {
+            chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+        };
+        let epochs = PluginEditorEpochs::default();
+        let fence = PluginEditorGestureFence {
+            instance,
+            plugin_id: float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "fixture".into(),
+            },
+            parameter: "vst3:3".into(),
+            parameter_epoch: 0,
+            preset_epoch: 0,
+            processor: original.clone(),
+        };
+
+        assert!(plugin_editor_fence_matches(
+            &fence,
+            &epochs,
+            Some(&original)
+        ));
+        assert!(!plugin_editor_fence_matches(
+            &fence,
+            &epochs,
+            Some(&replacement)
+        ));
+    }
+
+    #[test]
+    fn same_target_epoch_ignores_global_revision_but_rejects_target_aba_and_replacement() {
+        let instance = InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02));
+        let processor = crate::NativePluginEditor {
+            chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+        };
+        let fence = PluginEditorGestureFence {
+            instance,
+            plugin_id: float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "fixture".into(),
+            },
+            parameter: "vst3:3".into(),
+            parameter_epoch: 4,
+            preset_epoch: 2,
+            processor: processor.clone(),
+        };
+        let same_target = fence.clone();
+        assert!(fence.same_target_epoch(&same_target));
+
+        let mut unrelated_parameter = fence.clone();
+        unrelated_parameter.parameter = "vst3:4".into();
+        assert!(!fence.same_target_epoch(&unrelated_parameter));
+        let mut after_aba = fence.clone();
+        after_aba.parameter_epoch += 2;
+        assert!(!fence.same_target_epoch(&after_aba));
+        let mut after_preset = fence.clone();
+        after_preset.preset_epoch += 1;
+        assert!(!fence.same_target_epoch(&after_preset));
+        let mut replaced_processor = fence.clone();
+        replaced_processor.processor = crate::NativePluginEditor {
+            chain: Arc::new(float_plugin_sandbox::SandboxGainChain::local_fallback(0)),
+        };
+        assert!(!fence.same_target_epoch(&replaced_processor));
+    }
+
+    #[test]
+    fn explicit_preset_undo_and_redo_advance_the_gesture_fence() {
+        let (mut service, _, instances) = fixture();
+        let instance = instances[0];
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        let mut previous = service.plugin_editor_epochs.preset(instance);
+        service
+            .apply_batch(
+                Batch::new(
+                    "Load preset",
+                    vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
+                        instance,
+                        preset_ref: "fixture-preset-state".into(),
+                    })],
+                ),
+                service_user_context(10, policy.clone()),
+            )
+            .unwrap();
+        assert!(service.plugin_editor_epochs.preset(instance) > previous);
+
+        previous = service.plugin_editor_epochs.preset(instance);
+        service.undo(&policy, true).unwrap();
+        assert!(service.plugin_editor_epochs.preset(instance) > previous);
+
+        previous = service.plugin_editor_epochs.preset(instance);
+        service.redo(&policy, true).unwrap();
+        assert!(service.plugin_editor_epochs.preset(instance) > previous);
+    }
+
+    #[test]
+    fn autosave_reply_preserves_failed_capture_without_becoming_manual_save() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let before = service.snapshot().revision();
+        let (response, result) = mpsc::sync_channel(1);
+        PendingSaveIntent::Autosave {
+            project_dir: dir.path().to_owned(),
+            base_manifest_hash: None,
+            app_version: "capture-test".into(),
+            sequence: 1,
+            max_generations: 2,
+            response,
+        }
+        .prepare(
+            &mut service,
+            &crate::graph::ExternalPluginStateCapture {
+                states: Vec::new(),
+                failed_instances: vec![instances[0]],
+            },
+        )
+        .send();
+        let saved = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(saved.plugin_state_capture_incomplete);
+        assert!(!saved.plugin_state_capture_deferred);
+        assert!(!saved.recovery_ahead_of_manifest);
+        assert!(saved.path.exists());
+        assert_eq!(service.snapshot().revision(), before);
+        assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
+        assert!(!dir.path().join("manifests/current.json").exists());
+    }
+
+    #[test]
+    fn autosave_projects_captured_plugin_state_without_mutating_live_history() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1);
+        service
+            .apply_batch(
+                Batch::new(
+                    "seed retained redo history",
+                    vec![Command::SetTrackParam(float_core::SetTrackParam {
+                        track: service.bus.project().tracks()[0].id(),
+                        value: TrackParam::Mute(true),
+                    })],
+                ),
+                ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone()),
+            )
+            .unwrap();
+        service.undo(&policy, true).unwrap();
+        let before_project = service.bus.project().clone();
+        let before_revision = service.bus.revision();
+        let before_cursor = service.bus.history_cursor();
+        let before_history = service.bus.shared_history();
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: vec![
+                (instances[0], b"captured opaque state one".to_vec()),
+                (instances[1], b"captured opaque state two".to_vec()),
+            ],
+            failed_instances: Vec::new(),
+        };
+        let (response, result) = mpsc::sync_channel(1);
+        PendingSaveIntent::Autosave {
+            project_dir: dir.path().to_owned(),
+            base_manifest_hash: None,
+            app_version: "capture-test".into(),
+            sequence: 1,
+            max_generations: 2,
+            response,
+        }
+        .prepare(&mut service, &captured)
+        .send();
+
+        let saved = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(!saved.plugin_state_capture_incomplete);
+        assert!(saved.recovery_ahead_of_manifest);
+        assert_eq!(service.bus.project(), &before_project);
+        assert_eq!(service.bus.revision(), before_revision);
+        assert_eq!(service.bus.history_cursor(), before_cursor);
+        assert!(std::sync::Arc::ptr_eq(
+            &service.bus.shared_history(),
+            &before_history
+        ));
+
+        let autosave = float_persist::latest_valid_autosave(dir.path()).unwrap();
+        assert_eq!(autosave.revision, before_revision);
+        for (instance, bytes) in &captured.states {
+            let effect = autosave
+                .loaded
+                .project()
+                .tracks()
+                .iter()
+                .flat_map(|track| track.chain())
+                .find(|effect| effect.id() == *instance)
+                .unwrap();
+            assert_eq!(
+                float_persist::load_plugin_state(dir.path(), effect.state_ref().unwrap()).unwrap(),
+                *bytes
+            );
+        }
+        assert!(!dir.path().join("manifests/current.json").exists());
+    }
+
+    #[test]
+    fn delayed_autosave_keeps_its_origin_manifest_fence_after_same_revision_replacement() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        float_persist::save_project(
+            dir.path(),
+            service.bus.project(),
+            service.bus.revision(),
+            "capture-origin",
+        )
+        .unwrap();
+        let origin_hash = float_persist::current_manifest_fingerprint(dir.path())
+            .unwrap()
+            .unwrap();
+        float_persist::save_project(
+            dir.path(),
+            service.bus.project(),
+            service.bus.revision(),
+            "later-manual-save",
+        )
+        .unwrap();
+        let replacement_hash = float_persist::current_manifest_fingerprint(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_ne!(origin_hash, replacement_hash);
+
+        let (response, result) = mpsc::sync_channel(1);
+        PendingSaveIntent::Autosave {
+            project_dir: dir.path().to_owned(),
+            base_manifest_hash: Some(origin_hash.clone()),
+            app_version: "capture-test".into(),
+            sequence: 1,
+            max_generations: 2,
+            response,
+        }
+        .prepare(
+            &mut service,
+            &crate::graph::ExternalPluginStateCapture {
+                states: vec![(instances[0], b"captured delayed state".to_vec())],
+                failed_instances: Vec::new(),
+            },
+        )
+        .send();
+
+        let saved = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(saved.recovery_ahead_of_manifest);
+        let autosave = float_persist::latest_valid_autosave(dir.path()).unwrap();
+        assert_eq!(
+            autosave.base_manifest_hash.as_deref(),
+            Some(origin_hash.as_str())
+        );
+        assert_ne!(
+            autosave.base_manifest_hash.as_deref(),
+            Some(replacement_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn direct_autosave_keeps_runtime_capture_off_the_live_command_bus() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let before_project = service.bus.project().clone();
+        let before_revision = service.bus.revision();
+        let before_cursor = service.bus.history_cursor();
+        let before_history = service.bus.shared_history();
+
+        let saved = service
+            .autosave_project_status(dir.path(), "capture-test", 1, 2)
+            .unwrap();
+        assert!(saved.recovery_ahead_of_manifest);
+
+        assert_eq!(service.bus.project(), &before_project);
+        assert_eq!(service.bus.revision(), before_revision);
+        assert_eq!(service.bus.history_cursor(), before_cursor);
+        assert!(std::sync::Arc::ptr_eq(
+            &service.bus.shared_history(),
+            &before_history
+        ));
+        let autosave = float_persist::latest_valid_autosave(dir.path()).unwrap();
+        assert_eq!(autosave.revision, before_revision);
+        if !saved.plugin_state_capture_incomplete {
+            for instance in instances {
+                assert!(
+                    autosave
+                        .loaded
+                        .project()
+                        .tracks()
+                        .iter()
+                        .flat_map(|track| track.chain())
+                        .find(|effect| effect.id() == instance)
+                        .and_then(|effect| effect.state_ref())
+                        .is_some()
+                );
+            }
+        }
+        assert!(!dir.path().join("manifests/current.json").exists());
+    }
+
+    #[test]
+    fn candidate_ledger_failure_keeps_arrangement_autosave_without_untracked_blobs() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let candidate_ledger = dir.path().join(float_persist::RECOVERY_GC_CANDIDATES);
+        std::fs::create_dir_all(candidate_ledger.parent().unwrap()).unwrap();
+        std::fs::write(&candidate_ledger, b"not valid jsonl\n").unwrap();
+
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: instances
+                .iter()
+                .map(|instance| (*instance, b"manual capture".to_vec()))
+                .collect(),
+            failed_instances: Vec::new(),
+        };
+        let (failed, maintenance, recovery_ahead) =
+            EngineService::persist_captured_plugin_states_to_bus(
+                dir.path(),
+                &captured,
+                &mut service.bus,
+                false,
+            )
+            .unwrap();
+        assert_eq!(failed.len(), instances.len());
+        assert!(instances.iter().all(|instance| failed.contains(instance)));
+        assert!(maintenance.is_none());
+        assert!(!recovery_ahead);
+        assert!(!dir.path().join(float_persist::PLUGIN_STATE_DIR).exists());
+
+        let saved = service
+            .autosave_project_status(dir.path(), "capture-test", 1, 2)
+            .unwrap();
+
+        assert!(saved.plugin_state_capture_incomplete);
+        assert!(!saved.recovery_ahead_of_manifest);
+        assert!(saved.path.exists());
+        assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
+        assert!(!dir.path().join(float_persist::PLUGIN_STATE_DIR).exists());
+        assert!(!dir.path().join("manifests/current.json").exists());
+    }
+
+    #[test]
+    fn blob_storage_failure_preserves_arrangement_autosave_and_old_plugin_references() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("blobs")).unwrap();
+        std::fs::write(
+            dir.path().join(float_persist::PLUGIN_STATE_DIR),
+            b"blocked directory",
+        )
+        .unwrap();
+        let before = service.snapshot();
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: instances
+                .iter()
+                .map(|id| (*id, b"new vendor state".to_vec()))
+                .collect(),
+            failed_instances: Vec::new(),
+        };
+        let (response, result) = mpsc::sync_channel(1);
+        PendingSaveIntent::Autosave {
+            project_dir: dir.path().to_owned(),
+            base_manifest_hash: None,
+            app_version: "capture-test".into(),
+            sequence: 1,
+            max_generations: 2,
+            response,
+        }
+        .prepare(&mut service, &captured)
+        .send();
+        let saved = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(saved.plugin_state_capture_incomplete);
+        assert!(saved.path.exists());
+        assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
+        assert_eq!(service.snapshot().revision(), before.revision());
+        assert_eq!(service.snapshot().project(), before.project());
+        assert!(!dir.path().join("manifests/current.json").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join(float_persist::PLUGIN_STATE_DIR)).unwrap(),
+            b"blocked directory"
+        );
+    }
+
+    #[test]
+    fn one_blob_storage_failure_keeps_other_capture_results() {
+        let (mut service, _, instances) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = float_persist::store_plugin_state(dir.path(), b"blocked blob").unwrap();
+        let blocked_path = dir
+            .path()
+            .join(float_persist::PLUGIN_STATE_DIR)
+            .join(blocked.hash);
+        std::fs::remove_file(&blocked_path).unwrap();
+        std::fs::create_dir(&blocked_path).unwrap();
+        let captured = crate::graph::ExternalPluginStateCapture {
+            states: vec![
+                (instances[0], b"blocked blob".to_vec()),
+                (instances[1], b"valid blob".to_vec()),
+            ],
+            failed_instances: Vec::new(),
+        };
+        let failed = service
+            .persist_captured_live_plugin_states(dir.path(), &captured)
+            .unwrap();
+        assert!(failed.contains(&instances[0]));
+        assert!(!failed.contains(&instances[1]));
+        let snapshot = service.snapshot();
+        let effects = snapshot.project().tracks()[0].chain();
+        assert!(
+            effects
+                .iter()
+                .find(|effect| effect.id() == instances[0])
+                .unwrap()
+                .state_ref()
+                .is_none()
+        );
+        let good = effects
+            .iter()
+            .find(|effect| effect.id() == instances[1])
+            .unwrap()
+            .state_ref()
+            .unwrap();
+        assert_eq!(
+            float_persist::load_plugin_state(dir.path(), good).unwrap(),
+            b"valid blob"
+        );
+        assert!(blocked_path.is_dir());
+    }
+
+    fn fixture() -> (EngineService, TrackId, Vec<InstanceId>) {
+        let sr = 48_000;
+        let meta = float_core::ProjectMeta::new(
+            1,
+            float_core::ProjectId::from_uuid(uuid::Uuid::from_u128(0xac00)),
+            sr,
+            float_core::TempoMap::constant(sr, 120.0).unwrap(),
+            float_core::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xac01));
+        let instances = vec![
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xac02)),
+            InstanceId::from_uuid(uuid::Uuid::from_u128(0xac03)),
+        ];
+        let effects = instances
+            .iter()
+            .map(|id| {
+                let mut effect = float_core::EffectInstance::new(
+                    *id,
+                    float_core::PluginId {
+                        backend: PluginBackendKind::Vst3,
+                        id: "dev.floatdaw.sandbox-gain-test".into(),
+                    },
+                    "Capture test plug-in",
+                    0,
+                );
+                effect.set_param("vst3:1".into(), 0.25);
+                effect
+            })
+            .collect();
+        let track = float_core::Track::from_parts(
+            track_id,
+            float_core::TrackKind::Audio,
+            "Capture fixture",
+            Vec::new(),
+            effects,
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            meta,
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        (
+            EngineService::new(CommandBus::new(project), PlaybackMedia::new(), 16).unwrap(),
+            track_id,
+            instances,
+        )
+    }
+
+    type StartedFixture = (
+        Arc<EngineServiceThread>,
+        RtProcessor,
+        mpsc::Receiver<()>,
+        mpsc::SyncSender<()>,
+        Arc<AtomicUsize>,
+        TrackId,
+        Vec<InstanceId>,
+    );
+
+    fn blocked_fixture(panic: bool) -> StartedFixture {
+        let (mut service, track, instances) = fixture();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&count);
+        let captured_ids = instances.clone();
+        service.capture_job_override = Some(Box::new(move || {
+            calls.fetch_add(1, Ordering::AcqRel);
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            assert!(!panic, "capture panic fixture");
+            crate::graph::ExternalPluginStateCapture {
+                states: captured_ids
+                    .into_iter()
+                    .map(|id| (id, b"barrier-captured-state".to_vec()))
+                    .collect(),
+                failed_instances: Vec::new(),
+            }
+        }));
+        let (service, rt) = EngineServiceThread::spawn(service).unwrap();
+        (
+            Arc::new(service),
+            rt,
+            started,
+            release,
+            count,
+            track,
+            instances,
+        )
+    }
+
+    fn save_async(
+        service: &EngineServiceThread,
+        path: &Path,
+    ) -> mpsc::Receiver<Result<EngineSaveResult, EngineServiceError>> {
+        let (response, result) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Save {
+                project_dir: path.to_owned(),
+                app_version: "capture-test".into(),
+                response,
+            })
+            .unwrap();
+        result
+    }
+
+    fn snapshot_while_blocked(service: &EngineServiceThread) -> EngineSnapshot {
+        let (response, result) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Snapshot { response })
+            .unwrap();
+        // Liveness timeout only: the worker barrier, not elapsed time, proves concurrency.
+        result
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Service queries must progress while capture is blocked")
+    }
+
+    fn edit(service: &EngineServiceThread, command: Command) {
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        service
+            .apply_batch(
+                Batch::new("capture concurrent edit", vec![command]),
+                service_user_context(10, policy),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn handoff_edit_freeze_rejects_late_commands_but_keeps_the_final_snapshot_stable() {
+        let (engine, track, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        assert!(service.transport().play());
+        let gate = service.freeze_project_edits().unwrap();
+        assert!(!service.transport().is_playing());
+        assert!(!service.transport().play());
+        assert!(!service.transport().seek(4096));
+
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16);
+        let result = service.apply_batch(
+            Batch::new(
+                "edit after handoff freeze",
+                vec![Command::RenameTrack(float_core::RenameTrack {
+                    track,
+                    name: "must be rejected".into(),
+                })],
+            ),
+            service_user_context(10, policy),
+        );
+        assert!(matches!(
+            result,
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectEditsFrozen
+            ))
+        ));
+        assert_eq!(
+            service.snapshot().unwrap().project().tracks()[0].name(),
+            "Capture fixture"
+        );
+
+        gate.release().unwrap();
+        assert!(service.transport().play());
+        service.transport().stop();
+        edit(
+            &service,
+            Command::RenameTrack(float_core::RenameTrack {
+                track,
+                name: "editing resumed".into(),
+            }),
+        );
+        let dropped_gate = service.freeze_project_edits().unwrap();
+        drop(dropped_gate);
+        edit(
+            &service,
+            Command::RenameTrack(float_core::RenameTrack {
+                track,
+                name: "editing resumed after drop".into(),
+            }),
+        );
+        assert_eq!(
+            service.snapshot().unwrap().project().tracks()[0].name(),
+            "editing resumed after drop"
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_seal_allows_final_save_then_rejects_all_later_writes() {
+        let (engine, _, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let gate = service.freeze_project_edits().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let saved = service.save_project(dir.path(), "handoff-test").unwrap();
+        assert!(!saved.plugin_state_capture_deferred);
+        assert!(dir.path().join("project.json").is_file());
+
+        gate.seal_for_handoff().unwrap();
+        assert!(matches!(
+            service.save_project(dir.path(), "handoff-test"),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectWritesSealed
+            ))
+        ));
+        assert!(matches!(
+            service.autosave_project_status(dir.path(), "handoff-test", 1, 2),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectWritesSealed
+            ))
+        ));
+        gate.release().unwrap();
+        service.save_project(dir.path(), "handoff-test").unwrap();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_seal_waits_for_a_final_capture_to_settle() {
+        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
+        let gate = service.freeze_project_edits().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert!(matches!(
+            gate.seal_for_handoff(),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectEditGateBusy
+            ))
+        ));
+        release.send(()).unwrap();
+        save.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        gate.seal_for_handoff().unwrap();
+        assert!(matches!(
+            service.save_project(dir.path(), "handoff-test"),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectWritesSealed
+            ))
+        ));
+        gate.release().unwrap();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_edit_freeze_refuses_to_race_an_inflight_capture() {
+        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert!(matches!(
+            service.freeze_project_edits(),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectEditGateBusy
+            ))
+        ));
+        release.send(()).unwrap();
+        save.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let gate = service.freeze_project_edits().unwrap();
+        gate.release().unwrap();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn handoff_edit_freeze_refuses_an_active_recording_until_it_stops() {
+        let (engine, _, _) = fixture();
+        let (service, rt) = EngineServiceThread::spawn(engine).unwrap();
+        let recording = service.transport().begin_recording().unwrap();
+        assert!(matches!(
+            service.freeze_project_edits(),
+            Err(EngineServiceThreadError::Service(
+                EngineServiceError::ProjectEditGateBusy
+            ))
+        ));
+        drop(recording);
+        let gate = service.freeze_project_edits().unwrap();
+        gate.release().unwrap();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn blocked_capture_allows_query_edit_coalesces_saves_and_persists_latest_arrangement() {
+        let (service, rt, started, release, count, track, _) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let first = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!service.transport().play());
+        assert_eq!(
+            snapshot_while_blocked(&service).project().tracks()[0].name(),
+            "Capture fixture"
+        );
+        let second = save_async(&service, dir.path());
+        let (response, autosave) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Autosave {
+                project_dir: dir.path().to_owned(),
+                base_manifest_hash: None,
+                app_version: "capture-test".into(),
+                sequence: 1,
+                max_generations: 2,
+                response,
+            })
+            .unwrap();
+        snapshot_while_blocked(&service); // FIFO barrier: Save and Autosave joined the pending request.
+        edit(
+            &service,
+            Command::RenameTrack(float_core::RenameTrack {
+                track,
+                name: "Edited during save".into(),
+            }),
+        );
+        assert_eq!(
+            snapshot_while_blocked(&service).project().tracks()[0].name(),
+            "Edited during save"
+        );
+        release.send(()).unwrap();
+        assert!(
+            !first
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .plugin_state_capture_incomplete
+        );
+        assert!(
+            !second
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .plugin_state_capture_incomplete
+        );
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        assert_eq!(loaded.project().tracks()[0].name(), "Edited during save");
+        autosave
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let autosaved = float_persist::latest_valid_autosave(dir.path()).unwrap();
+        assert_eq!(
+            autosaved.loaded.project().tracks()[0].name(),
+            "Edited during save"
+        );
+        assert_eq!(autosaved.revision, service.snapshot().unwrap().revision());
+        assert!(service.transport().play());
+        service.transport().stop();
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn changed_then_undone_instance_drops_stale_blob_but_retains_other_captures_and_redo() {
+        let (service, rt, started, release, _, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        edit(
+            &service,
+            Command::SetEffectParam(float_core::SetEffectParam {
+                instance: instances[0],
+                param_id: "vst3:1".into(),
+                value: 0.75,
+            }),
+        );
+        service
+            .undo(
+                CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 16),
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot_while_blocked(&service).project().tracks()[0].chain()[0].params()["vst3:1"],
+            0.25
+        );
+        release.send(()).unwrap();
+        assert!(
+            save.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .plugin_state_capture_incomplete
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert!(
+            snapshot.project().tracks()[0].chain()[0]
+                .state_ref()
+                .is_none()
+        );
+        assert!(
+            snapshot.project().tracks()[0].chain()[1]
+                .state_ref()
+                .is_some()
+        );
+        assert!(snapshot.can_redo());
+        assert!(!service.transport().plugin_state_capture_active());
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn replacing_processor_during_capture_rejects_its_retained_blob() {
+        let (service, rt, started, release, _, _, instances) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.reinstantiate_plugin(Some(instances[0])).unwrap();
+        release.send(()).unwrap();
+        assert!(
+            save.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .plugin_state_capture_incomplete
+        );
+        let snapshot = service.snapshot().unwrap();
+        assert!(
+            snapshot.project().tracks()[0].chain()[0]
+                .state_ref()
+                .is_none()
+        );
+        assert!(
+            snapshot.project().tracks()[0].chain()[1]
+                .state_ref()
+                .is_some()
+        );
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn panic_saves_arrangement_as_incomplete_and_releases_transport() {
+        let (service, rt, started, release, _, _, _) = blocked_fixture(true);
+        let dir = tempfile::tempdir().unwrap();
+        let save = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        release.send(()).unwrap();
+        assert!(
+            save.recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .plugin_state_capture_incomplete
+        );
+        assert!(
+            float_persist::load_project(dir.path())
+                .into_loaded()
+                .is_some()
+        );
+        assert!(service.transport().play());
+        drop(rt);
+        service.shutdown_shared().unwrap();
+    }
+
+    #[test]
+    fn pending_save_responders_are_bounded_and_shutdown_answers_all() {
+        let (service, rt, started, release, _, _, _) = blocked_fixture(false);
+        let dir = tempfile::tempdir().unwrap();
+        let first = save_async(&service, dir.path());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut accepted = vec![first];
+        for _ in 1..MAX_PENDING_SAVE_RESPONDERS {
+            accepted.push(save_async(&service, dir.path()));
+        }
+        let excess = save_async(&service, dir.path());
+        assert!(matches!(
+            excess.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Err(EngineServiceError::PluginCaptureBusy)
+        ));
+        drop(rt);
+        let (response, shutdown) = mpsc::sync_channel(1);
+        service
+            .requests
+            .send(ServiceRequest::Shutdown { response })
+            .unwrap();
+        release.send(()).unwrap();
+        shutdown
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        for result in accepted {
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+        }
+        assert!(!service.transport().plugin_state_capture_active());
+        service.join.lock().unwrap().take().unwrap().join().unwrap();
+    }
 }

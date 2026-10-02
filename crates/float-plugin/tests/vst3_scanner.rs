@@ -18,9 +18,31 @@ fn isolated_scanner_rejects_unloadable_candidates_instead_of_claiming_availabili
 
 #[test]
 fn scanner_crash_is_contained_to_child_process() {
+    // Exercise process isolation without a filename-triggered abort backdoor in
+    // the production scanner or macOS's disruptive crash-report dialog.
+    #[cfg(unix)]
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let fixture = {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = temp.path().join("terminated-scanner.sh");
+        std::fs::write(&fixture, "#!/bin/sh\nkill -KILL $$\n").unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fixture
+    };
+    #[cfg(windows)]
+    let fixture = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("where.exe");
+    let error = scan_vst3_isolated(&fixture, &[]).unwrap_err();
+    assert!(matches!(error, Vst3ScanError::Crashed));
+}
+
+#[test]
+fn scanner_does_not_abort_based_on_a_candidate_filename() {
     let error =
         scan_vst3_isolated(scanner(), &[PathBuf::from("/tmp/crash-fixture.vst3")]).unwrap_err();
-    assert!(matches!(error, Vst3ScanError::Crashed));
+    assert!(matches!(error, Vst3ScanError::Rejected));
 }
 
 #[cfg(unix)]

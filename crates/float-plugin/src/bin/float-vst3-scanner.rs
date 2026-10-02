@@ -57,13 +57,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     let request: Request = serde_json::from_slice(&input)?;
-    if request.paths.iter().any(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.contains("crash-fixture"))
-    }) {
-        std::process::abort();
-    }
     let mut plugins = Vec::new();
     let mut failures = Vec::new();
     for path in request

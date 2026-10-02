@@ -1,8 +1,21 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <unistd.h>
 
 using FloatNativeResizeCallback = int (*)(void *, int, int);
+
+static bool float_native_diagnostics_enabled() {
+    const char *value = std::getenv("FLOAT_SANDBOX_DIAGNOSTICS");
+    return value && value[0] == '1' && value[1] == '\0';
+}
+
+static double float_native_elapsed_ms(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+}
 
 static void float_native_apply_accessory_policy(bool force) {
     static CFAbsoluteTime last_check = 0;
@@ -20,6 +33,10 @@ static void float_native_apply_accessory_policy(bool force) {
 @property(nonatomic, assign) FloatNativeResizeCallback callback;
 @end
 
+@interface FloatNativeEditorWindow : NSWindow
+@property(nonatomic, assign) BOOL closeRequested;
+@end
+
 @implementation FloatNativeEditorWindowDelegate
 - (void)windowDidResize:(NSNotification *)notification {
     NSWindow *window = notification.object;
@@ -28,16 +45,20 @@ static void float_native_apply_accessory_policy(bool force) {
         self.callback(self.context, (int)NSWidth(bounds), (int)NSHeight(bounds));
     }
 }
-@end
-
-@interface FloatNativeEditorWindow : NSWindow
+- (BOOL)windowShouldClose:(NSWindow *)window {
+    // VST3 views must receive IPlugView::removed() while this parent still
+    // exists. Defer actual window teardown to the Rust child loop, which owns
+    // both the view and its AppKit parent on this thread.
+    ((FloatNativeEditorWindow *)window).closeRequested = YES;
+    return NO;
+}
 @end
 
 @implementation FloatNativeEditorWindow
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
     if ((event.modifierFlags & NSEventModifierFlagCommand) != 0 &&
         [[event.charactersIgnoringModifiers lowercaseString] isEqualToString:@"w"]) {
-        [self close];
+        [self performClose:self];
         return YES;
     }
     return [super performKeyEquivalent:event];
@@ -61,7 +82,7 @@ int float_native_appkit_activation_policy(void) {
 
 void *float_native_editor_open(void *content, int width, int height, const char *title,
                                void *resize_context,
-                               FloatNativeResizeCallback resize_callback) {
+                               FloatNativeResizeCallback resize_callback, int show) {
     if (!content) return nullptr;
     // Keep helper processes out of the Dock while still allowing their own
     // editor windows to become key and frontmost.
@@ -74,7 +95,15 @@ void *float_native_editor_open(void *content, int width, int height, const char 
                                                               NSWindowStyleMaskClosable |
                                                               NSWindowStyleMaskResizable)
                                                      backing:NSBackingStoreBuffered
-                                                       defer:NO];
+                                                     defer:NO];
+    if (!window) {
+        CFBridgingRelease(content);
+        return nullptr;
+    }
+    // Plugin windows are shown/hidden as explicit editor commands. AppKit's
+    // inferred default window animation adds a visible ~0.5 s to some order
+    // front/out calls, so keep these child-owned windows immediate.
+    [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [window setReleasedWhenClosed:NO];
     [window setTitle:windowTitle ?: @"Float Plug-in"];
     NSView *contentView = (__bridge NSView *)content;
@@ -90,15 +119,53 @@ void *float_native_editor_open(void *content, int width, int height, const char 
         objc_setAssociatedObject(window, @selector(windowDidResize:), delegate,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    [window makeKeyAndOrderFront:nil];
-    [application activateIgnoringOtherApps:YES];
-    [[NSRunningApplication currentApplication]
-        activateWithOptions:NSApplicationActivateAllWindows];
+    if (show) {
+        [window makeKeyAndOrderFront:nil];
+        [application activateIgnoringOtherApps:YES];
+        [[NSRunningApplication currentApplication]
+            activateWithOptions:NSApplicationActivateAllWindows];
+    }
     return (__bridge_retained void *)window;
 }
 
-void float_native_editor_release_content(void *content) {
-    if (content) CFBridgingRelease(content);
+int float_native_editor_show(void *raw) {
+    if (!raw || ![NSThread isMainThread]) return 0;
+    NSWindow *window = (__bridge NSWindow *)raw;
+    if ([window isKindOfClass:[FloatNativeEditorWindow class]]) {
+        ((FloatNativeEditorWindow *)window).closeRequested = NO;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    [window makeKeyAndOrderFront:nil];
+    const double orderFrontMs = float_native_elapsed_ms(started);
+    const auto activationStarted = std::chrono::steady_clock::now();
+    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    const double appActivateMs = float_native_elapsed_ms(activationStarted);
+    const auto processActivationStarted = std::chrono::steady_clock::now();
+    [[NSRunningApplication currentApplication]
+        activateWithOptions:NSApplicationActivateAllWindows];
+    const double processActivateMs = float_native_elapsed_ms(processActivationStarted);
+    if (float_native_diagnostics_enabled()) {
+        std::fprintf(stderr,
+                     "float_sandbox_diag op=native_editor_show order_front_ms=%.3f app_activate_ms=%.3f process_activate_ms=%.3f total_ms=%.3f\n",
+                     orderFrontMs, appActivateMs, processActivateMs,
+                     float_native_elapsed_ms(started));
+    }
+    return 1;
+}
+
+int float_native_editor_hide(void *raw) {
+    if (!raw || ![NSThread isMainThread]) return 0;
+    NSWindow *window = (__bridge NSWindow *)raw;
+    if ([window isKindOfClass:[FloatNativeEditorWindow class]]) {
+        ((FloatNativeEditorWindow *)window).closeRequested = NO;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    [window orderOut:nil];
+    if (float_native_diagnostics_enabled()) {
+        std::fprintf(stderr, "float_sandbox_diag op=native_editor_hide order_out_ms=%.3f\n",
+                     float_native_elapsed_ms(started));
+    }
+    return 1;
 }
 
 int float_native_editor_is_open(void *raw, int *width, int *height) {
@@ -107,7 +174,12 @@ int float_native_editor_is_open(void *raw, int *width, int *height) {
     NSRect contentBounds = [[window contentView] bounds];
     if (width) *width = (int)NSWidth(contentBounds);
     if (height) *height = (int)NSHeight(contentBounds);
-    return [window isVisible] ? 1 : 0;
+    if (![window isVisible]) return 0;
+    if ([window isKindOfClass:[FloatNativeEditorWindow class]] &&
+        ((FloatNativeEditorWindow *)window).closeRequested) {
+        return 0;
+    }
+    return 1;
 }
 
 int float_native_editor_focus(void *raw) {
@@ -121,7 +193,7 @@ int float_native_editor_focus(void *raw) {
 }
 
 int float_native_editor_resize(void *raw, int width, int height) {
-    if (!raw) return 0;
+    if (!raw || ![NSThread isMainThread]) return 0;
     NSWindow *window = (__bridge NSWindow *)raw;
     [window setContentSize:NSMakeSize(MAX(width, 1), MAX(height, 1))];
     return 1;
