@@ -266,7 +266,7 @@ Linuxのフロントエンド試験では、ファイル変更通知を300 msだ
 
 ただし、通知待ちへの変更だけではLinuxの失敗は解消しなかった。Linuxコンテナで再現し、ready通知の時点では監視対象一覧が空で、ファイル登録前に初期内容を書き換えていたことを確認した。対象ファイルの登録を待ってから変更するfixtureへ修正すると成功した。除外設定を外した対照試験は失敗しており、targetの監視を見逃すテストにはしていない。証拠は`linux-watcher-diagnostics.log`、`linux-watcher-after-registration.log`、`linux-watcher-without-exclusion.log`にある。
 
-修正後のローカル検証では、対象sandbox crateのテスト、workspace strict Clippy、fmt、フロントエンドのbuild・全テストが成功した。LinuxコンテナでもVitest 52 files・516件が成功した（`linux-vitest-pr-final.log`）。非対応OS用のRust回帰はLinuxのCIで実行する。以後のCI結果はPRのチェックを参照する。v40のビルドハッシュと実GUI測定は、これらのCI修正前の検証結果として保持する。
+修正後のローカル検証では、対象sandbox crateのテスト、workspace strict Clippy、fmt、フロントエンドのbuild・全テストが成功した。LinuxコンテナでもVitest 52 files・516件が成功した（`linux-vitest-pr-final.log`）。非対応OS用のRust回帰はLinuxのCIで実行する。LinuxのCIでもフロントエンド全テストは成功したが、Rust 1.90とCIの1.99の整形差で次のチェックが停止した。非対応OS用テストのassertを1.99の形式へ修正し、両バージョンのfmtで成功を確認した。以後のCI結果はPRのチェックを参照する。v40のビルドハッシュと実GUI測定は、これらのCI修正前の検証結果として保持する。
 
 ## 独立レビューの範囲
 

@@ -312,7 +312,10 @@ mod unsupported_platform_tests {
         assert_eq!(editor.show(), Err(NativeEditorError::OperationFailed));
         assert_eq!(editor.hide(), Err(NativeEditorError::OperationFailed));
         assert_eq!(editor.focus(), Err(NativeEditorError::OperationFailed));
-        assert_eq!(editor.resize(640, 480), Err(NativeEditorError::OperationFailed));
+        assert_eq!(
+            editor.resize(640, 480),
+            Err(NativeEditorError::OperationFailed)
+        );
     }
 }
 
