@@ -966,7 +966,11 @@ fn vst3_dynamic_latency_pdc_resolution() {
 
     let input = [1.0; 256];
     let mut output = [0.0; 256];
-    for _ in 0..10 {
+    // The latency change crosses process -> restartComponent -> main-thread
+    // service -> shared memory. Poll to a bounded deadline instead of a fixed
+    // block count so a loaded machine does not miss the window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while chain.dynamic_latency_samples() == initial_lat && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
         chain.poll_health();
@@ -999,7 +1003,9 @@ fn vst3_latency_clamp_surfacing() {
 
     let input = [1.0; 256];
     let mut output = [0.0; 256];
-    for _ in 0..15 {
+    // Bounded poll, as in vst3_dynamic_latency_pdc_resolution.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !chain.is_latency_clamped() && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
         chain.poll_health();
