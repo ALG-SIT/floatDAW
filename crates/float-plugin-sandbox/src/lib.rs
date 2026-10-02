@@ -1826,7 +1826,7 @@ impl SandboxGainChain {
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
         // Clear held voices on instruments before the first new render event.
-        // AudioUnitReset/VST3 activation cycling also resets DSP, but some
+        // AudioUnitReset/VST3 processing cycling also resets DSP, but some
         // sample instruments keep voices alive across those lifecycle calls.
         for channel in 0..16_u8 {
             for controller in [120_u8, 123_u8] {

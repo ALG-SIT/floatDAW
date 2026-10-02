@@ -71,7 +71,7 @@ export const ja: Record<MessageKey, string> = {
   "export.start": "書き出し開始",
   "export.exporting": "書き出し中...",
   "export.completed": "書き出し完了!",
-  "export.completedDegraded": "一部エフェクトをバイパスして書き出しました: {warnings}",
+  "export.completedDegraded": "警告付きで書き出しが完了しました: {warnings}",
   "export.error": "エラー: {message}",
   "track.delete": "トラックを削除",
   "track.rename": "名前を変更",

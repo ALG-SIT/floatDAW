@@ -77,7 +77,7 @@ export const es: Record<MessageKey, string> = {
   "export.start": "Iniciar exportación",
   "export.exporting": "Exportando…",
   "export.completed": "¡Exportación completada!",
-  "export.completedDegraded": "Exportación completada con efectos omitidos: {warnings}",
+  "export.completedDegraded": "Exportación completada con advertencias: {warnings}",
   "export.error": "Error: {message}",
   "track.delete": "Eliminar pista",
   "track.rename": "Renombrar",

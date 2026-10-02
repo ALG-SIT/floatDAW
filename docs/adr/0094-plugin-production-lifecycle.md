@@ -38,6 +38,12 @@ range. Unhealthy startup has a bounded wait and explicit failure. A fresh heartb
 alone does not prove a proprietary library has finished loading samples; installed
 instrument audio verification remains a separate acceptance condition.
 
+The 2026-10-03 [ADR-0098 amendment](0098-offline-foreign-plugin-preparation.md)
+adds bounded wall-time preparation for cold foreign processors and explicit
+loading uncertainty warnings. VST3 per-render resets keep component activation
+and state, cycling only processing; actual component restart requests retain
+their lifecycle path.
+
 Notes and controller events carry zero-based MIDI channels, defaulting to zero for
 existing files. Schema 10 adds Program Change (values 0 through 127) and per-event
 channels; schema 9 and older supported files migrate with channel zero. Host musical

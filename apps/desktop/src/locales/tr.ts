@@ -77,7 +77,7 @@ export const tr: Record<MessageKey, string> = {
   "export.start": "Dışa aktarmayı başlat",
   "export.exporting": "Dışa aktarılıyor…",
   "export.completed": "Dışa aktarma tamamlandı!",
-  "export.completedDegraded": "Dışa aktarma, atlanan efektlerle tamamlandı: {warnings}",
+  "export.completedDegraded": "Dışa aktarma uyarılarla tamamlandı: {warnings}",
   "export.error": "Hata: {message}",
   "track.delete": "Kanalı sil",
   "track.rename": "Yeniden adlandır",

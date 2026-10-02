@@ -77,7 +77,7 @@ export const nl: Record<MessageKey, string> = {
   "export.start": "Export starten",
   "export.exporting": "Exporteren…",
   "export.completed": "Export voltooid!",
-  "export.completedDegraded": "Export voltooid met overgeslagen effecten: {warnings}",
+  "export.completedDegraded": "Export voltooid met waarschuwingen: {warnings}",
   "export.error": "Fout: {message}",
   "track.delete": "Spoor verwijderen",
   "track.rename": "Wijzig naam",

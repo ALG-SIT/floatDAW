@@ -77,7 +77,7 @@ export const vi: Record<MessageKey, string> = {
   "export.start": "Bắt đầu xuất",
   "export.exporting": "Đang xuất…",
   "export.completed": "Đã xuất xong!",
-  "export.completedDegraded": "Đã xuất xong nhưng bỏ qua một số hiệu ứng: {warnings}",
+  "export.completedDegraded": "Đã xuất xong với cảnh báo: {warnings}",
   "export.error": "Lỗi: {message}",
   "track.delete": "Xóa track",
   "track.rename": "Đổi tên",

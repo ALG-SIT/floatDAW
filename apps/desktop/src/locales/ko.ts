@@ -77,7 +77,7 @@ export const ko: Record<MessageKey, string> = {
   "export.start": "내보내기 시작",
   "export.exporting": "내보내는 중...",
   "export.completed": "내보내기 완료!",
-  "export.completedDegraded": "일부 이펙트를 우회하여 내보냈습니다: {warnings}",
+  "export.completedDegraded": "경고와 함께 내보내기가 완료되었습니다: {warnings}",
   "export.error": "오류: {message}",
   "track.delete": "트랙 삭제",
   "track.rename": "이름 바꾸기",

@@ -77,7 +77,7 @@ export const zhHant: Record<MessageKey, string> = {
   "export.start": "開始輸出",
   "export.exporting": "正在輸出⋯",
   "export.completed": "輸出完成！",
-  "export.completedDegraded": "輸出完成，但部分效果已略過：{warnings}",
+  "export.completedDegraded": "輸出完成，有警告：{warnings}",
   "export.error": "錯誤：{message}",
   "track.delete": "刪除音軌",
   "track.rename": "重新命名",

@@ -69,6 +69,13 @@ Windows の live preset 検証ではエディタを開いたまま vendor browse
 active/pending/uncertain、restart flags を記録する。ユーザー Begin が残る間は保存を保留し、
 vendor-only 通知は blob capture を妨げない（[ADR-0095 追補](../adr/0095-plugin-state-capture-and-undo.md)）。
 オフライン preview の sample readiness は別に測り、無音の初回結果を RT 成功で置き換えない。
+初回・状態変更後の外部個体は非RT workerで5秒間の無音処理を実時間で行う
+（[ADR-0098](../adr/0098-offline-foreign-plugin-preparation.md)）。同じオフライン個体の
+再レンダーはこの待機を繰り返さない。共通のロード完了APIがないため、previewの
+`fidelity.warnings` と書き出しの `ExportProgress.warnings` に
+`plugin_load_readiness_unverified` が残る。5秒を超える音色・サンプルロードの
+完了保証ではなく、警告は実際のバイパスや無音を検出した意味でもない。
+実測では別ランタイムへ開き直し、最初のpreviewと最初のexportをそれぞれ測る。
 Windows で `floatctl launch` の出力をパイプしても、ランタイムは呼び出し元の stdout/stderr を
 保持しない（stderr は `%TEMP%\floatctl-runtime-*.log`）。Git Bash から RPC へパスを渡す場合は
 `cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。
