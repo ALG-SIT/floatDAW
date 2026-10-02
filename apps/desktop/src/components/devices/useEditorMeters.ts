@@ -71,7 +71,9 @@ export function useEditorMeters(instanceId: string, enabled: boolean, intervalMs
     const tick = async () => {
       if (stopped) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-        schedule();
+        // M06: a hidden editor window has nothing to animate. Back off instead
+        // of waking 20x/s just to skip the IPC call.
+        schedule(true);
         return;
       }
       let reading: PluginEditorMeters | null = null;

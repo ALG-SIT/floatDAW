@@ -128,6 +128,12 @@ pub enum CommandError {
     /// An automation target was not `instance-uuid:param-id`.
     #[error("automation target must use instance-uuid:param-id")]
     InvalidAutomationTarget,
+    /// A single-point automation command no longer matches its expected lane position.
+    #[error("automation point at index {point_index} changed; refresh the lane and retry")]
+    AutomationPointConflict {
+        /// Stale point index supplied by the caller.
+        point_index: usize,
+    },
     /// ADR-0090: a plug-in media slot index was beyond the supported range.
     #[error("plug-in media slot {0} is out of range (maximum {MAX_PLUGIN_MEDIA_SLOTS})")]
     InvalidPluginMediaSlot(u32),
@@ -236,6 +242,14 @@ pub enum CommandError {
         /// Current CommandBus revision.
         current: u64,
     },
+    /// A history move was approved against a different committed project revision.
+    #[error("history move revision {expected} is stale; current revision is {current}")]
+    StaleHistoryMove {
+        /// Revision observed before the confirmation prompt.
+        expected: u64,
+        /// Current CommandBus revision when the move was serialized.
+        current: u64,
+    },
     /// Policy forbids all modifications.
     #[error("permission level is read-only")]
     ReadOnly,
@@ -262,6 +276,12 @@ pub enum CommandError {
         /// Policy limit.
         maximum: usize,
     },
+    /// The maintenance transaction API accepts only captured plug-in state references.
+    #[error("maintenance batches may contain only captured plug-in state references")]
+    MaintenanceOnlyPluginState,
+    /// Maintenance transactions cannot adopt creative-intent lineage.
+    #[error("maintenance transactions cannot carry refinement lineage")]
+    MaintenanceLineageNotAllowed,
     /// The resulting diff affected more entities than the policy budget.
     #[error("diff impact {actual} exceeds maximum {maximum}")]
     DiffTooLarge {
@@ -377,6 +397,10 @@ pub enum CommandKind {
     ReplacePluginChain,
     /// Add one automation point.
     AddAutomationPoint,
+    /// Update one existing automation point.
+    UpdateAutomationPoint,
+    /// Delete one existing automation point.
+    DeleteAutomationPoint,
     /// Replace one automation curve.
     SetAutomationCurve,
     /// Clear automation.
@@ -463,6 +487,8 @@ pub const COMMAND_KINDS: &[CommandKind] = &[
     CommandKind::LoadPluginPreset,
     CommandKind::ReplacePluginChain,
     CommandKind::AddAutomationPoint,
+    CommandKind::UpdateAutomationPoint,
+    CommandKind::DeleteAutomationPoint,
     CommandKind::SetAutomationCurve,
     CommandKind::ClearAutomation,
     CommandKind::UpsertSend,
@@ -549,6 +575,7 @@ pub fn command_capability(kind: CommandKind) -> CommandCapability {
         | CommandKind::DeleteMeterChange
         | CommandKind::ReplacePluginChain
         | CommandKind::ClearAutomation
+        | CommandKind::DeleteAutomationPoint
         | CommandKind::RemoveSend => PermissionClass::Destructive,
         _ => PermissionClass::Safe,
     };
@@ -1056,6 +1083,32 @@ pub struct AddAutomationPoint {
     pub curve: Option<CurveShape>,
 }
 
+/// Updates one automation point using its expected prior value as a stale-edit fence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateAutomationPoint {
+    /// Stable provider-defined target reference.
+    pub target: String,
+    /// Point index in the current lane ordering.
+    pub point_index: usize,
+    /// Exact point value expected at `point_index` before this command.
+    pub expected: AutomationPoint,
+    /// New timeline placement, in the lane's existing timebase.
+    pub at: ClipPlacement,
+    /// New display-domain parameter value.
+    pub value: f64,
+}
+
+/// Deletes one automation point using its expected prior value as a stale-edit fence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeleteAutomationPoint {
+    /// Stable provider-defined target reference.
+    pub target: String,
+    /// Point index in the current lane ordering.
+    pub point_index: usize,
+    /// Exact point value expected at `point_index` before this command.
+    pub expected: AutomationPoint,
+}
+
 /// v2 §3.2: planned automation curve replacement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SetAutomationCurve {
@@ -1353,6 +1406,10 @@ pub enum Command {
     ReplacePluginChain(ReplacePluginChain),
     /// Planned automation point edit.
     AddAutomationPoint(AddAutomationPoint),
+    /// Update one existing automation point.
+    UpdateAutomationPoint(UpdateAutomationPoint),
+    /// Delete one existing automation point.
+    DeleteAutomationPoint(DeleteAutomationPoint),
     /// Planned automation curve replacement.
     SetAutomationCurve(SetAutomationCurve),
     /// Planned automation clear.
@@ -1441,6 +1498,8 @@ enum PublishedCommandSchema {
     LoadPluginPreset(LoadPluginPreset),
     ReplacePluginChain(ReplacePluginChain),
     AddAutomationPoint(AddAutomationPoint),
+    UpdateAutomationPoint(UpdateAutomationPoint),
+    DeleteAutomationPoint(DeleteAutomationPoint),
     SetAutomationCurve(SetAutomationCurve),
     ClearAutomation(ClearAutomation),
     UpsertSend(UpsertSend),
@@ -1511,6 +1570,13 @@ pub enum DiffTarget {
     Clip(ClipId),
     /// One effect instance.
     Effect(InstanceId),
+    /// One point in an automation lane, addressed by its pre-edit index.
+    AutomationPoint {
+        /// Stable lane identifier.
+        lane: AutomationLaneId,
+        /// Point's index before the command is applied.
+        index: usize,
+    },
     /// One creative intent.
     CreativeIntent(CreativeIntentId),
     /// One marker.
@@ -1588,6 +1654,8 @@ pub enum DiffValue {
     SendRoute(SendRoute),
     /// One effect parameter value.
     EffectParam(f64),
+    /// One automation point including its outgoing curve shape.
+    AutomationPoint(AutomationPoint),
     /// Full creative-intent state.
     CreativeIntent(CreativeIntent),
     /// One marker.
@@ -1683,7 +1751,35 @@ impl StructuredDiff {
                 *error = -*error;
             }
         }
+        // Permission checks must describe the operation being applied by this
+        // history move, not the original command. In particular, undoing a
+        // deletion restores state while undoing an addition removes it.
+        reversed.impact.destructive_effects = reversed
+            .changes
+            .iter()
+            .filter(|change| is_destructive_history_change(change))
+            .count();
         reversed
+    }
+}
+
+fn is_destructive_history_change(change: &DiffChange) -> bool {
+    match (change.target, change.operation) {
+        (
+            DiffTarget::Track(_)
+            | DiffTarget::Clip(_)
+            | DiffTarget::AutomationPoint { .. }
+            | DiffTarget::Marker(_),
+            DiffOperation::Delete,
+        ) => true,
+        (DiffTarget::Clip(_), DiffOperation::Trim) => match change.after.as_ref() {
+            Some(DiffValue::Clip(state)) => match state.clip.extent {
+                ClipExtent::Musical { len } => len == BeatTick::ZERO,
+                ClipExtent::Samples { len } => len == 0,
+            },
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1778,6 +1874,16 @@ impl_command!(SetPluginMedia, SetPluginMedia, SetPluginMedia);
 impl_command!(LoadPluginPreset, LoadPluginPreset, LoadPluginPreset);
 impl_command!(ReplacePluginChain, ReplacePluginChain, ReplacePluginChain);
 impl_command!(AddAutomationPoint, AddAutomationPoint, AddAutomationPoint);
+impl_command!(
+    UpdateAutomationPoint,
+    UpdateAutomationPoint,
+    UpdateAutomationPoint
+);
+impl_command!(
+    DeleteAutomationPoint,
+    DeleteAutomationPoint,
+    DeleteAutomationPoint
+);
 impl_command!(SetAutomationCurve, SetAutomationCurve, SetAutomationCurve);
 impl_command!(ClearAutomation, ClearAutomation, ClearAutomation);
 impl_command!(UpsertSend, UpsertSend, UpsertSend);
@@ -2267,6 +2373,39 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 ClipPlacement::Absolute { start } => start.get(),
             });
         }
+        Command::UpdateAutomationPoint(command) => {
+            let lane = find_lane_mut(project, &command.target)?;
+            let point = lane.points_mut().get_mut(command.point_index).ok_or(
+                CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                },
+            )?;
+            if *point != command.expected {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
+            }
+            point.at = command.at;
+            point.value = command.value;
+            lane.points_mut().sort_by_key(|point| match point.at {
+                ClipPlacement::Musical { start } => start.get(),
+                ClipPlacement::Absolute { start } => start.get(),
+            });
+        }
+        Command::DeleteAutomationPoint(command) => {
+            let lane = find_lane_mut(project, &command.target)?;
+            let point = lane.points().get(command.point_index).ok_or(
+                CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                },
+            )?;
+            if *point != command.expected {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
+            }
+            lane.points_mut().remove(command.point_index);
+        }
         Command::SetAutomationCurve(command) => {
             find_lane_mut(project, &command.target)?
                 .points_mut()
@@ -2612,25 +2751,26 @@ fn validate_command_structure(command: &Command) -> Result<(), CommandError> {
         Command::AddAutomationPoint(command) => {
             require_non_empty("automation target", &command.target)?;
             let target = parse_automation_target(&command.target)?;
-            if !command.value.is_finite() {
-                return Err(ClipModelError::NonFiniteValue {
-                    field: "automation value",
-                    value: command.value,
-                }
-                .into());
-            }
-            match target {
-                ParsedAutomationTarget::TrackFader(_) => {
-                    Db::new(command.value)?;
-                }
-                ParsedAutomationTarget::TrackPan(_) => {
-                    Pan::new(command.value)?;
-                }
-                ParsedAutomationTarget::Plugin { .. } => {}
-            }
+            validate_automation_value(&target, command.value)?;
             if let Some(curve) = command.curve {
                 validate_curve_shape(curve)?;
             }
+        }
+        Command::UpdateAutomationPoint(command) => {
+            require_non_empty("automation target", &command.target)?;
+            let target = parse_automation_target(&command.target)?;
+            validate_automation_value(&target, command.value)?;
+            validate_automation_value(&target, command.expected.value)?;
+            validate_curve_shape(command.expected.curve)?;
+            if command.at.timebase() != command.expected.at.timebase() {
+                return Err(CommandError::DurationDomainMismatch);
+            }
+        }
+        Command::DeleteAutomationPoint(command) => {
+            require_non_empty("automation target", &command.target)?;
+            let target = parse_automation_target(&command.target)?;
+            validate_automation_value(&target, command.expected.value)?;
+            validate_curve_shape(command.expected.curve)?;
         }
         Command::SetAutomationCurve(command) => {
             require_non_empty("automation target", &command.target)?;
@@ -3056,6 +3196,36 @@ fn validate_command(command: &Command, project: &Project) -> Result<(), CommandE
                 require_track(project, track)?;
             }
         },
+        Command::UpdateAutomationPoint(command) => {
+            ensure_automation_target_exists(project, &command.target)?;
+            let lane = find_lane(project, &command.target)?;
+            if lane.points().get(command.point_index) != Some(&command.expected)
+                || command.at.timebase()
+                    != match lane.timebase() {
+                        AutomationTimebase::Musical => crate::TimeBase::Musical,
+                        AutomationTimebase::AbsoluteSample => crate::TimeBase::AbsoluteSample,
+                    }
+            {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
+            }
+        }
+        Command::DeleteAutomationPoint(command) => {
+            ensure_automation_target_exists(project, &command.target)?;
+            let lane = find_lane(project, &command.target)?;
+            if lane.points().get(command.point_index) != Some(&command.expected)
+                || command.expected.at.timebase()
+                    != match lane.timebase() {
+                        AutomationTimebase::Musical => crate::TimeBase::Musical,
+                        AutomationTimebase::AbsoluteSample => crate::TimeBase::AbsoluteSample,
+                    }
+            {
+                return Err(CommandError::AutomationPointConflict {
+                    point_index: command.point_index,
+                });
+            }
+        }
         Command::SetAutomationCurve(command) => {
             let lane = find_lane(project, &command.target)?;
             if command.point_index >= lane.points().len() {
@@ -3308,6 +3478,8 @@ fn command_kind(command: &Command) -> CommandKind {
         Command::LoadPluginPreset(_) => CommandKind::LoadPluginPreset,
         Command::ReplacePluginChain(_) => CommandKind::ReplacePluginChain,
         Command::AddAutomationPoint(_) => CommandKind::AddAutomationPoint,
+        Command::UpdateAutomationPoint(_) => CommandKind::UpdateAutomationPoint,
+        Command::DeleteAutomationPoint(_) => CommandKind::DeleteAutomationPoint,
         Command::SetAutomationCurve(_) => CommandKind::SetAutomationCurve,
         Command::ClearAutomation(_) => CommandKind::ClearAutomation,
         Command::UpsertSend(_) => CommandKind::UpsertSend,
@@ -3351,6 +3523,37 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
             impact: DiffImpact {
                 affected_entities: 2,
                 destructive_effects: 0,
+            },
+        };
+    }
+
+    if let Command::ClearAutomation(command) = command {
+        let Some(lane) = find_lane(project, &command.target).ok() else {
+            return StructuredDiff::empty();
+        };
+        let lane_id = lane.id();
+        let changes = lane
+            .points()
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, point)| DiffChange {
+                target: DiffTarget::AutomationPoint {
+                    lane: lane_id,
+                    index,
+                },
+                operation: DiffOperation::Delete,
+                before: Some(DiffValue::AutomationPoint(point)),
+                after: None,
+                quantize_error_samples: None,
+            })
+            .collect::<Vec<_>>();
+        let affected_entities = changes.len();
+        return StructuredDiff {
+            changes,
+            impact: DiffImpact {
+                affected_entities,
+                destructive_effects: affected_entities,
             },
         };
     }
@@ -3590,6 +3793,32 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         Command::DeleteMidiEvents(command) => midi_event_change(project, &after, command.clip),
         Command::MoveMidiEvents(command) => midi_event_change(project, &after, command.clip),
         Command::SetMidiEventValue(command) => midi_event_change(project, &after, command.clip),
+        Command::AddAutomationPoint(command) => {
+            let before_lane = find_lane(project, &command.target).ok();
+            let Some(after_lane) = find_lane(&after, &command.target).ok() else {
+                return StructuredDiff::empty();
+            };
+            let index = before_lane.map_or(0, |lane| {
+                lane.points()
+                    .iter()
+                    .zip(after_lane.points())
+                    .position(|(before, after)| before != after)
+                    .unwrap_or(lane.points().len())
+            });
+            let Some(point) = after_lane.points().get(index).copied() else {
+                return StructuredDiff::empty();
+            };
+            DiffChange {
+                target: DiffTarget::AutomationPoint {
+                    lane: after_lane.id(),
+                    index,
+                },
+                operation: DiffOperation::Add,
+                before: None,
+                after: Some(DiffValue::AutomationPoint(point)),
+                quantize_error_samples: None,
+            }
+        }
         Command::InsertEffect(command) => DiffChange {
             target: DiffTarget::Effect(command.instance),
             operation: DiffOperation::Add,
@@ -3639,6 +3868,38 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
                 .map(DiffValue::Effect),
             quantize_error_samples: None,
         },
+        Command::UpdateAutomationPoint(command) => {
+            let lane = find_lane(project, &command.target).ok();
+            let lane_id = lane.map(AutomationLane::id);
+            DiffChange {
+                target: lane_id.map_or(DiffTarget::Project, |lane| DiffTarget::AutomationPoint {
+                    lane,
+                    index: command.point_index,
+                }),
+                operation: DiffOperation::Set,
+                before: Some(DiffValue::AutomationPoint(command.expected)),
+                after: Some(DiffValue::AutomationPoint(AutomationPoint {
+                    at: command.at,
+                    value: command.value,
+                    curve: command.expected.curve,
+                })),
+                quantize_error_samples: None,
+            }
+        }
+        Command::DeleteAutomationPoint(command) => {
+            let lane = find_lane(project, &command.target).ok();
+            let lane_id = lane.map(AutomationLane::id);
+            DiffChange {
+                target: lane_id.map_or(DiffTarget::Project, |lane| DiffTarget::AutomationPoint {
+                    lane,
+                    index: command.point_index,
+                }),
+                operation: DiffOperation::Delete,
+                before: Some(DiffValue::AutomationPoint(command.expected)),
+                after: None,
+                quantize_error_samples: None,
+            }
+        }
         Command::UpsertSend(command) => {
             let route = |state: &Project| {
                 state
@@ -3850,7 +4111,10 @@ fn describe_command(command: &Command, project: &Project) -> StructuredDiff {
         _ => 1,
     };
     let destructive_effects = match command {
-        Command::DeleteTrack(_) | Command::DeleteClip(_) | Command::DeleteMarker(_) => 1,
+        Command::DeleteTrack(_)
+        | Command::DeleteClip(_)
+        | Command::DeleteAutomationPoint(_)
+        | Command::DeleteMarker(_) => 1,
         Command::TrimClip(command) => usize::from(duration_is_zero(command.new_length)),
         _ => 0,
     };
@@ -4251,6 +4515,18 @@ fn parse_automation_target(value: &str) -> Result<ParsedAutomationTarget, Comman
     })
 }
 
+fn ensure_automation_target_exists(project: &Project, target: &str) -> Result<(), CommandError> {
+    match parse_automation_target(target)? {
+        ParsedAutomationTarget::Plugin { instance, .. } => {
+            find_effect(project, instance)?;
+        }
+        ParsedAutomationTarget::TrackFader(track) | ParsedAutomationTarget::TrackPan(track) => {
+            require_track(project, track)?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_automation_target(
     project: &Project,
     value: &str,
@@ -4399,6 +4675,29 @@ fn validate_curve_shape(curve: CurveShape) -> Result<(), CommandError> {
             value: tension,
         }
         .into());
+    }
+    Ok(())
+}
+
+fn validate_automation_value(
+    target: &ParsedAutomationTarget,
+    value: f64,
+) -> Result<(), CommandError> {
+    if !value.is_finite() {
+        return Err(ClipModelError::NonFiniteValue {
+            field: "automation value",
+            value,
+        }
+        .into());
+    }
+    match target {
+        ParsedAutomationTarget::TrackFader(_) => {
+            Db::new(value)?;
+        }
+        ParsedAutomationTarget::TrackPan(_) => {
+            Pan::new(value)?;
+        }
+        ParsedAutomationTarget::Plugin { .. } => {}
     }
     Ok(())
 }
@@ -4875,6 +5174,8 @@ impl CommandKind {
                 | CommandKind::SetMeterChangeValue
                 | CommandKind::SetClipStretch
                 | CommandKind::AddAutomationPoint
+                | CommandKind::UpdateAutomationPoint
+                | CommandKind::DeleteAutomationPoint
                 | CommandKind::SetAutomationCurve
                 | CommandKind::SetCreativeIntent
                 | CommandKind::SetCreativeIntentVector

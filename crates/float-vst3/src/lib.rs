@@ -661,6 +661,7 @@ impl Vst3EditorHost {
         } else {
             Some(Vst3View {
                 raw: raw_view,
+                frame: std::cell::Cell::new(std::ptr::null_mut()),
                 owner: Arc::clone(&self.owner),
             })
         }
@@ -733,6 +734,7 @@ impl Vst3EditorHost {
 /// VST3 plug-in editor view handle.
 pub struct Vst3View {
     raw: *mut std::ffi::c_void,
+    frame: std::cell::Cell<*mut std::ffi::c_void>,
     owner: Arc<Vst3ProcessorOwner>,
 }
 
@@ -741,6 +743,7 @@ impl Vst3View {
     pub fn from_raw(raw: *mut std::ffi::c_void) -> Self {
         Self {
             raw,
+            frame: std::cell::Cell::new(std::ptr::null_mut()),
             owner: Arc::new(Vst3ProcessorOwner {
                 raw: std::ptr::null_mut(),
             }),
@@ -802,6 +805,75 @@ impl Vst3View {
         self.attached(native_view as usize, "NSView")
     }
 
+    /// Installs an `IPlugFrame` that forwards plug-in resize requests to the
+    /// child-owned native window. The context must remain valid until this view
+    /// is removed; the bridge deactivates it before returning from `removed`.
+    ///
+    /// # Safety
+    ///
+    /// `context` must remain valid for every callback until this view is
+    /// removed or dropped. The callback must obey the host platform's GUI-thread
+    /// requirements and must not unwind across the C++ ABI.
+    pub unsafe fn set_native_frame(
+        &self,
+        context: *mut std::ffi::c_void,
+        callback: unsafe extern "C" fn(*mut std::ffi::c_void, i32, i32) -> i32,
+    ) -> Result<(), Vst3Error> {
+        if context.is_null() {
+            return Err(Vst3Error::Runtime {
+                reason: "native editor frame context is null".to_owned(),
+            });
+        }
+        if !self.frame.get().is_null() {
+            return Err(Vst3Error::Runtime {
+                reason: "native editor frame is already installed".to_owned(),
+            });
+        }
+        // SAFETY: context and callback are retained only until `removed`, which
+        // deactivates the bridge before the native window owner is dropped.
+        let frame =
+            unsafe { ffi::float_vst3_editor_frame_create(self.raw, context, Some(callback)) };
+        if frame.is_null() {
+            return Err(Vst3Error::Runtime {
+                reason: "failed to create native editor frame".to_owned(),
+            });
+        }
+        // SAFETY: raw is a live IPlugView and frame is owned by this wrapper.
+        if unsafe { ffi::float_vst3_view_set_frame(self.raw, frame) } == 1 {
+            self.frame.set(frame);
+            Ok(())
+        } else {
+            // SAFETY: the plug-in rejected the frame, so the host-owned reference
+            // is the only one to release; deactivation also clears the context.
+            unsafe {
+                ffi::float_vst3_editor_frame_deactivate(frame);
+                ffi::float_vst3_editor_frame_release(frame);
+            }
+            Err(Vst3Error::Runtime {
+                reason: "plug-in rejected native editor frame".to_owned(),
+            })
+        }
+    }
+
+    fn clear_native_frame(&self) -> bool {
+        let frame = self.frame.replace(std::ptr::null_mut());
+        if frame.is_null() {
+            return true;
+        }
+        // SAFETY: frame was created by the bridge and is owned by this wrapper.
+        unsafe {
+            ffi::float_vst3_editor_frame_deactivate(frame);
+        }
+        // Keep the frame object alive for the call in case the plug-in releases
+        // its reference from `setFrame(nullptr)`.
+        // SAFETY: raw is the live IPlugView owned by this wrapper.
+        let cleared =
+            unsafe { ffi::float_vst3_view_set_frame(self.raw, std::ptr::null_mut()) } == 1;
+        // SAFETY: release the host's reference after the plug-in has detached it.
+        unsafe { ffi::float_vst3_editor_frame_release(frame) };
+        cleared
+    }
+
     fn attached(&self, parent_handle: usize, platform_type: &str) -> Result<(), Vst3Error> {
         let c_platform = std::ffi::CString::new(platform_type).map_err(|_| Vst3Error::Runtime {
             reason: "platform type contained NUL".to_owned(),
@@ -827,7 +899,8 @@ impl Vst3View {
     pub fn removed(&self) -> Result<(), Vst3Error> {
         // SAFETY: raw is a valid IPlugView.
         let ok = unsafe { ffi::float_vst3_view_removed(self.raw) };
-        if ok == 1 {
+        let frame_cleared = self.clear_native_frame();
+        if ok == 1 && frame_cleared {
             Ok(())
         } else {
             Err(Vst3Error::Runtime {
@@ -840,6 +913,7 @@ impl Vst3View {
 impl Drop for Vst3View {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            let _ = self.clear_native_frame();
             // SAFETY: raw was returned by float_vst3_view_create and is owned by this wrapper.
             unsafe { ffi::float_vst3_view_destroy(self.raw) };
         }
@@ -953,6 +1027,8 @@ mod ffi {
     unsafe extern "C" {
         #[cfg(test)]
         fn float_vst3_state_stream_contract() -> c_int;
+        #[cfg(test)]
+        fn float_vst3_editor_frame_contract() -> c_int;
         fn float_vst3_scan_bundle(
             bundle_path: *const c_char,
             out: *mut FloatVst3ClassInfo,
@@ -1102,6 +1178,14 @@ mod ffi {
             platform_type: *const c_char,
         ) -> c_int;
         pub fn float_vst3_view_removed(view: *mut c_void) -> c_int;
+        pub fn float_vst3_editor_frame_create(
+            view: *mut c_void,
+            context: *mut c_void,
+            callback: Option<unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int>,
+        ) -> *mut c_void;
+        pub fn float_vst3_editor_frame_deactivate(frame: *mut c_void);
+        pub fn float_vst3_editor_frame_release(frame: *mut c_void);
+        pub fn float_vst3_view_set_frame(view: *mut c_void, frame: *mut c_void) -> c_int;
     }
 
     /// Upper bound on classes read from one bundle in a single scan call.
@@ -1392,6 +1476,12 @@ mod ffi {
     pub fn state_stream_contract() -> bool {
         // SAFETY: the bridge probe owns all data and exposes no pointers.
         unsafe { float_vst3_state_stream_contract() == 1 }
+    }
+
+    #[cfg(test)]
+    pub fn editor_frame_contract() -> bool {
+        // SAFETY: the bridge probe owns its callback context and frame lifetime.
+        unsafe { float_vst3_editor_frame_contract() == 1 }
     }
 
     #[cfg(test)]
@@ -1973,6 +2063,21 @@ mod ffi {
     pub unsafe fn float_vst3_view_removed(_view: *mut std::ffi::c_void) -> std::os::raw::c_int {
         0
     }
+    pub unsafe fn float_vst3_editor_frame_create(
+        _view: *mut std::ffi::c_void,
+        _context: *mut std::ffi::c_void,
+        _callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void, i32, i32) -> i32>,
+    ) -> *mut std::ffi::c_void {
+        std::ptr::null_mut()
+    }
+    pub unsafe fn float_vst3_editor_frame_deactivate(_frame: *mut std::ffi::c_void) {}
+    pub unsafe fn float_vst3_editor_frame_release(_frame: *mut std::ffi::c_void) {}
+    pub unsafe fn float_vst3_view_set_frame(
+        _view: *mut std::ffi::c_void,
+        _frame: *mut std::ffi::c_void,
+    ) -> i32 {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -1983,6 +2088,12 @@ mod tests {
     #[test]
     fn state_stream_preserves_short_final_chunk_and_eof() {
         assert!(ffi::state_stream_contract());
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn editor_frame_deactivation_releases_resize_context() {
+        assert!(ffi::editor_frame_contract());
     }
 
     #[cfg(not(float_vst3_sdk_bridge))]

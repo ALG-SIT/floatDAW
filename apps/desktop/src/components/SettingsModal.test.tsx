@@ -140,6 +140,9 @@ describe("SettingsModal", () => {
     expect(html).toContain("一般");
     expect(html).toContain("オーディオ");
     expect(html).toContain("プラグイン");
+
+    const audioHtml = renderServerString("ja", { initialTab: "audio" });
+    expect(audioHtml).toContain("プロジェクトのサンプルレート");
   });
 
   it("lists output devices and marks the default", () => {
@@ -154,6 +157,76 @@ describe("SettingsModal", () => {
     const html = renderServerString("en", { initialTab: "audio" });
     expect(html).toContain("48000");
     expect(html).toContain("256");
+  });
+
+  it("labels empty sample rate as Project sample rate, preserves System Default on other options, and serializes unset as None", async () => {
+    const onChangeAudio = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={{
+              ...settings,
+              audio: { ...settings.audio, sample_rate: null },
+            }}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            actualSampleRate={48000}
+            actualBufferSize={256}
+            initialTab="audio"
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeAudio={onChangeAudio}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const sampleRateSelect = container.querySelector("#settings-sample-rate") as HTMLSelectElement;
+    expect(sampleRateSelect).toBeTruthy();
+    expect(sampleRateSelect.value).toBe("");
+
+    // Sample rate empty option is "Project sample rate" (not "System Default")
+    const sampleRateEmptyOption = sampleRateSelect.querySelector("option[value='']") as HTMLOptionElement;
+    expect(sampleRateEmptyOption).toBeTruthy();
+    expect(sampleRateEmptyOption.textContent).toBe("Project sample rate");
+    const sampleRateOptions = Array.from(sampleRateSelect.options).map((opt) => opt.textContent);
+    expect(sampleRateOptions).not.toContain("System Default");
+
+    // Other audio controls still use "System Default" for empty options
+    const outputDeviceSelect = container.querySelector("#settings-output-device") as HTMLSelectElement;
+    const outputEmptyOption = outputDeviceSelect.querySelector("option[value='']") as HTMLOptionElement;
+    expect(outputEmptyOption.textContent).toBe("System Default");
+
+    const bufferSizeSelect = container.querySelector("#settings-buffer-size") as HTMLSelectElement;
+    const bufferEmptyOption = bufferSizeSelect.querySelector("option[value='']") as HTMLOptionElement;
+    expect(bufferEmptyOption.textContent).toBe("System Default");
+
+    const inputDeviceSelect = container.querySelector("#settings-default-input") as HTMLSelectElement;
+    const inputEmptyOption = inputDeviceSelect.querySelector("option[value='']") as HTMLOptionElement;
+    expect(inputEmptyOption.textContent).toBe("System Default");
+
+    // Selecting a concrete rate emits numeric value
+    act(() => {
+      sampleRateSelect.value = "96000";
+      sampleRateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onChangeAudio).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sample_rate: 96000 }),
+    );
+
+    // Selecting Project sample rate emits null (Rust None)
+    act(() => {
+      sampleRateSelect.value = "";
+      sampleRateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onChangeAudio).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sample_rate: null }),
+    );
   });
 
   it("shows an error message when provided", () => {

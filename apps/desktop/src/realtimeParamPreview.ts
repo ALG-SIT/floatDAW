@@ -93,15 +93,17 @@ export function createTrailingPreview<T>(
 }
 
 export class RealtimeParamPreview<T> {
+  private disposed = false;
   private readonly throttled: TrailingPreview<T>;
   private cancelPromise: Promise<void> | null = null;
   private nextGesturePending: { value: T } | null = null;
 
   constructor(send: (value: T) => Promise<unknown>, intervalMs = 25) {
-    this.throttled = createTrailingPreview(send, intervalMs);
+    this.throttled = createTrailingPreview(value => this.disposed ? Promise.resolve() : send(value), intervalMs);
   }
 
   push(value: T) {
+    if (this.disposed) return;
     if (this.cancelPromise !== null) {
       this.nextGesturePending = { value };
       return;
@@ -110,15 +112,17 @@ export class RealtimeParamPreview<T> {
   }
 
   async commit(commit: () => Promise<unknown>) {
+    if (this.disposed) return;
     if (this.cancelPromise !== null) {
       await this.cancelPromise;
     }
     await this.throttled.flush();
-    await commit();
+    if (!this.disposed) await commit();
     this.throttled.cancel();
   }
 
   async cancel(revert: T, send: (value: T) => Promise<unknown>) {
+    if (this.disposed) return;
     this.nextGesturePending = null;
     this.throttled.cancel();
 
@@ -129,14 +133,14 @@ export class RealtimeParamPreview<T> {
     const runCancel = async () => {
       await this.throttled.flush();
       await Promise.resolve()
-        .then(() => send(revert))
+        .then(() => this.disposed ? undefined : send(revert))
         .catch(() => undefined);
     };
 
     const currentPromise = runCancel().finally(() => {
       if (this.cancelPromise === currentPromise) {
         this.cancelPromise = null;
-        if (this.nextGesturePending !== null) {
+        if (!this.disposed && this.nextGesturePending !== null) {
           const next = this.nextGesturePending.value;
           this.nextGesturePending = null;
           this.throttled.push(next);
@@ -146,5 +150,12 @@ export class RealtimeParamPreview<T> {
 
     this.cancelPromise = currentPromise;
     await currentPromise;
+  }
+
+  /** Retires a removed target without reverting or committing it after deletion. */
+  dispose() {
+    this.disposed = true;
+    this.nextGesturePending = null;
+    this.throttled.cancel();
   }
 }

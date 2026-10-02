@@ -12,6 +12,12 @@ export default defineConfig(({ mode }) => ({
   clearScreen: false,
   server: {
     strictPort: true,
+    watch: {
+      // The desktop Tauri config symlinks its target directory to the
+      // repository Cargo target. Chokidar follows symlinks by default, so
+      // watching the app root would recursively scan/build-watch Rust output.
+      ignored: ["**/src-tauri/target/**"],
+    },
   },
   envPrefix: ["VITE_", "TAURI_"],
   define: {

@@ -164,3 +164,186 @@ CPU cost of the callback. Backend summary publication uses a lifetime measuremen
 sequence, not the retained ring size, so monitoring continues after 4096 samples.
 The total xrun metric still combines the relevant backend/processing/worker/media
 failure counters; it is not a hardware-only diagnosis.
+
+
+## GUI Service waits and editor polling (2026-10-01)
+
+Tauri async commands must yield while waiting synchronously on the serialized
+Service. Save, retry, edit, Undo/Redo and instance editor calls dispatch their
+Facade operation to a blocking worker; authorization stays before dispatch and
+CommandBus/revision fences stay inside the transaction. This frees the async
+executor, not the Service itself: a long vendor state capture still serializes
+subsequent Service requests.
+
+Editor lifetime/meter checks use instance existence/revision queries without
+copying all foreign metadata or polling every child's health. Editor state may
+be omitted when both project revision and published graph generation match.
+Graph generation invalidates a cache after retry even when project revision is
+unchanged. It is runtime data, not a persisted schema change.
+
+Proposal validation adopts only unchanged foreign processors; mutable built-in
+processors are excluded so rejected drafts cannot change live DSP. The Service
+regression checks processor identity and absence of a project commit.
+
+macOS development GUI launches also need independent main/helper bundles. The
+local launcher embeds frontend assets with `custom-protocol`, builds matching
+sidecars, and signs the helper before the outer app. Profile helper discovery
+validates a SHA-256 stamp of its pre-sign source against the current raw helper;
+byte changes from codesign do not imply a stale build. Exact binary matching
+remains a fallback for legacy unstamped copies. Neither ad-hoc local packaging
+nor the stamp establishes notarization or durable TCC consent.
+
+A scan reporting deadline does not cancel AU/CLAP discovery. Keep a single scan
+worker and explain wait/restart when it times out; never reclaim its slot merely
+by changing a scan ID, which would permit unbounded abandoned threads.
+
+Validation: `docs/reports/2026-10-01-gui-plugin-performance-ux.md`.
+
+## Committed foreign processor reuse (2026-10-02)
+
+Pure proposal compilation may reuse only unchanged foreign processors and never
+apply mutable parameters. A committed edit, Undo or Redo may additionally reuse a
+foreign instance with the same plug-in ID, stable slot, state blob, latency, media,
+sample rate, block size and parameter key set. Parameter values are applied only
+after publication; enabled state belongs to the new graph. Active foreign
+automation alone does not invalidate an unchanged instance. Mutable built-in
+processors keep their stricter adoption rules.
+
+If a foreign parameter queue refuses a committed update, omit only those failed
+instances from the pool and rebuild them from committed state. Do not relabel an
+old chain with new project metadata, and retain unaffected instance identity.
+Regression tests fill all 256 queue slots and verify both the fallback and
+unaffected processors. This avoids silent committed-value loss while preserving
+the sandbox failure boundary.
+
+## Park VST3 editor windows between opens (2026-10-02)
+
+On macOS, each VST3 sandbox child retains at most one editor view and its
+window after first open. A user close, titlebar close, or Cmd-W is a logical
+close: titlebar requests are deferred to the child loop, which orders the window
+out, marks the editor hidden, and publishes the normal synchronous
+`WindowClosed` gesture boundary. Reopening shows the same attached view. The
+child calls `IPlugView::removed()` only during shutdown, before dropping the
+window and view. This avoids repeatedly destroying vendor GPU renderers on
+close, which reproduced a renderer teardown hang with installed Vital even
+after correcting the host's view/window destruction order.
+
+The VST3 host lifecycle is: create the `IPlugView`; create and install the
+child-owned, window-backed content view; install `IPlugFrame` with `setFrame`;
+then call `attached`. On final teardown, call `removed()` while the parent
+window remains alive; deactivate the host resize callback context; call
+`setFrame(nullptr)` and release the host frame; then drop the native window and
+view. Failed attach/show paths also remove the view and clear the frame before
+releasing their window. Frame callbacks verify the originating view and reject
+invalid dimensions before resizing. These steps keep the callback context and
+parent window valid for the plug-in's lifecycle callbacks.
+
+The sandbox health transition to `IntentionallyClosed` is terminal for that
+shutdown. A concurrent worker/main-loop failure may change health from
+`Available` to `Crashed`, but must not overwrite an already intentional close.
+This preserves the distinction between an owned shutdown and an unexpected
+helper failure.
+
+Parking avoids the reproduced per-close teardown path, but retains the vendor
+editor's memory while hidden. In the installed Vital resource sample, the
+parked helper retained 407,344 KiB RSS versus 201,632 KiB before opening, a
+difference of 205,712 KiB (about 201 MiB, or 211 MB decimal). Over separate
+10-second idle samples, helper CPU time was 0.49 s parked-hidden versus 0.40 s
+never-open; the visible phase used 2.95 s. These are CPU-time and RSS samples,
+not GPU measurements, and do not establish memory impact for other plug-ins.
+No-delay installed-Vital open/close stress passed twice for 30 cycles, and
+three fresh-child immediate close/shutdown checks exited normally. The
+successful run's raw console and `ps` logs were not retained; the measurements
+are recorded in `docs/reports/2026-10-02-gui-production-audit.md` and should not
+be treated as independently reproduced here. A periodic approximately 490 ms
+close-latency cluster remains unexplained. Fresh bundled-GUI validation is
+still required.
+
+References: Steinberg's [`IPlugView::removed()` contract](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/master/gui/iplugview.h#L1016-L1020)
+and JUCE's [`setFrame` / `removed` / `setFrame(nullptr)` order](https://github.com/juce-framework/JUCE/blob/master/modules/juce_audio_processors/format_types/juce_VST3PluginFormat.cpp#L1856-L1918).
+
+
+## Preview render scheduling and device buffers (2026-10-02)
+
+Preview renders capture immutable project/media/compiler snapshots on Service and
+run on a single bounded offline worker. One queued job is allowed; further jobs
+return structured busy. Draft validation remains on Service. The worker owns its
+snapshots and uses the existing independent offline graph/cache; it never borrows
+RT processors. Accepted jobs drain before Service teardown, and worker failure
+responds explicitly. This releases edit/query scheduling while preserving render
+isolation. Vendor live-state capture still serializes on Service.
+
+Before constructing output callbacks and sandbox block storage, the CPAL adapter
+selects the same device/rate/channel/sample format as stream creation and bounds
+the requested frames to its reported range. Desktop status exposes the adjusted
+nominal size; user preferences retain the requested value for other devices.
+Input configuration also respects the selected range. Actual host callback sizes
+may differ, so existing preallocated conversion/chunking guards remain necessary.
+
+## AU document state の契約追補（2026-10-02）
+
+AU の `state` / `set_state` はproject snapshotの保存・復元に使うため、
+`kAudioUnitProperty_ClassInfoFromDocument` (50) を先に試し、未実装/エラー時は
+従来の `ClassInfo` (0) へfallbackする。取得成功時のみ返されたCFPropertyListの
+所有権を扱う。設定時は一個のparse済みproperty listを両試行で利用し、最終的に一度releaseする。
+成功したdocument取得がnullのときもlegacyへfallbackし、legacyの空state扱いは維持する。
+
+明示的な `.aupreset` ファイル読み込みを将来追加する場合は、project復元とは区別し、
+preset-scoped `ClassInfo` を選ぶ必要がある。現状のsandbox loadはproject state blobの復元。
+blob形式/schemaは変更せず、既存blobも読み込む。これはRaum停止の原因確定や解決宣言ではない。
+
+根拠: [Apple ClassInfoFromDocument](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_classinfofromdocument)。
+
+## Primary API references checked during the GUI audit
+
+- Apple documents [ClassInfoFromDocument](https://developer.apple.com/documentation/audiotoolbox/kaudiounitproperty_classinfofromdocument)
+  as the preferred document restore property, falling back to ClassInfo on unsupported/error.
+  [fullStateForDocument](https://developer.apple.com/documentation/audiotoolbox/auaudiounit/fullstatefordocument)
+  describes the corresponding document snapshot and its AUv2 bridge. This supports the
+  document-state preference; it does not establish the cause of a vendor state-save hang.
+- CPAL's [BufferSize contract](https://docs.rs/cpal/latest/cpal/enum.BufferSize.html)
+  treats Fixed as a request and permits host/device callback variation. This audit
+  measures frames at the callback and projects them through the existing adapter;
+  it does not infer actual size from the requested configuration.
+
+## AU render clock and retained MIDI ownership (2026-10-02)
+
+The AU render timestamp and project transport position have different lifetimes.
+The project position may stop or seek backwards; the AU render clock advances by
+the processed frame count on every callback, including stopped tail/audition
+processing. All output buses in one render cycle receive the same timestamp,
+then the render clock advances once. Vendor transport callbacks continue to
+receive the actual project position and playing state. This follows Apple's
+[AudioUnitRender contract](https://developer.apple.com/documentation/audiotoolbox/audiounitrender%28_%3A_%3A_%3A_%3A_%3A_%3A%29?language=objc).
+Resetting the render timestamp to a parked transport position caused a fresh
+22-instance production project to repeat an identical 512-frame buffer after
+Stop. With separate clocks, the same native project decayed to exact silence;
+the before/after audio and measurement conditions are in the GUI audit report.
+
+Timeline note/sustain ownership also follows a retained foreign processor,
+rather than a compiled graph generation. The compiler pool adopts a fixed-size
+atomic MIDI ledger together with the processor. Otherwise deleting a held note
+could remove its key from the new graph before its voice was released. Stop and
+discontinuity release explicit channel/key NoteOffs and sustain-off; queue
+rejection retains ownership and retries. External timeline dispatch remains
+gated while discontinuity releases are pending, then chases the current timeline
+once. Live audition is not added to the timeline-owned ledger.
+
+The VST3 native frame exported C ABI uses `(view, context, callback)` on both
+sides. The boundary contract test creates a frame through the exported function
+and verifies view identity and callback context, so a reversed pointer order
+cannot pass solely through a direct C++ constructor test.
+
+## AU callback ABI and explicit transport relocation (2026-10-02)
+
+HostCallbackInfo field order and transport v1/v2 signatures follow the installed Apple SDK, verified by an Objective-C++ offsetof/sizeof and actual SDK callback invocation probe. Version 1 has no recording output. Callback readers use bounded atomic snapshots; a writer overlap returns CannotDoInCurrentContext (-10863), without inventing tempo/position values or consuming a pending transport change.
+
+The sandbox transport block carries cycle start/end in quarter-note beats and an engine-owned timeline epoch. The engine increments the epoch for explicit seek, a stop edge (including Stop→Play between callbacks), and each loop wrap. A child skipping stale audio blocks does not increment it. AU transport changed compares this epoch and playback/record/cycle state rather than inferring relocation from a missing sample block. The AU render timestamp still advances independently of the parked project timeline.
+
+This internal shared-memory layout grows from64 to88 bytes; parent and all plugin helpers must be rebuilt and deployed together. The GUI launcher’s four-binary source fingerprint check enforces the matching build for development launches. Native acceptance must use that matching build rather than reusing a helper from an earlier app.
+
+### Transport snapshot contention and editor state capture
+
+The shared transport snapshot is optional when its bounded seqlock read overlaps a writer. AU/VST3 child workers skip publication for that block rather than sending invented tempo, beat, loop bounds, or timeline epoch to a vendor. This retains the existing parent underrun path. The normal snapshot remains allocation-free and bounded.
+
+Inline stopped graph capture follows the same editor boundary as the asynchronous capture worker: acquire a settled-editor token before vendor state retrieval, and verify that the token is current afterward. An unsettled or changed editor boundary preserves the old blob and reports incomplete capture. A Play-to-Stop transition between save dispatch and capture cannot bypass this check.

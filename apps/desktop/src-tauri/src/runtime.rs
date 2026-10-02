@@ -226,6 +226,7 @@ fn run_audio_host(
         }
     };
 
+    let mut last_backend_xruns = 0;
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(AudioHostMessage::Stop) => {
@@ -259,6 +260,7 @@ fn run_audio_host(
 
                 match open_res {
                     Ok((new_stream, new_return)) => {
+                        last_backend_xruns = 0;
                         stream = new_stream;
                         processor_return = new_return;
 
@@ -291,6 +293,7 @@ fn run_audio_host(
 
                         match rollback_res {
                             Ok((fallback_stream, fallback_return)) => {
+                                last_backend_xruns = 0;
                                 stream = fallback_stream;
                                 processor_return = fallback_return;
                                 current_device_id = prev_device_id.clone();
@@ -319,9 +322,25 @@ fn run_audio_host(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(frames) = stream.actual_callback_frames() {
+                    record_callback_buffer(&control.status, frames);
+                }
                 for event in stream.poll_events() {
                     if let BackendEvent::CallbackTiming(timing) = event {
                         let _ = control.service.record_callback_timing(timing);
+                        let new_xruns = timing.xrun_count.saturating_sub(last_backend_xruns);
+                        last_backend_xruns = timing.xrun_count;
+                        if new_xruns > 0 {
+                            record_event(
+                                &control.status,
+                                BackendEvent::StreamError {
+                                    kind: float_engine::AudioErrorKind::Xrun,
+                                    message: format!(
+                                        "audio callback deadline missed {new_xruns} times"
+                                    ),
+                                },
+                            );
+                        }
                     }
                     record_event(&control.status, event);
                 }
@@ -475,6 +494,17 @@ fn open_stream(
         .query_capabilities(resolved_device_id.as_deref())
         .map_err(|e| e.to_string())?;
     let device_sr = device_caps.default_sample_rate.unwrap_or(sample_rate);
+    let requested_buffer_size = buffer_size;
+    let buffer_size = backend
+        .output_block_size(&StreamRequest {
+            device_id: resolved_device_id.clone(),
+            sample_rate: device_sr,
+            channels: 2,
+            block_size: buffer_size,
+            sample_format: None,
+            max_callback_frames: MIN_CALLBACK_CAPACITY_FRAMES,
+        })
+        .map_err(|error| error.to_string())?;
 
     let processor = rt_slot
         .take()
@@ -544,6 +574,14 @@ fn open_stream(
         format!("Resampled {sample_rate} Hz → {device_sr} Hz output active")
     } else {
         format!("Native {sample_rate} Hz output active")
+    };
+
+    let detail = if buffer_size != requested_buffer_size {
+        format!(
+            "{detail}; buffer adjusted {requested_buffer_size} → {buffer_size} frames for device"
+        )
+    } else {
+        detail
     };
 
     set_sr_mode_and_actual(
@@ -693,6 +731,11 @@ fn set_sr_mode_and_actual(
 }
 
 fn record_event(status: &Arc<Mutex<BackendStatusView>>, event: BackendEvent) {
+    // Continuous timing belongs to runtime_metrics, not the user event history.
+    // Publishing it every 100 ms otherwise evicts actionable device/errors.
+    if matches!(event, BackendEvent::CallbackTiming(_)) {
+        return;
+    }
     if let Ok(mut s) = status.lock() {
         const EVENT_HISTORY_LIMIT: usize = 20;
         if s.events.len() >= EVENT_HISTORY_LIMIT {
@@ -703,9 +746,85 @@ fn record_event(status: &Arc<Mutex<BackendStatusView>>, event: BackendEvent) {
     }
 }
 
+fn record_callback_buffer(status: &Arc<Mutex<BackendStatusView>>, frames: u32) {
+    if frames == 0 {
+        return;
+    }
+    if let Ok(mut current) = status.lock()
+        && (current.actual_buffer_size != Some(frames)
+            || !current.detail.contains("; observed callback "))
+    {
+        current.actual_buffer_size = Some(frames);
+        let base = current
+            .detail
+            .split("; observed callback ")
+            .next()
+            .unwrap_or_default();
+        current.detail = format!("{base}; observed callback {frames} frames");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observed_callback_size_replaces_nominal_status_without_growing_detail() {
+        let status = Arc::new(Mutex::new(super::BackendStatusView {
+            actual_buffer_size: Some(960),
+            detail: "Native 48000 Hz output active".into(),
+            ..Default::default()
+        }));
+        super::record_callback_buffer(&status, 256);
+        super::record_callback_buffer(&status, 480);
+        super::record_callback_buffer(&status, 0);
+        let status = status.lock().unwrap();
+        assert_eq!(status.actual_buffer_size, Some(480));
+        assert_eq!(
+            status.detail,
+            "Native 48000 Hz output active; observed callback 480 frames"
+        );
+    }
+
+    #[test]
+    fn observed_callback_is_identified_even_when_it_matches_requested_size() {
+        let status = Arc::new(Mutex::new(super::BackendStatusView {
+            actual_buffer_size: Some(1024),
+            detail: "Native 96000 Hz output active".into(),
+            ..Default::default()
+        }));
+        super::record_callback_buffer(&status, 1024);
+        super::record_callback_buffer(&status, 1024);
+        let status = status.lock().unwrap();
+        assert_eq!(status.actual_buffer_size, Some(1024));
+        assert_eq!(
+            status.detail,
+            "Native 96000 Hz output active; observed callback 1024 frames"
+        );
+    }
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn healthy_timing_updates_do_not_evict_actionable_audio_events() {
+        let status = Arc::new(Mutex::new(super::BackendStatusView::default()));
+        super::record_event(
+            &status,
+            float_engine::BackendEvent::StreamError {
+                kind: float_engine::AudioErrorKind::DeviceUnavailable,
+                message: "output disconnected".into(),
+            },
+        );
+        for sequence in 1..=100 {
+            super::record_event(
+                &status,
+                float_engine::BackendEvent::CallbackTiming(float_engine::CallbackTimingSummary {
+                    total_measurement_count: sequence,
+                    ..Default::default()
+                }),
+            );
+        }
+        let events = &status.lock().unwrap().events;
+        assert_eq!(events.len(), 1);
+        assert!(events[0].contains("output disconnected"));
+    }
 
     #[test]
     fn backend_event_history_retains_new_errors_after_timing_history_fills() {

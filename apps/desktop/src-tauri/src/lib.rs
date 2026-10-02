@@ -33,14 +33,18 @@ pub mod secrets;
 /// Application settings management.
 pub mod settings;
 mod webview_tuning;
+/// Debounced single-worker persistence for the main-window geometry.
+mod window_geometry;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use float_engine::EngineServiceThread;
+#[cfg(target_os = "macos")]
+use float_engine::ProjectEditGate;
 use float_tools::{BridgeServer, HttpAuthRegistry};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::Manager;
 
 use crate::boot::{
@@ -74,33 +78,29 @@ pub(crate) fn config_dir_for_app<R: tauri::Runtime>(
         .map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct WindowGeometry {
-    width: f64,
-    height: f64,
-}
-
 fn window_state_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<PathBuf> {
     config_dir_for_app(app)
         .ok()
         .map(|dir| dir.join("window_geometry.json"))
 }
 
-fn load_window_geometry<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<WindowGeometry> {
+fn load_window_geometry<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<crate::window_geometry::WindowGeometry> {
     let path = window_state_path(app)?;
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    crate::window_geometry::load_from_path(&path)
 }
 
-fn save_window_geometry<R: tauri::Runtime>(app: &tauri::AppHandle<R>, geom: WindowGeometry) {
-    if let Some(path) = window_state_path(app)
-        && let Ok(json) = serde_json::to_vec_pretty(&geom)
-    {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, json);
-    }
+/// Resolves the geometry file and spawns the single debounced persister worker.
+///
+/// The returned handle is cheap to clone across the resize closure and must be
+/// flushed/shut down from `RunEvent::Exit` (see `GeometryPersister::shutdown`).
+/// Returns `None` only when the config directory cannot be resolved.
+fn spawn_geometry_persister<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Option<std::sync::Arc<crate::window_geometry::GeometryPersister>> {
+    let path = window_state_path(app)?;
+    Some(crate::window_geometry::GeometryPersister::new(path))
 }
 
 /// Lifecycle phase of the project startup hub.
@@ -603,6 +603,9 @@ pub(crate) enum DesktopEvent {
     Transport {
         transport: TransportView,
     },
+    SaveStatus {
+        status: crate::facade::SaveStatusView,
+    },
     PluginHealth {
         plugin_health: Vec<float_tools::PluginHealthView>,
     },
@@ -681,18 +684,32 @@ pub fn run() {
                 {
                     let _ = window.set_size(tauri::LogicalSize::new(geom.width, geom.height));
                 }
-                let handle_for_resize = app_handle.clone();
+                // Single bounded worker coalesces the resize burst; the handler
+                // itself performs no filesystem I/O (see `window_geometry`).
+                let geometry = spawn_geometry_persister(&app_handle);
+                if let Some(geometry) = geometry.as_ref() {
+                    app.manage(std::sync::Arc::clone(geometry));
+                }
                 let win = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::Resized(_) = event
                         && let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor())
+                        && let Some(geometry) = geometry.as_ref()
                     {
                         let logical = size.to_logical::<f64>(scale);
-                        let geom = WindowGeometry {
-                            width: logical.width,
-                            height: logical.height,
-                        };
-                        save_window_geometry(&handle_for_resize, geom);
+                        geometry.request_save(crate::window_geometry::WindowGeometry::new(
+                            logical.width,
+                            logical.height,
+                        ));
+                    }
+                    // Flush the latest coalesced size when the window goes away, so
+                    // durability never depends on the debounced worker winning a race
+                    // with process exit. `shutdown` is idempotent; the owner may still
+                    // call it (or `flush`) from `RunEvent::Exit` as backup.
+                    if matches!(event, tauri::WindowEvent::Destroyed)
+                        && let Some(geometry) = geometry.as_ref()
+                    {
+                        geometry.shutdown();
                     }
                 });
             }
@@ -739,6 +756,11 @@ pub fn run() {
                 }
             }
             if let tauri::RunEvent::Exit = event {
+                if let Some(geometry) =
+                    app_handle.try_state::<Arc<crate::window_geometry::GeometryPersister>>()
+                {
+                    geometry.shutdown();
+                }
                 if let Some(editors) =
                     app_handle.try_state::<crate::native_plugin_editors::NativeEditors>()
                 {
@@ -770,6 +792,53 @@ struct TauriHandoffEnv<'a, R: tauri::Runtime> {
     app_handle: &'a tauri::AppHandle<R>,
 }
 
+/// Keeps native-editor admission and the serialized project mutation gate closed through handoff.
+#[cfg(target_os = "macos")]
+struct HandoffEditLease {
+    gate: Option<ProjectEditGate>,
+    editors: native_plugin_editors::NativeEditors,
+    facade: DesktopFacade,
+    release_on_drop: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl HandoffEditLease {
+    fn seal(&self) -> Result<(), String> {
+        self.gate
+            .as_ref()
+            .ok_or_else(|| "project handoff gate is no longer active".to_owned())?
+            .seal_for_handoff()
+            .map_err(|error| error.to_string())
+    }
+
+    fn keep_frozen_for_exit(mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.keep_frozen();
+        }
+        self.release_on_drop = false;
+        // The process is exiting, so editor admission remains closed as well.
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HandoffEditLease {
+    fn drop(&mut self) {
+        if !self.release_on_drop {
+            return;
+        }
+        if let Some(gate) = self.gate.take() {
+            // Explicit release waits for Service ordering before native editors may reopen.
+            if gate.release().is_err() {
+                return;
+            }
+        }
+        if !self.facade.resume_imports_after_handoff() {
+            return;
+        }
+        self.editors.end_handoff();
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
     type Error = String;
@@ -783,7 +852,7 @@ impl<R: tauri::Runtime> HandoffEnv for TauriHandoffEnv<'_, R> {
         }
         // Stop and join every import worker before releasing the lock, so no background thread
         // is still writing into a project the successor process is about to take over.
-        self.runtime.shutdown_imports();
+        self.runtime.facade.pause_imports_for_handoff();
         self.runtime.close_session()
     }
 
@@ -846,22 +915,39 @@ fn exit_after_fatal_handoff_failure<R: tauri::Runtime>(app: tauri::AppHandle<R>,
 
 /// Runs the release-spawn-exit sequence and reports the outcome, off the main thread.
 #[cfg(target_os = "macos")]
-fn run_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
+fn run_warm_open_handoff<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    path: PathBuf,
+    lease: HandoffEditLease,
+) {
     // Runtime state is re-acquired here rather than captured: the dialog the user just
     // answered may have been open for minutes.
     let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() else {
         return;
     };
+    if let Err(error) = lease.seal() {
+        show_error_dialog(
+            &app,
+            "Could not open project",
+            format!(
+                "Could not seal the current project before handoff: {error}\n\nThe current project remains open."
+            ),
+        );
+        return;
+    }
     let env = TauriHandoffEnv {
         runtime: &runtime,
         app_handle: &app,
     };
     match execute_handoff(&env, &path) {
-        Ok(()) => {}
+        Ok(()) => lease.keep_frozen_for_exit(),
         Err(failure @ HandoffFailure::Recoverable(_)) => {
             show_error_dialog(&app, "Could not open project", failure.message().to_owned());
         }
         Err(failure @ HandoffFailure::Fatal(_)) => {
+            // The old process no longer owns the session lock; keep edit admission closed until
+            // the fatal dialog exits the process rather than allowing unguarded writes.
+            lease.keep_frozen_for_exit();
             exit_after_fatal_handoff_failure(app.clone(), failure.message().to_owned());
         }
     }
@@ -872,13 +958,98 @@ fn run_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Path
 /// Returns immediately; all work happens on worker threads or dialog callbacks.
 #[cfg(target_os = "macos")]
 fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
-    let has_unsaved = app
-        .try_state::<Arc<DesktopRuntime>>()
-        .and_then(|runtime| runtime.facade.has_unsaved_changes().ok())
-        .unwrap_or(false);
+    let worker_app = app.clone();
+    if std::thread::Builder::new()
+        .name("float-settle-before-handoff".to_owned())
+        .spawn(move || {
+            let Some(editors) = worker_app.try_state::<native_plugin_editors::NativeEditors>()
+            else {
+                show_error_dialog(
+                    &worker_app,
+                    "Could not open project",
+                    "The native editor registry is unavailable. The current project remains open."
+                        .to_owned(),
+                );
+                return;
+            };
+            // Stop editor-window admission, then let each supervisor close and commit its final
+            // gesture. UI/automation commits that race this close are still serialized before the
+            // Service freeze below and therefore appear in the final dirty check.
+            if let Err(error) = editors.begin_handoff() {
+                show_error_dialog(
+                    &worker_app,
+                    "Could not open project",
+                    format!("{error}\n\nThe current project remains open."),
+                );
+                return;
+            }
+            let Some(runtime) = worker_app.try_state::<Arc<DesktopRuntime>>() else {
+                editors.end_handoff();
+                return;
+            };
+            // Close import admission and drain both asynchronous jobs and synchronous writers
+            // before the serialized freeze and dirty check. No old writer can outlive the lease.
+            runtime.facade.pause_imports_for_handoff();
+            // The Service handles earlier queued writes before acknowledging this fence and
+            // rejects every later mutation, closing the flush→dirty-check race.
+            let gate = match runtime._service.freeze_project_edits() {
+                Ok(gate) => gate,
+                Err(error) => {
+                    if runtime.facade.resume_imports_after_handoff() {
+                        editors.end_handoff();
+                    }
+                    show_error_dialog(
+                        &worker_app,
+                        "Could not open project",
+                        format!("{error}\n\nThe current project remains open."),
+                    );
+                    return;
+                }
+            };
+            let lease = HandoffEditLease {
+                gate: Some(gate),
+                editors: editors.inner().clone(),
+                facade: runtime.facade.clone(),
+                release_on_drop: true,
+            };
+            continue_warm_open_handoff(worker_app, path, lease);
+        })
+        .is_err()
+    {
+        show_error_dialog(
+            &app,
+            "Could not open project",
+            "Could not start the project handoff worker. The current project remains open."
+                .to_owned(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn continue_warm_open_handoff<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    path: PathBuf,
+    lease: HandoffEditLease,
+) {
+    let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() else {
+        return;
+    };
+    let has_unsaved = match runtime.facade.has_unsaved_changes() {
+        Ok(has_unsaved) => has_unsaved,
+        Err(error) => {
+            show_error_dialog(
+                &app,
+                "Could not open project",
+                format!(
+                    "Could not verify whether the current project is saved: {error}\n\nThe current project remains open."
+                ),
+            );
+            return;
+        }
+    };
 
     if !has_unsaved {
-        spawn_handoff_thread(app, path);
+        spawn_handoff_thread(app, path, lease);
         return;
     }
 
@@ -896,36 +1067,64 @@ fn begin_warm_open_handoff<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: Pa
         ));
     builder.show_with_result(move |choice| match decide_handoff(true, &choice) {
         HandoffDecision::SaveAndSpawn => {
-            let saved = app
-                .try_state::<Arc<DesktopRuntime>>()
-                .map(|runtime| runtime.facade.save_project());
-            match saved {
-                Some(Ok(_)) => spawn_handoff_thread(app, path),
-                // Saving failed: keep the current project and the session guard. This is
-                // recoverable by definition, since no handoff step has run yet.
-                Some(Err(e)) => show_error_dialog(
+            let worker_app = app.clone();
+            if std::thread::Builder::new()
+                .name("float-save-before-handoff".to_owned())
+                .spawn(move || {
+                    let saved = worker_app
+                        .try_state::<Arc<DesktopRuntime>>()
+                        .map(|runtime| {
+                            runtime
+                                .facade
+                                .save_complete_project()
+                                .map_err(|error| error.to_string())
+                        });
+                    match saved {
+                        Some(Ok(_)) => spawn_handoff_thread(worker_app, path, lease),
+                        Some(Err(e)) => show_error_dialog(
+                            &worker_app,
+                            "Could not save project",
+                            format!(
+                                "Failed to save project: {e}\n\nThe current project remains open."
+                            ),
+                        ),
+                        None => {}
+                    }
+                })
+                .is_err()
+            {
+                show_error_dialog(
                     &app,
                     "Could not save project",
-                    format!("Failed to save project: {e}\n\nThe current project is unchanged."),
-                ),
-                None => {}
+                    "Could not start the save worker. The current project remains open.".to_owned(),
+                );
             }
         }
-        HandoffDecision::SpawnWithoutSaving => spawn_handoff_thread(app, path),
-        HandoffDecision::Cancel => {}
+        HandoffDecision::SpawnWithoutSaving => spawn_handoff_thread(app, path, lease),
+        HandoffDecision::Cancel => drop(lease),
     });
 }
 
 /// Runs [`run_warm_open_handoff`] on a named worker thread.
 #[cfg(target_os = "macos")]
-fn spawn_handoff_thread<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: PathBuf) {
+fn spawn_handoff_thread<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    path: PathBuf,
+    lease: HandoffEditLease,
+) {
+    let recovery_app = app.clone();
     if std::thread::Builder::new()
         .name("float-warm-open-handoff".to_owned())
-        .spawn(move || run_warm_open_handoff(app, path))
+        .spawn(move || run_warm_open_handoff(app, path, lease))
         .is_err()
     {
-        // Nothing has been released yet, so the current session is still valid.
-        eprintln!("float-desktop: failed to spawn warm-open handoff thread");
+        // The dropped lease restores edit admission; nothing has been released yet.
+        show_error_dialog(
+            &recovery_app,
+            "Could not open project",
+            "Could not start the project handoff worker. The current project remains open."
+                .to_owned(),
+        );
     }
 }
 
@@ -1335,28 +1534,27 @@ fn initialize_selected_runtime(
 
 fn record_recent_project(config_dir: &std::path::Path, project_dir: &std::path::Path) {
     let path = config_dir.join("settings.json");
-    let Ok(mut settings) = crate::settings::load_settings(&path) else {
-        return;
-    };
     let name = project_dir
         .file_stem()
         .or_else(|| project_dir.file_name())
         .and_then(|value| value.to_str())
         .unwrap_or("Untitled")
         .to_owned();
-    settings
-        .recent_projects
-        .retain(|entry| entry.path != project_dir);
-    settings.recent_projects.insert(
-        0,
-        crate::settings::RecentProject {
-            path: project_dir.to_path_buf(),
-            name,
-            last_opened_unix: now_unix_seconds(),
-        },
-    );
-    settings.recent_projects.truncate(12);
-    let _ = crate::settings::save_settings(&path, &settings);
+    let _ = crate::settings::update_settings(&path, |settings| {
+        settings
+            .recent_projects
+            .retain(|entry| entry.path != project_dir);
+        settings.recent_projects.insert(
+            0,
+            crate::settings::RecentProject {
+                path: project_dir.to_path_buf(),
+                name,
+                last_opened_unix: now_unix_seconds(),
+            },
+        );
+        settings.recent_projects.truncate(12);
+        Ok(())
+    });
 }
 
 /// Headless-visible wrapper for the UI event pump.
@@ -1376,7 +1574,21 @@ pub(crate) fn spawn_autosave_timer_public(
     spawn_autosave_timer(facade, shutdown)
 }
 
-/// v3 §8: rotating autosave every 2 minutes when the revision advanced.
+/// Whether the next autosave interval should write a generation.
+///
+/// Stopped projects containing external plug-ins also capture opaque vendor state
+/// periodically, even when no CommandBus revision changed. During playback that
+/// capture is deferred, so an unchanged revision does not trigger redundant writes.
+fn should_autosave(
+    revision: u64,
+    last_revision: Option<u64>,
+    has_external_plugins: bool,
+    is_playing: bool,
+) -> bool {
+    last_revision != Some(revision) || (has_external_plugins && !is_playing)
+}
+
+/// v3 §8: rotating autosave every 2 minutes, including stopped vendor-state capture.
 fn spawn_autosave_timer(
     facade: DesktopFacade,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -1391,15 +1603,18 @@ fn spawn_autosave_timer(
                 if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let Ok(revision) = facade.revision() else {
-                    break;
+                let Ok((revision, has_external_plugins, is_playing)) = facade.autosave_status()
+                else {
+                    // A transient Service error must not permanently disable recovery.
+                    continue;
                 };
-                if last_revision == Some(revision) {
+                if !should_autosave(revision, last_revision, has_external_plugins, is_playing) {
                     continue;
                 }
                 sequence = sequence.wrapping_add(1);
                 if facade.autosave(sequence).is_ok() {
-                    last_revision = Some(revision);
+                    // Capturing vendor state can commit a newer revision itself.
+                    last_revision = facade.revision().ok();
                 }
             }
         })
@@ -1464,6 +1679,7 @@ fn spawn_event_pump<S: EventSink>(
             let backend_status = facade.backend_status();
             let mut backend = None;
             let mut transport = None;
+            let mut save_status = None;
             let mut plugin_health = Vec::new();
             let mut projection_stale = false;
             let mut health_poll_tick = 0u8;
@@ -1502,6 +1718,17 @@ fn spawn_event_pump<S: EventSink>(
                     );
                 }
                 let current_transport = facade.query_ui_transport(&projection);
+                if let Ok(current) = facade.query_ui_save_status(&projection)
+                    && save_status.as_ref() != Some(&current)
+                {
+                    app.emit_event(
+                        commands::event_name(),
+                        DesktopEvent::SaveStatus {
+                            status: current.clone(),
+                        },
+                    );
+                    save_status = Some(current);
+                }
                 if transport.as_ref() != Some(&current_transport) {
                     app.emit_event(
                         commands::event_name(),
@@ -1550,6 +1777,156 @@ fn spawn_event_pump<S: EventSink>(
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancelled_handoff_cannot_reopen_imports_during_runtime_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("cancel-during-shutdown.floatproj");
+        let booted = boot_runtime(
+            &BootOptions {
+                project_dir: project,
+                force_new: true,
+                app_version: "test".into(),
+                config_dir: directory.path().join("config"),
+                audio: AudioMode::Null,
+            },
+            &crate::boot::NonInteractivePrompter::default(),
+        )
+        .unwrap();
+        let runtime = Arc::new(booted.runtime);
+        let editors = native_plugin_editors::NativeEditors::default();
+        editors.begin_handoff().unwrap();
+        runtime.facade.pause_imports_for_handoff();
+        let lease = HandoffEditLease {
+            gate: Some(runtime.service().freeze_project_edits().unwrap()),
+            editors,
+            facade: runtime.facade().clone(),
+            release_on_drop: true,
+        };
+        let (release_worker, hold_worker) = std::sync::mpsc::channel();
+        runtime.register_background_thread(std::thread::spawn(move || {
+            hold_worker.recv().unwrap();
+        }));
+        let shutdown_runtime = runtime.clone();
+        let shutdown = std::thread::spawn(move || shutdown_runtime.shutdown());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !runtime
+            .shutdown_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "runtime never reached its background join"
+            );
+            std::thread::yield_now();
+        }
+        // The Service remains alive while teardown joins its background worker. Cancelling
+        // can still receive a thaw ACK, but that must not reopen the writer registry.
+        drop(lease);
+        let wav = directory.path().join("source.wav");
+        float_media::write_f32_wave(&wav, &[0.0; 128], 2, 48_000).unwrap();
+        let import = runtime.facade().import_media_path(&wav);
+        release_worker.send(()).unwrap();
+        shutdown.join().unwrap().unwrap();
+        assert!(
+            matches!(import, Err(DesktopError::ImportsShuttingDown)),
+            "a Cancel callback admitted a new disk writer after terminal shutdown already drained imports"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn handoff_cancel_and_recoverable_spawn_failure_restore_import_admission() {
+        struct FailedSpawn<'a>(&'a DesktopRuntime);
+        impl HandoffEnv for FailedSpawn<'_> {
+            type Error = String;
+            fn close_session(&self) -> Result<(), String> {
+                self.0.facade.pause_imports_for_handoff();
+                self.0.close_session()
+            }
+            fn reacquire_session(&self) -> Result<(), String> {
+                self.0.reacquire_session()
+            }
+            fn current_exe(&self) -> Result<PathBuf, String> {
+                Ok(PathBuf::from("float-test"))
+            }
+            fn spawn_child(&self, _: &std::path::Path, _: &std::path::Path) -> Result<(), String> {
+                Err("injected spawn failure".into())
+            }
+            fn exit(&self, _: i32) {
+                panic!("a failed spawn must keep the current process alive");
+            }
+        }
+        for fail_spawn in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let project = directory.path().join("handoff.floatproj");
+            let booted = boot_runtime(
+                &BootOptions {
+                    project_dir: project.clone(),
+                    force_new: true,
+                    app_version: "test".into(),
+                    config_dir: directory.path().join("config"),
+                    audio: AudioMode::Null,
+                },
+                &crate::boot::NonInteractivePrompter::default(),
+            )
+            .unwrap();
+            let runtime = booted.runtime;
+            let editors = native_plugin_editors::NativeEditors::default();
+            editors.begin_handoff().unwrap();
+            runtime.facade.pause_imports_for_handoff();
+            let gate = runtime.service().freeze_project_edits().unwrap();
+            let lease = HandoffEditLease {
+                gate: Some(gate),
+                editors: editors.clone(),
+                facade: runtime.facade().clone(),
+                release_on_drop: true,
+            };
+            if fail_spawn {
+                lease.seal().unwrap();
+                assert!(matches!(
+                    execute_handoff(&FailedSpawn(&runtime), &project),
+                    Err(HandoffFailure::Recoverable(_))
+                ));
+            }
+            let wav = directory.path().join("source.wav");
+            float_media::write_f32_wave(&wav, &[0.0; 128], 2, 48_000).unwrap();
+            assert!(matches!(
+                runtime.facade().import_media_path(&wav),
+                Err(DesktopError::ImportsShuttingDown)
+            ));
+            drop(lease);
+            // Thaw has a Service acknowledgement before admission reopens: the first import
+            // can commit successfully, and a recovered session still owns its project lock.
+            assert!(float_persist::SessionGuard::acquire(&project, 0).is_err());
+            runtime.facade().import_media_path(&wav).unwrap();
+            editors.begin_handoff().unwrap();
+            editors.end_handoff();
+            runtime.shutdown().unwrap();
+        }
+    }
+
+    #[test]
+    fn autosave_retries_stopped_external_state_without_revision_change() {
+        assert!(should_autosave(7, Some(7), true, false));
+    }
+
+    #[test]
+    fn autosave_skips_unchanged_external_state_during_playback() {
+        assert!(!should_autosave(7, Some(7), true, true));
+    }
+
+    #[test]
+    fn autosave_keeps_revision_changes_and_initial_save_behavior() {
+        assert!(should_autosave(8, Some(7), false, true));
+        assert!(should_autosave(7, None, false, false));
+    }
+
+    #[test]
+    fn autosave_skips_unchanged_builtin_only_project() {
+        assert!(!should_autosave(7, Some(7), false, false));
+    }
 
     #[test]
     fn startup_document_accepts_one_selection_and_enters_loading() {

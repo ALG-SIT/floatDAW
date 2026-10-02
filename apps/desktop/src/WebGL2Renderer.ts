@@ -49,9 +49,55 @@ const COLOR_PLAYHEAD: RGBA = [0.28, 0.3, 0.32, 1];
 const COLOR_RULER_BG: RGBA = [0.977, 0.97, 0.955, 1];
 const COLOR_MIDI_NOTE: RGBA = [0.26, 0.29, 0.25, 0.8];
 
-const RULER_HEIGHT_PX = 24;
+const RULER_HEIGHT_PX = 48;
+const TIME_SCALE_HEIGHT_PX = 24;
 
 export type RGBA = [number, number, number, number];
+
+/** Draws the ruler ticks and labels used by both the scrolling canvas and its pinned header. */
+export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, clear = false): void {
+  const rulerHeight = RULER_HEIGHT_PX * vp.dpr;
+  const timeScaleHeight = TIME_SCALE_HEIGHT_PX * vp.dpr;
+  if (clear) {
+    ctx.clearRect(0, 0, vp.widthPx, rulerHeight);
+    ctx.fillStyle = "#f9f7f4";
+    ctx.fillRect(0, 0, vp.widthPx, rulerHeight);
+  }
+
+  ctx.fillStyle = "#66625c";
+  ctx.font = `${10 * vp.dpr}px monospace`;
+  ctx.textBaseline = "top";
+  const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
+  const visibleEndBeat = sampleToBeatTick(vp.endSample, vp) / TICKS_PER_QUARTER;
+  const representativeBeat = Math.floor(visibleStartBeat);
+  const beatSamples = Math.max(1,
+    beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
+      - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
+  const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
+  const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
+  const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
+  for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
+    const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
+    const x = sampleToX(s, vp);
+    ctx.fillRect(x, timeScaleHeight - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
+    const position = meterPosition(beatIndex * TICKS_PER_QUARTER, vp.meterSegments);
+    const label = beatStride === 1 && !position.isBar
+      ? `${position.bar}.${position.beat}`
+      : `${position.bar}`;
+    ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
+  }
+
+  for (const change of vp.tempoChanges ?? []) {
+    if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
+    const x = sampleToX(change.start_sample, vp);
+    ctx.fillStyle = "#86513b";
+    ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
+    ctx.font = `${8 * vp.dpr}px monospace`;
+    ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 14 * vp.dpr);
+    ctx.font = `${10 * vp.dpr}px monospace`;
+    ctx.fillStyle = "#66625c";
+  }
+}
 
 export class WebGL2Renderer implements TimelineRenderer {
   private gl: WebGL2RenderingContext;
@@ -155,10 +201,9 @@ export class WebGL2Renderer implements TimelineRenderer {
         this.pushQuad(0, layout.top * vp.dpr, vp.widthPx, vp.laneHeightPx, col, vp);
         // Automation lanes background
         for (const lane of layout.lanes) {
-          const laneCol: RGBA = [0.05, 0.05, 0.07, 1];
-          this.pushQuad(0, lane.top * vp.dpr, vp.widthPx, lane.height * vp.dpr, laneCol, vp);
+          this.pushQuad(0, lane.top * vp.dpr, vp.widthPx, lane.height * vp.dpr, COLOR_LANE_SEP, vp);
           // Separator line
-          this.pushQuad(0, (lane.top + lane.height - 1) * vp.dpr, vp.widthPx, 1 * vp.dpr, [0.15, 0.15, 0.18, 1], vp);
+          this.pushQuad(0, (lane.top + lane.height - 1) * vp.dpr, vp.widthPx, 1 * vp.dpr, COLOR_LOOP_BOUNDARY, vp);
         }
       }
     } else {
@@ -341,42 +386,8 @@ export class WebGL2Renderer implements TimelineRenderer {
       }
     }
 
-    // Ruler tick marks and labels
-    ctx.fillStyle = "#66625c";
-    ctx.font = `${10 * vp.dpr}px monospace`;
-    ctx.textBaseline = "top";
-    const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
-    const visibleEndBeat = sampleToBeatTick(vp.endSample, vp) / TICKS_PER_QUARTER;
-    const representativeBeat = Math.floor(visibleStartBeat);
-    const beatSamples = Math.max(1,
-      beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
-        - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
-    const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
-    const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
-    const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
-    for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
-      const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
-      const x = sampleToX(s, vp);
-      ctx.fillRect(x, contentY - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
-      const position = meterPosition(beatIndex * TICKS_PER_QUARTER, vp.meterSegments);
-      const label = beatStride === 1 && !position.isBar
-        ? `${position.bar}.${position.beat}`
-        : `${position.bar}`;
-      ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
-    }
-
-    // Tempo changes are anchored to the same canonical map as the beat grid.
-    for (const change of vp.tempoChanges ?? []) {
-      if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
-      const x = sampleToX(change.start_sample, vp);
-      ctx.fillStyle = "#86513b";
-      ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), contentY);
-      // Second ruler row so the tempo label never collides with the bar number above it.
-      ctx.font = `${8 * vp.dpr}px monospace`;
-      ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 14 * vp.dpr);
-      ctx.font = `${10 * vp.dpr}px monospace`;
-      ctx.fillStyle = "#66625c";
-    }
+    // Ruler tick marks and labels; also reused by the pinned ruler canvas.
+    drawTimelineRuler(ctx, vp);
 
   }
 

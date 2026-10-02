@@ -437,7 +437,17 @@ export function PianoRoll({
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
-      if (busy || !midiContent) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']")) return;
+      const isTimelineEditShortcut = e.key === "Delete" || e.key === "Backspace"
+        || ((e.metaKey || e.ctrlKey) && ["d", "e"].includes(e.key.toLowerCase()));
+      if (busy || !midiContent) {
+        if (isTimelineEditShortcut) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
 
       const step = getSnapTicks(snapMode);
 
@@ -501,6 +511,10 @@ export function PianoRoll({
             setSelectedNotes(duplicated);
           }
         }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "e") {
+        // Cmd/Ctrl+E belongs to the timeline, so keep it from escaping this editor.
+        e.preventDefault();
+        e.stopPropagation();
       } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
         e.preventDefault();
         e.stopPropagation();
@@ -868,6 +882,7 @@ export function PianoRoll({
   // Velocity Lane Mouse Event Handlers
   const handleVelocityMouseDown = (e: MouseEvent<HTMLDivElement>) => {
     if (busy || !midiContent || e.button !== 0) return;
+    scrollContainerRef.current?.focus();
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
     const hit = notes.find((note) => Math.abs(tickToX(note.start, zoomX) - x) <= 7);
@@ -919,7 +934,8 @@ export function PianoRoll({
 
   // CC/PB Lane Mouse Event Handlers
   const handleCcMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent) return;
+    if (busy || !midiContent || e.button !== 0) return;
+    scrollContainerRef.current?.focus();
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left + e.currentTarget.scrollLeft;
     const y = e.clientY - rect.top;
@@ -1191,7 +1207,7 @@ export function PianoRoll({
   const activeNotes = draggedNotes ?? notes;
 
   return (
-    <section className="piano-roll-container">
+    <section className="piano-roll-container" onKeyDown={handleKeyDown}>
       {/* 1. Header Toolbar */}
       <div className="piano-roll-toolbar">
         <div className="toolbar-left">
@@ -1351,7 +1367,6 @@ export function PianoRoll({
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onWheel={(event) => event.stopPropagation()}
-        onKeyDown={handleKeyDown}
         tabIndex={0}
         aria-label={t("piano.ariaLabel")}
         style={{ outline: "none" }}

@@ -13,6 +13,8 @@ use crate::{CurrentManifest, SaveError, deserialize_project_json, list_autosaves
 
 /// Project-relative ledger path.
 pub const GC_LEDGER: &str = "gc/ledger.jsonl";
+/// Project-relative ledger for plugin-state blobs captured only by recovery autosaves.
+pub const RECOVERY_GC_CANDIDATES: &str = "gc/recovery-plugin-candidates.jsonl";
 
 /// Default grace period before a retired ref may be deleted (seconds).
 pub const DEFAULT_GC_GRACE_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -28,6 +30,17 @@ pub struct GcEntry {
     pub retired_at: i64,
 }
 
+/// A content-addressed plugin blob that may only be referenced by a recovery save.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryGcCandidate {
+    /// Canonical project-relative plugin-state blob reference.
+    pub reference: String,
+    /// Revision at which this candidate was captured.
+    pub revision: u64,
+    /// Caller-supplied capture timestamp (seconds).
+    pub recorded_at: i64,
+}
+
 /// Result of one GC sweep.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -39,6 +52,47 @@ pub struct GcReport {
     pub kept_live: Vec<String>,
     /// Entries kept until a later committed manifest proves a post-retirement save.
     pub kept_pending_save: Vec<String>,
+}
+
+/// Durably records recovery-only plugin blobs before the caller writes their contents.
+///
+/// Candidates stay protected while referenced by the current manifest, any autosave,
+/// or the project backup. An unreferenced candidate is collectible only after the
+/// grace period and a committed manifest revision newer than `revision`.
+pub fn record_recovery_plugin_state_candidates(
+    project_dir: impl AsRef<Path>,
+    revision: u64,
+    hashes: &[String],
+    recorded_at: i64,
+) -> Result<(), SaveError> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let project_dir = project_dir.as_ref();
+    let mut entries = read_recovery_candidates_strict(project_dir)?;
+    for hash in hashes {
+        if !is_plugin_state_hash(hash) {
+            return Err(invalid_gc_reference(
+                project_dir,
+                &plugin_blob_reference(hash),
+            ));
+        }
+        let reference = plugin_blob_reference(hash);
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.reference == reference)
+        {
+            entry.revision = entry.revision.max(revision);
+            entry.recorded_at = entry.recorded_at.max(recorded_at);
+        } else {
+            entries.push(RecoveryGcCandidate {
+                reference,
+                revision,
+                recorded_at,
+            });
+        }
+    }
+    rewrite_recovery_candidates(project_dir, &entries)
 }
 
 pub(crate) fn record_retired_refs(
@@ -127,8 +181,19 @@ pub fn run_gc(
 ) -> Result<GcReport, SaveError> {
     let project_dir = project_dir.as_ref();
     ensure_no_live_session(project_dir)?;
+    sweep(project_dir, grace_seconds, now)
+}
+
+// The SessionGuard owner calls this only during boot, before opening any engine
+// or Undo history. The exclusive lease remains held throughout the sweep.
+pub(crate) fn sweep(
+    project_dir: &Path,
+    grace_seconds: i64,
+    now: i64,
+) -> Result<GcReport, SaveError> {
     let entries = read_gc_ledger_strict(project_dir)?;
-    if entries.is_empty() {
+    let candidates = read_recovery_candidates_strict(project_dir)?;
+    if entries.is_empty() && candidates.is_empty() {
         return Ok(GcReport::default());
     }
 
@@ -172,7 +237,45 @@ pub fn run_gc(
         }
     }
 
+    let mut candidate_survivors = Vec::new();
+    for candidate in candidates {
+        if current_live.contains(candidate.reference.as_str()) {
+            report.kept_live.push(candidate.reference.clone());
+            continue;
+        }
+        if recovery_live.contains(candidate.reference.as_str()) {
+            report.kept_live.push(candidate.reference.clone());
+            candidate_survivors.push(candidate);
+            continue;
+        }
+        if now.saturating_sub(candidate.recorded_at) < grace_seconds {
+            report.kept_in_grace.push(candidate.reference.clone());
+            candidate_survivors.push(candidate);
+            continue;
+        }
+        if committed_revision <= candidate.revision {
+            report.kept_pending_save.push(candidate.reference.clone());
+            candidate_survivors.push(candidate);
+            continue;
+        }
+        let target = validated_gc_target(project_dir, &candidate.reference)?;
+        match fs::remove_file(&target) {
+            Ok(()) => report.deleted.push(candidate.reference),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.deleted.push(candidate.reference);
+            }
+            Err(source) => {
+                return Err(SaveError::Io {
+                    operation: "delete recovery plugin state candidate",
+                    path: target,
+                    source,
+                });
+            }
+        }
+    }
+
     rewrite_ledger(project_dir, &survivors)?;
+    rewrite_recovery_candidates(project_dir, &candidate_survivors)?;
     Ok(report)
 }
 
@@ -296,6 +399,80 @@ fn read_gc_ledger_strict(project_dir: &Path) -> Result<Vec<GcEntry>, SaveError> 
         .collect()
 }
 
+fn read_recovery_candidates_strict(
+    project_dir: &Path,
+) -> Result<Vec<RecoveryGcCandidate>, SaveError> {
+    let path = recovery_candidates_path(project_dir);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(SaveError::Io {
+                operation: "read recovery plugin state candidates",
+                path,
+                source,
+            });
+        }
+    };
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let entry: RecoveryGcCandidate =
+                serde_json::from_str(line).map_err(|source| SaveError::Io {
+                    operation: "parse recovery plugin state candidates",
+                    path: path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("line {}: {source}", index + 1),
+                    ),
+                })?;
+            if !entry
+                .reference
+                .starts_with(&format!("{}/", crate::PLUGIN_STATE_DIR))
+                || !is_plugin_state_hash(
+                    entry
+                        .reference
+                        .strip_prefix(&format!("{}/", crate::PLUGIN_STATE_DIR))
+                        .unwrap_or_default(),
+                )
+            {
+                return Err(invalid_gc_reference(project_dir, &entry.reference));
+            }
+            Ok(entry)
+        })
+        .collect()
+}
+
+fn is_plugin_state_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn rewrite_recovery_candidates(
+    project_dir: &Path,
+    candidates: &[RecoveryGcCandidate],
+) -> Result<(), SaveError> {
+    let path = recovery_candidates_path(project_dir);
+    if candidates.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) | Err(_) => return Ok(()),
+        }
+    }
+    let mut text = String::new();
+    for candidate in candidates {
+        text.push_str(&serde_json::to_string(candidate).map_err(crate::SchemaError::from)?);
+        text.push('\n');
+    }
+    if let Some(parent) = path.parent() {
+        crate::create_dir(parent)?;
+    }
+    let temporary = path.with_extension("jsonl.tmp");
+    crate::write_and_sync(&temporary, text.as_bytes())?;
+    crate::replace_and_sync(&temporary, &path)
+}
+
 fn validated_gc_target(project_dir: &Path, reference: &str) -> Result<PathBuf, SaveError> {
     let relative = Path::new(reference);
     let mut components = relative.components();
@@ -358,4 +535,8 @@ fn rewrite_ledger(project_dir: &Path, survivors: &[GcEntry]) -> Result<(), SaveE
 
 fn ledger_path(project_dir: &Path) -> PathBuf {
     project_dir.join(GC_LEDGER)
+}
+
+fn recovery_candidates_path(project_dir: &Path) -> PathBuf {
+    project_dir.join(RECOVERY_GC_CANDIDATES)
 }

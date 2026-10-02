@@ -74,6 +74,7 @@ function pushLine(kind: string, message: string) {
   state.recentConsole.push(line);
   if (state.recentConsole.length > MAX_CONSOLE) state.recentConsole.shift();
   pendingLines.push(line);
+  if (pendingLines.length > MAX_CONSOLE) pendingLines.shift();
 }
 
 function formatArgs(args: unknown[]): string {

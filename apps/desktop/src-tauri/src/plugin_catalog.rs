@@ -5,11 +5,24 @@ use float_plugin::{
     PluginDescriptor, Vst3Backend,
 };
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum catalog cache accepted from disk; larger files are ignored.
+const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reports whether a scan start timestamp has exceeded its reporting deadline.
+/// An expired worker is still alive and uncancellable (AU/CLAP discovery has no
+/// timeout), so expiry never frees the slot — it only selects the rejection
+/// message. Retries are rejected while the worker lives to keep worker count
+/// bounded at one.
+fn scan_slot_expired(started: Option<std::time::Instant>) -> bool {
+    started.is_some_and(|started| started.elapsed() >= SCAN_TIMEOUT)
+}
 
 /// A catalog entry exposed to the projectless shell.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,21 +116,35 @@ impl Default for CatalogState {
 }
 
 impl PluginCatalogManager {
+    /// Locks catalog state, recovering from poisoning instead of failing closed.
+    ///
+    /// Catalog contents are re-derivable via rescan/restore, so a poisoned lock
+    /// must not brick the catalog (or panic a timer-polled IPC command)
+    /// permanently.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CatalogState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Restores the app-owned catalog once; current preferences always win over cache.
     pub fn restore_cache(
         &self,
         config_dir: &std::path::Path,
         disabled: &[String],
     ) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "plugin catalog unavailable")?;
+        let mut state = self.lock_state();
         if state.cache_path.is_none() {
             let path = config_dir.join("plugin-catalog.json");
-            if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 8 * 1024 * 1024)
-                && let Ok(bytes) = std::fs::read(&path)
-                && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bytes)
+            // Cap the read itself: metadata alone cannot bound allocation.
+            let mut bounded = Vec::new();
+            if let Ok(file) = std::fs::File::open(&path)
+                && file
+                    .take(MAX_CACHE_BYTES + 1)
+                    .read_to_end(&mut bounded)
+                    .is_ok()
+                && bounded.len() as u64 <= MAX_CACHE_BYTES
+                && let Ok(plugins) = serde_json::from_slice::<Vec<PluginCatalogEntry>>(&bounded)
             {
                 state.plugins = plugins;
                 state.status.phase = PluginScanPhase::Ready;
@@ -142,14 +169,16 @@ impl PluginCatalogManager {
 
     /// Returns the current catalog and bounded scan status.
     pub fn snapshot(&self) -> PluginCatalogSnapshot {
-        let mut state = self.state.lock().expect("plugin catalog lock poisoned");
+        let mut state = self.lock_state();
         if matches!(state.status.phase, PluginScanPhase::Scanning)
-            && state
-                .started
-                .is_some_and(|started| started.elapsed() >= SCAN_TIMEOUT)
+            && scan_slot_expired(state.started)
         {
             state.status.phase = PluginScanPhase::TimedOut;
-            state.status.error = Some("plugin scan exceeded 30 seconds".to_owned());
+            state.status.error = Some(
+                "plugin scan exceeded 30 seconds; the worker may still be running — \
+                 wait for it to finish or restart the app before scanning again"
+                    .to_owned(),
+            );
         }
         PluginCatalogSnapshot {
             plugins: state.plugins.clone(),
@@ -158,12 +187,21 @@ impl PluginCatalogManager {
     }
 
     /// Starts one non-RT background scan, rejecting overlapping requests.
+    ///
+    /// At most one scan worker ever exists: while a worker lives, retries are
+    /// rejected — even past the reporting deadline, because the worker is
+    /// uncancellable and launching another would leak threads without bound.
     pub fn start_scan(&self, settings: &crate::settings::PluginSettings) -> Result<u64, String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "plugin catalog unavailable")?;
+        let mut state = self.lock_state();
         if state.started.is_some() {
+            if scan_slot_expired(state.started) {
+                return Err(
+                    "the previous plugin scan timed out but its worker is still \
+                     running; wait for it to finish or restart the app before \
+                     scanning again"
+                        .to_owned(),
+                );
+            }
             return Err("a plugin scan is already running".to_owned());
         }
         state.status.scan_id = state.status.scan_id.saturating_add(1);
@@ -272,23 +310,24 @@ impl PluginCatalogManager {
 
     /// Updates enablement for one stable identifier in the in-memory catalog.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "plugin catalog unavailable")?;
+        let mut state = self.lock_state();
         let Some(entry) = state.plugins.iter_mut().find(|entry| entry.id == id) else {
             return Err("plugin is not present in the catalog".to_owned());
         };
         entry.enabled = enabled;
+        // Keep the disabled list in sync so a scan that completes afterwards
+        // rebuilds entries with the same preference instead of clobbering it.
+        if enabled {
+            state.disabled.retain(|candidate| candidate != id);
+        } else if !state.disabled.iter().any(|candidate| candidate == id) {
+            state.disabled.push(id.to_owned());
+        }
         Ok(())
     }
 
     /// Applies persisted disabled identifiers to an already loaded catalog.
     pub fn apply_disabled(&self, disabled: &[String]) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "plugin catalog unavailable")?;
+        let mut state = self.lock_state();
         state.disabled = disabled.to_vec();
         for entry in &mut state.plugins {
             entry.enabled = !disabled.iter().any(|id| id == &entry.id);
@@ -436,5 +475,135 @@ mod tests {
                 .start_scan(&crate::settings::PluginSettings::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn overlapping_scan_is_rejected_without_spawning_a_worker() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.status.scan_id = 7;
+            state.started = Some(std::time::Instant::now());
+        }
+        let error = manager
+            .start_scan(&crate::settings::PluginSettings::default())
+            .unwrap_err();
+        assert_eq!(error, "a plugin scan is already running");
+        // Rejection happens before any spawn: the slot is untouched.
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.status.scan_id, 7);
+        assert!(state.started.is_some());
+    }
+
+    #[test]
+    fn stale_worker_rejection_is_bounded_and_tells_user_to_wait_or_restart() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.status.scan_id = 7;
+            state.started = Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        }
+        // Every retry is rejected before spawning: no retry may launch another
+        // uncancellable worker, so worker count stays bounded at one no matter
+        // how often the user retries.
+        for _ in 0..3 {
+            let error = manager
+                .start_scan(&crate::settings::PluginSettings::default())
+                .unwrap_err();
+            assert!(
+                error.contains("wait for it to finish or restart the app"),
+                "unexpected rejection message: {error}"
+            );
+        }
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.status.scan_id, 7);
+        assert!(state.started.is_some());
+    }
+
+    #[test]
+    fn timed_out_snapshot_status_tells_user_to_wait_or_restart() {
+        let manager = PluginCatalogManager::default();
+        {
+            let mut state = manager.state.lock().unwrap();
+            state.status.phase = PluginScanPhase::Scanning;
+            state.started = Some(std::time::Instant::now() - SCAN_TIMEOUT - Duration::from_secs(1));
+        }
+        let status = manager.snapshot().status;
+        assert!(matches!(status.phase, PluginScanPhase::TimedOut));
+        let error = status.error.expect("timed-out scan must carry guidance");
+        assert!(
+            error.contains("wait for it to finish or restart the app"),
+            "unexpected timeout message: {error}"
+        );
+    }
+
+    #[test]
+    fn set_enabled_keeps_disabled_list_consistent_for_later_scans() {
+        let temporary = tempfile::tempdir().unwrap();
+        let plugins = catalog_entries(
+            vec![PluginDescriptor::effect(
+                float_plugin::PluginId {
+                    backend: BackendKind::BuiltIn,
+                    id: "float.eq".to_owned(),
+                },
+                "Float EQ",
+            )],
+            &[],
+        );
+        save_catalog(&temporary.path().join("plugin-catalog.json"), &plugins).unwrap();
+        let manager = PluginCatalogManager::default();
+        manager.restore_cache(temporary.path(), &[]).unwrap();
+        manager.set_enabled("builtin:float.eq", false).unwrap();
+        // Repeated toggles must not duplicate the identifier.
+        manager.set_enabled("builtin:float.eq", false).unwrap();
+        {
+            let state = manager.state.lock().unwrap();
+            assert!(!state.plugins[0].enabled);
+            assert_eq!(state.disabled, vec!["builtin:float.eq".to_owned()]);
+        }
+        manager.set_enabled("builtin:float.eq", true).unwrap();
+        {
+            let state = manager.state.lock().unwrap();
+            assert!(state.plugins[0].enabled);
+            assert!(state.disabled.is_empty());
+        }
+        assert!(manager.set_enabled("builtin:missing", false).is_err());
+    }
+
+    #[test]
+    fn snapshot_survives_a_poisoned_catalog_lock() {
+        let manager = PluginCatalogManager::default();
+        let poisoner = manager.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.state.lock().unwrap();
+            panic!("intentional catalog lock poison");
+        })
+        .join();
+        // Must not panic across the IPC boundary; the settings UI polls this.
+        let snapshot = manager.snapshot();
+        assert!(matches!(snapshot.status.phase, PluginScanPhase::Idle));
+        // Recovery is uniform: every catalog method keeps working after poison
+        // instead of failing closed with "plugin catalog unavailable".
+        // (The poison flag itself persists by Mutex design, so keep recovering
+        // via lock_state rather than a bare lock().unwrap() here.)
+        manager
+            .apply_disabled(&["builtin:float.eq".into()])
+            .unwrap();
+        let state = manager.lock_state();
+        assert_eq!(state.disabled, vec!["builtin:float.eq".to_owned()]);
+    }
+
+    #[test]
+    fn oversized_cache_is_ignored_without_blocking_startup() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pessimistic = vec![b'x'; MAX_CACHE_BYTES as usize + 1];
+        std::fs::write(temporary.path().join("plugin-catalog.json"), pessimistic).unwrap();
+        let manager = PluginCatalogManager::default();
+        manager.restore_cache(temporary.path(), &[]).unwrap();
+        let snapshot = manager.snapshot();
+        assert!(snapshot.plugins.is_empty());
+        assert!(matches!(snapshot.status.phase, PluginScanPhase::Idle));
     }
 }

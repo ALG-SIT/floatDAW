@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../locales/en";
-import type { PluginEditorState } from "../types";
+import type { PluginEditorParameter, PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
 import { SYNTH_WAVEFORMS } from "./SynthDevice";
 import { BuiltinDeviceHost, resolveBuiltinDevice } from "./devices/BuiltinDeviceHost";
+import { formatDb, formatHz, formatMs, formatRatio } from "./devices/deviceMath";
 import "../plugin-editor.css";
 
 export interface PluginEditorPageProps {
@@ -170,14 +171,92 @@ export function getParamDisplayName(
   return cleaned;
 }
 
-/** Filter internal units like "normalized" or "choice" */
+/** Show the exchanged value domain without inventing vendor physical units. */
 export function sanitizeUnit(unit: string | null | undefined): string | null {
   if (!unit) return null;
   const lower = unit.trim().toLowerCase();
-  if (["normalized", "choice", "numeric", "none", "raw"].includes(lower)) {
+  if (lower === "normalized") return "0–1";
+  if (["choice", "numeric", "none", "raw"].includes(lower)) {
     return null;
   }
   return unit.trim();
+}
+
+/** Compute step and display formatting for generic/AU/VST plugin parameters */
+export function computeParamStepAndFormat(param: PluginEditorParameter): {
+  step: number;
+  format?: (value: number) => string;
+} {
+  const range = param.maximum - param.minimum;
+  const unitLower = (param.unit || "").trim().toLowerCase();
+
+  if (
+    unitLower === "choice" ||
+    unitLower === "semitones" ||
+    unitLower === "st" ||
+    unitLower === "notes" ||
+    unitLower === "octaves"
+  ) {
+    return {
+      step: 1,
+      format: (val: number) => Math.round(val).toString(),
+    };
+  }
+
+  if (unitLower === "hz") {
+    return {
+      step: range > 1000 ? 1 : 0.1,
+      format: formatHz,
+    };
+  }
+
+  if (unitLower === "ms") {
+    return {
+      step: range > 100 ? 1 : 0.01,
+      format: formatMs,
+    };
+  }
+
+  if (unitLower === "s") {
+    return {
+      step: 0.01,
+      format: (v: number) => `${v.toFixed(2)} s`,
+    };
+  }
+
+  if (unitLower === "db") {
+    return {
+      step: 0.1,
+      format: (v: number) => formatDb(v),
+    };
+  }
+
+  if (unitLower === ":1" || unitLower === "ratio") {
+    return {
+      step: 0.1,
+      format: formatRatio,
+    };
+  }
+
+  if (unitLower === "%") {
+    return {
+      step: 1,
+      format: (v: number) => `${Math.round(v)}%`,
+    };
+  }
+
+  if (param.minimum === 0 && param.maximum === 1) {
+    return {
+      step: 0.01,
+      format: (v: number) => `${Math.round(v * 100)}%`,
+    };
+  }
+
+  const step = range > 100 ? 1 : range > 10 ? 0.1 : 0.01;
+  return {
+    step,
+    format: (v: number) => Number(v.toFixed(2)).toString(),
+  };
 }
 
 export function PluginEditorPage({
@@ -191,11 +270,15 @@ export function PluginEditorPage({
   const [loading, setLoading] = useState(true);
   const [isClosed, setIsClosed] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [parameterPage, setParameterPage] = useState(0);
 
   const isClosedRef = useRef(false);
   const inFlightPollRef = useRef(false);
   const inFlightCommitRef = useRef(false);
   const currentRevisionRef = useRef<number>(0);
+  const currentGenerationRef = useRef<number | undefined>(undefined);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearTimer = useCallback(() => {
@@ -221,12 +304,15 @@ export function PluginEditorPage({
 
     inFlightPollRef.current = true;
     try {
-      const res = await invoke<PluginEditorState>("get_plugin_editor_state", {
+      const res = await invoke<PluginEditorState | null>("get_plugin_editor_state", {
         instanceId,
+        knownRevision: currentRevisionRef.current,
+        knownGeneration: currentGenerationRef.current,
       });
 
       if (isClosedRef.current) return;
 
+      if (res === null) { setLoadError(null); return; }
       if (!res || !res.instance_id) {
         isClosedRef.current = true;
         setIsClosed(true);
@@ -239,9 +325,12 @@ export function PluginEditorPage({
         return;
       }
 
+      setLoadError(null);
+
       // Protect in-flight commit: do not overwrite local pending updates with background poll
       if (!inFlightCommitRef.current) {
         currentRevisionRef.current = res.revision;
+        currentGenerationRef.current = res.graph_generation;
         setState(res);
       }
     } catch (err) {
@@ -253,8 +342,10 @@ export function PluginEditorPage({
         clearTimer();
         return;
       }
-      // Generic transport failures (e.g. temporary network/IPC hiccup) do NOT close the state.
+      // Generic transport failures (e.g. temporary network/IPC hiccup, sandbox starting up) do NOT close the state.
       // Next poll will retry.
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadError(msg);
     } finally {
       inFlightPollRef.current = false;
       setLoading(false);
@@ -273,9 +364,11 @@ export function PluginEditorPage({
   useEffect(() => {
     isClosedRef.current = false;
     currentRevisionRef.current = 0;
+    currentGenerationRef.current = undefined;
     setLoading(true);
     setIsClosed(false);
     setErrorMessage(null);
+    setLoadError(null);
 
     void pollState();
 
@@ -415,16 +508,39 @@ export function PluginEditorPage({
     return map;
   }, [state]);
 
-  if (loading && !state && !isClosed) {
-    return (
-      <div className="plugin-editor-container plugin-editor-loading">
-        <div className="plugin-editor-spinner" />
-        <p>{t("pluginEditor.loading")}</p>
-      </div>
-    );
-  }
+  const filteredParameters = useMemo(() => {
+    if (!state?.parameters) return [];
+    if (!searchQuery.trim()) return state.parameters;
+    const q = searchQuery.trim().toLowerCase();
+    return state.parameters.filter((param, index) => {
+      const label = getParamDisplayName(
+        state.plugin_id.backend,
+        state.plugin_id.id,
+        param.id,
+        param.name,
+        t,
+        index + 1,
+      ).toLowerCase();
+      return label.includes(q) || param.id.toLowerCase().includes(q);
+    });
+  }, [state?.parameters, state?.plugin_id, searchQuery, t]);
 
-  if (isClosed || !state) {
+  const pageCount = Math.max(1, Math.ceil(filteredParameters.length / 48));
+  const currentPage = Math.min(parameterPage, pageCount - 1);
+  const visibleParameters = filteredParameters.slice(currentPage * 48, (currentPage + 1) * 48);
+
+  // M03: the grid previously called state.parameters.indexOf(param) per visible
+  // row (O(48*N) identity scans per render, N=2,983 for Vital). Ordinals keep
+  // their original meaning: 1-based position in the full parameter list.
+  const paramOrdinal = useMemo(() => {
+    const map = new Map<string, number>();
+    state?.parameters.forEach((param, index) => {
+      if (!map.has(param.id)) map.set(param.id, index + 1);
+    });
+    return map;
+  }, [state?.parameters]);
+
+  if (isClosed) {
     return (
       <main
         className="plugin-editor-container plugin-editor-closed"
@@ -446,6 +562,53 @@ export function PluginEditorPage({
           </button>
         </div>
       </main>
+    );
+  }
+
+  if (!state) {
+    if (loadError) {
+      return (
+        <main
+          className="plugin-editor-container plugin-editor-closed"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="plugin-editor-closed-card">
+            <div className="plugin-editor-closed-icon" style={{ color: "var(--danger, #ef4444)" }}>
+              <Icon name="alert" size={32} />
+            </div>
+            <h2>{t("pluginEditor.title")}</h2>
+            <p>{t("pluginEditor.openFailed", { message: loadError })}</p>
+            <div style={{ display: "flex", gap: "8px" }}>
+              <button
+                type="button"
+                className="plugin-editor-retry-btn"
+                onClick={() => {
+                  setLoading(true);
+                  setLoadError(null);
+                  void pollState();
+                }}
+              >
+                {t("device.retry")}
+              </button>
+              <button
+                type="button"
+                className="plugin-editor-close-btn"
+                onClick={handleCloseWindow}
+              >
+                {t("pluginEditor.closeWindow")}
+              </button>
+            </div>
+          </div>
+        </main>
+      );
+    }
+
+    return (
+      <div className="plugin-editor-container plugin-editor-loading">
+        <div className="plugin-editor-spinner" />
+        <p>{t("pluginEditor.loading")}</p>
+      </div>
     );
   }
 
@@ -533,68 +696,114 @@ export function PluginEditorPage({
             {t("pluginEditor.noParameters")}
           </p>
         ) : (
-          <div className="plugin-editor-param-grid">
-            {state.parameters.map((param, index) => {
-              const label = getParamDisplayName(
-                state.plugin_id.backend,
-                state.plugin_id.id,
-                param.id,
-                param.name,
-                t,
-                index + 1,
-              );
-              const cleanUnit = sanitizeUnit(param.unit);
-
-              // Only exact built-in waveform parameters render as radio buttons
-              if (isExactBuiltin(state.plugin_id.backend) && param.id === "waveform") {
-                const currentWaveformIndex = Math.round(param.value);
-                return (
-                  <div key={param.id} className="plugin-editor-param-item plugin-editor-waveform-item">
-                    <span className="plugin-editor-param-label">{label}</span>
-                    <div
-                      className="synth-waveforms"
-                      role="radiogroup"
-                      aria-label={label}
-                    >
-                      {SYNTH_WAVEFORMS.map((waveform, index) => {
-                        const isSelected = currentWaveformIndex === index;
-                        return (
-                          <button
-                            key={waveform}
-                            type="button"
-                            role="radio"
-                            aria-checked={isSelected}
-                            className={isSelected ? "active" : ""}
-                            onClick={() => void handleParamCommit(param.id, index)}
-                          >
-                            {t(`synth.waveform.${waveform}`)}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              }
-
-              return (
-                <div key={param.id} className="plugin-editor-param-item">
-                  <EffectParamSlider
-                    name={label}
-                    paramId={param.id}
-                    minimum={param.minimum}
-                    maximum={param.maximum}
-                    defaultValue={param.default_value}
-                    value={param.value}
-                    step="0.01"
-                    onCommit={handleParamCommit}
+          <>
+            {state.parameters.length > 6 && (
+              <div className="plugin-editor-search-row">
+                <div className="plugin-editor-search-wrapper">
+                  <Icon name="search" size={14} />
+                  <input
+                    type="text"
+                    className="plugin-editor-search-input"
+                    value={searchQuery}
+                    onChange={(e) => { setSearchQuery(e.target.value); setParameterPage(0); }}
+                    placeholder={t("plugins.searchPlaceholder")}
+                    aria-label={t("plugins.searchPlaceholder")}
                   />
-                  {cleanUnit && (
-                    <span className="plugin-editor-param-unit">{cleanUnit}</span>
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className="plugin-editor-search-clear"
+                      onClick={() => { setSearchQuery(""); setParameterPage(0); }}
+                      aria-label={t("plugins.clearSearch")}
+                    >
+                      ✕
+                    </button>
                   )}
                 </div>
-              );
-            })}
-          </div>
+                {searchQuery && (
+                  <span className="plugin-editor-search-count">
+                    {filteredParameters.length} / {state.parameters.length}
+                  </span>
+                )}
+              </div>
+            )}
+            {pageCount > 1 && (
+              <nav aria-label={t("pluginEditor.parameterPages")} className="plugin-editor-search-row">
+                <button type="button" disabled={currentPage === 0} onClick={() => setParameterPage(currentPage - 1)}>{t("pluginEditor.previousPage")}</button>
+                <span>{currentPage + 1} / {pageCount} · {filteredParameters.length}</span>
+                <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setParameterPage(currentPage + 1)}>{t("pluginEditor.nextPage")}</button>
+              </nav>
+            )}
+            {filteredParameters.length === 0 ? (
+              <p className="plugin-editor-no-params">{t("plugins.noMatch")}</p>
+            ) : (
+              <div className="plugin-editor-param-grid">
+                {visibleParameters.map((param, visibleIndex) => {
+                  const label = getParamDisplayName(
+                    state.plugin_id.backend,
+                    state.plugin_id.id,
+                    param.id,
+                    param.name,
+                    t,
+                    paramOrdinal.get(param.id) ?? (currentPage * 48 + visibleIndex + 1),
+                  );
+                  const cleanUnit = sanitizeUnit(param.unit);
+                  const { step, format } = computeParamStepAndFormat(param);
+
+                  // Only exact built-in waveform parameters render as radio buttons
+                  if (isExactBuiltin(state.plugin_id.backend) && param.id === "waveform") {
+                    const currentWaveformIndex = Math.round(param.value);
+                    return (
+                      <div key={param.id} className="plugin-editor-param-item plugin-editor-waveform-item">
+                        <span className="plugin-editor-param-label">{label}</span>
+                        <div
+                          className="synth-waveforms"
+                          role="radiogroup"
+                          aria-label={label}
+                        >
+                          {SYNTH_WAVEFORMS.map((waveform, wIndex) => {
+                            const isSelected = currentWaveformIndex === wIndex;
+                            return (
+                              <button
+                                key={waveform}
+                                type="button"
+                                role="radio"
+                                aria-checked={isSelected}
+                                className={isSelected ? "active" : ""}
+                                onClick={() => void handleParamCommit(param.id, wIndex)}
+                              >
+                                {t(`synth.waveform.${waveform}`)}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div key={param.id} className="plugin-editor-param-item">
+                      <EffectParamSlider
+                        name={label}
+                        paramId={param.id}
+                        minimum={param.minimum}
+                        maximum={param.maximum}
+                        defaultValue={param.default_value}
+                        value={param.value}
+                        step={step}
+                        format={format}
+                        onCommit={handleParamCommit}
+                        onPreview={isExactBuiltin(state.plugin_id.backend) ? handleDevicePreview : undefined}
+                      />
+                      {cleanUnit && (
+                        <span className="plugin-editor-param-unit">{cleanUnit}</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </div>
     </main>

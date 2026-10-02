@@ -87,6 +87,71 @@ describe("ResyncCoordinator", () => {
     expect(h.coord.getStatus().staleDropCount).toBe(1);
   });
 
+  it("applies a same-revision snapshot when allowSameRevision is true (save_project runtime update)", async () => {
+    const h = makeCoordinator(3);
+    await h.coord.requestResync("initial"); // cursor at 3, applied = [3]
+    expect(h.applied).toEqual([3]);
+
+    // Save finishes: revision remains 3, but runtime state updated (e.g. has_unsaved_changes=false)
+    const applied = h.coord.applySnapshot({ revision: 3, tag: "saved" }, { allowSameRevision: true });
+    expect(applied).toBe(true);
+    expect(h.applied).toEqual([3, 3]);
+    expect(h.coord.getStatus().lastAppliedRevision).toBe(3);
+    expect(h.coord.getStatus().duplicateDropCount).toBe(0);
+  });
+
+  it("recovers runtime state at the same revision without replacing the project or accepting stale state", async () => {
+    let snapshot = {
+      revision: 3,
+      project: {
+        has_unsaved_changes: true,
+        plugin_state_capture_deferred: true,
+        plugin_state_capture_incomplete: true,
+        transport: { plugin_state_capture_active: true },
+      },
+    };
+    const projectApplied = vi.fn();
+    const runtimeApplied = vi.fn();
+    const coordinator = new ResyncCoordinator(
+      async () => snapshot, projectApplied, undefined, undefined, undefined, runtimeApplied,
+    );
+    await coordinator.requestResync("initial");
+    snapshot = {
+      revision: 3,
+      project: {
+        has_unsaved_changes: false,
+        plugin_state_capture_deferred: false,
+        plugin_state_capture_incomplete: false,
+        transport: { plugin_state_capture_active: false },
+      },
+    };
+    await coordinator.requestResync("event");
+    expect(projectApplied).toHaveBeenCalledTimes(1);
+    expect(runtimeApplied).toHaveBeenCalledWith(snapshot);
+    snapshot = {
+      revision: 2,
+      project: {
+        has_unsaved_changes: true,
+        plugin_state_capture_deferred: true,
+        plugin_state_capture_incomplete: true,
+        transport: { plugin_state_capture_active: true },
+      },
+    };
+    await coordinator.requestResync("event");
+    expect(runtimeApplied).toHaveBeenCalledTimes(1);
+  });
+
+  it("strictly rejects older revisions even when allowSameRevision is true", async () => {
+    const h = makeCoordinator(5);
+    await h.coord.requestResync("initial"); // cursor at 5
+
+    // Stale snapshot with revision 3 must be rejected even with allowSameRevision
+    const applied = h.coord.applySnapshot({ revision: 3 }, { allowSameRevision: true });
+    expect(applied).toBe(false);
+    expect(h.coord.getStatus().lastAppliedRevision).toBe(5);
+    expect(h.coord.getStatus().staleDropCount).toBe(1);
+  });
+
   it("coalesces a resync requested while one is in flight, converging on newest", async () => {
     let backendRev = 0;
     let release: (() => void) | null = null;

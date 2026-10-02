@@ -34,6 +34,22 @@ impl NativePluginEditor {
     pub fn drain_events(&self, maximum: usize) -> SandboxEditorEventBatch {
         self.chain.drain_editor_events(maximum)
     }
+    /// Acknowledges events after their CommandBus effects and rollbacks finish.
+    pub fn acknowledge_events(&self, publication_sequence: u64) -> bool {
+        self.chain.acknowledge_editor_events(publication_sequence)
+    }
+    /// Whether the editor event stream is acknowledged and safe for a history boundary.
+    pub fn editor_events_settled(&self) -> bool {
+        self.chain.editor_capture_token().is_some()
+    }
+    /// Acknowledges close after the consumer commits or rolls back its gestures.
+    pub fn acknowledge_close(&self, publication_sequence: u64) -> bool {
+        self.chain.acknowledge_editor_close(publication_sequence)
+    }
+    /// Keeps capture blocked after an unsafe or failed rollback.
+    pub fn mark_capture_uncertain(&self) {
+        self.chain.mark_editor_capture_uncertain();
+    }
     /// Applies a validated control-side preview or rollback in the backend domain.
     /// This never changes the project or emits another native gesture.
     pub fn restore_parameter(&self, id: u32, value: f64) -> Result<(), SandboxError> {

@@ -2958,6 +2958,119 @@ fn a_stopped_transport_plays_an_audition_but_not_the_timeline() {
 }
 
 #[test]
+fn stopping_releases_timeline_notes_but_keeps_stopped_audition_available() {
+    let mut synth = EffectInstance::new(
+        InstanceId::from_uuid(Uuid::from_u128(7_195)),
+        PluginId {
+            backend: PluginBackendKind::BuiltIn,
+            id: "float.synth".to_owned(),
+        },
+        "synth-slot",
+        0,
+    );
+    synth.set_param("release_ms".to_owned(), 1.0);
+    let track = Track::from_parts(
+        track_id(7_194),
+        TrackKind::Midi,
+        "Stop release",
+        vec![midi_clip_with_events(
+            7_196,
+            0,
+            1_920_000,
+            vec![
+                midi_note(0, 1_920_000, 60, 110),
+                Note {
+                    channel: 2,
+                    start: BeatTick::ZERO,
+                    len: BeatTick::new(1_920_000).unwrap(),
+                    key: 67,
+                    velocity: 96,
+                },
+            ],
+            [0_u8, 2]
+                .into_iter()
+                .map(|channel| MidiEvent {
+                    channel,
+                    at: BeatTick::ZERO,
+                    kind: MidiEventKind::ControlChange {
+                        controller: 64,
+                        value: 127,
+                    },
+                })
+                .collect(),
+        )],
+        vec![synth],
+        Vec::new(),
+        TrackMixState::default(),
+    );
+    let instance = InstanceId::from_uuid(Uuid::from_u128(7_195));
+    let mut service = build_service(build_project(vec![track], &[]), HashMap::new());
+    service.transport().play();
+    let rt = service.take_rt_processor().unwrap();
+    let mut stream = NullBackend::new()
+        .open_output(StreamRequest::stereo(SAMPLE_RATE, 128), rt.into_callback())
+        .unwrap();
+
+    let mut playing = [0.0_f32; 256];
+    stream.process_block(&mut playing).unwrap();
+    assert!(
+        peak_of(&playing) > 1.0e-3,
+        "timeline note should sound before Stop"
+    );
+
+    service.transport().stop();
+    let mut stopped = vec![0.0_f32; SAMPLE_RATE as usize * 2];
+    assert_no_alloc::reset_violation_count();
+    assert_no_alloc::assert_no_alloc(|| {
+        for block in stopped.as_chunks_mut::<256>().0 {
+            stream.process_block(block).unwrap();
+        }
+    });
+    assert_eq!(assert_no_alloc::violation_count(), 0);
+    assert!(!service.transport().is_playing());
+    assert!(
+        peak_of(&stopped[stopped.len() - 8_192..]) < 1.0e-5,
+        "a stopped timeline note must release instead of sustaining indefinitely"
+    );
+
+    assert!(service.trigger_instrument_note(instance, 72, 110));
+    let mut audition = [0.0_f32; 4_096];
+    stream.process_blocks(&mut audition).unwrap();
+    assert!(
+        peak_of(&audition) > 1.0e-3,
+        "stopped audition must continue to reach the instrument"
+    );
+
+    let tone_projection = |samples: &[f32], frequency: f64| {
+        let mut real = 0.0_f64;
+        let mut imaginary = 0.0_f64;
+        for (frame, stereo) in samples.as_chunks::<2>().0.iter().enumerate() {
+            let phase = std::f64::consts::TAU * frequency * frame as f64 / f64::from(SAMPLE_RATE);
+            real += f64::from(stereo[0]) * phase.cos();
+            imaginary += f64::from(stereo[0]) * phase.sin();
+        }
+        real.hypot(imaginary)
+    };
+    let audition_tone = tone_projection(&audition, 392.0);
+    assert!(service.transport().play());
+    service.transport().stop();
+    assert!(service.transport().play());
+    let mut rapid_stop_play = [0.0_f32; 4_096];
+    stream.process_blocks(&mut rapid_stop_play).unwrap();
+    assert!(
+        tone_projection(&rapid_stop_play, 392.0) > audition_tone * 0.2,
+        "an unobserved Stop/Play edge must release timeline notes without resetting audition voices"
+    );
+
+    service.transport().stop();
+    let mut stopped_again = [0.0_f32; 256];
+    stream.process_block(&mut stopped_again).unwrap();
+    assert!(service.trigger_instrument_note(instance, 72, 0));
+    drop(stream);
+    service.shutdown().unwrap();
+}
+
+#[test]
 fn midi_builtin_synth_is_bit_exact() {
     let track = midi_synth_track(
         7_110,

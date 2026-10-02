@@ -3,7 +3,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ActionId, ActionSource, Command, Project, ProjectRevision, StructuredDiff};
+use crate::{
+    ActionId, ActionSource, Command, InstanceId, Project, ProjectRevision, StateBlobRef,
+    StructuredDiff,
+};
 
 /// v3 §3.4: stable monotonic identifier for one in-memory history entry.
 #[derive(
@@ -64,6 +67,32 @@ pub enum Actor {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotRef(Project);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginStateIdentity {
+    plugin_id: crate::PluginId,
+    stable_slot_id: String,
+    latency_samples: u32,
+    media_slots: Vec<Option<crate::MediaId>>,
+}
+
+impl PluginStateIdentity {
+    pub(crate) fn from_effect(effect: &crate::EffectInstance) -> Self {
+        Self {
+            plugin_id: effect.plugin_id().clone(),
+            stable_slot_id: effect.stable_slot_id().to_owned(),
+            latency_samples: effect.latency_samples(),
+            media_slots: effect.media_slots().to_vec(),
+        }
+    }
+
+    fn matches(&self, effect: &crate::EffectInstance) -> bool {
+        effect.plugin_id() == &self.plugin_id
+            && effect.stable_slot_id() == self.stable_slot_id
+            && effect.latency_samples() == self.latency_samples
+            && effect.media_slots() == self.media_slots
+    }
+}
+
 impl SnapshotRef {
     /// Captures an already structurally shared project snapshot.
     pub fn new(project: Project) -> Self {
@@ -73,6 +102,43 @@ impl SnapshotRef {
     /// Returns the immutable captured project.
     pub const fn project(&self) -> &Project {
         &self.0
+    }
+
+    fn rebase_plugin_state_ref(
+        &mut self,
+        instance: InstanceId,
+        identity: &PluginStateIdentity,
+        old_hash: Option<&str>,
+        new_hash: &str,
+    ) {
+        let Some(track_index) = self.0.tracks().iter().position(|track| {
+            track.chain().iter().any(|effect| {
+                effect.id() == instance
+                    && identity.matches(effect)
+                    && match old_hash {
+                        Some(old_hash) => effect
+                            .state_ref()
+                            .is_some_and(|state_ref| state_ref.hash == old_hash),
+                        None => effect.state_ref().is_none(),
+                    }
+            })
+        }) else {
+            return;
+        };
+        let track = &mut self.0.tracks_mut()[track_index];
+        for effect in track.chain_mut() {
+            let matches_old = match old_hash {
+                Some(old_hash) => effect
+                    .state_ref()
+                    .is_some_and(|state_ref| state_ref.hash == old_hash),
+                None => effect.state_ref().is_none(),
+            };
+            if effect.id() == instance && identity.matches(effect) && matches_old {
+                effect.set_state_ref(StateBlobRef {
+                    hash: new_hash.to_owned(),
+                });
+            }
+        }
     }
 }
 
@@ -221,5 +287,18 @@ impl HistoryEntry {
     /// Returns the revision snapshot produced by the transaction.
     pub const fn resulting_revision(&self) -> ProjectRevision {
         self.resulting_revision
+    }
+
+    pub(crate) fn rebase_plugin_state_ref(
+        &mut self,
+        instance: InstanceId,
+        identity: &PluginStateIdentity,
+        old_hash: Option<&str>,
+        new_hash: &str,
+    ) {
+        if let UndoStrategy::Snapshot { before, after } = &mut self.undo_strategy {
+            before.rebase_plugin_state_ref(instance, identity, old_hash, new_hash);
+            after.rebase_plugin_state_ref(instance, identity, old_hash, new_hash);
+        }
     }
 }

@@ -33,6 +33,8 @@ path = "src/bin/floatctl.rs"
 tauri-build = { version = "2.6.2", features = [] }
 
 [features]
+# Serve the built frontend in standalone GUI binaries (no Vite dependency).
+custom-protocol = ["tauri/custom-protocol"]
 default = []
 # E2E test harness: embedded WebDriver server + diagnostic/test-only commands.
 # NEVER enable for release/production builds — it exposes an automation endpoint

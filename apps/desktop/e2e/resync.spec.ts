@@ -98,18 +98,27 @@ async function waitForConvergence(backend: BridgeOverview, context: string): Pro
 }
 
 async function waitForDroppedThrough(backend: BridgeOverview, context: string): Promise<void> {
-  await browser.waitUntil(async () => {
-    const h = (await health()) as {
-      sync?: { lastEmittedRevision?: number; lastAppliedRevision?: number };
-    };
-    return (
-      (h.sync?.lastEmittedRevision ?? -1) >= backend.revision &&
-      (h.sync?.lastAppliedRevision ?? -1) < backend.revision
+  try {
+    await browser.waitUntil(async () => {
+      const h = (await health()) as {
+        sync?: { lastEmittedRevision?: number; lastAppliedRevision?: number };
+      };
+      return (
+        (h.sync?.lastEmittedRevision ?? -1) >= backend.revision &&
+        (h.sync?.lastAppliedRevision ?? -1) < backend.revision
+      );
+    }, {
+      timeout: 10_000,
+      timeoutMsg: `event-loss gate did not drop revisions through ${context}`,
+    });
+  } catch (error) {
+    const snapshot = (await health()) as { sync?: Record<string, unknown> };
+    throw new Error(
+      `event-loss gate did not drop revisions through ${context}; backend=${JSON.stringify(backend)}; ` +
+        `frontend=${JSON.stringify(snapshot.sync)}; domRevision=${await domRevision()}; ` +
+        `domTracks=${await domTracks()}; cause=${String(error)}`,
     );
-  }, {
-    timeout: 10_000,
-    timeoutMsg: `event-loss gate did not drop revisions through ${context}`,
-  });
+  }
   expect(Number(await domTracks())).toBeLessThan(backend.tracks.length);
 }
 

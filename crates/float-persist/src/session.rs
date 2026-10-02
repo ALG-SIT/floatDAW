@@ -117,6 +117,29 @@ impl SessionGuard {
         ))
     }
 
+    /// Collects retired references during startup while retaining this exclusive lease.
+    ///
+    /// Call only before constructing the engine or loading its Undo history. Sweeping
+    /// during an active editing session could remove references held only by history.
+    /// The project path comes from the owned lock, so another project's lease cannot
+    /// authorize a sweep and no unlocked gap permits a competing session to open.
+    pub fn run_startup_gc(
+        &self,
+        grace_seconds: i64,
+        now: i64,
+    ) -> Result<crate::GcReport, SaveError> {
+        assert!(
+            self.file.is_some() && !self.closed,
+            "startup GC requires an owned session lease"
+        );
+        let project_dir = self
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .expect("session lock has a project parent");
+        crate::gc::sweep(project_dir, grace_seconds, now)
+    }
+
     /// Clean shutdown: marks the owned lock clean before releasing it.
     pub fn close(mut self) -> Result<(), SaveError> {
         let lock = SessionLock {

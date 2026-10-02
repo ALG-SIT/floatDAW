@@ -62,6 +62,52 @@ fn sine(path: &Path) {
 }
 
 #[test]
+fn failed_count_in_recording_restores_transport_and_releases_reservation() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("failed-count-in.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Audio);
+    facade
+        .transport_control(float_desktop::TransportAction::Seek { sample: 200_000 })
+        .unwrap();
+    let before = facade.query_state().unwrap().transport;
+    facade
+        .arm_recording(
+            Some(track),
+            Some(format!(
+                "file:{}",
+                directory.path().join("missing.wav").display()
+            )),
+            1,
+        )
+        .unwrap();
+    assert!(facade.start_recording().is_err());
+    let after = facade.query_state().unwrap();
+    assert!(!after.recording.recording);
+    assert!(!after.transport.playing);
+    assert_eq!(after.transport.position_sample, before.position_sample);
+    assert_eq!(after.transport.metronome_enabled, before.metronome_enabled);
+    facade
+        .arm_recording(
+            Some(track),
+            Some(format!(
+                "file:{}",
+                directory.path().join("missing.wav").display()
+            )),
+            0,
+        )
+        .unwrap();
+    // A second failure must be the missing input, not a leaked recording reservation.
+    let error = facade.start_recording().unwrap_err().to_string();
+    assert!(!error.contains("plug-in state is being saved"), "{error}");
+    runtime.close_session().unwrap();
+}
+
+#[test]
 fn file_input_records_an_audible_clip_without_hardware() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("sine.wav");
@@ -161,5 +207,92 @@ fn midi_injection_records_notes_without_hardware() {
         float_core::ClipContent::Midi(content) => assert!(!content.notes.is_empty()),
         other => panic!("expected MIDI clip, got {other:?}"),
     }
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn midi_drop_count_is_exact_and_resets_for_the_next_take() {
+    const MIDI_RING_CAPACITY: usize = 65_536;
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("midi-drops.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+
+    let mut events = Vec::with_capacity(MIDI_RING_CAPACITY + 1);
+    events.push(InjectedMidiEvent::note_on(0, 60, 100, 0.0));
+    events.push(InjectedMidiEvent::note_off(0, 60, 0.0));
+    events.extend((2..MIDI_RING_CAPACITY + 1).map(|_| InjectedMidiEvent {
+        at_ms: Some(0.0),
+        sample_offset: Some(0),
+        status: 0xf8,
+        data1: 0,
+        data2: 0,
+    }));
+    facade.inject_midi(events).unwrap();
+    assert_eq!(facade.query_state().unwrap().recording.dropped_samples, 1);
+    let first = facade.stop_recording().unwrap();
+    assert_eq!(
+        first.dropped_samples, 1,
+        "final status is per-take, not doubled"
+    );
+
+    let second_started = facade.start_recording().unwrap();
+    assert_eq!(second_started.dropped_samples, 0);
+    let second = facade.stop_recording().unwrap();
+    assert_eq!(second.dropped_samples, 0);
+    runtime.close_session().unwrap();
+}
+
+#[test]
+fn recording_before_play_defers_vendor_capture_and_rejects_complete_handoff() {
+    let directory = tempfile::tempdir().unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot(
+        &directory.path().join("record-save.floatproj"),
+        directory.path(),
+    );
+    let track = add_track(&facade, TrackKind::Midi);
+    facade
+        .apply_batch(Batch::new(
+            "Unavailable effect",
+            vec![Command::InsertEffect(float_core::InsertEffect {
+                track,
+                instance: float_core::InstanceId::from_uuid(uuid::Uuid::new_v4()),
+                plugin_id: "vst3:dev.floatdaw.missing-gui-audit-plugin".into(),
+                at: 0,
+            })],
+        ))
+        .unwrap();
+    facade
+        .arm_recording(Some(track), Some("midi-inject".to_owned()), 0)
+        .unwrap();
+    facade.start_recording().unwrap();
+    assert!(!facade.query_state().unwrap().transport.playing);
+    facade.save_project().unwrap();
+    let saved = facade.query_state().unwrap();
+    assert!(saved.recording.recording);
+    assert!(saved.plugin_state_capture_deferred);
+    assert!(matches!(
+        facade.save_complete_project(),
+        Err(float_desktop::DesktopError::PluginStateIncomplete)
+    ));
+    facade
+        .inject_midi(vec![
+            InjectedMidiEvent::note_on(0, 60, 100, 0.0),
+            InjectedMidiEvent::note_off(0, 60, 100.0),
+        ])
+        .unwrap();
+    facade.stop_recording().unwrap();
+    facade.save_project().unwrap();
+    assert!(!facade.query_state().unwrap().plugin_state_capture_deferred);
     runtime.close_session().unwrap();
 }

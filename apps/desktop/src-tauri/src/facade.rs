@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -114,6 +114,9 @@ pub struct MusicalPositionView {
 pub struct TransportView {
     /// Whether playback advancement is active.
     pub playing: bool,
+    /// Whether stopped plug-in state acquisition temporarily reserves transport.
+    #[serde(default)]
+    pub plugin_state_capture_active: bool,
     /// Absolute project sample.
     pub position_sample: u64,
     /// Rust/Core-derived musical display position.
@@ -174,7 +177,7 @@ pub struct PluginBusLayoutView {
     pub latency_samples: u32,
 }
 
-fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
+pub(crate) fn friendly_plugin_name(plugin_id: &float_core::PluginId) -> String {
     let identifier = plugin_id.id.as_str();
     if plugin_id.backend == float_core::PluginBackendKind::BuiltIn {
         return identifier
@@ -363,6 +366,14 @@ pub struct DesktopStateView {
     pub revision: u64,
     /// Whether the current revision differs from the last explicit successful save.
     pub has_unsaved_changes: bool,
+    /// Stop and save again to capture vendor editor state deferred during playback.
+    #[serde(default)]
+    pub plugin_state_capture_deferred: bool,
+    /// Some vendor state could not be captured; the previous state reference remains intact.
+    #[serde(default)]
+    pub plugin_state_capture_incomplete: bool,
+    /// Monotonic order of the last completed capture outcome in this session.
+    pub save_status_sequence: u64,
     /// Project timeline sample rate.
     pub sample_rate: u32,
     /// Tempo at musical origin, retained for compact transport controls.
@@ -380,7 +391,7 @@ pub struct DesktopStateView {
     /// Newest-first applied User/AI history for this session (undoable).
     pub history: Vec<HistoryEntryView>,
     /// Newest-first audit entries recorded before this session (not undoable).
-    pub prior_history: Vec<PriorHistoryEntryView>,
+    pub prior_history: Arc<Vec<PriorHistoryEntryView>>,
     /// True when the audit log was cut short by a corrupted line.
     pub prior_history_truncated: bool,
     /// Whether snapshot undo is available.
@@ -405,6 +416,179 @@ pub struct DesktopStateView {
 #[derive(Clone)]
 pub(crate) struct UiEventProjection {
     project: Project,
+    revision: u64,
+}
+
+/// Runtime-only durability projection delivered even when revision is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SaveStatusView {
+    pub revision: u64,
+    pub save_status_sequence: u64,
+    pub has_unsaved_changes: bool,
+    pub plugin_state_capture_deferred: bool,
+    pub plugin_state_capture_incomplete: bool,
+}
+
+#[derive(Default)]
+struct SavedState {
+    revision: Option<u64>,
+    last_manual_sequence: u64,
+    last_capture_sequence: u64,
+    deferred: bool,
+    incomplete: bool,
+    recovery_ahead_of_manifest: bool,
+}
+
+impl SavedState {
+    fn accept_capture(
+        &mut self,
+        sequence: u64,
+        deferred: bool,
+        incomplete: bool,
+        recovery_ahead_of_manifest: bool,
+    ) {
+        if sequence > self.last_capture_sequence {
+            self.last_capture_sequence = sequence;
+            // Recovery-only autosaves can report a new problem, but a successful
+            // recovery generation does not update the committed manifest. Keep
+            // explicit-save warnings until a newer manual save proves durability.
+            self.deferred |= deferred;
+            self.incomplete |= incomplete;
+            self.recovery_ahead_of_manifest |= recovery_ahead_of_manifest;
+        }
+    }
+
+    fn accept_manual(&mut self, sequence: u64, revision: u64, deferred: bool, incomplete: bool) {
+        if sequence > self.last_capture_sequence {
+            self.last_capture_sequence = sequence;
+            if deferred || incomplete {
+                // A newer manual save replaces the previous deferred outcome:
+                // for example, a capture deferred while recording may complete
+                // (or fail as incomplete) after recording stops. Incomplete
+                // state remains sticky until a complete manual save proves it
+                // was durably captured.
+                self.deferred = deferred;
+                self.incomplete |= incomplete;
+            } else {
+                self.deferred = false;
+                self.incomplete = false;
+                self.recovery_ahead_of_manifest = false;
+            }
+        }
+        if sequence > self.last_manual_sequence {
+            self.last_manual_sequence = sequence;
+            self.revision = Some(revision);
+        }
+    }
+
+    fn view(&self, revision: u64) -> SaveStatusView {
+        SaveStatusView {
+            revision,
+            save_status_sequence: self.last_capture_sequence,
+            has_unsaved_changes: self.revision != Some(revision)
+                || self.deferred
+                || self.incomplete
+                || self.recovery_ahead_of_manifest,
+            plugin_state_capture_deferred: self.deferred,
+            plugin_state_capture_incomplete: self.incomplete,
+        }
+    }
+}
+
+#[cfg(test)]
+mod saved_state_tests {
+    use super::SavedState;
+
+    #[test]
+    fn completion_order_fences_late_manual_and_autosave_replies() {
+        let mut state = SavedState::default();
+        state.accept_manual(2, 10, false, false);
+        state.accept_capture(1, false, true, false); // An older autosave reply arrives late.
+        assert!(!state.view(10).has_unsaved_changes);
+        assert!(!state.view(10).plugin_state_capture_incomplete);
+        state.accept_capture(4, false, true, false);
+        state.accept_manual(3, 11, false, false); // Earlier manual save cannot clear newer failure.
+        assert!(state.view(11).plugin_state_capture_incomplete);
+        state.accept_manual(2, 9, false, false); // Nor move the manual commit point backwards.
+        assert_eq!(state.revision, Some(11));
+        state.accept_capture(5, false, false, false); // Recovery success cannot clear a newer manual-save warning.
+        assert!(state.view(12).plugin_state_capture_incomplete);
+        assert!(state.view(12).has_unsaved_changes);
+        assert_eq!(state.revision, Some(11));
+        state.accept_manual(6, 12, false, false);
+        assert!(!state.view(12).has_unsaved_changes);
+    }
+
+    #[test]
+    fn recovery_autosave_cannot_clear_manual_capture_warning() {
+        let mut state = SavedState::default();
+        state.accept_manual(1, 7, true, true);
+
+        // A complete recovery autosave is not a complete explicit manifest save.
+        state.accept_capture(2, false, false, false);
+        let recovered = state.view(7);
+        assert!(recovered.has_unsaved_changes);
+        assert!(recovered.plugin_state_capture_deferred);
+        assert!(recovered.plugin_state_capture_incomplete);
+
+        state.accept_manual(3, 7, true, false);
+        let still_deferred = state.view(7);
+        assert!(still_deferred.plugin_state_capture_deferred);
+        assert!(still_deferred.plugin_state_capture_incomplete);
+
+        // A later failed capture can raise warnings, but only a newer successful
+        // manual save may clear them and advance the manual commit point.
+        state.accept_capture(4, false, true, false);
+        assert!(state.view(7).plugin_state_capture_incomplete);
+        state.accept_manual(5, 7, false, false);
+        let saved = state.view(7);
+        assert!(!saved.has_unsaved_changes);
+        assert!(!saved.plugin_state_capture_deferred);
+        assert!(!saved.plugin_state_capture_incomplete);
+    }
+
+    #[test]
+    fn stopped_partial_manual_save_clears_old_deferred_but_keeps_incomplete() {
+        let mut state = SavedState::default();
+        state.accept_manual(1, 7, true, false);
+        assert!(state.view(7).plugin_state_capture_deferred);
+
+        // After transport stops, capture is attempted instead of deferred, but
+        // one unavailable plug-in still makes the result incomplete.
+        state.accept_manual(2, 7, false, true);
+        let stopped = state.view(7);
+        assert!(!stopped.plugin_state_capture_deferred);
+        assert!(stopped.plugin_state_capture_incomplete);
+        assert!(stopped.has_unsaved_changes);
+
+        // Only a later complete manual save clears the sticky incomplete state.
+        state.accept_manual(3, 7, false, false);
+        let complete = state.view(7);
+        assert!(!complete.plugin_state_capture_deferred);
+        assert!(!complete.plugin_state_capture_incomplete);
+        assert!(!complete.has_unsaved_changes);
+    }
+
+    #[test]
+    fn recovery_only_plugin_state_is_unsaved_until_a_complete_manual_save() {
+        let mut state = SavedState::default();
+        state.accept_manual(1, 7, false, false);
+        assert!(!state.view(7).has_unsaved_changes);
+
+        // The autosave has a new opaque blob but the manual manifest still points
+        // at the previous one, even though the arrangement revision is unchanged.
+        state.accept_capture(2, false, false, true);
+        assert!(state.view(7).has_unsaved_changes);
+        assert!(!state.view(7).plugin_state_capture_incomplete);
+
+        // A delayed earlier manual reply cannot clear this recovery-only change.
+        state.accept_manual(1, 7, false, false);
+        assert!(state.view(7).has_unsaved_changes);
+
+        state.accept_manual(3, 7, false, false);
+        assert!(!state.view(7).has_unsaved_changes);
+        assert!(!state.view(7).plugin_state_capture_incomplete);
+    }
 }
 
 /// One missing-media report routed to the resolver UI.
@@ -475,6 +659,11 @@ pub struct HistoryMoveView {
 /// Desktop façade failures converted to controlled IPC strings.
 #[derive(Debug, Error)]
 pub enum DesktopError {
+    /// Arrangement was saved, but a vendor state capture still needs retry.
+    #[error(
+        "The arrangement was saved, but some plug-in state could not be captured. Retry unavailable plug-ins and save again; the current project remains open."
+    )]
+    PluginStateIncomplete,
     /// Shared Tool API failure.
     #[error(transparent)]
     Tool(#[from] ToolError),
@@ -569,8 +758,35 @@ enum PendingRecordingTake {
 struct RecordingController {
     status: RecordingStatus,
     active: Option<ActiveRecording>,
+    transport_guard: Option<float_engine::RecordingGuard>,
     pending: Option<PendingRecordingTake>,
     take_number: u32,
+}
+
+fn audio_input_device_id(input_source: Option<&str>) -> Option<String> {
+    input_source
+        .filter(|id| !id.starts_with("midir:") && !id.trim().is_empty())
+        .map(str::to_owned)
+}
+
+struct RecordingCountInRollback {
+    transport: float_engine::TransportControl,
+    position: u64,
+    metronome: bool,
+    playing: bool,
+    armed: bool,
+}
+
+impl Drop for RecordingCountInRollback {
+    fn drop(&mut self) {
+        if self.armed {
+            if !self.playing {
+                self.transport.stop();
+            }
+            self.transport.seek(self.position);
+            self.transport.set_metronome_enabled(self.metronome);
+        }
+    }
 }
 
 type PreviewAudioKey = (Uuid, float_tools::PreviewAudioTarget);
@@ -585,7 +801,7 @@ pub struct DesktopFacade {
     project_dir: PathBuf,
     app_version: String,
     load_notice: Option<String>,
-    last_saved_revision: Arc<Mutex<Option<u64>>>,
+    saved_state: Arc<Mutex<SavedState>>,
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
     imports: Arc<ImportManager>,
@@ -604,11 +820,11 @@ impl DesktopFacade {
     pub fn has_unsaved_changes(&self) -> Result<bool, DesktopError> {
         let snapshot = self.service.snapshot()?;
         let revision = snapshot.revision().get();
-        let last_saved = self
-            .last_saved_revision
+        let saved = self
+            .saved_state
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        Ok(last_saved.is_none_or(|saved| saved != revision))
+        Ok(saved.view(revision).has_unsaved_changes)
     }
 
     /// Requests cancellation of a running import job and returns immediately.
@@ -626,6 +842,33 @@ impl DesktopFacade {
     /// exactly the corruption the session guard exists to prevent.
     pub fn shutdown_imports(&self) {
         self.imports.shutdown();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pause_imports_for_handoff(&self) {
+        self.imports.pause_for_handoff();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resume_imports_after_handoff(&self) -> bool {
+        self.imports.resume()
+    }
+
+    fn admit_inline_import(&self, label: &str) -> Result<InlineImportPermit, DesktopError> {
+        let job_id = format!("inline-{}", Uuid::new_v4());
+        let cancel = Arc::new(AtomicBool::new(false));
+        if !self.imports.register_pending(
+            job_id.clone(),
+            label.to_owned(),
+            cancel,
+            Arc::new(AtomicBool::new(false)),
+        ) {
+            return Err(DesktopError::ImportsShuttingDown);
+        }
+        Ok(InlineImportPermit {
+            manager: self.imports.clone(),
+            job_id,
+        })
     }
 
     /// Releases cached preview samples retained by shared façade clones.
@@ -677,7 +920,10 @@ impl DesktopFacade {
             project_dir,
             app_version: app_version.into(),
             load_notice,
-            last_saved_revision: Arc::new(Mutex::new(initial_saved_revision)),
+            saved_state: Arc::new(Mutex::new(SavedState {
+                revision: initial_saved_revision,
+                ..SavedState::default()
+            })),
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
             imports: Arc::new(ImportManager::new()),
@@ -707,7 +953,13 @@ impl DesktopFacade {
         let tracks = overview
             .tracks
             .iter()
-            .map(|track| ToolApi::track_detail_from(&snapshot, track.track_id))
+            .map(|track| {
+                ToolApi::track_detail_with_health_from(
+                    &snapshot,
+                    track.track_id,
+                    &overview.plugin_health,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let history = ToolApi::history_from(&snapshot, 100).entries;
         let transport = self.transport_view(&snapshot);
@@ -746,16 +998,19 @@ impl DesktopFacade {
             .tempo_segments
             .first()
             .map_or(120.0, float_core::TempoSegment::bpm);
-        let has_unsaved_changes = self
-            .last_saved_revision
+        let save_status = self
+            .saved_state
             .lock()
             .map_err(|_| DesktopError::StateLock)?
-            .is_none_or(|saved| saved != overview.revision);
+            .view(overview.revision);
         Ok(DesktopStateView {
             project_path: self.project_dir.clone(),
             load_notice: self.load_notice.clone(),
             revision: overview.revision,
-            has_unsaved_changes,
+            has_unsaved_changes: save_status.has_unsaved_changes,
+            plugin_state_capture_deferred: save_status.plugin_state_capture_deferred,
+            plugin_state_capture_incomplete: save_status.plugin_state_capture_incomplete,
+            save_status_sequence: save_status.save_status_sequence,
             sample_rate: overview.sample_rate,
             tempo_bpm,
             tempo_changes: overview.tempo_segments,
@@ -764,7 +1019,7 @@ impl DesktopFacade {
             sends: snapshot.project().mixer().sends().to_vec(),
             markers: snapshot.project().markers().to_vec(),
             history,
-            prior_history: self.prior_history.as_ref().clone(),
+            prior_history: Arc::clone(&self.prior_history),
             prior_history_truncated: self.prior_history_truncated,
             can_undo: snapshot.can_undo(),
             can_redo: snapshot.can_redo(),
@@ -790,7 +1045,19 @@ impl DesktopFacade {
         let snapshot = self.service.snapshot()?;
         Ok(UiEventProjection {
             project: snapshot.project().clone(),
+            revision: snapshot.revision().get(),
         })
+    }
+
+    pub(crate) fn query_ui_save_status(
+        &self,
+        projection: &UiEventProjection,
+    ) -> Result<SaveStatusView, DesktopError> {
+        Ok(self
+            .saved_state
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .view(projection.revision))
     }
 
     /// Reads live transport atomics and converts them using a cached project projection.
@@ -855,6 +1122,11 @@ impl DesktopFacade {
 
     /// Starts capture at the exact current transport sample.
     pub fn start_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        let transport_guard = self.service.transport().begin_recording().ok_or(
+            RecordingError::InvalidConfiguration(
+                "plug-in state capture or project handoff is in progress; retry recording afterward",
+            ),
+        )?;
         let snapshot = self.service.snapshot()?;
         let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
         let track = controller
@@ -879,11 +1151,28 @@ impl DesktopFacade {
             start_sample,
             controller.status.count_in_bars,
         )?;
+        let mut count_in_rollback = None;
         if count_in != 0 {
             let transport = self.service.transport();
+            let previous_position = transport.position();
+            let previous_metronome = transport.is_metronome_enabled();
+            count_in_rollback = Some(RecordingCountInRollback {
+                transport: transport.clone(),
+                position: previous_position,
+                metronome: previous_metronome,
+                playing: transport.is_playing(),
+                armed: true,
+            });
             transport.set_metronome_enabled(true);
             transport.seek(start_sample.saturating_sub(count_in));
-            transport.play();
+            if !transport.play() {
+                transport.seek(previous_position);
+                transport.set_metronome_enabled(previous_metronome);
+                return Err(RecordingError::InvalidConfiguration(
+                    "plug-in state is being saved; retry recording after saving finishes",
+                )
+                .into());
+            }
         }
         match kind {
             TrackKind::Audio => {
@@ -903,11 +1192,7 @@ impl DesktopFacade {
                 let monitor = sink.monitor();
                 let mut backend = CpalBackend::new();
                 let request = InputStreamRequest {
-                    device_id: controller
-                        .status
-                        .input_source
-                        .clone()
-                        .filter(|id| !id.starts_with("midir:")),
+                    device_id: audio_input_device_id(controller.status.input_source.as_deref()),
                     sample_rate,
                     channels: 1,
                     block_size: 256,
@@ -993,7 +1278,16 @@ impl DesktopFacade {
                 .into());
             }
         }
+        controller.status.dropped_samples = match controller.active.as_ref() {
+            Some(ActiveRecording::Audio { monitor, .. }) => monitor.dropped_samples(),
+            Some(ActiveRecording::Midi { monitor, .. }) => monitor.dropped_events(),
+            None => 0,
+        };
         controller.status.recording = true;
+        controller.transport_guard = Some(transport_guard);
+        if let Some(rollback) = &mut count_in_rollback {
+            rollback.armed = false;
+        }
         controller.status.preview_frames = 0;
         Ok(controller.status.clone())
     }
@@ -1061,23 +1355,17 @@ impl DesktopFacade {
                 stop,
                 writer,
                 temporary_path,
-                monitor: _,
+                monitor,
                 start_sample,
                 track,
             } => {
-                for event in stream.poll_events() {
-                    if let float_engine::BackendEvent::InputOverflow { dropped_samples } = event {
-                        self.recording
-                            .lock()
-                            .map_err(|_| DesktopError::StateLock)?
-                            .status
-                            .dropped_samples += dropped_samples;
-                    }
-                }
+                let _ = stream.poll_events();
                 stop.store(true, Ordering::Release);
                 let writer_result = writer.join();
                 let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+                controller.status.dropped_samples = monitor.dropped_samples();
                 controller.status.recording = false;
+                controller.transport_guard = None;
                 controller.pending = Some(PendingRecordingTake::RawAudio {
                     temporary_path: temporary_path.clone(),
                     start_sample,
@@ -1097,13 +1385,19 @@ impl DesktopFacade {
                 }
             }
             ActiveRecording::Midi {
-                _stream: _,
-                injected: _,
+                _stream,
+                injected,
                 mut writer,
                 monitor: _,
                 start_sample,
                 track,
             } => {
+                drop(_stream);
+                drop(injected);
+                self.recording
+                    .lock()
+                    .map_err(|_| DesktopError::StateLock)?
+                    .transport_guard = None;
                 writer.drain();
                 let (events, dropped) = writer.finish();
                 let stop_offset = self
@@ -1139,15 +1433,16 @@ impl DesktopFacade {
                     .pending = Some(PendingRecordingTake::Midi { batch, dropped });
             }
         }
-        self.recording
-            .lock()
-            .map_err(|_| DesktopError::StateLock)?
-            .status
-            .recording = false;
+        {
+            let mut controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            controller.status.recording = false;
+            controller.transport_guard = None;
+        }
         self.commit_pending_recording_take()
     }
 
     fn commit_pending_recording_take(&self) -> Result<RecordingStatus, DesktopError> {
+        let _import_permit = self.admit_inline_import("Record take")?;
         let mut pending = self
             .recording
             .lock()
@@ -1236,7 +1531,7 @@ impl DesktopFacade {
             eprintln!("float-desktop: could not remove committed temporary take: {error}");
         }
         if let PendingRecordingTake::Midi { dropped, .. } = pending {
-            controller.status.dropped_samples += dropped;
+            controller.status.dropped_samples = dropped;
         }
         controller.pending = None;
         controller.status.recording = false;
@@ -1298,17 +1593,46 @@ impl DesktopFacade {
 
     /// v3 §8 Phase 1: writes one rotating autosave generation.
     pub fn autosave(&self, sequence: u64) -> Result<PathBuf, DesktopError> {
-        Ok(self.service.autosave_project(
+        let result = self.service.autosave_project_status(
             &self.project_dir,
             self.app_version.clone(),
             sequence,
             float_persist::DEFAULT_AUTOSAVE_GENERATIONS,
-        )?)
+        )?;
+        // Service completion order fences caller-thread reply scheduling. A
+        // recovery generation never advances the manual-save commit point.
+        self.saved_state
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?
+            .accept_capture(
+                result.capture_outcome_sequence,
+                result.plugin_state_capture_deferred,
+                result.plugin_state_capture_incomplete,
+                result.recovery_ahead_of_manifest,
+            );
+        Ok(result.path)
     }
 
     /// Returns the current committed revision without building the full state view.
     pub fn revision(&self) -> Result<u64, DesktopError> {
         Ok(self.service.snapshot()?.revision().get())
+    }
+
+    /// Returns the small set of state needed to decide whether autosave should run.
+    ///
+    /// The project snapshot is structurally shared, so this does not build the UI's
+    /// full state projection or clone plug-in parameter metadata. All non-built-in
+    /// instances count, including unavailable instances that should be retried.
+    pub(crate) fn autosave_status(&self) -> Result<(u64, bool, bool), DesktopError> {
+        let snapshot = self.service.snapshot()?;
+        let has_external_plugins = snapshot.project().tracks().iter().any(|track| {
+            track
+                .chain()
+                .iter()
+                .any(|effect| effect.plugin_id().backend != float_core::PluginBackendKind::BuiltIn)
+        });
+        let is_playing = self.service.transport().is_playing();
+        Ok((snapshot.revision().get(), has_external_plugins, is_playing))
     }
 
     /// Subscribes to committed revisions from the Service thread.
@@ -1499,6 +1823,7 @@ impl DesktopFacade {
 
     /// Imports one WAV and commits media, track, and clip creation as one batch.
     pub fn import_media_path(&self, source: &Path) -> Result<CommitView, DesktopError> {
+        let _import_permit = self.admit_inline_import("Import audio")?;
         let snapshot = self.service.snapshot()?;
         let media_id = MediaId::from_uuid(Uuid::new_v4());
         let track_id = TrackId::from_uuid(Uuid::new_v4());
@@ -1581,6 +1906,7 @@ impl DesktopFacade {
         if assignments.is_empty() {
             return Err(DesktopError::NoSamplesToLoad);
         }
+        let _import_permit = self.admit_inline_import(label)?;
         let snapshot = self.service.snapshot()?;
         let plugin_id = instance_plugin_id(&snapshot, instance);
         let mut parameters: Vec<(String, f64)> = assignments
@@ -1819,6 +2145,7 @@ impl DesktopFacade {
 
     /// Renders selected audio clips without track processing and replaces them in one history step.
     pub fn consolidate_clips(&self, clip_ids: Vec<ClipId>) -> Result<CommitView, DesktopError> {
+        let _import_permit = self.admit_inline_import("Consolidate clips")?;
         if clip_ids.is_empty() {
             return Err(DesktopError::InvalidConsolidation);
         }
@@ -2047,15 +2374,39 @@ impl DesktopFacade {
 
     /// Atomically saves the current project and returns the saved revision.
     pub fn save_project(&self) -> Result<u64, DesktopError> {
+        Ok(self
+            .save_project_result()?
+            .manifest()
+            .project_revision()
+            .get())
+    }
+
+    fn save_project_result(&self) -> Result<float_engine::EngineSaveResult, DesktopError> {
         let result = self
             .service
             .save_project(&self.project_dir, self.app_version.clone())?;
         let revision = result.manifest().project_revision().get();
-        *self
-            .last_saved_revision
+        self.saved_state
             .lock()
-            .map_err(|_| DesktopError::StateLock)? = Some(revision);
-        Ok(revision)
+            .map_err(|_| DesktopError::StateLock)?
+            .accept_manual(
+                result.capture_outcome_sequence,
+                revision,
+                result.plugin_state_capture_deferred,
+                result.plugin_state_capture_incomplete,
+            );
+        Ok(result)
+    }
+
+    /// Saves a stopped project before opening another project or creating a template.
+    /// Keeps the current session open if any vendor state is still unavailable.
+    pub fn save_complete_project(&self) -> Result<u64, DesktopError> {
+        self.transport_control(TransportAction::Stop)?;
+        let result = self.save_project_result()?;
+        if result.plugin_state_capture_incomplete || result.plugin_state_capture_deferred {
+            return Err(DesktopError::PluginStateIncomplete);
+        }
+        Ok(result.manifest().project_revision().get())
     }
 
     /// Applies one runtime-only transport action.
@@ -2083,6 +2434,7 @@ impl DesktopFacade {
                 let transport = self.service.transport();
                 Ok(TransportStateView {
                     playing: transport.is_playing(),
+                    plugin_state_capture_active: transport.plugin_state_capture_active(),
                     position_sample: transport.position(),
                     loop_enabled: transport.loop_enabled(),
                     loop_start: transport.loop_start(),
@@ -2329,9 +2681,49 @@ impl DesktopFacade {
         })
     }
 
+    /// Applies one snapshot undo only if it still targets the revision supplied by the caller.
+    pub fn undo_at_revision(
+        &self,
+        expected_revision: u64,
+        confirmed: bool,
+    ) -> Result<HistoryMoveView, DesktopError> {
+        let result = self.service.undo_at_revision(
+            expected_revision,
+            CommandPolicy::for_level(
+                PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                MAX_UI_BATCH_SIZE,
+            ),
+            confirmed,
+        )?;
+        Ok(HistoryMoveView {
+            revision: result.revision().get(),
+            diff_summary: summarize_diff(result.structured_diff()),
+        })
+    }
+
     /// Applies one snapshot redo.
     pub fn redo(&self, confirmed: bool) -> Result<HistoryMoveView, DesktopError> {
         let result = self.service.redo(
+            CommandPolicy::for_level(
+                PermissionLevel::ExecuteDestructiveRequiresConfirm,
+                MAX_UI_BATCH_SIZE,
+            ),
+            confirmed,
+        )?;
+        Ok(HistoryMoveView {
+            revision: result.revision().get(),
+            diff_summary: summarize_diff(result.structured_diff()),
+        })
+    }
+
+    /// Applies one snapshot redo only if it still targets the revision supplied by the caller.
+    pub fn redo_at_revision(
+        &self,
+        expected_revision: u64,
+        confirmed: bool,
+    ) -> Result<HistoryMoveView, DesktopError> {
+        let result = self.service.redo_at_revision(
+            expected_revision,
             CommandPolicy::for_level(
                 PermissionLevel::ExecuteDestructiveRequiresConfirm,
                 MAX_UI_BATCH_SIZE,
@@ -2393,6 +2785,7 @@ impl DesktopFacade {
         };
         TransportView {
             playing: transport.is_playing(),
+            plugin_state_capture_active: transport.plugin_state_capture_active(),
             position_sample,
             musical: MusicalPositionView {
                 bar: u64::try_from(bar_index.saturating_add(1)).unwrap_or(u64::MAX),
@@ -2518,11 +2911,26 @@ struct ImportManagerState {
     /// Once set, no new job may be registered: the runtime is tearing down or handing the
     /// project off, and late work must not attach itself to a project that is going away.
     shutting_down: bool,
+    /// Runtime teardown is permanent; a stale handoff callback cannot reopen admission.
+    terminal_shutdown: bool,
 }
 
 /// Tracks active import jobs, cancels them promptly, and guarantees they are joined.
 pub struct ImportManager {
     state: Mutex<ImportManagerState>,
+    state_changed: Condvar,
+    lifecycle: Mutex<()>,
+}
+
+struct InlineImportPermit {
+    manager: Arc<ImportManager>,
+    job_id: String,
+}
+
+impl Drop for InlineImportPermit {
+    fn drop(&mut self) {
+        self.manager.abandon_pending(&self.job_id);
+    }
 }
 
 impl ImportManager {
@@ -2530,6 +2938,8 @@ impl ImportManager {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(ImportManagerState::default()),
+            state_changed: Condvar::new(),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -2539,7 +2949,7 @@ impl ImportManager {
     /// milliseconds) completed and tried to deregister itself before the registration landed,
     /// leaving a phantom entry that was never cleaned up and could never be cancelled.
     ///
-    /// Returns `false` when the manager is shutting down and the caller must not spawn.
+    /// Returns `false` when shutting down or when the ID belongs to an accepted active job.
     pub fn register_pending(
         &self,
         job_id: String,
@@ -2554,6 +2964,9 @@ impl ImportManager {
             return false;
         }
         Self::reap_locked(&mut state);
+        if state.jobs.contains_key(&job_id) {
+            return false;
+        }
         state.jobs.insert(
             job_id,
             ImportJobRecord {
@@ -2580,12 +2993,14 @@ impl ImportManager {
                 let _ = handle.join();
             }
         }
+        self.state_changed.notify_all();
     }
 
     /// Drops a registration whose worker was never spawned.
     pub fn abandon_pending(&self, job_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.jobs.remove(job_id);
+            self.state_changed.notify_all();
         }
     }
 
@@ -2635,24 +3050,83 @@ impl ImportManager {
     /// After this returns, no import worker is running and none can start, so the caller may
     /// safely tear down or hand off the project the workers were writing into.
     pub fn shutdown(&self) {
-        let handles = {
+        self.close_admission_and_drain(true);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn pause_for_handoff(&self) {
+        self.close_admission_and_drain(false);
+    }
+
+    fn close_admission_and_drain(&self, terminal: bool) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             state.shutting_down = true;
+            state.terminal_shutdown |= terminal;
             for record in state.jobs.values() {
                 record.cancel.store(true, Ordering::SeqCst);
             }
-            std::mem::take(&mut state.jobs)
-                .into_values()
-                .filter_map(|mut record| record.handle.take())
-                .collect::<Vec<_>>()
-        };
-        // Joining outside the lock: a worker may still be emitting its final progress event,
-        // and holding the manager lock across a join is a deadlock waiting to happen.
-        for handle in handles {
-            let _ = handle.join();
         }
+        loop {
+            let handles = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !state.jobs.is_empty()
+                    && state.jobs.values().all(|record| record.handle.is_none())
+                {
+                    // An admitted synchronous writer removes its registration on return. An
+                    // asynchronous start attaches its handle or abandons its registration.
+                    state = self
+                        .state_changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if state.jobs.is_empty() {
+                    break;
+                }
+                let ids = state
+                    .jobs
+                    .iter()
+                    .filter(|(_, record)| record.handle.is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                ids.into_iter()
+                    .filter_map(|id| {
+                        state
+                            .jobs
+                            .remove(&id)
+                            .and_then(|mut record| record.handle.take())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Join outside the registry lock, including workers attached after shutdown began.
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn resume(&self) -> bool {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(mut state) = self.state.lock()
+            && !state.terminal_shutdown
+        {
+            state.shutting_down = false;
+            return true;
+        }
+        false
     }
 }
 
@@ -2665,6 +3139,140 @@ impl Default for ImportManager {
 impl Drop for ImportManager {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod import_handoff_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn terminal_shutdown_cannot_be_reopened_by_handoff_resume() {
+        let manager = ImportManager::new();
+        manager.shutdown();
+        manager.resume();
+        let reopened = manager.register_pending(
+            "late".into(),
+            "late.wav".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        if reopened {
+            manager.abandon_pending("late");
+        }
+        assert!(
+            !reopened,
+            "a stale handoff thaw reopened a terminally stopped writer registry"
+        );
+    }
+
+    #[test]
+    fn duplicate_active_job_id_cannot_replace_an_accepted_registration() {
+        let manager = ImportManager::new();
+        let original_cancel = Arc::new(AtomicBool::new(false));
+        assert!(manager.register_pending(
+            "same-id".into(),
+            "first.wav".into(),
+            original_cancel.clone(),
+            Arc::new(AtomicBool::new(false))
+        ));
+        let duplicate_admitted = manager.register_pending(
+            "same-id".into(),
+            "second.wav".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        manager.cancel("same-id");
+        let original_was_cancelled = original_cancel.load(Ordering::SeqCst);
+        manager.abandon_pending("same-id");
+        assert!(
+            !duplicate_admitted,
+            "a caller replaced a running import with the same job ID"
+        );
+        assert!(
+            original_was_cancelled,
+            "the original accepted job lost its cancellation and shutdown registration"
+        );
+    }
+
+    #[test]
+    fn shutdown_waits_for_accepted_registration_before_handle_attachment() {
+        let manager = Arc::new(ImportManager::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        assert!(manager.register_pending(
+            "accepted".into(),
+            "fixture.wav".into(),
+            cancel.clone(),
+            finished.clone()
+        ));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            finished.store(true, Ordering::SeqCst);
+        });
+        let shutdown_manager = manager.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_manager.shutdown();
+            done_tx.send(()).unwrap();
+        });
+        while !cancel.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let returned_before_attach = done_rx.recv_timeout(Duration::from_millis(30)).is_ok();
+        let attach_manager = manager.clone();
+        let attach = std::thread::spawn(move || attach_manager.attach_handle("accepted", worker));
+        release_tx.send(()).unwrap();
+        attach.join().unwrap();
+        if !returned_before_attach {
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        shutdown.join().unwrap();
+        assert!(
+            !returned_before_attach,
+            "shutdown released an accepted worker before its handle was attached"
+        );
+    }
+
+    #[test]
+    fn handoff_pause_waits_for_synchronous_writer_and_resume_reopens_admission() {
+        let manager = Arc::new(ImportManager::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(manager.register_pending(
+            "inline".into(),
+            "fixture.wav".into(),
+            cancel.clone(),
+            Arc::new(AtomicBool::new(false))
+        ));
+        let shutdown_manager = manager.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_manager.pause_for_handoff();
+            done_tx.send(()).unwrap();
+        });
+        while !cancel.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
+        manager.abandon_pending("inline");
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        shutdown.join().unwrap();
+        assert!(!manager.register_pending(
+            "blocked".into(),
+            "fixture.wav".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false))
+        ));
+        manager.resume();
+        assert!(manager.register_pending(
+            "recovered".into(),
+            "fixture.wav".into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false))
+        ));
+        manager.abandon_pending("recovered");
     }
 }
 
@@ -2867,6 +3475,8 @@ pub struct PluginEditorParameter {
 /// Small coherent projection for a detached plugin editor.
 #[derive(Clone, Debug, Serialize)]
 pub struct PluginEditorState {
+    /// Runtime generation used to invalidate cached metadata after a retry.
+    pub graph_generation: u64,
     /// Stable instance identifier.
     pub instance_id: float_core::InstanceId,
     /// Processor name.
@@ -2977,7 +3587,9 @@ impl DesktopFacade {
         instance: float_core::InstanceId,
     ) -> Result<PluginEditorMeters, String> {
         // Resolve the instance first so a removed editor target reports "not found".
-        self.plugin_editor_state(instance)?;
+        if !self.plugin_instance_exists(instance)? {
+            return Err("plugin instance not found".to_owned());
+        }
         let snapshot = self
             .service
             .query_instance_meters(instance)
@@ -3042,6 +3654,29 @@ impl DesktopFacade {
             .map_err(|e| e.to_string())
     }
 
+    /// Identifies the owning track and one-based insert slot for an editor window.
+    pub(crate) fn plugin_editor_location(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<(String, usize), String> {
+        let snapshot = self
+            .service
+            .snapshot()
+            .map_err(|_| "plugin editor location unavailable".to_owned())?;
+        snapshot
+            .project()
+            .tracks()
+            .iter()
+            .find_map(|track| {
+                track
+                    .chain()
+                    .iter()
+                    .position(|effect| effect.id() == instance)
+                    .map(|slot| (track.name().to_owned(), slot + 1))
+            })
+            .ok_or_else(|| "plugin instance not found".to_owned())
+    }
+
     /// Returns the live native editor handle, if this is an available foreign processor.
     pub fn native_plugin_editor(
         &self,
@@ -3052,12 +3687,127 @@ impl DesktopFacade {
             .map_err(|e| e.to_string())
     }
 
+    /// Checks editor lifetime without formatting every hosted parameter.
+    pub(crate) fn plugin_instance_exists(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<bool, String> {
+        self.plugin_instance_revision(instance)
+            .map(|state| state.exists)
+    }
+
+    /// Reads a cheap coherent revision/existence pair for editor polling.
+    pub(crate) fn plugin_instance_revision(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<float_engine::PluginInstanceRevision, String> {
+        self.service
+            .query_plugin_instance_revision(instance)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Returns no payload when both committed state and the live graph are unchanged.
+    pub fn plugin_editor_state_if_changed(
+        &self,
+        instance: float_core::InstanceId,
+        known_revision: Option<u64>,
+        known_generation: Option<u64>,
+    ) -> Result<Option<PluginEditorState>, String> {
+        if known_revision.is_some() && known_generation.is_some() {
+            let current = self.plugin_instance_revision(instance)?;
+            if !current.exists {
+                return Err("plugin instance not found".to_owned());
+            }
+            if known_revision == Some(current.revision.get())
+                && known_generation == Some(current.graph_generation)
+            {
+                return Ok(None);
+            }
+        }
+        self.plugin_editor_state(instance).map(Some)
+    }
+
+    /// Reads one instance from one immutable engine snapshot.
+    /// Returns only explicit committed parameter overrides, never metadata defaults.
+    pub(crate) fn committed_plugin_parameter_overrides(
+        &self,
+        instance: float_core::InstanceId,
+    ) -> Result<
+        (
+            float_core::PluginBackendKind,
+            u64,
+            std::collections::BTreeMap<String, f64>,
+        ),
+        String,
+    > {
+        let snapshot = self.service.snapshot().map_err(|error| error.to_string())?;
+        let effect = snapshot
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .ok_or_else(|| "plugin instance not found".to_owned())?;
+        Ok((
+            effect.plugin_id().backend,
+            snapshot.revision().get(),
+            effect.params().clone(),
+        ))
+    }
+
     /// Reads one instance from one immutable engine snapshot.
     pub fn plugin_editor_state(
         &self,
         instance: float_core::InstanceId,
     ) -> Result<PluginEditorState, String> {
         let snapshot = self.service.snapshot().map_err(|e| e.to_string())?;
+        self.plugin_editor_state_from_snapshot(&snapshot, instance)
+    }
+
+    /// Reads editor state and its parameter-specific fence in one Service operation.
+    pub fn plugin_editor_gesture_context(
+        &self,
+        instance: float_core::InstanceId,
+        parameter: String,
+        expected_processor: &float_engine::NativePluginEditor,
+    ) -> Result<(PluginEditorState, float_engine::PluginEditorGestureFence), String> {
+        let context = self
+            .service
+            .plugin_editor_gesture_context(instance, parameter.clone(), expected_processor.clone())
+            .map_err(|error| error.to_string())?;
+        let state = self.plugin_editor_state_from_snapshot(&context.snapshot, instance)?;
+        if !state.parameters.iter().any(|item| item.id == parameter) {
+            return Err("plugin parameter not found".to_owned());
+        }
+        Ok((state, context.fence))
+    }
+
+    /// Commits one parameter gesture using the Service-issued per-parameter fence.
+    pub fn commit_plugin_editor_gesture(
+        &self,
+        fence: float_engine::PluginEditorGestureFence,
+        value: f64,
+    ) -> Result<PluginEditorState, String> {
+        let instance = fence.instance();
+        self.service
+            .commit_plugin_editor_gesture(
+                fence,
+                value,
+                user_context(PermissionLevel::ExecuteSafe, false).with_source(ActionSource::Ui),
+            )
+            .map_err(|error| error.to_string())?;
+        // The commit was serialized with token validation. This follow-up read is
+        // only the returned projection; it does not participate in authorization.
+        let snapshot = self.service.snapshot().map_err(|error| error.to_string())?;
+        self.plugin_editor_state_from_snapshot(&snapshot, instance)
+    }
+
+    /// Internal immutable snapshot projection shared by regular reads and gesture begin.
+    fn plugin_editor_state_from_snapshot(
+        &self,
+        snapshot: &float_engine::EngineSnapshot,
+        instance: float_core::InstanceId,
+    ) -> Result<PluginEditorState, String> {
         let effect = snapshot
             .project()
             .tracks()
@@ -3118,6 +3868,7 @@ impl DesktopFacade {
             })
             .collect();
         Ok(PluginEditorState {
+            graph_generation: snapshot.graph_generation(),
             instance_id: instance,
             name: effect.plugin_id().id.clone(),
             plugin_id: effect.plugin_id().clone(),
@@ -3215,4 +3966,21 @@ fn pcm_f32_to_le_bytes(samples: &[f32]) -> Vec<u8> {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     bytes
+}
+
+#[cfg(test)]
+mod recording_input_selection_tests {
+    use super::audio_input_device_id;
+
+    #[test]
+    fn legacy_empty_input_source_uses_default_without_rewriting_real_ids() {
+        assert_eq!(audio_input_device_id(None), None);
+        assert_eq!(audio_input_device_id(Some("")), None);
+        assert_eq!(audio_input_device_id(Some(" \t ")), None);
+        assert_eq!(audio_input_device_id(Some("midir:2")), None);
+        assert_eq!(
+            audio_input_device_id(Some("  device-id  ")),
+            Some("  device-id  ".to_owned())
+        );
+    }
 }

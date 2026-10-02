@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
+import { formatMessage } from "./i18n";
+import { ResyncCoordinator } from "./resync";
 import {
   addPreviewToCacheBudget,
   decodePreviewPcm,
@@ -346,6 +348,7 @@ describe("VST3 parameter editor helpers", () => {
     const unset = metadataForEffect(effect, metadata).find((item) => item.paramId === "vst3:9");
 
     expect(unset?.value).toBe(0.35);
+    expect(unset?.metadata.name).toBe("Mix (0–1)");
   });
 
   it("creates set_effect_param batches for the existing Core command", () => {

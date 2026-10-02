@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <array>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +36,61 @@ using namespace Steinberg;
 using namespace Steinberg::Vst;
 
 static constexpr int32_t kMaxAudioBuses = 16;
+using FloatVst3ResizeViewCallback = int32_t (*)(void*, int32_t, int32_t);
+// AppKit view dimensions are UI points. Reject malformed/unbounded plug-in
+// requests before they reach NSWindow allocation or signed arithmetic.
+static constexpr int64_t kMaxNativeEditorDimension = 16384;
+
+class FloatVst3EditorFrame final : public IPlugFrame {
+public:
+    FloatVst3EditorFrame(void* context, IPlugView* view,
+                         FloatVst3ResizeViewCallback callback)
+        : context_(context), view_(view), callback_(callback) {}
+
+    tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+        if (!obj) return kInvalidArgument;
+        if (FUnknownPrivate::iidEqual(iid, IPlugFrame_iid) ||
+            FUnknownPrivate::iidEqual(iid, FUnknown::iid)) {
+            *obj = static_cast<IPlugFrame*>(this);
+            addRef();
+            return kResultOk;
+        }
+        *obj = nullptr;
+        return kNoInterface;
+    }
+    uint32 PLUGIN_API addRef() override { return ++refs_; }
+    uint32 PLUGIN_API release() override {
+        const auto refs = --refs_;
+        if (refs == 0) delete this;
+        return refs;
+    }
+    tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* new_size) override {
+        if (!view || !new_size || view != view_) return kInvalidArgument;
+        const auto width = static_cast<int64_t>(new_size->right) - new_size->left;
+        const auto height = static_cast<int64_t>(new_size->bottom) - new_size->top;
+        if (width <= 0 || height <= 0 || width > kMaxNativeEditorDimension ||
+            height > kMaxNativeEditorDimension) {
+            return kInvalidArgument;
+        }
+        const auto callback = callback_.load(std::memory_order_acquire);
+        void* const context = context_.load(std::memory_order_acquire);
+        if (!callback || !context) return kResultFalse;
+        return callback(context, static_cast<int32_t>(width), static_cast<int32_t>(height)) != 0
+                   ? kResultTrue
+                   : kResultFalse;
+    }
+
+    void deactivate() {
+        callback_.store(nullptr, std::memory_order_release);
+        context_.store(nullptr, std::memory_order_release);
+    }
+
+private:
+    std::atomic<uint32> refs_ {1};
+    std::atomic<void*> context_;
+    IPlugView* const view_;
+    std::atomic<FloatVst3ResizeViewCallback> callback_;
+};
 
 struct FloatVst3BusInfo {
     int32_t index;
@@ -412,8 +469,57 @@ public:
         editor_callback = callback;
     }
 
-    void set_editor_callbacks_suppressed(bool suppressed) {
-        suppress_editor_callbacks.store(suppressed, std::memory_order_release);
+    void suppress_parameter_echo(ParamID parameter, ParamValue value) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto bits = value_bits(value);
+        std::lock_guard lock(echo_mutex);
+        EchoSlot* available = nullptr;
+        EchoSlot* oldest = &echoes.front();
+        for (auto& slot : echoes) {
+            if (slot.active && slot.expires <= now) slot.active = false;
+            if (slot.active && slot.parameter == parameter) {
+                // Only one host-originated echo is meaningful per parameter.
+                // A later restore supersedes any older expected value.
+                slot.value_bits = bits;
+                slot.expires = now + kEchoLifetime;
+                return;
+            }
+            if (!slot.active && !available) available = &slot;
+            if (slot.expires < oldest->expires) oldest = &slot;
+        }
+        EchoSlot& slot = available ? *available : *oldest;
+        slot.parameter = parameter;
+        slot.value_bits = bits;
+        slot.expires = now + kEchoLifetime;
+        slot.active = true;
+    }
+
+    bool consume_parameter_echo(ParamID parameter, ParamValue value) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto bits = value_bits(value);
+        std::lock_guard lock(echo_mutex);
+        for (auto& slot : echoes) {
+            if (slot.active && slot.expires <= now) slot.active = false;
+            if (slot.active && slot.parameter == parameter) {
+                const bool exact_echo = slot.value_bits == bits;
+                // The first non-matching user edit supersedes a restore echo.
+                // Clear it immediately so a quick V→other→V sequence cannot
+                // swallow the final genuine return to V.
+                slot.active = false;
+                if (exact_echo) return true;
+            }
+        }
+        return false;
+    }
+
+    void discard_parameter_echo(ParamID parameter, ParamValue value) {
+        const auto bits = value_bits(value);
+        std::lock_guard lock(echo_mutex);
+        for (auto& slot : echoes) {
+            if (slot.active && slot.parameter == parameter && slot.value_bits == bits) {
+                slot.active = false;
+            }
+        }
     }
 
     tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
@@ -430,29 +536,50 @@ public:
     uint32 PLUGIN_API release() override { return 1000; }
 
     tresult PLUGIN_API beginEdit(ParamID parameter) override {
-        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+        if (editor_callback) {
+            // Repeated BeginEdit for an already-open parameter is a duplicate
+            // notification, not a replacement gesture. Keep the original ID so
+            // the eventual PerformEdit/EndEdit still closes the decoder's slot.
+            if (gesture_slot(parameter, false)) return kResultOk;
             auto *slot = gesture_slot(parameter, true);
-            const uint64_t gesture = slot ? (slot->gesture = next_gesture++) : 0;
+            const uint64_t gesture = slot ? (slot->gesture = allocate_gesture()) : 0;
             editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
                             gesture);
         }
         return kResultOk;
     }
     tresult PLUGIN_API performEdit(ParamID parameter, ParamValue value) override {
-        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+        if (editor_callback) {
+            if (consume_parameter_echo(parameter, value)) return kResultOk;
             const auto *slot = gesture_slot(parameter, false);
-            editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
-                            slot ? slot->gesture : 0);
+            if (slot) {
+                editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
+                                slot->gesture);
+            } else {
+                // Some controllers report a value without beginEdit/endEdit.
+                // Give each such edit a complete, nonzero gesture so the host can
+                // commit it without leaving a gesture slot active.
+                const uint64_t gesture = allocate_gesture();
+                editor_callback(editor_context, 5, static_cast<uint32_t>(parameter), 0.0,
+                                gesture);
+                editor_callback(editor_context, 6, static_cast<uint32_t>(parameter), value,
+                                gesture);
+                editor_callback(editor_context, 7, static_cast<uint32_t>(parameter), 0.0,
+                                gesture);
+            }
         }
         return kResultOk;
     }
     tresult PLUGIN_API endEdit(ParamID parameter) override {
-        if (editor_callback && !suppress_editor_callbacks.load(std::memory_order_acquire)) {
+        if (editor_callback) {
             const auto *slot = gesture_slot(parameter, false);
             editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
                             slot ? slot->gesture : 0);
         }
-        if (auto *slot = gesture_slot(parameter, false)) slot->active = false;
+        if (auto *slot = gesture_slot(parameter, false)) {
+            slot->active = false;
+            slot->gesture = 0;
+        }
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
@@ -466,11 +593,30 @@ public:
     }
 
 private:
+    // Match the maximum controller-drain batch so every distinct queued value
+    // can carry its own narrow echo filter without an unbounded side queue.
+    static constexpr size_t kSuppressedEchoCapacity = kOutputParameterQueueCapacity;
+    static constexpr auto kEchoLifetime = std::chrono::milliseconds(500);
+
     struct GestureSlot {
         ParamID parameter {kNoParamId};
         uint64_t gesture {0};
         bool active {false};
     };
+
+    struct EchoSlot {
+        ParamID parameter {kNoParamId};
+        uint64_t value_bits {0};
+        std::chrono::steady_clock::time_point expires {};
+        bool active {false};
+    };
+
+    static uint64_t value_bits(ParamValue value) {
+        static_assert(sizeof(value) == sizeof(uint64_t));
+        uint64_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
 
     GestureSlot* gesture_slot(ParamID parameter, bool activate) {
         for (auto &slot : gestures) {
@@ -487,6 +633,12 @@ private:
         return nullptr;
     }
 
+    uint64_t allocate_gesture() {
+        uint64_t gesture = next_gesture++;
+        if (gesture == 0) gesture = next_gesture++;
+        return gesture;
+    }
+
     const GestureSlot* gesture_slot(ParamID parameter, bool activate) const {
         return const_cast<FloatComponentHandler *>(this)->gesture_slot(parameter, activate);
     }
@@ -494,9 +646,10 @@ private:
     std::atomic<uint32_t>* restart_flags {nullptr};
     void* editor_context {nullptr};
     EditorEventCallback editor_callback {nullptr};
-    std::atomic<bool> suppress_editor_callbacks {false};
     uint64_t next_gesture {1};
     std::array<GestureSlot, 32> gestures {};
+    std::mutex echo_mutex;
+    std::array<EchoSlot, kSuppressedEchoCapacity> echoes {};
 };
 
 struct FloatVst3Handle {
@@ -903,6 +1056,55 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
 extern "C" {
 
 // Boundary regression for readers that request fixed chunks through IBStream.
+struct FloatVst3FrameResizeProbe {
+    int32_t calls;
+    int32_t width;
+    int32_t height;
+};
+
+int32_t float_vst3_frame_resize_probe(void* context, int32_t width, int32_t height) {
+    auto* probe = static_cast<FloatVst3FrameResizeProbe*>(context);
+    ++probe->calls;
+    probe->width = width;
+    probe->height = height;
+    return 1;
+}
+
+void* float_vst3_editor_frame_create(IPlugView* view, void* context,
+                                     FloatVst3ResizeViewCallback callback);
+
+int32_t float_vst3_editor_frame_contract() {
+    FloatVst3FrameResizeProbe probe {};
+    FloatVst3FrameResizeProbe unrelated_context {};
+    auto* expected_view = reinterpret_cast<IPlugView*>(&unrelated_context);
+    auto* frame = static_cast<FloatVst3EditorFrame*>(float_vst3_editor_frame_create(
+        expected_view, &probe, float_vst3_frame_resize_probe));
+    if (!frame) return 0;
+    ViewRect rect {0, 0, 640, 480};
+    const auto first = frame->resizeView(expected_view, &rect);
+    const auto wrong_view = frame->resizeView(reinterpret_cast<IPlugView*>(2), &rect);
+    ViewRect inverted {0, 0, -1, 480};
+    ViewRect overflowed {std::numeric_limits<int32>::min(), 0,
+                         std::numeric_limits<int32>::max(), 480};
+    ViewRect oversized {0, 0, static_cast<int32>(kMaxNativeEditorDimension + 1), 480};
+    const auto invalid_rect = frame->resizeView(expected_view, &inverted);
+    const auto overflow_rect = frame->resizeView(expected_view, &overflowed);
+    const auto oversized_rect = frame->resizeView(expected_view, &oversized);
+    frame->deactivate();
+    const auto after_deactivate = frame->resizeView(expected_view, &rect);
+    const auto calls = probe.calls;
+    const auto width = probe.width;
+    const auto height = probe.height;
+    frame->release();
+    return first == kResultTrue && wrong_view == kInvalidArgument &&
+                   invalid_rect == kInvalidArgument && overflow_rect == kInvalidArgument &&
+                   oversized_rect == kInvalidArgument &&
+                   after_deactivate == kResultFalse && calls == 1 &&
+                   width == 640 && height == 480
+               ? 1
+               : 0;
+}
+
 int32_t float_vst3_state_stream_contract() {
     const uint8_t source[] {1, 2, 3, 4, 5};
     MemoryStateStream stream(source, sizeof(source));
@@ -1081,7 +1283,6 @@ int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
     const uint64_t first = read + 1;
     int32_t drained = 0;
     bool failed = false;
-    handle->handler.set_editor_callbacks_suppressed(true);
     for (uint64_t sequence = first; sequence <= published; ++sequence) {
         auto& slot = handle->output_parameter_queue[sequence % kOutputParameterQueueCapacity];
         if (slot.sequence.load(std::memory_order_acquire) != sequence) {
@@ -1097,13 +1298,14 @@ int32_t float_vst3_drain_processor_parameter_changes(FloatVst3Handle* handle) {
         ParamValue value = 0.0;
         static_assert(sizeof(value_bits) == sizeof(value));
         std::memcpy(&value, &value_bits, sizeof(value));
+        handle->handler.suppress_parameter_echo(parameter_id, value);
         if (handle->controller->setParamNormalized(parameter_id, value) != kResultOk) {
+            handle->handler.discard_parameter_echo(parameter_id, value);
             failed = true;
         } else {
             ++drained;
         }
     }
-    handle->handler.set_editor_callbacks_suppressed(false);
     handle->output_parameter_read_sequence.store(published, std::memory_order_release);
     return failed ? -1 : drained;
 }
@@ -1191,6 +1393,182 @@ int32_t float_vst3_test_output_parameter_queue() {
                          full->output_parameter_overflow_count.load(std::memory_order_acquire) == 1;
     delete full;
     return full_ok ? 1 : 0;
+}
+
+struct FloatVst3GestureProbe {
+    struct Event {
+        uint32_t kind;
+        uint32_t parameter;
+        double value;
+        uint64_t gesture;
+    };
+    std::array<Event, 80> events {};
+    size_t count {0};
+};
+
+static void float_vst3_gesture_probe_callback(void *context, uint32_t kind,
+                                             uint32_t parameter, double value,
+                                             uint64_t gesture) {
+    auto *probe = static_cast<FloatVst3GestureProbe *>(context);
+    if (probe->count < probe->events.size()) {
+        probe->events[probe->count++] = {kind, parameter, value, gesture};
+    }
+}
+
+// Test-only boundary probe for bare and overlapping controller edits.
+int32_t float_vst3_test_editor_gesture_sequence() {
+    FloatComponentHandler handler;
+    FloatVst3GestureProbe probe {};
+    handler.set_editor_event_sink(&probe, float_vst3_gesture_probe_callback);
+
+    handler.performEdit(10, 0.1);
+    handler.performEdit(10, 0.2);
+    handler.beginEdit(20);
+    handler.performEdit(20, 0.3);
+    handler.performEdit(21, 0.4);
+    handler.endEdit(20);
+    handler.performEdit(20, 0.5);
+
+    if (probe.count != 15) return 0;
+    const auto is_synthetic_triplet = [&probe](size_t offset, uint32_t parameter,
+                                              double value) {
+        const auto &begin = probe.events[offset];
+        const auto &perform = probe.events[offset + 1];
+        const auto &end = probe.events[offset + 2];
+        return begin.kind == 5 && perform.kind == 6 && end.kind == 7 &&
+               begin.parameter == parameter && perform.parameter == parameter &&
+               end.parameter == parameter && perform.value == value &&
+               begin.gesture != 0 && begin.gesture == perform.gesture &&
+               begin.gesture == end.gesture;
+    };
+    if (!is_synthetic_triplet(0, 10, 0.1) || !is_synthetic_triplet(3, 10, 0.2) ||
+        !is_synthetic_triplet(8, 21, 0.4) || !is_synthetic_triplet(12, 20, 0.5)) return 0;
+
+    const auto &explicit_begin = probe.events[6];
+    const auto &explicit_perform = probe.events[7];
+    const auto &explicit_end = probe.events[11];
+    const bool result = explicit_begin.kind == 1 && explicit_begin.parameter == 20 &&
+                        explicit_perform.kind == 2 && explicit_perform.parameter == 20 &&
+                        explicit_end.kind == 3 && explicit_end.parameter == 20 &&
+                        explicit_begin.gesture != 0 &&
+                        explicit_begin.gesture == explicit_perform.gesture &&
+                        explicit_begin.gesture == explicit_end.gesture &&
+                        probe.events[0].gesture != probe.events[3].gesture;
+    if (!result) return 0;
+
+    FloatComponentHandler full_handler;
+    FloatVst3GestureProbe full_probe {};
+    full_handler.set_editor_event_sink(&full_probe, float_vst3_gesture_probe_callback);
+    for (ParamID parameter = 100; parameter < 132; ++parameter) {
+        full_handler.beginEdit(parameter);
+    }
+    full_handler.performEdit(200, 0.6);
+    for (ParamID parameter = 100; parameter < 132; ++parameter) {
+        full_handler.endEdit(parameter);
+    }
+    full_handler.beginEdit(200);
+    full_handler.performEdit(200, 0.7);
+    full_handler.endEdit(200);
+
+    if (full_probe.count != 70) return 0;
+    const auto &bare_begin = full_probe.events[32];
+    const auto &bare_perform = full_probe.events[33];
+    const auto &bare_end = full_probe.events[34];
+    const auto &reused_begin = full_probe.events[67];
+    const auto &reused_perform = full_probe.events[68];
+    const auto &reused_end = full_probe.events[69];
+    if (bare_begin.kind != 5 || bare_perform.kind != 6 || bare_end.kind != 7 ||
+        bare_begin.parameter != 200 || bare_perform.parameter != 200 ||
+        bare_end.parameter != 200 || bare_begin.gesture == 0 ||
+        bare_begin.gesture != bare_perform.gesture || bare_begin.gesture != bare_end.gesture ||
+        reused_begin.kind != 1 || reused_perform.kind != 2 || reused_end.kind != 3 ||
+        reused_begin.parameter != 200 || reused_perform.parameter != 200 ||
+        reused_end.parameter != 200 || reused_begin.gesture == 0 ||
+        reused_begin.gesture != reused_perform.gesture ||
+        reused_begin.gesture != reused_end.gesture ||
+        bare_begin.gesture == reused_begin.gesture) return 0;
+    for (size_t index = 0; index < 32; ++index) {
+        if (full_probe.events[index].gesture == bare_begin.gesture) return 0;
+    }
+    return 1;
+}
+
+int32_t float_vst3_test_editor_echo_filter_scope() {
+    FloatComponentHandler handler;
+    FloatVst3GestureProbe probe {};
+    handler.set_editor_event_sink(&probe, float_vst3_gesture_probe_callback);
+
+    // A restore echo is only allowed to suppress the exact matching value for
+    // one parameter. Gesture boundaries and edits to other parameters remain
+    // visible to the sandbox consumer.
+    handler.suppress_parameter_echo(40, 0.25);
+    handler.beginEdit(40);
+    handler.performEdit(40, 0.25);
+    handler.endEdit(40);
+    handler.performEdit(41, 0.75);
+
+    if (probe.count != 5) return 0;
+    const auto &begin = probe.events[0];
+    const auto &end = probe.events[1];
+    const auto &other_begin = probe.events[2];
+    const auto &other_perform = probe.events[3];
+    const auto &other_end = probe.events[4];
+    if (!(begin.kind == 1 && begin.parameter == 40 && end.kind == 3 && end.parameter == 40 &&
+          begin.gesture != 0 && begin.gesture == end.gesture && other_begin.kind == 5 &&
+          other_begin.parameter == 41 && other_perform.kind == 6 &&
+          other_perform.parameter == 41 && other_perform.value == 0.75 && other_end.kind == 7 &&
+          other_end.parameter == 41 && other_begin.gesture == other_perform.gesture &&
+          other_begin.gesture == other_end.gesture)) {
+        return 0;
+    }
+
+    // Matching is one-shot; a later genuine edit to the same value is retained.
+    handler.performEdit(40, 0.25);
+    if (probe.count != 8 || probe.events[5].kind != 5 || probe.events[5].parameter != 40 ||
+        probe.events[6].kind != 6 || probe.events[6].parameter != 40 ||
+        probe.events[7].kind != 7 || probe.events[7].parameter != 40) {
+        return 0;
+    }
+
+    // A controller that never echoes must not leave a filter able to swallow a
+    // later genuine edit of the same parameter and value.
+    handler.suppress_parameter_echo(42, 0.33);
+    std::this_thread::sleep_for(std::chrono::milliseconds(550));
+    handler.performEdit(42, 0.33);
+    if (probe.count != 11 || probe.events[8].kind != 5 || probe.events[8].parameter != 42 ||
+        probe.events[9].kind != 6 || probe.events[9].parameter != 42 ||
+        probe.events[10].kind != 7 || probe.events[10].parameter != 42) return 0;
+
+    // A different user value invalidates the pending restore echo. Returning
+    // to the old restored value inside the same window must remain observable.
+    handler.suppress_parameter_echo(43, 0.4);
+    handler.performEdit(43, 0.2);
+    handler.performEdit(43, 0.4);
+    return probe.count == 17 && probe.events[11].kind == 5 && probe.events[11].parameter == 43 &&
+                   probe.events[12].kind == 6 && probe.events[12].value == 0.2 &&
+                   probe.events[14].kind == 5 && probe.events[14].parameter == 43 &&
+                   probe.events[15].kind == 6 && probe.events[15].value == 0.4 &&
+                   probe.events[16].kind == 7
+               ? 1
+               : 0;
+}
+
+int32_t float_vst3_test_duplicate_begin_converges() {
+    FloatComponentHandler handler;
+    FloatVst3GestureProbe probe {};
+    handler.set_editor_event_sink(&probe, float_vst3_gesture_probe_callback);
+    handler.beginEdit(55);
+    handler.beginEdit(55);
+    handler.performEdit(55, 0.5);
+    handler.endEdit(55);
+    if (probe.count != 3) return 0;
+    const auto &first = probe.events[0];
+    const auto &perform = probe.events[1];
+    const auto &end = probe.events[2];
+    return first.kind == 1 && perform.kind == 2 && end.kind == 3 && first.gesture != 0 &&
+                   first.gesture == perform.gesture && first.gesture == end.gesture
+               ? 1
+               : 0;
 }
 
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
@@ -1326,9 +1704,11 @@ int32_t float_vst3_restore_controller_param(FloatVst3Handle* handle, uint32_t pa
         return 0;
     }
     normalized = std::clamp(normalized, 0.0, 1.0);
-    handle->handler.set_editor_callbacks_suppressed(true);
+    handle->handler.suppress_parameter_echo(param_id, normalized);
     const auto result = handle->controller->setParamNormalized(param_id, normalized);
-    handle->handler.set_editor_callbacks_suppressed(false);
+    if (result != kResultOk) {
+        handle->handler.discard_parameter_echo(param_id, normalized);
+    }
     return result == kResultOk ? 1 : 0;
 }
 
@@ -1466,6 +1846,18 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
     data.inputEvents = &handle->input_events;
     data.processContext = &handle->context;
     auto result = handle->processor->process(data);
+    if (result == kResultOk) {
+        // Output AudioBusBuffers are reused across calls. Honor per-channel
+        // silence flags so a plug-in that leaves a flagged channel unwritten
+        // cannot replay samples from the previous block.
+        for (int32_t bus = 0; bus < output_count; ++bus) {
+            auto& output = handle->output_buses[bus];
+            for (int32_t channel = 0; channel < output.numChannels; ++channel) {
+                if ((output.silenceFlags & (1ULL << channel)) == 0) continue;
+                std::fill_n(output.channelBuffers32[channel], frames, 0.0f);
+            }
+        }
+    }
     handle->input_params.clear();
     handle->input_events.clear();
 
@@ -1604,6 +1996,27 @@ int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const cha
 int32_t float_vst3_view_removed(IPlugView* view) {
     if (!view) return 0;
     return view->removed() == kResultOk ? 1 : 0;
+}
+
+void* float_vst3_editor_frame_create(IPlugView* view, void* context,
+                                     FloatVst3ResizeViewCallback callback) {
+    if (!context || !view || !callback) return nullptr;
+    return new FloatVst3EditorFrame(context, view, callback);
+}
+
+void float_vst3_editor_frame_deactivate(void* raw) {
+    if (!raw) return;
+    static_cast<FloatVst3EditorFrame*>(raw)->deactivate();
+}
+
+void float_vst3_editor_frame_release(void* raw) {
+    if (!raw) return;
+    static_cast<FloatVst3EditorFrame*>(raw)->release();
+}
+
+int32_t float_vst3_view_set_frame(IPlugView* view, void* frame) {
+    if (!view) return 0;
+    return view->setFrame(static_cast<FloatVst3EditorFrame*>(frame)) == kResultOk ? 1 : 0;
 }
 
 } // extern "C"

@@ -1430,6 +1430,7 @@ version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
  "basedrop",
+ "blake3",
  "cpal",
  "float-clap-host-adapter",
  "float-core",
@@ -1530,6 +1531,7 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.18",
  "uuid",
  "windows-sys 0.61.2",

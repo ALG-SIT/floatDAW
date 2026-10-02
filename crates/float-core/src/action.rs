@@ -241,6 +241,8 @@ fn command_label(kind: CommandKind) -> &'static str {
         LoadPluginPreset => "Load effect preset",
         ReplacePluginChain => "Replace effects",
         AddAutomationPoint => "Add automation point",
+        UpdateAutomationPoint => "Adjust automation point",
+        DeleteAutomationPoint => "Delete automation point",
         SetAutomationCurve => "Adjust automation",
         ClearAutomation => "Clear automation",
         UpsertSend => "Adjust send",
@@ -294,10 +296,17 @@ fn command_scope(kind: CommandKind) -> ActionScope {
         | DeleteMidiEvents | MoveMidiEvents | SetMidiEventValue | DuplicateClip | SetClipMuted
         | SetClipColor | QuantizeNotes | TransposeNotes | HumanizeNotes | LegatoNotes
         | SetClipReversed => ActionScope::Clip,
-        InsertEffect | SetEffectParam | SetEffectEnabled | SetPluginMedia | LoadPluginPreset
-        | ReplacePluginChain | AddAutomationPoint | SetAutomationCurve | ClearAutomation => {
-            ActionScope::Device
-        }
+        InsertEffect
+        | SetEffectParam
+        | SetEffectEnabled
+        | SetPluginMedia
+        | LoadPluginPreset
+        | ReplacePluginChain
+        | AddAutomationPoint
+        | UpdateAutomationPoint
+        | DeleteAutomationPoint
+        | SetAutomationCurve
+        | ClearAutomation => ActionScope::Device,
     }
 }
 
@@ -313,5 +322,11 @@ mod tests {
         let ids: HashSet<_> = registry.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids.len(), registry.len());
         assert!(ids.contains("command.set_effect_param"));
+        assert!(ids.contains("command.update_automation_point"));
+        assert!(ids.contains("command.delete_automation_point"));
+        assert_eq!(
+            command_capability(CommandKind::DeleteAutomationPoint).permission_class(),
+            PermissionClass::Destructive
+        );
     }
 }

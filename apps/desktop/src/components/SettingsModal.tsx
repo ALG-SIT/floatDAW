@@ -388,7 +388,7 @@ export default function SettingsModal({
                   })
                 }
               >
-                <option value="">{t("settings.systemDefault")}</option>
+                <option value="">{t("settings.projectSampleRate")}</option>
                 {SAMPLE_RATES.map((rate) => (
                   <option key={rate} value={rate}>
                     {(rate / 1000).toFixed(1)} kHz

@@ -1,7 +1,194 @@
 //! Runtime-only transport ownership; transport is not a project Command.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+const PLAYING: u8 = 1;
+const CAPTURING_PLUGIN_STATE: u8 = 2;
+const RECORDING: u8 = 4;
+const HANDOFF_FROZEN: u8 = 8;
+const SEEKING: u8 = 16;
+const SETTING_LOOP: u8 = 32;
+
+/// Reserves live recording against stopped-only plug-in state capture.
+/// Dropping the guard ends only the recording reservation, preserving Play/Stop.
+pub struct RecordingGuard {
+    transport: TransportControl,
+}
+
+impl Drop for RecordingGuard {
+    fn drop(&mut self) {
+        self.transport
+            .shared
+            .activity
+            .fetch_and(!RECORDING, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct PluginStateCaptureGuard {
+    transport: TransportControl,
+}
+
+impl Drop for PluginStateCaptureGuard {
+    fn drop(&mut self) {
+        // Releasing capture never starts or resumes playback.
+        self.transport
+            .shared
+            .activity
+            .fetch_and(!CAPTURING_PLUGIN_STATE, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn racing_play_and_capture_have_only_one_reservation_owner() {
+        let (transport, _) = transport_pair();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let play_transport = transport.clone();
+        let play_barrier = Arc::clone(&barrier);
+        let play = std::thread::spawn(move || {
+            play_barrier.wait();
+            let started = play_transport.play();
+            play_barrier.wait();
+            started
+        });
+        let capture_barrier = Arc::clone(&barrier);
+        let capture = std::thread::spawn(move || {
+            capture_barrier.wait();
+            let guard = transport.begin_plugin_state_capture();
+            let captured = guard.is_some();
+            // Keep capture reserved until the racing Play has also completed.
+            capture_barrier.wait();
+            drop(guard);
+            captured
+        });
+        barrier.wait();
+        barrier.wait();
+        assert_ne!(play.join().unwrap(), capture.join().unwrap());
+    }
+
+    #[test]
+    fn stopped_capture_excludes_play_and_stop_does_not_unlock_it() {
+        let (transport, _) = transport_pair();
+        let capture = transport.begin_plugin_state_capture().unwrap();
+        assert!(transport.plugin_state_capture_active());
+        assert!(!transport.play());
+        transport.stop();
+        assert!(transport.begin_plugin_state_capture().is_none());
+        assert!(!transport.play());
+        drop(capture);
+        assert!(!transport.is_playing());
+        assert!(transport.play());
+    }
+
+    #[test]
+    fn capture_does_not_stop_an_existing_play_request() {
+        let (transport, _) = transport_pair();
+        assert!(transport.play());
+        assert!(transport.begin_plugin_state_capture().is_none());
+        assert!(transport.is_playing());
+    }
+
+    #[test]
+    fn stop_epoch_preserves_a_stop_play_edge_between_audio_callbacks() {
+        let (transport, state) = transport_pair();
+        assert!(transport.play());
+        transport.stop();
+        assert!(transport.play());
+        assert!(transport.is_playing());
+        assert_eq!(state.stop_epoch(), 1);
+        transport.stop();
+        assert_eq!(state.stop_epoch(), 2);
+        transport.stop();
+        assert_eq!(state.stop_epoch(), 2);
+    }
+
+    #[test]
+    fn recording_excludes_capture_even_before_play_and_after_stop() {
+        let (transport, state) = transport_pair();
+        let recording = transport.begin_recording().unwrap();
+        assert!(!transport.is_playing());
+        assert!(transport.is_recording());
+        assert!(state.recording());
+        assert!(transport.begin_recording().is_none());
+        assert!(transport.begin_plugin_state_capture().is_none());
+        assert!(transport.play());
+        transport.stop();
+        assert!(transport.begin_plugin_state_capture().is_none());
+        drop(recording);
+        assert!(!state.recording());
+        let capture = transport.begin_plugin_state_capture().unwrap();
+        assert!(transport.begin_recording().is_none());
+        drop(capture);
+        assert!(transport.begin_recording().is_some());
+    }
+
+    #[test]
+    fn handoff_freeze_stops_play_blocks_new_transport_and_recording_but_allows_final_capture() {
+        let (transport, state) = transport_pair();
+        assert!(transport.play());
+        assert!(transport.begin_handoff_freeze());
+        assert!(!transport.is_playing());
+        assert!(!transport.play());
+        assert!(transport.begin_recording().is_none());
+        assert!(!transport.seek(1234));
+        assert_eq!(transport.position(), 0);
+
+        let capture = transport
+            .begin_plugin_state_capture()
+            .expect("final handoff save may capture while editing is frozen");
+        assert!(transport.plugin_state_capture_active());
+        drop(capture);
+        transport.stop();
+        assert!(state.stop_epoch() > 0);
+
+        transport.end_handoff_freeze();
+        assert!(transport.seek(1234));
+        assert_eq!(transport.position(), 1234);
+        assert!(transport.play());
+    }
+
+    #[test]
+    fn handoff_freeze_fails_closed_while_a_transport_mutation_is_in_flight() {
+        let (transport, _) = transport_pair();
+        transport
+            .shared
+            .activity
+            .fetch_or(SEEKING, Ordering::AcqRel);
+        assert!(!transport.begin_handoff_freeze());
+        transport
+            .shared
+            .activity
+            .fetch_and(!SEEKING, Ordering::AcqRel);
+
+        transport
+            .shared
+            .activity
+            .fetch_or(SETTING_LOOP, Ordering::AcqRel);
+        assert!(!transport.begin_handoff_freeze());
+        transport
+            .shared
+            .activity
+            .fetch_and(!SETTING_LOOP, Ordering::AcqRel);
+        assert!(transport.begin_handoff_freeze());
+        transport.end_handoff_freeze();
+    }
+
+    #[test]
+    fn seek_during_callback_wins_over_old_position_publication() {
+        let (transport, state) = transport_pair();
+        transport.seek(100);
+        let callback_position = state.position();
+        transport.seek(200_000);
+        state.advance_if_unchanged(callback_position, 356);
+        assert_eq!(transport.position(), 200_000);
+        state.advance_if_unchanged(200_000, 200_256);
+        assert_eq!(transport.position(), 200_256);
+    }
+}
 
 /// v3 §5 Service-side Play/Stop/Seek control.
 #[derive(Clone, Debug)]
@@ -10,30 +197,138 @@ pub struct TransportControl {
 }
 
 impl TransportControl {
+    // Equivalent CAS loop to atomic fetch_update, which Rust 1.99 deprecates.
+    // Keep AcqRel/Acquire ordering and the Rust 1.89 minimum without requiring
+    // the newly named try_update API. The closure may run again after a race.
+    fn update_activity(&self, update: impl Fn(u8) -> Option<u8>) -> Result<u8, u8> {
+        let mut state = self.shared.activity.load(Ordering::Acquire);
+        loop {
+            let next = update(state).ok_or(state)?;
+            match self.shared.activity.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return Ok(previous),
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
+    /// Starts a recording reservation unless capture or another recording owns it.
+    /// Keep the returned guard until the input stream has stopped.
+    pub fn begin_recording(&self) -> Option<RecordingGuard> {
+        self.update_activity(|state| {
+            (state & (CAPTURING_PLUGIN_STATE | RECORDING | HANDOFF_FROZEN) == 0)
+                .then_some(state | RECORDING)
+        })
+        .ok()?;
+        Some(RecordingGuard {
+            transport: self.clone(),
+        })
+    }
+
+    /// Reports a live input capture, including recording before timeline playback.
+    pub fn is_recording(&self) -> bool {
+        self.shared.activity.load(Ordering::Acquire) & RECORDING != 0
+    }
+
     /// Starts timeline advancement from the current position.
-    pub fn play(&self) {
-        self.shared.playing.store(true, Ordering::Release);
+    /// Returns false while state capture or project handoff owns the transport.
+    pub fn play(&self) -> bool {
+        self.update_activity(|state| {
+            (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0).then_some(state | PLAYING)
+        })
+        .is_ok()
     }
 
     /// Stops advancement while preserving the current position.
     pub fn stop(&self) {
-        self.shared.playing.store(false, Ordering::Release);
+        let previous = self.shared.activity.fetch_and(!PLAYING, Ordering::AcqRel);
+        if previous & PLAYING != 0 {
+            self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Moves the RT timeline position to an absolute project sample.
-    pub fn seek(&self, sample: u64) {
+    pub fn seek(&self, sample: u64) -> bool {
+        if self
+            .update_activity(|state| {
+                (state & (HANDOFF_FROZEN | SEEKING) == 0).then_some(state | SEEKING)
+            })
+            .is_err()
+        {
+            return false;
+        }
         self.shared.position.store(sample, Ordering::Release);
         self.shared.seek_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.activity.fetch_and(!SEEKING, Ordering::Release);
+        true
     }
 
     /// Sets the runtime transport loop region.
-    pub fn set_loop(&self, enabled: bool, start_sample: u64, end_sample: u64) {
+    pub fn set_loop(&self, enabled: bool, start_sample: u64, end_sample: u64) -> bool {
+        if self
+            .update_activity(|state| {
+                (state & (HANDOFF_FROZEN | SETTING_LOOP) == 0).then_some(state | SETTING_LOOP)
+            })
+            .is_err()
+        {
+            return false;
+        }
         self.shared.set_loop(enabled, start_sample, end_sample);
+        self.shared
+            .activity
+            .fetch_and(!SETTING_LOOP, Ordering::Release);
+        true
     }
 
     /// Returns whether RT is currently advancing.
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Acquire)
+        self.shared.playing()
+    }
+
+    /// Atomically reserves stopped transport for a non-RT state-capture job.
+    /// Play and capture use one atomic state, so neither can slip past the other.
+    pub(crate) fn begin_plugin_state_capture(&self) -> Option<PluginStateCaptureGuard> {
+        self.update_activity(|state| {
+            (state & (PLAYING | CAPTURING_PLUGIN_STATE | RECORDING | SEEKING | SETTING_LOOP) == 0)
+                .then_some(state | CAPTURING_PLUGIN_STATE)
+        })
+        .ok()?;
+        Some(PluginStateCaptureGuard {
+            transport: self.clone(),
+        })
+    }
+
+    /// Reserves transport against new play/record/seek actions during project handoff.
+    /// Stops remain allowed, and stopped plug-in capture may still run for the final Save.
+    pub(crate) fn begin_handoff_freeze(&self) -> bool {
+        let previous = self.update_activity(|state| {
+            (state & (RECORDING | CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN | SEEKING | SETTING_LOOP)
+                == 0)
+                .then_some((state & !PLAYING) | HANDOFF_FROZEN)
+        });
+        let Ok(previous) = previous else {
+            return false;
+        };
+        if previous & PLAYING != 0 {
+            self.shared.stop_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
+    /// Releases the transport reservation after a cancelled or failed handoff.
+    pub(crate) fn end_handoff_freeze(&self) {
+        self.shared
+            .activity
+            .fetch_and(!HANDOFF_FROZEN, Ordering::AcqRel);
+    }
+
+    /// Reports a stopped-only plug-in state capture in progress.
+    pub fn plugin_state_capture_active(&self) -> bool {
+        self.shared.activity.load(Ordering::Acquire) & CAPTURING_PLUGIN_STATE != 0
     }
 
     /// Returns the latest RT-published timeline position.
@@ -95,9 +390,10 @@ impl TransportControl {
 
 #[derive(Debug)]
 pub(crate) struct TransportState {
-    playing: AtomicBool,
+    activity: AtomicU8,
     position: AtomicU64,
     seek_epoch: AtomicU64,
+    stop_epoch: AtomicU64,
     loop_enabled: AtomicBool,
     loop_start: AtomicU64,
     loop_end: AtomicU64,
@@ -109,9 +405,10 @@ pub(crate) struct TransportState {
 impl TransportState {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            playing: AtomicBool::new(false),
+            activity: AtomicU8::new(0),
             position: AtomicU64::new(0),
             seek_epoch: AtomicU64::new(0),
+            stop_epoch: AtomicU64::new(0),
             loop_enabled: AtomicBool::new(false),
             loop_start: AtomicU64::new(0),
             loop_end: AtomicU64::new(0),
@@ -122,7 +419,11 @@ impl TransportState {
     }
 
     pub(crate) fn playing(&self) -> bool {
-        self.playing.load(Ordering::Acquire)
+        self.activity.load(Ordering::Acquire) & PLAYING != 0
+    }
+
+    pub(crate) fn recording(&self) -> bool {
+        self.activity.load(Ordering::Acquire) & RECORDING != 0
     }
 
     pub(crate) fn position(&self) -> u64 {
@@ -131,6 +432,10 @@ impl TransportState {
 
     pub(crate) fn seek_epoch(&self) -> u64 {
         self.seek_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop_epoch(&self) -> u64 {
+        self.stop_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn loop_enabled(&self) -> bool {
@@ -157,8 +462,12 @@ impl TransportState {
         f32::from_bits(self.metronome_volume.load(Ordering::Acquire))
     }
 
-    pub(crate) fn advance_to(&self, position: u64) {
-        self.position.store(position, Ordering::Release);
+    pub(crate) fn advance_if_unchanged(&self, previous: u64, position: u64) {
+        // A non-RT Seek/rollback arriving during this callback takes precedence
+        // over the callback's result calculated from an older timeline position.
+        let _ =
+            self.position
+                .compare_exchange(previous, position, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) fn set_loop(&self, enabled: bool, start: u64, end: u64) {

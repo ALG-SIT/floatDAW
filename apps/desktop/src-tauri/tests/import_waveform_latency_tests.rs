@@ -603,6 +603,39 @@ fn shutdown_cancels_and_joins_all_import_work() {
     );
 }
 
+/// Every synchronous media writer uses the same admission boundary as background imports.
+#[test]
+fn synchronous_import_is_refused_after_handoff_admission_closes() {
+    let harness = new_harness("sync-handoff");
+    let wav = harness.project_dir.parent().unwrap().join("late.wav");
+    create_test_wav(&wav, 1, 48_000, 2);
+    harness.facade.shutdown_imports();
+    let result = harness.facade.import_media_path(&wav);
+    assert!(
+        matches!(
+            result,
+            Err(float_desktop::DesktopError::ImportsShuttingDown)
+        ),
+        "a late import wrote files and committed after import admission closed"
+    );
+    let zones = harness.facade.load_instrument_zones(
+        float_core::InstanceId::from_uuid(Uuid::new_v4()),
+        &[(0, wav)],
+        &[],
+        &[],
+        "late sample",
+    );
+    assert!(matches!(
+        zones,
+        Err(float_desktop::DesktopError::ImportsShuttingDown)
+    ));
+    assert!(matches!(
+        harness.facade.consolidate_clips(vec![]),
+        Err(float_desktop::DesktopError::ImportsShuttingDown)
+    ));
+    assert_eq!(harness.media_count(), 0);
+}
+
 /// Peaks built for media the project no longer has must be rejected, not installed.
 #[test]
 fn peaks_for_undone_media_are_rejected() {
@@ -646,7 +679,7 @@ fn peaks_for_undone_media_are_rejected() {
     );
 
     // Undo the import, then try to install peaks for the now-absent media.
-    harness.facade.undo(false).unwrap();
+    harness.facade.undo(true).unwrap();
     assert_eq!(
         harness.media_count(),
         0,

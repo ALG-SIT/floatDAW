@@ -20,6 +20,43 @@ pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f6
 /// Maximum number of AU audio elements accepted by this adapter.
 pub const MAX_AUDIO_BUSES: usize = 16;
 
+#[cfg(any(target_os = "macos", test))]
+const AUDIO_UNIT_RENDER_OUTPUT_IS_SILENCE: u32 = 1 << 4;
+
+#[cfg(any(target_os = "macos", test))]
+fn clear_output_when_audio_unit_reports_silence(flags: u32, output: &mut AuOutputBus<'_>) {
+    if flags & AUDIO_UNIT_RENDER_OUTPUT_IS_SILENCE == 0 {
+        return;
+    }
+    output.left.fill(0.0);
+    output.right.fill(0.0);
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct AuRenderClock {
+    /// Monotonic AudioUnitRender clock, independent from project transport.
+    sample_time: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl AuRenderClock {
+    fn sample_time(&self) -> f64 {
+        self.sample_time
+    }
+
+    fn advance(&mut self, frames: usize) {
+        self.sample_time += frames as f64;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn document_state_property<T, E>(mut request: impl FnMut(u32) -> Result<T, E>) -> Result<T, E> {
+    // AudioUnitProperties.h: document restore prefers ClassInfoFromDocument
+    // (50), falling back to ClassInfo (0) on any unsupported/error response.
+    request(50).or_else(|_| request(0))
+}
+
 /// Role of one AU audio element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuBusRole {
@@ -240,6 +277,8 @@ pub struct AuTransportContext {
     pub cycle_start_beat: f64,
     /// Loop cycle end in beats.
     pub cycle_end_beat: f64,
+    /// Engine-owned timeline relocation epoch; unchanged when a child skips blocks.
+    pub timeline_epoch: u64,
     /// Time signature numerator (e.g. 4.0).
     pub time_sig_numerator: f32,
     /// Time signature denominator (e.g. 4).
@@ -262,6 +301,7 @@ impl Default for AuTransportContext {
             bar_start_beat: 0.0,
             cycle_start_beat: 0.0,
             cycle_end_beat: 0.0,
+            timeline_epoch: 0,
             time_sig_numerator: 4.0,
             time_sig_denominator: 4,
             playing: true,
@@ -276,6 +316,8 @@ impl Default for AuTransportContext {
 #[cfg(any(target_os = "macos", test))]
 struct AtomicAuTransportContext {
     sequence: AtomicU64,
+    change_generation: AtomicU64,
+    observed_change_generation: AtomicU64,
     sample_rate: AtomicU64,
     tempo: AtomicU64,
     current_sample: AtomicU64,
@@ -283,6 +325,7 @@ struct AtomicAuTransportContext {
     bar_start_beat: AtomicU64,
     cycle_start_beat: AtomicU64,
     cycle_end_beat: AtomicU64,
+    timeline_epoch: AtomicU64,
     time_sig_numerator: AtomicU32,
     time_sig_denominator: AtomicU32,
     playing: AtomicU8,
@@ -295,6 +338,8 @@ impl AtomicAuTransportContext {
     fn new(context: AuTransportContext) -> Self {
         Self {
             sequence: AtomicU64::new(0),
+            change_generation: AtomicU64::new(0),
+            observed_change_generation: AtomicU64::new(0),
             sample_rate: AtomicU64::new(context.sample_rate.to_bits()),
             tempo: AtomicU64::new(context.tempo.to_bits()),
             current_sample: AtomicU64::new(context.current_sample.to_bits()),
@@ -302,6 +347,7 @@ impl AtomicAuTransportContext {
             bar_start_beat: AtomicU64::new(context.bar_start_beat.to_bits()),
             cycle_start_beat: AtomicU64::new(context.cycle_start_beat.to_bits()),
             cycle_end_beat: AtomicU64::new(context.cycle_end_beat.to_bits()),
+            timeline_epoch: AtomicU64::new(context.timeline_epoch),
             time_sig_numerator: AtomicU32::new(context.time_sig_numerator.to_bits()),
             time_sig_denominator: AtomicU32::new(context.time_sig_denominator),
             playing: AtomicU8::new(u8::from(context.playing)),
@@ -310,7 +356,19 @@ impl AtomicAuTransportContext {
         }
     }
 
+    #[cfg(test)]
     fn store(&self, context: AuTransportContext) {
+        self.store_with_discontinuity(context, false);
+    }
+
+    fn store_with_discontinuity(&self, context: AuTransportContext, discontinuity: bool) {
+        let changed = discontinuity
+            || self.timeline_epoch.load(Ordering::SeqCst) != context.timeline_epoch
+            || self.playing.load(Ordering::SeqCst) != u8::from(context.playing)
+            || self.recording.load(Ordering::SeqCst) != u8::from(context.recording)
+            || self.cycling.load(Ordering::SeqCst) != u8::from(context.cycling)
+            || self.cycle_start_beat.load(Ordering::SeqCst) != context.cycle_start_beat.to_bits()
+            || self.cycle_end_beat.load(Ordering::SeqCst) != context.cycle_end_beat.to_bits();
         // A single mutable processor owns writes. The sequence brackets the atomic
         // payload so foreign callback readers can reject an overlapping update.
         self.sequence.fetch_add(1, Ordering::SeqCst);
@@ -327,6 +385,8 @@ impl AtomicAuTransportContext {
             .store(context.cycle_start_beat.to_bits(), Ordering::SeqCst);
         self.cycle_end_beat
             .store(context.cycle_end_beat.to_bits(), Ordering::SeqCst);
+        self.timeline_epoch
+            .store(context.timeline_epoch, Ordering::SeqCst);
         self.time_sig_numerator
             .store(context.time_sig_numerator.to_bits(), Ordering::SeqCst);
         self.time_sig_denominator
@@ -337,10 +397,29 @@ impl AtomicAuTransportContext {
             .store(u8::from(context.recording), Ordering::SeqCst);
         self.cycling
             .store(u8::from(context.cycling), Ordering::SeqCst);
+        if changed {
+            self.change_generation.fetch_add(1, Ordering::SeqCst);
+        }
         self.sequence.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> AuTransportContext {
+        self.snapshot_versioned()
+            .map(|(context, _)| context)
+            .unwrap_or_default()
+    }
+
+    fn snapshot_for_transport_callback(&self) -> Option<(AuTransportContext, bool)> {
+        let (context, generation) = self.snapshot_versioned()?;
+        // Concurrent callbacks cannot move the acknowledged generation backwards.
+        let previous = self
+            .observed_change_generation
+            .fetch_max(generation, Ordering::SeqCst);
+        Some((context, generation > previous))
+    }
+
+    fn snapshot_versioned(&self) -> Option<(AuTransportContext, u64)> {
         for _ in 0..4 {
             let before = self.sequence.load(Ordering::SeqCst);
             if before & 1 != 0 {
@@ -354,20 +433,22 @@ impl AtomicAuTransportContext {
                 bar_start_beat: f64::from_bits(self.bar_start_beat.load(Ordering::SeqCst)),
                 cycle_start_beat: f64::from_bits(self.cycle_start_beat.load(Ordering::SeqCst)),
                 cycle_end_beat: f64::from_bits(self.cycle_end_beat.load(Ordering::SeqCst)),
+                timeline_epoch: self.timeline_epoch.load(Ordering::SeqCst),
                 time_sig_numerator: f32::from_bits(self.time_sig_numerator.load(Ordering::SeqCst)),
                 time_sig_denominator: self.time_sig_denominator.load(Ordering::SeqCst),
                 playing: self.playing.load(Ordering::SeqCst) != 0,
                 recording: self.recording.load(Ordering::SeqCst) != 0,
                 cycling: self.cycling.load(Ordering::SeqCst) != 0,
             };
+            let generation = self.change_generation.load(Ordering::SeqCst);
             let after = self.sequence.load(Ordering::SeqCst);
             if before == after {
-                return context;
+                return Some((context, generation));
             }
         }
-        // Never block an AudioUnit callback. A brief writer overlap yields a coherent
-        // default context; every payload access above remains atomic and race-free.
-        AuTransportContext::default()
+        // Never block an AudioUnit callback. A writer overlap is reported as
+        // unavailable; every payload access remains atomic and race-free.
+        None
     }
 }
 
@@ -641,12 +722,17 @@ impl AuProcessor {
         self.inner().parameter(parameter_id)
     }
 
-    /// Captures the component's full state as a serialized property list.
+    /// Captures document state as a serialized property list.
+    ///
+    /// Prefers ClassInfoFromDocument, with legacy ClassInfo fallback.
     pub fn state(&self) -> Result<Vec<u8>, AuError> {
         self.inner().state()
     }
 
-    /// Restores a state blob produced by [`AuProcessor::state`].
+    /// Restores project/document state produced by [`AuProcessor::state`].
+    ///
+    /// Prefers ClassInfoFromDocument, with legacy ClassInfo fallback. An
+    /// explicit reusable user preset needs the separate ClassInfo semantics.
     pub fn set_state(&mut self, state: &[u8]) -> Result<(), AuError> {
         self.inner_mut().set_state(state)
     }
@@ -733,7 +819,7 @@ mod platform {
 
     use super::{
         AuAudioBusDescriptor, AuBusDescriptor, AuBusRole, AuDescriptor, AuError, AuInputBus,
-        AuOutputBus, AuParameter, MAX_AUDIO_BUSES,
+        AuOutputBus, AuParameter, MAX_AUDIO_BUSES, clear_output_when_audio_unit_reports_silence,
     };
 
     type OSStatus = i32;
@@ -801,13 +887,17 @@ mod platform {
         mBuffers: [AudioBuffer; 2],
     }
 
+    // The field order and v1/v2 signatures must exactly match AudioUnitProperties.h.
     #[repr(C)]
     struct HostCallbackInfo {
         hostUserData: *mut c_void,
+        beatAndTempoProc: Option<unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64) -> OSStatus>,
+        musicalTimeLocationProc: Option<
+            unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mut u32, *mut f64) -> OSStatus,
+        >,
         transportStateProc: Option<
             unsafe extern "C" fn(
                 *mut c_void,
-                *mut u8,
                 *mut u8,
                 *mut u8,
                 *mut f64,
@@ -827,10 +917,6 @@ mod platform {
                 *mut f64,
                 *mut f64,
             ) -> OSStatus,
-        >,
-        beatAndTempoProc: Option<unsafe extern "C" fn(*mut c_void, *mut f64, *mut f64) -> OSStatus>,
-        musicalTimeLocationProc: Option<
-            unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mut u32, *mut f64) -> OSStatus,
         >,
     }
 
@@ -1089,7 +1175,7 @@ mod platform {
         unit: NonNull<c_void>,
         context: Box<InputContext>,
         transport_context: Box<super::AtomicAuTransportContext>,
-        sample_time: f64,
+        render_clock: super::AuRenderClock,
         sample_rate: f64,
         has_audio_input: bool,
         input_buses: Vec<AuAudioBusDescriptor>,
@@ -1232,7 +1318,7 @@ mod platform {
                 transport_context: Box::new(super::AtomicAuTransportContext::new(
                     super::AuTransportContext::default(),
                 )),
-                sample_time: 0.0,
+                render_clock: super::AuRenderClock::default(),
                 sample_rate,
                 has_audio_input: input_count > 0 && !descriptor.is_instrument(),
                 input_buses,
@@ -1541,23 +1627,30 @@ mod platform {
         }
 
         pub fn state(&self) -> Result<Vec<u8>, AuError> {
-            let mut plist: *const c_void = std::ptr::null();
-            let mut size = u32::try_from(std::mem::size_of::<*const c_void>())
-                .map_err(|_| AuError::InvalidBuffer)?;
-            // SAFETY: plist is a live out pointer for one CFPropertyListRef.
-            check(
-                unsafe {
-                    AudioUnitGetProperty(
-                        self.unit.as_ptr(),
-                        K_AUDIO_UNIT_PROPERTY_CLASS_INFO,
-                        K_AUDIO_UNIT_SCOPE_GLOBAL,
-                        0,
-                        (&mut plist as *mut *const c_void).cast(),
-                        &mut size,
-                    )
-                },
-                "AudioUnitGetProperty(ClassInfo)",
-            )?;
+            let plist = super::document_state_property(|property| {
+                let mut plist: *const c_void = std::ptr::null();
+                let mut size = u32::try_from(std::mem::size_of::<*const c_void>())
+                    .map_err(|_| AuError::InvalidBuffer)?;
+                // SAFETY: each attempt uses fresh live out pointers sized for
+                // one CFPropertyListRef. Failed calls have no usable result.
+                check(
+                    unsafe {
+                        AudioUnitGetProperty(
+                            self.unit.as_ptr(),
+                            property,
+                            K_AUDIO_UNIT_SCOPE_GLOBAL,
+                            0,
+                            (&mut plist as *mut *const c_void).cast(),
+                            &mut size,
+                        )
+                    },
+                    "AudioUnitGetProperty(DocumentState)",
+                )?;
+                if plist.is_null() && property != K_AUDIO_UNIT_PROPERTY_CLASS_INFO {
+                    return Err(AuError::InvalidBuffer);
+                }
+                Ok(plist)
+            })?;
             if plist.is_null() {
                 return Ok(Vec::new());
             }
@@ -1623,20 +1716,26 @@ mod platform {
             }
             let size = u32::try_from(std::mem::size_of::<*const c_void>())
                 .map_err(|_| AuError::InvalidBuffer)?;
-            // SAFETY: plist is a live property list of the size declared above.
-            let status = unsafe {
-                AudioUnitSetProperty(
-                    self.unit.as_ptr(),
-                    K_AUDIO_UNIT_PROPERTY_CLASS_INFO,
-                    K_AUDIO_UNIT_SCOPE_GLOBAL,
-                    0,
-                    (&plist as *const *const c_void).cast(),
-                    size,
+            let result = super::document_state_property(|property| {
+                // SAFETY: plist remains live for both attempts. The AU retains
+                // anything it needs; ownership stays here until final release.
+                check(
+                    unsafe {
+                        AudioUnitSetProperty(
+                            self.unit.as_ptr(),
+                            property,
+                            K_AUDIO_UNIT_SCOPE_GLOBAL,
+                            0,
+                            (&plist as *const *const c_void).cast(),
+                            size,
+                        )
+                    },
+                    "AudioUnitSetProperty(DocumentState)",
                 )
-            };
+            });
             // SAFETY: plist was created by this function and the AU retained what it needs.
             unsafe { CFRelease(plist) };
-            check(status, "AudioUnitSetProperty(ClassInfo)")
+            result
         }
 
         pub fn latency_samples(&self) -> u32 {
@@ -1795,7 +1894,7 @@ mod platform {
                     ],
                 };
                 let timestamp = AudioTimeStamp {
-                    mSampleTime: self.sample_time,
+                    mSampleTime: self.render_clock.sample_time(),
                     mFlags: K_AUDIO_TIME_STAMP_SAMPLE_TIME_VALID,
                     ..AudioTimeStamp::default()
                 };
@@ -1814,8 +1913,10 @@ mod platform {
                     },
                     "AudioUnitRender",
                 )?;
+                clear_output_when_audio_unit_reports_silence(flags, bus);
             }
-            self.sample_time += frames.unwrap_or(0) as f64;
+            let frames = frames.unwrap_or(0);
+            self.render_clock.advance(frames);
             Ok(())
         }
 
@@ -1842,50 +1943,36 @@ mod platform {
         }
 
         pub fn set_transport_context(&mut self, context: &super::AuTransportContext) {
-            self.transport_context.store(*context);
-            self.sample_time = context.current_sample;
+            // Only engine relocation epochs identify a seek/loop wrap. A sandbox
+            // child can legitimately skip audio blocks while catching up.
+            self.transport_context
+                .store_with_discontinuity(*context, false);
         }
     }
 
     unsafe extern "C" fn au_transport_state_callback(
         host_user_data: *mut c_void,
         out_is_playing: *mut u8,
-        out_is_recording: *mut u8,
         out_transport_changed: *mut u8,
         out_current_sample: *mut f64,
         out_is_cycling: *mut u8,
         out_cycle_start_beat: *mut f64,
         out_cycle_end_beat: *mut f64,
     ) -> OSStatus {
-        if host_user_data.is_null() {
-            return -1;
+        // SAFETY: the v1 ABI has no recording output; the common v2 implementation
+        // accepts a null output and both signatures match the SDK contract test.
+        unsafe {
+            au_transport_state2_callback(
+                host_user_data,
+                out_is_playing,
+                std::ptr::null_mut(),
+                out_transport_changed,
+                out_current_sample,
+                out_is_cycling,
+                out_cycle_start_beat,
+                out_cycle_end_beat,
+            )
         }
-        // SAFETY: hostUserData points to the boxed atomic context installed before
-        // AudioUnit initialization; it remains alive until after unit disposal.
-        let ctx =
-            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
-        if !out_is_playing.is_null() {
-            unsafe { *out_is_playing = if ctx.playing { 1 } else { 0 } };
-        }
-        if !out_is_recording.is_null() {
-            unsafe { *out_is_recording = if ctx.recording { 1 } else { 0 } };
-        }
-        if !out_transport_changed.is_null() {
-            unsafe { *out_transport_changed = 0 };
-        }
-        if !out_current_sample.is_null() {
-            unsafe { *out_current_sample = ctx.current_sample };
-        }
-        if !out_is_cycling.is_null() {
-            unsafe { *out_is_cycling = if ctx.cycling { 1 } else { 0 } };
-        }
-        if !out_cycle_start_beat.is_null() {
-            unsafe { *out_cycle_start_beat = ctx.cycle_start_beat };
-        }
-        if !out_cycle_end_beat.is_null() {
-            unsafe { *out_cycle_end_beat = ctx.cycle_end_beat };
-        }
-        NO_ERR
     }
 
     unsafe extern "C" fn au_transport_state2_callback(
@@ -1898,18 +1985,43 @@ mod platform {
         out_cycle_start_beat: *mut f64,
         out_cycle_end_beat: *mut f64,
     ) -> OSStatus {
-        unsafe {
-            au_transport_state_callback(
-                host_user_data,
-                out_is_playing,
-                out_is_recording,
-                out_transport_changed,
-                out_current_sample,
-                out_is_cycling,
-                out_cycle_start_beat,
-                out_cycle_end_beat,
-            )
+        if host_user_data.is_null() {
+            return -1;
         }
+        // SAFETY: callbacks retain this boxed context until AudioUnit disposal;
+        // all accesses are atomic and a contended snapshot fails without blocking.
+        let Some((ctx, changed)) =
+            (unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) })
+                .snapshot_for_transport_callback()
+        else {
+            return -10863;
+        };
+        // SAFETY: each non-null output is a writable SDK-typed pointer supplied by
+        // the AudioUnit; v1 deliberately passes null for the recording output.
+        unsafe {
+            if !out_is_playing.is_null() {
+                *out_is_playing = u8::from(ctx.playing);
+            }
+            if !out_is_recording.is_null() {
+                *out_is_recording = u8::from(ctx.recording);
+            }
+            if !out_transport_changed.is_null() {
+                *out_transport_changed = u8::from(changed);
+            }
+            if !out_current_sample.is_null() {
+                *out_current_sample = ctx.current_sample;
+            }
+            if !out_is_cycling.is_null() {
+                *out_is_cycling = u8::from(ctx.cycling);
+            }
+            if !out_cycle_start_beat.is_null() {
+                *out_cycle_start_beat = ctx.cycle_start_beat;
+            }
+            if !out_cycle_end_beat.is_null() {
+                *out_cycle_end_beat = ctx.cycle_end_beat;
+            }
+        }
+        NO_ERR
     }
 
     unsafe extern "C" fn au_beat_and_tempo_callback(
@@ -1922,8 +2034,12 @@ mod platform {
         }
         // SAFETY: hostUserData points to the boxed atomic context installed before
         // AudioUnit initialization; it remains alive until after unit disposal.
-        let ctx =
-            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
+        let Some((ctx, _)) =
+            (unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) })
+                .snapshot_versioned()
+        else {
+            return -10863;
+        };
         if !out_current_beat.is_null() {
             unsafe { *out_current_beat = ctx.current_beat };
         }
@@ -1945,8 +2061,12 @@ mod platform {
         }
         // SAFETY: hostUserData points to the boxed atomic context installed before
         // AudioUnit initialization; it remains alive until after unit disposal.
-        let ctx =
-            unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) }.snapshot();
+        let Some((ctx, _)) =
+            (unsafe { &*(host_user_data as *const super::AtomicAuTransportContext) })
+                .snapshot_versioned()
+        else {
+            return -10863;
+        };
         if !out_delta_sample_offset_to_next_beat.is_null() {
             let samples_per_beat = if ctx.tempo > 0.0 {
                 (60.0 / ctx.tempo) * ctx.sample_rate
@@ -2167,6 +2287,101 @@ mod platform {
             Err(AuError::OsStatus { operation, status })
         }
     }
+    #[cfg(test)]
+    mod host_callback_contract_tests {
+        use super::*;
+        use std::sync::atomic::Ordering;
+
+        unsafe extern "C" {
+            fn float_au_host_callback_offset(field: u32) -> usize;
+            fn float_au_test_host_callback_values(info: *const HostCallbackInfo) -> i32;
+        }
+
+        #[test]
+        fn sdk_invokes_v1_v2_tempo_and_musical_callbacks_with_correct_outputs() {
+            host_callback_layout_matches_apple_sdk();
+            let context = super::super::AtomicAuTransportContext::new(Default::default());
+            context.store(super::super::AuTransportContext {
+                current_sample: 12345.0,
+                current_beat: 9.25,
+                bar_start_beat: 8.0,
+                cycle_start_beat: 2.0,
+                cycle_end_beat: 6.0,
+                time_sig_numerator: 3.0,
+                time_sig_denominator: 8,
+                recording: true,
+                cycling: true,
+                ..Default::default()
+            });
+            let info = HostCallbackInfo {
+                hostUserData: (&context as *const super::super::AtomicAuTransportContext)
+                    .cast_mut()
+                    .cast(),
+                beatAndTempoProc: Some(au_beat_and_tempo_callback),
+                musicalTimeLocationProc: Some(au_musical_time_location_callback),
+                transportStateProc: Some(au_transport_state_callback),
+                transportStateProc2: Some(au_transport_state2_callback),
+            };
+            // SAFETY: layout is checked against the SDK above, all function pointers
+            // match its ABI and the stack context outlives this synchronous SDK probe.
+            assert_eq!(unsafe { float_au_test_host_callback_values(&info) }, 1);
+        }
+
+        #[test]
+        fn contended_musical_callbacks_reject_without_overwriting_outputs() {
+            let context = super::super::AtomicAuTransportContext::new(Default::default());
+            let pointer = (&context as *const super::super::AtomicAuTransportContext)
+                .cast_mut()
+                .cast();
+            context.sequence.fetch_add(1, Ordering::SeqCst);
+            let mut beat = -9.0;
+            let mut tempo = -8.0;
+            let mut delta = 77;
+            let mut numerator = -7.0;
+            let mut denominator = 66;
+            let mut downbeat = -6.0;
+            // SAFETY: all outputs are correctly typed stack values, and the context
+            // lives until both synchronous callback calls have returned.
+            unsafe {
+                assert_eq!(
+                    au_beat_and_tempo_callback(pointer, &mut beat, &mut tempo),
+                    -10863
+                );
+                assert_eq!(
+                    au_musical_time_location_callback(
+                        pointer,
+                        &mut delta,
+                        &mut numerator,
+                        &mut denominator,
+                        &mut downbeat
+                    ),
+                    -10863
+                );
+            }
+            assert_eq!((beat, tempo), (-9.0, -8.0));
+            assert_eq!(
+                (delta, numerator, denominator, downbeat),
+                (77, -7.0, 66, -6.0)
+            );
+        }
+
+        #[test]
+        fn host_callback_layout_matches_apple_sdk() {
+            let rust_offsets = [
+                std::mem::offset_of!(HostCallbackInfo, hostUserData),
+                std::mem::offset_of!(HostCallbackInfo, beatAndTempoProc),
+                std::mem::offset_of!(HostCallbackInfo, musicalTimeLocationProc),
+                std::mem::offset_of!(HostCallbackInfo, transportStateProc),
+                std::mem::offset_of!(HostCallbackInfo, transportStateProc2),
+                std::mem::size_of::<HostCallbackInfo>(),
+            ];
+            for (field, rust_offset) in rust_offsets.into_iter().enumerate() {
+                // SAFETY: the SDK probe accepts only a scalar field index and returns a size.
+                let sdk_offset = unsafe { float_au_host_callback_offset(field as u32) };
+                assert_eq!(rust_offset, sdk_offset, "SDK field {field}");
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2282,6 +2497,82 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    use super::AuOutputBus;
+
+    #[test]
+    fn audio_unit_output_silence_flag_clears_reused_buffers() {
+        let mut left = [0.25_f32; 4];
+        let mut right = [-0.5_f32; 4];
+        let mut outputs = [AuOutputBus {
+            channels: 2,
+            left: &mut left,
+            right: &mut right,
+        }];
+
+        super::clear_output_when_audio_unit_reports_silence(0, &mut outputs[0]);
+        assert_eq!(outputs[0].left, [0.25; 4]);
+        assert_eq!(outputs[0].right, [-0.5; 4]);
+        super::clear_output_when_audio_unit_reports_silence(
+            super::AUDIO_UNIT_RENDER_OUTPUT_IS_SILENCE,
+            &mut outputs[0],
+        );
+        assert_eq!(outputs[0].left, [0.0; 4]);
+        assert_eq!(outputs[0].right, [0.0; 4]);
+    }
+
+    #[test]
+    fn render_clock_advances_independently_of_parked_transport_position() {
+        let mut render_clock = super::AuRenderClock::default();
+        for (project_sample, expected_render_sample) in [
+            (512.0, 0.0),
+            (512.0, 512.0),
+            (48_000.0, 1_024.0),
+            (512.0, 1_536.0),
+        ] {
+            let transport = super::AuTransportContext {
+                current_sample: project_sample,
+                playing: false,
+                ..super::AuTransportContext::default()
+            };
+            assert_eq!(transport.current_sample, project_sample);
+            assert_eq!(render_clock.sample_time(), expected_render_sample);
+            render_clock.advance(512);
+        }
+    }
+
+    #[test]
+    fn document_state_keeps_full_state_when_the_component_supports_it() {
+        let mut requested = Vec::new();
+        let result: Result<_, ()> = super::document_state_property(|property| {
+            requested.push(property);
+            Ok("document-specific state")
+        });
+        assert_eq!(result, Ok("document-specific state"));
+        assert_eq!(requested, [50]);
+    }
+
+    #[test]
+    fn document_state_falls_back_for_legacy_components_and_preserves_final_error() {
+        let mut requested = Vec::new();
+        let result = super::document_state_property(|property| {
+            requested.push(property);
+            if property == 50 {
+                Err("unsupported")
+            } else {
+                Ok("legacy state")
+            }
+        });
+        assert_eq!(result, Ok("legacy state"));
+        assert_eq!(requested, [50, 0]);
+        let result: Result<(), _> = super::document_state_property(|property| {
+            Err(if property == 50 {
+                "document failed"
+            } else {
+                "legacy failed"
+            })
+        });
+        assert_eq!(result, Err("legacy failed"));
+    }
     use super::*;
 
     #[test]
@@ -2356,6 +2647,60 @@ mod tests {
     }
 
     #[test]
+    fn transport_changes_are_reported_once_without_flagging_normal_advance() {
+        let context = AtomicAuTransportContext::new(AuTransportContext::default());
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        let mut state = AuTransportContext {
+            current_sample: 512.0,
+            ..Default::default()
+        };
+        context.store_with_discontinuity(state, false);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        state.playing = false;
+        context.store(state);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        context.store(state);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        state.current_sample = 48000.0;
+        context.store_with_discontinuity(state, true);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+        state.recording = true;
+        context.store(state);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+        state.cycling = true;
+        state.cycle_end_beat = 8.0;
+        context.store(state);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+        // A writer overlap must not consume the pending change generation.
+        state.playing = true;
+        context.store(state);
+        context.sequence.fetch_add(1, Ordering::SeqCst);
+        assert!(context.snapshot_for_transport_callback().is_none());
+        context.sequence.fetch_add(1, Ordering::SeqCst);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+    }
+
+    #[test]
+    fn skipped_blocks_do_not_report_relocation_but_engine_epoch_does() {
+        let context = AtomicAuTransportContext::new(Default::default());
+        let mut state = AuTransportContext {
+            current_sample: 1536.0,
+            ..Default::default()
+        };
+        context.store(state);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        state.current_sample = 512.0;
+        state.timeline_epoch = 1;
+        context.store(state);
+        assert!(context.snapshot_for_transport_callback().unwrap().1);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+        state.current_sample = 4096.0;
+        context.store(state);
+        assert!(!context.snapshot_for_transport_callback().unwrap().1);
+    }
+
+    #[test]
     fn atomic_transport_snapshot_is_coherent_during_updates() {
         let first = AuTransportContext {
             sample_rate: 48_000.0,
@@ -2365,6 +2710,7 @@ mod tests {
             bar_start_beat: 0.0,
             cycle_start_beat: 2.0,
             cycle_end_beat: 6.0,
+            timeline_epoch: 1,
             time_sig_numerator: 4.0,
             time_sig_denominator: 4,
             playing: true,
@@ -2379,6 +2725,7 @@ mod tests {
             bar_start_beat: 2.0,
             cycle_start_beat: 4.0,
             cycle_end_beat: 8.0,
+            timeline_epoch: 2,
             time_sig_numerator: 3.0,
             time_sig_denominator: 8,
             playing: false,

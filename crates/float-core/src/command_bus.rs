@@ -2,10 +2,11 @@
 
 use crate::{
     ActionId, ActionSource, Actor, Batch, Command, CommandCapability, CommandError, CommandImpl,
-    CommandKind, HistoryEntry, HistoryEntryId, PermissionClass, Project, SnapshotRef,
-    StructuredDiff, Timestamp, UndoStrategy, apply_command, command_capability, ensure_available,
-    validate_batch_structure,
+    CommandKind, HistoryEntry, HistoryEntryId, PermissionClass, PluginStateIdentity, Project,
+    SnapshotRef, StructuredDiff, Timestamp, UndoStrategy, apply_command, command_capability,
+    ensure_available, validate_batch_structure,
 };
+use std::sync::Arc;
 
 /// v3 §4: monotonically increasing committed project revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,6 +57,7 @@ pub struct CommandPolicy {
     allow_execute: bool,
     allow_destructive: bool,
     require_confirmation_for: Vec<CommandKind>,
+    history_confirmation_for: Vec<CommandKind>,
     max_batch_size: usize,
 }
 
@@ -72,6 +74,7 @@ impl CommandPolicy {
             permission_level,
             allow_execute,
             allow_destructive,
+            history_confirmation_for: require_confirmation_for.clone(),
             require_confirmation_for,
             max_batch_size,
         }
@@ -89,18 +92,26 @@ impl CommandPolicy {
             PermissionLevel::ExecuteSafe => {
                 Self::new(permission_level, true, false, Vec::new(), max_batch_size)
             }
-            PermissionLevel::ExecuteDestructiveRequiresConfirm => Self::new(
-                permission_level,
-                true,
-                true,
-                vec![
-                    CommandKind::DeleteTrack,
-                    CommandKind::DeleteClip,
-                    CommandKind::ReplacePluginChain,
-                    CommandKind::ClearAutomation,
-                ],
-                max_batch_size,
-            ),
+            PermissionLevel::ExecuteDestructiveRequiresConfirm => {
+                let mut policy = Self::new(
+                    permission_level,
+                    true,
+                    true,
+                    vec![
+                        CommandKind::DeleteTrack,
+                        CommandKind::DeleteClip,
+                        CommandKind::ReplacePluginChain,
+                        CommandKind::ClearAutomation,
+                        CommandKind::DeleteAutomationPoint,
+                    ],
+                    max_batch_size,
+                );
+                // Standard destructive confirmation is evaluated from the actual
+                // history-move diff. Keep this list for ordinary forward commands,
+                // but do not apply a forward Delete* label to its inverse operation.
+                policy.history_confirmation_for.clear();
+                policy
+            }
         }
     }
 
@@ -359,6 +370,31 @@ pub struct HistoryMoveResult {
     structured_diff: StructuredDiff,
 }
 
+/// Result of a non-undoable maintenance commit that still passed CommandBus policy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintenanceCommitResult {
+    revision: ProjectRevision,
+    structured_diff: StructuredDiff,
+    audit_entry: HistoryEntry,
+}
+
+impl MaintenanceCommitResult {
+    /// Returns the project revision after the maintenance commit.
+    pub const fn revision(&self) -> ProjectRevision {
+        self.revision
+    }
+
+    /// Returns the structured diff that passed policy checks.
+    pub const fn structured_diff(&self) -> &StructuredDiff {
+        &self.structured_diff
+    }
+
+    /// Returns the audit entry; it is intentionally not added to undo history.
+    pub const fn audit_entry(&self) -> &HistoryEntry {
+        &self.audit_entry
+    }
+}
+
 impl HistoryMoveResult {
     /// Returns the revision after the snapshot switch.
     pub const fn revision(&self) -> ProjectRevision {
@@ -376,7 +412,7 @@ impl HistoryMoveResult {
 pub struct CommandBus {
     project: Project,
     revision: ProjectRevision,
-    history: Vec<HistoryEntry>,
+    history: Arc<Vec<HistoryEntry>>,
     history_cursor: usize,
     next_history_id: u64,
 }
@@ -387,7 +423,7 @@ impl CommandBus {
         Self {
             project,
             revision: ProjectRevision::ZERO,
-            history: Vec::new(),
+            history: Arc::new(Vec::new()),
             history_cursor: 0,
             next_history_id: 1,
         }
@@ -398,7 +434,7 @@ impl CommandBus {
         Self {
             project,
             revision,
-            history: Vec::new(),
+            history: Arc::new(Vec::new()),
             history_cursor: 0,
             next_history_id: 1,
         }
@@ -416,7 +452,9 @@ impl CommandBus {
         // A sample-rate transition is a persistence/runtime transaction boundary.
         // Prior snapshots use another sample domain and cannot safely participate in
         // later Undo/Redo, so make the boundary explicit instead of retaining stale state.
-        self.history.clear();
+        if !self.history.is_empty() {
+            Arc::make_mut(&mut self.history).clear();
+        }
         self.history_cursor = 0;
         Ok(())
     }
@@ -450,12 +488,162 @@ impl CommandBus {
 
     /// Returns all retained history entries, including the redo tail.
     pub fn history(&self) -> &[HistoryEntry] {
-        &self.history
+        self.history.as_slice()
+    }
+
+    /// Returns the retained history as an immutable, structurally shared snapshot.
+    ///
+    /// Cloning the returned `Arc` is constant-time. The history detaches on the next
+    /// CommandBus mutation, so existing snapshots remain unchanged.
+    pub fn shared_history(&self) -> Arc<Vec<HistoryEntry>> {
+        Arc::clone(&self.history)
     }
 
     /// Returns the number of entries currently applied.
     pub const fn history_cursor(&self) -> usize {
         self.history_cursor
+    }
+
+    /// Applies captured plug-in state references without creating a user Undo step.
+    ///
+    /// This is restricted to `LoadPluginPreset` batches. It runs the same command
+    /// validation, dry-run, structured-diff, and permission checks as `apply_batch`,
+    /// then advances the project revision while preserving both the history cursor
+    /// and any redo tail. Snapshot references in the current undo segment are rebased
+    /// only when both the plug-in instance and its previous reference match.
+    pub fn apply_plugin_state_maintenance(
+        &mut self,
+        batch: Batch,
+        context: ApplyContext,
+    ) -> Result<MaintenanceCommitResult, CommandError> {
+        if context.mode != ApplyMode::Execute {
+            return Err(CommandError::ExecuteNotAllowed);
+        }
+        if context.lineage_summary.is_some() {
+            return Err(CommandError::MaintenanceLineageNotAllowed);
+        }
+        if batch
+            .commands
+            .iter()
+            .any(|command| !matches!(command, Command::LoadPluginPreset(_)))
+        {
+            return Err(CommandError::MaintenanceOnlyPluginState);
+        }
+
+        validate_all(&batch, false)?;
+        let draft_project = dry_run_apply(&batch, &self.project)?;
+        let structured_diff = build_structured_diff(&batch, &self.project, &draft_project)?;
+        check_permission(
+            &batch.commands,
+            &structured_diff,
+            &context.policy,
+            context.mode,
+            context.confirmed,
+        )?;
+
+        let base_revision = self.revision;
+        let revision = base_revision.next()?;
+        let next_history_id = self
+            .next_history_id
+            .checked_add(1)
+            .ok_or(CommandError::RevisionOverflow)?;
+        let requested_instances = batch
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::LoadPluginPreset(command) => Some(command.instance),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let changes = requested_instances
+            .into_iter()
+            .filter_map(|instance| {
+                let previous_effect = self
+                    .project
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| effect.id() == instance)?;
+                let old_hash = previous_effect
+                    .state_ref()
+                    .map(|state_ref| state_ref.hash.clone());
+                let new_hash = draft_project
+                    .tracks()
+                    .iter()
+                    .flat_map(|track| track.chain())
+                    .find(|effect| effect.id() == instance)?
+                    .state_ref()?
+                    .hash
+                    .clone();
+                (old_hash.as_deref() != Some(new_hash.as_str())).then_some((
+                    instance,
+                    PluginStateIdentity::from_effect(previous_effect),
+                    old_hash,
+                    new_hash,
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        let before = SnapshotRef::new(self.project.clone());
+        let after = SnapshotRef::new(draft_project.clone());
+        let action_id = context.action_id.clone().unwrap_or_else(|| {
+            if batch.commands.len() == 1 {
+                ActionId::for_command(batch.commands[0].kind())
+            } else {
+                ActionId::new("batch.custom")
+            }
+        });
+        let undo_label = batch.label.clone();
+        let audit_entry = HistoryEntry::new(
+            HistoryEntryId::new(self.next_history_id),
+            context.actor,
+            batch.label,
+            batch.commands,
+            structured_diff.clone(),
+            UndoStrategy::Snapshot { before, after },
+            context.timestamp,
+            None,
+            context.source,
+            action_id,
+            undo_label,
+            base_revision,
+            revision,
+        );
+
+        for (instance, identity, old_hash, new_hash) in changes {
+            let is_explicit_boundary = |entry: &HistoryEntry| {
+                entry.forward_commands().iter().any(|command| {
+                    matches!(command, Command::LoadPluginPreset(preset) if preset.instance == instance)
+                })
+            };
+            let start = self.history[..self.history_cursor]
+                .iter()
+                .rposition(is_explicit_boundary)
+                .map_or(0, |index| index + 1);
+            let end = self.history[self.history_cursor..]
+                .iter()
+                .position(is_explicit_boundary)
+                .map_or(self.history.len(), |offset| self.history_cursor + offset);
+            if start < end {
+                for entry in &mut Arc::make_mut(&mut self.history)[start..end] {
+                    entry.rebase_plugin_state_ref(
+                        instance,
+                        &identity,
+                        old_hash.as_deref(),
+                        &new_hash,
+                    );
+                }
+            }
+        }
+        self.project = draft_project;
+        self.revision = revision;
+        self.next_history_id = next_history_id;
+
+        Ok(MaintenanceCommitResult {
+            revision,
+            structured_diff,
+            audit_entry,
+        })
     }
 
     /// v3 §4: validate → dry-run → diff → permission → commit/propose.
@@ -529,8 +717,17 @@ impl CommandBus {
         }
         let entry = self.history[self.history_cursor - 1].clone();
         let reverse_diff = entry.structured_diff().reversed();
-        check_permission(
-            entry.forward_commands(),
+        let forward_kinds = entry
+            .forward_commands()
+            .iter()
+            .map(Command::kind)
+            .collect::<Vec<_>>();
+        let history_kinds =
+            inverse_history_kinds(entry.forward_commands(), entry.structured_diff());
+        check_permission_for_kinds(
+            &history_kinds,
+            &history_kinds,
+            &forward_kinds,
             &reverse_diff,
             policy,
             ApplyMode::Execute,
@@ -559,8 +756,15 @@ impl CommandBus {
             return Err(CommandError::NothingToRedo);
         }
         let entry = self.history[self.history_cursor].clone();
-        check_permission(
-            entry.forward_commands(),
+        let forward_kinds = entry
+            .forward_commands()
+            .iter()
+            .map(Command::kind)
+            .collect::<Vec<_>>();
+        check_permission_for_kinds(
+            &forward_kinds,
+            &forward_kinds,
+            &[],
             entry.structured_diff(),
             policy,
             ApplyMode::Execute,
@@ -634,10 +838,11 @@ impl CommandBus {
             revision,
         );
 
-        self.history.truncate(self.history_cursor);
+        let history = Arc::make_mut(&mut self.history);
+        history.truncate(self.history_cursor);
         self.project = draft_project;
         self.revision = revision;
-        self.history.push(entry);
+        history.push(entry);
         self.history_cursor = self.history.len();
         self.next_history_id = next_history_id;
 
@@ -661,15 +866,28 @@ pub fn check_permission(
     mode: ApplyMode,
     confirmed: bool,
 ) -> Result<(), CommandError> {
+    let kinds = commands.iter().map(Command::kind).collect::<Vec<_>>();
+    check_permission_for_kinds(&kinds, &kinds, &[], diff, policy, mode, confirmed)
+}
+
+fn check_permission_for_kinds(
+    permission_kinds: &[CommandKind],
+    policy_confirmation_kinds: &[CommandKind],
+    explicit_history_confirmation_kinds: &[CommandKind],
+    diff: &StructuredDiff,
+    policy: &CommandPolicy,
+    mode: ApplyMode,
+    confirmed: bool,
+) -> Result<(), CommandError> {
     if policy.permission_level == PermissionLevel::ReadOnly {
         return Err(CommandError::ReadOnly);
     }
     if mode == ApplyMode::Execute && !policy.allow_execute {
         return Err(CommandError::ExecuteNotAllowed);
     }
-    if commands.len() > policy.max_batch_size {
+    if permission_kinds.len() > policy.max_batch_size {
         return Err(CommandError::BatchTooLarge {
-            actual: commands.len(),
+            actual: permission_kinds.len(),
             maximum: policy.max_batch_size,
         });
     }
@@ -683,21 +901,25 @@ pub fn check_permission(
         return Ok(());
     }
 
-    let destructive_command = commands.iter().find_map(|command| {
-        let capability: CommandCapability = command_capability(command.kind());
-        (capability.permission_class() == PermissionClass::Destructive).then_some(command.kind())
+    let destructive_command = permission_kinds.iter().copied().find(|kind| {
+        let capability: CommandCapability = command_capability(*kind);
+        capability.permission_class() == PermissionClass::Destructive
     });
     let destructive_result = diff.impact().destructive_effects() > 0;
     if (destructive_command.is_some() || destructive_result) && !policy.allow_destructive {
         return Err(CommandError::DestructiveNotAllowed);
     }
 
-    let required_kind = commands.iter().find_map(|command| {
-        policy
-            .require_confirmation_for
-            .contains(&command.kind())
-            .then_some(command.kind())
-    });
+    let required_kind = policy_confirmation_kinds
+        .iter()
+        .copied()
+        .find(|kind| policy.require_confirmation_for.contains(kind))
+        .or_else(|| {
+            explicit_history_confirmation_kinds
+                .iter()
+                .copied()
+                .find(|kind| policy.history_confirmation_for.contains(kind))
+        });
     let level_requires_result_confirmation = destructive_result
         && policy.permission_level == PermissionLevel::ExecuteDestructiveRequiresConfirm;
     if !confirmed && (required_kind.is_some() || level_requires_result_confirmation) {
@@ -706,6 +928,62 @@ pub fn check_permission(
         });
     }
     Ok(())
+}
+
+fn inverse_history_kinds(commands: &[Command], diff: &StructuredDiff) -> Vec<CommandKind> {
+    let mut send_changes = diff.changes().iter().filter(|change| {
+        matches!(change.before, Some(crate::DiffValue::SendRoute(_)))
+            || matches!(change.after, Some(crate::DiffValue::SendRoute(_)))
+    });
+
+    commands
+        .iter()
+        .map(|command| {
+            if matches!(command, Command::UpsertSend(_)) {
+                // UpsertSend can either add a route or replace its fields. Only the
+                // former reverses to a removal; an update reverses to another set.
+                return match send_changes.next() {
+                    Some(change)
+                        if change.before.is_none()
+                            && matches!(change.after, Some(crate::DiffValue::SendRoute(_))) =>
+                    {
+                        CommandKind::RemoveSend
+                    }
+                    _ => CommandKind::UpsertSend,
+                };
+            }
+            inverse_history_kind(command.kind())
+        })
+        .collect()
+}
+
+fn inverse_history_kind(kind: CommandKind) -> CommandKind {
+    match kind {
+        CommandKind::AddTrack => CommandKind::DeleteTrack,
+        CommandKind::DeleteTrack => CommandKind::AddTrack,
+        CommandKind::AddClip | CommandKind::DuplicateClip => CommandKind::DeleteClip,
+        CommandKind::DeleteClip => CommandKind::AddClip,
+        CommandKind::AddTempoChange => CommandKind::DeleteTempoChange,
+        CommandKind::DeleteTempoChange => CommandKind::AddTempoChange,
+        CommandKind::AddMeterChange => CommandKind::DeleteMeterChange,
+        CommandKind::DeleteMeterChange => CommandKind::AddMeterChange,
+        CommandKind::AddNotes => CommandKind::DeleteNotes,
+        CommandKind::DeleteNotes => CommandKind::AddNotes,
+        CommandKind::AddMidiEvents => CommandKind::DeleteMidiEvents,
+        CommandKind::DeleteMidiEvents => CommandKind::AddMidiEvents,
+        // AddAutomationPoint appends a new value (including when another point
+        // already shares its position), so its inverse is a point removal.
+        CommandKind::AddAutomationPoint => CommandKind::DeleteAutomationPoint,
+        CommandKind::DeleteAutomationPoint => CommandKind::AddAutomationPoint,
+        // Clearing automation is undone by restoring the previous curve.
+        CommandKind::ClearAutomation => CommandKind::AddAutomationPoint,
+        // UpsertSend is handled with its before/after route presence above.
+        CommandKind::UpsertSend => CommandKind::UpsertSend,
+        CommandKind::RemoveSend => CommandKind::UpsertSend,
+        CommandKind::AddMarker => CommandKind::DeleteMarker,
+        CommandKind::DeleteMarker => CommandKind::AddMarker,
+        other => other,
+    }
 }
 
 fn validate_all(batch: &Batch, proposing: bool) -> Result<(), CommandError> {
@@ -739,4 +1017,1081 @@ fn build_structured_diff(
         return Err(CommandError::DraftMismatch);
     }
     Ok(diff)
+}
+
+#[cfg(test)]
+mod plugin_capture_history_tests {
+    use super::*;
+    use crate::{
+        Db, InstanceId, PluginBackendKind, PluginId, TrackId, TrackKind, TrackMixState, TrackParam,
+    };
+    use uuid::Uuid;
+
+    fn fixture() -> (Project, TrackId, InstanceId) {
+        let sample_rate = 48_000;
+        let meta = crate::ProjectMeta::new(
+            1,
+            crate::ProjectId::from_uuid(Uuid::from_u128(0x9_701)),
+            sample_rate,
+            crate::TempoMap::constant(sample_rate, 120.0).unwrap(),
+            crate::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(Uuid::from_u128(0x9_702));
+        let instance = InstanceId::from_uuid(Uuid::from_u128(0x9_703));
+        let track = crate::Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Track",
+            Vec::new(),
+            vec![crate::EffectInstance::new(
+                instance,
+                PluginId {
+                    backend: PluginBackendKind::Vst3,
+                    id: "test.capture-plugin".into(),
+                },
+                "FX",
+                0,
+            )],
+            Vec::new(),
+            TrackMixState::default(),
+        );
+        (
+            Project::new(meta, vec![track], crate::MixerState::default(), Vec::new()).unwrap(),
+            track_id,
+            instance,
+        )
+    }
+
+    fn user_context(timestamp: i64) -> ApplyContext {
+        ApplyContext::execute(
+            Actor::User,
+            Timestamp::new(timestamp),
+            CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+        )
+    }
+
+    fn automation_fixture() -> (Project, TrackId, String, Vec<crate::AutomationPoint>) {
+        let sample_rate = 48_000;
+        let meta = crate::ProjectMeta::new(
+            1,
+            crate::ProjectId::from_uuid(Uuid::from_u128(0x9_711)),
+            sample_rate,
+            crate::TempoMap::constant(sample_rate, 120.0).unwrap(),
+            crate::TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(Uuid::from_u128(0x9_712));
+        let target = format!("track:{}:fader", track_id.as_uuid());
+        let points = (0..775)
+            .map(|index| crate::AutomationPoint {
+                at: crate::ClipPlacement::Musical {
+                    start: crate::BeatTick::new(index * 100).unwrap(),
+                },
+                value: -4.0,
+                curve: if index % 2 == 0 {
+                    crate::CurveShape::Bezier { tension: 0.35 }
+                } else {
+                    crate::CurveShape::Hold
+                },
+            })
+            .collect::<Vec<_>>();
+        let mut lane = crate::AutomationLane::new(
+            crate::AutomationLaneId::from_uuid(Uuid::from_u128(0x9_713)),
+            crate::AutomationTarget::TrackFader { track: track_id },
+            crate::AutomationTimebase::Musical,
+        );
+        lane.points_mut().extend(points.iter().copied());
+        let track = crate::Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Automation",
+            Vec::new(),
+            Vec::new(),
+            vec![lane],
+            TrackMixState::default(),
+        );
+        let project =
+            Project::new(meta, vec![track], crate::MixerState::default(), Vec::new()).unwrap();
+        (project, track_id, target, points)
+    }
+
+    #[test]
+    fn clone_undo_redo_share_history_until_a_commit_mutates_it() {
+        let (project, track, _) = fixture();
+        let mut original = CommandBus::new(project);
+        original
+            .apply_batch(
+                Batch::new(
+                    "Change volume",
+                    vec![Command::SetTrackParam(crate::SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(-4.5).unwrap()),
+                    })],
+                ),
+                user_context(1),
+            )
+            .unwrap();
+
+        let original_history = original.history().to_vec();
+        let mut branch = original.clone();
+        assert!(Arc::ptr_eq(&original.history, &branch.history));
+        assert!(Arc::ptr_eq(
+            &original.shared_history(),
+            &branch.shared_history()
+        ));
+
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        branch.undo(&policy, false).unwrap();
+        assert!(Arc::ptr_eq(&original.history, &branch.history));
+        branch.redo(&policy, false).unwrap();
+        assert!(Arc::ptr_eq(&original.history, &branch.history));
+
+        branch
+            .apply_batch(
+                Batch::new(
+                    "Change volume again",
+                    vec![Command::SetTrackParam(crate::SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(-8.0).unwrap()),
+                    })],
+                ),
+                user_context(2),
+            )
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&original.history, &branch.history));
+        assert_eq!(original.history(), original_history);
+        assert_eq!(branch.history().len(), original_history.len() + 1);
+    }
+
+    #[test]
+    fn one_point_update_on_large_lane_preserves_curve_and_is_undoable() {
+        let (project, track_id, target, original) = automation_fixture();
+        let mut bus = CommandBus::new(project);
+        let index = 400;
+        let expected = original[index];
+        let updated_at = crate::ClipPlacement::Musical {
+            start: crate::BeatTick::new(100_000).unwrap(),
+        };
+        let command = Command::UpdateAutomationPoint(crate::UpdateAutomationPoint {
+            target,
+            point_index: index,
+            expected,
+            at: updated_at,
+            value: -3.5,
+        });
+        let wire = serde_json::to_value(&command).unwrap();
+        assert_eq!(wire["kind"], "update_automation_point");
+        assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), command);
+        let result = bus
+            .apply_batch(
+                Batch::new("Move automation point", vec![command.clone()]),
+                user_context(1),
+            )
+            .unwrap();
+        let ApplyBatchResult::Committed(result) = result else {
+            panic!("execute context must commit");
+        };
+        assert_eq!(result.structured_diff().changes().len(), 1);
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0]
+                .points()
+                .len(),
+            775
+        );
+        let moved = bus.project().track(track_id).unwrap().automation()[0]
+            .points()
+            .iter()
+            .find(|point| point.at == updated_at)
+            .copied()
+            .unwrap();
+        assert_eq!(moved.value, -3.5);
+        assert_eq!(moved.curve, expected.curve);
+
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 1);
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+        bus.redo(&policy, false).unwrap();
+        let moved_again = bus.project().track(track_id).unwrap().automation()[0]
+            .points()
+            .iter()
+            .find(|point| point.at == updated_at)
+            .copied()
+            .unwrap();
+        assert_eq!(moved_again, moved);
+    }
+
+    #[test]
+    fn one_point_delete_requires_confirmation_and_is_undoable() {
+        let (project, track_id, target, original) = automation_fixture();
+        let mut bus = CommandBus::new(project);
+        let index = 127;
+        let expected = original[index];
+        let command = Command::DeleteAutomationPoint(crate::DeleteAutomationPoint {
+            target,
+            point_index: index,
+            expected,
+        });
+        let safe_rejected = bus.apply_batch(
+            Batch::new("Delete automation point", vec![command.clone()]),
+            user_context(0),
+        );
+        assert!(matches!(
+            safe_rejected,
+            Err(CommandError::DestructiveNotAllowed)
+        ));
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 1);
+        let rejected = bus.apply_batch(
+            Batch::new("Delete automation point", vec![command.clone()]),
+            ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone()),
+        );
+        assert!(matches!(
+            rejected,
+            Err(CommandError::ConfirmationRequired { .. })
+        ));
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+
+        let result = bus
+            .apply_batch(
+                Batch::new("Delete automation point", vec![command]),
+                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone())
+                    .with_confirmation(true),
+            )
+            .unwrap();
+        let ApplyBatchResult::Committed(result) = result else {
+            panic!("execute context must commit");
+        };
+        assert_eq!(result.structured_diff().impact().destructive_effects(), 1);
+        let after_delete = bus.project().track(track_id).unwrap().automation()[0]
+            .points()
+            .to_vec();
+        assert_eq!(after_delete.len(), 774);
+        assert!(!after_delete.contains(&expected));
+        let undo = bus.undo(&policy, false).unwrap();
+        assert_eq!(undo.structured_diff().impact().destructive_effects(), 0);
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::ConfirmationRequired { .. })
+        ));
+        bus.redo(&policy, true).unwrap();
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            after_delete
+        );
+    }
+
+    #[test]
+    fn undoing_an_add_requires_confirmation_for_the_actual_delete() {
+        let (project, _, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let added_track = TrackId::from_uuid(Uuid::from_u128(0x9_704));
+        bus.apply_batch(
+            Batch::new(
+                "Add track",
+                vec![Command::AddTrack(crate::AddTrack {
+                    id: added_track,
+                    kind: TrackKind::Audio,
+                    name: "Added".to_owned(),
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
+        assert!(matches!(
+            bus.undo(&policy, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::DeleteTrack)
+            })
+        ));
+        let undo = bus.undo(&policy, true).unwrap();
+        assert_eq!(undo.structured_diff().impact().destructive_effects(), 1);
+        assert!(bus.project().track(added_track).is_none());
+
+        // Redo recreates the track; it does not inherit the undo confirmation.
+        let redo = bus.redo(&policy, false).unwrap();
+        assert_eq!(redo.structured_diff().impact().destructive_effects(), 0);
+        assert!(bus.project().track(added_track).is_some());
+    }
+
+    #[test]
+    fn history_moves_preserve_custom_confirmation_for_safe_commands() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "Change volume",
+                vec![Command::SetTrackParam(crate::SetTrackParam {
+                    track,
+                    value: TrackParam::Volume(Db::new(-6.0).unwrap()),
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+        let policy = CommandPolicy::new(
+            PermissionLevel::ExecuteSafe,
+            true,
+            false,
+            vec![CommandKind::SetTrackParam],
+            8,
+        );
+
+        assert!(matches!(
+            bus.undo(&policy, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::SetTrackParam)
+            })
+        ));
+        bus.undo(&policy, true).unwrap();
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::SetTrackParam)
+            })
+        ));
+        bus.redo(&policy, true).unwrap();
+
+        let before = bus.project().clone();
+        let cursor = bus.history_cursor();
+        assert!(matches!(
+            bus.undo(
+                &CommandPolicy::for_level(PermissionLevel::ProposeOnly, 8),
+                false
+            ),
+            Err(CommandError::ExecuteNotAllowed)
+        ));
+        assert_eq!(bus.project(), &before);
+        assert_eq!(bus.history_cursor(), cursor);
+    }
+
+    #[test]
+    fn undoing_clear_automation_restores_points_without_repeating_clear_confirmation() {
+        let (project, _, target, points) = automation_fixture();
+        let mut bus = CommandBus::new(project);
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 1024);
+        bus.apply_batch(
+            Batch::new(
+                "Clear automation",
+                vec![Command::ClearAutomation(crate::ClearAutomation {
+                    target,
+                    range: None,
+                })],
+            ),
+            ApplyContext::execute(Actor::User, Timestamp::new(1), policy.clone())
+                .with_confirmation(true),
+        )
+        .unwrap();
+        assert!(
+            bus.project().tracks()[0].automation()[0]
+                .points()
+                .is_empty()
+        );
+
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].automation()[0].points(), points);
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::ClearAutomation)
+            })
+        ));
+        bus.redo(&policy, true).unwrap();
+        assert!(
+            bus.project().tracks()[0].automation()[0]
+                .points()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn automation_point_add_diff_tracks_duplicate_append_and_history_roundtrip() {
+        let (project, track_id, target, original) = automation_fixture();
+        let lane_id = project.track(track_id).unwrap().automation()[0].id();
+        let mut bus = CommandBus::new(project.clone());
+        let duplicate = original[2];
+        let batch = Batch::new(
+            "Append duplicate automation point",
+            vec![Command::AddAutomationPoint(crate::AddAutomationPoint {
+                target,
+                at: duplicate.at,
+                value: duplicate.value,
+                curve: Some(duplicate.curve),
+            })],
+        );
+        let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        let proposal = bus
+            .apply_batch(
+                batch.clone(),
+                ApplyContext::propose(Actor::User, Timestamp::new(1), safe),
+            )
+            .unwrap();
+        let ApplyBatchResult::Proposed(draft) = proposal else {
+            panic!("proposal context must return a draft");
+        };
+        let diff = draft.structured_diff();
+        assert_eq!(diff.changes().len(), 1);
+        assert_eq!(
+            diff.changes()[0].target,
+            crate::DiffTarget::AutomationPoint {
+                lane: lane_id,
+                index: 3,
+            }
+        );
+        assert_eq!(diff.changes()[0].operation, crate::DiffOperation::Add);
+        assert!(diff.changes()[0].before.is_none());
+        assert_eq!(
+            diff.changes()[0].after,
+            Some(crate::DiffValue::AutomationPoint(duplicate))
+        );
+        assert_eq!(diff.impact().affected_entities(), 1);
+        assert_eq!(diff.impact().destructive_effects(), 0);
+        assert_eq!(
+            bus.project(),
+            &project,
+            "proposal must not mutate live state"
+        );
+
+        let committed = bus.apply_batch(batch, user_context(2)).unwrap();
+        let ApplyBatchResult::Committed(committed) = committed else {
+            panic!("execute context must commit");
+        };
+        assert_eq!(committed.structured_diff(), diff);
+        let after = bus.project().track(track_id).unwrap().automation()[0]
+            .points()
+            .to_vec();
+        assert_eq!(after.len(), original.len() + 1);
+        assert_eq!(after[3], duplicate);
+
+        let destructive =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
+        assert!(matches!(
+            bus.undo(&destructive, false),
+            Err(CommandError::ConfirmationRequired { .. })
+        ));
+        bus.undo(&destructive, true).unwrap();
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+        bus.redo(&destructive, false).unwrap();
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            after
+        );
+    }
+
+    #[test]
+    fn clear_automation_diff_lists_each_removed_point_and_preserves_history() {
+        let (project, track_id, target, original) = automation_fixture();
+        let lane_id = project.track(track_id).unwrap().automation()[0].id();
+        let mut bus = CommandBus::new(project.clone());
+        let batch = Batch::new(
+            "Clear automation",
+            vec![Command::ClearAutomation(crate::ClearAutomation {
+                target: target.clone(),
+                range: None,
+            })],
+        );
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 1024);
+        let proposal = bus
+            .apply_batch(
+                batch.clone(),
+                ApplyContext::propose(Actor::User, Timestamp::new(1), policy.clone()),
+            )
+            .unwrap();
+        let ApplyBatchResult::Proposed(draft) = proposal else {
+            panic!("proposal context must return a draft");
+        };
+        let diff = draft.structured_diff();
+        assert_eq!(diff.changes().len(), original.len());
+        for (index, (change, point)) in diff.changes().iter().zip(&original).enumerate() {
+            assert_eq!(
+                change.target,
+                crate::DiffTarget::AutomationPoint {
+                    lane: lane_id,
+                    index
+                }
+            );
+            assert_eq!(change.operation, crate::DiffOperation::Delete);
+            assert_eq!(
+                change.before,
+                Some(crate::DiffValue::AutomationPoint(*point))
+            );
+            assert!(change.after.is_none());
+        }
+        assert_eq!(diff.impact().affected_entities(), original.len());
+        assert_eq!(diff.impact().destructive_effects(), original.len());
+        assert_eq!(
+            bus.project(),
+            &project,
+            "proposal must not mutate live state"
+        );
+
+        let committed = bus
+            .apply_batch(
+                batch,
+                ApplyContext::execute(Actor::User, Timestamp::new(2), policy.clone())
+                    .with_confirmation(true),
+            )
+            .unwrap();
+        let ApplyBatchResult::Committed(committed) = committed else {
+            panic!("execute context must commit");
+        };
+        assert_eq!(committed.structured_diff(), diff);
+        assert!(
+            bus.project().track(track_id).unwrap().automation()[0]
+                .points()
+                .is_empty()
+        );
+
+        let undo = bus.undo(&policy, false).unwrap();
+        assert_eq!(undo.structured_diff().changes().len(), original.len());
+        assert!(
+            undo.structured_diff()
+                .changes()
+                .iter()
+                .all(|change| change.operation == crate::DiffOperation::Add)
+        );
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+        assert!(matches!(
+            bus.redo(&policy, false),
+            Err(CommandError::ConfirmationRequired {
+                kind: Some(CommandKind::ClearAutomation)
+            })
+        ));
+        bus.redo(&policy, true).unwrap();
+        assert!(
+            bus.project().track(track_id).unwrap().automation()[0]
+                .points()
+                .is_empty()
+        );
+
+        let empty_clear = bus
+            .apply_batch(
+                Batch::new(
+                    "Clear empty automation",
+                    vec![Command::ClearAutomation(crate::ClearAutomation {
+                        target,
+                        range: None,
+                    })],
+                ),
+                ApplyContext::execute(Actor::User, Timestamp::new(3), policy)
+                    .with_confirmation(true),
+            )
+            .unwrap();
+        let ApplyBatchResult::Committed(empty_clear) = empty_clear else {
+            panic!("execute context must commit");
+        };
+        assert!(empty_clear.structured_diff().changes().is_empty());
+        assert_eq!(
+            empty_clear.structured_diff().impact().affected_entities(),
+            0
+        );
+        assert_eq!(
+            empty_clear.structured_diff().impact().destructive_effects(),
+            0
+        );
+    }
+
+    #[test]
+    fn upsert_send_undo_classifies_route_creation_and_update_differently() {
+        let (project, source, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let destination = TrackId::from_uuid(Uuid::from_u128(0x9_705));
+        bus.apply_batch(
+            Batch::new(
+                "Add bus",
+                vec![Command::AddTrack(crate::AddTrack {
+                    id: destination,
+                    kind: TrackKind::Bus,
+                    name: "Bus".to_owned(),
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+        let send = |gain| {
+            Command::UpsertSend(crate::UpsertSend {
+                source,
+                destination,
+                gain: Db::new(gain).unwrap(),
+                enabled: true,
+                pre_fader: false,
+                source_output: None,
+                destination_input: None,
+            })
+        };
+        let safe = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        bus.apply_batch(Batch::new("Create send", vec![send(-3.0)]), user_context(2))
+            .unwrap();
+        assert!(matches!(
+            bus.undo(&safe, false),
+            Err(CommandError::DestructiveNotAllowed)
+        ));
+        assert_eq!(bus.project().mixer().sends().len(), 1);
+
+        let confirmed =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
+        bus.undo(&confirmed, false).unwrap();
+        assert!(bus.project().mixer().sends().is_empty());
+
+        bus.apply_batch(
+            Batch::new("Recreate send", vec![send(-3.0)]),
+            user_context(3),
+        )
+        .unwrap();
+        bus.apply_batch(Batch::new("Update send", vec![send(-9.0)]), user_context(4))
+            .unwrap();
+        bus.undo(&safe, false).unwrap();
+        assert_eq!(
+            bus.project().mixer().sends()[0].gain,
+            Db::new(-3.0).unwrap()
+        );
+    }
+
+    #[test]
+    fn automation_point_expected_mismatch_rejects_without_partial_commit() {
+        let (project, track_id, target, original) = automation_fixture();
+        let mut bus = CommandBus::new(project);
+        let index = 20;
+        let mut stale = original[index];
+        stale.value += 1.0;
+        let before_revision = bus.revision();
+        let error = bus
+            .apply_batch(
+                Batch::new(
+                    "Stale automation edit",
+                    vec![
+                        Command::SetTrackParam(crate::SetTrackParam {
+                            track: track_id,
+                            value: TrackParam::Volume(Db::new(-3.0).unwrap()),
+                        }),
+                        Command::UpdateAutomationPoint(crate::UpdateAutomationPoint {
+                            target,
+                            point_index: index,
+                            expected: stale,
+                            at: original[index].at,
+                            value: original[index].value,
+                        }),
+                    ],
+                ),
+                user_context(1),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CommandError::AutomationPointConflict { point_index: 20 }
+        ));
+        assert_eq!(bus.revision(), before_revision);
+        assert_eq!(
+            bus.project().track(track_id).unwrap().automation()[0].points(),
+            original
+        );
+        assert_eq!(bus.project().track(track_id).unwrap().volume(), Db::UNITY);
+    }
+
+    #[test]
+    fn automation_point_commands_are_published_in_command_json_schema() {
+        let schema = serde_json::to_string(&schemars::schema_for!(Command)).unwrap();
+        assert!(schema.contains("update_automation_point"));
+        assert!(schema.contains("delete_automation_point"));
+        assert!(schema.contains("expected"));
+        assert!(schema.contains("point_index"));
+    }
+
+    #[test]
+    fn maintenance_detaches_history_before_rebasing_snapshots() {
+        let (project, track, instance) = fixture();
+        let mut original = CommandBus::new(project);
+        original
+            .apply_batch(
+                Batch::new(
+                    "Change volume",
+                    vec![Command::SetTrackParam(crate::SetTrackParam {
+                        track,
+                        value: TrackParam::Volume(Db::new(-4.5).unwrap()),
+                    })],
+                ),
+                user_context(1),
+            )
+            .unwrap();
+
+        let original_history = original.history().to_vec();
+        let mut branch = original.clone();
+        assert!(Arc::ptr_eq(&original.history, &branch.history));
+        branch
+            .apply_plugin_state_maintenance(
+                Batch::new(
+                    "Capture live plugin state",
+                    vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                        instance,
+                        preset_ref: "captured-state-q".into(),
+                    })],
+                ),
+                user_context(2),
+            )
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&original.history, &branch.history));
+        assert_eq!(original.history(), original_history);
+        assert_eq!(branch.history().len(), 1);
+        assert_eq!(branch.history_cursor(), original.history_cursor());
+    }
+
+    #[test]
+    fn plugin_capture_is_not_an_undo_step_and_volume_undo_keeps_capture_ref() {
+        let (project, track, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "Change volume",
+                vec![Command::SetTrackParam(crate::SetTrackParam {
+                    track,
+                    value: TrackParam::Volume(Db::new(-4.5).unwrap()),
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+        bus.apply_plugin_state_maintenance(
+            Batch::new(
+                "Capture live plugin state",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "captured-state-q".into(),
+                })],
+            ),
+            user_context(2),
+        )
+        .unwrap();
+        assert_eq!(bus.history().len(), 1);
+        assert_eq!(bus.history_cursor(), 1);
+
+        bus.undo(
+            &CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8),
+            false,
+        )
+        .unwrap();
+        let effect = &bus.project().tracks()[0].chain()[0];
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert_eq!(effect.state_ref().unwrap().hash, "captured-state-q");
+    }
+
+    #[test]
+    fn maintenance_keeps_redo_tail_and_rebases_only_current_preset_segment() {
+        let (project, track, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        bus.apply_batch(
+            Batch::new(
+                "Load preset A",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "preset-a".into(),
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+        bus.apply_batch(
+            Batch::new(
+                "Load preset P",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "preset-p".into(),
+                })],
+            ),
+            user_context(2),
+        )
+        .unwrap();
+        bus.apply_batch(
+            Batch::new(
+                "Change volume",
+                vec![Command::SetTrackParam(crate::SetTrackParam {
+                    track,
+                    value: TrackParam::Volume(Db::new(-4.5).unwrap()),
+                })],
+            ),
+            user_context(3),
+        )
+        .unwrap();
+        bus.apply_batch(
+            Batch::new(
+                "Mute track",
+                vec![Command::SetTrackParam(crate::SetTrackParam {
+                    track,
+                    value: TrackParam::Mute(true),
+                })],
+            ),
+            user_context(4),
+        )
+        .unwrap();
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.history_cursor(), 3);
+        let old_history_snapshot = bus.history().to_vec();
+
+        let audit = bus
+            .apply_plugin_state_maintenance(
+                Batch::new(
+                    "Capture live plugin state",
+                    vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                        instance,
+                        preset_ref: "capture-q".into(),
+                    })],
+                ),
+                user_context(5),
+            )
+            .unwrap();
+        assert_eq!(bus.history().len(), 4);
+        assert_eq!(bus.history_cursor(), 3);
+        assert_eq!(audit.audit_entry().id().get(), 5);
+        assert_eq!(bus.history().last().unwrap().id().get(), 4);
+        let UndoStrategy::Snapshot { after, .. } = old_history_snapshot[2].undo_strategy() else {
+            panic!("expected snapshot undo strategy");
+        };
+        assert_eq!(
+            after.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-p",
+            "previously shared snapshots stay immutable after COW rebase"
+        );
+
+        bus.redo(&policy, false).unwrap();
+        assert!(bus.project().tracks()[0].mute());
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "capture-q"
+        );
+        bus.undo(&policy, false).unwrap();
+        assert!(!bus.project().tracks()[0].mute());
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::UNITY);
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "capture-q"
+        );
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-a"
+        );
+        bus.redo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-p"
+        );
+        bus.redo(&policy, false).unwrap();
+        assert_eq!(bus.project().tracks()[0].volume(), Db::new(-4.5).unwrap());
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "capture-q"
+        );
+        bus.redo(&policy, false).unwrap();
+        assert!(bus.project().tracks()[0].mute());
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "capture-q"
+        );
+    }
+
+    #[test]
+    fn maintenance_rejects_other_commands_and_denied_policy_atomically() {
+        let (project, track, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        let original = bus.clone();
+        let non_capture = bus
+            .apply_plugin_state_maintenance(
+                Batch::new(
+                    "not maintenance",
+                    vec![Command::SetTrackParam(crate::SetTrackParam {
+                        track,
+                        value: TrackParam::Mute(true),
+                    })],
+                ),
+                user_context(1),
+            )
+            .unwrap_err();
+        assert_eq!(non_capture, CommandError::MaintenanceOnlyPluginState);
+        assert_eq!(bus, original);
+
+        let denied = bus
+            .apply_plugin_state_maintenance(
+                Batch::new(
+                    "capture denied",
+                    vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                        instance,
+                        preset_ref: "capture-q".into(),
+                    })],
+                ),
+                ApplyContext::execute(
+                    Actor::User,
+                    Timestamp::new(2),
+                    CommandPolicy::for_level(PermissionLevel::ReadOnly, 8),
+                ),
+            )
+            .unwrap_err();
+        assert_eq!(denied, CommandError::ReadOnly);
+        assert_eq!(bus, original);
+    }
+
+    #[test]
+    fn same_hash_explicit_preset_boundary_preserves_both_snapshots() {
+        let (project, _, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        for timestamp in [1, 2] {
+            bus.apply_batch(
+                Batch::new(
+                    "Load preset A",
+                    vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                        instance,
+                        preset_ref: "preset-a".into(),
+                    })],
+                ),
+                user_context(timestamp),
+            )
+            .unwrap();
+        }
+        assert_eq!(bus.history_cursor(), 2);
+
+        bus.apply_plugin_state_maintenance(
+            Batch::new(
+                "Capture modified live state",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "capture-q".into(),
+                })],
+            ),
+            user_context(3),
+        )
+        .unwrap();
+
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-a"
+        );
+        bus.redo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-a"
+        );
+        bus.undo(&policy, false).unwrap();
+        assert_eq!(
+            bus.project().tracks()[0].chain()[0]
+                .state_ref()
+                .unwrap()
+                .hash,
+            "preset-a"
+        );
+        bus.undo(&policy, false).unwrap();
+        assert!(bus.project().tracks()[0].chain()[0].state_ref().is_none());
+    }
+
+    #[test]
+    fn maintenance_rebase_does_not_cross_reused_instance_with_different_plugin() {
+        let (project, track, _) = fixture();
+        let mut bus = CommandBus::new(project);
+        let policy =
+            CommandPolicy::for_level(PermissionLevel::ExecuteDestructiveRequiresConfirm, 8);
+        for (timestamp, plugin_id) in [(1, "vst3:plugin-b"), (2, "vst3:plugin-a")] {
+            bus.apply_batch(
+                Batch::new(
+                    "Replace effect chain",
+                    vec![Command::ReplacePluginChain(crate::ReplacePluginChain {
+                        track,
+                        plugin_ids: vec![plugin_id.into()],
+                    })],
+                ),
+                ApplyContext::execute(Actor::User, Timestamp::new(timestamp), policy.clone())
+                    .with_confirmation(true),
+            )
+            .unwrap();
+        }
+        let instance = bus.project().tracks()[0].chain()[0].id();
+        bus.apply_batch(
+            Batch::new(
+                "Change volume",
+                vec![Command::SetTrackParam(crate::SetTrackParam {
+                    track,
+                    value: TrackParam::Volume(Db::new(-4.5).unwrap()),
+                })],
+            ),
+            user_context(3),
+        )
+        .unwrap();
+
+        bus.apply_plugin_state_maintenance(
+            Batch::new(
+                "Capture live plugin state",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "capture-q".into(),
+                })],
+            ),
+            user_context(4),
+        )
+        .unwrap();
+
+        bus.undo(&policy, true).unwrap();
+        let current = &bus.project().tracks()[0].chain()[0];
+        assert_eq!(current.id(), instance);
+        assert_eq!(current.plugin_id().id, "plugin-a");
+        assert_eq!(current.state_ref().unwrap().hash, "capture-q");
+
+        bus.undo(&policy, true).unwrap();
+        let restored_previous_plugin = &bus.project().tracks()[0].chain()[0];
+        assert_eq!(restored_previous_plugin.id(), instance);
+        assert_eq!(restored_previous_plugin.plugin_id().id, "plugin-b");
+        assert!(
+            restored_previous_plugin.state_ref().is_none(),
+            "capture from plugin-a must not be attached to a different plugin reusing the id"
+        );
+    }
 }

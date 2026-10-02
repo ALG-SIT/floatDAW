@@ -1,0 +1,186 @@
+//! Bounded non-RT worker for sandboxed plug-in state acquisition.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+
+use crate::graph::ExternalPluginStateCapture;
+
+#[derive(Clone)]
+pub(crate) struct SandboxCaptureTarget {
+    pub(crate) effect: float_core::EffectInstance,
+    pub(crate) chain: Arc<float_plugin_sandbox::SandboxGainChain>,
+    pub(crate) editor_token: Option<float_plugin_sandbox::SandboxEditorCaptureToken>,
+}
+
+pub(crate) fn capture_sandbox_targets(
+    targets: &[SandboxCaptureTarget],
+    cancelled: &AtomicBool,
+) -> ExternalPluginStateCapture {
+    let mut captured = ExternalPluginStateCapture {
+        states: Vec::new(),
+        failed_instances: Vec::new(),
+    };
+    for target in targets {
+        if cancelled.load(Ordering::Acquire)
+            || !target
+                .editor_token
+                .is_some_and(|token| target.chain.editor_capture_token_is_current(token))
+            || !matches!(
+                target.chain.health(),
+                float_plugin_sandbox::PluginHealth::Available
+                    | float_plugin_sandbox::PluginHealth::BypassedUnhealthy
+            )
+        {
+            captured.failed_instances.push(target.effect.id());
+            continue;
+        }
+        match target.chain.save_state() {
+            Ok(bytes)
+                if target
+                    .editor_token
+                    .is_some_and(|token| target.chain.editor_capture_token_is_current(token)) =>
+            {
+                captured.states.push((target.effect.id(), bytes));
+            }
+            Ok(_) | Err(_) => captured.failed_instances.push(target.effect.id()),
+        }
+    }
+    captured
+}
+
+pub(crate) type CaptureJob = Box<dyn FnOnce() -> ExternalPluginStateCapture + Send>;
+pub(crate) type CaptureResult = Result<ExternalPluginStateCapture, ()>;
+
+/// Service-owned capacity: one capture in flight, one result, no per-save threads.
+pub(crate) struct PluginCaptureWorker {
+    requests: Option<mpsc::SyncSender<CaptureJob>>,
+    results: mpsc::Receiver<CaptureResult>,
+    join: Option<JoinHandle<()>>,
+    in_flight: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PluginCaptureWorker {
+    pub(crate) fn spawn() -> std::io::Result<Self> {
+        let (requests, jobs) = mpsc::sync_channel::<CaptureJob>(1);
+        let (completed, results) = mpsc::sync_channel(1);
+        let join = thread::Builder::new()
+            .name("float-plugin-capture".to_owned())
+            .spawn(move || {
+                while let Ok(job) = jobs.recv() {
+                    let result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_err(|_| ());
+                    if completed.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests: Some(requests),
+            results,
+            join: Some(join),
+            in_flight: false,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    /// Refuses another job until the Service consumes the previous completion.
+    pub(crate) fn start(&mut self, job: CaptureJob) -> Result<(), ()> {
+        if self.in_flight {
+            return Err(());
+        }
+        self.requests
+            .as_ref()
+            .ok_or(())?
+            .try_send(job)
+            .map_err(|_| ())?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    pub(crate) fn poll(&mut self) -> Option<CaptureResult> {
+        if !self.in_flight {
+            return None;
+        }
+        match self.results.try_recv() {
+            Ok(result) => {
+                self.in_flight = false;
+                Some(result)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = false;
+                Some(Err(()))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Drains the single accepted job before its retained sandbox handles are freed.
+    pub(crate) fn shutdown(&mut self) -> bool {
+        self.cancelled.store(true, Ordering::Release);
+        self.requests.take();
+        self.join.take().is_none_or(|join| join.join().is_ok())
+    }
+}
+
+impl Drop for PluginCaptureWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.requests.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> ExternalPluginStateCapture {
+        ExternalPluginStateCapture {
+            states: Vec::new(),
+            failed_instances: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn blocked_job_is_bounded_and_shutdown_drains_it() {
+        let mut worker = PluginCaptureWorker::spawn().unwrap();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, blocked) = mpsc::sync_channel(1);
+        worker
+            .start(Box::new(move || {
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+                empty()
+            }))
+            .unwrap();
+        started.recv().unwrap();
+        assert!(worker.poll().is_none());
+        assert!(worker.start(Box::new(empty)).is_err());
+        release.send(()).unwrap();
+        assert!(worker.shutdown());
+    }
+
+    #[test]
+    fn panic_is_a_completion_and_worker_accepts_next_job() {
+        let mut worker = PluginCaptureWorker::spawn().unwrap();
+        worker
+            .start(Box::new(|| panic!("capture fixture")))
+            .unwrap();
+        // The result receiver is a test-only deterministic barrier, not a time check.
+        let result = worker.results.recv().unwrap();
+        worker.in_flight = false;
+        assert!(result.is_err());
+        worker.start(Box::new(empty)).unwrap();
+        assert!(worker.results.recv().unwrap().is_ok());
+        worker.in_flight = false;
+        assert!(worker.shutdown());
+    }
+}

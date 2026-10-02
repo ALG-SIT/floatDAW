@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -39,6 +39,14 @@ impl CpalBackend {
             previous_devices: None,
             previous_default: None,
         }
+    }
+
+    /// Resolves a valid device buffer before callback/plugin storage is prepared.
+    /// The selected configuration uses the same format preference as `open_output`.
+    pub fn output_block_size(&self, request: &StreamRequest) -> Result<u32, AudioError> {
+        let device = self.resolve_device(request.device_id.as_deref())?;
+        let supported = select_output_config(&device, request)?;
+        supported_block_size(request.block_size, *supported.buffer_size())
     }
 
     fn resolve_device(&self, device_id: Option<&str>) -> Result<cpal::Device, AudioError> {
@@ -93,6 +101,7 @@ pub struct CpalOutputStream {
     maximum_frames: usize,
     timing: CallbackTimingProbe,
     last_timing_measurement_count: u64,
+    callback_frames: Arc<AtomicU32>,
 }
 
 /// Open CPAL input stream with preallocated sample-format conversion.
@@ -179,11 +188,27 @@ impl AudioInputAdapter for CpalBackend {
             .supported_input_configs()
             .map_err(map_cpal_error)?
             .filter(|config| {
-                config.channels() == request.channels
-                    && config.min_sample_rate() <= request.sample_rate
+                config.min_sample_rate() <= request.sample_rate
                     && config.max_sample_rate() >= request.sample_rate
                     && from_cpal_sample_format(config.sample_format()).is_some()
             })
+            .collect::<Vec<_>>();
+        let source_channels = choose_input_source_channels(
+            request.channels,
+            &supported
+                .iter()
+                .map(cpal::SupportedStreamConfigRange::channels)
+                .collect::<Vec<_>>(),
+        )
+        .ok_or_else(|| {
+            AudioError::new(
+                AudioErrorKind::UnsupportedConfiguration,
+                "no matching input configuration",
+            )
+        })?;
+        let supported = supported
+            .into_iter()
+            .filter(|config| config.channels() == source_channels)
             .min_by_key(|config| {
                 if config.sample_format() == cpal::SampleFormat::F32 {
                     0
@@ -198,47 +223,120 @@ impl AudioInputAdapter for CpalBackend {
                 )
             })?;
         let format = supported.sample_format();
+        let block_size = supported_block_size(request.block_size, *supported.buffer_size())?;
         let mut config = supported.with_sample_rate(request.sample_rate).config();
-        config.buffer_size = cpal::BufferSize::Fixed(request.block_size);
-        let capacity = request.block_size as usize * usize::from(request.channels);
+        config.buffer_size = cpal::BufferSize::Fixed(block_size);
+        let capacity = block_size as usize * usize::from(source_channels);
         let error_code = Arc::new(AtomicU8::new(NO_STREAM_ERROR));
         let stream = match format {
-            cpal::SampleFormat::I8 => {
-                build_input_stream::<i8>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::I16 => {
-                build_input_stream::<i16>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::I24 => {
-                build_input_stream::<cpal::I24>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::I32 => {
-                build_input_stream::<i32>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::I64 => {
-                build_input_stream::<i64>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::U8 => {
-                build_input_stream::<u8>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::U16 => {
-                build_input_stream::<u16>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::U24 => {
-                build_input_stream::<cpal::U24>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::U32 => {
-                build_input_stream::<u32>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::U64 => {
-                build_input_stream::<u64>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::F32 => {
-                build_input_stream::<f32>(&device, config, callback, capacity, &error_code)
-            }
-            cpal::SampleFormat::F64 => {
-                build_input_stream::<f64>(&device, config, callback, capacity, &error_code)
-            }
+            cpal::SampleFormat::I8 => build_input_stream::<i8>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::I16 => build_input_stream::<i16>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::I24 => build_input_stream::<cpal::I24>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::I32 => build_input_stream::<i32>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::I64 => build_input_stream::<i64>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::U8 => build_input_stream::<u8>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::U16 => build_input_stream::<u16>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::U24 => build_input_stream::<cpal::U24>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::U32 => build_input_stream::<u32>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::U64 => build_input_stream::<u64>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::F32 => build_input_stream::<f32>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
+            cpal::SampleFormat::F64 => build_input_stream::<f64>(
+                &device,
+                config,
+                callback,
+                capacity,
+                source_channels,
+                request.channels,
+                &error_code,
+            ),
             _ => Err(AudioError::new(
                 AudioErrorKind::UnsupportedConfiguration,
                 "DSD input is unsupported",
@@ -249,6 +347,12 @@ impl AudioInputAdapter for CpalBackend {
 }
 
 impl AudioOutputStream for CpalOutputStream {
+    fn actual_callback_frames(&self) -> Option<u32> {
+        match self.callback_frames.load(Ordering::Acquire) {
+            0 => None,
+            frames => Some(frames),
+        }
+    }
     fn start(&self) -> Result<(), AudioError> {
         self.stream.play().map_err(map_cpal_error)
     }
@@ -345,34 +449,7 @@ impl AudioBackendAdapter for CpalBackend {
             ));
         }
         let device = self.resolve_device(request.device_id.as_deref())?;
-        let requested_format = request.sample_format.map(to_cpal_sample_format);
-        let mut candidates: Vec<_> = device
-            .supported_output_configs()
-            .map_err(map_cpal_error)?
-            .filter(|config| {
-                config.channels() == request.channels
-                    && config.min_sample_rate() <= request.sample_rate
-                    && config.max_sample_rate() >= request.sample_rate
-                    && requested_format.is_none_or(|format| format == config.sample_format())
-                    && from_cpal_sample_format(config.sample_format()).is_some()
-            })
-            .collect();
-        candidates.sort_by_key(|config| {
-            if config.sample_format() == cpal::SampleFormat::F32 {
-                0
-            } else {
-                1
-            }
-        });
-        let supported = candidates.into_iter().next().ok_or_else(|| {
-            AudioError::new(
-                AudioErrorKind::UnsupportedConfiguration,
-                format!(
-                    "device has no {} Hz / {} channel output configuration",
-                    request.sample_rate, request.channels
-                ),
-            )
-        })?;
+        let supported = select_output_config(&device, &request)?;
         let sample_format = supported.sample_format();
         let mut config = supported.with_sample_rate(request.sample_rate).config();
         config.buffer_size = cpal::BufferSize::Fixed(request.block_size);
@@ -387,7 +464,7 @@ impl AudioBackendAdapter for CpalBackend {
             })?;
         let error_code = Arc::new(AtomicU8::new(NO_STREAM_ERROR));
         let callback_too_large = Arc::new(AtomicBool::new(false));
-        let (stream, timing) = match sample_format {
+        let (stream, timing, callback_frames) = match sample_format {
             cpal::SampleFormat::I8 => build_stream::<i8>(
                 &device,
                 config,
@@ -497,6 +574,7 @@ impl AudioBackendAdapter for CpalBackend {
             maximum_frames,
             timing,
             last_timing_measurement_count: 0,
+            callback_frames,
         })
     }
 
@@ -540,6 +618,40 @@ impl AudioBackendAdapter for CpalBackend {
     }
 }
 
+fn select_output_config(
+    device: &cpal::Device,
+    request: &StreamRequest,
+) -> Result<cpal::SupportedStreamConfigRange, AudioError> {
+    let requested_format = request.sample_format.map(to_cpal_sample_format);
+    let mut candidates: Vec<_> = device
+        .supported_output_configs()
+        .map_err(map_cpal_error)?
+        .filter(|config| {
+            config.channels() == request.channels
+                && config.min_sample_rate() <= request.sample_rate
+                && config.max_sample_rate() >= request.sample_rate
+                && requested_format.is_none_or(|format| format == config.sample_format())
+                && from_cpal_sample_format(config.sample_format()).is_some()
+        })
+        .collect();
+    candidates.sort_by_key(|config| {
+        if config.sample_format() == cpal::SampleFormat::F32 {
+            0
+        } else {
+            1
+        }
+    });
+    candidates.into_iter().next().ok_or_else(|| {
+        AudioError::new(
+            AudioErrorKind::UnsupportedConfiguration,
+            format!(
+                "device has no {} Hz / {} channel output configuration",
+                request.sample_rate, request.channels
+            ),
+        )
+    })
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -547,19 +659,18 @@ fn build_stream<T>(
     maximum_samples: usize,
     error_code: &Arc<AtomicU8>,
     callback_too_large: &Arc<AtomicBool>,
-) -> Result<(cpal::Stream, CallbackTimingProbe), AudioError>
+) -> Result<(cpal::Stream, CallbackTimingProbe, Arc<AtomicU32>), AudioError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let mut scratch = vec![0.0; maximum_samples];
     let timing = CallbackTimingProbe::new_arrival_intervals();
     let callback_timing = timing.clone();
-    let callback_frames = match config.buffer_size {
-        cpal::BufferSize::Fixed(frames) => frames,
-        cpal::BufferSize::Default => 0,
-    };
-    let deadline_ns = u64::from(callback_frames).saturating_mul(1_000_000_000)
-        / u64::from(config.sample_rate.max(1));
+    let callback_frames = Arc::new(AtomicU32::new(0));
+    let observed_frames = Arc::clone(&callback_frames);
+    let channels = usize::from(config.channels.max(1));
+    let sample_rate = config.sample_rate;
+    let mut previous_deadline_ns = 0;
     let overflow = Arc::clone(callback_too_large);
     let errors = Arc::clone(error_code);
     device
@@ -567,8 +678,15 @@ where
             config,
             move |output, info| {
                 let timestamp = info.timestamp().callback.as_nanos();
-                callback_timing
-                    .record_timestamp(u64::try_from(timestamp).unwrap_or(u64::MAX), deadline_ns);
+                callback_timing.record_timestamp(
+                    u64::try_from(timestamp).unwrap_or(u64::MAX),
+                    previous_deadline_ns,
+                );
+                let frames = u32::try_from(output.len() / channels).unwrap_or(u32::MAX);
+                observed_frames.store(frames, Ordering::Release);
+                // Arrival spacing belongs to the *previous* delivered block;
+                // using this block or the requested size miscounts variable IO.
+                previous_deadline_ns = callback_period_ns(frames, sample_rate);
                 if output.len() > scratch.len() {
                     output.fill(<T as cpal::Sample>::EQUILIBRIUM);
                     overflow.store(true, Ordering::Release);
@@ -585,8 +703,55 @@ where
             },
             None,
         )
-        .map(|stream| (stream, timing))
+        .map(|stream| (stream, timing, callback_frames))
         .map_err(map_cpal_error)
+}
+
+fn callback_period_ns(frames: u32, sample_rate: u32) -> u64 {
+    u64::from(frames).saturating_mul(1_000_000_000) / u64::from(sample_rate.max(1))
+}
+
+#[cfg(test)]
+mod callback_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn host_callback_budget_detects_missed_periods_after_buffer_rounding() {
+        let probe = CallbackTimingProbe::new_arrival_intervals();
+        let actual = callback_period_ns(256, 48_000);
+        probe.record_timestamp(1, 0);
+        probe.record_timestamp(1 + actual, actual);
+        probe.record_timestamp(1 + actual * 3, actual);
+        assert_eq!(probe.summary().xrun_count, 1);
+        // A requested 960-frame budget would silently miss this real gap.
+        let requested = CallbackTimingProbe::new_arrival_intervals();
+        requested.record_timestamp(1, 0);
+        requested.record_timestamp(1 + actual, callback_period_ns(960, 48_000));
+        requested.record_timestamp(1 + actual * 3, callback_period_ns(960, 48_000));
+        assert_eq!(requested.summary().xrun_count, 0);
+    }
+
+    #[test]
+    fn variable_callback_arrivals_use_the_previous_blocks_duration() {
+        let probe = CallbackTimingProbe::new_arrival_intervals();
+        let long = callback_period_ns(960, 48_000);
+        let short = callback_period_ns(256, 48_000);
+        probe.record_timestamp(1, 0);
+        probe.record_timestamp(1 + long, long);
+        probe.record_timestamp(1 + long + short, short);
+        assert_eq!(probe.summary().xrun_count, 0);
+    }
+
+    #[test]
+    fn mono_capture_uses_stereo_only_hardware_with_allocation_free_downmix() {
+        assert_eq!(choose_input_source_channels(1, &[2]), Some(2));
+        assert_eq!(choose_input_source_channels(1, &[1, 2]), Some(1));
+        assert_eq!(choose_input_source_channels(2, &[1]), None);
+
+        let mut samples = [1.0, 3.0, -1.0, 1.0];
+        let output_len = convert_input_channels_in_place(&mut samples, 2, 1);
+        assert_eq!(&samples[..output_len], &[2.0, 0.0]);
+    }
 }
 
 fn build_input_stream<T>(
@@ -594,6 +759,8 @@ fn build_input_stream<T>(
     config: cpal::StreamConfig,
     mut callback: RtInputCallback,
     maximum_samples: usize,
+    source_channels: u16,
+    requested_channels: u16,
     error_code: &Arc<AtomicU8>,
 ) -> Result<cpal::Stream, AudioError>
 where
@@ -606,18 +773,53 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |input, _| {
-                if input.len() > scratch.len() {
+                if input.len() > scratch.len()
+                    || !input.len().is_multiple_of(usize::from(source_channels))
+                {
                     return;
                 }
                 for (destination, source) in scratch.iter_mut().zip(input) {
                     *destination = <f32 as cpal::Sample>::from_sample(*source);
                 }
-                callback(&scratch[..input.len()]);
+                let samples = &mut scratch[..input.len()];
+                let output_len =
+                    convert_input_channels_in_place(samples, source_channels, requested_channels);
+                callback(&samples[..output_len]);
             },
             move |error| errors.store(encode_error_kind(error.kind()), Ordering::Release),
             None,
         )
         .map_err(map_cpal_error)
+}
+
+fn choose_input_source_channels(requested: u16, available: &[u16]) -> Option<u16> {
+    if available.contains(&requested) {
+        Some(requested)
+    } else if requested == 1 && available.contains(&2) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn convert_input_channels_in_place(
+    samples: &mut [f32],
+    source_channels: u16,
+    requested_channels: u16,
+) -> usize {
+    if source_channels == requested_channels {
+        return samples.len();
+    }
+    if source_channels == 2 && requested_channels == 1 {
+        let frames = samples.len() / 2;
+        for frame in 0..frames {
+            let left = samples[frame * 2];
+            let right = samples[frame * 2 + 1];
+            samples[frame] = (left + right) * 0.5;
+        }
+        return frames;
+    }
+    0
 }
 
 fn from_cpal_buffer_size(value: cpal::SupportedBufferSize) -> SupportedBufferSize {
@@ -713,5 +915,54 @@ fn decode_error_kind(code: u8) -> AudioErrorKind {
         9 => AudioErrorKind::Xrun,
         10 => AudioErrorKind::StreamInvalidated,
         _ => AudioErrorKind::Backend,
+    }
+}
+
+fn supported_block_size(
+    requested: u32,
+    range: cpal::SupportedBufferSize,
+) -> Result<u32, AudioError> {
+    if requested == 0 {
+        return Err(AudioError::new(
+            AudioErrorKind::UnsupportedConfiguration,
+            "buffer size must be non-zero",
+        ));
+    }
+    match range {
+        cpal::SupportedBufferSize::Range { min, max } if max >= min && max > 0 => {
+            Ok(requested.clamp(min.max(1), max))
+        }
+        cpal::SupportedBufferSize::Unknown => Ok(requested),
+        _ => Err(AudioError::new(
+            AudioErrorKind::UnsupportedConfiguration,
+            "device reports an invalid buffer range",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod buffer_negotiation_tests {
+    use super::*;
+    #[test]
+    fn clamps_out_of_range_device_request_before_callback_setup() {
+        let range = cpal::SupportedBufferSize::Range { min: 15, max: 960 };
+        assert_eq!(supported_block_size(1024, range).unwrap(), 960);
+        assert_eq!(supported_block_size(8, range).unwrap(), 15);
+        assert_eq!(supported_block_size(512, range).unwrap(), 512);
+    }
+    #[test]
+    fn unknown_range_preserves_request_and_invalid_ranges_are_rejected() {
+        assert_eq!(
+            supported_block_size(1024, cpal::SupportedBufferSize::Unknown).unwrap(),
+            1024
+        );
+        assert!(supported_block_size(0, cpal::SupportedBufferSize::Unknown).is_err());
+        assert!(
+            supported_block_size(512, cpal::SupportedBufferSize::Range { min: 960, max: 15 })
+                .is_err()
+        );
+        assert!(
+            supported_block_size(512, cpal::SupportedBufferSize::Range { min: 0, max: 0 }).is_err()
+        );
     }
 }

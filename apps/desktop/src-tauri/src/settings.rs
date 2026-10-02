@@ -1,7 +1,8 @@
 //! App-level settings schema and persistence utilities.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 /// Root container for all application-level settings.
@@ -159,6 +160,14 @@ pub struct AudioSettings {
     pub metronome_volume: f32,
 }
 
+impl AudioSettings {
+    /// Resolves an explicit rate request, preserving the project rate when unset.
+    /// Startup and later device/buffer changes use the same rule.
+    pub fn sample_rate_for_project(&self, project_rate: u32) -> u32 {
+        self.sample_rate.unwrap_or(project_rate)
+    }
+}
+
 /// UI language codes accepted by the desktop frontend (`apps/desktop/src/i18n.tsx`).
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "en", "fr", "ja", "ko", "pt", "es", "da", "nl", "de", "it", "nb", "sv", "tr", "vi", "zh-Hans",
@@ -300,18 +309,238 @@ pub fn verify_cloud_consent_from_path(settings_path: &Path) -> Result<(), String
     Ok(())
 }
 
-/// Atomically saves app settings to a JSON file.
-pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+static PATH_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn normalize_path_for_locking(path: &Path) -> std::path::PathBuf {
+    // Normalize the parent, never the destination file: atomic replacement may
+    // replace a symlink. Keep the same key before and after creating missing dirs.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut ancestor = absolute.parent();
+    while let Some(parent) = ancestor {
+        if let Ok(canonical) = parent.canonicalize()
+            && let Ok(tail) = absolute.strip_prefix(parent)
+        {
+            return canonical.join(tail);
+        }
+        ancestor = parent.parent();
     }
+    absolute
+}
+
+fn sidecar_lock_path(path: &Path) -> std::path::PathBuf {
+    let mut file_name = OsString::from(".");
+    file_name.push(
+        path.file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("settings.json")),
+    );
+    file_name.push(".lock");
+    path.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(file_name)
+}
+
+fn with_path_lock<R>(path: &Path, op: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    let key = normalize_path_for_locking(path);
+    let lock = {
+        let locks =
+            PATH_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut map = locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.entry(key.clone())
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parent = key.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "failed to create settings directory {}: {error}",
+            parent.display()
+        )
+    })?;
+    let lock_path = sidecar_lock_path(&key);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            format!(
+                "failed to open settings lock {}: {error}",
+                lock_path.display()
+            )
+        })?;
+    lock_file.lock().map_err(|error| {
+        format!(
+            "failed to acquire settings lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    op()
+}
+
+fn atomic_save_settings_locked(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
     let content = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(path, content).map_err(|e| e.to_string())
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let prefix = format!(".{file_name}.tmp.");
+
+    let mut temp_file = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)
+        .map_err(|e| format!("failed to create temporary settings file: {e}"))?;
+
+    use std::io::Write;
+    temp_file
+        .write_all(content.as_bytes())
+        .map_err(|e| format!("failed to write temporary settings file: {e}"))?;
+    temp_file
+        .as_file()
+        .sync_all()
+        .map_err(|e| format!("failed to sync temporary settings file: {e}"))?;
+
+    temp_file.persist(path).map_err(|e| {
+        format!(
+            "failed to atomically persist settings to {}: {}",
+            path.display(),
+            e.error
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+
+    Ok(())
+}
+
+/// Atomically saves app settings under thread and process exclusion for the target path.
+pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    with_path_lock(path, || atomic_save_settings_locked(path, settings))
+}
+
+/// Atomically loads, mutates, and saves app settings under mutual exclusion for the target path.
+///
+/// Prevents lost updates from concurrent read-modify-write operations across threads and processes.
+/// If `mutate` returns an `Err`, or if reading/parsing fails, the settings file is left untouched.
+/// If the settings file is corrupted, returns an error without overwriting it with default values.
+pub fn update_settings<F, R>(path: &Path, mutate: F) -> Result<R, String>
+where
+    F: FnOnce(&mut AppSettings) -> Result<R, String>,
+{
+    with_path_lock(path, || {
+        let mut settings = load_settings(path)?;
+        let result = mutate(&mut settings)?;
+        atomic_save_settings_locked(path, &settings)?;
+        Ok(result)
+    })
+}
+
+/// Updates only the sections owned by the settings panel, preserving independently
+/// edited library folders, plug-in preferences and recent projects from disk.
+pub fn update_panel_settings(path: &Path, requested: &AppSettings) -> Result<(), String> {
+    update_settings(path, |current| {
+        current.general = requested.general.clone();
+        current.audio = requested.audio.clone();
+        current.ai = requested.ai.clone();
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Child, Command};
+
+    #[test]
+    fn default_audio_rate_preserves_non_44100_projects_and_explicit_request_wins() {
+        let mut settings = AppSettings::default();
+        settings.audio.sample_rate = None;
+        for project_rate in [44_100, 48_000, 96_000] {
+            assert_eq!(
+                settings.audio.sample_rate_for_project(project_rate),
+                project_rate
+            );
+        }
+        settings.audio.sample_rate = Some(96_000);
+        assert_eq!(settings.audio.sample_rate_for_project(48_000), 96_000);
+    }
+
+    #[test]
+    fn settings_lock_key_is_stable_when_missing_parent_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/nested/settings.json");
+        let before = normalize_path_for_locking(&path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        save_settings(&path, &AppSettings::default()).unwrap();
+        assert_eq!(before, normalize_path_for_locking(&path));
+    }
+
+    #[test]
+    fn settings_updates_are_serialized_across_processes() {
+        const TEST_PATH_ENV: &str = "FLOAT_SETTINGS_LOCK_TEST_PATH";
+        const WORKER_ENV: &str = "FLOAT_SETTINGS_LOCK_TEST_WORKER";
+        const UPDATES_PER_WORKER: usize = 20;
+        const WORKERS: usize = 4;
+
+        if let Some(path) = std::env::var_os(TEST_PATH_ENV) {
+            let path = std::path::PathBuf::from(path);
+            let worker = std::env::var(WORKER_ENV).unwrap();
+            for update in 0..UPDATES_PER_WORKER {
+                update_settings(&path, |settings| {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    settings.recent_projects.push(RecentProject {
+                        path: std::path::PathBuf::from(format!("{worker}-{update}")),
+                        name: format!("{worker}-{update}"),
+                        last_opened_unix: update as i64,
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        save_settings(&path, &AppSettings::default()).unwrap();
+        let test_binary = std::env::current_exe().unwrap();
+        let mut children: Vec<Child> = (0..WORKERS)
+            .map(|worker| {
+                Command::new(&test_binary)
+                    .arg("--exact")
+                    .arg("settings::tests::settings_updates_are_serialized_across_processes")
+                    .arg("--nocapture")
+                    .env(TEST_PATH_ENV, &path)
+                    .env(WORKER_ENV, worker.to_string())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+        }
+
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(
+            loaded.recent_projects.len(),
+            WORKERS * UPDATES_PER_WORKER,
+            "every process update must survive the read-modify-write cycle"
+        );
+    }
 
     #[test]
     fn verify_cloud_consent_helper_behavior() {
@@ -414,5 +643,59 @@ mod tests {
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
         assert!(settings.library.loop_folders.is_empty());
         assert_eq!(settings.ai, AiSettings::default());
+    }
+
+    #[test]
+    fn update_settings_creates_file_if_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(!path.exists());
+
+        update_settings(&path, |settings| {
+            settings.general.language = "ja".to_owned();
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(path.exists());
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(loaded.general.language, "ja");
+    }
+
+    #[test]
+    fn update_settings_preserves_original_when_closure_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut initial = AppSettings::default();
+        initial.general.language = "ja".to_owned();
+        save_settings(&path, &initial).unwrap();
+
+        let result: Result<(), String> = update_settings(&path, |settings| {
+            settings.general.language = "fr".to_owned();
+            Err("abort mutation".to_string())
+        });
+        assert!(result.is_err());
+
+        let loaded = load_settings(&path).unwrap();
+        assert_eq!(loaded.general.language, "ja");
+    }
+
+    #[test]
+    fn update_settings_never_overwrites_corrupt_file_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let corrupt_payload = "{\ninvalid json data\n";
+        std::fs::write(&path, corrupt_payload).unwrap();
+
+        let result: Result<(), String> = update_settings(&path, |settings| {
+            settings.general.language = "fr".to_owned();
+            Ok(())
+        });
+        assert!(result.is_err());
+
+        // The corrupt content must NOT be overwritten with defaults.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(raw, corrupt_payload);
     }
 }
