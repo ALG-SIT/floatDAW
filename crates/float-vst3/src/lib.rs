@@ -797,12 +797,54 @@ impl Vst3View {
         }
     }
 
+    /// Returns whether the plug-in permits user-driven editor resizing.
+    pub fn can_resize(&self) -> bool {
+        // SAFETY: raw is a valid IPlugView.
+        unsafe { ffi::float_vst3_view_can_resize(self.raw) == 1 }
+    }
+
+    /// Applies the plug-in's editor size constraint to a proposed client size.
+    pub fn constrain_size(&self, width: i32, height: i32) -> Result<(i32, i32), Vst3Error> {
+        let mut width = width;
+        let mut height = height;
+        // SAFETY: raw is a valid IPlugView and both dimensions are live locals.
+        let ok = unsafe {
+            ffi::float_vst3_view_check_size_constraint(self.raw, &mut width, &mut height)
+        };
+        if ok == 1 {
+            Ok((width, height))
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "plug-in rejected editor size".to_owned(),
+            })
+        }
+    }
+
+    /// Notifies a view that supports `IPlugViewContentScaleSupport` of its DPI scale.
+    ///
+    /// Views that do not expose the optional interface accept this as a no-op.
+    pub fn set_content_scale_factor(&self, factor: f32) -> Result<(), Vst3Error> {
+        // SAFETY: raw is a valid IPlugView and the bridge validates the factor.
+        let ok = unsafe { ffi::float_vst3_view_set_content_scale_factor(self.raw, factor) };
+        if ok == 1 {
+            Ok(())
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "plug-in rejected editor content scale".to_owned(),
+            })
+        }
+    }
+
     /// Attaches the view to a child-owned native content view.
     pub fn attached_to_native_view(
         &self,
         native_view: *mut std::ffi::c_void,
     ) -> Result<(), Vst3Error> {
-        self.attached(native_view as usize, "NSView")
+        #[cfg(windows)]
+        let platform_type = "HWND";
+        #[cfg(not(windows))]
+        let platform_type = "NSView";
+        self.attached(native_view as usize, platform_type)
     }
 
     /// Installs an `IPlugFrame` that forwards plug-in resize requests to the
@@ -1193,6 +1235,13 @@ mod ffi {
             height: *mut c_int,
         ) -> c_int;
         pub fn float_vst3_view_on_size(view: *mut c_void, width: c_int, height: c_int) -> c_int;
+        pub fn float_vst3_view_can_resize(view: *mut c_void) -> c_int;
+        pub fn float_vst3_view_check_size_constraint(
+            view: *mut c_void,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> c_int;
+        pub fn float_vst3_view_set_content_scale_factor(view: *mut c_void, factor: f32) -> c_int;
         pub fn float_vst3_view_attached_native(
             view: *mut c_void,
             parent: *mut c_void,
@@ -2072,6 +2121,22 @@ mod ffi {
         _width: std::os::raw::c_int,
         _height: std::os::raw::c_int,
     ) -> std::os::raw::c_int {
+        0
+    }
+    pub unsafe fn float_vst3_view_can_resize(_view: *mut std::ffi::c_void) -> i32 {
+        0
+    }
+    pub unsafe fn float_vst3_view_check_size_constraint(
+        _view: *mut std::ffi::c_void,
+        _width: *mut std::os::raw::c_int,
+        _height: *mut std::os::raw::c_int,
+    ) -> i32 {
+        0
+    }
+    pub unsafe fn float_vst3_view_set_content_scale_factor(
+        _view: *mut std::ffi::c_void,
+        _factor: f32,
+    ) -> i32 {
         0
     }
     pub unsafe fn float_vst3_view_attached_native(
