@@ -441,12 +441,24 @@ mod platform {
         unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
     }
 
+    #[cfg(feature = "vst3-child")]
+    fn is_user_input_message(message: u32, buttons: usize) -> bool {
+        // WM_KEYDOWN/SYSKEYDOWN; mouse down/double-click; pointer down.
+        matches!(
+            message,
+            0x100 | 0x104 | 0x201 | 0x203 | 0x204 | 0x206 | 0x207 | 0x209 | 0x20b | 0x20d | 0x246
+        ) || message == 0x200 && buttons & (1 | 2 | 16 | 32 | 64) != 0
+    }
+
     pub unsafe fn pump() {
         let mut message = MSG::default();
         for _ in 0..256 {
             if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
                 break;
             }
+            #[cfg(feature = "vst3-child")]
+            let _input_scope = is_user_input_message(message.message, message.wParam)
+                .then(float_vst3::Vst3EditorInputScope::enter);
             unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }

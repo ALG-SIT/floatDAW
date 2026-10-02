@@ -171,8 +171,11 @@ const INPUT_STAT_RECOVERED_BLOCKS: usize = 0;
 const INPUT_STAT_LOST_BLOCKS: usize = 1;
 const INPUT_STAT_DROPPED_EVENTS: usize = 2;
 const INPUT_EVENT_STAT_COUNT: usize = 3;
-const MAP_LEN: usize =
+const EDITOR_PROTECTED_SEQUENCE: usize =
     INPUT_EVENT_STATS_BASE + INPUT_EVENT_STAT_COUNT * std::mem::size_of::<AtomicU64>();
+const EDITOR_VENDOR_SEQUENCE: usize = EDITOR_PROTECTED_SEQUENCE + 8;
+const EDITOR_ACTIVE_GESTURES: usize = EDITOR_VENDOR_SEQUENCE + 8;
+const MAP_LEN: usize = EDITOR_ACTIVE_GESTURES + 8;
 const _: () = assert!(INPUT_GENERATION_BASE.is_multiple_of(std::mem::align_of::<AtomicU64>()));
 /// Oldest skipped input generation a child can still recover, relative to the
 /// latest one. Publishing sequence `s` invalidates the slot of `s - 7` (the
@@ -950,6 +953,8 @@ pub enum SandboxEditorEventKind {
     SyntheticPerformEdit = 6,
     /// A parameter gesture synthesized for one bare value callback ended.
     SyntheticEndEdit = 7,
+    /// Vendor state notification without a host-observed user input gesture.
+    ExternalState = 8,
 }
 
 impl SandboxEditorEventKind {
@@ -962,6 +967,7 @@ impl SandboxEditorEventKind {
             5 => Some(Self::SyntheticBeginEdit),
             6 => Some(Self::SyntheticPerformEdit),
             7 => Some(Self::SyntheticEndEdit),
+            8 => Some(Self::ExternalState),
             _ => None,
         }
     }
@@ -1009,10 +1015,9 @@ pub struct SandboxEditorEventBatch {
 
 /// Identifies a stable native-editor state boundary for an external-state capture.
 ///
-/// A token can only be issued after all currently published editor events have
-/// been drained and no parameter gesture is active. It becomes stale when a
-/// later editor event is published or drained, or when the host restores a
-/// rejected editor value.
+/// A token requires drained, acknowledged user events and no active user
+/// gesture. Later protected events or host restores invalidate it. Vendor-only
+/// notifications can continue while the authoritative blob is sampled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxEditorCaptureToken {
     event_sequence: u64,
@@ -1020,6 +1025,8 @@ pub struct SandboxEditorCaptureToken {
     restore_revision: u64,
     uncertainty_revision: u64,
     authoritative_capture_required: bool,
+    protected_sequence: u64,
+    vendor_sequence: u64,
 }
 
 impl SandboxEditorCaptureToken {
@@ -1036,6 +1043,7 @@ struct SandboxEditorGestureState {
     uncertain: bool,
     authoritative_capture_required: bool,
     consumer_pending: bool,
+    captured_vendor_sequence: u64,
     close_boundary_pending: bool,
     consumer_attached: bool,
 }
@@ -2135,20 +2143,39 @@ impl SandboxGainChain {
             next = next.saturating_add(1);
         }
         let was_uncertain = gesture_state.uncertain;
-        if dropped != 0 {
+        let protected_loss = dropped != 0
+            && self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > self.editor_read_sequence.load(Ordering::Acquire);
+        if protected_loss {
             gesture_state.uncertain = true;
+        } else if dropped != 0 {
+            gesture_state.authoritative_capture_required = true;
         }
-        if dropped != 0 || !events.is_empty() {
+        if protected_loss
+            || events
+                .iter()
+                .any(|event| !self.transport.editor_event_is_external(event.kind as u32))
+        {
             gesture_state.consumer_pending = true;
         }
         let mut saw_close_boundary = false;
         for event in &events {
+            if self.transport.editor_event_is_external(event.kind as u32) {
+                gesture_state.authoritative_capture_required = true;
+                continue;
+            }
             if saw_close_boundary && event.kind != SandboxEditorEventKind::WindowClosed {
                 // The consumer stops at the first close boundary. Any later
                 // parameter callback cannot be safely applied in that session.
                 gesture_state.uncertain = true;
             }
             match event.kind {
+                SandboxEditorEventKind::ExternalState => {
+                    unreachable!("external event already handled")
+                }
                 SandboxEditorEventKind::BeginEdit | SandboxEditorEventKind::SyntheticBeginEdit => {
                     if !gesture_state.active.insert(event.gesture_id) {
                         gesture_state.uncertain = true;
@@ -2188,6 +2215,31 @@ impl SandboxGainChain {
                 .fetch_add(1, Ordering::AcqRel);
         }
         let capture_uncertain = gesture_state.uncertain;
+        if sandbox_diagnostics_enabled() && (!events.is_empty() || dropped != 0) {
+            let mut counts = [0_u64; 9];
+            for event in &events {
+                counts[event.kind as usize] += 1;
+                if event.kind == SandboxEditorEventKind::BeginEdit
+                    || event.kind == SandboxEditorEventKind::EndEdit
+                {
+                    eprintln!(
+                        "float_livecap phase={:?} parameter={} gesture={}",
+                        event.kind, event.parameter_id, event.gesture_id
+                    );
+                }
+            }
+            eprintln!(
+                "float_sandbox_diag op=editor_events epoch_ms={} counts={counts:?} dropped={dropped} active={} uncertain={} pending={} close={} sequence={publication_sequence} restart_flags={}",
+                diagnostic_epoch_millis(),
+                gesture_state.active.len(),
+                gesture_state.uncertain,
+                gesture_state.consumer_pending,
+                gesture_state.close_boundary_pending,
+                self.transport
+                    .restart_component_flags()
+                    .load(Ordering::Acquire)
+            );
+        }
         SandboxEditorEventBatch {
             events,
             dropped,
@@ -2204,16 +2256,17 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = self
+        let protected = self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire);
         let read = self.editor_read_sequence.load(Ordering::Acquire);
         if gesture_state.uncertain
             || gesture_state.close_boundary_pending
             || !gesture_state.active.is_empty()
             || publication_sequence != read
-            || published != read
+            || protected > read
+            || self.editor_has_active_user_gesture()
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
             return false;
@@ -2221,9 +2274,9 @@ impl SandboxGainChain {
         gesture_state.consumer_pending = false;
         if self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire)
-            != published
+            != protected
         {
             gesture_state.consumer_pending = true;
             return false;
@@ -2238,15 +2291,16 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = self
+        let protected = self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire);
         let read = self.editor_read_sequence.load(Ordering::Acquire);
         if !gesture_state.close_boundary_pending
             || gesture_state.uncertain
             || !gesture_state.active.is_empty()
-            || published != read
+            || protected > read
+            || self.editor_has_active_user_gesture()
             || publication_sequence != read
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
@@ -2257,9 +2311,9 @@ impl SandboxGainChain {
         gesture_state.consumer_attached = false;
         if self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire)
-            != published
+            != protected
         {
             gesture_state.uncertain = true;
             gesture_state.consumer_pending = true;
@@ -2316,28 +2370,32 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read = self.editor_read_sequence.load(Ordering::Acquire);
         if publication_sequence != read
-            || published != read
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read
             || self.active_editor_restores.load(Ordering::Acquire) != 0
+            || self.editor_has_active_user_gesture()
+            || gesture_state.close_boundary_pending
         {
             return false;
         }
         gesture_state.active.clear();
+        let was_uncertain = gesture_state.uncertain;
         gesture_state.uncertain = false;
         gesture_state.authoritative_capture_required = true;
         gesture_state.consumer_pending = false;
-        gesture_state.close_boundary_pending = false;
-        self.editor_uncertainty_revision
-            .fetch_add(1, Ordering::AcqRel);
+        if was_uncertain {
+            self.editor_uncertainty_revision
+                .fetch_add(1, Ordering::AcqRel);
+        }
         self.transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire)
-            == published
+            <= read
     }
 
     fn absorb_unattended_editor_events(&self, gesture_state: &mut SandboxEditorGestureState) {
@@ -2383,20 +2441,34 @@ impl SandboxGainChain {
             || !gesture_state.active.is_empty()
             || gesture_state.consumer_pending
             || gesture_state.close_boundary_pending
-            || event_sequence != read_sequence
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read_sequence
+            || (gesture_state.consumer_attached && self.editor_has_active_user_gesture())
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
+            if sandbox_diagnostics_enabled() {
+                eprintln!(
+                    "float_livecap capture_block active={} uncertain={} pending={} close={} published={event_sequence} read={read_sequence} restores={}",
+                    gesture_state.active.len(),
+                    gesture_state.uncertain,
+                    gesture_state.consumer_pending,
+                    gesture_state.close_boundary_pending,
+                    self.active_editor_restores.load(Ordering::Acquire)
+                );
+            }
             return None;
         }
         // Close the producer race between the first sequence read and token
         // construction. A later publish still invalidates the token at the
         // caller's post-capture recheck.
-        if self
+        let protected_sequence = self
             .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire)
-            != event_sequence
-        {
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+            .load(Ordering::Acquire);
+        if protected_sequence > read_sequence {
             return None;
         }
         Some(SandboxEditorCaptureToken {
@@ -2404,7 +2476,17 @@ impl SandboxGainChain {
             read_sequence,
             restore_revision: self.editor_restore_revision.load(Ordering::Acquire),
             uncertainty_revision: self.editor_uncertainty_revision.load(Ordering::Acquire),
-            authoritative_capture_required: gesture_state.authoritative_capture_required,
+            authoritative_capture_required: gesture_state.authoritative_capture_required
+                || self
+                    .transport
+                    .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                    .load(Ordering::Acquire)
+                    != gesture_state.captured_vendor_sequence,
+            protected_sequence,
+            vendor_sequence: self
+                .transport
+                .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .load(Ordering::Acquire),
         })
     }
 
@@ -2415,16 +2497,29 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let event_sequence = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         !gesture_state.active.is_empty()
             || (!gesture_state.uncertain && gesture_state.consumer_pending)
             || gesture_state.close_boundary_pending
-            || event_sequence != read_sequence
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read_sequence
+            || self.editor_has_active_user_gesture()
             || self.active_editor_restores.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the producer has a user Begin without a matching End.
+    pub fn editor_has_active_user_gesture(&self) -> bool {
+        self.transport
+            .atomic_u64(EDITOR_ACTIVE_GESTURES)
+            .load(Ordering::Acquire)
+            != 0
+    }
+    /// Classifies VST3 bare values and explicitly attributed vendor notifications.
+    pub fn is_external_editor_event(&self, kind: SandboxEditorEventKind) -> bool {
+        self.transport.editor_event_is_external(kind as u32)
     }
 
     fn begin_editor_restore(&self) -> SandboxEditorRestoreGuard<'_> {
@@ -2443,18 +2538,18 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let event_sequence = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         !gesture_state.uncertain
             && gesture_state.active.is_empty()
             && !gesture_state.consumer_pending
             && !gesture_state.close_boundary_pending
-            && event_sequence == read_sequence
-            && event_sequence == token.event_sequence
-            && read_sequence == token.read_sequence
+            && self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                == token.protected_sequence
+            && token.protected_sequence <= read_sequence
+            && (!gesture_state.consumer_attached || !self.editor_has_active_user_gesture())
             && self.active_editor_restores.load(Ordering::Acquire) == 0
             && self.editor_restore_revision.load(Ordering::Acquire) == token.restore_revision
             && self.editor_uncertainty_revision.load(Ordering::Acquire)
@@ -2468,18 +2563,18 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let event_sequence = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         if gesture_state.uncertain
             || !gesture_state.active.is_empty()
             || gesture_state.consumer_pending
             || gesture_state.close_boundary_pending
-            || event_sequence != token.event_sequence
-            || read_sequence != token.read_sequence
-            || event_sequence != read_sequence
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                != token.protected_sequence
+            || token.protected_sequence > read_sequence
+            || (gesture_state.consumer_attached && self.editor_has_active_user_gesture())
             || self.active_editor_restores.load(Ordering::Acquire) != 0
             || self.editor_restore_revision.load(Ordering::Acquire) != token.restore_revision
             || self.editor_uncertainty_revision.load(Ordering::Acquire)
@@ -2487,7 +2582,12 @@ impl SandboxGainChain {
         {
             return false;
         }
-        gesture_state.authoritative_capture_required = false;
+        gesture_state.authoritative_capture_required = self
+            .transport
+            .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+            .load(Ordering::Acquire)
+            != token.vendor_sequence;
+        gesture_state.captured_vendor_sequence = token.vendor_sequence;
         self.editor_uncertainty_revision
             .fetch_add(1, Ordering::AcqRel);
         true
@@ -6349,6 +6449,13 @@ impl SandboxTransport {
             .store(latency_samples, Ordering::Release);
         self.restart_component_flags().store(0, Ordering::Release);
         self.editor_event_sequence().store(0, Ordering::Release);
+        for offset in [
+            EDITOR_PROTECTED_SEQUENCE,
+            EDITOR_VENDOR_SEQUENCE,
+            EDITOR_ACTIVE_GESTURES,
+        ] {
+            self.atomic_u64(offset).store(0, Ordering::Release);
+        }
         for sequence in 0..MAX_EDITOR_EVENTS as u64 {
             self.editor_event_slot_sequence(sequence)
                 .store(0, Ordering::Release);
@@ -6895,11 +7002,44 @@ impl SandboxTransport {
         self.publish_editor_event(raw_kind, 0, 0.0, 0);
     }
 
+    fn editor_event_is_external(&self, kind: u32) -> bool {
+        kind == SandboxEditorEventKind::ExternalState as u32
+    }
+
     fn publish_editor_event(&self, kind: u32, parameter_id: u32, value: f64, gesture_id: u64) {
         let sequence = self
             .editor_event_sequence()
             .load(Ordering::Relaxed)
             .wrapping_add(1);
+        if self.editor_event_is_external(kind) {
+            self.atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .store(sequence, Ordering::Release);
+        } else {
+            self.atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .store(sequence, Ordering::Release);
+            match SandboxEditorEventKind::from_raw(kind) {
+                Some(
+                    SandboxEditorEventKind::BeginEdit | SandboxEditorEventKind::SyntheticBeginEdit,
+                ) => {
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                Some(
+                    SandboxEditorEventKind::EndEdit | SandboxEditorEventKind::SyntheticEndEdit,
+                ) => {
+                    let active = self
+                        .atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .load(Ordering::Acquire);
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .store(active.saturating_sub(1), Ordering::Release);
+                }
+                Some(SandboxEditorEventKind::WindowClosed) => {
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .store(0, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
         self.editor_event_parameter_id(sequence)
             .store(parameter_id, Ordering::Relaxed);
         self.editor_event_value(sequence)
@@ -8009,6 +8149,150 @@ mod editor_event_tests {
     }
 
     #[test]
+    fn external_value_stream_does_not_invalidate_authoritative_capture() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 1));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        let token = chain
+            .editor_capture_token()
+            .expect("external stream boundary");
+        for gesture in 2..302 {
+            chain
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, gesture));
+        }
+        assert!(
+            chain.editor_capture_token_is_current(token),
+            "vendor-only notifications during getState must not discard the blob"
+        );
+        chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        let token = chain.editor_capture_token().unwrap();
+        assert!(chain.acknowledge_authoritative_editor_state(token));
+        assert!(
+            !chain
+                .editor_capture_token()
+                .unwrap()
+                .requires_authoritative_commit(),
+            "a fully captured vendor boundary must not keep clearing later user overrides"
+        );
+    }
+
+    #[test]
+    fn external_stream_acknowledgement_preserves_active_user_gesture() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 1));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        chain.acknowledge_editor_external_state_change(batch.publication_sequence);
+        assert!(
+            chain.editor_capture_token().is_none(),
+            "a vendor value cannot fabricate End for the user's active Begin"
+        );
+    }
+
+    #[test]
+    fn thousands_of_preset_gestures_recover_without_losing_an_active_user_boundary() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        for gesture in 1..4001 {
+            for kind in [
+                SandboxEditorEventKind::BeginEdit,
+                SandboxEditorEventKind::PerformEdit,
+                SandboxEditorEventKind::EndEdit,
+            ] {
+                chain
+                    .transport
+                    .push_editor_event(editor_event(kind, gesture));
+            }
+        }
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(batch.dropped > 10_000);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        let token = chain.editor_capture_token().unwrap();
+        assert!(token.requires_authoritative_commit());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 5000));
+        for gesture in 6000..10000 {
+            chain
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, gesture));
+        }
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!chain.editor_capture_token_is_current(token));
+        assert!(!chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 5000));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn restart_notification_and_vendor_stream_preserve_real_gesture_commit_ack() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        // ExternalState is also restartComponent(kParamValuesChanged).
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        let token = chain.editor_capture_token().unwrap();
+        assert!(token.requires_authoritative_commit());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 42));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(
+            chain.editor_capture_token().is_none(),
+            "End waits for CommandBus commit acknowledgement"
+        );
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn vendor_notifications_after_close_allow_reopen_without_false_uncertainty() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        assert!(chain.acknowledge_editor_close(batch.publication_sequence));
+        chain.attach_editor_consumer();
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
     fn vendor_callbacks_without_an_editor_are_absorbed_for_authoritative_capture() {
         let chain = SandboxGainChain::local_fallback(0);
         assert!(chain.editor_capture_token().is_some());
@@ -8057,6 +8341,19 @@ mod editor_event_tests {
             .transport
             .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 18));
         assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn unattended_begin_is_vendor_state_without_fabricating_a_user_end() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        let token = chain
+            .editor_capture_token()
+            .expect("no editor consumer owns a user gesture");
+        assert!(chain.editor_capture_token_is_current(token));
+        assert!(chain.acknowledge_authoritative_editor_state(token));
     }
 
     #[test]

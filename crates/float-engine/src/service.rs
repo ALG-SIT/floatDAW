@@ -6628,6 +6628,7 @@ mod async_plugin_capture_tests {
         let instance = instances[0];
         let dir = tempfile::tempdir().unwrap();
         let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        editor.chain.attach_editor_consumer();
         assert!(
             editor.acknowledge_external_state_change(0),
             "fixture enters the same recovery boundary as an overflowed vendor burst"
