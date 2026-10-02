@@ -332,6 +332,92 @@ pub struct SandboxSupervisor {
     intentional_shutdown: bool,
 }
 
+/// Waits for the next control line while keeping the child's main thread responsive.
+///
+/// On Windows the wait wakes for Win32 messages too, in 1 ms slices, so plug-in
+/// threads that `SendMessage` to main-thread windows are serviced immediately
+/// instead of once per command-poll period.
+fn recv_vst3_command(
+    commands: &std::sync::mpsc::Receiver<String>,
+    timeout: Duration,
+) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match commands.try_recv() {
+                Ok(command) => return Ok(command),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            native_editor::NativeEditor::wait_for_main_thread_messages(
+                (deadline - now).min(Duration::from_millis(1)),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    commands.recv_timeout(timeout)
+}
+
+/// Ties a sandbox child's lifetime to this process on Windows.
+///
+/// Unix children notice reparenting (`ParentWatch`), but a Windows process
+/// keeps running when its parent dies. Every child is placed in one
+/// process-wide Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; the job
+/// handle is intentionally never closed, so the OS kills the remaining plug-in
+/// hosts exactly when the DAW process ends, including on a crash or kill.
+#[cfg(windows)]
+fn contain_child(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    // The raw job handle is stored as an integer so the static is Send + Sync.
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| {
+        // SAFETY: CreateJobObjectW accepts null security attributes and name.
+        // The limit struct is plain data, zero-initialised before use, and is
+        // passed with its exact size. The handle is owned by this static.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            (configured != 0).then_some(job as isize)
+        }
+    });
+    if let Some(job) = *job {
+        // SAFETY: `job` is the live job handle above and the child handle is
+        // valid for the lifetime of `child`. Failure (e.g. the child already
+        // exited) leaves the child uncontained, which is the previous behaviour.
+        unsafe {
+            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
+/// Unix children watch their parent themselves; see `ParentWatch`.
+#[cfg(not(windows))]
+fn contain_child(_child: &Child) {}
+
 impl SandboxSupervisor {
     /// Spawns one sandbox process for one plug-in tenant.
     pub fn spawn(
@@ -346,6 +432,7 @@ impl SandboxSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        contain_child(&child);
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -1257,6 +1344,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
@@ -1351,6 +1439,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, _reader, line) =
@@ -1410,6 +1499,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
@@ -4671,9 +4761,9 @@ pub fn run_vst3_audio_child_with_options(
     let observer = SandboxTransport::open_observer(&path)?;
     // Sample players such as Kontakt 8 log to stdout while restoring state; the
     // parent must never read those lines as protocol responses.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let mut protocol_stdout = separate_plugin_stdout()?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let mut protocol_stdout = std::io::stdout();
     transport
         .restart_component_flags()
@@ -4776,7 +4866,7 @@ pub fn run_vst3_audio_child_with_options(
                 stage_timings.accessory_policy = started.elapsed();
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             let started = Instant::now();
             native_editor::NativeEditor::pump_main_run_loop();
@@ -4830,7 +4920,7 @@ pub fn run_vst3_audio_child_with_options(
             }
         }
         let command_wait_started = Instant::now();
-        if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
+        if let Ok(command) = recv_vst3_command(&cmd_rx, Duration::from_millis(10)) {
             if sandbox_diagnostics_enabled() {
                 stage_timings.loop_prefix = loop_started.elapsed();
                 stage_timings.command_wait = command_wait_started.elapsed();
@@ -5436,6 +5526,37 @@ fn separate_plugin_stdout() -> io::Result<File> {
 
     // SAFETY: `protocol_fd` is a newly duplicated, exclusively owned descriptor.
     Ok(unsafe { File::from_raw_fd(protocol_fd) })
+}
+
+/// Windows counterpart of the macOS stdout split.
+///
+/// The protocol keeps a private, non-inheritable duplicate of the stdout pipe.
+/// Both the Win32 standard handle and the C runtime's descriptor 1 are then
+/// pointed at stderr, so `printf`/`std::cout` diagnostics from vendor DLLs
+/// (Kontakt logs while restoring state) can never be read as READY or as a
+/// command response.
+#[cfg(windows)]
+fn separate_plugin_stdout() -> io::Result<File> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    let protocol = File::from(std::io::stdout().as_handle().try_clone_to_owned()?);
+    // SAFETY: GetStdHandle/SetStdHandle take no pointers; this only swaps the
+    // process's STD_OUTPUT_HANDLE slot for the stderr handle before any plug-in
+    // code is loaded. `_dup2` on the CRT's own descriptors 2 -> 1 is defined
+    // for valid descriptors and reports failure through its return value.
+    unsafe {
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if SetStdHandle(STD_OUTPUT_HANDLE, stderr) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::dup2(2, 1) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(protocol)
 }
 
 /// Runs an AUv2 audio child with explicit project preparation settings.
@@ -8306,7 +8427,76 @@ mod bounded_control_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, windows))]
+mod windows_child_containment_tests {
+    use super::contain_child;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn process_alive(pid: u32) -> bool {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+    }
+
+    #[test]
+    fn contained_children_die_with_a_killed_supervisor() {
+        const CHILD_MARKER: &str = "FLOAT_SANDBOX_CONTAINMENT_SUPERVISOR";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            // Supervisor role: start a long-lived plug-in stand-in, contain it,
+            // report its pid and wait to be killed.
+            let mut child = Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn stand-in");
+            contain_child(&child);
+            println!("grandchild {}", child.id());
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+
+        let mut supervisor = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "windows_child_containment_tests::contained_children_die_with_a_killed_supervisor",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn supervisor");
+        let mut reader = BufReader::new(supervisor.stdout.take().unwrap());
+        let grandchild = loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "supervisor exited"
+            );
+            if let Some(pid) = line.trim().strip_prefix("grandchild ") {
+                break pid.parse::<u32>().unwrap();
+            }
+        };
+        assert!(process_alive(grandchild));
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_alive(grandchild) {
+            assert!(
+                Instant::now() < deadline,
+                "contained child {grandchild} outlived its supervisor"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod au_stdout_isolation_tests {
     use super::separate_plugin_stdout;
     use std::io::Write;
@@ -8321,6 +8511,14 @@ mod au_stdout_isolation_tests {
         if std::env::var_os(CHILD_MARKER).is_some() {
             let mut protocol = separate_plugin_stdout().expect("split AU stdout");
             println!("{NOISE}");
+            // Vendor DLLs write through the C runtime, not Rust's stdout.
+            let crt_noise = std::ffi::CString::new(NOISE).expect("marker has no NUL");
+            // SAFETY: `puts` reads one NUL-terminated string; `fflush(NULL)`
+            // flushes every C stream and takes no other pointer.
+            unsafe {
+                libc::puts(crt_noise.as_ptr());
+                libc::fflush(std::ptr::null_mut());
+            }
             writeln!(protocol, "{PROTOCOL}").expect("write protocol marker");
             protocol.flush().expect("flush protocol marker");
             return;

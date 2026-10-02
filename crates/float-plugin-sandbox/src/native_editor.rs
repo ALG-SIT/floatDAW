@@ -283,9 +283,67 @@ impl NativeEditor {
         unsafe { platform::float_native_main_run_loop_pump() }
     }
 
+    /// Dispatches pending Win32 messages for windows owned by the child's main thread.
+    ///
+    /// The plug-in component is created on this thread, so vendor message-only
+    /// windows and `SetTimer` callbacks live here. Native Instruments' Massive X
+    /// and Kontakt finish initialising their engines through those messages;
+    /// without a pump they process audio but never respond to notes.
+    #[cfg(windows)]
+    pub fn pump_main_run_loop() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+        };
+        // Bounded so a plug-in that posts continuously cannot starve the
+        // protocol loop; the remainder is serviced on the next iteration.
+        for _ in 0..64 {
+            // SAFETY: MSG is plain data that PeekMessageW fully initialises
+            // when it returns nonzero; it is only read in that case. A null
+            // HWND selects all windows and thread messages of this thread.
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                if PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    return;
+                }
+                if message.message == WM_QUIT {
+                    return;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
     /// Has no main run loop to service on this platform.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn pump_main_run_loop() {}
+
+    /// Blocks for at most `timeout` or until a Win32 message (posted, input or
+    /// a cross-thread `SendMessage`) arrives for this thread, then pumps.
+    ///
+    /// The child main loop used to sleep in `recv_timeout(10 ms)` between
+    /// commands. A plug-in worker that `SendMessage`s a main-thread window is
+    /// blocked until the receiving thread retrieves messages, so each such call
+    /// cost up to 10 ms and Massive X took ~25 s to start sounding.
+    #[cfg(windows)]
+    pub fn wait_for_main_thread_messages(timeout: std::time::Duration) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
+        };
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: zero handles with a null array is valid; the call only
+        // waits on this thread's message queue for at most `millis`.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(
+                0,
+                std::ptr::null(),
+                millis,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+        Self::pump_main_run_loop();
+    }
 
     /// Terminates the child without running atexit handlers or static destructors.
     #[cfg(target_os = "macos")]
