@@ -3394,23 +3394,47 @@ fn diagnostic_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" {
     fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" fn float_native_vst3_resize(
     context: *mut std::ffi::c_void,
     width: i32,
     height: i32,
 ) -> i32 {
     // `context` is the live IPlugView pointer. The callback runs on the child
-    // AppKit thread and the view remains owned by `active_view` until close.
+    // native UI thread and the view remains owned by `active_view` until close.
     unsafe { float_vst3_view_on_size(context, width, height) }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+unsafe extern "C" {
+    fn float_vst3_view_check_size_constraint(
+        view: *mut std::ffi::c_void,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
+    fn float_vst3_view_set_content_scale_factor(view: *mut std::ffi::c_void, factor: f32) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn float_native_vst3_constrain(
+    context: *mut std::ffi::c_void,
+    width: *mut i32,
+    height: *mut i32,
+) -> i32 {
+    unsafe { float_vst3_view_check_size_constraint(context, width, height) }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn float_native_vst3_scale(context: *mut std::ffi::c_void, factor: f32) -> i32 {
+    unsafe { float_vst3_view_set_content_scale_factor(context, factor) }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" fn float_native_vst3_resize_window(
     context: *mut std::ffi::c_void,
     width: i32,
@@ -4655,7 +4679,7 @@ fn detach_view_before_window_drop(
     drop_window();
 }
 
-/// Tracks whether an IPlugView is attached to its child-owned AppKit content view.
+/// Tracks whether an IPlugView is attached to its child-owned native content view.
 struct AttachedVst3View {
     view: float_vst3::Vst3View,
     attached: bool,
@@ -4669,17 +4693,22 @@ impl AttachedVst3View {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn attach_to_native_view(
         &mut self,
         native_view: *mut std::ffi::c_void,
         frame_context: *mut std::ffi::c_void,
     ) -> Result<(), float_vst3::Vst3Error> {
         // SAFETY: the window stays alive through `removed`; the frame is
-        // deactivated there, and the callback rejects non-AppKit threads.
+        // deactivated there, and the callback rejects non-UI threads.
         unsafe {
             self.view
                 .set_native_frame(frame_context, float_native_vst3_resize_window)?;
+        }
+        #[cfg(windows)]
+        {
+            let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
+            let _ = self.view.set_content_scale_factor(scale);
         }
         self.attached = true;
         if let Err(error) = self.view.attached_to_native_view(native_view) {
@@ -4753,7 +4782,7 @@ pub fn run_vst3_audio_child_with_options(
     class_id: Option<&str>,
     options: SandboxPrepareOptions,
 ) -> Result<(), SandboxError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     native_editor::NativeEditor::prepare_appkit();
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
@@ -4777,7 +4806,7 @@ pub fn run_vst3_audio_child_with_options(
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     native_editor::NativeEditor::prepare_appkit();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
@@ -4809,7 +4838,7 @@ pub fn run_vst3_audio_child_with_options(
             });
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
@@ -4901,7 +4930,7 @@ pub fn run_vst3_audio_child_with_options(
             mark_crashed_unless_intentionally_closed(observer.health());
             break;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if active_editor.is_some() && editor_visible {
             let editor_events_started = Instant::now();
             native_editor::NativeEditor::pump_events();
@@ -5037,7 +5066,7 @@ pub fn run_vst3_audio_child_with_options(
                             }
                         }
                     } else {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         let view_setup_started = Instant::now();
                         if active_view.is_none() {
                             active_view = editor_host.create_view().map(AttachedVst3View::new);
@@ -5045,11 +5074,20 @@ pub fn run_vst3_audio_child_with_options(
                         if active_view.is_none() {
                             "error no_view".to_owned()
                         } else {
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", windows))]
                             {
                                 let view = active_view.as_mut().expect("view was created above");
                                 let (width, height) =
                                     view.size().unwrap_or((view_width, view_height));
+                                #[cfg(windows)]
+                                let (width, height, resizable) = if view.can_resize() {
+                                    let (width, height) = view
+                                        .constrain_size(width, height)
+                                        .unwrap_or((width, height));
+                                    (width, height, true)
+                                } else {
+                                    (width, height, false)
+                                };
                                 if is_editor_operation {
                                     stage_timings.view_setup = view_setup_started.elapsed();
                                 }
@@ -5058,6 +5096,7 @@ pub fn run_vst3_audio_child_with_options(
                                 if let Ok(content) =
                                     native_editor::NativeEditor::create_content(width, height)
                                 {
+                                    #[cfg(target_os = "macos")]
                                     let editor =
                                         native_editor::NativeEditor::open_hidden_with_resize_callback(
                                             content,
@@ -5066,6 +5105,19 @@ pub fn run_vst3_audio_child_with_options(
                                             arg,
                                             view.as_raw(),
                                             Some(float_native_vst3_resize),
+                                        );
+                                    #[cfg(windows)]
+                                    let editor =
+                                        native_editor::NativeEditor::open_hidden_with_callbacks(
+                                            content,
+                                            width,
+                                            height,
+                                            arg,
+                                            resizable,
+                                            view.as_raw(),
+                                            Some(float_native_vst3_resize),
+                                            resizable.then_some(float_native_vst3_constrain),
+                                            Some(float_native_vst3_scale),
                                         );
                                     if is_editor_operation {
                                         stage_timings.window_setup = window_setup_started.elapsed();
@@ -5116,7 +5168,7 @@ pub fn run_vst3_audio_child_with_options(
                                     }
                                 }
                             }
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(any(target_os = "macos", windows)))]
                             {
                                 let _ = arg;
                                 active_view.take();

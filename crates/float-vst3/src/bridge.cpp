@@ -1,6 +1,7 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -2091,6 +2092,40 @@ int32_t float_vst3_view_on_size(IPlugView* view, int32_t width, int32_t height) 
     if (!view) return 0;
     ViewRect rect {0, 0, width, height};
     return view->onSize(&rect) == kResultOk ? 1 : 0;
+}
+
+int32_t float_vst3_view_can_resize(IPlugView* view) {
+    return view && view->canResize() == kResultTrue ? 1 : 0;
+}
+
+int32_t float_vst3_view_check_size_constraint(IPlugView* view, int32_t* width,
+                                              int32_t* height) {
+    if (!view || !width || !height || *width <= 0 || *height <= 0) return 0;
+    ViewRect rect {0, 0, *width, *height};
+    if (view->checkSizeConstraint(&rect) != kResultTrue) return 0;
+    const auto constrained_width = static_cast<int64_t>(rect.right) - rect.left;
+    const auto constrained_height = static_cast<int64_t>(rect.bottom) - rect.top;
+    if (constrained_width <= 0 || constrained_height <= 0 ||
+        constrained_width > kMaxNativeEditorDimension ||
+        constrained_height > kMaxNativeEditorDimension) {
+        return 0;
+    }
+    *width = static_cast<int32_t>(constrained_width);
+    *height = static_cast<int32_t>(constrained_height);
+    return 1;
+}
+
+int32_t float_vst3_view_set_content_scale_factor(IPlugView* view, float factor) {
+    if (!view || !std::isfinite(factor) || factor <= 0.f) return 0;
+    IPlugViewContentScaleSupport* scale_support = nullptr;
+    if (view->queryInterface(IPlugViewContentScaleSupport::iid,
+                             reinterpret_cast<void**>(&scale_support)) != kResultOk ||
+        !scale_support) {
+        return 1;
+    }
+    const auto result = scale_support->setContentScaleFactor(factor);
+    scale_support->release();
+    return result == kResultTrue ? 1 : 0;
 }
 
 int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const char* platform_type) {

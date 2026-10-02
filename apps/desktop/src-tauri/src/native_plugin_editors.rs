@@ -105,7 +105,7 @@ impl NativeEditors {
         operation()
     }
 
-    /// Returns false if this processor has no native view, allowing a generic editor.
+    /// Returns false when no usable native view opens, allowing a generic editor.
     pub(crate) fn open(
         &self,
         facade: &DesktopFacade,
@@ -180,10 +180,10 @@ impl NativeEditors {
             None => {}
         }
         if editor.open(title).is_err() {
-            // Do not silently replace a failed native editor with generic controls.
-            // Sandbox errors can contain child-process details and are intentionally
-            // reduced to a user-safe message at this boundary.
-            return Err("native plugin editor could not be opened".into());
+            // A processor can advertise a view yet fail to attach it on this host.
+            // Preserve the existing generic-editor indication instead of turning
+            // that vendor-specific native failure into an application error.
+            return Ok(false);
         }
         let id = uuid::Uuid::new_v4();
         let stop = Arc::new(AtomicBool::new(false));
