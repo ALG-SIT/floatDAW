@@ -40,7 +40,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use float_engine::{EngineServiceThread, ProjectEditGate};
+use float_engine::EngineServiceThread;
+#[cfg(target_os = "macos")]
+use float_engine::ProjectEditGate;
 use float_tools::{BridgeServer, HttpAuthRegistry};
 use serde::Serialize;
 use tauri::Manager;

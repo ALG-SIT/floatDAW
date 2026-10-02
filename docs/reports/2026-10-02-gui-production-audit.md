@@ -270,6 +270,10 @@ WKWebViewのevent-loss E2Eは、保存状態からの再同期が欠落再現を
 
 Linuxのstrict Clippyでは、macOS専用の計測変数と、非macOSで破棄処理を持たない型への明示的なdropも指摘された。計測変数をmacOS側に限定し、ウィンドウの保持スロットから取り出した値を終了スコープで破棄する形へ整理した。macOSのview切離し→window破棄の順序は維持する。対象sandboxのテストと、Rust 1.99のworkspace strict Clippyは成功した（`tests-platform-lifecycle-pr-final.log`、`clippy-platform-workspace-pr-final.log`）。
 
+プロジェクト切り替えの編集ゲート型も、使用するmacOS側だけでimportする。ネイティブ画面の引き継ぎメソッドはmacOSとテストでコンパイルし、Linuxでも受付済みの画面操作を待つ回帰テストを維持する。非対応OSの製品ビルドで未使用になる定義を警告抑制で残さない。
+
+修正後のdesktop strict Clippyとlibテスト126件は成功した（`clippy-desktop-handoff-final.log`、`tests-desktop-handoff-final.log`）。Linux側の確認はPRの最新CI結果を参照する。
+
 ### Linuxのファイル監視fixture
 
 watcherのready通知が、個々のファイルの登録より先に届いていた。テストがその直後にファイルを書き換えると、監視前の初期内容として読み込まれ、変更通知が発生しなかった。300 msの固定待機を通知待ちへ変えるだけでは、この問題は解消しなかった。
