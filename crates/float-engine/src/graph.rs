@@ -748,7 +748,7 @@ pub enum GraphCompileError {
     InvalidPluginBusRoute(&'static str),
 }
 
-/// One effect that was bypassed while compiling a playable degraded graph.
+/// One graph fidelity warning associated with an effect instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphCompileWarning {
     /// Stable machine-readable warning code.
@@ -2132,9 +2132,31 @@ impl CompiledGraph {
         }
     }
 
-    /// Returns effects bypassed during degraded compilation.
+    /// Returns bypass and offline loading warnings for this graph.
     pub fn warnings(&self) -> &[GraphCompileWarning] {
         &self.warnings
+    }
+
+    /// Isolated foreign processors for control-side offline preparation.
+    pub(crate) fn offline_processors(&self) -> Vec<(InstanceId, Arc<SandboxGainChain>)> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .filter_map(|processor| match &processor.processor {
+                CompiledProcessorKind::SandboxGain(chain) if !processor.is_bypassed() => {
+                    Some((processor.instance_id, Arc::clone(chain)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn add_offline_loading_warnings(&mut self, instances: &[InstanceId]) {
+        self.warnings
+            .extend(instances.iter().map(|instance_id| GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id: *instance_id,
+            }));
     }
 
     /// Applies graph-shape-invariant project parameters through RT-safe atomics.

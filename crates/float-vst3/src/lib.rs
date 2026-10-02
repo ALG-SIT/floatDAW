@@ -469,12 +469,12 @@ impl Vst3Processor {
         ffi::restart_component(self.owner.raw);
     }
 
-    /// Clears processor history by cycling processing and active state.
+    /// Clears processor history by cycling processing while remaining active.
     ///
-    /// The component state is not replaced, so sample-based instruments keep
-    /// their loaded programs while their delay/voice history is reset.
+    /// Neither component activation nor saved state is changed. Deactivating a
+    /// sample instrument may restart asynchronous loading before an offline pass.
     pub fn reset(&mut self) -> Result<(), Vst3Error> {
-        ffi::restart_component_result(self.owner.raw)
+        ffi::reset_processing_result(self.owner.raw)
             .then_some(())
             .ok_or_else(|| Vst3Error::Runtime {
                 reason: "failed to reset VST3 processor".to_owned(),
@@ -1141,6 +1141,7 @@ mod ffi {
             handle: *mut FloatVst3Handle,
         ) -> c_ulonglong;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_reset_processing(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
@@ -1509,6 +1510,12 @@ mod ffi {
 
     pub fn restart_component_result(raw: *mut FloatVst3Handle) -> bool {
         !raw.is_null() && unsafe { float_vst3_restart_component(raw) } == 1
+    }
+
+    pub fn reset_processing_result(raw: *mut FloatVst3Handle) -> bool {
+        // SAFETY: the owning Vst3Processor holds a live handle; its worker
+        // serializes reset with process and destruction. Null is rejected.
+        !raw.is_null() && unsafe { float_vst3_reset_processing(raw) } == 1
     }
 
     pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
@@ -1968,6 +1975,10 @@ mod ffi {
     pub fn restart_component(_raw: *mut FloatVst3Handle) {}
 
     pub fn restart_component_result(_raw: *mut FloatVst3Handle) -> bool {
+        false
+    }
+
+    pub fn reset_processing_result(_raw: *mut FloatVst3Handle) -> bool {
         false
     }
 
@@ -2437,6 +2448,13 @@ mod tests {
         second.set_state(&loaded).unwrap();
         let mut second_left = [0.0_f32; 128];
         let mut second_right = [0.0_f32; 128];
+        second.reset().unwrap();
+        second
+            .process(&input, &input, &mut second_left, &mut second_right)
+            .unwrap();
+        assert_eq!(first_left, second_left);
+        assert_eq!(first_right, second_right);
+        second.reset().unwrap();
         second
             .process(&input, &input, &mut second_left, &mut second_right)
             .unwrap();

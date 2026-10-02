@@ -77,7 +77,7 @@ export const zhHans: Record<MessageKey, string> = {
   "export.start": "开始导出",
   "export.exporting": "正在导出…",
   "export.completed": "导出完成！",
-  "export.completedDegraded": "导出完成，但部分效果已被旁通：{warnings}",
+  "export.completedDegraded": "导出完成，有警告：{warnings}",
   "export.error": "错误：{message}",
   "track.delete": "删除轨道",
   "track.rename": "重新命名",

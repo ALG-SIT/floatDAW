@@ -1838,6 +1838,20 @@ int32_t float_vst3_test_duplicate_begin_converges() {
                : 0;
 }
 
+// Offline pass reset deliberately keeps the component active: deactivation can
+// discard vendor sample/program resources and start another asynchronous load.
+int32_t float_vst3_reset_processing(FloatVst3Handle* handle) {
+    if (!handle || !handle->processor) return 0;
+    if (handle->processor_processing) {
+        if (handle->processor->setProcessing(false) != kResultOk) return 0;
+        handle->processor_processing = false;
+    }
+    auto result = handle->processor->setProcessing(true);
+    if (result != kResultOk && result != kNotImplemented) return 0;
+    handle->processor_processing = result == kResultOk;
+    return 1;
+}
+
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
     if (handle->processor && handle->processor_processing) {

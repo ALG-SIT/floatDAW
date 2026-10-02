@@ -77,7 +77,7 @@ export const nb: Record<MessageKey, string> = {
   "export.start": "Start eksport",
   "export.exporting": "Eksporterer …",
   "export.completed": "Eksporten er fullført!",
-  "export.completedDegraded": "Eksporten er fullført med forbigåtte effekter: {warnings}",
+  "export.completedDegraded": "Eksporten er fullført med advarsler: {warnings}",
   "export.error": "Feil: {message}",
   "track.delete": "Slett spor",
   "track.rename": "Gi nytt navn",

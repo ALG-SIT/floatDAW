@@ -77,7 +77,7 @@ export const sv: Record<MessageKey, string> = {
   "export.start": "Starta export",
   "export.exporting": "Exporterar …",
   "export.completed": "Exporten är klar!",
-  "export.completedDegraded": "Exporten är klar med förbigådda effekter: {warnings}",
+  "export.completedDegraded": "Exporten är klar med varningar: {warnings}",
   "export.error": "Fel: {message}",
   "track.delete": "Radera spår",
   "track.rename": "Byt namn",

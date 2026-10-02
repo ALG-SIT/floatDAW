@@ -73,7 +73,7 @@ export const en = {
   "export.start": "Start Export",
   "export.exporting": "Exporting...",
   "export.completed": "Export Completed!",
-  "export.completedDegraded": "Export completed with bypassed effects: {warnings}",
+  "export.completedDegraded": "Export completed with warnings: {warnings}",
   "export.error": "Error: {message}",
   "export.wavAudioFilter": "WAV Audio",
   "export.outputPathPlaceholder": "/path/to/output.wav",

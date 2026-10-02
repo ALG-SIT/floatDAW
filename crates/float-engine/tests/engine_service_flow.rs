@@ -310,7 +310,13 @@ fn save_captures_live_opaque_plugin_state_once_and_reload_accepts_the_blob() {
         project_dir.path(),
     )
     .unwrap();
-    assert!(reloaded.render_current(0, 1).unwrap().warnings.is_empty());
+    assert_eq!(
+        reloaded.render_current(0, 1).unwrap().warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: instance,
+        }]
+    );
     reloaded.shutdown().unwrap();
 }
 

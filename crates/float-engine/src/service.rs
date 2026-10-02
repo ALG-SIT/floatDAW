@@ -70,7 +70,7 @@ pub struct OfflineRender {
     pub sample_rate: u32,
     /// Interleaved stereo samples.
     pub samples: Vec<f32>,
-    /// Effects bypassed while building the render graph.
+    /// Bypass and unverified foreign loading warnings for this render.
     pub warnings: Vec<crate::GraphCompileWarning>,
 }
 
@@ -190,9 +190,9 @@ pub struct ExportProgress {
     pub error: Option<String>,
     /// Whether the export job is finished (success or failure).
     pub done: bool,
-    /// Machine-readable compile warnings for effects bypassed in the exported graph.
+    /// Machine-readable bypass and unverified foreign loading warnings.
     pub warnings: Vec<String>,
-    /// True when the file was produced with one or more unavailable effects bypassed.
+    /// True when the file has bypass or unverified foreign loading warnings.
     pub degraded: bool,
 }
 
@@ -213,12 +213,21 @@ fn render_export_graph(
     progress_callback: &dyn Fn(ExportProgress),
     cancelled: &AtomicBool,
 ) -> Result<Vec<String>, EngineServiceError> {
-    with_offline_graph(
+    progress_callback(ExportProgress {
+        progress: progress_base,
+        current_track: current_track.map(str::to_owned),
+        error: None,
+        done: false,
+        warnings: Vec::new(),
+        degraded: false,
+    });
+    with_offline_graph_cancellable(
         offline_graph,
         compiler,
         project,
         media,
         generation,
+        cancelled,
         |graph| {
             let warnings = graph
                 .warnings()
@@ -615,6 +624,98 @@ struct OfflineGraphCache {
     media_signature: Vec<(MediaId, usize, usize, u32, u16)>,
     max_block_frames: usize,
     graph: CompiledGraph,
+    prepared: Vec<Arc<float_plugin_sandbox::SandboxGainChain>>,
+}
+
+// A bounded settling opportunity, not a vendor load-complete signal. No VST3/AU
+// common API proves sample readiness. Warn even after this budget has elapsed.
+const OFFLINE_WARMUP: Duration = Duration::from_secs(5);
+
+fn prepare_offline_processors(
+    graph: &CompiledGraph,
+    prepared: &mut Vec<Arc<float_plugin_sandbox::SandboxGainChain>>,
+    sample_rate: u32,
+    budget: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Vec<InstanceId>, EngineServiceError> {
+    use float_plugin_sandbox::SandboxBusBuffer;
+    let processors = graph.offline_processors();
+    prepared.retain(|previous| {
+        processors
+            .iter()
+            .any(|(_, chain)| Arc::ptr_eq(previous, chain))
+    });
+    let pending = processors
+        .iter()
+        .filter(|(_, chain)| !prepared.iter().any(|previous| Arc::ptr_eq(previous, chain)))
+        .collect::<Vec<_>>();
+    // One shared frame count keeps every child paced at its sample rate even
+    // when their prepared maximum block capacities differ.
+    let frames = pending
+        .iter()
+        .map(|(_, chain)| chain.block_frames())
+        .min()
+        .unwrap_or(1);
+    let mut buffers = pending
+        .iter()
+        .map(|(_, chain)| {
+            let frames = chain.block_frames();
+            let inputs = chain
+                .input_bus_descriptors()
+                .iter()
+                .filter(|bus| bus.active)
+                .map(|bus| SandboxBusBuffer::new(bus.index, bus.channels, frames))
+                .collect::<Vec<_>>();
+            let outputs = chain
+                .output_bus_descriptors()
+                .iter()
+                .filter(|bus| bus.active)
+                .map(|bus| SandboxBusBuffer::new(bus.index, bus.channels, frames))
+                .collect::<Vec<_>>();
+            (inputs, outputs)
+        })
+        .collect::<Vec<_>>();
+    let started = Instant::now();
+    let mut next_block = started;
+    while !pending.is_empty() && started.elapsed() < budget {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
+        for ((instance, chain), (inputs, outputs)) in pending.iter().zip(&mut buffers) {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            if chain.health() != float_plugin_sandbox::PluginHealth::Available {
+                return Err(EngineServiceError::OfflinePluginNotReady(*instance));
+            }
+            // Only silent buses; no project MIDI/automation, note chasing or
+            // timeline advance. Child main threads keep pumping independently.
+            chain.process_bus_buffers_offline_block(frames, inputs, outputs);
+        }
+        next_block += Duration::from_secs_f64(frames as f64 / f64::from(sample_rate));
+        // Never catch up in a burst after a slow vendor call.
+        next_block = next_block.max(Instant::now());
+        while Instant::now() < next_block {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(EngineServiceError::ExportCancelled);
+            }
+            thread::sleep(
+                next_block
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(10)),
+            );
+        }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(EngineServiceError::ExportCancelled);
+    }
+    // Retain actual Arcs, not pointer addresses which could be recycled. State/
+    // parameter changes creating a new child require a fresh settling phase.
+    *prepared = processors
+        .iter()
+        .map(|(_, chain)| Arc::clone(chain))
+        .collect();
+    Ok(processors.iter().map(|(instance, _)| *instance).collect())
 }
 
 fn playback_media_signature(media: &PlaybackMedia) -> Vec<(MediaId, usize, usize, u32, u16)> {
@@ -642,6 +743,26 @@ fn with_offline_graph<T>(
     generation: u64,
     render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
 ) -> Result<T, EngineServiceError> {
+    with_offline_graph_cancellable(
+        cache,
+        compiler,
+        project,
+        media,
+        generation,
+        &AtomicBool::new(false),
+        render,
+    )
+}
+
+fn with_offline_graph_cancellable<T>(
+    cache: &Mutex<Option<OfflineGraphCache>>,
+    compiler: &GraphCompiler,
+    project: &Project,
+    media: &PlaybackMedia,
+    generation: u64,
+    cancelled: &AtomicBool,
+    render: impl FnOnce(&CompiledGraph) -> Result<T, EngineServiceError>,
+) -> Result<T, EngineServiceError> {
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -667,16 +788,24 @@ fn with_offline_graph<T>(
         } else {
             compiler.compile(project, media, generation)?
         };
+        let prepared = cache
+            .as_mut()
+            .map(|entry| std::mem::take(&mut entry.prepared))
+            .unwrap_or_default();
         *cache = Some(OfflineGraphCache {
             project: project.clone(),
             media_signature,
             max_block_frames: compiler.max_block_frames(),
             graph,
+            prepared,
         });
     }
     let entry = cache.as_mut().expect("offline graph was populated");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(EngineServiceError::ExportCancelled);
+        }
         let health = entry.graph.plugin_health();
         let Some(pending) = health
             .iter()
@@ -696,7 +825,16 @@ fn with_offline_graph<T>(
     // native children or retaining prior render output.
     let pool = entry.graph.builtin_processor_pool(project);
     let next_graph = compiler.compile_reusing(project, media, generation, &pool)?;
+    drop(pool);
     entry.graph = next_graph;
+    let instances = prepare_offline_processors(
+        &entry.graph,
+        &mut entry.prepared,
+        project.meta().sample_rate(),
+        OFFLINE_WARMUP,
+        cancelled,
+    )?;
+    entry.graph.add_offline_loading_warnings(&instances);
     render(&entry.graph)
 }
 
@@ -2915,6 +3053,182 @@ pub fn service_user_context(timestamp: i64, policy: CommandPolicy) -> ApplyConte
 #[cfg(test)]
 mod offline_graph_cache_tests {
     use super::*;
+
+    fn delayed_foreign_graph() -> (Project, CompiledGraph, InstanceId) {
+        let instance = InstanceId::from_uuid(uuid::Uuid::new_v4());
+        let mut effect = float_core::EffectInstance::new(
+            instance,
+            float_core::PluginId {
+                backend: PluginBackendKind::Vst3,
+                id: "dev.floatdaw.sandbox-gain-test".into(),
+            },
+            "Async sample loader stand-in",
+            0,
+        );
+        effect.set_param("gain".into(), 0.0);
+        let len = float_core::BeatTick::new(float_core::TICKS_PER_QUARTER).unwrap();
+        let clip = float_core::Clip::new(
+            float_core::ClipId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::ClipPlacement::Musical {
+                start: float_core::BeatTick::ZERO,
+            },
+            float_core::ClipExtent::Musical { len },
+            float_core::ClipContent::Midi(float_core::MidiClipContent {
+                notes: vec![float_core::Note::new(
+                    float_core::BeatTick::ZERO,
+                    len,
+                    60,
+                    100,
+                )],
+                events: Vec::new(),
+                local_start: float_core::BeatTick::ZERO,
+                local_len: len,
+            }),
+            float_core::ClipFades::default(),
+            float_core::Db::UNITY,
+        )
+        .unwrap();
+        let track = float_core::Track::from_parts(
+            TrackId::from_uuid(uuid::Uuid::new_v4()),
+            float_core::TrackKind::Midi,
+            "Async loader",
+            vec![clip],
+            vec![effect],
+            Vec::new(),
+            float_core::TrackMixState::default(),
+        );
+        let project = Project::new(
+            empty_project().meta().clone(),
+            vec![track],
+            float_core::MixerState::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        let graph = GraphCompiler::new()
+            .compile(&project, &PlaybackMedia::new(), 1)
+            .unwrap();
+        (project, graph, instance)
+    }
+
+    #[test]
+    fn first_offline_render_waits_for_wall_clock_loader_and_warns() {
+        let (project, graph, instance) = delayed_foreign_graph();
+        let chain = graph.native_plugin_editor(instance).unwrap().chain;
+        let mut cold = [0.0; 4096];
+        graph.render_offline_block(0, &mut cold);
+        assert!(cold.iter().all(|sample| *sample == 0.0));
+        let cache = Mutex::new(Some(OfflineGraphCache {
+            project: project.clone(),
+            media_signature: Vec::new(),
+            max_block_frames: GraphCompiler::new().max_block_frames(),
+            graph,
+            prepared: Vec::new(),
+        }));
+        // The local fallback models a loader independently of process() count:
+        // its samples become available only after wall time since restoration.
+        let loader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                chain.push_parameter_event(float_plugin_sandbox::SandboxParameterEvent {
+                    sample_offset: 0,
+                    parameter_id: 0,
+                    value: 1.0,
+                })
+            );
+        });
+        let started = Instant::now();
+        let render = render_project_snapshot(
+            &cache,
+            &GraphCompiler::new(),
+            &project,
+            &PlaybackMedia::new(),
+            2,
+            0,
+            8192,
+        )
+        .unwrap();
+        loader.join().unwrap();
+        assert!(started.elapsed() >= OFFLINE_WARMUP);
+        assert!(render.samples.iter().any(|sample| sample.abs() > 0.01));
+        assert!(
+            render
+                .warnings
+                .iter()
+                .any(|warning| warning.instance_id == instance
+                    && warning.code == "plugin_load_readiness_unverified")
+        );
+        let retained = cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .graph
+            .native_plugin_editor(instance)
+            .unwrap();
+        let second = render_project_snapshot(
+            &cache,
+            &GraphCompiler::new(),
+            &project,
+            &PlaybackMedia::new(),
+            3,
+            0,
+            8192,
+        )
+        .unwrap();
+        assert_eq!(second.samples, render.samples);
+        assert!(
+            retained.same_processor(
+                &cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .graph
+                    .native_plugin_editor(instance)
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn warmup_budget_and_cancel_do_not_claim_vendor_readiness() {
+        let (_, graph, instance) = delayed_foreign_graph();
+        let mut prepared = Vec::new();
+        let warnings = prepare_offline_processors(
+            &graph,
+            &mut prepared,
+            48_000,
+            Duration::from_millis(20),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(warnings, vec![instance]);
+        let mut output = [0.0; 4096];
+        graph.render_offline_block(0, &mut output);
+        assert!(
+            output.iter().all(|sample| *sample == 0.0),
+            "a longer loader can remain silent"
+        );
+        prepared.clear();
+        let cancelled = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(25));
+                cancelled.store(true, Ordering::Release);
+            });
+            assert!(matches!(
+                prepare_offline_processors(
+                    &graph,
+                    &mut prepared,
+                    48_000,
+                    OFFLINE_WARMUP,
+                    &cancelled
+                ),
+                Err(EngineServiceError::ExportCancelled)
+            ));
+        });
+        assert!(prepared.is_empty(), "cancelled preparation must be retried");
+    }
 
     #[test]
     fn sdk_instrument_role_rejects_propose_only_before_returning_a_draft() {
