@@ -368,7 +368,7 @@ export function PluginsSettingsSection({
           <option value="all">{t("plugins.roleFilterAll")}</option>
           <option value="effect">{t("plugins.roleEffect")}</option>
           <option value="instrument">{t("plugins.roleInstrument")}</option>
-          <option value="midi">{t("plugins.roleMidi")}</option>
+          <option value="midi_effect">{t("plugins.roleMidi")}</option>
         </select>
       </div>
 
@@ -436,7 +436,7 @@ export function PluginsSettingsSection({
                         <span className={`plugin-badge role-${plugin.role}`}>
                           {plugin.role === "instrument"
                             ? t("plugins.roleInstrument")
-                            : plugin.role === "midi"
+                            : plugin.role === "midi_effect"
                             ? t("plugins.roleMidi")
                             : t("plugins.roleEffect")}
                         </span>

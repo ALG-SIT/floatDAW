@@ -180,6 +180,41 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).not.toContain("Diva");
   });
 
+  it("accepts and filters the Rust midi_effect wire value", async () => {
+    const midiEffect: PluginCatalogEntry = {
+      id: "vst3:0123456789ABCDEF0123456789ABCDEF",
+      backend: "vst3",
+      name: "Real-shaped MIDI Transform",
+      role: "midi_effect",
+      available: true,
+      enabled: true,
+      bundle_path: "C:\\Program Files\\Common Files\\VST3\\Vendor\\MidiTransform.vst3",
+    };
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return {
+          plugins: [defaultCatalog.plugins[0], midiEffect],
+          status: { phase: "ready", scan_id: 7, discovered: 2, error: null },
+        } satisfies PluginCatalogSnapshot;
+      }
+      if (cmd === "get_app_settings") {
+        return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      }
+      return null;
+    });
+
+    await renderSection();
+    const roleSelect = container.querySelectorAll(".plugins-filter-select")[1] as HTMLSelectElement;
+    await act(async () => {
+      setNativeInputValue(roleSelect, "midi_effect");
+    });
+
+    expect(container.textContent).toContain("Real-shaped MIDI Transform");
+    const roleBadge = container.querySelector(".plugin-badge.role-midi_effect");
+    expect(roleBadge?.textContent).toBe("MIDI");
+    expect(container.textContent).not.toContain("Pro-Q 3");
+  });
+
   it("renders empty state when catalog is empty and offers scan", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
