@@ -635,11 +635,12 @@ impl Vst3Processor {
         self.editor_host().create_view()
     }
 
-    /// Returns a non-owning main-thread editor host.
+    /// Returns a main-thread controller host that retains the native owner.
     ///
-    /// The returned host is valid only while this processor remains alive on
-    /// its worker thread. It lets the child main thread create a view lazily
-    /// without moving the processor or making a second instance.
+    /// Retain this host on the creating thread until after the processing worker
+    /// has joined, even without an editor. The final native disconnect/terminate
+    /// then runs on that thread. It also supports lazy view creation without
+    /// moving the processor or making a second instance.
     pub fn editor_host(&self) -> Vst3EditorHost {
         Vst3EditorHost {
             owner: Arc::clone(&self.owner),
@@ -647,7 +648,7 @@ impl Vst3Processor {
     }
 }
 
-/// Non-owning main-thread access to one processor's VST3 controller.
+/// Main-thread access that retains one processor's VST3 controller and owner.
 pub struct Vst3EditorHost {
     owner: Arc<Vst3ProcessorOwner>,
 }
@@ -2169,6 +2170,40 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(float_vst3_sdk_bridge)]
+    fn connection_proxy_contract(scenario: i32) {
+        unsafe extern "C" {
+            fn float_vst3_test_connection_proxy(scenario: i32) -> i32;
+        }
+        // SAFETY: the probe owns its endpoints/messages, joins its worker, and
+        // releases all proxy references before returning. No pointers escape.
+        assert_eq!(unsafe { float_vst3_test_connection_proxy(scenario) }, 1);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_delivers_ui_messages_synchronously_in_order() {
+        connection_proxy_contract(0);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_rejects_worker_notify_without_touching_message() {
+        connection_proxy_contract(1);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_disconnect_disables_both_directions_and_releases_references() {
+        connection_proxy_contract(2);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_failed_connect_rolls_back_retained_reference() {
+        connection_proxy_contract(3);
+    }
 
     #[cfg(float_vst3_sdk_bridge)]
     #[test]

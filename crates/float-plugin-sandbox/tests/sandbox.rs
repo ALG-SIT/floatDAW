@@ -725,6 +725,20 @@ fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
     }
     assert!(audible, "a held note produced silence through the sandbox");
     assert!(output.iter().all(|sample| sample.is_finite()));
+    let peak = output
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    let rms = (output
+        .iter()
+        .map(|sample| f64::from(*sample).powi(2))
+        .sum::<f64>()
+        / output.len() as f64)
+        .sqrt();
+    eprintln!(
+        "SDK synth final block: peak={peak:.8} rms={rms:.8} health={:?} underruns={}",
+        chain.poll_health(),
+        chain.underrun_count()
+    );
 }
 
 #[test]

@@ -10,6 +10,8 @@ fn main() {
     // on the unavailable path.
     println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
+    println!("cargo:rerun-if-changed=src/connection_proxy.h");
+    println!("cargo:rerun-if-changed=src/connection_proxy_tests.cpp");
 
     // Build scripts run on the host, so `cfg!(target_os = ...)` would report the
     // host OS rather than the target cargo is building for.
@@ -43,6 +45,7 @@ fn main() {
         .std("c++17")
         .include(&sdk)
         .file("src/bridge.cpp")
+        .file("src/connection_proxy_tests.cpp")
         .file(sdk.join("pluginterfaces/base/coreiids.cpp"))
         .file(sdk.join("pluginterfaces/base/funknown.cpp"))
         .file(sdk.join("public.sdk/source/vst/vstinitiids.cpp"))
