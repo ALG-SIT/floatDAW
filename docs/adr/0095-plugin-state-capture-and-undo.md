@@ -188,3 +188,38 @@ These are non-RT admission boundaries. They do not bypass CommandBus, change the
 project schema or add a mutex/wait to the audio callback. Unit coverage includes
 late edit rejection, final-save/seal ordering, pending-capture refusal, thaw after
 cancel/failure, native in-flight open ordering and atomic transport admission.
+
+## Recoverable vendor-state callback bursts (amendment, 2026-10-02)
+
+Callbacks published while no native-editor consumer is attached are not user
+gestures. The sandbox parent advances their bounded event stream without creating
+parameter Commands and records that an authoritative opaque-state capture is
+required. Attaching a consumer first absorbs this pre-session boundary; a cleanly
+acknowledged `WindowClosed` boundary detaches it again. Explicit Begin/Perform/End
+gestures observed while attached keep the commit, rollback, revision-fence, and
+single-Undo guarantees above.
+
+An event-ring overflow or a PerformEdit without a matching BeginEdit is treated as
+an opaque vendor state transition, as produced by vendor preset loading. The
+supervisor discards its incomplete parameter interpretation, does not restore
+project overrides over the processor, and does not force-close the editor. It
+acknowledges the drained stream as requiring authoritative capture. Other malformed
+explicit gesture boundaries and failed restores retain their protected rollback and
+close behavior.
+
+Uncertainty from an acknowledged opaque transition is recoverable. At a drained,
+gesture-free, restore-free boundary the parent may obtain a generation-fenced token,
+read the complete vendor blob, revalidate the token, store the blob, and commit its
+reference through the existing CommandBus maintenance transaction. That maintenance
+`LoadPluginPreset` command explicitly clears the instance's persisted parameter
+overrides in the same atomic draft and rebases the current Undo/Redo segment the
+same way as the state reference. Only after that commit may the matching sandbox
+token clear the recovery requirement; a later callback or restore keeps the save
+incomplete.
+
+This override removal is required by the verified load order: foreign processors
+restore the opaque blob and then apply `EffectInstance.params`. Keeping a partial
+callback-derived override would therefore overwrite the newly restored vendor
+state. Ordinary explicit preset loads do not set the maintenance-only clear flag
+and retain their previous behavior. The project schema is unchanged; older
+serialized Commands deserialize the additive flag as false.

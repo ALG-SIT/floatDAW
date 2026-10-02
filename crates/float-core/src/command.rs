@@ -1057,6 +1057,15 @@ pub struct LoadPluginPreset {
     pub instance: InstanceId,
     /// Provider-defined preset reference.
     pub preset_ref: String,
+    /// Whether this authoritative captured state supersedes persisted parameter
+    /// overrides. This is reserved for the CommandBus maintenance capture path;
+    /// ordinary user preset loads retain their existing override semantics.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_parameter_overrides: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// v2 §3.2: planned destructive chain replacement.
@@ -2301,9 +2310,13 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .set_media_slot(command.slot as usize, command.media);
         }
         Command::LoadPluginPreset(command) => {
-            find_effect_mut(project, command.instance)?.set_state_ref(StateBlobRef {
+            let effect = find_effect_mut(project, command.instance)?;
+            effect.set_state_ref(StateBlobRef {
                 hash: command.preset_ref.clone(),
             });
+            if command.clear_parameter_overrides {
+                effect.clear_params();
+            }
         }
         Command::ReplacePluginChain(command) => {
             let track = project

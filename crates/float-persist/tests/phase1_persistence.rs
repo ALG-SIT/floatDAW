@@ -723,6 +723,7 @@ fn recovery_plugin_candidates_respect_autosave_liveness_and_validate_hashes() {
                 Command::LoadPluginPreset(LoadPluginPreset {
                     instance,
                     preset_ref: hash.clone(),
+                    clear_parameter_overrides: false,
                 }),
             ],
         ),

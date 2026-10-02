@@ -459,6 +459,31 @@ enum GestureEndAction {
     CommitValue,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsafeEditorEventAction {
+    CaptureExternalState,
+    CloseAndRollback,
+}
+
+fn unsafe_editor_event_action(
+    dropped: u64,
+    kind: Option<SandboxEditorEventKind>,
+    has_active_protected_gesture: bool,
+) -> UnsafeEditorEventAction {
+    if dropped > 0
+        || matches!(
+            kind,
+            Some(
+                SandboxEditorEventKind::PerformEdit | SandboxEditorEventKind::SyntheticPerformEdit
+            )
+        ) && !has_active_protected_gesture
+    {
+        UnsafeEditorEventAction::CaptureExternalState
+    } else {
+        UnsafeEditorEventAction::CloseAndRollback
+    }
+}
+
 fn gesture_end_action(
     gesture: Option<(u64, GestureOrigin, bool)>,
     event: &SandboxEditorEvent,
@@ -871,6 +896,7 @@ fn supervise(
     let mut close_boundary_sequence = None;
     let mut close_boundary_uncertain = false;
     let mut editor_current = true;
+    let mut pending_external_state_sequence = None;
 
     loop {
         let mut close_requested = stop.load(Ordering::Acquire);
@@ -962,24 +988,26 @@ fn supervise(
         }
 
         let batch = editor.drain_events(128);
-        if batch.dropped > 0 {
-            // Lost event order makes both active and held previews uncertain.
-            editor.mark_capture_uncertain();
-            for (id, gesture) in gestures.drain() {
-                if !rollback(facade, instance, editor, id, &gesture) {
-                    editor.mark_capture_uncertain();
-                }
-            }
-            if !rollback_pending_synthetic(facade, instance, editor, &mut pending_synthetic) {
-                editor.mark_capture_uncertain();
-            }
-            if !close_sent {
-                close_sent = true;
-                close_error = editor.close().is_err();
-                if close_error {
-                    break;
-                }
-            }
+        let unsafe_action = unsafe_editor_event_action(
+            batch
+                .dropped
+                .max(u64::from(pending_external_state_sequence.is_some())),
+            None,
+            !gestures.is_empty(),
+        );
+        if unsafe_action == UnsafeEditorEventAction::CaptureExternalState {
+            // A vendor preset can publish more callbacks than the gesture ring,
+            // or continue a burst while the host catches up. Rolling back the
+            // retained tail would apply stale project overrides over the vendor
+            // state. Discard parameter interpretation and recover with one full
+            // state capture while keeping the editor open.
+            gestures.clear();
+            pending_synthetic.clear();
+            pending_ack_sequence = None;
+            pending_external_state_sequence = (!editor
+                .acknowledge_external_state_change(batch.publication_sequence))
+            .then_some(batch.publication_sequence);
+            std::thread::sleep(Duration::from_millis(30));
             continue;
         }
 
@@ -989,6 +1017,7 @@ fn supervise(
         }
         let batch_uncertain = batch.capture_uncertain;
         let mut close_requested_by_event = false;
+        let mut external_state_change = false;
 
         for event in batch.events {
             match event.kind {
@@ -1102,8 +1131,17 @@ fn supervise(
                             close_requested_by_event = true;
                         }
                     } else {
-                        editor.mark_capture_uncertain();
-                        close_requested_by_event = true;
+                        match unsafe_editor_event_action(0, Some(event.kind), !gestures.is_empty())
+                        {
+                            UnsafeEditorEventAction::CaptureExternalState => {
+                                external_state_change = true;
+                                break;
+                            }
+                            UnsafeEditorEventAction::CloseAndRollback => {
+                                editor.mark_capture_uncertain();
+                                close_requested_by_event = true;
+                            }
+                        }
                     }
                 }
                 SandboxEditorEventKind::EndEdit | SandboxEditorEventKind::SyntheticEndEdit => {
@@ -1195,6 +1233,17 @@ fn supervise(
             // Finalization below flushes completed values, rolls back active
             // gestures, then acknowledges this boundary in that order.
             break;
+        }
+
+        if external_state_change {
+            gestures.clear();
+            pending_synthetic.clear();
+            pending_ack_sequence = None;
+            pending_external_state_sequence = (!editor
+                .acknowledge_external_state_change(batch.publication_sequence))
+            .then_some(batch.publication_sequence);
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
         }
 
         if batch_uncertain {
@@ -1512,6 +1561,23 @@ mod tests {
         assert!(!can_acknowledge_event_batch(true, false, false, 0, 0));
         assert!(!can_acknowledge_event_batch(false, true, false, 0, 0));
         assert!(can_acknowledge_event_batch(false, false, false, 0, 0));
+    }
+
+    #[test]
+    fn overflow_and_orphan_perform_capture_vendor_state_without_force_close() {
+        assert_eq!(
+            unsafe_editor_event_action(1, None, false),
+            UnsafeEditorEventAction::CaptureExternalState
+        );
+        assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::PerformEdit), false,),
+            UnsafeEditorEventAction::CaptureExternalState
+        );
+        assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::PerformEdit), true),
+            UnsafeEditorEventAction::CloseAndRollback,
+            "a malformed active user gesture keeps the protected rollback path"
+        );
     }
 
     #[test]

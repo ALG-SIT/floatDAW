@@ -1172,6 +1172,10 @@ impl EffectInstance {
         self.params.insert(id, value);
     }
 
+    pub(crate) fn clear_params(&mut self) {
+        self.params.clear();
+    }
+
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }

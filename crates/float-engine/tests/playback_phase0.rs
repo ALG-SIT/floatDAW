@@ -3697,6 +3697,7 @@ fn preset_load_graph_swaps_and_undo_restores_state_ref_audio() {
                 vec![Command::LoadPluginPreset(LoadPluginPreset {
                     instance,
                     preset_ref: state_ref.hash.clone(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             ApplyContext::execute(
