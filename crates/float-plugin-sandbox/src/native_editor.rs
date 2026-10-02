@@ -293,9 +293,28 @@ impl NativeEditor {
         unsafe { platform::float_native_fast_exit(code) }
     }
 
-    /// Terminates the child; platforms without the macOS vendor-destructor
-    /// hazards use the ordinary exit path.
-    #[cfg(not(target_os = "macos"))]
+    /// Terminates the child without `DLL_PROCESS_DETACH` or CRT teardown.
+    ///
+    /// `ExitProcess` (and therefore `std::process::exit`) still runs every
+    /// loaded DLL's detach handler; Native Instruments' Massive X asserts in
+    /// its bundled ZeroMQ there once Winsock is gone. `TerminateProcess` on
+    /// the current process is the Windows equivalent of macOS `_exit`.
+    #[cfg(windows)]
+    pub fn fast_exit(code: i32) -> ! {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that is always
+        // valid for the calling process, and TerminateProcess on it does not
+        // return when it succeeds. Exit codes are reinterpreted as u32 the
+        // same way the C runtime does.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        std::process::exit(code)
+    }
+
+    /// Terminates the child; platforms without vendor-destructor hazards use
+    /// the ordinary exit path.
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub fn fast_exit(code: i32) -> ! {
         std::process::exit(code)
     }

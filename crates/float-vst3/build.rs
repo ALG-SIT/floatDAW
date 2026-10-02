@@ -14,12 +14,12 @@ fn main() {
     // Build scripts run on the host, so `cfg!(target_os = ...)` would report the
     // host OS rather than the target cargo is building for.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    // The C++ bridge only has macOS (CFBundle) and POSIX (dlopen) loader paths.
-    // Windows would need a LoadLibrary path plus the `Contents/x86_64-win`
-    // bundle layout; until that exists, degrade to the stub instead of emitting
-    // `-ldl`, which MSVC cannot link. See docs/windows_build.md.
-    if target_os == "windows" {
+    // The bridge has macOS (CFBundle), Windows MSVC (LoadLibraryExW) and POSIX
+    // (dlopen) loader paths. Windows GNU toolchains are not supported by the
+    // SDK's hosting sources, so they keep degrading to the stub.
+    if target_os == "windows" && target_env != "msvc" {
         return;
     }
 
@@ -53,6 +53,17 @@ fn main() {
     if target_os == "macos" {
         build.define("FLOAT_VST3_MACOS", None);
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    } else if target_os == "windows" {
+        build
+            .define("FLOAT_VST3_WINDOWS", None)
+            .define("UNICODE", None)
+            .define("_UNICODE", None)
+            // The SDK's stringconvert.cpp still uses <codecvt>.
+            .define("_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING", None)
+            .define("_CRT_SECURE_NO_WARNINGS", None)
+            .flag_if_supported("/utf-8");
+        // FUID::generate (funknown.cpp) calls CoCreateGuid.
+        println!("cargo:rustc-link-lib=ole32");
     } else {
         build.define("FLOAT_VST3_POSIX", None);
         println!("cargo:rustc-link-lib=dl");

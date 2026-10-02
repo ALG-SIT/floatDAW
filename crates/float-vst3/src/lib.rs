@@ -953,6 +953,27 @@ pub enum Vst3Error {
     },
 }
 
+/// Ends the current process after a plug-in has been used, skipping vendor teardown.
+///
+/// Call this only from a child process that has already written its result
+/// and torn down every processor. On Windows `ExitProcess` (and so
+/// `std::process::exit`) still runs each loaded DLL's `DLL_PROCESS_DETACH`,
+/// where vendor code can crash after the host is done with it — Massive X
+/// asserts in its bundled ZeroMQ — turning a complete scan into an apparent
+/// crash. Elsewhere this is the ordinary exit path.
+pub fn terminate_without_teardown(code: i32) -> ! {
+    #[cfg(all(windows, float_vst3_sdk_bridge))]
+    {
+        unsafe extern "C" {
+            fn float_vst3_terminate_process(code: i32);
+        }
+        // SAFETY: the bridge function only calls TerminateProcess on the
+        // current-process pseudo-handle and takes no pointers.
+        unsafe { float_vst3_terminate_process(code) };
+    }
+    std::process::exit(code)
+}
+
 #[cfg(float_vst3_sdk_bridge)]
 mod ffi {
     use std::ffi::{CStr, CString};

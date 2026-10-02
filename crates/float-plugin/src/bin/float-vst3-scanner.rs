@@ -69,6 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => failures.push(error),
         }
     }
-    std::io::stdout().write_all(&serde_json::to_vec(&Response { plugins, failures })?)?;
-    Ok(())
+    let mut stdout = std::io::stdout();
+    stdout.write_all(&serde_json::to_vec(&Response { plugins, failures })?)?;
+    stdout.flush()?;
+    // Every module was released and ExitDll'd by scan_bundle. Skip the
+    // process-exit DLL detach handlers, where some vendors crash after a
+    // complete scan and would otherwise be blacklisted as crashing.
+    float_vst3::terminate_without_teardown(0)
 }

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +29,14 @@
 
 #if defined(FLOAT_VST3_MACOS)
 #include <CoreFoundation/CoreFoundation.h>
+#elif defined(FLOAT_VST3_WINDOWS)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -377,6 +386,68 @@ struct LoadedModule {
         CFRelease(cf_name);
         return fn;
     }
+#elif defined(FLOAT_VST3_WINDOWS)
+    HMODULE handle {nullptr};
+    using ModuleEntry = bool(PLUGIN_API*)();
+    using ModuleExit = bool(PLUGIN_API*)();
+    ModuleExit module_exit {nullptr};
+
+    template <typename T>
+    T function(const char* name) {
+        return reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(handle, name)));
+    }
+
+    static std::wstring widen(const std::string& utf8) {
+        if (utf8.empty()) return {};
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                                               static_cast<int>(utf8.size()), nullptr, 0);
+        if (length <= 0) return {};
+        std::wstring wide(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                            static_cast<int>(utf8.size()), wide.data(), length);
+        return wide;
+    }
+
+    // A VST3 on Windows is either a bundle directory whose binary lives at
+    // `<name>.vst3/Contents/x86_64-win/<name>.vst3`, or the pre-3.6.10 layout
+    // where the `.vst3` file itself is the DLL. The SDK's own Win32Module
+    // accepts both, and installed vendors (iZotope, Yamaha) still ship both.
+    static std::wstring module_binary_path(const std::wstring& path) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return path;
+        }
+        std::wstring trimmed = path;
+        while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+            trimmed.pop_back();
+        }
+        const auto separator = trimmed.find_last_of(L"\\/");
+        const std::wstring filename =
+            separator == std::wstring::npos ? trimmed : trimmed.substr(separator + 1);
+        return trimmed + L"\\Contents\\x86_64-win\\" + filename;
+    }
+
+    static std::string last_error_message(const char* operation) {
+        const DWORD code = GetLastError();
+        char* buffer = nullptr;
+        const DWORD written = FormatMessageA(
+            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+            reinterpret_cast<LPSTR>(&buffer), 0, nullptr);
+        std::string message = std::string(operation) + " failed (error " + std::to_string(code) + ")";
+        if (written > 0 && buffer) {
+            std::string detail(buffer, written);
+            while (!detail.empty() && (detail.back() == '\r' || detail.back() == '\n' ||
+                                       detail.back() == ' ' || detail.back() == '.')) {
+                detail.pop_back();
+            }
+            if (!detail.empty()) message += ": " + detail;
+        }
+        if (buffer) LocalFree(buffer);
+        return message;
+    }
 #else
     void* handle {nullptr};
     using ModuleEntry = bool(PLUGIN_API*)(void*);
@@ -418,6 +489,39 @@ struct LoadedModule {
             return false;
         }
         factory = factory_proc();
+#elif defined(FLOAT_VST3_WINDOWS)
+        const std::wstring wide_path = widen(path ? std::string(path) : std::string());
+        if (wide_path.empty()) {
+            error = "VST3 path is not valid UTF-8";
+            return false;
+        }
+        const std::wstring binary = module_binary_path(wide_path);
+        // LOAD_WITH_ALTERED_SEARCH_PATH resolves the plug-in's own dependent
+        // DLLs from its directory instead of the host's, which vendors rely on.
+        // Suppress the "missing DLL" system dialog so a broken install fails
+        // the child cleanly instead of blocking it on a modal box.
+        const UINT previous_mode =
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+        handle = LoadLibraryExW(binary.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!handle) {
+            error = last_error_message("LoadLibraryExW");
+            SetErrorMode(previous_mode);
+            return false;
+        }
+        SetErrorMode(previous_mode);
+        auto factory_proc = function<FactoryProc>("GetPluginFactory");
+        if (!factory_proc) {
+            error = "GetPluginFactory export missing";
+            return false;
+        }
+        // InitDll and ExitDll are optional on Windows (VST3 module spec).
+        auto entry = function<ModuleEntry>("InitDll");
+        module_exit = function<ModuleExit>("ExitDll");
+        if (entry && !entry()) {
+            error = "InitDll failed";
+            return false;
+        }
+        factory = factory_proc();
 #else
         handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
@@ -450,6 +554,13 @@ struct LoadedModule {
         // CFBundleUnloadExecutable or dlclose is intentionally omitted here to prevent
         // POSIX static state corruption when same plug-in is loaded/unloaded multiple times
         // within a single child process.
+#if defined(FLOAT_VST3_WINDOWS)
+        // The module stays mapped (no FreeLibrary, same reason as above), but
+        // ExitDll must still pair every successful InitDll: vendors such as
+        // Native Instruments stop their worker threads there, and skipping it
+        // crashes the process at exit with those threads still running.
+        if (handle && module_exit) module_exit();
+#endif
     }
 };
 
@@ -2018,5 +2129,13 @@ int32_t float_vst3_view_set_frame(IPlugView* view, void* frame) {
     if (!view) return 0;
     return view->setFrame(static_cast<FloatVst3EditorFrame*>(frame)) == kResultOk ? 1 : 0;
 }
+
+#if defined(FLOAT_VST3_WINDOWS)
+// Ends the process without DLL_PROCESS_DETACH or CRT teardown; see
+// `float_vst3::terminate_without_teardown`.
+void float_vst3_terminate_process(int32_t code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+}
+#endif
 
 } // extern "C"
