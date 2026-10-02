@@ -147,11 +147,15 @@ pub async fn get_recent_projects(app: tauri::AppHandle) -> Result<Vec<serde_json
 pub async fn remove_recent_project(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let config_dir = crate::config_dir_for_app(&app)?;
     let settings_path = config_dir.join("settings.json");
-    let mut settings = crate::settings::load_settings(&settings_path)?;
-    settings
-        .recent_projects
-        .retain(|entry| entry.path.to_string_lossy() != path);
-    crate::settings::save_settings(&settings_path, &settings)
+    run_service_call("remove_recent_project", move || {
+        crate::settings::update_settings(&settings_path, |settings| {
+            settings
+                .recent_projects
+                .retain(|entry| entry.path.to_string_lossy() != path);
+            Ok(())
+        })
+    })
+    .await
 }
 
 /// Lists immutable factory starting points and the user's saved templates.
@@ -230,9 +234,14 @@ pub async fn create_project_from_template(
 pub async fn save_project_template(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
+    editors: State<'_, crate::native_plugin_editors::NativeEditors>,
     name: String,
     description: String,
 ) -> Result<float_tools::ProjectTemplateEntry, String> {
+    let editors = editors.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
+        .await
+        .map_err(|_| "template editor gesture flush worker failed".to_owned())??;
     let runtime = Arc::clone(state.inner());
     run_service_call("save_project_template", move || {
         save_template_snapshot(
@@ -254,7 +263,10 @@ pub(crate) fn save_template_snapshot(
     // Engine save captures external plugin state through its CommandBus before
     // persistence. Loading this committed generation avoids a later edit racing
     // between snapshot acquisition and state-blob capture.
-    runtime.facade.save_project().map_err(error_string)?;
+    runtime
+        .facade
+        .save_complete_project()
+        .map_err(error_string)?;
     let loaded = float_persist::load_project(runtime.facade.project_dir())
         .into_loaded()
         .ok_or_else(|| "the saved project could not be read".to_owned())?;
@@ -399,25 +411,30 @@ pub async fn import_media(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Option<CommitView>, String> {
-    let selected = app
-        .dialog()
-        .file()
-        .add_filter(
-            "Audio",
-            &[
-                "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
-            ],
-        )
-        .blocking_pick_file();
-    let Some(selected) = selected else {
-        return Ok(None);
-    };
-    let path = selected.into_path().map_err(error_string)?;
-    state
-        .facade
-        .import_media_path(&path)
-        .map(Some)
-        .map_err(error_string)
+    // The native picker blocks until the user answers, so it runs on the blocking pool together
+    // with the import (never on the Tauri main thread; undo/redo already confirm the same way).
+    let facade = state.facade.clone();
+    run_service_call("import_media", move || {
+        let selected = app
+            .dialog()
+            .file()
+            .add_filter(
+                "Audio",
+                &[
+                    "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+                ],
+            )
+            .blocking_pick_file();
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(error_string)?;
+        facade
+            .import_media_path(&path)
+            .map(Some)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -449,10 +466,14 @@ pub async fn import_media_to_track(
     job_id: String,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
-    state
-        .facade
-        .import_media_to_track(state.sink_with(app), &path, track_id, start_sample, job_id)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    let sink = state.sink_with(app);
+    run_service_call("import_media_to_track", move || {
+        facade
+            .import_media_to_track(sink, &path, track_id, start_sample, job_id)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -464,10 +485,14 @@ pub async fn import_media_new_track(
     job_id: String,
 ) -> Result<String, String> {
     let path = std::path::PathBuf::from(path);
-    state
-        .facade
-        .import_media_new_track(state.sink_with(app), &path, start_sample, job_id)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    let sink = state.sink_with(app);
+    run_service_call("import_media_new_track", move || {
+        facade
+            .import_media_new_track(sink, &path, start_sample, job_id)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -487,14 +512,24 @@ pub async fn create_midi_clip(
     start_sample: i64,
     bars: u32,
 ) -> Result<CommitView, String> {
-    state
-        .facade
-        .create_midi_clip(track_id, clip_id, start_sample, bars)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("create_midi_clip", move || {
+        facade
+            .create_midi_clip(track_id, clip_id, start_sample, bars)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn save_project(state: State<'_, Arc<DesktopRuntime>>) -> Result<u64, String> {
+pub async fn save_project(
+    state: State<'_, Arc<DesktopRuntime>>,
+    editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+) -> Result<u64, String> {
+    let editors = editors.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
+        .await
+        .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
     run_service_call("save_project", move || {
         facade.save_project().map_err(error_string)
@@ -509,10 +544,13 @@ pub async fn resolve_missing_media(
     media_id: MediaId,
     action: MediaResolutionAction,
 ) -> Result<CommitView, String> {
-    state
-        .facade
-        .resolve_missing_media(media_id, action)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("resolve_missing_media", move || {
+        facade
+            .resolve_missing_media(media_id, action)
+            .map_err(error_string)
+    })
+    .await
 }
 
 /// v3 §10.2 Phase 1: native file dialog → hash-verified relink of one original.
@@ -522,25 +560,28 @@ pub async fn relink_missing_media(
     state: State<'_, Arc<DesktopRuntime>>,
     media_id: MediaId,
 ) -> Result<Option<CommitView>, String> {
-    let selected = app
-        .dialog()
-        .file()
-        .add_filter(
-            "Audio",
-            &[
-                "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
-            ],
-        )
-        .blocking_pick_file();
-    let Some(selected) = selected else {
-        return Ok(None);
-    };
-    let path = selected.into_path().map_err(error_string)?;
-    state
-        .facade
-        .resolve_missing_media(media_id, MediaResolutionAction::Relink { path })
-        .map(Some)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("relink_missing_media", move || {
+        let selected = app
+            .dialog()
+            .file()
+            .add_filter(
+                "Audio",
+                &[
+                    "wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "mp4", "aac", "alac",
+                ],
+            )
+            .blocking_pick_file();
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let path = selected.into_path().map_err(error_string)?;
+        facade
+            .resolve_missing_media(media_id, MediaResolutionAction::Relink { path })
+            .map(Some)
+            .map_err(error_string)
+    })
+    .await
 }
 
 /// Returns waveform peak data as a binary `ArrayBuffer` (`bins × 8` bytes: min_f32_LE + max_f32_LE).
@@ -553,10 +594,13 @@ pub async fn query_peaks(
     end_frame: u64,
     bins: u32,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = state
-        .facade
-        .query_peaks(media_id, channel, start_frame, end_frame, bins)
-        .map_err(error_string)?;
+    let facade = state.facade.clone();
+    let bytes = run_service_call("query_peaks", move || {
+        facade
+            .query_peaks(media_id, channel, start_frame, end_frame, bins)
+            .map_err(error_string)
+    })
+    .await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -569,41 +613,57 @@ pub async fn query_peaks_with_coverage(
     end_frame: u64,
     bins: u32,
 ) -> Result<crate::facade::PeakQueryView, String> {
-    state
-        .facade
-        .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_peaks_with_coverage", move || {
+        facade
+            .query_peaks_with_coverage(media_id, channel, start_frame, end_frame, bins)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn query_track_meters(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::TrackMeterView>, String> {
-    state.facade.query_track_meters().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_track_meters", move || {
+        facade.query_track_meters().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn query_master_meter(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterMeterView, String> {
-    state.facade.query_master_meter().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_master_meter", move || {
+        facade.query_master_meter().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn query_gain_reduction_meters(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<crate::facade::GainReductionView>, String> {
-    state
-        .facade
-        .query_gain_reduction_meters()
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_gain_reduction_meters", move || {
+        facade.query_gain_reduction_meters().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn query_master_spectrum(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<crate::facade::MasterSpectrumView, String> {
-    state.facade.query_master_spectrum().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("query_master_spectrum", move || {
+        facade.query_master_spectrum().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -612,7 +672,11 @@ pub async fn transport_control(
     action: TransportAction,
 ) -> Result<TransportStateView, String> {
     let started = std::time::Instant::now();
-    let result = state.facade.transport_control(action).map_err(error_string);
+    let facade = state.facade.clone();
+    let result = run_service_call("transport_control", move || {
+        facade.transport_control(action).map_err(error_string)
+    })
+    .await;
     if std::env::var_os("FLOAT_TRANSPORT_LATENCY_LOG").is_some() {
         eprintln!(
             "transport_latency command_to_engine_us={}",
@@ -624,7 +688,11 @@ pub async fn transport_control(
 
 #[tauri::command]
 pub async fn list_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<Vec<DraftView>, String> {
-    state.facade.list_drafts().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("list_drafts", move || {
+        facade.list_drafts().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -641,10 +709,13 @@ pub async fn edit_draft_plan(
     enabled_command_indices: Vec<usize>,
     strength: f32,
 ) -> Result<ProposalResult, String> {
-    state
-        .facade
-        .edit_draft_plan(draft_id, enabled_command_indices, strength)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("edit_draft_plan", move || {
+        facade
+            .edit_draft_plan(draft_id, enabled_command_indices, strength)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -652,10 +723,13 @@ pub async fn propose_ai_batch(
     state: State<'_, Arc<DesktopRuntime>>,
     batch: Batch,
 ) -> Result<ProposalResult, String> {
-    state
-        .facade
-        .propose_ai_batch(batch)
-        .map_err(|error| proposal_error_string(&error))
+    let facade = state.facade.clone();
+    run_service_call("propose_ai_batch", move || {
+        facade
+            .propose_ai_batch(batch)
+            .map_err(|error| proposal_error_string(&error))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -663,7 +737,11 @@ pub async fn retry_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<ProposalResult, String> {
-    state.facade.retry_draft(draft_id).map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("retry_draft", move || {
+        facade.retry_draft(draft_id).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -671,14 +749,22 @@ pub async fn cancel_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
-    state.facade.cancel_draft(draft_id).map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("cancel_draft", move || {
+        facade.cancel_draft(draft_id).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn semantic_summary(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopSemanticSummary, String> {
-    state.facade.semantic_summary().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("semantic_summary", move || {
+        facade.semantic_summary().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -686,7 +772,11 @@ pub async fn render_preview(
     state: State<'_, Arc<DesktopRuntime>>,
     range: SampleRange,
 ) -> Result<PreviewResult, String> {
-    state.facade.render_preview(range).map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("render_preview", move || {
+        facade.render_preview(range).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -695,10 +785,13 @@ pub async fn compare_preview(
     draft_id: Uuid,
     range: Option<SampleRange>,
 ) -> Result<ComparePreviewResult, String> {
-    state
-        .facade
-        .compare_preview(draft_id, range)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("compare_preview", move || {
+        facade
+            .compare_preview(draft_id, range)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -713,16 +806,23 @@ pub async fn get_preview_audio(
         "proposed" => float_tools::PreviewAudioTarget::Proposed,
         other => return Err(format!("Invalid preview audio target: {other}")),
     };
-    let bytes = state
-        .facade
-        .get_preview_audio(draft_id, target, range)
-        .map_err(error_string)?;
+    let facade = state.facade.clone();
+    let bytes = run_service_call("get_preview_audio", move || {
+        facade
+            .get_preview_audio(draft_id, target, range)
+            .map_err(error_string)
+    })
+    .await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
 pub async fn clean_drafts(state: State<'_, Arc<DesktopRuntime>>) -> Result<usize, String> {
-    state.facade.clean_drafts().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("clean_drafts", move || {
+        facade.clean_drafts().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -733,10 +833,13 @@ pub async fn refine_draft(
     batch_delta: Batch,
     rationale_ref: Option<String>,
 ) -> Result<ProposalResult, String> {
-    state
-        .facade
-        .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("refine_draft", move || {
+        facade
+            .refine_draft(parent_draft_id, routing, batch_delta, rationale_ref)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,9 +917,16 @@ pub(crate) async fn refine_ai_draft_core(
     model: String,
     timeout: Duration,
 ) -> Result<RefineAiResult, String> {
-    let parent_batch = facade
-        .draft_source_batch(parent_draft_id)
-        .map_err(error_string)?;
+    let facade = facade.clone();
+    let parent_batch = {
+        let facade = facade.clone();
+        run_service_call("refine_ai_draft parent", move || {
+            facade
+                .draft_source_batch(parent_draft_id)
+                .map_err(error_string)
+        })
+        .await?
+    };
     let (schema, instruction, model_route) = if routing == float_core::RefineRouting::Adjust {
         (
             serde_json::to_value(schemars::schema_for!(AiRefineStrengthPlan))
@@ -881,30 +991,46 @@ pub(crate) async fn refine_ai_draft_core(
             .ok_or_else(|| "AI refine response did not contain typed tool arguments".to_owned());
         let proposal = match candidate {
             Ok(value) if routing == float_core::RefineRouting::Adjust => {
-                serde_json::from_value::<AiRefineStrengthPlan>(value)
+                match serde_json::from_value::<AiRefineStrengthPlan>(value)
                     .map_err(|error| format!("Invalid refine strength plan: {error}"))
-                    .and_then(|plan| {
+                {
+                    Ok(plan) => {
+                        let facade = facade.clone();
+                        let rationale = feedback.clone();
+                        run_service_call("refine_ai_draft strength", move || {
+                            facade
+                                .refine_draft_strength(
+                                    parent_draft_id,
+                                    plan.strength,
+                                    Some(rationale),
+                                )
+                                .map_err(error_string)
+                        })
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(value) => match serde_json::from_value::<Batch>(value)
+                .map_err(|error| format!("Invalid refined batch: {error}"))
+            {
+                Ok(batch) => {
+                    let facade = facade.clone();
+                    let rationale = feedback.clone();
+                    run_service_call("refine_ai_draft batch", move || {
                         facade
-                            .refine_draft_strength(
+                            .refine_draft_with_model(
                                 parent_draft_id,
-                                plan.strength,
-                                Some(feedback.to_owned()),
+                                routing,
+                                batch,
+                                Some(rationale),
                             )
                             .map_err(error_string)
                     })
-            }
-            Ok(value) => serde_json::from_value::<Batch>(value)
-                .map_err(|error| format!("Invalid refined batch: {error}"))
-                .and_then(|batch| {
-                    facade
-                        .refine_draft_with_model(
-                            parent_draft_id,
-                            routing,
-                            batch,
-                            Some(feedback.to_owned()),
-                        )
-                        .map_err(error_string)
-                }),
+                    .await
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         match proposal {
@@ -937,7 +1063,11 @@ pub(crate) async fn refine_ai_draft_core(
 pub async fn get_parameter_metadata(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<Vec<ParameterMetadata>, String> {
-    state.facade.parameter_metadata().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("get_parameter_metadata", move || {
+        facade.parameter_metadata().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -946,24 +1076,28 @@ pub async fn adopt_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<Option<CommitView>, String> {
-    let destructive = state
-        .facade
-        .draft_requires_confirmation(draft_id)
-        .map_err(error_string)?;
-    let confirmed = !destructive
-        || native_confirmation(
-            &app,
-            "Adopt destructive AI proposal?",
-            "This proposal deletes tracks or clips. Review the proposal card before continuing.",
-        );
-    if !confirmed {
-        return Ok(None);
-    }
-    state
-        .facade
-        .adopt_draft(draft_id, destructive)
-        .map(Some)
-        .map_err(error_string)
+    // The confirmation dialog runs on the blocking pool (as undo/redo already do), never on the
+    // Tauri main thread, so waiting for the user cannot stall the event loop or the executor.
+    let facade = state.facade.clone();
+    run_service_call("adopt_draft", move || {
+        let destructive = facade
+            .draft_requires_confirmation(draft_id)
+            .map_err(error_string)?;
+        let confirmed = !destructive
+            || native_confirmation(
+                &app,
+                "Adopt destructive AI proposal?",
+                "This proposal deletes tracks or clips. Review the proposal card before continuing.",
+            );
+        if !confirmed {
+            return Ok(None);
+        }
+        facade
+            .adopt_draft(draft_id, destructive)
+            .map(Some)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -971,28 +1105,45 @@ pub async fn reject_draft(
     state: State<'_, Arc<DesktopRuntime>>,
     draft_id: Uuid,
 ) -> Result<RejectDraftResult, String> {
-    state.facade.reject_draft(draft_id).map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("reject_draft", move || {
+        facade.reject_draft(draft_id).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn undo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
+    editors: State<'_, crate::native_plugin_editors::NativeEditors>,
 ) -> Result<Option<HistoryMoveView>, String> {
+    let editors = editors.inner().clone();
+    let editors_for_retry = editors.clone();
+    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
+        .await
+        .map_err(|_| "undo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
-    run_service_call("undo", move || match facade.undo(false) {
-        Ok(result) => Ok(Some(result)),
-        Err(error) if requires_confirmation(&error) => {
-            if !native_confirmation(
-                &app,
-                "Undo destructive history entry?",
-                "This undo affects a destructive edit.",
-            ) {
-                return Ok(None);
+    run_service_call("undo", move || {
+        let expected_revision = facade.revision().map_err(error_string)?;
+        match facade.undo_at_revision(expected_revision, false) {
+            Ok(result) => Ok(Some(result)),
+            Err(error) if requires_confirmation(&error) => {
+                if !native_confirmation(
+                    &app,
+                    "Undo destructive history entry?",
+                    "This undo affects a destructive edit.",
+                ) {
+                    return Ok(None);
+                }
+                editors_for_retry.flush_pending_gestures()?;
+                facade
+                    .undo_at_revision(expected_revision, true)
+                    .map(Some)
+                    .map_err(error_string)
             }
-            facade.undo(true).map(Some).map_err(error_string)
+            Err(error) => Err(error_string(error)),
         }
-        Err(error) => Err(error_string(error)),
     })
     .await
 }
@@ -1001,21 +1152,34 @@ pub async fn undo(
 pub async fn redo(
     app: tauri::AppHandle,
     state: State<'_, Arc<DesktopRuntime>>,
+    editors: State<'_, crate::native_plugin_editors::NativeEditors>,
 ) -> Result<Option<HistoryMoveView>, String> {
+    let editors = editors.inner().clone();
+    let editors_for_retry = editors.clone();
+    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
+        .await
+        .map_err(|_| "redo editor gesture flush worker failed".to_owned())??;
     let facade = state.facade.clone();
-    run_service_call("redo", move || match facade.redo(false) {
-        Ok(result) => Ok(Some(result)),
-        Err(error) if requires_confirmation(&error) => {
-            if !native_confirmation(
-                &app,
-                "Redo destructive history entry?",
-                "This redo affects a destructive edit.",
-            ) {
-                return Ok(None);
+    run_service_call("redo", move || {
+        let expected_revision = facade.revision().map_err(error_string)?;
+        match facade.redo_at_revision(expected_revision, false) {
+            Ok(result) => Ok(Some(result)),
+            Err(error) if requires_confirmation(&error) => {
+                if !native_confirmation(
+                    &app,
+                    "Redo destructive history entry?",
+                    "This redo affects a destructive edit.",
+                ) {
+                    return Ok(None);
+                }
+                editors_for_retry.flush_pending_gestures()?;
+                facade
+                    .redo_at_revision(expected_revision, true)
+                    .map(Some)
+                    .map_err(error_string)
             }
-            facade.redo(true).map(Some).map_err(error_string)
+            Err(error) => Err(error_string(error)),
         }
-        Err(error) => Err(error_string(error)),
     })
     .await
 }
@@ -1028,17 +1192,20 @@ pub async fn confirm_destructive(
     action_id: Option<String>,
     base_revision: Option<u64>,
 ) -> Result<Option<CommitView>, String> {
-    state
-        .facade
-        .apply_confirmed_destructive_with_metadata(
-            batch,
-            true,
-            source.unwrap_or(ActionSource::Ui),
-            action_id.map(ActionId::new),
-            base_revision,
-        )
-        .map(Some)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("confirm_destructive", move || {
+        facade
+            .apply_confirmed_destructive_with_metadata(
+                batch,
+                true,
+                source.unwrap_or(ActionSource::Ui),
+                action_id.map(ActionId::new),
+                base_revision,
+            )
+            .map(Some)
+            .map_err(error_string)
+    })
+    .await
 }
 
 fn native_confirmation(app: &tauri::AppHandle, title: &str, message: &str) -> bool {
@@ -1051,7 +1218,14 @@ fn native_confirmation(app: &tauri::AppHandle, title: &str, message: &str) -> bo
 }
 
 fn requires_confirmation(error: &crate::facade::DesktopError) -> bool {
-    error.to_string().contains("requires explicit confirmation")
+    matches!(
+        error,
+        crate::facade::DesktopError::Service(float_engine::EngineServiceThreadError::Service(
+            float_engine::EngineServiceError::Command(
+                float_core::CommandError::ConfirmationRequired { .. }
+            )
+        ))
+    )
 }
 
 fn error_string(error: impl std::fmt::Display) -> String {
@@ -1105,15 +1279,21 @@ pub async fn export_audio(
     state: State<'_, Arc<DesktopRuntime>>,
     config: float_engine::ExportConfig,
 ) -> Result<(), String> {
-    state
-        .facade
-        .export_audio(state.sink_with(app), config)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    let sink = state.sink_with(app);
+    run_service_call("export_audio", move || {
+        facade.export_audio(sink, config).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn cancel_export(state: State<'_, Arc<DesktopRuntime>>) -> Result<bool, String> {
-    state.facade.cancel_export().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("cancel_export", move || {
+        facade.cancel_export().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1121,10 +1301,11 @@ pub async fn consolidate_clips(
     state: State<'_, Arc<DesktopRuntime>>,
     clip_ids: Vec<ClipId>,
 ) -> Result<CommitView, String> {
-    state
-        .facade
-        .consolidate_clips(clip_ids)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("consolidate_clips", move || {
+        facade.consolidate_clips(clip_ids).map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1142,24 +1323,35 @@ pub async fn arm_recording(
     input_source: Option<String>,
     count_in_bars: u8,
 ) -> Result<float_engine::RecordingStatus, String> {
-    state
-        .facade
-        .arm_recording(track, input_source, count_in_bars)
-        .map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("arm_recording", move || {
+        facade
+            .arm_recording(track, input_source, count_in_bars)
+            .map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn start_recording(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
-    state.facade.start_recording().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("start_recording", move || {
+        facade.start_recording().map_err(error_string)
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn stop_recording(
     state: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<float_engine::RecordingStatus, String> {
-    state.facade.stop_recording().map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("stop_recording", move || {
+        facade.stop_recording().map_err(error_string)
+    })
+    .await
 }
 
 /// Injects MIDI messages into an active automation recording.
@@ -1168,7 +1360,11 @@ pub async fn inject_midi(
     state: State<'_, Arc<DesktopRuntime>>,
     events: Vec<float_engine::InjectedMidiEvent>,
 ) -> Result<usize, String> {
-    state.facade.inject_midi(events).map_err(error_string)
+    let facade = state.facade.clone();
+    run_service_call("inject_midi", move || {
+        facade.inject_midi(events).map_err(error_string)
+    })
+    .await
 }
 
 pub const fn event_name() -> &'static str {
@@ -1180,53 +1376,59 @@ pub async fn get_app_settings(
     app: tauri::AppHandle,
 ) -> Result<crate::settings::AppSettings, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let path = config_dir.join("settings.json");
-    crate::settings::load_settings(&path)
+    run_service_call("get_app_settings", move || {
+        crate::settings::load_settings(&config_dir.join("settings.json"))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn set_app_settings(
     app: tauri::AppHandle,
-    mut settings: crate::settings::AppSettings,
+    settings: crate::settings::AppSettings,
     apply_audio: bool,
 ) -> Result<(), String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let path = config_dir.join("settings.json");
+    // Settings file I/O and audio-device reconfiguration (which waits for the audio host thread)
+    // both run on the blocking pool so the async executor is never parked on them.
+    run_service_call("set_app_settings", move || {
+        let path = config_dir.join("settings.json");
 
-    // Recent projects are owned by the startup lifecycle. Preserve them when an older UI
-    // settings snapshot is saved so opening a project cannot be lost by a stale write.
-    if let Ok(current) = crate::settings::load_settings(&path) {
-        settings.recent_projects = current.recent_projects;
-        settings.plugins = current.plugins;
-    }
+        let persist = || crate::settings::update_panel_settings(&path, &settings);
+        if !apply_audio {
+            return persist();
+        }
 
-    if !apply_audio {
-        return crate::settings::save_settings(&path, &settings);
-    }
+        if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
+            // The audio mutex only guards the host handle; it must stay held while the
+            // reconfigure round trip runs because that is the sole way to reach the host.
+            if let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref() {
+                // Match startup: an unset request retains the project rate. Applying
+                // a device/buffer change must not silently resample a 48 kHz project.
+                let project_rate = runtime
+                    .service()
+                    .snapshot()
+                    .map_err(|error| error.to_string())?
+                    .project()
+                    .meta()
+                    .sample_rate();
+                let sample_rate = settings.audio.sample_rate_for_project(project_rate);
+                let buffer_size = settings.audio.buffer_size.unwrap_or(256);
+                let device_id = settings.audio.output_device.clone();
+                audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
+            }
+            // Read the metronome flag straight from the shared transport atomics instead of
+            // building a full project state snapshot through the Service thread.
+            let metronome_enabled = runtime.service().transport().is_metronome_enabled();
+            runtime
+                .facade
+                .set_metronome(metronome_enabled, settings.audio.metronome_volume)
+                .map_err(|e| e.to_string())?;
+        }
 
-    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>()
-        && let Some(audio_host) = runtime.audio.lock().map_err(|e| e.to_string())?.as_ref()
-    {
-        let sample_rate = settings.audio.sample_rate.unwrap_or(44100);
-        let buffer_size = settings.audio.buffer_size.unwrap_or(256);
-        let device_id = settings.audio.output_device.clone();
-
-        audio_host.reconfigure(device_id, sample_rate, buffer_size)?;
-    }
-
-    if let Some(runtime) = app.try_state::<Arc<DesktopRuntime>>() {
-        let metronome_enabled = runtime
-            .facade
-            .query_state()
-            .map(|s| s.transport.metronome_enabled)
-            .unwrap_or(false);
-        runtime
-            .facade
-            .set_metronome(metronome_enabled, settings.audio.metronome_volume)
-            .map_err(|e| e.to_string())?;
-    }
-
-    crate::settings::save_settings(&path, &settings)
+        persist()
+    })
+    .await
 }
 
 /// Returns the app-level plug-in catalog and scan status without a project runtime.
@@ -1236,9 +1438,13 @@ pub async fn get_plugin_catalog(
     state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
 ) -> Result<crate::plugin_catalog::PluginCatalogSnapshot, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-    state.restore_cache(&config_dir, &settings.plugins.disabled)?;
-    Ok(state.snapshot())
+    let catalog = state.inner().clone();
+    run_service_call("get_plugin_catalog", move || {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+        catalog.restore_cache(&config_dir, &settings.plugins.disabled)?;
+        Ok(catalog.snapshot())
+    })
+    .await
 }
 
 /// Starts an isolated, non-RT plug-in discovery pass using saved app preferences.
@@ -1247,14 +1453,15 @@ pub async fn start_plugin_scan(
     app: tauri::AppHandle,
     state: State<'_, crate::plugin_catalog::PluginCatalogManager>,
 ) -> Result<crate::plugin_catalog::PluginScanStatus, String> {
-    let settings =
-        crate::settings::load_settings(&crate::config_dir_for_app(&app)?.join("settings.json"))?;
-    state.restore_cache(
-        &crate::config_dir_for_app(&app)?,
-        &settings.plugins.disabled,
-    )?;
-    state.start_scan(&settings.plugins)?;
-    Ok(state.snapshot().status)
+    let config_dir = crate::config_dir_for_app(&app)?;
+    let catalog = state.inner().clone();
+    run_service_call("start_plugin_scan", move || {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+        catalog.restore_cache(&config_dir, &settings.plugins.disabled)?;
+        catalog.start_scan(&settings.plugins)?;
+        Ok(catalog.snapshot().status)
+    })
+    .await
 }
 
 /// Returns only the current plug-in scan status.
@@ -1273,11 +1480,17 @@ pub async fn set_plugin_preferences(
     preferences: crate::settings::PluginSettings,
 ) -> Result<(), String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let settings_path = config_dir.join("settings.json");
-    let mut settings = crate::settings::load_settings(&settings_path)?;
-    settings.plugins = preferences;
-    state.apply_disabled(&settings.plugins.disabled)?;
-    crate::settings::save_settings(&settings_path, &settings)
+    let catalog = state.inner().clone();
+    run_service_call("set_plugin_preferences", move || {
+        let settings_path = config_dir.join("settings.json");
+        crate::settings::update_settings(&settings_path, |settings| {
+            settings.plugins = preferences;
+            Ok(())
+        })?;
+        let settings = crate::settings::load_settings(&settings_path)?;
+        catalog.apply_disabled(&settings.plugins.disabled)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1285,26 +1498,34 @@ pub async fn list_loop_library(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
-    Ok(crate::settings::index_loop_library(&settings))
+    run_service_call("list_loop_library", move || {
+        let settings = crate::settings::load_settings(&config_dir.join("settings.json"))?;
+        Ok(crate::settings::index_loop_library(&settings))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn add_loop_folder(
     app: tauri::AppHandle,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
-    let selected = app.dialog().file().blocking_pick_folder();
     let config_dir = crate::config_dir_for_app(&app)?;
-    let path = config_dir.join("settings.json");
-    let mut settings = crate::settings::load_settings(&path)?;
-    if let Some(selected) = selected {
-        let selected = selected.into_path().map_err(error_string)?;
-        if !settings.library.loop_folders.contains(&selected) {
-            settings.library.loop_folders.push(selected);
-            crate::settings::save_settings(&path, &settings)?;
+    run_service_call("add_loop_folder", move || {
+        let selected = app.dialog().file().blocking_pick_folder();
+        let path = config_dir.join("settings.json");
+        if let Some(selected) = selected {
+            let selected = selected.into_path().map_err(error_string)?;
+            crate::settings::update_settings(&path, |settings| {
+                if !settings.library.loop_folders.contains(&selected) {
+                    settings.library.loop_folders.push(selected);
+                }
+                Ok(())
+            })?;
         }
-    }
-    Ok(crate::settings::index_loop_library(&settings))
+        let settings = crate::settings::load_settings(&path)?;
+        Ok(crate::settings::index_loop_library(&settings))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1313,14 +1534,19 @@ pub async fn remove_loop_folder(
     folder: String,
 ) -> Result<Vec<crate::settings::LoopEntry>, String> {
     let config_dir = crate::config_dir_for_app(&app)?;
-    let path = config_dir.join("settings.json");
-    let mut settings = crate::settings::load_settings(&path)?;
-    settings
-        .library
-        .loop_folders
-        .retain(|candidate| candidate.to_string_lossy() != folder);
-    crate::settings::save_settings(&path, &settings)?;
-    Ok(crate::settings::index_loop_library(&settings))
+    run_service_call("remove_loop_folder", move || {
+        let path = config_dir.join("settings.json");
+        crate::settings::update_settings(&path, |settings| {
+            settings
+                .library
+                .loop_folders
+                .retain(|candidate| candidate.to_string_lossy() != folder);
+            Ok(())
+        })?;
+        let settings = crate::settings::load_settings(&path)?;
+        Ok(crate::settings::index_loop_library(&settings))
+    })
+    .await
 }
 
 /// Serializable view of an audio output device.
@@ -1337,16 +1563,19 @@ pub struct OutputDeviceView {
 #[tauri::command]
 pub async fn output_devices() -> Result<Vec<OutputDeviceView>, String> {
     use float_engine::AudioBackendAdapter;
-    let mut backend = float_engine::CpalBackend::new();
-    let devices = backend.enumerate_devices().map_err(|e| e.to_string())?;
-    Ok(devices
-        .into_iter()
-        .map(|d| OutputDeviceView {
-            id: d.id,
-            name: d.name,
-            is_default_output: d.is_default_output,
-        })
-        .collect())
+    run_service_call("output_devices", || {
+        let mut backend = float_engine::CpalBackend::new();
+        let devices = backend.enumerate_devices().map_err(|e| e.to_string())?;
+        Ok(devices
+            .into_iter()
+            .map(|d| OutputDeviceView {
+                id: d.id,
+                name: d.name,
+                is_default_output: d.is_default_output,
+            })
+            .collect())
+    })
+    .await
 }
 
 /// Whether frontend diagnostics (console/error/revision log forwarding) are enabled.
@@ -2013,6 +2242,7 @@ pub(crate) async fn chat_ai_core(
     scope_clip_id: Option<String>,
     on_progress: Option<AiProgressCallback>,
 ) -> Result<ChatAiResult, String> {
+    let facade = facade.clone();
     let redacted = raw_secret.map(crate::secrets::RedactedSecret);
     let ep = endpoint.unwrap_or_default();
     let to = Duration::from_secs(
@@ -2020,7 +2250,6 @@ pub(crate) async fn chat_ai_core(
     );
 
     notify_ai_progress(&on_progress, "context_preparation");
-    let project = facade.query_state().ok();
     let prompt = messages
         .iter()
         .rev()
@@ -2029,10 +2258,18 @@ pub(crate) async fn chat_ai_core(
         .unwrap_or_default();
     let context_plan = ContextPlan::for_request(prompt, &route);
     let plan_kind = context_plan.plan_kind;
-    let parameter_metadata = if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) {
-        facade.parameter_metadata().unwrap_or_default()
-    } else {
-        Vec::new()
+    let (project, parameter_metadata) = {
+        let facade = facade.clone();
+        run_service_call("chat_ai project context", move || {
+            let project = facade.query_state().ok();
+            let parameters = if matches!(plan_kind, AiPlanKind::Mix | AiPlanKind::Effect) {
+                facade.parameter_metadata().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok((project, parameters))
+        })
+        .await?
     };
     let context = project.as_ref().map(|project| {
         let context_route = crate::jev_router::RoutePlan {
@@ -2065,13 +2302,19 @@ pub(crate) async fn chat_ai_core(
         let mut validation_errors = Vec::new();
         let mut proposal = None;
         match compile_ai_plan(plan_kind, &plan_value, context, project) {
-            Ok((batch, _)) => match facade.propose_ai_batch(batch) {
-                Ok(result) => proposal = Some(result),
-                Err(error) => validation_errors.push(plan_issue(
-                    "command_validation",
-                    proposal_error_string(&error),
-                )),
-            },
+            Ok((batch, _)) => {
+                let facade = facade.clone();
+                match run_service_call("chat_ai deterministic proposal", move || {
+                    facade
+                        .propose_ai_batch(batch)
+                        .map_err(|error| proposal_error_string(&error))
+                })
+                .await
+                {
+                    Ok(result) => proposal = Some(result),
+                    Err(error) => validation_errors.push(plan_issue("command_validation", error)),
+                }
+            }
             Err(issues) => validation_errors = issues,
         }
         let (draft_id, base_revision, proposal_status) = if let Some(proposal) = proposal {
@@ -2124,7 +2367,12 @@ pub(crate) async fn chat_ai_core(
         };
         context_text
             .push_str("\n=== Measured audio analysis (current render, maximum 10 seconds) ===\n");
-        match facade.render_preview(range) {
+        let facade = facade.clone();
+        match run_service_call("chat_ai audio analysis", move || {
+            facade.render_preview(range).map_err(error_string)
+        })
+        .await
+        {
             Ok(preview) => {
                 let analysis = serde_json::to_string(&preview.analysis)
                     .unwrap_or_else(|_| "analysis serialization unavailable".to_owned());
@@ -2236,16 +2484,22 @@ pub(crate) async fn chat_ai_core(
         let mut repairable_plan = staged.plan;
         let music_validation = staged.music_validation;
         let proposal = match staged.batch {
-            Some(batch) => match facade.propose_ai_batch(batch) {
-                Ok(proposal) => Some(proposal),
-                Err(error) => {
-                    validation_errors = vec![plan_issue(
-                        "command_validation",
-                        proposal_error_string(&error),
-                    )];
-                    None
+            Some(batch) => {
+                let facade = facade.clone();
+                match run_service_call("chat_ai staged proposal", move || {
+                    facade
+                        .propose_ai_batch(batch)
+                        .map_err(|error| proposal_error_string(&error))
+                })
+                .await
+                {
+                    Ok(proposal) => Some(proposal),
+                    Err(error) => {
+                        validation_errors = vec![plan_issue("command_validation", error)];
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
         let (draft_id, base_revision, proposal_status) = if let Some(proposal) = proposal {
@@ -2288,7 +2542,21 @@ pub(crate) async fn chat_ai_core(
     if let (Some(plan_value_ref), Some(context), Some(project)) =
         (plan_value.as_ref(), context.as_ref(), project.as_ref())
     {
-        match validate_and_propose_plan(facade, plan_kind, plan_value_ref, context, project) {
+        let facade = facade.clone();
+        let plan_value = plan_value_ref.clone();
+        let context = context.clone();
+        let project = project.clone();
+        match run_service_call("chat_ai plan proposal", move || {
+            Ok(validate_and_propose_plan(
+                &facade,
+                plan_kind,
+                &plan_value,
+                &context,
+                &project,
+            ))
+        })
+        .await?
+        {
             Ok((created, music)) => {
                 proposal = Some(created);
                 music_validation = music;
@@ -2360,13 +2628,21 @@ pub(crate) async fn chat_ai_core(
                     plan_value = Some(repaired_plan.clone());
                     response.proposed_batch = Some(repaired_plan.clone());
                     if let (Some(context), Some(project)) = (context.as_ref(), project.as_ref()) {
-                        match validate_and_propose_plan(
-                            facade,
-                            plan_kind,
-                            &repaired_plan,
-                            context,
-                            project,
-                        ) {
+                        let facade = facade.clone();
+                        let plan_value = repaired_plan.clone();
+                        let context = context.clone();
+                        let project = project.clone();
+                        match run_service_call("chat_ai repaired proposal", move || {
+                            Ok(validate_and_propose_plan(
+                                &facade,
+                                plan_kind,
+                                &plan_value,
+                                &context,
+                                &project,
+                            ))
+                        })
+                        .await?
+                        {
                             Ok((created, music)) => {
                                 proposal = Some(created);
                                 music_validation = music;
@@ -2396,46 +2672,74 @@ pub(crate) async fn chat_ai_core(
     }
     if plan_kind == AiPlanKind::Mix
         && let Some(current) = proposal.as_ref()
-        && let Ok(measured) = facade.compare_preview(current.draft_id, None)
     {
-        let proposed_peak = measured
-            .proposed
-            .analysis
-            .loudness
-            .as_ref()
-            .map(|loudness| loudness.true_peak_dbtp);
-        if proposed_peak.is_some_and(|peak| peak >= 0.0)
-            && let Some(draft) = facade.list_drafts().ok().and_then(|drafts| {
-                drafts
-                    .into_iter()
-                    .find(|draft| draft.draft_id == current.draft_id)
-            })
+        let draft_id = current.draft_id;
+        let facade_for_measurement = facade.clone();
+        if let Ok(measured) = run_service_call("chat_ai compare proposal", move || {
+            facade_for_measurement
+                .compare_preview(draft_id, None)
+                .map_err(error_string)
+        })
+        .await
         {
-            let enabled = draft
-                .plan
-                .iter()
-                .filter(|step| step.enabled)
-                .map(|step| step.command_index)
-                .collect::<Vec<_>>();
-            if !enabled.is_empty()
-                && let Ok(revised) = facade.edit_draft_plan(current.draft_id, enabled, 0.5)
-            {
-                if let Ok(remeasured) = facade.compare_preview(revised.draft_id, None) {
-                    let revised_peak = remeasured
-                        .proposed
-                        .analysis
-                        .loudness
-                        .as_ref()
-                        .map(|loudness| loudness.true_peak_dbtp);
-                    response.text.push_str(&format!(
-                        "\n\n[MEASURED REVISION] The first mix render reached {:.2} dBTP. The app created one bounded 50% strength revision and re-measured it{}.",
-                        proposed_peak.unwrap_or_default(),
-                        revised_peak
-                            .map(|peak| format!(" at {peak:.2} dBTP"))
-                            .unwrap_or_else(|| " without an available true-peak result".to_owned())
-                    ));
+            let proposed_peak = measured
+                .proposed
+                .analysis
+                .loudness
+                .as_ref()
+                .map(|loudness| loudness.true_peak_dbtp);
+            if proposed_peak.is_some_and(|peak| peak >= 0.0) {
+                let facade_for_drafts = facade.clone();
+                let draft = run_service_call("chat_ai list drafts", move || {
+                    facade_for_drafts.list_drafts().map_err(error_string)
+                })
+                .await
+                .ok()
+                .and_then(|drafts| drafts.into_iter().find(|draft| draft.draft_id == draft_id));
+                if let Some(draft) = draft {
+                    let enabled = draft
+                        .plan
+                        .iter()
+                        .filter(|step| step.enabled)
+                        .map(|step| step.command_index)
+                        .collect::<Vec<_>>();
+                    if !enabled.is_empty() {
+                        let facade_for_edit = facade.clone();
+                        if let Ok(revised) = run_service_call("chat_ai revise draft", move || {
+                            facade_for_edit
+                                .edit_draft_plan(draft_id, enabled, 0.5)
+                                .map_err(error_string)
+                        })
+                        .await
+                        {
+                            let revised_id = revised.draft_id;
+                            let facade_for_remeasurement = facade.clone();
+                            if let Ok(remeasured) =
+                                run_service_call("chat_ai compare revised proposal", move || {
+                                    facade_for_remeasurement
+                                        .compare_preview(revised_id, None)
+                                        .map_err(error_string)
+                                })
+                                .await
+                            {
+                                let revised_peak = remeasured
+                                    .proposed
+                                    .analysis
+                                    .loudness
+                                    .as_ref()
+                                    .map(|loudness| loudness.true_peak_dbtp);
+                                response.text.push_str(&format!(
+                                    "\n\n[MEASURED REVISION] The first mix render reached {:.2} dBTP. The app created one bounded 50% strength revision and re-measured it{}.",
+                                    proposed_peak.unwrap_or_default(),
+                                    revised_peak
+                                        .map(|peak| format!(" at {peak:.2} dBTP"))
+                                        .unwrap_or_else(|| " without an available true-peak result".to_owned())
+                                ));
+                            }
+                            proposal = Some(revised);
+                        }
+                    }
                 }
-                proposal = Some(revised);
             }
         }
     }
@@ -2538,7 +2842,10 @@ pub async fn chat_ai(
     } else {
         None
     };
-    let project = state.facade.query_state().ok();
+    let project = {
+        let facade = state.facade.clone();
+        run_service_call("chat_ai query_state", move || Ok(facade.query_state().ok())).await?
+    };
     let prompt = messages
         .iter()
         .rev()
@@ -2711,6 +3018,75 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn undo_redo_confirmation_retry_matches_structured_command_error() {
+        let confirmation = crate::facade::DesktopError::Service(
+            float_engine::EngineServiceError::Command(
+                float_core::CommandError::ConfirmationRequired { kind: None },
+            )
+            .into(),
+        );
+        assert!(requires_confirmation(&confirmation));
+        assert!(!requires_confirmation(
+            &crate::facade::DesktopError::PluginStateIncomplete
+        ));
+    }
+
+    #[test]
+    fn template_save_rejects_incomplete_vendor_state_and_keeps_current_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let booted = crate::boot::boot_runtime(
+            &crate::boot::BootOptions {
+                project_dir: directory.path().join("template-source.floatproj"),
+                force_new: true,
+                app_version: "template-test".into(),
+                config_dir: directory.path().to_path_buf(),
+                audio: crate::AudioMode::Null,
+            },
+            &crate::boot::NonInteractivePrompter {
+                on_unclean: crate::boot::UncleanShutdownPolicy::Discard,
+                on_backup: crate::boot::BackupPolicy::Abort,
+            },
+        )
+        .unwrap();
+        let track = TrackId::from_uuid(Uuid::new_v4());
+        booted
+            .facade
+            .apply_batch(float_core::Batch::new(
+                "Missing vendor",
+                vec![
+                    float_core::Command::AddTrack(float_core::AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "Source".into(),
+                    }),
+                    float_core::Command::InsertEffect(float_core::InsertEffect {
+                        track,
+                        instance: float_core::InstanceId::from_uuid(Uuid::new_v4()),
+                        plugin_id: "vst3:dev.floatdaw.missing-gui-audit-plugin".into(),
+                        at: 0,
+                    }),
+                ],
+            ))
+            .unwrap();
+        let before = booted.facade.query_state().unwrap();
+        let templates = float_tools::list_project_templates(directory.path()).unwrap();
+        assert!(
+            save_template_snapshot(&booted.runtime, directory.path(), "Incomplete", "").is_err()
+        );
+        assert_eq!(
+            float_tools::list_project_templates(directory.path())
+                .unwrap()
+                .len(),
+            templates.len()
+        );
+        let after = booted.facade.query_state().unwrap();
+        assert_eq!(after.project_path, before.project_path);
+        assert_eq!(after.tracks[0].track_id, track);
+        assert!(after.has_unsaved_changes);
+        booted.runtime.close_session().unwrap();
+    }
+
+    #[test]
     fn slow_service_call_yields_the_async_executor_and_preserves_errors() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2813,7 +3189,10 @@ mod tests {
             project_path: std::path::PathBuf::from("/test/project"),
             load_notice: None,
             revision: 0,
+            save_status_sequence: 0,
             has_unsaved_changes: false,
+            plugin_state_capture_deferred: false,
+            plugin_state_capture_incomplete: false,
             sample_rate: 44100,
             tempo_bpm: 120.0,
             tempo_changes: vec![],
@@ -2852,12 +3231,13 @@ mod tests {
             sends: vec![],
             markers: vec![],
             history: vec![],
-            prior_history: vec![],
+            prior_history: Arc::new(vec![]),
             prior_history_truncated: false,
             can_undo: false,
             can_redo: false,
             transport: TransportView {
                 playing: false,
+                plugin_state_capture_active: false,
                 position_sample: 0,
                 musical: MusicalPositionView {
                     bar: 1,

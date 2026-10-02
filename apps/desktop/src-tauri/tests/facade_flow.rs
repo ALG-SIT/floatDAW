@@ -786,3 +786,60 @@ fn compare_preview_returns_analysis_only_and_serves_lazy_audio() {
     assert!(!proposed_bytes.is_empty());
     assert_eq!(proposed_bytes.len() % 4, 0, "must be valid f32 byte stream");
 }
+
+#[test]
+fn immutable_prior_history_is_shared_without_changing_its_json_array_contract() {
+    let (_fixture, _temp, _service, facade, _drafts) = setup();
+    let first = facade.query_state().unwrap();
+    let second = facade.query_state().unwrap();
+    assert!(Arc::ptr_eq(&first.prior_history, &second.prior_history));
+    assert!(serde_json::to_value(&first).unwrap()["prior_history"].is_array());
+}
+
+#[test]
+fn incomplete_vendor_capture_saves_arrangement_and_keeps_the_session_dirty() {
+    let (_fixture, temp, _service, facade, _drafts) = setup();
+    let track = TrackId::from_uuid(Uuid::new_v4());
+    facade
+        .apply_batch(Batch::new(
+            "Unavailable plug-in",
+            vec![
+                Command::AddTrack(AddTrack {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: "Audio".into(),
+                }),
+                Command::InsertEffect(float_core::InsertEffect {
+                    track,
+                    instance: float_core::InstanceId::from_uuid(Uuid::new_v4()),
+                    plugin_id: "vst3:dev.floatdaw.missing-gui-audit-plugin".into(),
+                    at: 0,
+                }),
+            ],
+        ))
+        .unwrap();
+    assert!(
+        !facade
+            .query_state()
+            .unwrap()
+            .plugin_state_capture_incomplete
+    );
+    let recovery = facade.autosave(1).unwrap();
+    assert!(recovery.exists());
+    let after_autosave = facade.query_state().unwrap();
+    assert!(after_autosave.plugin_state_capture_incomplete);
+    assert!(after_autosave.has_unsaved_changes);
+    facade.save_project().unwrap();
+    let state = facade.query_state().unwrap();
+    assert!(state.plugin_state_capture_incomplete);
+    assert!(state.has_unsaved_changes);
+    assert!(facade.has_unsaved_changes().unwrap());
+    let loaded = float_persist::load_project(temp.path().join("facade.floatproj"))
+        .into_loaded()
+        .unwrap();
+    assert_eq!(loaded.project().tracks().len(), 1);
+    assert!(matches!(
+        facade.save_complete_project(),
+        Err(float_desktop::DesktopError::PluginStateIncomplete)
+    ));
+}

@@ -577,10 +577,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "set_plugin_preferences" => {
             let preferences: crate::settings::PluginSettings = param(params, "preferences")?;
             let settings_path = ctx.settings_path();
-            let mut settings = crate::settings::load_settings(&settings_path)?;
-            settings.plugins = preferences;
+            crate::settings::update_settings(&settings_path, |settings| {
+                settings.plugins = preferences;
+                Ok(())
+            })?;
+            let settings = crate::settings::load_settings(&settings_path)?;
             ctx.catalog.apply_disabled(&settings.plugins.disabled)?;
-            crate::settings::save_settings(&settings_path, &settings)?;
             ok(Value::Null)
         }
         "get_recent_projects" => {
@@ -601,11 +603,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "remove_recent_project" => {
             let path: String = param(params, "path")?;
             let settings_path = ctx.settings_path();
-            let mut settings = crate::settings::load_settings(&settings_path)?;
-            settings
-                .recent_projects
-                .retain(|entry| entry.path.to_string_lossy() != path);
-            crate::settings::save_settings(&settings_path, &settings)?;
+            crate::settings::update_settings(&settings_path, |settings| {
+                settings
+                    .recent_projects
+                    .retain(|entry| entry.path.to_string_lossy() != path);
+                Ok(())
+            })?;
             ok(Value::Null)
         }
         "capture_start" => {
@@ -672,13 +675,14 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             }
         }
         "wait_transport" => {
+            let projection = facade.ui_event_projection()?;
             let playing: bool = param(params, "playing")?;
             let timeout_ms: u64 = param_opt(params, "timeout_ms")?.unwrap_or(5_000);
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             loop {
-                let state = facade.query_state()?;
-                if state.transport.playing == playing {
-                    return ok(state.transport);
+                let transport = facade.query_ui_transport(&projection);
+                if transport.playing == playing {
+                    return ok(transport);
                 }
                 if Instant::now() >= deadline {
                     return Err(RpcError::new("timed out waiting for transport state"));
@@ -689,7 +693,11 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "runtime_metrics" => {
             let tap = ctx.runtime.service().output_tap();
             let metrics = ctx.runtime.service().runtime_metrics()?;
-            let backend = facade.query_state()?.backend;
+            let backend = facade
+                .backend_status()
+                .lock()
+                .map_err(|_| RpcError::new("backend status unavailable"))?
+                .clone();
             ok(json!({
                 "revision": facade.revision()?,
                 "engine": metrics,
@@ -931,17 +939,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
                 {
                     audio_host.reconfigure(
                         settings.audio.output_device.clone(),
-                        settings.audio.sample_rate.unwrap_or(44_100),
+                        settings.audio.sample_rate_for_project(
+                            ctx.runtime
+                                .service()
+                                .snapshot()?
+                                .project()
+                                .meta()
+                                .sample_rate(),
+                        ),
                         settings.audio.buffer_size.unwrap_or(256),
                     )?;
                 }
-                let metronome_enabled = facade
-                    .query_state()
-                    .map(|state| state.transport.metronome_enabled)
-                    .unwrap_or(false);
+                let metronome_enabled = ctx.runtime.service().transport().is_metronome_enabled();
                 facade.set_metronome(metronome_enabled, settings.audio.metronome_volume)?;
             }
-            crate::settings::save_settings(&ctx.settings_path(), &settings)?;
+            crate::settings::update_panel_settings(&ctx.settings_path(), &settings)?;
             ok(Value::Null)
         }
         "list_loop_library" => {
@@ -953,22 +965,26 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             let folder: PathBuf = param(params, "folder")
                 .map_err(|_| RpcError::new("unavailable in automation; pass folder"))?;
             let path = ctx.settings_path();
-            let mut settings = crate::settings::load_settings(&path)?;
-            if !settings.library.loop_folders.contains(&folder) {
-                settings.library.loop_folders.push(folder);
-                crate::settings::save_settings(&path, &settings)?;
-            }
+            crate::settings::update_settings(&path, |settings| {
+                if !settings.library.loop_folders.contains(&folder) {
+                    settings.library.loop_folders.push(folder);
+                }
+                Ok(())
+            })?;
+            let settings = crate::settings::load_settings(&path)?;
             ok(crate::settings::index_loop_library(&settings))
         }
         "remove_loop_folder" => {
             let folder: String = param(params, "folder")?;
             let path = ctx.settings_path();
-            let mut settings = crate::settings::load_settings(&path)?;
-            settings
-                .library
-                .loop_folders
-                .retain(|candidate| candidate.to_string_lossy() != folder);
-            crate::settings::save_settings(&path, &settings)?;
+            crate::settings::update_settings(&path, |settings| {
+                settings
+                    .library
+                    .loop_folders
+                    .retain(|candidate| candidate.to_string_lossy() != folder);
+                Ok(())
+            })?;
+            let settings = crate::settings::load_settings(&path)?;
             ok(crate::settings::index_loop_library(&settings))
         }
         "output_devices" => {
@@ -1686,7 +1702,12 @@ fn write_line(stream: &Mutex<UnixStream>, value: &Value) -> bool {
     let Ok(mut stream) = stream.lock() else {
         return false;
     };
-    serde_json::to_writer(&mut *stream, value).is_ok() && stream.write_all(b"\n").is_ok()
+    // JSON serialization emits many tiny writes. Buffer them before entering
+    // the kernel, then explicitly flush the complete newline-delimited frame.
+    let mut buffered = std::io::BufWriter::new(&mut *stream);
+    serde_json::to_writer(&mut buffered, value).is_ok()
+        && buffered.write_all(b"\n").is_ok()
+        && buffered.flush().is_ok()
 }
 
 #[cfg(unix)]
@@ -1783,4 +1804,36 @@ fn handle_client(
 pub fn read_discovery(automation_dir: &Path) -> Result<AutomationDiscovery, std::io::Error> {
     let text = std::fs::read_to_string(automation_dir.join(DISCOVERY_FILE))?;
     serde_json::from_str(&text).map_err(std::io::Error::other)
+}
+
+#[cfg(all(test, unix))]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn buffered_rpc_frames_are_complete_and_flushed_without_closing_the_connection() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let large = json!({"id": 1, "result": "notes".repeat(200_000)});
+        let expected = large.clone();
+        let receive = std::thread::spawn(move || {
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"id": 2, "result": true})
+            );
+        });
+        let writer = Mutex::new(writer);
+        assert!(write_line(&writer, &large));
+        assert!(write_line(&writer, &json!({"id": 2, "result": true})));
+        // Keep the socket open: success must come from an explicit frame flush.
+        receive.join().unwrap();
+    }
 }

@@ -144,6 +144,16 @@ pub fn boot_runtime<P: StartupPrompter>(
         } else {
             approve_load_plan(prompter, project_dir)?
         };
+        // Sweep only validated current projects, after recovery selection and before
+        // constructing any runtime/Undo state. Keep the exclusive session lease held.
+        if matches!(&plan, ProjectOpenPlan::LoadCurrent(_)) {
+            // GC is maintenance: fail closed on corrupt metadata without preventing
+            // the valid project from opening or deleting unvalidated references.
+            let _ = session_guard
+                .as_ref()
+                .expect("startup owns session lease")
+                .run_startup_gc(float_persist::DEFAULT_GC_GRACE_SECONDS, now_unix_seconds());
+        }
         let settings_path = options.config_dir.join("settings.json");
         let settings = crate::settings::load_settings(&settings_path)
             .unwrap_or_else(|_| crate::settings::AppSettings::default());
@@ -161,7 +171,7 @@ pub fn boot_runtime<P: StartupPrompter>(
         };
 
         let project_sr = service.snapshot()?.project().meta().sample_rate();
-        let sample_rate = settings.audio.sample_rate.unwrap_or(project_sr);
+        let sample_rate = settings.audio.sample_rate_for_project(project_sr);
         let buffer_size = settings.audio.buffer_size.unwrap_or(256);
         let device_id = settings.audio.output_device.clone();
 
@@ -294,10 +304,30 @@ fn propose_autosave_recovery<P: StartupPrompter>(
     let Some(candidate) = float_persist::latest_valid_autosave(project_dir) else {
         return Ok(());
     };
-    let committed_revision = float_persist::load_project(project_dir)
-        .loaded()
-        .map(|loaded| loaded.revision().get());
-    if committed_revision.is_some_and(|revision| candidate.revision.get() <= revision) {
+    let load_outcome = float_persist::load_project(project_dir);
+    let current_is_valid = matches!(
+        load_outcome.decision(),
+        float_persist::LoadDecision::UseCurrent
+    );
+    let current_manifest_hash = if current_is_valid {
+        float_persist::current_manifest_fingerprint(project_dir)?
+    } else {
+        None
+    };
+    let committed = load_outcome.into_loaded();
+    let committed_revision = committed.as_ref().map(|loaded| loaded.revision().get());
+    let equal_revision_recovery = current_is_valid
+        && committed.as_ref().is_some_and(|loaded| {
+            candidate.revision == loaded.revision()
+                && candidate.loaded.project().meta().project_id()
+                    == loaded.project().meta().project_id()
+                && candidate.loaded.project() != loaded.project()
+                && candidate.base_manifest_hash.as_deref() == current_manifest_hash.as_deref()
+                && candidate.base_manifest_hash.is_some()
+        });
+    if committed_revision.is_some_and(|revision| candidate.revision.get() < revision)
+        || (committed_revision == Some(candidate.revision.get()) && !equal_revision_recovery)
+    {
         return Ok(());
     }
     let unreflected = float_persist::read_history_log(project_dir)
@@ -307,16 +337,23 @@ fn propose_autosave_recovery<P: StartupPrompter>(
         .map(|record| format!("- {}", record.label))
         .collect::<Vec<_>>()
         .join("\n");
-    let message = format!(
-        "The previous session did not close cleanly.\n\nAn autosave with newer, unsaved work was found (revision {} vs saved {}).\nUnsaved operations:\n{}\n\nRestore the autosave?",
-        candidate.revision.get(),
-        committed_revision.unwrap_or(0),
-        if unreflected.is_empty() {
-            "(unknown)".to_owned()
-        } else {
-            unreflected
-        },
-    );
+    let message = if equal_revision_recovery {
+        format!(
+            "The previous session did not close cleanly.\n\nAn autosave with the same arrangement revision ({}) contains different project state, including possible plug-in state captured for recovery. Restoring it does not advance the arrangement revision.\n\nRestore the recovery state?",
+            candidate.revision.get(),
+        )
+    } else {
+        format!(
+            "The previous session did not close cleanly.\n\nAn autosave with newer, unsaved work was found (revision {} vs saved {}).\nUnsaved operations:\n{}\n\nRestore the autosave?",
+            candidate.revision.get(),
+            committed_revision.unwrap_or(0),
+            if unreflected.is_empty() {
+                "(unknown)".to_owned()
+            } else {
+                unreflected
+            },
+        )
+    };
     match prompter.confirm_autosave_recovery(&message) {
         RecoveryChoice::Restore => {}
         RecoveryChoice::Discard => return Ok(()),
@@ -354,5 +391,239 @@ fn approve_load_plan<P: StartupPrompter>(
             Err(notice.into())
         }
         _ => Ok((plan, None)),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use std::sync::Mutex;
+
+    use float_core::{
+        MixerState, Project, ProjectId, ProjectMeta, ProjectRevision, TempoMap, TimeSignature,
+        Track, TrackId, TrackKind,
+    };
+
+    use super::{RecoveryChoice, StartupPrompter, propose_autosave_recovery};
+
+    struct PromptRecorder {
+        choice: RecoveryChoice,
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl PromptRecorder {
+        fn restoring() -> Self {
+            Self {
+                choice: RecoveryChoice::Restore,
+                messages: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn messages(&self) -> Vec<String> {
+            self.messages.lock().unwrap().clone()
+        }
+    }
+
+    impl StartupPrompter for PromptRecorder {
+        fn confirm_autosave_recovery(&self, message: &str) -> RecoveryChoice {
+            self.messages.lock().unwrap().push(message.to_owned());
+            self.choice
+        }
+
+        fn confirm_backup(&self, _notice: &str) -> bool {
+            false
+        }
+
+        fn report_recovery_required(&self, _notice: &str) {}
+    }
+
+    fn project(project_id: u128, with_track: bool) -> Project {
+        let sample_rate = 48_000;
+        let meta = ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(project_id)),
+            sample_rate,
+            TempoMap::constant(sample_rate, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let tracks = if with_track {
+            vec![Track::new(
+                TrackId::from_uuid(uuid::Uuid::from_u128(project_id + 10_000)),
+                TrackKind::Audio,
+                "Recovery difference",
+            )]
+        } else {
+            Vec::new()
+        };
+        Project::new(meta, tracks, MixerState::default(), Vec::new()).unwrap()
+    }
+
+    fn prepare(dir: &std::path::Path, current: &Project, candidate: &Project, rev: u64) {
+        float_persist::save_project(dir, current, ProjectRevision::new(rev), "test").unwrap();
+        let base = float_persist::current_manifest_fingerprint(dir)
+            .unwrap()
+            .expect("saved project has a current manifest");
+        float_persist::write_autosave_with_base_manifest(
+            dir,
+            candidate,
+            ProjectRevision::new(rev),
+            "test",
+            1,
+            10,
+            Some(base),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn same_revision_matching_project_with_different_state_can_be_restored_without_revision_claim()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(71, false);
+        let candidate = project(71, true);
+        prepare(dir.path(), &current, &candidate, 5);
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        let messages = prompter.messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("same arrangement revision"));
+        assert!(messages[0].contains("does not advance the arrangement revision"));
+        let recovered = float_persist::load_project(dir.path());
+        assert_eq!(recovered.loaded().unwrap().revision().get(), 5);
+        assert_eq!(
+            recovered.loaded().unwrap().project().meta().project_id(),
+            candidate.meta().project_id()
+        );
+        assert_eq!(recovered.loaded().unwrap().project().tracks().len(), 1);
+    }
+
+    #[test]
+    fn same_revision_identical_state_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(72, false);
+        prepare(dir.path(), &current, &current, 5);
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
+    }
+
+    #[test]
+    fn same_revision_autosave_from_another_project_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(73, false);
+        let candidate = project(74, true);
+        prepare(dir.path(), &current, &candidate, 5);
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
+        let loaded = float_persist::load_project(dir.path());
+        assert_eq!(
+            loaded.loaded().unwrap().project().meta().project_id(),
+            current.meta().project_id()
+        );
+        assert!(loaded.loaded().unwrap().project().tracks().is_empty());
+    }
+
+    #[test]
+    fn lower_revision_autosave_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(75, false);
+        let candidate = project(75, true);
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(6), "test").unwrap();
+        float_persist::write_autosave(
+            dir.path(),
+            &candidate,
+            ProjectRevision::new(5),
+            "test",
+            1,
+            10,
+        )
+        .unwrap();
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
+    }
+
+    #[test]
+    fn equal_revision_recovery_does_not_bypass_invalid_current_manifest_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(76, false);
+        let candidate = project(76, true);
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(5), "test").unwrap();
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(5), "test").unwrap();
+        float_persist::write_autosave(
+            dir.path(),
+            &candidate,
+            ProjectRevision::new(5),
+            "test",
+            1,
+            10,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("manifests/current.json"), b"invalid").unwrap();
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
+    }
+
+    #[test]
+    fn equal_revision_autosave_is_rejected_after_manifest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(77, false);
+        let candidate = project(77, true);
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(5), "test").unwrap();
+        let old_base = float_persist::current_manifest_fingerprint(dir.path())
+            .unwrap()
+            .unwrap();
+        float_persist::write_autosave_with_base_manifest(
+            dir.path(),
+            &candidate,
+            ProjectRevision::new(5),
+            "test",
+            1,
+            10,
+            Some(old_base),
+        )
+        .unwrap();
+        // A same-revision manual save can change the manifest while retaining the revision.
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(5), "test-v2")
+            .unwrap();
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
+    }
+
+    #[test]
+    fn equal_revision_legacy_autosave_without_lineage_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = project(78, false);
+        let candidate = project(78, true);
+        float_persist::save_project(dir.path(), &current, ProjectRevision::new(5), "test").unwrap();
+        float_persist::write_autosave(
+            dir.path(),
+            &candidate,
+            ProjectRevision::new(5),
+            "test",
+            1,
+            10,
+        )
+        .unwrap();
+        let prompter = PromptRecorder::restoring();
+
+        propose_autosave_recovery(&prompter, dir.path()).unwrap();
+
+        assert!(prompter.messages().is_empty());
     }
 }

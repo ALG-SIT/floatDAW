@@ -4,11 +4,14 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use float_core::{ActionSource, AddTrack, Batch, Command, TrackId, TrackKind};
+use float_core::{
+    ActionSource, AddTrack, Batch, Command, MixerState, Project, ProjectId, ProjectMeta,
+    ProjectRevision, TempoMap, TimeSignature, TrackId, TrackKind,
+};
 use float_desktop::AudioMode;
 use float_desktop::boot::{
     BackupPolicy, BootOptions, BootedRuntime, NonInteractivePrompter, RecoveryChoice,
-    StartupPrompter, UncleanShutdownPolicy, boot_runtime,
+    StartupPrompter, UncleanShutdownPolicy, boot_runtime, now_unix_seconds,
 };
 
 /// Records which questions were asked so tests can assert the exact policy path.
@@ -183,4 +186,52 @@ fn launch_args_headless_path_never_reaches_dialog_code() {
         lib.contains("if !args.dialogs_allowed()"),
         "select_project_dir must short-circuit before any dialog when non-interactive"
     );
+}
+
+#[test]
+fn production_boot_runs_expired_recovery_blob_gc_while_holding_session_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("gc-startup.floatproj");
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xC4_001)),
+            48_000,
+            TempoMap::constant(48_000, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    float_persist::save_project(&project_dir, &project, ProjectRevision::new(2), "test").unwrap();
+    let blob = float_persist::store_plugin_state(&project_dir, b"recovery-only-state").unwrap();
+    let blob_path = project_dir
+        .join(float_persist::PLUGIN_STATE_DIR)
+        .join(&blob.hash);
+    assert!(blob_path.is_file());
+    let old_capture_time =
+        now_unix_seconds().saturating_sub(float_persist::DEFAULT_GC_GRACE_SECONDS + 1);
+    float_persist::record_recovery_plugin_state_candidates(
+        &project_dir,
+        1,
+        std::slice::from_ref(&blob.hash),
+        old_capture_time,
+    )
+    .unwrap();
+
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_runtime(&options(&project_dir, dir.path(), false), &prompter).unwrap();
+    assert_eq!(facade.query_state().unwrap().revision, 2);
+    assert!(
+        !blob_path.exists(),
+        "production startup must sweep expired, unreferenced recovery blobs"
+    );
+    // The runtime still owns the exclusive session lease while startup GC has completed.
+    assert!(float_persist::SessionGuard::acquire(&project_dir, 0).is_err());
+    runtime.close_session().unwrap();
 }
