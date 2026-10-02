@@ -68,6 +68,22 @@ Windows で `floatctl launch` の出力をパイプしても、ランタイム�
 `cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。
 ネイティブエディタは GUI 起動時のみ `open_plugin_editor` で開け、子プロセスの HWND として現れる。
 
+コンポーネントとコントローラの接続はUIスレッドへ固定したプロキシを通す。
+UIスレッドの `notify` は同期転送し、それ以外はSDK参照ホストと同じく `kResultFalse` で拒否する
+（[ADR-0033追補](../adr/0033-vst3-formal-teardown-sequencing.md)）。GUIを開かずにこの契約と
+実プラグインの処理・state復元を検証できる。
+
+```powershell
+# SDK環境とFLOAT_PLUGIN_HOSTを自分のworktreeのビルドへ設定して実行。
+cargo test -p float-vst3 connection_proxy -- --test-threads=1
+# 実機のバンドルパスをFLOAT_VST3_REAL_{YAMAHA,OZONE,KONTAKT,MASSIVE}_BUNDLEへ設定。
+cargo test -p float-plugin-sandbox --test vst3_connection_compatibility -- --test-threads=1 --nocapture
+```
+
+実プラグインテストは未設定のバンドルをskipする。処理済みのブロックだけでpeak/rmsを集計し、
+同一インスタンスへの復元と子プロセス再作成後の復元を確認する。終了ログの `graceful=false` は
+既存の500ms期限を超えて強制終了した意味で、正常teardown成功とは扱わない。
+
 ## UI
 
 起動したバックエンドと同じ project を指定する。mock を付けずに実状態を検査する。

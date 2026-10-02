@@ -36,3 +36,52 @@ VST3 規格では、各種インターフェースの無効化と終了シーケ
 ## Alternatives Considered
 
 - **SIGKILL のみによる強制終了**: 簡潔であるが、メモリデバッグツールでの検出時に大量の偽陽性リーク警告が発生し、VST3 規格外の動作となるため却下。
+
+## 2026-10-02 amendment: UI-thread component/controller connection
+
+The SDK's `pluginterfaces/vst/ivstmessage.h` specifies **UI-thread & Connected**
+for `IConnectionPoint::notify`, and UI-thread contracts for connect/disconnect.
+Its `public.sdk/source/vst/hosting/connectionproxy.cpp` rejects notifications
+outside the thread that created the proxy with `kResultFalse`.
+
+Float now places one host proxy in each direction between separate components
+and controllers. The creating thread is the child main thread, including in
+headless mode. UI-thread messages are forwarded synchronously, in call order,
+and preserve the vendor's result. Any other thread receives `kResultFalse`
+before the proxy accesses mutable destination state or touches the message.
+The rejection path performs no allocation, reference-counting, lock, wait,
+logging, OS message posting, or vendor call. A combined component/controller
+continues to use its existing single-object lifecycle.
+
+Both proxies are disabled before either vendor disconnect call. Reentrant
+notifications during disconnect and notifications from retained proxy references
+are rejected; vendor connection references and host endpoint references are
+released before controller/component termination and module unload. A failed
+connect is rolled back and reported as an instantiation failure. The sandbox's
+main-thread `Vst3EditorHost` retains the shared native owner until after worker
+join, even without an open editor, so final disconnect/termination happens on
+the creating thread. Response-pipe write/flush errors also pass through this
+cleanup instead of returning with a detached worker. The processing worker
+never destroys the final owner on these normal/error exits.
+
+### Why reject rather than marshal
+
+Rejecting matches the reference host and avoids changing a synchronous vendor
+protocol into an asynchronous one. `IMessage` and its attributes are mutable:
+retaining a reference alone does not establish exclusive ownership of the
+contents. The SDK `HostMessage` allocates its ID, lazily allocates an attribute
+list, and `HostAttributeList` allocates map entries and string/binary storage.
+Cloning such messages on a processing thread is not RT-safe. Merely enqueueing
+the existing object would require an additional immutability/lifetime contract
+with vendors, plus bounded multi-producer admission and UI-thread reclamation.
+No connection-message queue is introduced, so overflow accounting/draining and
+queued-message release do not apply. Existing processing-to-main parameter
+queues and Win32/AppKit pumps remain in place.
+
+The tradeoff is that a plug-in relying on out-of-contract processing-thread
+`notify` can lose those private messages, as it would in the SDK reference host.
+Do not interpret successful instantiation/state restore as proof that every
+vendor feature works. Regression coverage checks synchronous ordering/results,
+off-thread rejection concurrent with teardown without message access,
+bidirectional disconnect suppression, reference release, failed-connect rollback,
+SDK bundles, and opt-in headless real-plug-in processing/state recreation.

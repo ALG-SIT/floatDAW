@@ -13,6 +13,7 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "connection_proxy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -777,6 +778,8 @@ struct FloatVst3Handle {
     bool processor_processing {false};
     IConnectionPoint* component_connection {nullptr};
     IConnectionPoint* controller_connection {nullptr};
+    FloatVst3ConnectionProxy* component_proxy {nullptr};
+    FloatVst3ConnectionProxy* controller_proxy {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
     std::array<OutputParameterSlot, kOutputParameterQueueCapacity> output_parameter_queue {};
@@ -841,10 +844,12 @@ struct FloatVst3Handle {
         if (component && component_active) {
             component->setActive(false);
         }
-        if (component_connection && controller_connection) {
-            component_connection->disconnect(controller_connection);
-            controller_connection->disconnect(component_connection);
-        }
+        if (component_proxy) component_proxy->deactivate();
+        if (controller_proxy) controller_proxy->deactivate();
+        if (component_proxy) component_proxy->disconnect();
+        if (controller_proxy) controller_proxy->disconnect();
+        release_if(controller_proxy);
+        release_if(component_proxy);
         release_if(controller_connection);
         release_if(component_connection);
         if (controller && !single_component_controller && controller_initialized) {
@@ -1080,8 +1085,13 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
             handle.controller->queryInterface(
                 IConnectionPoint::iid,
                 reinterpret_cast<void**>(&handle.controller_connection)) == kResultOk) {
-            handle.component_connection->connect(handle.controller_connection);
-            handle.controller_connection->connect(handle.component_connection);
+            handle.component_proxy = new FloatVst3ConnectionProxy(handle.component_connection);
+            handle.controller_proxy = new FloatVst3ConnectionProxy(handle.controller_connection);
+            if (handle.component_proxy->connect(handle.controller_connection) != kResultTrue ||
+                handle.controller_proxy->connect(handle.component_connection) != kResultTrue) {
+                error = "VST3 component/controller proxy connection failed";
+                return false;
+            }
         }
     }
 

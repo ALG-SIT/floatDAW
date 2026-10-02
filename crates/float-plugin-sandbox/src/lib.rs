@@ -4972,7 +4972,83 @@ impl Drop for AttachedVst3View {
 
 #[cfg(test)]
 mod vst3_native_view_lifecycle_tests {
-    use super::detach_view_before_window_drop;
+    use super::*;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn broken_vst3_response_pipe_still_stops_and_joins_the_worker() {
+        const CHILD_SHM: &str = "FLOAT_VST3_BROKEN_RESPONSE_CHILD_SHM";
+        const TEST: &str = "vst3_native_view_lifecycle_tests::broken_vst3_response_pipe_still_stops_and_joins_the_worker";
+        let Some(bundle) =
+            float_vst3::sdk_bundle_or_skip("AGain", float_vst3::discover_again_bundle())
+        else {
+            return;
+        };
+        if let Some(path) = std::env::var_os(CHILD_SHM) {
+            assert!(matches!(
+                run_vst3_audio_child_with_options(
+                    PathBuf::from(path),
+                    bundle,
+                    None,
+                    SandboxPrepareOptions::default()
+                ),
+                Err(SandboxError::Io(_))
+            ));
+            return;
+        }
+
+        let transport = SandboxTransport::create(0).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_SHM, transport.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        contain_child(&child);
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader) {
+                if line.starts_with("ready ") {
+                    // Closing the only reader makes the next response fail.
+                    drop(reader);
+                    let _ = ready_tx.send(());
+                    break;
+                }
+            }
+        });
+        if ready_rx.recv_timeout(SANDBOX_STARTUP_TIMEOUT).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            reader.join().unwrap();
+            panic!("isolated VST3 child did not become ready");
+        }
+        reader.join().unwrap();
+        writeln!(stdin, "probe_broken_pipe").unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("VST3 worker did not exit after response-pipe failure");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success(), "isolated child failed: {status}");
+        assert_eq!(
+            transport.health().load(Ordering::Acquire),
+            HEALTH_INTENTIONALLY_CLOSED,
+            "response failure skipped the shared worker cleanup"
+        );
+    }
 
     #[test]
     fn shutdown_detaches_once_before_the_native_window_is_dropped() {
@@ -5106,6 +5182,7 @@ pub fn run_vst3_audio_child_with_options(
     let mut active_view: Option<AttachedVst3View> = None;
     let mut editor_visible = false;
     let mut parent = ParentWatch::new();
+    let mut protocol_error = None;
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
         let loop_started = Instant::now();
         let mut stage_timings = Vst3EditorStageTimings::default();
@@ -5469,8 +5546,15 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            writeln!(protocol_stdout, "{response}")?;
-            protocol_stdout.flush()?;
+            // A broken response pipe must use the same main-thread teardown
+            // as quit. Returning early would detach the JoinHandle and leave
+            // the processing worker holding the final native owner.
+            if let Err(error) =
+                writeln!(protocol_stdout, "{response}").and_then(|()| protocol_stdout.flush())
+            {
+                protocol_error = Some(error);
+                break;
+            }
             if let Some(event_id) = diagnostic_id {
                 let result = if response == "ok" || response.starts_with("ok ") {
                     "ok"
@@ -5521,7 +5605,11 @@ pub fn run_vst3_audio_child_with_options(
     }
     drop(worker_tx);
     let _ = worker.join();
-    Ok(())
+    // Keep the final native owner on the creating thread through worker join.
+    // IConnectionPoint disconnect and controller terminate are UI-thread calls,
+    // including for headless instances that never created an editor view.
+    drop(editor_host);
+    protocol_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
 /// Runs an AUv2 AudioComponent audio child loop.
