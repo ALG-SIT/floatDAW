@@ -1935,6 +1935,23 @@ pub(crate) struct TransportRenderContext {
 }
 
 impl CompiledGraph {
+    /// Plug-in roles resolved by built-ins or the sandbox READY handshake.
+    /// This control-side query never runs on the audio callback.
+    pub(crate) fn resolved_plugin_roles(&self) -> Vec<(InstanceId, bool)> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .filter_map(|processor| {
+                let instrument = match &processor.processor {
+                    CompiledProcessorKind::BuiltIn(plugin) => plugin.is_instrument(),
+                    CompiledProcessorKind::SandboxGain(chain) => chain.is_instrument(),
+                    _ => return None,
+                };
+                Some((processor.instance_id, instrument))
+            })
+            .collect()
+    }
+
     /// Returns the negotiated bus layouts for every hosted sandbox instance.
     ///
     /// The descriptors are cloned on the control side; the audio callback never

@@ -68,6 +68,21 @@ Windows で `floatctl launch` の出力をパイプしても、ランタイム�
 `cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。
 ネイティブエディタは GUI 起動時のみ `open_plugin_editor` で開け、子プロセスの HWND として現れる。
 
+## headless の楽器・終了検証
+
+スキャン後も `apply_batch` の外部楽器二重挿入は `MultipleInstruments` でBatch全体が拒否される。
+エフェクトの追加は許可される。Serviceがsandbox READYとスキャン済みVST3情報から役割を解決し、Coreが検証する。
+楽器のあるチェーンで外部役割が未解決なら `PluginRoleUnresolved` で拒否する。
+既存の二重楽器チェーンは読み込め、`query_state.load_notice` を確認して修復する。
+`get_plugin_editor_state` の `name` は確認済みカタログ製品名、未解決時はbundle stem／backend名。
+
+`floatctl --project P shutdown` は保存せず終了し、JSONで
+`shutting_down`, `unsaved_changes_discarded`, `recovery_location_kind`, `autosave_available` を返す。
+`recovery_location_kind="project_autosave"` はP内の `autosave/` を示す。パスは返さない。
+autosaveの存在は全変更の回復保証ではなく、終了時の最終autosaveも作らない。
+通常終了後の起動は自動回復を保証しない。変更を残す検証は終了前に `save_project` と
+`query_state.has_unsaved_changes=false` を確認する。破棄フラグは終了要求時点の状態である。
+
 ## UI
 
 起動したバックエンドと同じ project を指定する。mock を付けずに実状態を検査する。

@@ -1913,6 +1913,38 @@ pub fn resolve_vst3_target(id: &str) -> Option<Vst3Target> {
     resolve_vst3_target_in(id, &cache_dir())
 }
 
+/// Reads a verified, still-current VST3 product descriptor without loading code.
+/// Bundle-path identifiers select the first hostable class, as instantiation does.
+pub fn cached_vst3_descriptor(id: &str) -> Option<PluginDescriptor> {
+    cached_vst3_descriptor_in(id, &cache_dir())
+}
+
+/// Looks up product metadata in an isolated scan cache.
+pub fn cached_vst3_descriptor_in(id: &str, directory: &Path) -> Option<PluginDescriptor> {
+    for (bundle, mut entry) in load_cache(directory).entries {
+        let descriptor = entry
+            .descriptors
+            .iter()
+            .find(|descriptor| {
+                descriptor.plugin_id.id == id
+                    || bundle == id
+                    || Path::new(&bundle)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        == Some(id)
+            })
+            .cloned();
+        if descriptor.is_none() {
+            continue;
+        }
+        let fingerprint = file_mtime_and_hash(Path::new(&bundle))?;
+        if entry.matches_and_migrate(&fingerprint) {
+            return descriptor;
+        }
+    }
+    None
+}
+
 /// [`resolve_vst3_target`] against an explicit scan-cache directory.
 pub fn resolve_vst3_target_in(id: &str, cache_dir: &Path) -> Option<Vst3Target> {
     let path = Path::new(id);
@@ -3182,6 +3214,46 @@ impl Vst3Backend {
 #[cfg(test)]
 mod catalog_cache_trust_tests {
     use super::*;
+
+    #[test]
+    fn product_name_lookup_requires_verified_current_metadata_and_supports_bundle_alias() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Product.vst3");
+        std::fs::write(&bundle, b"module").unwrap();
+        let fingerprint = file_mtime_and_hash(&bundle).unwrap();
+        let mut descriptor = PluginDescriptor::effect(
+            PluginId {
+                backend: BackendKind::Vst3,
+                id: "0123456789ABCDEF0123456789ABCDEF".into(),
+            },
+            "Product Name",
+        );
+        descriptor.bundle_path = Some(bundle.clone());
+        let mut cache = ScanCache::default();
+        cache.entries.insert(
+            bundle.to_string_lossy().into_owned(),
+            ScanCacheEntry {
+                mtime: fingerprint.mtime,
+                hash: fingerprint.hash,
+                verified: false,
+                descriptors: vec![descriptor.clone()],
+            },
+        );
+        save_cache(directory.path(), &cache);
+        assert!(cached_vst3_descriptor_in(&descriptor.plugin_id.id, directory.path()).is_none());
+        cache.entries.values_mut().next().unwrap().verified = true;
+        save_cache(directory.path(), &cache);
+        assert_eq!(
+            cached_vst3_descriptor_in(&descriptor.plugin_id.id, directory.path()),
+            Some(descriptor.clone())
+        );
+        assert_eq!(
+            cached_vst3_descriptor_in(&bundle.to_string_lossy(), directory.path()),
+            Some(descriptor)
+        );
+        std::fs::write(&bundle, b"changed module size").unwrap();
+        assert!(cached_vst3_descriptor_in("Product", directory.path()).is_none());
+    }
     #[test]
     fn old_failed_or_changed_cache_entries_cannot_prove_catalog_availability() {
         let bundle_a = BundleFingerprint {
