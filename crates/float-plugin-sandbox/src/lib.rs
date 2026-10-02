@@ -18,6 +18,65 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod native_editor;
 
+#[cfg(windows)]
+struct AudioWorkerScheduling {
+    mmcss_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+            AvSetMmThreadPriority,
+        };
+
+        const PRO_AUDIO: [u16; 10] = [80, 114, 111, 32, 65, 117, 100, 105, 111, 0];
+        let mut task_index = 0_u32;
+        // SAFETY: `PRO_AUDIO` is a static NUL-terminated UTF-16 string and
+        // `task_index` is a valid out pointer. The returned handle belongs to
+        // this worker thread and is released by `Drop` on the same thread.
+        let handle = unsafe {
+            AvSetMmThreadCharacteristicsW(PRO_AUDIO.as_ptr(), std::ptr::addr_of_mut!(task_index))
+        };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` was returned for the current thread immediately
+        // above and remains valid until it is reverted.
+        if unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) } == 0 {
+            // SAFETY: the unsuccessful priority request does not consume the
+            // characteristics handle, so this balances the successful opt-in.
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+            return None;
+        }
+        Some(Self {
+            mmcss_handle: handle,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AudioWorkerScheduling {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+
+        // SAFETY: this guard is created, held, and dropped by one processing
+        // worker; the handle is non-null and has not previously been reverted.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.mmcss_handle) };
+    }
+}
+
+#[cfg(not(windows))]
+struct AudioWorkerScheduling;
+
+#[cfg(not(windows))]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio() -> Option<Self> {
+        None
+    }
+}
+
 /// Initializes the helper's AppKit policy before a vendor plug-in is loaded.
 ///
 /// The child binary calls this at process entry so plug-in code never makes the
@@ -3861,6 +3920,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
     );
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -4028,6 +4088,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -4130,6 +4191,7 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -4278,6 +4340,7 @@ fn run_vst3_processor_worker(
     mut processor: float_vst3::Vst3Processor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -5313,6 +5376,7 @@ fn run_au_processor_worker(
     mut processor: float_au::AuProcessor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
     let mut events = Box::new(InputEventCollector::new());
     let bus_descriptor = processor.audio_bus_descriptor();
