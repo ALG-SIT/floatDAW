@@ -2496,3 +2496,46 @@ mod tests {
         }
     }
 }
+
+/// UI-thread scope attributing native Windows input dispatch to VST3 gestures.
+///
+/// Create only around an actual keyboard/pointer message dispatch, never on an
+/// audio/processing thread. The guard cannot move to another thread. A vendor
+/// preset restart fences callbacks from its own browser input as external state.
+#[cfg(windows)]
+pub struct Vst3EditorInputScope {
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(windows, float_vst3_sdk_bridge))]
+unsafe extern "C" {
+    fn float_vst3_editor_input_begin();
+    fn float_vst3_editor_input_end();
+}
+
+#[cfg(windows)]
+impl Vst3EditorInputScope {
+    /// Enters one native UI input dispatch until this thread-bound guard drops.
+    pub fn enter() -> Self {
+        #[cfg(float_vst3_sdk_bridge)]
+        // SAFETY: the bridge updates an atomic generation and this thread's
+        // bounded dispatch depth. No pointer, allocation or blocking call is used.
+        unsafe {
+            float_vst3_editor_input_begin();
+        }
+        Self {
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Vst3EditorInputScope {
+    fn drop(&mut self) {
+        #[cfg(float_vst3_sdk_bridge)]
+        // SAFETY: the non-Send guard balances enter on the same UI thread.
+        unsafe {
+            float_vst3_editor_input_end();
+        }
+    }
+}

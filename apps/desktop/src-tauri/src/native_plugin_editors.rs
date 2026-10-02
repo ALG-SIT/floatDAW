@@ -171,11 +171,15 @@ impl NativeEditors {
                     // Let an already-closed window's supervisor consume its
                     // close boundary; sending another close could create a
                     // second boundary after the one it is acknowledging.
-                    reap_before_reopen(&editor, stop_and_reap(session, false));
+                    reap_before_reopen(stop_and_reap(session, false), || {
+                        editor.mark_capture_uncertain()
+                    });
                 }
             }
             Some(Err(session)) => {
-                reap_before_reopen(&editor, stop_and_reap(session, true));
+                reap_before_reopen(stop_and_reap(session, true), || {
+                    editor.mark_capture_uncertain()
+                });
             }
             None => {}
         }
@@ -414,9 +418,9 @@ fn join_worker(
 /// return "plugin editor could not be closed" on every later open. The failure
 /// only means the close boundary could not be proven, so external-state
 /// capture stays blocked until the next clean boundary.
-fn reap_before_reopen(editor: &NativePluginEditor, reaped: Result<(), &'static str>) {
+fn reap_before_reopen(reaped: Result<(), &'static str>, mark_uncertain: impl FnOnce()) {
     if reaped.is_err() {
-        editor.mark_capture_uncertain();
+        mark_uncertain();
     }
 }
 
@@ -471,6 +475,7 @@ fn unsafe_editor_event_action(
     has_active_protected_gesture: bool,
 ) -> UnsafeEditorEventAction {
     if dropped > 0
+        || kind == Some(SandboxEditorEventKind::ExternalState)
         || matches!(
             kind,
             Some(
@@ -601,7 +606,7 @@ fn gesture_origin(kind: SandboxEditorEventKind) -> Option<GestureOrigin> {
         SandboxEditorEventKind::SyntheticBeginEdit
         | SandboxEditorEventKind::SyntheticPerformEdit
         | SandboxEditorEventKind::SyntheticEndEdit => Some(GestureOrigin::Synthetic),
-        SandboxEditorEventKind::WindowClosed => None,
+        SandboxEditorEventKind::WindowClosed | SandboxEditorEventKind::ExternalState => None,
     }
 }
 
@@ -995,15 +1000,24 @@ fn supervise(
             None,
             !gestures.is_empty(),
         );
-        if unsafe_action == UnsafeEditorEventAction::CaptureExternalState {
+        if unsafe_action == UnsafeEditorEventAction::CaptureExternalState
+            && (batch.capture_uncertain
+                || (gestures.is_empty() && !editor.has_active_user_gesture()))
+            && !batch
+                .events
+                .iter()
+                .any(|event| event.kind == SandboxEditorEventKind::WindowClosed)
+        {
             // A vendor preset can publish more callbacks than the gesture ring,
             // or continue a burst while the host catches up. Rolling back the
             // retained tail would apply stale project overrides over the vendor
             // state. Discard parameter interpretation and recover with one full
             // state capture while keeping the editor open.
-            gestures.clear();
-            pending_synthetic.clear();
-            pending_ack_sequence = None;
+            if !editor.has_active_user_gesture() {
+                gestures.clear();
+                pending_synthetic.clear();
+                pending_ack_sequence = None;
+            }
             pending_external_state_sequence = (!editor
                 .acknowledge_external_state_change(batch.publication_sequence))
             .then_some(batch.publication_sequence);
@@ -1020,7 +1034,13 @@ fn supervise(
         let mut external_state_change = false;
 
         for event in batch.events {
+            if editor.is_external_event(event.kind) {
+                continue;
+            }
             match event.kind {
+                SandboxEditorEventKind::ExternalState => {
+                    unreachable!("external event already handled")
+                }
                 SandboxEditorEventKind::WindowClosed => {
                     boundary_seen = true;
                     close_boundary_sequence = Some(batch.publication_sequence);
@@ -1566,6 +1586,11 @@ mod tests {
     #[test]
     fn overflow_and_orphan_perform_capture_vendor_state_without_force_close() {
         assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::ExternalState), true),
+            UnsafeEditorEventAction::CaptureExternalState,
+            "vendor streaming does not force-close or roll back a simultaneous user gesture"
+        );
+        assert_eq!(
             unsafe_editor_event_action(1, None, false),
             UnsafeEditorEventAction::CaptureExternalState
         );
@@ -1933,6 +1958,19 @@ mod tests {
     fn completed_successful_supervisor_can_be_reaped_before_reopen() {
         let worker = std::thread::spawn(|| Ok(()));
         assert_eq!(join_worker(worker), Ok(()));
+    }
+
+    #[test]
+    fn failed_close_is_reaped_without_poisoning_the_next_open() {
+        let worker = std::thread::spawn(|| Err("plugin editor could not be closed"));
+        let mut uncertain = false;
+        let reopen = || -> Result<bool, &'static str> {
+            reap_before_reopen(join_worker(worker), || uncertain = true);
+            // The old failure cannot short-circuit the new vendor open.
+            Ok(true)
+        };
+        assert_eq!(reopen(), Ok(true));
+        assert!(uncertain, "an unproven old close still protects capture");
     }
 
     #[test]

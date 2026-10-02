@@ -63,6 +63,12 @@ target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗�
 `plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
 保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
 `plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
+Windows の live preset 検証ではエディタを開いたまま vendor browser からプリセットを選び、
+継続アニメーション中にも保存し、終了・再起動後のプリセット名と RT capture を確認する。
+`FLOAT_SANDBOX_DIAGNOSTICS=1` は非RT側の `editor_events` に時刻、種類別件数、
+active/pending/uncertain、restart flags を記録する。ユーザー Begin が残る間は保存を保留し、
+vendor-only 通知は blob capture を妨げない（[ADR-0095 追補](../adr/0095-plugin-state-capture-and-undo.md)）。
+オフライン preview の sample readiness は別に測り、無音の初回結果を RT 成功で置き換えない。
 Windows で `floatctl launch` の出力をパイプしても、ランタイムは呼び出し元の stdout/stderr を
 保持しない（stderr は `%TEMP%\floatctl-runtime-*.log`）。Git Bash から RPC へパスを渡す場合は
 `cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。

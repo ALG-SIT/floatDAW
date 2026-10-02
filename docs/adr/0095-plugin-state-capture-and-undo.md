@@ -223,3 +223,52 @@ callback-derived override would therefore overwrite the newly restored vendor
 state. Ordinary explicit preset loads do not set the maintenance-only clear flag
 and retain their previous behavior. The project schema is unchanged; older
 serialized Commands deserialize the additive flag as false.
+
+## Live VST3 preset and animated callback capture (amendment, 2026-10-03)
+
+Massive X Bassy Circuit demonstrated that an explicit SDK Begin is not sufficient
+evidence of a user gesture: its Animator opens Morpher X/Y gestures and sends
+continuous Perform notifications without End. The old supervisor retained two
+active gestures forever, made every Save incomplete, and could fail Close while
+trying to roll back values with no committed override. A bare-value-only recovery
+rule cannot handle this stream.
+
+On Windows, the child message pump gives the VST3 adapter a thread-bound input
+dispatch scope for real keyboard/pointer messages. Held physical input on the
+foreground child UI thread also covers deferred vendor UI callbacks after
+DispatchMessage returns; processing threads never call the Windows input APIs.
+Begin without either input signal is an opaque vendor notification.
+`restartComponent(kParamValuesChanged)` and
+`kReloadComponent` mark the current input generation as a vendor transition:
+Animator gestures started by that same preset-browser input are external too.
+A subsequent input can start a user gesture, including on the animated parameter.
+An already active user gesture stays protected across vendor restart/streaming
+and must receive its own End and CommandBus acknowledgement. Bare values during
+user input retain the existing synthetic coalescing/Undo path; bare vendor values
+are opaque. Other platforms retain their existing input attribution.
+
+The fixed sandbox mapping publishes separate protected and vendor sequences and
+a bounded producer-side active-user count. Capture fences the protected sequence,
+processor/descriptor identity, committed parameter/preset epochs and restore
+revision. Vendor-only notifications can continue during `getState` and between
+acquisition and maintenance commit without discarding the blob. This saves one
+authoritative vendor snapshot, rather than requiring Animator to stop. The usual
+stopped transport reservation and bounded vendor-state deadline still apply.
+Later vendor changes remain eligible for the next capture. Protected event loss,
+an active user gesture, unacknowledged user values, restore failure and malformed
+user boundaries still block capture. Vendor-only ring loss is recoverable and does
+not erase an active user Begin. Vendor notifications following WindowClosed do
+not make Close fail; protected notifications still invalidate that boundary.
+
+The existing CommandBus maintenance path commits the captured blob and clears
+superseded parameter overrides atomically. No project schema or automation RPC
+changes, direct state edits, audio-thread allocations/locks or new dependency are
+introduced. Parent and sidecar must use the same extended mapping layout.
+
+Input attribution is intentionally limited to host-observed native messages. An
+accessibility or vendor-asynchronous change without such a message is persisted
+as opaque state and is not promised a parameter Undo entry. The vendor's blob is
+a sampled snapshot; it does not promise that an animation will stop changing
+after Save. A vendor call can still use its existing 90-second deadline. Actual
+sample loading remains separate from blob restoration: the first Massive X
+offline pass was silent, while a later pass on the retained instance sounded.

@@ -568,6 +568,17 @@ struct LoadedModule {
 
 using EditorEventCallback = void (*)(void*, uint32_t, uint32_t, double, uint64_t);
 
+// Only the child UI message pump enters these scopes. A preset restart marks
+// the current input as a vendor transition; callbacks from that same browser
+// click must not acquire user-gesture ownership of Animator's permanent stream.
+static std::atomic<uint64_t> editor_input_sequence {0};
+static thread_local uint32_t editor_input_depth = 0;
+extern "C" void float_vst3_editor_input_begin() {
+    editor_input_sequence.fetch_add(1, std::memory_order_relaxed);
+    ++editor_input_depth;
+}
+extern "C" void float_vst3_editor_input_end() { if (editor_input_depth) --editor_input_depth; }
+
 class FloatComponentHandler final : public IComponentHandler {
 public:
     explicit FloatComponentHandler(std::atomic<uint32_t>* restart_flags = nullptr)
@@ -580,6 +591,40 @@ public:
     void set_editor_event_sink(void* context, EditorEventCallback callback) {
         editor_context = context;
         editor_callback = callback;
+    }
+
+    void enable_native_input_attribution() { attribute_native_input = true; }
+
+#if defined(FLOAT_VST3_WINDOWS)
+    static bool physical_input_active() {
+        DWORD foreground_process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
+        if (foreground_process != GetCurrentProcessId()) return false;
+        // Only documented keys; reserved OEM codes can have a permanent high
+        // bit. A held drag remains user input if Qt defers its Begin callback
+        // until after DispatchMessage has returned.
+        constexpr int keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1,
+            VK_XBUTTON2, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_SPACE,
+            VK_TAB, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_HOME, VK_END,
+            VK_PRIOR, VK_NEXT, VK_DELETE, VK_BACK, VK_ESCAPE};
+        for (int key : keys) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        for (int key = '0'; key <= '9'; ++key) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        for (int key = 'A'; key <= 'Z'; ++key) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        return false;
+    }
+#endif
+
+    bool user_input_active() const {
+#if defined(FLOAT_VST3_WINDOWS)
+        if (attribute_native_input) {
+            return std::this_thread::get_id() == ui_thread &&
+                (editor_input_depth != 0 || physical_input_active()) &&
+                (!vendor_transition.load(std::memory_order_acquire) ||
+                 editor_input_sequence.load(std::memory_order_relaxed) >
+                    vendor_transition_input.load(std::memory_order_acquire));
+        }
+#endif
+        return true;
     }
 
     void suppress_parameter_echo(ParamID parameter, ParamValue value) {
@@ -649,14 +694,22 @@ public:
     uint32 PLUGIN_API release() override { return 1000; }
 
     tresult PLUGIN_API beginEdit(ParamID parameter) override {
+        return begin_edit(parameter, user_input_active());
+    }
+
+    tresult begin_edit(ParamID parameter, bool user_input) {
         if (editor_callback) {
             // Repeated BeginEdit for an already-open parameter is a duplicate
             // notification, not a replacement gesture. Keep the original ID so
             // the eventual PerformEdit/EndEdit still closes the decoder's slot.
-            if (gesture_slot(parameter, false)) return kResultOk;
+            if (auto* old = gesture_slot(parameter, false)) {
+                if (!old->external || !user_input) return kResultOk;
+                old->active = false;
+            }
             auto *slot = gesture_slot(parameter, true);
             const uint64_t gesture = slot ? (slot->gesture = allocate_gesture()) : 0;
-            editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
+            if (slot) slot->external = !user_input;
+            editor_callback(editor_context, user_input ? 1 : 8, static_cast<uint32_t>(parameter), 0.0,
                             gesture);
         }
         return kResultOk;
@@ -666,9 +719,15 @@ public:
             if (consume_parameter_echo(parameter, value)) return kResultOk;
             const auto *slot = gesture_slot(parameter, false);
             if (slot) {
-                editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
+                editor_callback(editor_context, slot->external ? 8 : 2, static_cast<uint32_t>(parameter), value,
                                 slot->gesture);
             } else {
+#if defined(FLOAT_VST3_WINDOWS)
+                if (attribute_native_input && !user_input_active()) {
+                    editor_callback(editor_context, 8, static_cast<uint32_t>(parameter), value, 0);
+                    return kResultOk;
+                }
+#endif
                 // Some controllers report a value without beginEdit/endEdit.
                 // Give each such edit a complete, nonzero gesture so the host can
                 // commit it without leaving a gesture slot active.
@@ -686,7 +745,8 @@ public:
     tresult PLUGIN_API endEdit(ParamID parameter) override {
         if (editor_callback) {
             const auto *slot = gesture_slot(parameter, false);
-            editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
+            const bool external = slot ? slot->external : attribute_native_input && !user_input_active();
+            editor_callback(editor_context, external ? 8 : 3, static_cast<uint32_t>(parameter), 0.0,
                             slot ? slot->gesture : 0);
         }
         if (auto *slot = gesture_slot(parameter, false)) {
@@ -696,6 +756,16 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (flags & (kParamValuesChanged | kReloadComponent)) {
+            // restartComponent may originate on a vendor worker. Publish a
+            // fence without racing the controller's UI input classification.
+            vendor_transition_input.store(editor_input_sequence.load(std::memory_order_relaxed),
+                                          std::memory_order_release);
+            vendor_transition.store(true, std::memory_order_release);
+        }
+        if (editor_callback && (flags & (kParamValuesChanged | kReloadComponent))) {
+            editor_callback(editor_context, 8, 0, 0.0, 0);
+        }
         if (restart_flags) {
             // Only the SDK-defined restart bits; the host keeps its own
             // control bits (worker pause handshake) in the upper half.
@@ -715,6 +785,7 @@ private:
         ParamID parameter {kNoParamId};
         uint64_t gesture {0};
         bool active {false};
+        bool external {false};
     };
 
     struct EchoSlot {
@@ -761,6 +832,10 @@ private:
     EditorEventCallback editor_callback {nullptr};
     uint64_t next_gesture {1};
     std::array<GestureSlot, 32> gestures {};
+    bool attribute_native_input {false};
+    std::atomic<bool> vendor_transition {false};
+    std::atomic<uint64_t> vendor_transition_input {0};
+    const std::thread::id ui_thread {std::this_thread::get_id()};
     std::mutex echo_mutex;
     std::array<EchoSlot, kSuppressedEchoCapacity> echoes {};
 };
@@ -1382,6 +1457,7 @@ void float_vst3_set_editor_event_sink(FloatVst3Handle* handle, void* context,
                                       EditorEventCallback callback) {
     if (handle) {
         handle->handler.set_editor_event_sink(context, callback);
+        handle->handler.enable_native_input_attribution();
     }
 }
 
@@ -1612,6 +1688,75 @@ int32_t float_vst3_test_editor_gesture_sequence() {
     for (size_t index = 0; index < 32; ++index) {
         if (full_probe.events[index].gesture == bare_begin.gesture) return 0;
     }
+    FloatComponentHandler attributed_handler;
+    FloatVst3GestureProbe attributed_probe {};
+    attributed_handler.set_editor_event_sink(&attributed_probe, float_vst3_gesture_probe_callback);
+    attributed_handler.begin_edit(20, false); // Animator, without a user input.
+    attributed_handler.performEdit(20, 0.6);
+    attributed_handler.begin_edit(21, true); // Genuine drag during animation.
+    attributed_handler.performEdit(21, 0.7);
+    attributed_handler.performEdit(20, 0.5);
+    attributed_handler.endEdit(21);
+    attributed_handler.restartComponent(kParamValuesChanged);
+    if (attributed_probe.count != 7) return 0;
+    const uint32_t expected_kinds[] = {8, 8, 1, 2, 8, 3, 8};
+    for (size_t index = 0; index < 7; ++index) {
+        if (attributed_probe.events[index].kind != expected_kinds[index]) return 0;
+    }
+    // A later real drag can take over the same animated parameter; it keeps
+    // a new protected Begin/Perform/End instead of inheriting Animator's ID.
+    attributed_handler.begin_edit(20, true);
+    attributed_handler.performEdit(20, 0.9);
+    attributed_handler.endEdit(20);
+    if (attributed_probe.count != 10 || attributed_probe.events[7].kind != 1 ||
+        attributed_probe.events[8].kind != 2 || attributed_probe.events[9].kind != 3 ||
+        attributed_probe.events[7].gesture == attributed_probe.events[0].gesture) return 0;
+    // Preset-sized bursts use real handler Begin/Perform/End decoding, not
+    // preclassified fake transport events. Every slot must become reusable.
+    for (ParamID parameter = 1000; parameter < 6000; ++parameter) {
+        attributed_probe.count = 0;
+        attributed_handler.begin_edit(parameter, false);
+        attributed_handler.performEdit(parameter, 0.5);
+        attributed_handler.endEdit(parameter);
+        if (attributed_probe.count != 3) return 0;
+        for (size_t index = 0; index < 3; ++index) {
+            if (attributed_probe.events[index].kind != 8) return 0;
+        }
+    }
+#if defined(FLOAT_VST3_WINDOWS)
+    FloatComponentHandler input_handler;
+    FloatVst3GestureProbe input_probe {};
+    input_handler.set_editor_event_sink(&input_probe, float_vst3_gesture_probe_callback);
+    input_handler.enable_native_input_attribution();
+    float_vst3_editor_input_begin();
+    input_handler.beginEdit(30); // User already dragging when vendor restarts.
+    input_handler.restartComponent(kParamValuesChanged);
+    input_handler.beginEdit(20); // Animator starts during this browser input.
+    input_handler.performEdit(20, 0.5);
+    input_handler.performEdit(30, 0.8);
+    input_handler.endEdit(30);
+    float_vst3_editor_input_end();
+    const uint32_t input_kinds[] = {1, 8, 8, 8, 2, 3};
+    if (input_probe.count != 6) return 0;
+    for (size_t index = 0; index < 6; ++index) {
+        if (input_probe.events[index].kind != input_kinds[index]) return 0;
+    }
+    float_vst3_editor_input_begin();
+    input_handler.beginEdit(20); // A later user input can drag the same macro.
+    input_handler.performEdit(20, 0.7);
+    input_handler.endEdit(20);
+    float_vst3_editor_input_end();
+    if (input_probe.count != 9 || input_probe.events[6].kind != 1 ||
+        input_probe.events[7].kind != 2 || input_probe.events[8].kind != 3) return 0;
+    input_handler.restartComponent(kParamValuesChanged);
+    // Simulate 30 Hz vendor-only frames indefinitely without waiting in tests.
+    // No quiet frame or synthetic user End is needed to keep this classified.
+    for (size_t frame = 0; frame < 3000; ++frame) {
+        input_probe.count = 0;
+        input_handler.performEdit(40, static_cast<double>(frame % 30) / 30.0);
+        if (input_probe.count != 1 || input_probe.events[0].kind != 8) return 0;
+    }
+#endif
     return 1;
 }
 

@@ -68,6 +68,7 @@ fn main() {
             .flag_if_supported("/utf-8");
         // FUID::generate (funknown.cpp) calls CoCreateGuid.
         println!("cargo:rustc-link-lib=ole32");
+        println!("cargo:rustc-link-lib=user32");
     } else {
         build.define("FLOAT_VST3_POSIX", None);
         println!("cargo:rustc-link-lib=dl");

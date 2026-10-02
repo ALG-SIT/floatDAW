@@ -41,6 +41,14 @@ impl NativePluginEditor {
     pub fn drain_events(&self, maximum: usize) -> SandboxEditorEventBatch {
         self.chain.drain_editor_events(maximum)
     }
+    /// Whether this callback represents opaque vendor state, without a user gesture.
+    pub fn is_external_event(&self, kind: SandboxEditorEventKind) -> bool {
+        self.chain.is_external_editor_event(kind)
+    }
+    /// Whether a real user gesture still awaits its End callback.
+    pub fn has_active_user_gesture(&self) -> bool {
+        self.chain.editor_has_active_user_gesture()
+    }
     /// Acknowledges events after their CommandBus effects and rollbacks finish.
     pub fn acknowledge_events(&self, publication_sequence: u64) -> bool {
         self.chain.acknowledge_editor_events(publication_sequence)
