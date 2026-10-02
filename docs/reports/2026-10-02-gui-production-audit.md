@@ -301,6 +301,12 @@ transportの8テストは、実ソースを単独でコンパイルし、Rust 1.
 
 これらの修正後のGitHub Actions結果は、PRのチェックを参照する。警告の抑制、品質ゲートの無効化、最低対応バージョンの引き上げは行っていない。
 
+### テスト終了時のグラフ解放
+
+Linuxのworkspaceテストでは、sandboxのメモリーロックが上限に達して失敗した。追加したruntime・serviceテストの一部が明示的なshutdownを呼ばずに終了していた。basedropはCollectorの単純なdropでは割り当てを解放しないため、ロック済みの共有メモリーが次のテストまで残っていた。
+
+テストを製品と同じ終了順序へ修正し、RT processorを先に破棄してからruntime・serviceをshutdownする。メモリーロックを外したり、CIの上限を引き上げたりする変更は行わない。ローカルでも`ulimit -l 8192`で失敗を再現し、修正後は同じ8 MiB制限でengineのlibテスト99件が成功した（`engine-fixture-memlock8m.log`、`engine-fixture-memlock8m-final.log`）。同じ制限でengine全体も242件成功・4件ignoredとなり、Rust 1.99の対象strict Clippyも成功した（`engine-fixture-memlock8m-all.log`、`clippy-engine-fixture-shutdown-final.log`）。
+
 ## 独立レビューの範囲
 
 Gemini 3.8 Flash、Muse Spark 1.3 Contributor、Lunaの候補は、Coordinatorが実コードと試験で採否を確認した。Claude Code Opus 5.5とSonnet 5.5による途中版のソースレビューも行い、Opusの一部セッションでは実Float画面の独立撮影を確認した。独立撮影の成功を入力操作の成功とは扱わない。

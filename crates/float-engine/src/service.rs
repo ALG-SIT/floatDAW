@@ -3338,6 +3338,7 @@ mod offline_graph_cache_tests {
             "retained snapshots must remain immutable"
         );
         assert_eq!(changed.history.len(), 1);
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -3401,6 +3402,7 @@ mod offline_graph_cache_tests {
                 .get("vst3:0"),
             Some(&0.5),
         );
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -3494,6 +3496,7 @@ mod offline_graph_cache_tests {
             Some(&0.5)
         );
         assert!(!service.project().tracks()[0].chain()[0].enabled());
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -3568,6 +3571,7 @@ mod offline_graph_cache_tests {
                 .get("vst3:1"),
             Some(&(255.0 / 255.0))
         );
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -4045,6 +4049,7 @@ mod proposal_reuse_tests {
         );
         assert_eq!(service.project().tracks().len(), 1);
         assert_eq!(draft.project().tracks().len(), 2);
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6317,6 +6322,7 @@ mod async_plugin_capture_tests {
         previous = service.plugin_editor_epochs.preset(instance);
         service.redo(&policy, true).unwrap();
         assert!(service.plugin_editor_epochs.preset(instance) > previous);
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6352,6 +6358,7 @@ mod async_plugin_capture_tests {
         assert_eq!(service.snapshot().revision(), before);
         assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6426,6 +6433,7 @@ mod async_plugin_capture_tests {
             );
         }
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6486,6 +6494,7 @@ mod async_plugin_capture_tests {
             autosave.base_manifest_hash.as_deref(),
             Some(replacement_hash.as_str())
         );
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6527,6 +6536,7 @@ mod async_plugin_capture_tests {
             }
         }
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6568,6 +6578,7 @@ mod async_plugin_capture_tests {
         assert!(float_persist::latest_valid_autosave(dir.path()).is_some());
         assert!(!dir.path().join(float_persist::PLUGIN_STATE_DIR).exists());
         assert!(!dir.path().join("manifests/current.json").exists());
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6613,6 +6624,7 @@ mod async_plugin_capture_tests {
             std::fs::read(dir.path().join(float_persist::PLUGIN_STATE_DIR)).unwrap(),
             b"blocked directory"
         );
+        service.shutdown().unwrap();
     }
 
     #[test]
@@ -6659,6 +6671,7 @@ mod async_plugin_capture_tests {
             b"valid blob"
         );
         assert!(blocked_path.is_dir());
+        service.shutdown().unwrap();
     }
 
     fn fixture() -> (EngineService, TrackId, Vec<InstanceId>) {

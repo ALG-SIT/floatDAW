@@ -1201,6 +1201,8 @@ mod plugin_parameter_cache_tests {
         rt.process(&mut [0.0_f32; 256]);
         let after_rt_write = runtime.graph.plugin_parameters();
         assert!(Arc::ptr_eq(&initial, &after_rt_write));
+        drop(rt);
+        runtime.shutdown().unwrap();
     }
 
     #[test]
@@ -1228,6 +1230,8 @@ mod plugin_parameter_cache_tests {
         assert_eq!(rt.timeline_epoch, initial + 4);
         rt.process(&mut output);
         assert_eq!(rt.timeline_epoch, initial + 5);
+        drop(rt);
+        runtime.shutdown().unwrap();
     }
 
     #[test]
@@ -1250,6 +1254,7 @@ mod plugin_parameter_cache_tests {
             !before.contains_key(&extra),
             "retained maps remain immutable"
         );
+        runtime.shutdown().unwrap();
     }
 
     #[test]
@@ -1288,5 +1293,6 @@ mod plugin_parameter_cache_tests {
         );
         assert!(runtime.transport.is_recording());
         drop(recording);
+        runtime.shutdown().unwrap();
     }
 }
