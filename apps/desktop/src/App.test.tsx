@@ -13,6 +13,8 @@ import {
   makeSetEffectParamCommand,
   BUILTIN_EFFECT_CATALOG,
   makeInsertBuiltinEffectCommand,
+  makeInsertPluginCommand,
+  makeInsertOrReplaceInstrumentCommand,
   makeReplaceEffectChainCommand,
   isDestructiveBatch,
   isInstrumentEffect,
@@ -43,6 +45,8 @@ import {
   canUseAdjustRouting,
   buildHttpMcpDescriptor,
   buildStdioMcpConfig,
+  primaryShortcutLabel,
+  isPrimaryShortcut,
 } from "./App";
 import type {
   Batch,
@@ -50,6 +54,7 @@ import type {
   Draft,
   EffectInstance,
   ParameterMetadata,
+  PluginCatalogEntry,
   PluginHealthView,
   TrackDetail,
 } from "./types";
@@ -422,6 +427,24 @@ describe("built-in effect chain helpers", () => {
       payload: { track: "track-fx", plugin_ids: ["builtin:float.delay", "builtin:float.eq"] },
     });
   });
+
+  it("inserts a catalog VST3 effect through insert_effect with its stable plugin id", () => {
+    expect(makeInsertPluginCommand(
+      "track-fx",
+      "vst3:5653544F7A6F6E65657175616C697A",
+      "ozone-id",
+      2,
+      "Ozone 11 Equalizer",
+    ).commands[0]).toEqual({
+      kind: "insert_effect",
+      payload: {
+        track: "track-fx",
+        instance: "ozone-id",
+        plugin_id: "vst3:5653544F7A6F6E65657175616C697A",
+        at: 2,
+      },
+    });
+  });
 });
 
 describe("piano roll command helpers", () => {
@@ -627,5 +650,68 @@ describe("instrument and destructive batch helpers", () => {
       commands: [{ kind: "add_track", payload: { id: "tr-2", kind: "midi", name: "MIDI 2" } }],
     };
     expect(isDestructiveBatch(addTrackBatch)).toBe(false);
+  });
+
+  it("replaces an existing instrument while preserving the following effect order", () => {
+    const track = {
+      track_id: "midi-track",
+      kind: "midi",
+      effects: [
+        {
+          id: "synth-id",
+          plugin_id: { backend: "built_in", id: "float.synth" },
+          stable_slot_id: "synth",
+          state_ref: null,
+          latency_samples: 0,
+          enabled: true,
+          params: {},
+        },
+        {
+          id: "eq-id",
+          plugin_id: { backend: "built_in", id: "float.eq" },
+          stable_slot_id: "eq",
+          state_ref: null,
+          latency_samples: 0,
+          enabled: true,
+          params: {},
+        },
+      ],
+    } as TrackDetail;
+    const catalog: PluginCatalogEntry[] = [{
+      id: "vst3:KONTAKT8CLASSID",
+      backend: "vst3",
+      name: "Kontakt 8",
+      role: "instrument",
+      available: true,
+      enabled: true,
+      bundle_path: "C:\\Program Files\\Common Files\\VST3\\Kontakt 8.vst3",
+    }];
+
+    expect(makeInsertOrReplaceInstrumentCommand(
+      track,
+      catalog[0].id,
+      "new-instance",
+      catalog[0].name,
+      catalog,
+    ).commands[0]).toEqual({
+      kind: "replace_plugin_chain",
+      payload: {
+        track: "midi-track",
+        plugin_ids: ["vst3:KONTAKT8CLASSID", "builtin:float.eq"],
+      },
+    });
+  });
+});
+
+describe("platform shortcut labels", () => {
+  it("uses Ctrl on Windows/Linux and Command on Apple platforms", () => {
+    expect(primaryShortcutLabel("F", "Win32")).toBe("Ctrl+F");
+    expect(primaryShortcutLabel("F", "Linux x86_64")).toBe("Ctrl+F");
+    expect(primaryShortcutLabel("F", "MacIntel")).toBe("⌘F");
+  });
+
+  it("recognizes the Windows Ctrl+F event used to focus Browser search", () => {
+    expect(isPrimaryShortcut({ ctrlKey: true, metaKey: false, key: "f" }, "f")).toBe(true);
+    expect(isPrimaryShortcut({ ctrlKey: false, metaKey: false, key: "f" }, "f")).toBe(false);
   });
 });
