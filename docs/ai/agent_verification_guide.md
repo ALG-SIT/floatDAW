@@ -69,7 +69,7 @@ Windows で `floatctl launch` の出力をパイプしても、ランタイム�
 ネイティブエディタは GUI 起動時のみ `open_plugin_editor` で開け、子プロセスの HWND として現れる。
 Windows の DPI 検証では、その実行時の `GetDpiForWindow` / ウィンドウの awareness と
 物理 client サイズを記録する。対応ビューは PMv2 と content scale、非対応・拒否ビューは
-unaware 窓を Windows が拡大する（[ADR-0096](../adr/0096-windows-vst3-editor-dpi.md)）。
+unaware 窓を Windows が拡大する（[ADR-0097](../adr/0097-windows-vst3-editor-dpi.md)）。
 `getSize` / `onSize` は窓内の座標系、Windows sandbox の open/status/resize は物理 px。
 撮影側も DPI-aware にして `GetWindowRect` と画面コピーを行い、窓だけが大きくなって
 描画が一部に残っていないこと、文字サイズ、再オープン後の表示を画像で確認する。

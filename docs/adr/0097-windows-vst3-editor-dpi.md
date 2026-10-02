@@ -1,4 +1,4 @@
-# ADR-0096: Per-view Windows VST3 editor DPI hosting
+# ADR-0097: Per-view Windows VST3 editor DPI hosting
 
 - Status: Accepted
 - Date: 2026-10-02

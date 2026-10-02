@@ -122,7 +122,7 @@ Windows で動かないこと、および未検証の範囲。
   明示的に返すビューは Per-Monitor DPI v2、非対応・拒否ビューは DPI-unaware の mixed
   hosting で Windows が拡大する。Ozone 10 の OpenGL 描画を含め正しく拡大するため、
   子プロセスの既定は unaware、GUI スレッドは PMv2 とする
-  （[ADR-0096](adr/0096-windows-vst3-editor-dpi.md)）。Bitmap 拡大は多少ぼやける。
+  （[ADR-0097](adr/0097-windows-vst3-editor-dpi.md)）。Bitmap 拡大は多少ぼやける。
   複数モニター間の移動・実行中の DPI 設定変更は未検証。
 - **プラグイン補助バイナリは同梱される**。`npm run bundle` は
   `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの

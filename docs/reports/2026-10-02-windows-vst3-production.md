@@ -87,7 +87,7 @@ Windows では VST3 SDK ブリッジがビルドされず（`build.rs` が早期
   コントローラへ届きうる。今回の症状の原因ではなかったが、VST3 のスレッド規約上の
   リスクとして別途対応を推奨する。
 - **DPI（Task C 追補）**: Ozone 10 本体・EQ はスケール対応インターフェースを公開しない。
-  [ADR-0096](../adr/0096-windows-vst3-editor-dpi.md) の per-view mixed hosting と子プロセスの
+  [ADR-0097](../adr/0097-windows-vst3-editor-dpi.md) の per-view mixed hosting と子プロセスの
   unaware 既定で拡大する。今回の画面実測は 192 DPI（200%）で、本体の物理 client は
   1130×553 → 2260×1106、EQ は 1130×470 → 2260×940。PMv2 プロセスのまま窓だけを
   unaware にすると OpenGL の描画が小さく黒い領域に残るため、この構成は不採用。
