@@ -68,36 +68,28 @@ Windows では VST3 SDK ブリッジがビルドされず（`build.rs` が早期
   SDK バンドルを有効にした `cargo test --workspace -- --test-threads=1` が 955 passed / 0 failed /
   8 ignored。`npm test` 525 passed、`npm run build` 成功。
 
-## 未解決・既知の制約
+## 2026-10-03 追補（GPT-6.1-Sol による未解決項目の解消）
 
-- **Massive X のプリセット読込が完了しない（このマシン）**: 既定プリセット・UI で選んだ
-  プリセット・復元した state のいずれでも、プリセット名横のスピナーが止まらず出力は
-  完全なゼロ。Steinberg SDK の参照ホスト `editorhost`（`ConnectionProxy` 使用）でも同じく
-  読込が完了しないことを確認した。後続調査では変更前の Float で Bassy Circuit の読込と
-  発音に成功したため、「Float のホスト実装起因ではない」という断定は撤回する。
-  ConnectionProxy 化と STA COM 初期化の対照実験でも変化しなかった（変更は不採用）。
-  Native Access のコンテンツ／データベース、NTKDaemon との通信など環境側の確認が必要。
-  当日の早い時間に短く発音した回があり、タイミング依存の可能性も残る。
-  後続の [Massive X / Kontakt 調査](2026-10-02-massive-x-kontakt-investigation.md) で、
-  MSIX 継承による NI データベースの異なる参照先、別製品の Factory Library 未導入、
-  Bassy Circuit の RT peak 0.369 と未解決の state capture 不完全を記録した。
-  安定した初期化・保存復元と正確な根本原因は未確定。
-- **コンポーネント／コントローラの直接接続**: `IConnectionPoint` を SDK の
-  `ConnectionProxy` を介さず直接つないでおり、処理スレッドからの `notify` が UI スレッド外で
-  コントローラへ届きうる。今回の症状の原因ではなかったが、VST3 のスレッド規約上の
-  リスクとして別途対応を推奨する。
-- **DPI（Task C 追補）**: Ozone 10 本体・EQ はスケール対応インターフェースを公開しない。
-  [ADR-0097](../adr/0097-windows-vst3-editor-dpi.md) の per-view mixed hosting と子プロセスの
-  unaware 既定で拡大する。今回の画面実測は 192 DPI（200%）で、本体の物理 client は
-  1130×553 → 2260×1106、EQ は 1130×470 → 2260×940。PMv2 プロセスのまま窓だけを
-  unaware にすると OpenGL の描画が小さく黒い領域に残るため、この構成は不採用。
-  Yamaha/Kontakt/Massive X の対応ビューは PMv2 を維持する。150% 実画面とモニター間移動は未確認。
-- **楽器の二重挿入**: Core はバックエンド ID から VST3 楽器を判別できず
-  `MultipleInstruments` 検証をすり抜ける。UI は置換方式にしたが、RPC/AI 経由では
-  Float Synth と Massive X が直列に入る構成を作れる。カタログの役割情報を使った検証が必要。
-- **非対話 GUI の終了**: automation の `shutdown` は未保存変更を確認なしで破棄する
-  （autosave は残る）。検証手順上は既知の挙動。
-- Kontakt は後続調査で Factory Library 2 の Grand Piano をロードし、RT peak 0.5516、
-  保存後・再読込後の非無音オフラインレンダを確認した（詳細は上記調査）。
-- 実機 ASIO、長時間負荷、インストーラ版での VST3、マルチモニタ間の DPI 変更、
-  人間による試聴は未実施。GitHub Actions は未実行（未 push）。
+| 項目 | 結果 |
+|---|---|
+| コンポーネント／コントローラの直接接続 | UI スレッドに固定したプロキシ経由に変更。UI スレッドの `notify` は同期転送、他スレッドは SDK 参照ホストと同じく `kResultFalse`（ADR-0033 追補）。実プラグイン4種の処理・state 復元を確認 |
+| Ozone 10 の DPI | Ozone は `IPlugViewContentScaleSupport` を実装していなかった（従来は存在しないメソッドへの呼び出しを成功扱い）。非対応ビューのみ Windows のビットマップ拡大へ（[ADR-0097](../adr/0097-windows-vst3-editor-dpi.md)）。対応ビュー（Yamaha/Kontakt/Massive X）は PMv2 のまま |
+| 楽器の二重挿入 | Service が sandbox READY とスキャン情報から解決した役割で Core が検証。RPC/AI 経由でも Batch 全体を拒否（ADR-0096）。既存の不正プロジェクトは読込可能で警告 |
+| エディタ名がクラス ID | カタログの製品名を使用 |
+| `shutdown` の未保存破棄 | 挙動は維持し、応答に `unsaved_changes_discarded` 等を追加 |
+| 編集中のプリセット変更が保存されない | Massive X の Animator が `beginEdit` 後に `endEdit` なしで値を送り続け、未完了のユーザージェスチャと誤認していた。実入力由来の操作のみを保護し、ベンダー由来の値は外部 state として扱う（ADR-0095 追補）。Bassy Circuit を保存→再読込で復元・RT 発音（peak 0.39〜0.48） |
+| コールド状態のオフラインレンダ無音 | 生成直後のオフライン用インスタンスがベンダーの非同期読込を待たずにレンダしていた。初回は最大5秒の実時間ペース準備を行い、読込未確認の警告を付与（ADR-0098）。Massive X 初回プレビュー -16.8 LUFS、Kontakt -20.3 LUFS。SDK 音源はビット一致 |
+| Massive X が鳴らない（環境） | NI のコンテンツ／インデックス状態に依存。Massive X Factory Library は未インストール。Claude デスクトップアプリ配下のプロセスでは `%LOCALAPPDATA%` がパッケージ用の場所へリダイレクトされ、NI データベースが分かれる（[調査](2026-10-02-massive-x-kontakt-investigation.md)） |
+| Kontakt の発音 | Factory Library 2 の Grand Piano で RT・オフライン・保存復元とも発音 |
+
+統合後のゲート: `cargo fmt --check`、workspace Clippy（`-D warnings`）、SDK バンドル有効の
+`cargo test --workspace -- --test-threads=1` 988 passed / 0 failed / 8 ignored、
+ゴールデンレンダ不変、`npm test` 525 passed、`npm run build` 成功。
+
+## 残る制約
+
+- Massive X の安定した初期化は NI 側の環境（Factory Library、インデックス、起動コンテキスト）に依存する。
+- オフラインの準備時間（5 秒）は読込完了の保証ではない。それ以上かかる音源は無音になり得るため、警告で示す。
+- Massive X のマクロをユーザーが実際にドラッグした場合の保護ジェスチャ／Undo は、決定的テストでのみ検証済み。
+- 150% の実画面、モニター間の DPI 変更、実機 ASIO、長時間負荷、インストーラ版、人間による試聴は未実施。
+- GitHub Actions は未実行（未 push）。
