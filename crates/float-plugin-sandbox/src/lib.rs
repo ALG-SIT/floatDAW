@@ -4849,7 +4849,9 @@ pub fn run_vst3_audio_child_with_options(
                         .health()
                         .store(HEALTH_INTENTIONALLY_CLOSED, Ordering::Release);
                     if let Some(view) = active_view.as_mut() {
-                        view.close_before_window_drop(|| drop(active_editor.take()));
+                        view.close_before_window_drop(|| {
+                            let _closed_window = active_editor.take();
+                        });
                     } else {
                         active_editor = None;
                     }
@@ -4945,6 +4947,7 @@ pub fn run_vst3_audio_child_with_options(
                             }
                         }
                     } else {
+                        #[cfg(target_os = "macos")]
                         let view_setup_started = Instant::now();
                         if active_view.is_none() {
                             active_view = editor_host.create_view().map(AttachedVst3View::new);
@@ -5138,9 +5141,11 @@ pub fn run_vst3_audio_child_with_options(
         }
     }
     if let Some(view) = active_view.as_mut() {
-        view.close_before_window_drop(|| drop(active_editor.take()));
+        view.close_before_window_drop(|| {
+            let _closed_window = active_editor.take();
+        });
     } else {
-        drop(active_editor.take());
+        let _closed_window = active_editor.take();
     }
     // Release IPlugView while the controller handle is still retained by
     // editor_host, then join the worker that owns Vst3Processor.

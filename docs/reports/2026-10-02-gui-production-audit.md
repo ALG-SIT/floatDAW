@@ -264,9 +264,11 @@ WKWebViewのevent-loss E2Eは、保存状態からの再同期が欠落再現を
 
 ### 非macOSの画面API
 
-ネイティブ画面のshow・hideがmacOS側にしかなく、LinuxとWindowsでコンパイルできなかった。非対応OSでは明示的にエラーを返す定義を追加し、表示・非表示・focus・resizeを成功扱いにしない回帰テストを追加した。macOSの実装は変更していない。
+ネイティブ画面のshow・hideがmacOS側にしかなく、LinuxとWindowsでコンパイルできなかった。非対応OSでは明示的にエラーを返す定義を追加し、表示・非表示・focus・resizeを成功扱いにしない回帰テストを追加した。show・hideのmacOS実装は変更していない。
 
 修正後のCIでは、macOS・Windowsのビルド、LinuxのMiri、headless受け入れ、ブラウザー操作が成功した。非対応OS用のRust回帰は、Linuxのworkspaceテストで確認する。
+
+Linuxのstrict Clippyでは、macOS専用の計測変数と、非macOSで破棄処理を持たない型への明示的なdropも指摘された。計測変数をmacOS側に限定し、ウィンドウの保持スロットから取り出した値を終了スコープで破棄する形へ整理した。macOSのview切離し→window破棄の順序は維持する。対象sandboxのテストと、Rust 1.99のworkspace strict Clippyは成功した（`tests-platform-lifecycle-pr-final.log`、`clippy-platform-workspace-pr-final.log`）。
 
 ### Linuxのファイル監視fixture
 
@@ -285,7 +287,7 @@ Rust 1.99のClippyでは、今回追加した`fetch_update`の非推奨化と、
 | 修正後の確認 | 結果 | 証拠 |
 | --- | --- | --- |
 | Rust 1.90・1.99のfmt | 両方成功 | `fmt-rust190-cas-final.log`、`fmt-rust199-cas-final.log` |
-| Rust 1.99のworkspace strict Clippy | 成功 | `clippy-rust199-cas-final.log` |
+| Rust 1.99のworkspace strict Clippy | 成功 | `clippy-platform-workspace-pr-final.log` |
 | engine全体 | 242件成功、4件ignored | `engine-cas-msrv-compatible.log` |
 | スライス修正後のplayback_phase0 | 81件成功、2件ignored。engine全体の結果と重複するため加算しない | `playback-cas-final.log` |
 | Miri shared_cell gateの再実行 | 1件成功 | `miri-cas-final.log` |
