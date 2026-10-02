@@ -3,6 +3,59 @@
 #[cfg(any(target_os = "macos", windows))]
 use std::ffi::c_void;
 
+/// Coordinate and scaling contract selected independently for each Windows view.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorDpiMode {
+    /// The plug-in acknowledged content scaling; VST3 dimensions are physical pixels.
+    PerMonitor,
+    /// Windows stretches a 96-DPI view; VST3 dimensions are logical pixels.
+    BitmapScaled,
+}
+
+#[cfg(windows)]
+impl EditorDpiMode {
+    /// Selects native scaling only after an explicit VST3 acknowledgement.
+    pub fn from_scale_acknowledgement(accepted: bool) -> Self {
+        if accepted {
+            Self::PerMonitor
+        } else {
+            Self::BitmapScaled
+        }
+    }
+
+    /// Scale of plug-in content inside its own coordinate system.
+    pub fn content_scale(self, dpi: u32) -> f32 {
+        match self {
+            Self::PerMonitor => dpi.max(96) as f32 / 96.0,
+            Self::BitmapScaled => 1.0,
+        }
+    }
+
+    /// Converts a VST3 dimension to the physical-pixel editor protocol.
+    pub fn view_to_physical(self, dimension: i32, dpi: u32) -> i32 {
+        match self {
+            Self::PerMonitor => dimension.max(1),
+            Self::BitmapScaled => scale_dimension(dimension, dpi.max(96), 96),
+        }
+    }
+
+    /// Converts a physical-pixel resize request to the view's coordinate system.
+    pub fn physical_to_view(self, dimension: i32, dpi: u32) -> i32 {
+        match self {
+            Self::PerMonitor => dimension.max(1),
+            Self::BitmapScaled => scale_dimension(dimension, 96, dpi.max(96)),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn scale_dimension(dimension: i32, numerator: u32, denominator: u32) -> i32 {
+    ((i64::from(dimension.max(1)) * i64::from(numerator) + i64::from(denominator) / 2)
+        / i64::from(denominator))
+    .clamp(1, i64::from(i32::MAX)) as i32
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::{c_char, c_int, c_void};
@@ -42,39 +95,150 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use super::EditorDpiMode;
     use std::ffi::{c_int, c_void};
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::HiDpi::{
-        AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-        SetProcessDpiAwarenessContext,
+        AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
+        DPI_HOSTING_BEHAVIOR, DPI_HOSTING_BEHAVIOR_INVALID, DPI_HOSTING_BEHAVIOR_MIXED,
+        GetDpiForWindow, GetWindowDpiAwarenessContext, LogicalToPhysicalPointForPerMonitorDPI,
+        SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext, SetThreadDpiHostingBehavior,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
         DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, GetWindowThreadProcessId, IDC_ARROW, IsWindow, IsWindowVisible,
-        LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SIZE_MINIMIZED, SW_HIDE,
-        SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
-        WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-        WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW,
-        WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IDC_ARROW, IsWindow,
+        IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SIZE_MINIMIZED,
+        SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+        TranslateMessage, WM_CLOSE, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_SIZING,
+        WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT,
+        WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+        WS_THICKFRAME,
     };
 
     pub type ResizeCallback = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
     pub type ConstrainCallback = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
     pub type ScaleCallback = unsafe extern "C" fn(*mut c_void, f32) -> c_int;
 
+    /// Restores both thread settings on every exit, including errors and unwinding.
+    /// The Rc marker prevents restoration from another thread.
+    pub struct DpiScope {
+        previous: DPI_AWARENESS_CONTEXT,
+        hosting: DPI_HOSTING_BEHAVIOR,
+        _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    impl DpiScope {
+        fn enter(context: DPI_AWARENESS_CONTEXT, mixed: bool) -> Self {
+            // SAFETY: predefined or live HWND contexts are valid; these APIs affect
+            // only the calling GUI thread. Drop restores the returned values.
+            let previous = unsafe { SetThreadDpiAwarenessContext(context) };
+            let hosting = if mixed {
+                unsafe { SetThreadDpiHostingBehavior(DPI_HOSTING_BEHAVIOR_MIXED) }
+            } else {
+                DPI_HOSTING_BEHAVIOR_INVALID
+            };
+            Self {
+                previous,
+                hosting,
+                _thread: std::marker::PhantomData,
+            }
+        }
+
+        /// Enters the selected mode while creating a mixed-hosting window.
+        pub fn for_mode(mode: EditorDpiMode) -> Self {
+            let context = match mode {
+                EditorDpiMode::PerMonitor => DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                EditorDpiMode::BitmapScaled => DPI_AWARENESS_CONTEXT_UNAWARE,
+            };
+            Self::enter(context, true)
+        }
+
+        /// Enters a retained window's coordinate system without changing hosting behavior.
+        pub fn for_window(hwnd: HWND) -> Self {
+            // SAFETY: callers retain the child-owned HWND through this scope.
+            Self::enter(unsafe { GetWindowDpiAwarenessContext(hwnd) }, false)
+        }
+    }
+
+    impl Drop for DpiScope {
+        fn drop(&mut self) {
+            // SAFETY: the guard cannot cross threads and restores only values
+            // returned by the matching Win32 setters on this same thread.
+            unsafe {
+                if self.hosting != DPI_HOSTING_BEHAVIOR_INVALID {
+                    SetThreadDpiHostingBehavior(self.hosting);
+                }
+                if !self.previous.is_null() {
+                    SetThreadDpiAwarenessContext(self.previous);
+                }
+            }
+        }
+    }
+
     struct WindowState {
+        mode: EditorDpiMode,
         resize_context: *mut c_void,
         resize_callback: Option<ResizeCallback>,
         constrain_callback: Option<ConstrainCallback>,
         scale_callback: Option<ScaleCallback>,
         close_requested: bool,
+        frame_resize_serial: u64,
+    }
+
+    fn window_mode(hwnd: HWND) -> EditorDpiMode {
+        // SAFETY: HWND belongs to this child and is retained for the operation.
+        if unsafe {
+            AreDpiAwarenessContextsEqual(
+                GetWindowDpiAwarenessContext(hwnd),
+                DPI_AWARENESS_CONTEXT_UNAWARE,
+            )
+        } != 0
+        {
+            EditorDpiMode::BitmapScaled
+        } else {
+            EditorDpiMode::PerMonitor
+        }
+    }
+
+    fn physical_dpi(hwnd: HWND) -> u32 {
+        if window_mode(hwnd) == EditorDpiMode::PerMonitor {
+            return unsafe { GetDpiForWindow(hwnd) }.max(96);
+        }
+        let _dpi = DpiScope::for_window(hwnd);
+        let mut rect = RECT::default();
+        // SAFETY: live child HWND and a local logical-coordinate output.
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return 96;
+        }
+        // The transform rejects points outside the window. Use a segment inside
+        // its bounds, not the screen origin (which fails for a moved window).
+        let step = (rect.right - rect.left - 1).clamp(1, 96);
+        let mut origin = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut unit = POINT {
+            x: rect.left + step,
+            y: rect.top,
+        };
+        // SAFETY: our HWND is live and the points are local in/out values. This
+        // transform follows the HWND, independent of process/thread awareness.
+        // GetDpiForMonitor instead returns 96 for an unaware process, even when
+        // its current thread is PMv2, and cannot supply the bitmap stretch here.
+        if unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut origin) } == 0
+            || unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut unit) } == 0
+        {
+            return 96;
+        }
+        ((i64::from(unit.x - origin.x) * 96 + i64::from(step) / 2) / i64::from(step)).max(96) as u32
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -100,6 +264,7 @@ mod platform {
     }
 
     fn client_outer_size(hwnd: HWND, width: i32, height: i32) -> Option<(i32, i32)> {
+        let _dpi = DpiScope::for_window(hwnd);
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
         let mut rect = RECT {
             left: 0,
@@ -114,6 +279,7 @@ mod platform {
     }
 
     fn resize_client(hwnd: HWND, width: i32, height: i32) -> bool {
+        let _dpi = DpiScope::for_window(hwnd);
         let Some((outer_width, outer_height)) =
             client_outer_size(hwnd, width.max(1), height.max(1))
         else {
@@ -203,11 +369,26 @@ mod platform {
                 return 0;
             }
             WM_DPICHANGED => {
-                if let Some(state) = unsafe { state(hwnd) }
-                    && let Some(callback) = state.scale_callback
+                // Unaware HWNDs are stretched by Windows and do not normally
+                // receive this message. Never feed physical suggested bounds or
+                // monitor scaling back into their 96-DPI VST3 view.
+                if unsafe { state(hwnd) }
+                    .is_some_and(|state| state.mode == EditorDpiMode::BitmapScaled)
                 {
+                    return 0;
+                }
+                let scale_callback = unsafe { state(hwnd) }.and_then(|state| {
+                    state
+                        .scale_callback
+                        .map(|callback| (callback, state.resize_context, state.frame_resize_serial))
+                });
+                let mut resized_by_view = false;
+                if let Some((callback, context, serial)) = scale_callback {
                     let dpi = (wparam as u32 & 0xffff).max(96);
-                    let _ = unsafe { callback(state.resize_context, dpi as f32 / 96.0) };
+                    let _ =
+                        unsafe { callback(context, EditorDpiMode::PerMonitor.content_scale(dpi)) };
+                    resized_by_view = unsafe { state(hwnd) }
+                        .is_some_and(|state| state.frame_resize_serial != serial);
                 }
                 let suggested = lparam as *const RECT;
                 if let Some(rect) = unsafe { suggested.as_ref() } {
@@ -219,7 +400,13 @@ mod platform {
                             rect.top,
                             rect.right - rect.left,
                             rect.bottom - rect.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
+                            SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | if resized_by_view {
+                                    windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                                } else {
+                                    0
+                                },
                         )
                     };
                 }
@@ -263,24 +450,33 @@ mod platform {
     pub fn prepare_platform() {
         static PREPARED: OnceLock<()> = OnceLock::new();
         PREPARED.get_or_init(|| {
-            // This runs at float-plugin-host entry before any vendor DLL is loaded.
+            // This runs at child entry before vendor DLLs/graphics workers load.
+            // Keep their process-default context unaware: on the tested NVIDIA
+            // OpenGL path, a PMv2 process with an unaware HWND renders only the
+            // unscaled lower-left viewport. Our GUI thread and supported views
+            // still use PMv2; legacy views use scoped unaware hosting.
+            // SAFETY: predefined contexts affect only our child and GUI thread.
             let _ = unsafe {
-                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
         });
     }
 
-    pub unsafe fn create_content(width: c_int, height: c_int) -> *mut c_void {
+    pub unsafe fn create_content(width: c_int, height: c_int, mode: EditorDpiMode) -> *mut c_void {
         prepare_platform();
+        let _dpi = DpiScope::for_mode(mode);
         if !register_window_class() {
             return null_mut();
         }
         let state = Box::new(WindowState {
+            mode,
             resize_context: null_mut(),
             resize_callback: None,
             constrain_callback: None,
             scale_callback: None,
             close_requested: false,
+            frame_resize_serial: 0,
         });
         let state = Box::into_raw(state);
         let instance = unsafe { GetModuleHandleW(null()) };
@@ -325,6 +521,7 @@ mod platform {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return null_mut();
         }
+        let _dpi = DpiScope::for_window(hwnd);
         let Some(window_state) = (unsafe { state(hwnd) }) else {
             return null_mut();
         };
@@ -370,6 +567,7 @@ mod platform {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return 0;
         }
+        let _dpi = DpiScope::for_window(hwnd);
         if let Some(state) = unsafe { state(hwnd) } {
             state.close_requested = false;
         }
@@ -383,6 +581,7 @@ mod platform {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return 0;
         }
+        let _dpi = DpiScope::for_window(hwnd);
         if let Some(state) = unsafe { state(hwnd) } {
             state.close_requested = false;
         }
@@ -394,15 +593,17 @@ mod platform {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
             return 0;
         }
+        let _dpi = DpiScope::for_window(hwnd);
         let mut rect = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
             return 0;
         }
         if let Some(width) = unsafe { width.as_mut() } {
-            *width = rect.right - rect.left;
+            *width = window_mode(hwnd).view_to_physical(rect.right - rect.left, physical_dpi(hwnd));
         }
         if let Some(height) = unsafe { height.as_mut() } {
-            *height = rect.bottom - rect.top;
+            *height =
+                window_mode(hwnd).view_to_physical(rect.bottom - rect.top, physical_dpi(hwnd));
         }
         let close_requested = unsafe { state(hwnd) }.is_some_and(|state| state.close_requested);
         i32::from(unsafe { IsWindowVisible(hwnd) } != 0 && !close_requested)
@@ -420,14 +621,24 @@ mod platform {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || !on_owner_thread(hwnd) {
             return 0;
         }
-        i32::from(resize_client(hwnd, width.max(1), height.max(1)))
+        let resized = resize_client(hwnd, width.max(1), height.max(1));
+        if resized && let Some(state) = unsafe { state(hwnd) } {
+            state.frame_resize_serial = state.frame_resize_serial.wrapping_add(1);
+        }
+        i32::from(resized)
     }
 
     pub unsafe fn resize_window_constrained(hwnd: HWND, width: c_int, height: c_int) -> c_int {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || !on_owner_thread(hwnd) {
             return 0;
         }
-        let (mut width, mut height) = (width.max(1), height.max(1));
+        let _dpi = DpiScope::for_window(hwnd);
+        let mode = window_mode(hwnd);
+        let dpi = physical_dpi(hwnd);
+        let (mut width, mut height) = (
+            mode.physical_to_view(width, dpi),
+            mode.physical_to_view(height, dpi),
+        );
         if let Some(state) = unsafe { state(hwnd) }
             && let Some(callback) = state.constrain_callback
             && unsafe { callback(state.resize_context, &mut width, &mut height) } == 0
@@ -438,7 +649,7 @@ mod platform {
     }
 
     pub fn scale_factor(hwnd: HWND) -> f32 {
-        unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+        window_mode(hwnd).content_scale(unsafe { GetDpiForWindow(hwnd) })
     }
 
     pub unsafe fn pump() {
@@ -454,6 +665,7 @@ mod platform {
 
     pub unsafe fn close(hwnd: HWND) {
         if !hwnd.is_null() && unsafe { IsWindow(hwnd) } != 0 && on_owner_thread(hwnd) {
+            let _dpi = DpiScope::for_window(hwnd);
             unsafe { DestroyWindow(hwnd) };
         }
     }
@@ -479,7 +691,7 @@ impl NativeEditor {
         unsafe { platform::float_native_prepare_appkit() }
     }
 
-    /// Enables per-monitor-v2 DPI handling before a vendor DLL is loaded.
+    /// Enables PMv2 on the child GUI thread with an unaware graphics-worker default.
     #[cfg(windows)]
     pub fn prepare_appkit() {
         platform::prepare_platform();
@@ -520,10 +732,34 @@ impl NativeEditor {
     /// Creates a hidden child-owned Win32 top-level window for a plug-in view.
     #[cfg(windows)]
     pub fn create_content(width: i32, height: i32) -> Result<*mut c_void, NativeEditorError> {
-        let content = unsafe { platform::create_content(width.max(1), height.max(1)) };
+        Self::create_content_with_dpi_mode(width, height, EditorDpiMode::PerMonitor)
+    }
+
+    /// Creates a hidden HWND with the view's scaling contract, restoring the thread context.
+    #[cfg(windows)]
+    pub fn create_content_with_dpi_mode(
+        width: i32,
+        height: i32,
+        mode: EditorDpiMode,
+    ) -> Result<*mut c_void, NativeEditorError> {
+        // SAFETY: creation runs on the child GUI thread and retains no caller pointers.
+        let content = unsafe { platform::create_content(width.max(1), height.max(1), mode) };
         (!content.is_null())
             .then_some(content)
             .ok_or(NativeEditorError::OperationFailed)
+    }
+
+    /// Destroys an unattached hidden content window when negotiation chooses another mode.
+    #[cfg(windows)]
+    pub fn destroy_content(raw: *mut c_void) {
+        // SAFETY: close validates the HWND and rejects non-owner threads.
+        unsafe { platform::close(raw.cast()) };
+    }
+
+    /// Uses a live child window's coordinate system until the returned GUI-thread guard drops.
+    #[cfg(windows)]
+    pub fn dpi_scope_raw(raw: *mut c_void) -> platform::DpiScope {
+        platform::DpiScope::for_window(raw.cast())
     }
 
     /// Opens an AppKit window around a plug-in-provided content view.
@@ -673,7 +909,8 @@ impl NativeEditor {
         self.raw
     }
 
-    /// Resizes a child-owned window from a VST3 frame callback.
+    /// Resizes a child-owned window from a VST3 frame callback in view coordinates.
+    /// Bitmap-hosted Windows views supply 96-DPI logical pixels here.
     ///
     /// Calls from non-AppKit threads are rejected before the handle is read.
     #[cfg(any(target_os = "macos", windows))]
@@ -694,6 +931,7 @@ impl NativeEditor {
     }
 
     /// Returns an editor window's current size when it is visible.
+    /// Windows reports physical pixels for either DPI mode; macOS reports points.
     #[cfg(any(target_os = "macos", windows))]
     pub fn status(&self) -> Option<(i32, i32)> {
         let mut width = 0;
@@ -718,7 +956,7 @@ impl NativeEditor {
             .ok_or(NativeEditorError::OperationFailed)
     }
 
-    /// Resizes the editor window.
+    /// Resizes the editor window (Windows physical pixels, macOS points).
     #[cfg(any(target_os = "macos", windows))]
     pub fn resize(&self, width: i32, height: i32) -> Result<(), NativeEditorError> {
         #[cfg(target_os = "macos")]
@@ -885,7 +1123,7 @@ mod unsupported_platform_tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::NativeEditor;
+    use super::{EditorDpiMode, NativeEditor};
     use std::ffi::c_void;
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE};
 
@@ -894,6 +1132,8 @@ mod windows_tests {
         calls: usize,
         width: i32,
         height: i32,
+        window: Option<*mut c_void>,
+        scale: f32,
     }
 
     unsafe extern "C" fn record_resize(context: *mut c_void, width: i32, height: i32) -> i32 {
@@ -918,6 +1158,207 @@ mod windows_tests {
         *width -= *width % 2;
         *height -= *height % 2;
         1
+    }
+
+    unsafe extern "C" fn scale_and_resize(context: *mut c_void, scale: f32) -> i32 {
+        // SAFETY: the test retains this probe and its HWND until after editor drop.
+        let probe = unsafe { &mut *context.cast::<ResizeProbe>() };
+        probe.scale = scale;
+        let window = probe.window.expect("test installed its window");
+        i32::from(NativeEditor::resize_raw(window, 700, 500))
+    }
+
+    #[test]
+    fn dpi_change_preserves_synchronous_view_resize_over_suggested_bounds() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DPICHANGED};
+        let content = NativeEditor::create_content(320, 200).unwrap();
+        let mut probe = Box::new(ResizeProbe {
+            window: Some(content),
+            ..ResizeProbe::default()
+        });
+        let editor = NativeEditor::open_hidden_with_callbacks(
+            content,
+            320,
+            200,
+            "Float native DPI change mock",
+            true,
+            (&mut *probe as *mut ResizeProbe).cast(),
+            Some(record_resize),
+            None,
+            Some(scale_and_resize),
+        )
+        .unwrap();
+        editor.show().unwrap();
+        let suggested = RECT {
+            left: 40,
+            top: 40,
+            right: 140,
+            bottom: 140,
+        };
+        // SAFETY: synchronous message to our live HWND with a retained local RECT.
+        unsafe {
+            SendMessageW(
+                content.cast(),
+                WM_DPICHANGED,
+                144 | (144 << 16),
+                (&suggested as *const RECT) as isize,
+            )
+        };
+        assert_eq!(probe.scale, 1.5);
+        assert_eq!((probe.width, probe.height), (700, 500));
+        assert_eq!(editor.status(), Some((700, 500)));
+        drop(editor);
+    }
+
+    #[test]
+    fn dpi_mode_requires_explicit_content_scale_acknowledgement() {
+        assert_eq!(
+            EditorDpiMode::from_scale_acknowledgement(true),
+            EditorDpiMode::PerMonitor
+        );
+        assert_eq!(
+            EditorDpiMode::from_scale_acknowledgement(false),
+            EditorDpiMode::BitmapScaled
+        );
+        for dpi in [96, 120, 144, 192, 288] {
+            assert_eq!(
+                EditorDpiMode::PerMonitor.content_scale(dpi),
+                dpi as f32 / 96.0
+            );
+            assert_eq!(EditorDpiMode::BitmapScaled.content_scale(dpi), 1.0);
+        }
+    }
+
+    #[test]
+    fn dpi_size_conversions_round_once_without_double_scaling_or_overflow() {
+        let native = EditorDpiMode::PerMonitor;
+        let bitmap = EditorDpiMode::BitmapScaled;
+        for dpi in [96, 120, 144, 192, 288] {
+            for dimension in [1, 201, 320, 553, 1130, 16384] {
+                assert_eq!(native.view_to_physical(dimension, dpi), dimension);
+                assert_eq!(native.physical_to_view(dimension, dpi), dimension);
+                let physical = bitmap.view_to_physical(dimension, dpi);
+                assert_eq!(bitmap.physical_to_view(physical, dpi), dimension);
+            }
+        }
+        assert_eq!(bitmap.view_to_physical(1130, 144), 1695);
+        assert_eq!(bitmap.view_to_physical(553, 144), 830);
+        assert_eq!(bitmap.view_to_physical(1130, 192), 2260);
+        assert_eq!(bitmap.physical_to_view(830, 144), 553);
+        assert_eq!(bitmap.view_to_physical(i32::MAX, u32::MAX), i32::MAX);
+        assert_eq!(bitmap.physical_to_view(-1, 0), 1);
+    }
+
+    #[test]
+    fn bitmap_window_preserves_view_units_and_restores_thread_context() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_UNAWARE,
+            DPI_HOSTING_BEHAVIOR_MIXED, GetThreadDpiAwarenessContext, GetThreadDpiHostingBehavior,
+            GetWindowDpiAwarenessContext, GetWindowDpiHostingBehavior,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_DPICHANGED};
+
+        NativeEditor::prepare_appkit();
+        let initial_context = unsafe { GetThreadDpiAwarenessContext() };
+        let initial_hosting = unsafe { GetThreadDpiHostingBehavior() };
+        let content =
+            NativeEditor::create_content_with_dpi_mode(320, 200, EditorDpiMode::BitmapScaled)
+                .unwrap();
+        assert_ne!(
+            unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), initial_context)
+            },
+            0
+        );
+        assert_eq!(unsafe { GetThreadDpiHostingBehavior() }, initial_hosting);
+        assert_ne!(
+            unsafe {
+                AreDpiAwarenessContextsEqual(
+                    GetWindowDpiAwarenessContext(content.cast()),
+                    DPI_AWARENESS_CONTEXT_UNAWARE,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { GetWindowDpiHostingBehavior(content.cast()) },
+            DPI_HOSTING_BEHAVIOR_MIXED
+        );
+        let mut probe = Box::<ResizeProbe>::default();
+        let editor = NativeEditor::open_hidden_with_callbacks(
+            content,
+            320,
+            200,
+            "Float bitmap DPI mock",
+            true,
+            (&mut *probe as *mut ResizeProbe).cast(),
+            Some(record_resize),
+            Some(constrain_even),
+            None,
+        )
+        .unwrap();
+        editor.show().unwrap();
+        let physical = editor.status().unwrap();
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+            let _dpi = super::platform::DpiScope::for_mode(EditorDpiMode::PerMonitor);
+            let mut actual = RECT::default();
+            // SAFETY: live mock HWND and a local RECT output.
+            assert_ne!(unsafe { GetClientRect(content.cast(), &mut actual) }, 0);
+            assert_eq!(physical, (actual.right, actual.bottom));
+        }
+        editor.resize(physical.0, physical.1).unwrap();
+        assert_eq!((probe.width, probe.height), (320, 200));
+        assert_eq!(editor.status(), Some(physical));
+        let dpi = (physical.0 as u32 * 96) / 320;
+        let mode = EditorDpiMode::BitmapScaled;
+        editor
+            .resize(
+                mode.view_to_physical(481, dpi),
+                mode.view_to_physical(301, dpi),
+            )
+            .unwrap();
+        assert_eq!((probe.width, probe.height), (480, 300));
+        assert_eq!(
+            editor.status(),
+            Some((
+                mode.view_to_physical(480, dpi),
+                mode.view_to_physical(300, dpi)
+            ))
+        );
+        // VST3 resizeView dimensions stay logical even when called from PMv2.
+        assert!(NativeEditor::resize_raw(content, 640, 400));
+        assert_eq!((probe.width, probe.height), (640, 400));
+        let resized = editor.status();
+        let suggested = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        // SAFETY: synchronous message to our live HWND, with a valid RECT local.
+        unsafe {
+            SendMessageW(
+                content.cast(),
+                WM_DPICHANGED,
+                144 | (144 << 16),
+                (&suggested as *const RECT) as isize,
+            )
+        };
+        assert_eq!(editor.status(), resized);
+        editor.hide().unwrap();
+        editor.show().unwrap();
+        assert_eq!(editor.status(), resized);
+        drop(editor);
+        assert_ne!(
+            unsafe {
+                AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), initial_context)
+            },
+            0
+        );
+        assert_eq!(unsafe { GetThreadDpiHostingBehavior() }, initial_hosting);
     }
 
     #[test]

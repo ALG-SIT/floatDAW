@@ -7,6 +7,17 @@ use float_vst3 as _;
 
 #[cfg(float_vst3_sdk_bridge)]
 #[test]
+fn content_scaling_distinguishes_absence_rejection_and_acknowledgement() {
+    #[link(name = "float_vst3_bridge", kind = "static")]
+    unsafe extern "C" {
+        fn float_vst3_test_content_scale_negotiation() -> i32;
+    }
+    // SAFETY: the bridge uses a stack mock view and balances interface references.
+    assert_eq!(unsafe { float_vst3_test_content_scale_negotiation() }, 1);
+}
+
+#[cfg(float_vst3_sdk_bridge)]
+#[test]
 fn bare_edits_and_interleaved_explicit_gestures_have_complete_ids() {
     // MSVC links its C++ runtime implicitly; Apple needs libc++ named.
     #[cfg_attr(target_vendor = "apple", link(name = "c++", kind = "dylib"))]

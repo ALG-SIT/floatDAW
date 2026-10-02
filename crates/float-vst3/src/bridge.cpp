@@ -2121,11 +2121,65 @@ int32_t float_vst3_view_set_content_scale_factor(IPlugView* view, float factor) 
     if (view->queryInterface(IPlugViewContentScaleSupport::iid,
                              reinterpret_cast<void**>(&scale_support)) != kResultOk ||
         !scale_support) {
-        return 1;
+        // Distinguish optional-interface absence from an explicit acknowledgement.
+        return 2;
     }
     const auto result = scale_support->setContentScaleFactor(factor);
     scale_support->release();
     return result == kResultTrue ? 1 : 0;
+}
+
+// Exercise the optional-interface ABI without loading a vendor or creating a GUI.
+int32_t float_vst3_test_content_scale_negotiation() {
+    class View final : public IPlugView, public IPlugViewContentScaleSupport {
+    public:
+        bool expose = false;
+        tresult answer = kResultTrue;
+        uint32 refs = 1;
+        int calls = 0;
+        tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+            if (!obj) return kInvalidArgument;
+            *obj = nullptr;
+            if (expose && FUnknownPrivate::iidEqual(iid, IPlugViewContentScaleSupport::iid)) {
+                *obj = static_cast<IPlugViewContentScaleSupport*>(this);
+                addRef();
+                return kResultOk;
+            }
+            return kNoInterface;
+        }
+        uint32 PLUGIN_API addRef() override { return ++refs; }
+        uint32 PLUGIN_API release() override { return --refs; }
+        tresult PLUGIN_API setContentScaleFactor(float) override { ++calls; return answer; }
+        tresult PLUGIN_API isPlatformTypeSupported(FIDString) override { return kResultTrue; }
+        tresult PLUGIN_API attached(void*, FIDString) override { return kResultTrue; }
+        tresult PLUGIN_API removed() override { return kResultTrue; }
+        tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API getSize(ViewRect*) override { return kNotImplemented; }
+        tresult PLUGIN_API onSize(ViewRect*) override { return kResultTrue; }
+        tresult PLUGIN_API onFocus(TBool) override { return kResultTrue; }
+        tresult PLUGIN_API setFrame(IPlugFrame*) override { return kResultTrue; }
+        tresult PLUGIN_API canResize() override { return kResultFalse; }
+        tresult PLUGIN_API checkSizeConstraint(ViewRect*) override { return kResultFalse; }
+    } view;
+    if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 2 || view.calls != 0)
+        return 0;
+    view.expose = true;
+    if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 1 || view.refs != 1)
+        return 0;
+    for (const auto result : {kResultFalse, kNotImplemented, kInternalError}) {
+        view.answer = result;
+        if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 0 || view.refs != 1)
+            return 0;
+    }
+    const auto calls = view.calls;
+    for (const auto factor : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN()}) {
+        if (float_vst3_view_set_content_scale_factor(&view, factor) != 0 || view.calls != calls)
+            return 0;
+    }
+    return float_vst3_view_set_content_scale_factor(nullptr, 1.5f) == 0 ? 1 : 0;
 }
 
 int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const char* platform_type) {
