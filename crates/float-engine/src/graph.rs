@@ -46,6 +46,13 @@ const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 pub(crate) struct ExternalPluginStateCapture {
     pub(crate) states: Vec<(InstanceId, Vec<u8>)>,
     pub(crate) failed_instances: Vec<InstanceId>,
+    pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
+}
+
+pub(crate) struct CapturedSandboxBoundary {
+    pub(crate) instance: InstanceId,
+    pub(crate) chain: Arc<SandboxGainChain>,
+    pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
 }
 
 enum PluginPreloadKind {
@@ -2606,6 +2613,7 @@ impl CompiledGraph {
     pub(crate) fn capture_external_plugin_states(&self) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
+        let mut sandbox_boundaries = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
                 let state = match &processor.processor {
@@ -2624,7 +2632,14 @@ impl CompiledGraph {
                             continue;
                         };
                         match chain.save_state() {
-                            Ok(state) if chain.editor_capture_token_is_current(token) => state,
+                            Ok(state) if chain.editor_capture_token_is_current(token) => {
+                                sandbox_boundaries.push(CapturedSandboxBoundary {
+                                    instance: processor.instance_id,
+                                    chain: Arc::clone(chain),
+                                    token,
+                                });
+                                state
+                            }
                             Ok(_) | Err(_) => {
                                 failed_instances.push(processor.instance_id);
                                 continue;
@@ -2651,6 +2666,7 @@ impl CompiledGraph {
         ExternalPluginStateCapture {
             states,
             failed_instances,
+            sandbox_boundaries,
         }
     }
 
@@ -2699,6 +2715,7 @@ impl CompiledGraph {
         let mut captured = ExternalPluginStateCapture {
             states: Vec::new(),
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         for track in &self.tracks {
             for processor in &track.processors {

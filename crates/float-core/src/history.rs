@@ -110,6 +110,7 @@ impl SnapshotRef {
         identity: &PluginStateIdentity,
         old_hash: Option<&str>,
         new_hash: &str,
+        clear_parameter_overrides: bool,
     ) {
         let Some(track_index) = self.0.tracks().iter().position(|track| {
             track.chain().iter().any(|effect| {
@@ -137,6 +138,9 @@ impl SnapshotRef {
                 effect.set_state_ref(StateBlobRef {
                     hash: new_hash.to_owned(),
                 });
+                if clear_parameter_overrides {
+                    effect.clear_params();
+                }
             }
         }
     }
@@ -295,10 +299,23 @@ impl HistoryEntry {
         identity: &PluginStateIdentity,
         old_hash: Option<&str>,
         new_hash: &str,
+        clear_parameter_overrides: bool,
     ) {
         if let UndoStrategy::Snapshot { before, after } = &mut self.undo_strategy {
-            before.rebase_plugin_state_ref(instance, identity, old_hash, new_hash);
-            after.rebase_plugin_state_ref(instance, identity, old_hash, new_hash);
+            before.rebase_plugin_state_ref(
+                instance,
+                identity,
+                old_hash,
+                new_hash,
+                clear_parameter_overrides,
+            );
+            after.rebase_plugin_state_ref(
+                instance,
+                identity,
+                old_hash,
+                new_hash,
+                clear_parameter_overrides,
+            );
         }
     }
 }

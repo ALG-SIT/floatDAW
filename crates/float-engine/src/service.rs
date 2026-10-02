@@ -2585,10 +2585,23 @@ impl EngineService {
         }
 
         let mut commands = Vec::new();
+        let mut authoritative_commits = Vec::new();
         let mut recovery_ahead_of_manifest = false;
         for (instance, bytes) in &captured.states {
             let instance = *instance;
             if !recovery_candidates_recorded {
+                continue;
+            }
+            let boundary = captured
+                .sandbox_boundaries
+                .iter()
+                .find(|boundary| boundary.instance == instance);
+            if boundary.is_some_and(|boundary| {
+                !boundary
+                    .chain
+                    .editor_capture_token_is_current(boundary.token)
+            }) {
+                failed_instances.push(instance);
                 continue;
             }
             let state_ref = match float_persist::store_plugin_state(project_dir, bytes) {
@@ -2608,14 +2621,20 @@ impl EngineService {
                 .find(|effect| effect.id() == instance)
                 .and_then(|effect| effect.state_ref())
                 .map(|state_ref| state_ref.hash.as_str());
-            if current_hash == Some(state_ref.hash.as_str()) {
+            let authoritative =
+                boundary.is_some_and(|boundary| boundary.token.requires_authoritative_commit());
+            if current_hash == Some(state_ref.hash.as_str()) && !authoritative {
                 continue;
             }
             recovery_ahead_of_manifest |= recovery_projection;
             commands.push(Command::LoadPluginPreset(LoadPluginPreset {
                 instance,
                 preset_ref: state_ref.hash,
+                clear_parameter_overrides: authoritative,
             }));
+            if let Some(boundary) = boundary.filter(|_| authoritative) {
+                authoritative_commits.push((instance, boundary));
+            }
         }
         failed_instances.sort_by_key(|instance| instance.as_uuid());
         failed_instances.dedup();
@@ -2635,6 +2654,16 @@ impl EngineService {
             Batch::new("Capture live plug-in state", commands),
             context,
         )?;
+        for (instance, boundary) in authoritative_commits {
+            if !boundary
+                .chain
+                .acknowledge_authoritative_editor_state(boundary.token)
+            {
+                failed_instances.push(instance);
+            }
+        }
+        failed_instances.sort_by_key(|instance| instance.as_uuid());
+        failed_instances.dedup();
         Ok((failed_instances, Some(result), recovery_ahead_of_manifest))
     }
 
@@ -3807,6 +3836,7 @@ mod offline_graph_cache_tests {
                 vec![Command::LoadPluginPreset(LoadPluginPreset {
                     instance,
                     preset_ref: prior_ref.hash.clone(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             service_user_context(
@@ -5572,6 +5602,7 @@ fn finish_plugin_capture(
             .iter()
             .map(|origin| origin.effect.id())
             .collect(),
+        sandbox_boundaries: Vec::new(),
     });
     // An opaque blob may only be adopted by the exact retained processor and
     // unchanged committed effect. Arrangement edits do not invalidate it.
@@ -6211,11 +6242,13 @@ mod async_plugin_capture_tests {
         epochs.advance_commands(&[Command::LoadPluginPreset(float_core::LoadPluginPreset {
             instance: one,
             preset_ref: "fixture".into(),
+            clear_parameter_overrides: false,
         })]);
         // Undo/redo carries the same forward preset command and remains fenced.
         epochs.advance_commands(&[Command::LoadPluginPreset(float_core::LoadPluginPreset {
             instance: one,
             preset_ref: "fixture".into(),
+            clear_parameter_overrides: false,
         })]);
         assert_ne!(epochs.preset(one), preset);
         assert!(!plugin_editor_fence_matches(
@@ -6308,6 +6341,7 @@ mod async_plugin_capture_tests {
                     vec![Command::LoadPluginPreset(float_core::LoadPluginPreset {
                         instance,
                         preset_ref: "fixture-preset-state".into(),
+                        clear_parameter_overrides: false,
                     })],
                 ),
                 service_user_context(10, policy.clone()),
@@ -6344,6 +6378,7 @@ mod async_plugin_capture_tests {
             &crate::graph::ExternalPluginStateCapture {
                 states: Vec::new(),
                 failed_instances: vec![instances[0]],
+                sandbox_boundaries: Vec::new(),
             },
         )
         .send();
@@ -6389,6 +6424,7 @@ mod async_plugin_capture_tests {
                 (instances[1], b"captured opaque state two".to_vec()),
             ],
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
@@ -6437,6 +6473,56 @@ mod async_plugin_capture_tests {
     }
 
     #[test]
+    fn authoritative_capture_persists_blob_and_reload_does_not_apply_stale_overrides() {
+        let (mut service, _, instances) = fixture();
+        let instance = instances[0];
+        let dir = tempfile::tempdir().unwrap();
+        let editor = service.runtime.native_plugin_editor(instance).unwrap();
+        assert!(
+            editor.acknowledge_external_state_change(0),
+            "fixture enters the same recovery boundary as an overflowed vendor burst"
+        );
+
+        let saved = service.save_project(dir.path(), "capture-test").unwrap();
+        assert!(!saved.plugin_state_capture_incomplete);
+        let effect = service
+            .bus
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .unwrap();
+        assert!(effect.params().is_empty());
+        let expected_hash = effect.state_ref().unwrap().hash.clone();
+
+        let loaded = float_persist::load_project(dir.path())
+            .into_loaded()
+            .unwrap();
+        let reloaded_effect = loaded
+            .project()
+            .tracks()
+            .iter()
+            .flat_map(|track| track.chain())
+            .find(|effect| effect.id() == instance)
+            .unwrap();
+        assert!(reloaded_effect.params().is_empty());
+        assert_eq!(reloaded_effect.state_ref().unwrap().hash, expected_hash);
+
+        let graph = crate::GraphCompiler::with_project_dir(dir.path())
+            .compile(loaded.project(), &PlaybackMedia::new(), 2)
+            .unwrap();
+        let recaptured = graph.capture_external_plugin_states();
+        let bytes = recaptured
+            .states
+            .iter()
+            .find_map(|(id, bytes)| (*id == instance).then_some(bytes))
+            .unwrap();
+        assert_eq!(blake3::hash(bytes).to_hex().as_str(), expected_hash);
+        service.shutdown().unwrap();
+    }
+
+    #[test]
     fn delayed_autosave_keeps_its_origin_manifest_fence_after_same_revision_replacement() {
         let (mut service, _, instances) = fixture();
         let dir = tempfile::tempdir().unwrap();
@@ -6476,6 +6562,7 @@ mod async_plugin_capture_tests {
             &crate::graph::ExternalPluginStateCapture {
                 states: vec![(instances[0], b"captured delayed state".to_vec())],
                 failed_instances: Vec::new(),
+                sandbox_boundaries: Vec::new(),
             },
         )
         .send();
@@ -6553,6 +6640,7 @@ mod async_plugin_capture_tests {
                 .map(|instance| (*instance, b"manual capture".to_vec()))
                 .collect(),
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         let (failed, maintenance, recovery_ahead) =
             EngineService::persist_captured_plugin_states_to_bus(
@@ -6598,6 +6686,7 @@ mod async_plugin_capture_tests {
                 .map(|id| (*id, b"new vendor state".to_vec()))
                 .collect(),
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         let (response, result) = mpsc::sync_channel(1);
         PendingSaveIntent::Autosave {
@@ -6644,6 +6733,7 @@ mod async_plugin_capture_tests {
                 (instances[1], b"valid blob".to_vec()),
             ],
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         let failed = service
             .persist_captured_live_plugin_states(dir.path(), &captured)
@@ -6756,6 +6846,7 @@ mod async_plugin_capture_tests {
                     .map(|id| (id, b"barrier-captured-state".to_vec()))
                     .collect(),
                 failed_instances: Vec::new(),
+                sandbox_boundaries: Vec::new(),
             }
         }));
         let (service, rt) = EngineServiceThread::spawn(service).unwrap();

@@ -547,17 +547,18 @@ impl CommandBus {
             .next_history_id
             .checked_add(1)
             .ok_or(CommandError::RevisionOverflow)?;
-        let requested_instances = batch
-            .commands
-            .iter()
-            .filter_map(|command| match command {
-                Command::LoadPluginPreset(command) => Some(command.instance),
-                _ => None,
-            })
-            .collect::<std::collections::HashSet<_>>();
+        let mut requested_instances = std::collections::HashMap::new();
+        for command in &batch.commands {
+            if let Command::LoadPluginPreset(command) = command {
+                requested_instances
+                    .entry(command.instance)
+                    .and_modify(|clear| *clear |= command.clear_parameter_overrides)
+                    .or_insert(command.clear_parameter_overrides);
+            }
+        }
         let changes = requested_instances
             .into_iter()
-            .filter_map(|instance| {
+            .filter_map(|(instance, clear_parameter_overrides)| {
                 let previous_effect = self
                     .project
                     .tracks()
@@ -575,11 +576,14 @@ impl CommandBus {
                     .state_ref()?
                     .hash
                     .clone();
-                (old_hash.as_deref() != Some(new_hash.as_str())).then_some((
+                (old_hash.as_deref() != Some(new_hash.as_str())
+                    || clear_parameter_overrides && !previous_effect.params().is_empty())
+                .then_some((
                     instance,
                     PluginStateIdentity::from_effect(previous_effect),
                     old_hash,
                     new_hash,
+                    clear_parameter_overrides,
                 ))
             })
             .collect::<Vec<_>>();
@@ -610,7 +614,7 @@ impl CommandBus {
             revision,
         );
 
-        for (instance, identity, old_hash, new_hash) in changes {
+        for (instance, identity, old_hash, new_hash, clear_parameter_overrides) in changes {
             let is_explicit_boundary = |entry: &HistoryEntry| {
                 entry.forward_commands().iter().any(|command| {
                     matches!(command, Command::LoadPluginPreset(preset) if preset.instance == instance)
@@ -631,6 +635,7 @@ impl CommandBus {
                         &identity,
                         old_hash.as_deref(),
                         &new_hash,
+                        clear_parameter_overrides,
                     );
                 }
             }
@@ -1746,6 +1751,7 @@ mod plugin_capture_history_tests {
                     vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                         instance,
                         preset_ref: "captured-state-q".into(),
+                        clear_parameter_overrides: false,
                     })],
                 ),
                 user_context(2),
@@ -1779,6 +1785,7 @@ mod plugin_capture_history_tests {
                 vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                     instance,
                     preset_ref: "captured-state-q".into(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             user_context(2),
@@ -1808,6 +1815,7 @@ mod plugin_capture_history_tests {
                 vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                     instance,
                     preset_ref: "preset-a".into(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             user_context(1),
@@ -1819,6 +1827,7 @@ mod plugin_capture_history_tests {
                 vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                     instance,
                     preset_ref: "preset-p".into(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             user_context(2),
@@ -1857,6 +1866,7 @@ mod plugin_capture_history_tests {
                     vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                         instance,
                         preset_ref: "capture-q".into(),
+                        clear_parameter_overrides: false,
                     })],
                 ),
                 user_context(5),
@@ -1961,6 +1971,7 @@ mod plugin_capture_history_tests {
                     vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                         instance,
                         preset_ref: "capture-q".into(),
+                        clear_parameter_overrides: false,
                     })],
                 ),
                 ApplyContext::execute(
@@ -1986,6 +1997,7 @@ mod plugin_capture_history_tests {
                     vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                         instance,
                         preset_ref: "preset-a".into(),
+                        clear_parameter_overrides: false,
                     })],
                 ),
                 user_context(timestamp),
@@ -2000,6 +2012,7 @@ mod plugin_capture_history_tests {
                 vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                     instance,
                     preset_ref: "capture-q".into(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             user_context(3),
@@ -2073,6 +2086,7 @@ mod plugin_capture_history_tests {
                 vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
                     instance,
                     preset_ref: "capture-q".into(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             user_context(4),
@@ -2093,5 +2107,54 @@ mod plugin_capture_history_tests {
             restored_previous_plugin.state_ref().is_none(),
             "capture from plugin-a must not be attached to a different plugin reusing the id"
         );
+    }
+
+    #[test]
+    fn authoritative_capture_clears_stale_overrides_across_undo_snapshots() {
+        let (project, track, instance) = fixture();
+        let mut bus = CommandBus::new(project);
+        bus.apply_batch(
+            Batch::new(
+                "Set stale vendor parameter",
+                vec![Command::SetEffectParam(crate::SetEffectParam {
+                    instance,
+                    param_id: "vst3:4".into(),
+                    value: 0.259,
+                })],
+            ),
+            user_context(1),
+        )
+        .unwrap();
+
+        bus.apply_plugin_state_maintenance(
+            Batch::new(
+                "Capture authoritative vendor state",
+                vec![Command::LoadPluginPreset(crate::LoadPluginPreset {
+                    instance,
+                    preset_ref: "vendor-state".into(),
+                    clear_parameter_overrides: true,
+                })],
+            ),
+            user_context(2),
+        )
+        .unwrap();
+        assert!(bus.project().tracks()[0].chain()[0].params().is_empty());
+
+        bus.apply_batch(
+            Batch::new(
+                "Rename after capture",
+                vec![Command::RenameTrack(crate::RenameTrack {
+                    track,
+                    name: "After capture".into(),
+                })],
+            ),
+            user_context(3),
+        )
+        .unwrap();
+        let policy = CommandPolicy::for_level(PermissionLevel::ExecuteSafe, 8);
+        bus.undo(&policy, false).unwrap();
+        let effect = &bus.project().tracks()[0].chain()[0];
+        assert!(effect.params().is_empty());
+        assert_eq!(effect.state_ref().unwrap().hash, "vendor-state");
     }
 }

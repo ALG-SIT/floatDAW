@@ -15,12 +15,19 @@ pub struct NativePluginEditor {
 impl NativePluginEditor {
     /// Opens or focuses the child-owned native view.
     pub fn open(&self, title: &str) -> Result<(i32, i32), SandboxError> {
-        if let Some(size) = self.chain.editor_status()? {
-            self.chain.focus_editor()?;
-            Ok(size)
-        } else {
-            self.chain.open_editor(title)
+        self.chain.attach_editor_consumer();
+        let result = (|| {
+            if let Some(size) = self.chain.editor_status()? {
+                self.chain.focus_editor()?;
+                Ok(size)
+            } else {
+                self.chain.open_editor(title)
+            }
+        })();
+        if result.is_err() {
+            self.chain.detach_editor_consumer_after_failed_open();
         }
+        result
     }
     /// Closes only the native view.
     pub fn close(&self) -> Result<(), SandboxError> {
@@ -45,6 +52,11 @@ impl NativePluginEditor {
     /// Acknowledges close after the consumer commits or rolls back its gestures.
     pub fn acknowledge_close(&self, publication_sequence: u64) -> bool {
         self.chain.acknowledge_editor_close(publication_sequence)
+    }
+    /// Treats an overflow or orphan callback burst as opaque vendor state.
+    pub fn acknowledge_external_state_change(&self, publication_sequence: u64) -> bool {
+        self.chain
+            .acknowledge_editor_external_state_change(publication_sequence)
     }
     /// Keeps capture blocked after an unsafe or failed rollback.
     pub fn mark_capture_uncertain(&self) {
