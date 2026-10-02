@@ -44,6 +44,33 @@ mod capture_tests {
     use super::*;
 
     #[test]
+    fn racing_play_and_capture_have_only_one_reservation_owner() {
+        let (transport, _) = transport_pair();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let play_transport = transport.clone();
+        let play_barrier = Arc::clone(&barrier);
+        let play = std::thread::spawn(move || {
+            play_barrier.wait();
+            let started = play_transport.play();
+            play_barrier.wait();
+            started
+        });
+        let capture_barrier = Arc::clone(&barrier);
+        let capture = std::thread::spawn(move || {
+            capture_barrier.wait();
+            let guard = transport.begin_plugin_state_capture();
+            let captured = guard.is_some();
+            // Keep capture reserved until the racing Play has also completed.
+            capture_barrier.wait();
+            drop(guard);
+            captured
+        });
+        barrier.wait();
+        barrier.wait();
+        assert_ne!(play.join().unwrap(), capture.join().unwrap());
+    }
+
+    #[test]
     fn stopped_capture_excludes_play_and_stop_does_not_unlock_it() {
         let (transport, _) = transport_pair();
         let capture = transport.begin_plugin_state_capture().unwrap();
@@ -170,16 +197,33 @@ pub struct TransportControl {
 }
 
 impl TransportControl {
+    // Equivalent CAS loop to atomic fetch_update, which Rust 1.99 deprecates.
+    // Keep AcqRel/Acquire ordering and the Rust 1.89 minimum without requiring
+    // the newly named try_update API. The closure may run again after a race.
+    fn update_activity(&self, update: impl Fn(u8) -> Option<u8>) -> Result<u8, u8> {
+        let mut state = self.shared.activity.load(Ordering::Acquire);
+        loop {
+            let next = update(state).ok_or(state)?;
+            match self.shared.activity.compare_exchange_weak(
+                state,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(previous) => return Ok(previous),
+                Err(observed) => state = observed,
+            }
+        }
+    }
+
     /// Starts a recording reservation unless capture or another recording owns it.
     /// Keep the returned guard until the input stream has stopped.
     pub fn begin_recording(&self) -> Option<RecordingGuard> {
-        self.shared
-            .activity
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & (CAPTURING_PLUGIN_STATE | RECORDING | HANDOFF_FROZEN) == 0)
-                    .then_some(state | RECORDING)
-            })
-            .ok()?;
+        self.update_activity(|state| {
+            (state & (CAPTURING_PLUGIN_STATE | RECORDING | HANDOFF_FROZEN) == 0)
+                .then_some(state | RECORDING)
+        })
+        .ok()?;
         Some(RecordingGuard {
             transport: self.clone(),
         })
@@ -193,12 +237,10 @@ impl TransportControl {
     /// Starts timeline advancement from the current position.
     /// Returns false while state capture or project handoff owns the transport.
     pub fn play(&self) -> bool {
-        self.shared
-            .activity
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0).then_some(state | PLAYING)
-            })
-            .is_ok()
+        self.update_activity(|state| {
+            (state & (CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN) == 0).then_some(state | PLAYING)
+        })
+        .is_ok()
     }
 
     /// Stops advancement while preserving the current position.
@@ -212,9 +254,7 @@ impl TransportControl {
     /// Moves the RT timeline position to an absolute project sample.
     pub fn seek(&self, sample: u64) -> bool {
         if self
-            .shared
-            .activity
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .update_activity(|state| {
                 (state & (HANDOFF_FROZEN | SEEKING) == 0).then_some(state | SEEKING)
             })
             .is_err()
@@ -230,9 +270,7 @@ impl TransportControl {
     /// Sets the runtime transport loop region.
     pub fn set_loop(&self, enabled: bool, start_sample: u64, end_sample: u64) -> bool {
         if self
-            .shared
-            .activity
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .update_activity(|state| {
                 (state & (HANDOFF_FROZEN | SETTING_LOOP) == 0).then_some(state | SETTING_LOOP)
             })
             .is_err()
@@ -254,14 +292,11 @@ impl TransportControl {
     /// Atomically reserves stopped transport for a non-RT state-capture job.
     /// Play and capture use one atomic state, so neither can slip past the other.
     pub(crate) fn begin_plugin_state_capture(&self) -> Option<PluginStateCaptureGuard> {
-        self.shared
-            .activity
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & (PLAYING | CAPTURING_PLUGIN_STATE | RECORDING | SEEKING | SETTING_LOOP)
-                    == 0)
-                    .then_some(state | CAPTURING_PLUGIN_STATE)
-            })
-            .ok()?;
+        self.update_activity(|state| {
+            (state & (PLAYING | CAPTURING_PLUGIN_STATE | RECORDING | SEEKING | SETTING_LOOP) == 0)
+                .then_some(state | CAPTURING_PLUGIN_STATE)
+        })
+        .ok()?;
         Some(PluginStateCaptureGuard {
             transport: self.clone(),
         })
@@ -270,19 +305,11 @@ impl TransportControl {
     /// Reserves transport against new play/record/seek actions during project handoff.
     /// Stops remain allowed, and stopped plug-in capture may still run for the final Save.
     pub(crate) fn begin_handoff_freeze(&self) -> bool {
-        let previous =
-            self.shared
-                .activity
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    (state
-                        & (RECORDING
-                            | CAPTURING_PLUGIN_STATE
-                            | HANDOFF_FROZEN
-                            | SEEKING
-                            | SETTING_LOOP)
-                        == 0)
-                        .then_some((state & !PLAYING) | HANDOFF_FROZEN)
-                });
+        let previous = self.update_activity(|state| {
+            (state & (RECORDING | CAPTURING_PLUGIN_STATE | HANDOFF_FROZEN | SEEKING | SETTING_LOOP)
+                == 0)
+                .then_some((state & !PLAYING) | HANDOFF_FROZEN)
+        });
         let Ok(previous) = previous else {
             return false;
         };

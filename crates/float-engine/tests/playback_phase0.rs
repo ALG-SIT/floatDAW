@@ -3022,7 +3022,7 @@ fn stopping_releases_timeline_notes_but_keeps_stopped_audition_available() {
     let mut stopped = vec![0.0_f32; SAMPLE_RATE as usize * 2];
     assert_no_alloc::reset_violation_count();
     assert_no_alloc::assert_no_alloc(|| {
-        for block in stopped.chunks_exact_mut(256) {
+        for block in stopped.as_chunks_mut::<256>().0 {
             stream.process_block(block).unwrap();
         }
     });
@@ -3044,7 +3044,7 @@ fn stopping_releases_timeline_notes_but_keeps_stopped_audition_available() {
     let tone_projection = |samples: &[f32], frequency: f64| {
         let mut real = 0.0_f64;
         let mut imaginary = 0.0_f64;
-        for (frame, stereo) in samples.chunks_exact(2).enumerate() {
+        for (frame, stereo) in samples.as_chunks::<2>().0.iter().enumerate() {
             let phase = std::f64::consts::TAU * frequency * frame as f64 / f64::from(SAMPLE_RATE);
             real += f64::from(stereo[0]) * phase.cos();
             imaginary += f64::from(stereo[0]) * phase.sin();

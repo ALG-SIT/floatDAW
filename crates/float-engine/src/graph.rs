@@ -3945,14 +3945,20 @@ impl CompiledTrack {
         };
         let counter =
             &ledger.note_counts[usize::from(channel.min(15)) * 128 + usize::from(key.min(127))];
-        if note_on {
-            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                Some(count.saturating_add(1))
-            });
-        } else {
-            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                count.checked_sub(1)
-            });
+        let mut count = counter.load(Ordering::Relaxed);
+        loop {
+            let next = if note_on {
+                count.saturating_add(1)
+            } else {
+                let Some(next) = count.checked_sub(1) else {
+                    return;
+                };
+                next
+            };
+            match counter.compare_exchange_weak(count, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => count = observed,
+            }
         }
     }
 

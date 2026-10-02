@@ -2,7 +2,7 @@
 
 保存によってUndoの対象が変わる問題、停止後もAUの音声が繰り返される問題、プロジェクト切り替えと終了処理の競合を修正した。GUIでは、ノブやフェーダーの操作、オートメーション編集、故障したプラグインへの移動、汎用パラメーターの検索を改善した。
 
-最終ソースのRustテストは945件、フロントエンドのVitestは516件、Chromiumの操作テストは45件が成功した。macOSの実GUIでも、保存後のUndo・Redo、停止後の無音、プラグイン故障からの復旧、内蔵音源による制作と再読込を確認した。一方、ベンダー画面内のノブ・プリセット操作と、プロジェクト切り替え時の保存確認の3択は実操作を完了していない。
+実GUI検証に使用したソースのRustテストは945件、フロントエンドのVitestは516件、Chromiumの操作テストは45件が成功した。macOSの実GUIでも、保存後のUndo・Redo、停止後の無音、プラグイン故障からの復旧、内蔵音源による制作と再読込を確認した。一方、ベンダー画面内のノブ・プリセット操作と、プロジェクト切り替え時の保存確認の3択は実操作を完了していない。
 
 本書は、`codex/gui-plugin-performance-ux`の開始コミット`1d1feb4`以降の監査結果を記録する。[10月1日の監査](2026-10-01-gui-plugin-performance-ux.md)を補足し、最終結果を機能ごとに整理した。T番号は調査時の識別子であり、独立した原因の件数を表さない。
 
@@ -237,7 +237,7 @@ CUAはUserNotificationCenterの操作を安全上の理由で拒否したため�
 
 ## 自動テストと品質ゲート
 
-最終ソースに対する結果は次のとおりである。ignored・skipは成功件数に含めない。
+実GUI検証を終えたv40時点の結果は次のとおりである。以後のCI修正は次節に記載する。ignored・skipは成功件数に含めない。
 
 | コマンド・試験 | 結果 | 証拠 |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ CUAはUserNotificationCenterの操作を安全上の理由で拒否したため�
 | `scripts/agent_accept.sh --bin-dir target/release` | 成功。peak 0.5、50,176フレーム、discontinuities 0 | `agent-accept-v40.log` |
 | `scripts/plugin_degrade_matrix.sh --bin-dir target/release` | 15組合せ成功 | `plugin-degrade-v40.log` |
 
-Miriは`cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`で1件成功した（`miri-v35-final.log`）。ゴールデンWAVの`golden_render_0082`はPR作成前にも再実行して3件成功し、goldenは更新していない（`golden-pr-final.log`）。trainingのpytestは11件成功、1件skipだった（`training-v31-final.log`）。Miri・trainingの実行後に、それぞれの対象ソースは変更していない。trainingのローカルPythonは3.13.5で、CIの3.12とは異なる。
+Miriは`cargo +nightly miri test -p float-engine --test basedrop_adoption_gate shared_cell_miri_smoke -- --exact`で1件成功した（`miri-v35-final.log`）。ゴールデンWAVの`golden_render_0082`はPR作成前にも再実行して3件成功し、goldenは更新していない（`golden-pr-final.log`）。trainingのpytestは11件成功、1件skipだった（`training-v31-final.log`）。v40時点ではMiri・trainingの実行後に、それぞれの対象ソースは変更していなかった。CIの互換性修正ではengineを変更したため、Miriを再実行する。trainingのローカルPythonは3.13.5で、CIの3.12とは異なる。
 
 途中の失敗には、修正前の製品不具合とfixtureの誤りがある。HTTP Undoのfixtureは、実際の逆操作に必要な破壊的操作の承認を欠いていた。ExecuteSafeでの拒否と無変更を確認した後、明示承認でUndoを試験する形へ修正した。ブラウザーのsticky ruler試験は既存の5 px insetを0と仮定していたため、製品を変更せず期待値を訂正し、全45件を再実行した。
 
@@ -260,13 +260,40 @@ WKWebViewのevent-loss E2Eは、保存状態からの再同期が欠落再現を
 
 ## PR作成後のCI修正
 
-[PR #17](https://github.com/ALG-SIT/floatAIDAW/pull/17)の初回CIでは、macOSのビルド確認が成功した一方、LinuxとWindowsでネイティブ画面のshow・hideが未定義となりコンパイルに失敗した。非対応OSでは明示的にエラーを返す定義を追加し、表示・非表示・focus・resizeが成功扱いにならない回帰テストを追加した。macOSの実装は変更していない。
+[PR #17](https://github.com/ALG-SIT/floatAIDAW/pull/17)のCIで、非対応OSの定義漏れ、Linuxのwatcher fixture、Rustのバージョン差による失敗が見つかった。次の修正を追加した。v40のビルドハッシュと実GUI測定は、これらの修正前の証拠として保持する。
 
-Linuxのフロントエンド試験では、ファイル変更通知を300 msだけ待つfixtureが失敗した。通知を待つ処理へ変更し、Rust targetを除外することは準備済みwatcherの監視対象一覧でも検査する。製品の性能閾値やテストの全体timeoutは変更していない。
+### 非macOSの画面API
 
-ただし、通知待ちへの変更だけではLinuxの失敗は解消しなかった。Linuxコンテナで再現し、ready通知の時点では監視対象一覧が空で、ファイル登録前に初期内容を書き換えていたことを確認した。対象ファイルの登録を待ってから変更するfixtureへ修正すると成功した。除外設定を外した対照試験は失敗しており、targetの監視を見逃すテストにはしていない。証拠は`linux-watcher-diagnostics.log`、`linux-watcher-after-registration.log`、`linux-watcher-without-exclusion.log`にある。
+ネイティブ画面のshow・hideがmacOS側にしかなく、LinuxとWindowsでコンパイルできなかった。非対応OSでは明示的にエラーを返す定義を追加し、表示・非表示・focus・resizeを成功扱いにしない回帰テストを追加した。macOSの実装は変更していない。
 
-修正後のローカル検証では、対象sandbox crateのテスト、workspace strict Clippy、fmt、フロントエンドのbuild・全テストが成功した。LinuxコンテナでもVitest 52 files・516件が成功した（`linux-vitest-pr-final.log`）。非対応OS用のRust回帰はLinuxのCIで実行する。LinuxのCIでもフロントエンド全テストは成功したが、Rust 1.90とCIの1.99の整形差で次のチェックが停止した。非対応OS用テストのassertを1.99の形式へ修正し、両バージョンのfmtで成功を確認した。以後のCI結果はPRのチェックを参照する。v40のビルドハッシュと実GUI測定は、これらのCI修正前の検証結果として保持する。
+修正後のCIでは、macOS・Windowsのビルド、LinuxのMiri、headless受け入れ、ブラウザー操作が成功した。非対応OS用のRust回帰は、Linuxのworkspaceテストで確認する。
+
+### Linuxのファイル監視fixture
+
+watcherのready通知が、個々のファイルの登録より先に届いていた。テストがその直後にファイルを書き換えると、監視前の初期内容として読み込まれ、変更通知が発生しなかった。300 msの固定待機を通知待ちへ変えるだけでは、この問題は解消しなかった。
+
+Linuxコンテナで監視対象一覧が空の状態を再現し、対象ファイルの登録を待ってから内容を変更するfixtureへ修正した。targetの除外は監視対象一覧でも検査する。除外設定を外した対照試験は失敗し、修正後のLinuxコンテナとCIではVitest 516件が成功した。製品の性能閾値やテスト全体のtimeoutは変更していない。
+
+証拠は`linux-watcher-diagnostics.log`、`linux-watcher-after-registration.log`、`linux-watcher-without-exclusion.log`、`linux-vitest-pr-final.log`にある。
+
+### Rust 1.99との互換性
+
+ローカル既定のRustは1.90、CIは1.99だった。まず非対応OS用テストのassertを、両バージョンのRustfmtで受け入れられる形式へ修正した。
+
+Rust 1.99のClippyでは、今回追加した`fetch_update`の非推奨化と、固定長スライスを`as_chunks`で扱う指摘も検出した。最低対応Rust 1.89を変更せず、原子的更新は従来と同じメモリー順序のCASループへ置き換えた。Playと状態取得が競合しても予約の所有者が一つになる回帰を追加した。固定長スライスは既存の対応版で利用できるAPIを使い、入力や判定値を変えていない。
+
+| 修正後の確認 | 結果 | 証拠 |
+| --- | --- | --- |
+| Rust 1.90・1.99のfmt | 両方成功 | `fmt-rust190-cas-final.log`、`fmt-rust199-cas-final.log` |
+| Rust 1.99のworkspace strict Clippy | 成功 | `clippy-rust199-cas-final.log` |
+| engine全体 | 242件成功、4件ignored | `engine-cas-msrv-compatible.log` |
+| スライス修正後のplayback_phase0 | 81件成功、2件ignored。engine全体の結果と重複するため加算しない | `playback-cas-final.log` |
+| Miri shared_cell gateの再実行 | 1件成功 | `miri-cas-final.log` |
+| frontend build・全テスト | build成功、Vitest 516件・Node 9件成功 | `frontend-build-pr-watcher-final.log`、`frontend-tests-pr-watcher-final.log` |
+
+transportの8テストは、実ソースを単独でコンパイルし、Rust 1.90・1.99の両方でも成功した。単独コンパイルには、他モジュールから使われるメソッドのdead-code warningがあり、workspaceのstrict Clippyとは別の確認である。証拠は`transport-cas-rust190.log`と`transport-cas-rust199.log`にある。
+
+これらの修正後のGitHub Actions結果は、PRのチェックを参照する。警告の抑制、品質ゲートの無効化、最低対応バージョンの引き上げは行っていない。
 
 ## 独立レビューの範囲
 
