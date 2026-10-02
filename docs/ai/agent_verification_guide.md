@@ -7,7 +7,7 @@
 
 ```powershell
 # リポジトリルート
-cargo build -p float-desktop -p float-tools --bins
+cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
 cd apps/desktop
 npm ci
 npm run build
@@ -16,6 +16,8 @@ cd ../..
 
 Windows は MSVC Build Tools と WebView2 が必要。別 worktree のバイナリや server を使用しない。
 Windows では起動中の exe を再ビルドできないので、Rust のビルド／テスト前に検証用アプリを終了する。
+`float-plugin-host` と `float-vst3-scanner` も同じビルドから用意しないと、外部プラグインは
+別ビルドの補助バイナリで動くか degrade する。
 
 ## バックエンドと音声
 
@@ -43,6 +45,28 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 標準受け入れは、ビルド後に `scripts/agent_accept.sh --work tmp/agent-check/accept --keep`。
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
 ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
+
+## 外部プラグイン（VST3）
+
+SDK の取得とリファレンスプラグインのビルドは `docs/windows_build.md` を参照。
+カタログはスキャンしてから class id（`vst3:<32桁hex>`）で挿入する。
+
+```powershell
+target/debug/floatctl.exe --project P start_plugin_scan '{}'
+target/debug/floatctl.exe --project P get_plugin_scan_status '{}'   # phase が ready / timed_out になるまで
+target/debug/floatctl.exe --project P get_plugin_catalog '{}'
+# apply_batch: add_track → insert_effect {"plugin_id":"vst3:<CLASSID>"} → add_clip
+target/debug/floatctl.exe --project P state              # tracks[].plugin_health の status / underruns
+target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗やヘルス変化（Windows は SSE）
+```
+
+`plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
+保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
+`plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
+Windows で `floatctl launch` の出力をパイプしても、ランタイムは呼び出し元の stdout/stderr を
+保持しない（stderr は `%TEMP%\floatctl-runtime-*.log`）。Git Bash から RPC へパスを渡す場合は
+`cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。
+ネイティブエディタは GUI 起動時のみ `open_plugin_editor` で開け、子プロセスの HWND として現れる。
 
 ## UI
 

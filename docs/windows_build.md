@@ -99,16 +99,32 @@ Actions の実行枠を節約するため、意図的に絞ってある。
 
 Windows で動かないこと、および未検証の範囲。
 
-- **VST3 SDK ブリッジは Windows 非対応**。`crates/float-vst3` の C++ ブリッジは
-  macOS（CFBundle）と POSIX（dlopen）の読み込み経路しか持たない。Windows では
-  `LoadLibrary` 経路と `Contents/x86_64-win` のバンドル構成が必要になる。
-  それまでは SDK があってもスタブに degrade する（`-ldl` を MSVC へ渡して
-  リンクエラーにするよりは degrade させる、という判断）。
-  内蔵 DSP・サンプラー・録音再生には影響しない。
+- **VST3 は Windows (MSVC) で SDK ブリッジ経由でホストできる**。`crates/float-vst3`
+  は `STEINBERG_VST3_SDK_DIR`（未設定時は `external/vst3sdk`）に Steinberg VST3 SDK
+  （MIT）があれば C++ ブリッジをビルドし、`LoadLibraryExW` で
+  `<name>.vst3/Contents/x86_64-win/<name>.vst3` のバンドルと旧形式の単体 DLL の両方を読む。
+  SDK が無い場合や GNU ツールチェーンではスタブに degrade する。
+  ```powershell
+  git clone --depth 1 --recurse-submodules --shallow-submodules `
+    https://github.com/steinbergmedia/vst3sdk.git external/vst3sdk
+  ```
+  SDK 付属のリファレンスプラグイン（AGain/ADelay/note-expression-synth/host-checker）は
+  Visual Studio Build Tools 同梱の CMake でビルドし、`FLOAT_VST3_*_BUNDLE` と
+  `FLOAT_REQUIRE_VST3_SDK=1` を設定すると SDK 依存テストが skip されずに実行される。
+  ```powershell
+  cmake -S external/vst3sdk -B target/vst3sdk-win -G "Visual Studio 17 2022" -A x64
+  cmake --build target/vst3sdk-win --config Release --target note-expression-synth again adelay host-checker
+  ```
+- **Windows のプラグイン子プロセス**: 子ホストはメインスレッドで Win32 メッセージを処理し
+  （NI の Massive X/Kontakt は必須）、プラグインの stdout をプロトコルから分離し、
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` の Job Object に入るため DAW が異常終了しても
+  残らない。ネイティブエディタは子プロセスが所有する HWND（Per-Monitor DPI v2）で開く。
+  ホストからの `setContentScaleFactor` を使わないプラグイン（実機では iZotope Ozone 10）は
+  150% 表示で 100% のまま描画される（既知の制約）。
 - **プラグイン補助バイナリは同梱される**。`npm run bundle` は
   `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの
   `externalBin` に渡す。インストール済みビルドは実行ファイルと同じディレクトリの
-  sidecarを優先する。WindowsでのVST3 SDKロード自体は上記の制約が残る。
+  sidecarを優先する。配布ビルドで VST3 を使うには、ビルド時に SDK が必要。
 - **ASIO は既定で無効**。`float-engine` の `asio` feature は ASIO SDK を必要とする
   （再配布条件があるため既定から外してある）。既定では WASAPI を使う。
 - **Windows のエージェント検証は認証付き loopback HTTP**。Unix ソケットは使用しない。
@@ -129,5 +145,6 @@ NullBackend の `agent_accept.sh` も成功した。詳細は
 起動・トラック追加・保存・書き出し画面を確認した。
 [成果物と製品起動の検証記録](reports/2026-10-02-windows-production-build.md)を参照。
 
-インストール・アンインストール、ASIO、外部プラグイン、長時間性能は今回未確認。
+インストール・アンインストール、ASIO、長時間性能は今回未確認。外部 VST3 の実機検証は
+[Windows VST3 実制作検証](reports/2026-10-02-windows-vst3-production.md) を参照。
 GitHub Actions の実行状況は今回のローカル検証では確認していない。
