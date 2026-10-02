@@ -3354,13 +3354,24 @@ fn worker_request_timeout(
     command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
     timeout: Duration,
 ) -> String {
-    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
-    if tx.try_send(command(response_tx)).is_err() {
-        return "error worker_busy".to_owned();
+    // Windows plug-ins (Massive X) SendMessage from their processing thread to
+    // windows owned by this main thread. Blocking here without retrieving
+    // messages deadlocks that call until the timeout, which turned an editor
+    // close boundary into `worker_timeout` after a vendor preset change.
+    #[cfg(windows)]
+    {
+        worker_request_pumping(tx, command, timeout)
     }
-    response_rx
-        .recv_timeout(timeout)
-        .unwrap_or_else(|_| "error worker_timeout".to_owned())
+    #[cfg(not(windows))]
+    {
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.try_send(command(response_tx)).is_err() {
+            return "error worker_busy".to_owned();
+        }
+        response_rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| "error worker_timeout".to_owned())
+    }
 }
 
 fn editor_close_diagnostic_category(response: &str) -> &'static str {

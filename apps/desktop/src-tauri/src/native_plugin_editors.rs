@@ -171,11 +171,11 @@ impl NativeEditors {
                     // Let an already-closed window's supervisor consume its
                     // close boundary; sending another close could create a
                     // second boundary after the one it is acknowledging.
-                    stop_and_reap(session, false).map_err(str::to_owned)?;
+                    reap_before_reopen(&editor, stop_and_reap(session, false));
                 }
             }
             Some(Err(session)) => {
-                stop_and_reap(session, true).map_err(str::to_owned)?;
+                reap_before_reopen(&editor, stop_and_reap(session, true));
             }
             None => {}
         }
@@ -405,6 +405,19 @@ fn join_worker(
     worker
         .join()
         .map_err(|_| "plugin editor lifecycle failed")?
+}
+
+/// Settles a previous session's outcome before a new window is opened.
+///
+/// The previous supervisor has already been joined and removed from the
+/// registry, so a failed close must not block the user forever: it used to
+/// return "plugin editor could not be closed" on every later open. The failure
+/// only means the close boundary could not be proven, so external-state
+/// capture stays blocked until the next clean boundary.
+fn reap_before_reopen(editor: &NativePluginEditor, reaped: Result<(), &'static str>) {
+    if reaped.is_err() {
+        editor.mark_capture_uncertain();
+    }
 }
 
 fn stop_and_reap(mut session: Session, request_stop: bool) -> Result<(), &'static str> {
