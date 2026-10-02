@@ -786,7 +786,7 @@ describe("PluginEditorPage", () => {
     expect(container.querySelectorAll("input.knob").length).toBe(1);
   });
 
-  it("does not display internal unit 'normalized' in generic plugin view", async () => {
+  it("shows the normalized value domain in generic plugin view", async () => {
     const genericState: PluginEditorState = {
       instance_id: "generic-1",
       name: "Custom VST3",
@@ -822,6 +822,7 @@ describe("PluginEditorPage", () => {
     expect(container.textContent).toContain("Custom VST3");
     expect(container.textContent).toContain("VST3");
     expect(container.textContent).not.toContain("normalized");
+    expect(container.querySelector(".plugin-editor-param-unit")?.textContent).toBe("0–1");
     // External plugin fallback banner
     expect(container.querySelector(".plugin-editor-fallback-banner")).not.toBeNull();
   });
@@ -926,7 +927,7 @@ describe("PluginEditorPage", () => {
     });
 
     it("sanitizeUnit filters internal representation units", () => {
-      expect(sanitizeUnit("normalized")).toBeNull();
+      expect(sanitizeUnit("normalized")).toBe("0–1");
       expect(sanitizeUnit("choice")).toBeNull();
       expect(sanitizeUnit("numeric")).toBeNull();
       expect(sanitizeUnit("dB")).toBe("dB");
@@ -1152,5 +1153,66 @@ describe("PluginEditorPage", () => {
     expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "preview_plugin_editor_parameter")).toBe(false);
     await act(async () => { dispatchPointerUp(input); });
     expect(mockInvoke).toHaveBeenCalledWith("set_plugin_editor_parameter", expect.objectContaining({ instanceId: "ext-audition", paramId: "cutoff", value: 3500 }));
+  });
+
+  it("numbers opaque parameters by their full-list ordinal across pagination", async () => {
+    const parameters = Array.from({ length: 50 }, (_, index) => ({
+      id: `p${index}`,
+      name: `p${index}`,
+      unit: "",
+      minimum: 0,
+      maximum: 1,
+      default_value: 0,
+      value: 0,
+    }));
+    const opaqueState: PluginEditorState = {
+      ...defaultState,
+      instance_id: "opaque-pages",
+      name: "Opaque VST3",
+      plugin_id: { backend: "vst3", id: "vst3:Vendor.Opaque" },
+      parameters,
+    };
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_editor_state") return opaqueState;
+      return null;
+    });
+
+    await renderPage("opaque-pages");
+
+    const labels = () => [...container.querySelectorAll(".parameter-knob > span")].map((el) => el.textContent);
+    expect(labels().slice(0, 3)).toEqual(["Parameter 1", "Parameter 2", "Parameter 3"]);
+    expect(container.textContent).not.toContain("Parameter 49");
+
+    const nav = container.querySelector("nav") as HTMLElement;
+    const next = nav.querySelectorAll("button")[1] as HTMLButtonElement;
+    await act(async () => {
+      next.click();
+    });
+    expect(labels()).toEqual(["Parameter 49", "Parameter 50"]);
+  });
+
+  it("backs off meter polling while the editor window is hidden, but keeps state polling", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    try {
+      mockInvoke.mockImplementation(async (cmd) => {
+        if (cmd === "get_plugin_editor_state") return defaultState;
+        if (cmd === "get_plugin_editor_meters") return null;
+        return null;
+      });
+
+      await renderPage();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+
+      const meterCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "get_plugin_editor_meters");
+      const stateCalls = mockInvoke.mock.calls.filter(([cmd]) => cmd === "get_plugin_editor_state");
+      expect(meterCalls.length).toBe(0);
+      // 500ms state polling still runs so reopening the window is never stale.
+      expect(stateCalls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      if (descriptor) Object.defineProperty(document, "visibilityState", descriptor);
+    }
   });
 });

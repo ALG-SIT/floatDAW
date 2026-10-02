@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   tickToX,
   xToTick,
@@ -84,6 +84,36 @@ describe("PianoRoll Coordinates and Helpers", () => {
       const expectedY = (127 - 60) * 20;
       expect(keyToY(60, zoomY)).toBe(expectedY);
       expect(yToKey(expectedY, zoomY)).toBe(60);
+    });
+  });
+
+  describe("Keyboard routing", () => {
+    it("keeps destructive timeline shortcuts in the piano editor after toolbar focus", async () => {
+      const clip = makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 96 }]);
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={clip} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="1/16" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const toolbarButton = host.querySelector<HTMLButtonElement>(".piano-tool-selector button")!;
+      const escapedEditor = vi.fn();
+      document.body.addEventListener("keydown", escapedEditor);
+      toolbarButton.focus();
+      const duplicate = new KeyboardEvent("keydown", { key: "d", metaKey: true, bubbles: true, cancelable: true });
+      await act(async () => toolbarButton.dispatchEvent(duplicate));
+      expect(duplicate.defaultPrevented).toBe(true);
+      expect(escapedEditor).not.toHaveBeenCalled();
+      document.body.removeEventListener("keydown", escapedEditor);
+      expect(onApplyBatch).not.toHaveBeenCalled();
+
+      const velocityLane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
+      await act(async () => velocityLane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
+      expect(document.activeElement).toBe(host.querySelector(".piano-roll-workspace"));
+      await act(async () => root.unmount());
+      host.remove();
     });
   });
 

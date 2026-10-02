@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Timeline from "./Timeline";
 import { I18nProvider } from "./i18n";
+import type { ClipDetail, TrackDetail } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
@@ -18,6 +19,7 @@ beforeEach(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "clientWidth", "get").mockReturnValue(1000);
   vi.spyOn(HTMLCanvasElement.prototype, "clientHeight", "get").mockReturnValue(200);
   HTMLElement.prototype.setPointerCapture = vi.fn();
+  SVGElement.prototype.setPointerCapture = vi.fn();
   const host = document.createElement("div"); document.body.append(host);
   root = createRoot(host);
   await act(async () => root.render(<I18nProvider><Timeline
@@ -32,6 +34,84 @@ beforeEach(async () => {
 });
 afterEach(async () => { await act(async () => root.unmount()); document.body.innerHTML = ""; vi.restoreAllMocks(); });
 const pointer = (type: string, x: number) => container.dispatchEvent(new MouseEvent(type, { bubbles: true, clientX: x, clientY: 10 }));
+const audioClip = (clipId: string, start = 0): ClipDetail => ({
+  clip_id: clipId,
+  placement: { type: "absolute", start },
+  extent: { type: "samples", len: 48_000 },
+  content: { type: "audio", value: { media_id: "media", source_start: start, source_len: 48_000, stretch: { type: "none" } } },
+  fades: { fade_in: null, fade_out: null },
+  gain_db: 0,
+});
+const audioTrack = (trackId: string, clips: ClipDetail[] = [], automation: TrackDetail["automation"] = []): TrackDetail => ({
+  track_id: trackId, kind: "audio", name: trackId, gain_db: 0, pan: 0,
+  mute: false, solo: false, effects: [], plugin_health: [], automation, clips,
+});
+
+it("keeps a move region at the centre of a clip narrower than both trim handles", async () => {
+  const clip = audioClip("short");
+  clip.extent = { type: "samples", len: 4032 }; // Eight CSS pixels after the initial song fit.
+  const internalApply = vi.fn();
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("track", [clip, audioClip("tail", 432000)])]} markers={[]} sampleRate={48000} tempoBpm={120}
+    revision={0} playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={apply} onApplyInternalBatch={internalApply} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 4, clientY: 60 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 60 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 50, clientY: 60 })));
+  expect(internalApply).toHaveBeenCalledTimes(1);
+  expect(internalApply.mock.calls[0][0].commands[0]).toMatchObject({ kind: "move_clip", payload: { clip: "short" } });
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it("moves a clip to the track under the pointer across expanded automation lanes", async () => {
+  const tracks = [audioTrack("top"), audioTrack("expanded", [], [{
+    id: "automation", target: { instance_id: "plugin", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:test" }, param_id: "gain" },
+    timebase: "musical", state: { state: "active" }, points: [],
+  }]), audioTrack("source", [audioClip("clip")])];
+  const internalApply = vi.fn();
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={internalApply} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["expanded"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+
+  // The source clip is on track 2. Track 1 is taller because its automation lane is expanded.
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 50, clientY: 308 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 144 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 50, clientY: 144 })));
+
+  expect(internalApply).toHaveBeenCalledTimes(1);
+  expect(internalApply.mock.calls[0][0].commands[0].payload).toMatchObject({ clip: "clip", track: "expanded" });
+});
+it("rubber-band selects clips at their visible position below expanded tracks", async () => {
+  const tracks = [audioTrack("expanded", [], [{
+    id: "automation", target: { instance_id: "plugin", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:test" }, param_id: "gain" },
+    timebase: "musical", state: { state: "active" }, points: [],
+  }]), audioTrack("middle"), audioTrack("source", [audioClip("clip", 48_000)])];
+  const onSelectionChange = vi.fn();
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={onSelectionChange} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["expanded"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+
+  // Track 2 starts at y=268 after the expanded first track; its clip occupies y=273..343.
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 400, clientY: 275 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 900, clientY: 330 })));
+  await act(async () => container.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 900, clientY: 330 })));
+
+  expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(["clip"]), "clip");
+});
 it.each([[100, 400], [400, 100]])("commits the release coordinate without waiting for move state (%s to %s)", async (start, end) => {
   await act(async () => { pointer("pointerdown", start); });
   await act(async () => { pointer("pointermove", 200); pointer("pointerup", end); });
@@ -51,8 +131,178 @@ it("does not enable a zero-length loop on a ruler click", async () => {
 it("shows marker names without hovering", () => {
   expect(container.querySelector(".timeline-marker")?.textContent).toBe("Intro");
 });
+it("places a pinned marker's context menu at the pointer in scrolling-container coordinates", async () => {
+  vi.spyOn(container, "getBoundingClientRect").mockReturnValue({ left: 100, top: -200 } as DOMRect);
+  const lane = container.querySelector<HTMLElement>(".timeline-marker-lane")!;
+  vi.spyOn(lane, "getBoundingClientRect").mockReturnValue({ left: 100, top: 30 } as DOMRect);
+  await act(async () => container.querySelector(".timeline-marker")!.dispatchEvent(new MouseEvent("pointerdown", {
+    bubbles: true, button: 2, clientX: 120, clientY: 66,
+  })));
+  const menu = container.querySelector<HTMLElement>(".timeline-context-menu")!;
+  expect(menu.style.left).toBe("20px");
+  expect(menu.style.top).toBe("266px");
+});
 it("cancels native wheel defaults without a passive React listener", async () => {
   const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -10 });
   await act(async () => container.dispatchEvent(event));
   expect(event.defaultPrevented).toBe(true);
+});
+
+it("moves and deletes a point in a 775-point native fader lane with one bounded command each", async () => {
+  const points: TrackDetail["automation"][number]["points"] = Array.from({ length: 775 }, (_, i) => ({
+    at: { type: "absolute", start: i * 48000 }, value: -16, curve: { curve: "hold" },
+  }));
+  const tracks = [audioTrack("native", [], [{ id: "native-fader", target: { kind: "track_fader", track: "native" },
+    timebase: "absolute_sample", state: { state: "active" }, points }])];
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const circle = svg.querySelector("circle")!;
+  // Move and up are batched; the final up coordinate still determines the edit.
+  await act(async () => {
+    circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+  });
+  const moved = apply.mock.calls[0][0].commands;
+  expect(moved).toHaveLength(1);
+  expect(moved[0]).toMatchObject({ kind: "update_automation_point", payload: {
+    target: "track:native:fader", point_index: 0, expected: points[0], value: -38,
+  } });
+  expect(moved[0].payload.at.start).toBeGreaterThan(0);
+  apply.mockClear();
+  await act(async () => circle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+  expect(apply.mock.calls[0][0].commands).toEqual([{ kind: "delete_automation_point", payload: {
+    target: "track:native:fader", point_index: 0, expected: points[0],
+  } }]);
+  apply.mockClear();
+  await act(async () => {
+    circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    svg.dispatchEvent(new MouseEvent("pointercancel", { bubbles: true }));
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+  });
+  expect(apply).not.toHaveBeenCalled();
+  await act(async () => {
+    circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("lostpointercapture", { bubbles: true }));
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+  });
+  expect(apply).not.toHaveBeenCalled();
+});
+
+it("keeps the pointer-down point snapshot and target when a lane rerenders during the gesture", async () => {
+  const expected = { at: { type: "absolute" as const, start: 48_000 }, value: 0.25, curve: { curve: "hold" as const } };
+  const originalLane: TrackDetail["automation"][number] = {
+    id: "lane", target: { instance_id: "original-instance", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:original" }, param_id: "gain" },
+    timebase: "absolute_sample", state: { state: "active" }, points: [expected],
+  };
+  const replacementLane: TrackDetail["automation"][number] = {
+    ...originalLane,
+    target: { instance_id: "replacement-instance", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:replacement" }, param_id: "mix" },
+    points: [{ at: { type: "absolute", start: 96_000 }, value: 0.75, curve: { curve: "linear" } }],
+  };
+  const renderLane = (lane: TrackDetail["automation"][number]) => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false}
+    loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>);
+  await act(async () => renderLane(originalLane));
+  container = document.querySelector<HTMLElement>(".timeline-container")!;
+  const initialSvg = container.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const circle = initialSvg.querySelector("circle")!;
+  await act(async () => circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 0, clientY: 20 })));
+  await act(async () => renderLane(replacementLane));
+  const updatedSvg = container.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  await act(async () => {
+    updatedSvg.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 30 }));
+    updatedSvg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, clientX: 100, clientY: 40 }));
+  });
+
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands).toEqual([{
+    kind: "update_automation_point",
+    payload: {
+      target: "original-instance:gain",
+      point_index: 0,
+      expected,
+      at: { type: "absolute", start: expect.any(Number) },
+      value: expect.any(Number),
+    },
+  }]);
+});
+
+it("does not start an automation drag on secondary click before deleting the point", async () => {
+  const expected = { at: { type: "absolute" as const, start: 48_000 }, value: 0.25, curve: { curve: "linear" as const } };
+  const lane: TrackDetail["automation"][number] = {
+    id: "lane",
+    target: { instance_id: "instance", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:test" }, param_id: "gain" },
+    timebase: "absolute_sample", state: { state: "active" }, points: [expected],
+  };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("native", [], [lane])]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false}
+    loopStart={0} loopEnd={0} expandedTrackIds={new Set(["native"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const circle = svg.querySelector("circle")!;
+  const capture = vi.mocked(SVGElement.prototype.setPointerCapture);
+  await act(async () => {
+    circle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 2, clientX: 0, clientY: 20 }));
+    svg.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, button: 2, clientX: 100, clientY: 40 }));
+    circle.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+  });
+
+  expect(capture).not.toHaveBeenCalled();
+  expect(apply).toHaveBeenCalledTimes(1);
+  expect(apply.mock.calls[0][0].commands).toEqual([{
+    kind: "delete_automation_point",
+    payload: { target: "instance:gain", point_index: 0, expected },
+  }]);
+});
+
+it("draws outgoing Hold and Bezier automation curves with the engine's clamped easing", async () => {
+  const points: TrackDetail["automation"][number]["points"] = [
+    { at: { type: "absolute", start: 0 }, value: 0.25, curve: { curve: "hold" } },
+    { at: { type: "absolute", start: 48_000 }, value: 0.75, curve: { curve: "bezier", tension: 1.5 } },
+    { at: { type: "absolute", start: 96_000 }, value: 0.5, curve: { curve: "bezier", tension: -1.5 } },
+    { at: { type: "absolute", start: 144_000 }, value: 0.25 },
+  ];
+  const lane: TrackDetail["automation"][number] = {
+    id: "curve-lane",
+    target: { instance_id: "curve-instance", stable_slot_id: "slot", plugin_id: { backend: "vst3", id: "vst3:curve" }, param_id: "value" },
+    timebase: "absolute_sample", state: { state: "active" }, points,
+  };
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={[audioTrack("curves", [], [lane])]} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}} loopEnabled={false}
+    loopStart={0} loopEnd={0} expandedTrackIds={new Set(["curves"])} parameterMetadata={[]}
+  /></I18nProvider>));
+  const svg = document.querySelector<SVGSVGElement>(".automation-lane svg")!;
+  const coords = [...svg.querySelectorAll("circle")].map((circle) => ({
+    x: Number(circle.getAttribute("cx")),
+    y: Number(circle.getAttribute("cy")),
+  }));
+  const path = svg.querySelector("path")?.getAttribute("d") ?? "";
+  const holdLeft = coords[0];
+  const holdRight = coords[1];
+  const easeInLeft = coords[1];
+  const easeInRight = coords[2];
+  const easeOutLeft = coords[2];
+  const easeOutRight = coords[3];
+
+  expect(path).toContain(`L ${holdRight.x} ${holdLeft.y} L ${holdRight.x} ${holdRight.y}`);
+  expect(path).toContain(`C ${easeInLeft.x + (easeInRight.x - easeInLeft.x) / 3} ${easeInLeft.y} ${easeInLeft.x + (easeInRight.x - easeInLeft.x) * 2 / 3} ${easeInLeft.y} ${easeInRight.x} ${easeInRight.y}`);
+  expect(path).toContain(`C ${easeOutLeft.x + (easeOutRight.x - easeOutLeft.x) / 3} ${easeOutLeft.y + easeOutRight.y - easeOutLeft.y} ${easeOutLeft.x + (easeOutRight.x - easeOutLeft.x) * 2 / 3} ${easeOutLeft.y + easeOutRight.y - easeOutLeft.y} ${easeOutRight.x} ${easeOutRight.y}`);
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createGuiBundle } from "./launch-gui.mjs";
+import { assertFreshGuiBuild, createGuiBundle, recordGuiBuild, signGuiBundle } from "./launch-gui.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -168,4 +168,74 @@ test("GUI development bundle owns main and helper identities with source provena
     assert.ok(helper.includes("<key>LSUIElement</key>\n    <true/>"));
     assert.ok(helper.includes(createHash("sha256").update("float-plugin-host").digest("hex")));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("each GUI launch copies and signs a fresh generation without changing earlier executable inodes", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "float-gui-generation-"));
+  try {
+    const desktopDir = join(workspace, "desktop");
+    const profileDir = join(workspace, "profile");
+    mkdirSync(join(desktopDir, "src-tauri/icons"), { recursive: true });
+    mkdirSync(profileDir);
+    writeFileSync(join(desktopDir, "src-tauri/tauri.conf.json"), JSON.stringify({ version: "0.1.0" }));
+    writeFileSync(join(desktopDir, "src-tauri/icons/icon.icns"), "icon");
+    for (const name of ["float-desktop", "floatctl", "float-plugin-host", "float-vst3-scanner"]) writeFileSync(join(profileDir, name), name);
+    const options = { workspace, profileDir };
+    recordGuiBuild(options);
+    const calls = [];
+    const fakeCodesign = (command, args) => {
+      assert.equal(command, "codesign");
+      calls.push(args);
+      if (args.includes("--sign")) {
+        const bundle = args.at(-1);
+        const executable = join(bundle, "Contents/MacOS", bundle.endsWith("FloatPluginHost.app") ? "float-plugin-host" : "float-desktop");
+        writeFileSync(executable, `${readFileSync(executable, "utf8")} fake signature`);
+      }
+    };
+    const first = createGuiBundle({ profileDir, desktopDir });
+    signGuiBundle({ ...first, desktopDir, execute: fakeCodesign });
+    const paths = [first.executable, join(first.helper, "Contents/MacOS/float-plugin-host"),
+      join(first.bundle, "Contents/MacOS/float-vst3-scanner"), join(first.bundle, "Contents/Info.plist"),
+      join(first.helper, "Contents/Info.plist")];
+    const snapshot = () => paths.map(path => ({ inode: statSync(path).ino, bytes: readFileSync(path).toString("hex") }));
+    const before = snapshot();
+    // Same raw fingerprint, as on --no-build: still allocate a new generation.
+    assertFreshGuiBuild(options);
+    const second = createGuiBundle({ profileDir, desktopDir });
+    signGuiBundle({ ...second, desktopDir, execute: fakeCodesign });
+    assert.notEqual(first.bundle, second.bundle);
+    assert.notEqual(first.helper, second.helper);
+    assert.deepEqual(snapshot(), before);
+    assertFreshGuiBuild(options);
+    assert.equal(calls.length, 8);
+    assert.deepEqual(calls.slice(4).map(args => args.at(-1)), [second.helper, second.helper, second.bundle, second.bundle]);
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
+});
+
+
+test("GUI no-build rejects missing fingerprints, mixed helpers and edited source", () => {
+  const workspace = mkdtempSync(join(tmpdir(), "gui-freshness-"));
+  const profileDir = join(workspace, "target/release");
+  const options = { workspace, profileDir };
+  try {
+    mkdirSync(profileDir, { recursive: true });
+    mkdirSync(join(workspace, "crates/plugin/src"), { recursive: true });
+    writeFileSync(join(workspace, "crates/plugin/src/lib.rs"), "source-v1");
+    for (const name of ["float-desktop", "floatctl", "float-plugin-host", "float-vst3-scanner"]) writeFileSync(join(profileDir, name), name);
+    assert.throws(() => assertFreshGuiBuild(options), /without --no-build/);
+    recordGuiBuild(options);
+    assert.doesNotThrow(() => assertFreshGuiBuild(options));
+    writeFileSync(join(profileDir, "float-plugin-host"), "old-helper");
+    assert.throws(() => assertFreshGuiBuild(options), /stale/);
+    writeFileSync(join(profileDir, "float-plugin-host"), "float-plugin-host");
+    assert.doesNotThrow(() => assertFreshGuiBuild(options));
+    writeFileSync(join(workspace, "crates/plugin/src/lib.rs"), "source-v2");
+    assert.throws(() => assertFreshGuiBuild(options), /stale/);
+    mkdirSync(join(workspace, "apps/desktop/public"), { recursive: true });
+    for (const file of ["vite.config.ts", "index.html", "tsconfig.app.json", "public/icon.svg"]) {
+      recordGuiBuild(options);
+      writeFileSync(join(workspace, "apps/desktop", file), "changed frontend build input");
+      assert.throws(() => assertFreshGuiBuild(options), /stale/, file);
+    }
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
 });

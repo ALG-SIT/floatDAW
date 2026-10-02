@@ -364,6 +364,28 @@
   font-family: monospace;
 }
 
+.generic-parameter-pagination {
+  flex-wrap: nowrap;
+  gap: 4px;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
+.generic-parameter-pagination > button {
+  flex: 0 0 auto;
+  padding: 3px 5px;
+  font-size: 10px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.generic-parameter-page-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: center;
+  white-space: nowrap;
+}
+
 .plugin-editor-retry-btn {
   background: var(--accent, #3b82f6);
   border: none;

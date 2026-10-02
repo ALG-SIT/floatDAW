@@ -29,12 +29,13 @@ import {
   type PeakData,
   type Viewport,
 } from "./renderer";
-import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane } from "./types";
-import { WebGL2Renderer } from "./WebGL2Renderer";
+import type { Batch, ClipDetail, TrackDetail, MarkerDetail, TempoChange, MeterSegment, ParameterMetadata, ClipPlacement, DurationValue, AutomationLane, AutomationPoint } from "./types";
+import { drawTimelineRuler, WebGL2Renderer } from "./WebGL2Renderer";
 import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
 import { scheduleRaf } from "./rafLoop";
+import { automationTargetDetails } from "./automationTarget";
 
 // Must match TrackHeader's non-automation height so the header and canvas
 // remain aligned when the input-device control takes a dedicated row.
@@ -55,7 +56,9 @@ function withExtentSamples(
       : { type: "samples", len: duration.value },
   };
 }
-const RULER_HEIGHT_PX = 24;
+// Keep the time scale and named markers in separate 24px rows.
+const RULER_HEIGHT_PX = 48;
+const MARKER_ROW_TOP_PX = 24;
 const MIN_TIMELINE_CONTENT_HEIGHT_PX = 360;
 const RESIZE_EDGE_PX = 8;
 const MIN_SAMPLES_PER_PIXEL = 1;
@@ -150,7 +153,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       const automationHeight = automationCount * 60; // 60px per lane
       const height = LANE_HEIGHT_PX + automationHeight + (isExpanded ? 24 : 0);
 
-      const lanes = (track.automation ?? []).map((lane, idx) => {
+      const lanes = (isExpanded ? (track.automation ?? []) : []).map((lane, idx) => {
         return {
           lane,
           top: top + LANE_HEIGHT_PX + idx * 60,
@@ -175,6 +178,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [draggedLoopEnd, setDraggedLoopEnd] = useState<number | null>(null);
   const glRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
+  const stickyRulerRef = useRef<HTMLCanvasElement>(null);
+  const stickyRulerContextRef = useRef<CanvasRenderingContext2D | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<WebGL2Renderer | null>(null);
   const peaksRef = useRef<Map<string, PeakData>>(new Map());
@@ -307,6 +312,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     try { rendererRef.current = new WebGL2Renderer(glRef.current, overlayRef.current); }
     catch (error) { console.error("WebGL2Renderer init failed:", error); }
     return () => { rendererRef.current?.destroy(); rendererRef.current = null; };
+  }, []);
+
+  useLayoutEffect(() => {
+    stickyRulerContextRef.current = stickyRulerRef.current?.getContext("2d") ?? null;
+    return () => { stickyRulerContextRef.current = null; };
   }, []);
 
   useEffect(() => {
@@ -494,6 +504,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         || overlayRef.current!.width !== vp.widthPx || overlayRef.current!.height !== vp.heightPx) {
         rendererRef.current?.resize(vp.widthPx, vp.heightPx);
       }
+      const stickyRuler = stickyRulerRef.current;
+      const stickyRulerHeight = RULER_HEIGHT_PX * vp.dpr;
+      if (stickyRuler && (stickyRuler.width !== vp.widthPx || stickyRuler.height !== stickyRulerHeight)) {
+        stickyRuler.width = vp.widthPx;
+        stickyRuler.height = stickyRulerHeight;
+      }
+      if (stickyRulerContextRef.current) drawTimelineRuler(stickyRulerContextRef.current, vp, true);
       rendererRef.current?.draw(
         vp,
         previewTracks,
@@ -561,7 +578,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
 
   const pointerPosition = (event: React.PointerEvent) => {
     const rect = containerRef.current!.getBoundingClientRect();
-    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const target = event.target instanceof Element ? event.target : null;
+    const stickyRuler = target?.closest(".timeline-marker-lane");
+    const rulerRect = stickyRuler?.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left,
+      y: rulerRect ? event.clientY - rulerRect.top : event.clientY - rect.top,
+    };
   };
   const seekAt = useCallback((cssX: number) => {
     const vp = buildViewport();
@@ -582,7 +605,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         px.y = (trackLayouts[ti].top - RULER_HEIGHT_PX) * vp.dpr;
         px.h = LANE_HEIGHT_PX * vp.dpr;
         if (x < px.x || x > px.x + px.w || y < px.y || y > px.y + px.h) continue;
-        const edge = RESIZE_EDGE_PX * vp.dpr;
+        // Keep a central move area even when the clip is shorter than both handles.
+        const edge = Math.min(RESIZE_EDGE_PX * vp.dpr, px.w / 3);
         const kind: DragKind = x - px.x < edge ? "trim-start" : px.x + px.w - x < edge ? "trim-end" : "move";
         return { ...located.get(clip.clip_id)!, kind };
       }
@@ -652,15 +676,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     drag.deltaSamples = Math.round((event.clientX - drag.pointerStartX) * view.samplesPerPixel);
     drag.altPressed = event.altKey;
     if (drag.kind === "move") {
-      const rawDelta = Math.round((event.clientY - drag.pointerStartY) / LANE_HEIGHT_PX);
       const min = -Math.min(...drag.clips.map((item) => item.trackIndex));
       const max = tracks.length - 1 - Math.max(...drag.clips.map((item) => item.trackIndex));
+      const targetTrackIndex = trackLayouts.findIndex((layout) => y >= layout.top && y < layout.top + layout.height);
+      const rawDelta = targetTrackIndex < 0
+        ? (y < (trackLayouts[0]?.top ?? RULER_HEIGHT_PX) ? min : max)
+        : targetTrackIndex - drag.primary.trackIndex;
       const candidate = Math.max(min, Math.min(max, rawDelta));
       const valid = drag.clips.every((item) => compatibleTrack(tracks[item.trackIndex + candidate], item.clip));
       if (valid) drag.trackDelta = candidate;
     }
     setDragVersion((n) => n + 1);
-  }, [rubberBand, seekAt, tracks, view.samplesPerPixel, buildViewport, quantize, markerDrag]);
+  }, [rubberBand, seekAt, tracks, trackLayouts, view.samplesPerPixel, buildViewport, quantize, markerDrag]);
 
   const finishRubberBand = useCallback((band: RubberBand) => {
     const left = Math.min(band.startX, band.x), right = Math.max(band.startX, band.x);
@@ -671,11 +698,11 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     tracks.forEach((track, ti) => track.clips.forEach((clip) => {
       const px = clipToPixels(clip, ti, vp);
       if (!px) return;
-      const x = px.x / vp.dpr, y = RULER_HEIGHT_PX + px.y / vp.dpr;
-      if (x + px.w / vp.dpr >= left && x <= right && y + LANE_HEIGHT_PX >= top && y <= bottom) ids.add(clip.clip_id);
+      const x = px.x / vp.dpr, y = (trackLayouts[ti]?.top ?? RULER_HEIGHT_PX) + 5;
+      if (x + px.w / vp.dpr >= left && x <= right && y + LANE_HEIGHT_PX - 10 >= top && y <= bottom) ids.add(clip.clip_id);
     }));
     onSelectionChange(ids, [...ids].at(-1) ?? null);
-  }, [buildViewport, onSelectionChange, tracks]);
+  }, [buildViewport, onSelectionChange, trackLayouts, tracks]);
 
   const onPointerUp = useCallback((event: React.PointerEvent) => {
     if (markerDrag) {
@@ -960,7 +987,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         <option value="auto">{t("timeline.snapAuto")}</option>
       </select></label>
     </div>
-    <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "hidden" }}
+    <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "clip" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onDragOver={(e) => {
         e.preventDefault();
@@ -1005,9 +1032,16 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       </button>}
       {dropTarget && <div className="timeline-drop-target" style={{ top: dropTarget.top, height: dropTarget.height }}><strong>{dropTarget.trackId ? t("timeline.dropOnTrack") : t("timeline.dropNewTrack")}</strong></div>}
 
+      <canvas
+        ref={stickyRulerRef}
+        className="timeline-sticky-ruler"
+        aria-hidden="true"
+        style={{ position: "sticky", top: "var(--timeline-toolbar-height)", display: "block", width: "100%", height: RULER_HEIGHT_PX, marginBottom: -RULER_HEIGHT_PX, zIndex: 3, pointerEvents: "none" }}
+      />
+
       {/* Marker Lane */}
       <div className="timeline-marker-lane"
-        style={{ position: "absolute", left: 0, top: 0, width: "100%", height: RULER_HEIGHT_PX, zIndex: 3, cursor: "pointer" }}
+        style={{ position: "sticky", left: 0, top: "var(--timeline-toolbar-height)", width: "100%", height: RULER_HEIGHT_PX, zIndex: 4, cursor: "pointer" }}
         onDoubleClick={(event) => {
           event.stopPropagation();
           const rect = event.currentTarget.getBoundingClientRect();
@@ -1055,7 +1089,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
               style={{
                 position: "absolute",
                 left,
-                top: 2,
+                top: MARKER_ROW_TOP_PX + 2,
                 zIndex: 4,
                 maxWidth: Math.max(10, Math.min(
                   (glRef.current?.clientWidth ?? 1000) - left,
@@ -1066,7 +1100,8 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                     return next > sample ? (next - sample) / view.samplesPerPixel - 3 : Infinity;
                   }),
                 )),
-                height: RULER_HEIGHT_PX - 4,
+                height: RULER_HEIGHT_PX - MARKER_ROW_TOP_PX - 4,
+                lineHeight: "20px",
                 backgroundColor: "var(--accent-soft)",
                 borderRadius: 3,
                 padding: "0 4px",
@@ -1084,8 +1119,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   setMarkerDrag({ id: marker.id, startX: e.clientX, originalSample: sample });
                 } else if (e.button === 2) { // Right click for context menu
                   e.preventDefault();
-                  const p = pointerPosition(e);
-                  setMenu({ x: p.x, y: p.y, clipId: null, markerId: marker.id });
+                  // The menu is absolute in the scrolling container, unlike
+                  // seeking, which uses the sticky marker lane's local Y.
+                  const rect = containerRef.current!.getBoundingClientRect();
+                  setMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top, clipId: null, markerId: marker.id });
                 }
               }}
             >{marker.name}</div>
@@ -1209,15 +1246,10 @@ const AutomationLaneView = ({
   buildViewport,
 }: AutomationLaneViewProps) => {
   const { t } = useI18n();
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
-  const [draggedPoints, setDraggedPoints] = useState<{ at: ClipPlacement; value: number }[] | null>(null);
+  const [draggedPoints, setDraggedPoints] = useState<AutomationPoint[] | null>(null);
+  const dragRef = useRef<{ index: number; expected: AutomationPoint; target: string } | null>(null);
 
-  const paramId = lane.target.param_id;
-  const instanceId = lane.target.instance_id;
-  const fullId = `${instanceId}:${paramId}`;
-  const meta = parameterMetadata.find((m) => m.id === fullId);
-  const minimum = meta ? meta.minimum : 0;
-  const maximum = meta ? meta.maximum : 1;
+  const { commandTarget, minimum, maximum } = automationTargetDetails(lane.target, parameterMetadata);
 
   const sampleToXCss = (sample: number) => {
     return (sample - view.startSample) / view.samplesPerPixel;
@@ -1247,7 +1279,7 @@ const AutomationLaneView = ({
     const clickY = e.clientY - rect.top;
 
     const sample = xCssToSample(clickX);
-    const snappedSample = quantize(sample, e.altKey);
+    const snappedSample = Math.max(0, quantize(sample, e.altKey));
 
     let val = yToValue(clickY);
     val = Math.max(minimum, Math.min(maximum, val));
@@ -1263,7 +1295,7 @@ const AutomationLaneView = ({
         {
           kind: "add_automation_point",
           payload: {
-            target: `${instanceId}:${paramId}`,
+            target: commandTarget,
             at,
             value: val,
           },
@@ -1272,98 +1304,48 @@ const AutomationLaneView = ({
     });
   };
 
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (dragIdx === null || !draggedPoints) return;
+  const pointAtPointer = (e: React.PointerEvent<SVGSVGElement>, original: AutomationPoint): AutomationPoint => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-
-    const sample = xCssToSample(x);
-    const snappedSample = Math.max(0, quantize(sample, e.altKey));
-    let val = yToValue(y);
-    val = Math.max(minimum, Math.min(maximum, val));
-
+    const sample = Math.max(0, quantize(xCssToSample(e.clientX - rect.left), e.altKey));
+    const value = Math.max(minimum, Math.min(maximum, yToValue(e.clientY - rect.top)));
     const vp = buildViewport();
-    const nextPoints = [...draggedPoints];
-    const originalPoint = lane.points[dragIdx];
-    const at: ClipPlacement = originalPoint.at.type === "musical"
-      ? { type: "musical", start: vp ? sampleToBeatTick(snappedSample, vp) : snappedSample }
-      : { type: "absolute", start: snappedSample };
-
-    nextPoints[dragIdx] = { at, value: val };
-    setDraggedPoints(nextPoints);
+    const at: ClipPlacement = original.at.type === "musical"
+      ? { type: "musical", start: vp ? sampleToBeatTick(sample, vp) : sample }
+      : { type: "absolute", start: sample };
+    return { ...original, at, value };
   };
 
-  const handlePointerUp = () => {
-    if (dragIdx === null || !draggedPoints) return;
-
-    const commands: Batch["commands"] = [
-      {
-        kind: "clear_automation",
-        payload: {
-          target: `${instanceId}:${paramId}`,
-          range: null,
-        },
-      },
-    ];
-
-    const sorted = [...draggedPoints].sort((a, b) => {
-      const sa = a.at.type === "absolute" ? a.at.start : (buildViewport() ? beatTickToSample(a.at.start, buildViewport()!) : a.at.start);
-      const sb = b.at.type === "absolute" ? b.at.start : (buildViewport() ? beatTickToSample(b.at.start, buildViewport()!) : b.at.start);
-      return sa - sb;
-    });
-
-    for (const pt of sorted) {
-      commands.push({
-        kind: "add_automation_point",
-        payload: {
-          target: `${instanceId}:${paramId}`,
-          at: pt.at,
-          value: pt.value,
-        },
-      });
-    }
-
-    onApplyBatch({
-      label: t("cmd.moveAutomationPoint"),
-      commands,
-    });
-
-    setDragIdx(null);
+  const cancelDrag = () => {
+    dragRef.current = null;
     setDraggedPoints(null);
   };
-
-  const handlePointContextMenu = (e: React.MouseEvent, idx: number) => {
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = dragRef.current;
+    if (drag === null) return;
+    const next = [...lane.points];
+    next[drag.index] = pointAtPointer(e, drag.expected);
+    setDraggedPoints(next);
+  };
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    const drag = dragRef.current;
+    if (drag === null) return;
+    // Keep the pointer-down identity so a concurrent lane edit fails its fence.
+    const { index, expected, target } = drag;
+    const point = pointAtPointer(e, expected);
+    cancelDrag();
+    if (point.at.type === expected.at.type && point.at.start === expected.at.start && point.value === expected.value) return;
+    onApplyBatch({ label: t("cmd.moveAutomationPoint"), commands: [{
+      kind: "update_automation_point",
+      payload: { target, point_index: index, expected, at: point.at, value: point.value },
+    }] });
+  };
+  const handlePointContextMenu = (e: React.MouseEvent, index: number) => {
     e.preventDefault();
     e.stopPropagation();
-
-    const nextPoints = lane.points.filter((_, i) => i !== idx);
-
-    const commands: Batch["commands"] = [
-      {
-        kind: "clear_automation",
-        payload: {
-          target: `${instanceId}:${paramId}`,
-          range: null,
-        },
-      },
-    ];
-
-    for (const pt of nextPoints) {
-      commands.push({
-        kind: "add_automation_point",
-        payload: {
-          target: `${instanceId}:${paramId}`,
-          at: pt.at,
-          value: pt.value,
-        },
-      });
-    }
-
-    onApplyBatch({
-      label: t("cmd.deleteAutomationPoint"),
-      commands,
-    });
+    onApplyBatch({ label: t("cmd.deleteAutomationPoint"), commands: [{
+      kind: "delete_automation_point",
+      payload: { target: commandTarget, point_index: index, expected: lane.points[index] },
+    }] });
   };
 
   const pointsToDraw = draggedPoints ?? lane.points;
@@ -1371,7 +1353,7 @@ const AutomationLaneView = ({
     const sample = pointToSample(pt.at);
     const cx = sampleToXCss(sample);
     const cy = valueToY(pt.value);
-    return { cx, cy, val: pt.value, idx };
+    return { cx, cy, val: pt.value, idx, curve: pt.curve?.curve ?? "linear", tension: pt.curve?.curve === "bezier" ? pt.curve.tension : 0 };
   });
 
   const sortedCoords = [...pointsWithCoords].sort((a, b) => a.cx - b.cx);
@@ -1379,14 +1361,31 @@ const AutomationLaneView = ({
   let pathD = "";
   if (sortedCoords.length > 0) {
     pathD = `M 0 ${sortedCoords[0].cy}`;
-    for (const pt of sortedCoords) {
-      pathD += ` L ${pt.cx} ${pt.cy}`;
+    for (let index = 0; index < sortedCoords.length - 1; index += 1) {
+      const left = sortedCoords[index];
+      const right = sortedCoords[index + 1];
+      if (left.curve === "hold") {
+        pathD += ` L ${right.cx} ${left.cy} L ${right.cx} ${right.cy}`;
+      } else if (left.curve === "bezier" && right.cx > left.cx) {
+        const tension = Number.isFinite(left.tension) ? Math.max(-1, Math.min(1, left.tension)) : 0;
+        const weight = Math.abs(tension);
+        const startSlope = tension >= 0 ? 1 - weight : 1 + 2 * weight;
+        const endSlope = tension >= 0 ? 1 + 2 * weight : 1 - weight;
+        const width = right.cx - left.cx;
+        const height = right.cy - left.cy;
+        const control1Y = left.cy + height * startSlope / 3;
+        const control2Y = left.cy + height * (1 - endSlope / 3);
+        pathD += ` C ${left.cx + width / 3} ${control1Y} ${left.cx + width * 2 / 3} ${control2Y} ${right.cx} ${right.cy}`;
+      } else {
+        pathD += ` L ${right.cx} ${right.cy}`;
+      }
     }
     pathD += ` L 10000 ${sortedCoords[sortedCoords.length - 1].cy}`;
   }
 
   return (
     <div
+      className="automation-lane"
       style={{
         position: "absolute",
         top,
@@ -1400,11 +1399,12 @@ const AutomationLaneView = ({
       <svg
         width="100%"
         height="100%"
-        style={{ display: "block", overflow: "visible", cursor: "crosshair" }}
+        style={{ display: "block", overflow: "hidden", cursor: "crosshair" }}
         onClick={handleBgClick}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerLeave={handlePointerUp}
+        onPointerCancel={cancelDrag}
+        onLostPointerCapture={cancelDrag}
       >
         {pathD && (
           <path
@@ -1427,8 +1427,9 @@ const AutomationLaneView = ({
             style={{ cursor: "move" }}
             onPointerDown={(e) => {
               e.stopPropagation();
+              if (e.button !== 0) return;
               e.currentTarget.setPointerCapture(e.pointerId);
-              setDragIdx(pt.idx);
+              dragRef.current = { index: pt.idx, expected: lane.points[pt.idx], target: commandTarget };
               setDraggedPoints(lane.points);
             }}
             onContextMenu={(e) => handlePointContextMenu(e, pt.idx)}
@@ -1444,7 +1445,7 @@ const AutomationLaneView = ({
 export function automationValueToY(val: number, minimum: number, maximum: number, height: number): number {
   const range = maximum - minimum;
   if (range === 0) return height / 2;
-  const pct = (val - minimum) / range;
+  const pct = Math.max(0, Math.min(1, (val - minimum) / range));
   return height - pct * height;
 }
 

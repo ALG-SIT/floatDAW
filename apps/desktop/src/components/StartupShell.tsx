@@ -58,6 +58,7 @@ export function StartupShell({
   const [pendingChoice, setPendingChoice] = useState<StartupProjectChoice | null>(
     null,
   );
+  const [skipProjectStartOnReady, setSkipProjectStartOnReady] = useState(false);
 
   const [loadingSlow, setLoadingSlow] = useState(false);
   useEffect(() => {
@@ -198,6 +199,7 @@ export function StartupShell({
   // Action: Choose project
   const handleChooseProject = useCallback(
     async (choice: StartupProjectChoice) => {
+      if (choice.kind === "new") setSkipProjectStartOnReady(true);
       setBusy(true);
       setPendingChoice(choice);
       clearTimer();
@@ -216,6 +218,7 @@ export function StartupShell({
           } else if (immediate?.phase === "hub") {
             // User cancelled native picker; returned to hub cleanly
             setPendingChoice(null);
+            setSkipProjectStartOnReady(false);
             scheduleNext(1000);
           }
         }
@@ -236,6 +239,7 @@ export function StartupShell({
   // Action: Create startup project from template or playable sample
   const handleCreateFromTemplate = useCallback(
     async (templateId: string, path?: string) => {
+      setSkipProjectStartOnReady(true);
       setBusy(true);
       clearTimer();
 
@@ -305,13 +309,14 @@ export function StartupShell({
   // Action: Return to hub from error view while preserving last error inline
   const handleReturnToHub = useCallback(() => {
     clearTimer();
+    setSkipProjectStartOnReady(false);
     setStartupState({ phase: "hub", error: null });
     scheduleNext(1000);
   }, [clearTimer, scheduleNext]);
 
   // 1. Ready phase -> Mount the full existing DAW App!
   if (startupState.phase === "ready") {
-    return <App skipProjectStart={startupState.non_interactive ?? false} />;
+    return <App skipProjectStart={skipProjectStartOnReady || (startupState.non_interactive ?? false)} />;
   }
 
   // 2. Loading phase -> Elegant loading screen without fake cancel

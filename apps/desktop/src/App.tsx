@@ -5,6 +5,7 @@ import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
+import GenericEffectParameterGrid, { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import DrumRackDevice from "./components/DrumRackDevice";
 import SamplerRackDevice from "./components/SamplerRackDevice";
 import { startAsyncPoll } from "./asyncPoll";
@@ -35,6 +36,7 @@ import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { TrackSends } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
+import { LoopLibrary } from "./components/LoopLibrary";
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
@@ -149,7 +151,8 @@ import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
 import type { AbstractControl } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
-import { formatPluginIdName, cleanParamName } from "./components/PluginEditorPage";
+import { formatPluginIdName } from "./components/PluginEditorPage";
+export { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import {
   markCommandIssued,
   markCommandSettled,
@@ -163,6 +166,7 @@ import { ResyncCoordinator } from "./resync";
 import type { DesktopState as DesktopStateType } from "./types";
 import { installTestHooks, shouldDeliverRevision, frontendDeliveryFrozen } from "./testHooks";
 import { registerAutomationSource } from "./automationHooks";
+import { automationTargetDetails } from "./automationTarget";
 import {
   runImportJob,
   IMPORT_FAILED_MARKER,
@@ -201,6 +205,7 @@ import type {
   PluginBusLayout,
   PluginBusPort,
   SendRoute,
+  TransportView,
 } from "./types";
 import { formatMusicalTick } from "./renderer";
 
@@ -371,7 +376,7 @@ function aiStageLabel(stage: "routing" | "context_preparation" | "generation" | 
 }
 
 function canRetryPlugin(status: PluginHealthStatus): boolean {
-  return status === "crashed" || status === "unavailable";
+  return status === "crashed" || status === "unavailable" || status === "bypassed_unhealthy";
 }
 
 export const MAX_PARALLEL_PROPOSALS_PER_INTENT = 3;
@@ -627,12 +632,6 @@ interface ApprovedHttpGrant {
   token: string;
 }
 
-export interface EffectParameterView {
-  paramId: string;
-  metadata: ParameterMetadata;
-  value: number;
-}
-
 const TRACK_PARAM_LABEL_KEYS: Record<string, MessageKey> = {
   volume: "contextInspector.track.volumeLabel",
   pan: "contextInspector.track.panLabel",
@@ -654,42 +653,6 @@ function makeSetTrackCommand(
       : t("cmd.setTrackParam", { param: paramLabel }),
     commands: [{ kind: "set_track_param", payload: { track, value } }],
   };
-}
-
-export function metadataForEffect(
-  effect: TrackDetail["effects"][number],
-  metadata: ParameterMetadata[],
-): EffectParameterView[] {
-  const byParam = new Map<string, ParameterMetadata>();
-  for (const item of metadata) {
-    const prefix = `${effect.id}:`;
-    if (item.id.startsWith(prefix)) {
-      byParam.set(item.id.slice(prefix.length), {
-        ...item,
-        name: cleanParamName(item.name),
-      });
-    }
-  }
-  for (const [paramId, value] of Object.entries(effect.params)) {
-    if (!byParam.has(paramId)) {
-      byParam.set(paramId, {
-        id: paramId,
-        name: cleanParamName(paramId),
-        unit: "plain",
-        minimum: Math.min(0, value),
-        maximum: Math.max(1, value),
-        default_value: value,
-        description: "",
-      });
-    }
-  }
-  return Array.from(byParam.entries()).map(([paramId, item]) => ({
-    paramId,
-    metadata: item,
-    // A project stores only the parameters that were actually changed, so an
-    // unset one must read as the engine's default and not as the range floor.
-    value: effect.params[paramId] ?? item.default_value,
-  }));
 }
 
 export function makeSetEffectParamCommand(
@@ -765,6 +728,7 @@ export const DESTRUCTIVE_COMMAND_KINDS = new Set<string>([
   "delete_meter_change",
   "replace_plugin_chain",
   "clear_automation",
+  "delete_automation_point",
   "remove_send",
 ]);
 
@@ -1406,7 +1370,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
   const transport = ui.transport ?? ui.project?.transport;
+  const isCaptureActive = Boolean(transport?.plugin_state_capture_active);
   const tracks = ui.project?.tracks ?? [];
+  const pluginHealthAttentionTargets = tracks.flatMap((track) => track.effects.flatMap((effect, index) => {
+    if (!effect.enabled) return [];
+    const health = track.plugin_health.find((entry) => entry.instance_id === effect.id);
+    if (!health || !canRetryPlugin(health.status)) return [];
+    const status = health.status === "unavailable"
+      ? t("plugin.healthUnavailable")
+      : t("plugin.healthNotResponding");
+    return [{ track, effect, index, status }];
+  }));
   const currentTracks = useRef(tracks);
   currentTracks.current = tracks;
   const history = ui.project?.history ?? [];
@@ -1558,14 +1532,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   const isNarrow = windowWidth <= 1366;
 
+  const resizeStateRef = useRef({ browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight });
+  useEffect(() => {
+    resizeStateRef.current = { browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight };
+  }, [browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight]);
+
   useEffect(() => {
     const handlePointerMove = (e: PointerEvent) => {
+      const { browserOpen: bOpen, browserWidth: bWidth, contextWidth: cWidth, isNarrow: narrow } = resizeStateRef.current;
       if (leftResizingRef.current) {
-        const newWidth = calculateBrowserWidth(e.clientX, isNarrow ? 0 : contextWidth, window.innerWidth);
+        const newWidth = calculateBrowserWidth(e.clientX, narrow ? 0 : cWidth, window.innerWidth);
         setBrowserWidth(newWidth);
         localStorage.setItem("float-browser-width", String(newWidth));
       } else if (rightResizingRef.current) {
-        const newWidth = calculateContextWidth(e.clientX, (browserOpen && !isNarrow) ? browserWidth : 0, window.innerWidth);
+        const newWidth = calculateContextWidth(e.clientX, (bOpen && !narrow) ? bWidth : 0, window.innerWidth);
         setContextWidth(newWidth);
         localStorage.setItem("float-context-width", String(newWidth));
       } else if (bottomResizingRef.current) {
@@ -1602,7 +1582,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         document.body.style.userSelect = "";
       }
     };
-  }, [browserOpen, browserWidth, contextWidth, isNarrow, bottomHeight]);
+  }, []);
 
   const handleLeftKeyDown = useCallback((e: React.KeyboardEvent) => {
     let nextWidth = browserWidth;
@@ -1662,6 +1642,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
+  const pluginHealthAttentionRef = useRef<HTMLDetailsElement | null>(null);
+  const pendingPluginHealthTargetRef = useRef<{ trackId: string; effectId: string } | null>(null);
+  const pluginHealthCardsRef = useRef(new Map<string, HTMLElement>());
+  const pluginHealthRetryButtonsRef = useRef(new Map<string, HTMLButtonElement>());
 
   // Give the active editor room for its controls without squeezing labels to zero height.
   // The existing resizer still allows the user to choose a larger workspace.
@@ -1704,6 +1688,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     });
   };
   const trackPreviews = useRef(new Map<string, RealtimeParamPreview<number>>());
+  useEffect(() => {
+    const active = new Set(tracks.map(track => track.track_id));
+    for (const [key, preview] of trackPreviews.current) {
+      if (!active.has(key.slice(0, key.lastIndexOf(":")))) {
+        preview.dispose();
+        trackPreviews.current.delete(key);
+      }
+    }
+  }, [tracks]);
+  useEffect(() => () => {
+    for (const preview of trackPreviews.current.values()) preview.dispose();
+    trackPreviews.current.clear();
+  }, []);
   const effectCompositionRef = useRef<string | null>(null);
 
   const [selectedPreviewFile, setSelectedPreviewFile] = useState<string | null>(null);
@@ -1800,7 +1797,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const layoutsProjectPath = ui.project?.project_path;
-  const layoutsRevision = ui.project?.revision;
+  const layoutsPluginComposition = useMemo(() => {
+    if (!ui.project) return "";
+    return ui.project.tracks
+      .map((t) => {
+        const effectsKey = t.effects
+          .map((e, slot) => `${slot}:${e.id}:${e.plugin_id.backend}:${e.plugin_id.id}:${e.enabled}`)
+          .join("|");
+        const healthKey = (t.plugin_health ?? [])
+          .map((h) => `${h.instance_id}:${h.status}`)
+          .join("|");
+        return `${t.track_id};eff=[${effectsKey}];health=[${healthKey}]`;
+      })
+      .join("||");
+  }, [ui.project?.tracks]);
   const refreshPluginBusLayouts = useCallback(async () => {
     const request = ++layoutsRequest.current;
     if (layoutsProjectPath === undefined) {
@@ -1822,7 +1832,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     } finally {
       if (request === layoutsRequest.current) setLayoutsLoading(false);
     }
-  }, [layoutsProjectPath, layoutsRevision]);
+  }, [layoutsProjectPath, layoutsPluginComposition]);
 
   useEffect(() => {
     void refreshPluginBusLayouts();
@@ -1871,9 +1881,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   // local cursor and performs single-shot snapshot recovery whenever the
   // frontend may have fallen behind (missed events, suspension, focus/visibility
   // resume, subscription re-init). See resync.ts.
-  const resyncRef = useRef<ResyncCoordinator<{ revision: number; project: DesktopStateType; drafts: Draft[] }> | null>(null);
+  const resyncRef = useRef<ResyncCoordinator<{ revision: number; project: DesktopStateType; drafts?: Draft[] }> | null>(null);
   if (resyncRef.current === null) {
-    resyncRef.current = new ResyncCoordinator(
+    resyncRef.current = new ResyncCoordinator<{ revision: number; project: DesktopStateType; drafts?: Draft[] }>(
       async () => {
         const [project, drafts] = await Promise.all([
           invoke<DesktopState>("query_state"),
@@ -1883,7 +1893,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       },
       ({ project, drafts }) => {
         markProjectionApplied(project.revision);
-        dispatch({ type: "loaded", project, drafts });
+        dispatch(drafts === undefined ? { type: "project", project } : { type: "loaded", project, drafts });
       },
       (event, detail) => {
         // Route resync lifecycle into the frontend diagnostic log.
@@ -1895,6 +1905,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           /* logging is best-effort */
         }
       },
+      undefined,
+      undefined,
+      ({ project }) => dispatch({ type: "runtime_snapshot", project }),
     );
     setSyncStatusProvider(() => resyncRef.current!.getStatus());
   }
@@ -1930,12 +1943,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const refreshExpensiveMetadata = useCallback(async () => {
     const [semantic, parameters, catalog] = await Promise.all([
       invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
-      invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => []),
+      invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => null),
       invoke<PluginCatalogSnapshot>("get_plugin_catalog").catch(() => null),
     ]);
-    setSemanticSummary(semantic);
-    setParameterMetadata(parameters);
-    setPluginNames(catalog?.plugins ?? []);
+    if (semantic !== null) setSemanticSummary(semantic);
+    if (parameters !== null) setParameterMetadata(parameters);
+    if (catalog !== null && catalog.plugins) setPluginNames(catalog.plugins);
   }, []);
 
   const run = useCallback(
@@ -2048,8 +2061,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       await run(async () => {
         await invoke("save_project");
         const project = await invoke<DesktopStateType>("query_state");
-        markProjectionApplied(project.revision);
-        dispatch({ type: "project", project });
+        if (resyncRef.current) {
+          resyncRef.current.applySnapshot(
+            { revision: project.revision, project },
+            { allowSameRevision: true },
+          );
+        } else {
+          markProjectionApplied(project.revision);
+          dispatch({ type: "project", project });
+        }
       }, false);
     } finally {
       saveGateRef.current = false;
@@ -2066,6 +2086,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [applyBatch, tracks.length]);
 
   const startRecordingFromEmpty = useCallback(async () => {
+    if (isCaptureActive) return;
     const id = crypto.randomUUID();
     const name = `Audio ${tracks.length + 1}`;
     const created = await applyBatch({
@@ -2085,7 +2106,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       });
       return invoke<RecordingStatus>("start_recording");
     });
-  }, [applyBatch, run, tracks.length, ui.project?.recording.count_in_bars]);
+  }, [applyBatch, isCaptureActive, run, tracks.length, ui.project?.recording.count_in_bars]);
 
   // A layout profile is a workspace preset, not just a CSS width: switching to Mix brings the
   // mixer forward, Partner brings the AI dock forward, Compose restores the browser.
@@ -2122,6 +2143,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [run]);
 
   const controlTransport = useCallback(async (action: "play" | "stop") => {
+    if (action === "play" && isCaptureActive) {
+      return;
+    }
     const started = performance.now();
     // Transport is runtime-only: avoid the command busy state and the four-query project reload.
     // Apply the backend acknowledgement immediately instead of waiting for the 15 Hz event tick.
@@ -2132,6 +2156,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         loop_enabled: boolean;
         loop_start: number;
         loop_end: number;
+        plugin_state_capture_active?: boolean;
       }>("transport_control", {
         action: { action },
       });
@@ -2142,12 +2167,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         loopEnabled: result.loop_enabled,
         loopStart: result.loop_start,
         loopEnd: result.loop_end,
+        pluginStateCaptureActive: result.plugin_state_capture_active,
       });
       console.debug("transport latency", { action, invokeAckMs: performance.now() - started });
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
-  }, []);
+  }, [isCaptureActive]);
 
   const toggleLoop = useCallback(async (source: "ui" | "keyboard" = "ui") => {
     if (!transport) return;
@@ -2230,19 +2256,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [exportConfig]);
 
-  const armTrack = useCallback(async (track: TrackDetail, source?: string) => {
+  const armTrack = useCallback(async (track: TrackDetail, source?: string | null) => {
     const current = ui.project?.recording;
     await invoke<RecordingStatus>("arm_recording", {
       track: current?.armed_track === track.track_id && source === undefined ? null : track.track_id,
-      inputSource: source ?? current?.input_source ?? null,
+      inputSource: source === undefined ? current?.input_source ?? null : source,
       countInBars: current?.count_in_bars ?? 0,
     });
     await refresh();
   }, [refresh, ui.project?.recording]);
 
   const toggleRecording = useCallback(async () => {
+    if (isCaptureActive && !ui.project?.recording.recording) return;
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
-  }, [run, ui.project?.recording.recording]);
+  }, [run, ui.project?.recording.recording, isCaptureActive]);
 
 
   const openSettings = useCallback(async () => {
@@ -2425,6 +2452,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               deliver: shouldDeliverRevision,
             });
           }
+          if (message.payload.type === "save_status") {
+            // Capture completion has its own sequence and may arrive before the
+            // snapshot for its project revision. Reconcile even at the same revision.
+            // The test-only frozen-delivery gate also suppresses this snapshot:
+            // otherwise a save-status event would carry the full project snapshot
+            // across the event-loss interval and invalidate the recovery test.
+            if (!frontendDeliveryFrozen()) {
+              void resyncRef.current!.requestResync("event");
+            }
+          }
           if (message.payload.type === "drafts_changed") {
             // Drafts are carried in the DraftsChanged event itself and applied
             // directly by the reducer above (dispatch { type: "event" }).
@@ -2450,7 +2487,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       await resyncRef.current!.requestResync("resubscribe");
 
       // Non-critical metadata (best-effort; failures here don't lose the stream).
-      await Promise.all([refresh(), refreshExpensiveMetadata()]).catch(() => {});
+      await refreshExpensiveMetadata().catch(() => {});
       setInputDevices(await invoke<InputDeviceInfo[]>("recording_inputs").catch(() => []));
       try {
         const loaded = await invoke<AppSettings>("get_app_settings");
@@ -2516,8 +2553,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   useEffect(() => {
     if (!ui.project?.recording.recording) return;
-    const timer = window.setInterval(() => void refresh(), 100);
-    return () => window.clearInterval(timer);
+    const handle = startAsyncPoll(
+      async () => {
+        await refresh();
+      },
+      {
+        intervalMs: 250,
+        enabled: true,
+        onSuccess: () => {},
+      },
+    );
+    return () => handle.stop();
   }, [refresh, ui.project?.recording.recording]);
 
   useEffect(() => {
@@ -2562,7 +2608,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const editing = target?.matches("input, textarea, select, [contenteditable='true']") ?? false;
+      const editing = target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']") ?? false;
       if (editing || event.isComposing) {
         if (event.key === "Escape") {
           setPaletteOpen(false);
@@ -2678,7 +2724,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -2947,6 +2993,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
 
   const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+  useEffect(() => {
+    const target = pendingPluginHealthTargetRef.current;
+    if (!target || bottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
+    const card = pluginHealthCardsRef.current.get(target.effectId);
+    if (!card) return;
+    pendingPluginHealthTargetRef.current = null;
+    document.querySelector<HTMLElement>(".track-header.selected")?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
+  }, [bottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
   const hasAiSelection = Boolean(selectedClip || selectedTrack);
   const effectiveAiScopeMode: AiScopeMode = aiScopeMode === "selection" && hasAiSelection ? "selection" : "project";
   const aiScope = resolveAiScope(effectiveAiScopeMode, {
@@ -3320,17 +3376,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <p className="tree-label">{t("browser.loopLibrary")}</p>
-          <div className="loop-library">
-            {loopEntries.length === 0 ? (
-              <button className="loop-library-empty" onClick={() => void addLoopFolder()}>{t("browser.chooseLoopFolder")}</button>
-            ) : loopEntries.slice(0, 50).map((loop) => (
-              <article key={loop.id} className="loop-entry">
-                <button aria-label={t("browser.previewLoop", { name: loop.name })} onClick={() => void playFilePreview(loop.path)}><Icon name={playingPreview === loop.path ? "stop" : "play"} /></button>
-                <span title={loop.path}><strong>{loop.name}</strong><small>{loop.tags.join(" · ") || t("browser.audioLoop")}</small></span>
-                <button aria-label={t("browser.addLoop", { name: loop.name })} onClick={() => void importFiles([loop.path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}><Icon name="plus" /></button>
-              </article>
-            ))}
-          </div>
+          <LoopLibrary
+            entries={loopEntries}
+            query={browserQuery}
+            playingPreview={playingPreview}
+            onChooseFolder={() => void addLoopFolder()}
+            onPreview={(path) => void playFilePreview(path)}
+            onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
+          />
           <p className="tree-label">{t("browser.projectTracks")}</p>
           {filteredTracks.map((track, index) => (
             <button className="tree-item" key={track.track_id} onClick={() => {
@@ -3510,7 +3563,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         <div className="workspace-toolbar">
         <header className="topbar">
           <div>
-            <div className="brand-row"><h1>Float</h1><span role="status" className={`project-state${ui.project.has_unsaved_changes ? " project-state-unsaved" : ""}`}>{isSaving ? t("app.saving") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
+            <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
             <button className="library-toggle" aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="plus" /> {t("browser.title")}</button>
@@ -3569,7 +3622,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <div className="transport-group transport-main">
             <button
               className={`transport-play${transport?.playing ? " active" : ""}`}
-              aria-pressed={transport?.playing ?? false} title={t("transport.play")}
+              disabled={isCaptureActive}
+              aria-pressed={transport?.playing ?? false}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : t("transport.play")}
+              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
               onClick={() =>
                 void controlTransport("play")
               }
@@ -3585,7 +3641,21 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             >
               <Icon name="stop" /><span className="sr-only">{t("transport.stop")}</span>
             </button>
-            <button className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`} disabled={!ui.project.recording.armed_track || ui.busy} onClick={() => void toggleRecording()} aria-pressed={ui.project.recording.recording} title={t("transport.record")}><Icon name="record" /><span className="sr-only">{t("transport.record")}</span></button>
+            <button
+              className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`}
+              disabled={!ui.project.recording.armed_track || ui.busy || isCaptureActive}
+              onClick={() => void toggleRecording()}
+              aria-pressed={ui.project.recording.recording}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : t("transport.record")}
+              aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
+            >
+              <Icon name="record" /><span className="sr-only">{t("transport.record")}</span>
+            </button>
+            {isCaptureActive && (
+              <span id="transport-capture-status" className="sr-only">
+                {t("transport.disabledWhileSaving")}
+              </span>
+            )}
           </div>
           <div className="transport-group transport-position">
             <strong>{Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate / 60)}:{String(Math.floor((transport?.position_sample ?? 0) / ui.project.sample_rate) % 60).padStart(2, "0")}</strong>
@@ -3771,7 +3841,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }));
                     }
                   }}
-                  onReorder={toIndex => void applyBatch({ label: t("cmd.reorderTrackNamed", { track: track.name }), commands: [{ kind: "reorder_track", payload: { track: track.track_id, to_index: toIndex } }] })}
+                  onReorder={(sourceTrackId, toIndex) => {
+                    const sourceTrack = ui.project?.tracks.find(candidate => candidate.track_id === sourceTrackId);
+                    if (!sourceTrack) return;
+                    void applyBatch({ label: t("cmd.reorderTrackNamed", { track: sourceTrack.name }), commands: [{ kind: "reorder_track", payload: { track: sourceTrackId, to_index: toIndex } }] });
+                  }}
                   customColor={trackColors[track.track_id]}
                   onColorChange={color => handleTrackColorChange(track.track_id, color)}
                   expanded={expandedTrackIds.has(track.track_id)}
@@ -3784,14 +3858,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     });
                   }}
                   parameterMetadata={parameterMetadata}
-                  onAddAutomationLane={(instanceId, paramId, defaultValue) => {
+                  onAddAutomationLane={(target, defaultValue) => {
+                    const commandTarget = automationTargetDetails(target, parameterMetadata).commandTarget;
                     void applyBatch({
                       label: t("cmd.addAutomationLane"),
                       commands: [
                         {
                           kind: "add_automation_point",
                           payload: {
-                            target: `${instanceId}:${paramId}`,
+                            target: commandTarget,
                             at: { type: "musical", start: 0 },
                             value: defaultValue,
                           },
@@ -3922,7 +3997,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               />
               <Knob value={pendingMix[track.track_id]?.pan ?? track.pan} min={-1} max={1} defaultValue={0} centerSnap label={t("track.panLabel")} format={formatPan} onChange={pan => previewMix(track, "pan", pan)} onCommit={value => commitMix(track, "pan", value)} onCancel={() => cancelMix(track, "pan")} />
               <div className="channel-fader">
-                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={() => commitMix(track, "volume")} onCancel={() => cancelMix(track, "volume")} />
+                <Fader value={pendingMix[track.track_id]?.gain ?? track.gain_db} onChange={gain => previewMix(track, "volume", gain)} onCommit={value => commitMix(track, "volume", value)} onCancel={() => cancelMix(track, "volume")} />
                 <PeakMeter trackId={track.track_id} />
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
@@ -3980,7 +4055,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
 
                   return (
-                    <article className="rack-device" key={effect.id}>
+                    <article className="rack-device" key={effect.id} ref={(node) => {
+                      if (node) pluginHealthCardsRef.current.set(effect.id, node);
+                      else pluginHealthCardsRef.current.delete(effect.id);
+                    }}>
                       <strong>
                         {getEffectDisplayName(effect, pluginNames, t)}
                       </strong>
@@ -4000,8 +4078,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}>{t("device.remove")}</button>
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
-                      <button className={effect.enabled ? "active" : ""} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
-                      {canRetryPlugin(health?.status ?? "available") && <button onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
+                      <button className={effect.enabled ? "active" : ""} aria-pressed={effect.enabled} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
+                      {canRetryPlugin(health?.status ?? "available") && <button ref={(node) => {
+                        if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
+                        else pluginHealthRetryButtonsRef.current.delete(effect.id);
+                      }} onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
                       
                       {isDynamics && (
                         <GainReductionMeter instanceId={effect.id} />
@@ -4029,23 +4110,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                           onApplyPreset={(preset) => void applyBatch(makeSynthPresetCommand(effect, preset, t))}
                         />
                       ) : (
-                        <div className="effect-param-grid">
-                          {metadataForEffect(effect, parameterMetadata).map(({ paramId, metadata, value }) => (
-                            <EffectParamSlider
-                              key={paramId}
-                              name={metadata.name}
-                              paramId={paramId}
-                              minimum={metadata.minimum}
-                              maximum={metadata.maximum}
-                              step="0.01"
-                              value={value}
-                              onCommit={(id, val) => commitEffectParam(effect, id, val)}
-                              onPreview={(id, val) => {
-                                invoke("preview_plugin_editor_parameter", { instanceId: effect.id, paramId: id, value: val }).catch(() => {});
-                              }}
-                            />
-                          ))}
-                        </div>
+                        <GenericEffectParameterGrid
+                          key={effect.id}
+                          effect={effect}
+                          parameterMetadata={parameterMetadata}
+                          onCommit={(id, val) => commitEffectParam(effect, id, val)}
+                          onPreview={(id, val) => {
+                            invoke("preview_plugin_editor_parameter", { instanceId: effect.id, paramId: id, value: val }).catch(() => {});
+                          }}
+                        />
                       )}
                     </article>
                   );
@@ -4799,7 +4872,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           </div>
         )}
         </div>
-        <span>{backend?.state ?? "unknown"}</span><span>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
+        <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
+          {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
+        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
           <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
           <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
         </details>
@@ -4839,7 +4914,42 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </div>}
           {ui.project.recording.recording && <span className="recording-preview">REC +{ui.project.recording.preview_frames} smp · input {Math.round(ui.project.recording.input_level * 100)}%{ui.project.recording.received_note !== null ? ` · MIDI ${ui.project.recording.received_note}` : ""}</span>}
           {ui.project.recording.dropped_samples > 0 && <span role="alert" className="recording-drop">{t("recording.overflow", { count: ui.project.recording.dropped_samples })}</span>}
-        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span><button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
+        </div><span data-testid="statusbar-tracks" data-track-count={tracks.length} data-revision={ui.project.revision}>{t("statusbar.tracksCount", { count: tracks.length })}</span><span>{ui.project.media_issues?.length ? t("statusbar.warningsCount", { count: ui.project.media_issues.length }) : t("statusbar.noWarnings")}</span>
+        {pluginHealthAttentionTargets.length > 0 && (
+          <details className="audio-event-history plugin-health-attention" ref={pluginHealthAttentionRef}>
+            <summary>{t("statusbar.pluginHealthAttention", { count: pluginHealthAttentionTargets.length })}</summary>
+            <div role="group" aria-label={t("statusbar.pluginHealthAttention", { count: pluginHealthAttentionTargets.length })}>
+              {pluginHealthAttentionTargets.map(({ track, effect, index, status }) => {
+                const targetLabel = t("statusbar.pluginHealthTarget", {
+                  trackName: track.name,
+                  number: index + 1,
+                  status,
+                });
+                const targetTitle = t("statusbar.pluginHealthTargetTitle", {
+                  trackName: track.name,
+                  number: index + 1,
+                });
+                return (
+                  <button
+                    key={effect.id}
+                    type="button"
+                    title={targetTitle}
+                    aria-label={targetTitle}
+                    onClick={() => {
+                      pendingPluginHealthTargetRef.current = { trackId: track.track_id, effectId: effect.id };
+                      setSelectedTrackId(track.track_id);
+                      setBottomTab("device");
+                      if (pluginHealthAttentionRef.current) pluginHealthAttentionRef.current.open = false;
+                    }}
+                  >
+                    {targetLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </details>
+        )}
+        <button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
         <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>

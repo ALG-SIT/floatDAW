@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { useI18n } from "../i18n";
 import type { EffectInstance, TrackDetail } from "../types";
 
@@ -20,6 +20,13 @@ export function ChannelStripInserts({
   onAddEffect,
 }: ChannelStripInsertsProps): React.JSX.Element {
   const { t } = useI18n();
+
+  // M01: the mixer re-renders every strip on each pendingMix/meter update, so
+  // avoid a linear plugin_health scan per insert on every render.
+  const healthByInstance = useMemo(
+    () => new Map(track.plugin_health.map((h) => [h.instance_id, h])),
+    [track.plugin_health],
+  );
 
   return (
     <div className="channel-strip-inserts" role="region" aria-label={t("device.effectBrowser")}>
@@ -53,7 +60,7 @@ export function ChannelStripInserts({
           </button>
         ) : (
           track.effects.map((effect) => {
-            const health = track.plugin_health.find((h) => h.instance_id === effect.id);
+            const health = healthByInstance.get(effect.id);
             const isUnhealthy = health && health.status !== "available";
             const effectName = getEffectDisplayName(effect);
             const isOpening = openingPluginEditorId === effect.id;
@@ -73,19 +80,29 @@ export function ChannelStripInserts({
                     e.stopPropagation();
                     onToggleBypass(track, effect);
                   }}
-                  aria-label={effect.enabled ? t("device.bypassed") : t("device.enabled")}
-                  title={effect.enabled ? t("device.bypassed") : t("device.enabled")}
+                  aria-pressed={effect.enabled}
+                  aria-label={effect.enabled
+                    ? t("cmd.bypassEffectNamed", { effect: effectName })
+                    : t("cmd.enableEffectNamed", { effect: effectName })}
+                  title={effect.enabled
+                    ? t("cmd.bypassEffectNamed", { effect: effectName })
+                    : t("cmd.enableEffectNamed", { effect: effectName })}
                 >
                   {effect.enabled ? "●" : "○"}
                 </button>
                 <button type="button" className="insert-name" disabled={isOpening}
+                  aria-busy={isOpening || undefined}
                   onClick={(e) => { e.stopPropagation(); onOpenEditor(track.track_id, effect.id); }}
-                  aria-label={`${t("pluginEditor.openInWindow")}: ${effectName}`}>
-                  {isOpening ? "..." : effectName}
+                  aria-label={isOpening
+                    ? `${t("pluginEditor.openInWindow")}: ${effectName} (${t("pluginEditor.loading")})`
+                    : `${t("pluginEditor.openInWindow")}: ${effectName}`}>
+                  {effectName}
                 </button>
                 {isUnhealthy && (
                   <span
                     className={`insert-health-badge ${health?.status}`}
+                    role="img"
+                    aria-label={health?.reason ? `${health.status}: ${health.reason}` : health?.status}
                     title={health?.reason || health?.status}
                   >
                     !

@@ -39,6 +39,30 @@ test("clip selection changes the effect target and the piano roll fits a small w
   await expect.poll(async () => (await page.locator(".piano-roll-workspace").boundingBox())?.height ?? 0).toBeGreaterThan(100);
 });
 
+test("piano toolbar Delete and Cmd+D cannot route to timeline clip commands", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track("Piano")] });
+  await page.addInitScript(() => {
+    const internals = window.__TAURI_INTERNALS__!;
+    const invoke = internals.invoke;
+    const calls: unknown[] = [];
+    internals.invoke = async (command, args) => {
+      if (command === "apply_batch") calls.push(args?.batch);
+      if (command === "test_apply_batches") return calls;
+      return invoke(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.locator(".track-header-title").getByText("Piano", { exact: true }).click();
+  const clip = page.locator('[data-clip-id="clip-Piano"]').first();
+  const bounds = await clip.boundingBox();
+  await page.mouse.click(bounds!.x + 30, bounds!.y + 14);
+  await page.getByRole("tab", { name: "Piano Roll" }).click();
+  await page.locator(".piano-roll-toolbar").getByRole("button", { name: "Snap", exact: true }).click();
+  await page.keyboard.press("Delete");
+  await page.keyboard.press("Control+d");
+  expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_apply_batches"))).toEqual([]);
+});
+
 test("an unset loop offers an actionable instruction and audio history is visible", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track("Bass")], backend: {
     state: "running", detail: "fixture", events: ["Xrun: callback exceeded budget"],

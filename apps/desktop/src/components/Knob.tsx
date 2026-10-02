@@ -15,7 +15,7 @@ interface Props {
 export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap,
   step = (max - min) / 100, disabled = false, logarithmic = false, format = String, onChange, onCommit, onCancel }: Props) {
   const { t } = useI18n();
-  const drag = useRef<{ y: number; value: number } | null>(null);
+  const drag = useRef<{ y: number; value: number; fine: boolean } | null>(null);
   const latest = useRef(value);
   const dirty = useRef(false);
   const anchor = useRef(value);
@@ -46,7 +46,7 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
   const commitEdit = (raw: string) => {
     if (editDone.current) return;
     editDone.current = true;
-    if (raw.trim() && Number.isFinite(Number(raw))) { update(Number(raw)); commit(); }
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw))) { update(Number(raw)); commit(); }
     setEditing(false); input.current?.focus();
   };
   const angle = -135 + normalized(value) * 270;
@@ -60,13 +60,22 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
         onPointerDown={event => {
           if (disabled || event.button !== 0) return;
           event.preventDefault(); event.stopPropagation(); event.currentTarget.focus();
-          drag.current = { y: event.clientY, value: latest.current };
+          drag.current = { y: event.clientY, value: latest.current, fine: event.shiftKey };
           event.currentTarget.setPointerCapture?.(event.pointerId);
         }}
         onPointerMove={event => {
           if (!drag.current || disabled) return;
+          // Rebase precision changes on the displayed value. Accumulate raw
+          // travel between moves so rounding never loses small pointer deltas.
+          if (drag.current.fine !== event.shiftKey) {
+            drag.current.value = latest.current;
+            drag.current.fine = event.shiftKey;
+          }
           const delta = (drag.current.y - event.clientY) / (event.shiftKey ? 1600 : 160);
-          update(fromNormalized(Math.max(0, Math.min(1, normalized(drag.current.value) + delta))), event.shiftKey ? step / 10 : step);
+          drag.current.y = event.clientY;
+          if (delta === 0) return;
+          drag.current.value = fromNormalized(Math.max(0, Math.min(1, normalized(drag.current.value) + delta)));
+          update(drag.current.value, event.shiftKey ? step / 10 : step);
         }}
         onPointerUp={event => { event.stopPropagation(); commit(); }}
         onPointerCancel={cancel}
@@ -86,7 +95,7 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
           }
         }} />
     </div>
-    {editing ? <input className="knob-value-input" type="number" aria-label={label} min={min} max={max} step={step}
+    {editing ? <input className="knob-value-input" type="text" inputMode="decimal" aria-label={label}
       defaultValue={value} autoFocus onFocus={event => event.currentTarget.select()} onBlur={event => commitEdit(event.currentTarget.value)}
       onKeyDown={event => {
         event.stopPropagation();

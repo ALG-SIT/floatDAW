@@ -4,6 +4,21 @@ import { RealtimeParamPreview } from "./realtimeParamPreview";
 afterEach(() => vi.useRealTimers());
 
 describe("RealtimeParamPreview", () => {
+  it("retires a deleted target without sending queued previews, commits or rollback", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn(async () => {});
+    const commit = vi.fn(async () => {});
+    const preview = new RealtimeParamPreview<number>(send, 25);
+    preview.push(1);
+    preview.push(2);
+    preview.dispose();
+    await vi.advanceTimersByTimeAsync(100);
+    preview.push(3);
+    await preview.commit(commit);
+    await preview.cancel(0, send);
+    expect(send).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
   it("throttles drag updates with a trailing value", async () => {
     vi.useFakeTimers();
     const sent: number[] = [];

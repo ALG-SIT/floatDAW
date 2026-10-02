@@ -171,11 +171,12 @@ export function getParamDisplayName(
   return cleaned;
 }
 
-/** Filter internal units like "normalized" or "choice" */
+/** Show the exchanged value domain without inventing vendor physical units. */
 export function sanitizeUnit(unit: string | null | undefined): string | null {
   if (!unit) return null;
   const lower = unit.trim().toLowerCase();
-  if (["normalized", "choice", "numeric", "none", "raw"].includes(lower)) {
+  if (lower === "normalized") return "0–1";
+  if (["choice", "numeric", "none", "raw"].includes(lower)) {
     return null;
   }
   return unit.trim();
@@ -528,6 +529,17 @@ export function PluginEditorPage({
   const currentPage = Math.min(parameterPage, pageCount - 1);
   const visibleParameters = filteredParameters.slice(currentPage * 48, (currentPage + 1) * 48);
 
+  // M03: the grid previously called state.parameters.indexOf(param) per visible
+  // row (O(48*N) identity scans per render, N=2,983 for Vital). Ordinals keep
+  // their original meaning: 1-based position in the full parameter list.
+  const paramOrdinal = useMemo(() => {
+    const map = new Map<string, number>();
+    state?.parameters.forEach((param, index) => {
+      if (!map.has(param.id)) map.set(param.id, index + 1);
+    });
+    return map;
+  }, [state?.parameters]);
+
   if (isClosed) {
     return (
       <main
@@ -717,23 +729,23 @@ export function PluginEditorPage({
             )}
             {pageCount > 1 && (
               <nav aria-label={t("pluginEditor.parameterPages")} className="plugin-editor-search-row">
-                <button disabled={currentPage === 0} onClick={() => setParameterPage(currentPage - 1)}>{t("pluginEditor.previousPage")}</button>
+                <button type="button" disabled={currentPage === 0} onClick={() => setParameterPage(currentPage - 1)}>{t("pluginEditor.previousPage")}</button>
                 <span>{currentPage + 1} / {pageCount} · {filteredParameters.length}</span>
-                <button disabled={currentPage + 1 >= pageCount} onClick={() => setParameterPage(currentPage + 1)}>{t("pluginEditor.nextPage")}</button>
+                <button type="button" disabled={currentPage + 1 >= pageCount} onClick={() => setParameterPage(currentPage + 1)}>{t("pluginEditor.nextPage")}</button>
               </nav>
             )}
             {filteredParameters.length === 0 ? (
               <p className="plugin-editor-no-params">{t("plugins.noMatch")}</p>
             ) : (
               <div className="plugin-editor-param-grid">
-                {visibleParameters.map((param) => {
+                {visibleParameters.map((param, visibleIndex) => {
                   const label = getParamDisplayName(
                     state.plugin_id.backend,
                     state.plugin_id.id,
                     param.id,
                     param.name,
                     t,
-                    state.parameters.indexOf(param) + 1,
+                    paramOrdinal.get(param.id) ?? (currentPage * 48 + visibleIndex + 1),
                   );
                   const cleanUnit = sanitizeUnit(param.unit);
                   const { step, format } = computeParamStepAndFormat(param);

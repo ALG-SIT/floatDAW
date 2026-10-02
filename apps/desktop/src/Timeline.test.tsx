@@ -62,3 +62,26 @@ describe("Automation UI helper tests", () => {
     expect(automationYToValue(50, -10, 10, 100)).toBeCloseTo(0.0);
   });
 });
+
+it("only draws automation curves for expanded tracks and keeps native fader values inside the lane", () => {
+  const track: TrackDetail = {
+    track_id: "track", kind: "audio", name: "Audio", gain_db: -16, pan: 0,
+    mute: false, solo: false, effects: [], plugin_health: [], clips: [],
+    automation: [{ id: "fader", target: { kind: "track_fader", track: "track" },
+      timebase: "absolute_sample", state: { state: "active" },
+      points: [{ at: { type: "absolute", start: 0 }, value: -16 }] }],
+  };
+  const render = (expanded: boolean) => renderToString(<Timeline
+    tracks={[track]} markers={[]} sampleRate={48000} tempoBpm={120} revision={2}
+    playheadSample={0} playing={false} selectedClipIds={new Set()} lastSelectedClipId={null}
+    snapMode="off" onSnapModeChange={() => {}} onSelectionChange={() => {}}
+    onApplyBatch={() => {}} onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0}
+    expandedTrackIds={new Set(expanded ? ["track"] : [])} parameterMetadata={[]}
+  />);
+  expect(render(false)).not.toContain("<circle");
+  const expanded = render(true);
+  const cy = Number(expanded.match(/cy="([^"]+)"/)?.[1]);
+  expect(cy).toBeGreaterThanOrEqual(0);
+  expect(cy).toBeLessThanOrEqual(60);
+});

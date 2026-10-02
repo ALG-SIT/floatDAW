@@ -265,21 +265,33 @@ export interface ParameterMetadata {
   description: string;
 }
 
+/** Canonical native targets plus the legacy untagged plug-in representation. */
+export type AutomationTarget =
+  | { kind?: "plugin"; instance_id: string; stable_slot_id: string;
+      plugin_id: { backend: string; id: string }; param_id: string }
+  | { kind: "track_fader"; track: string }
+  | { kind: "track_pan"; track: string };
+
+export type AutomationCurve =
+  | { curve: "linear" | "hold" }
+  | { curve: "bezier"; tension: number };
+export interface AutomationPoint {
+  at: ClipPlacement;
+  value: number;
+  /** Omitted legacy points have a linear outgoing segment. */
+  curve?: AutomationCurve;
+}
+
 export interface AutomationLane {
   id: string;
-  target: {
-    instance_id: string;
-    stable_slot_id: string;
-    plugin_id: { backend: string; id: string };
-    param_id: string;
-  };
+  target: AutomationTarget;
   timebase: "musical" | "absolute_sample";
   state:
     | { state: "active" }
     | { state: "orphaned_missing_target" }
     | { state: "suspended_by_user" }
     | { state: "incompatible_param"; reason: string };
-  points: { at: ClipPlacement; value: number }[];
+  points: AutomationPoint[];
 }
 
 export interface MusicalPosition {
@@ -297,6 +309,7 @@ export interface TransportView {
   loop_end: number;
   metronome_enabled: boolean;
   metronome_volume: number;
+  plugin_state_capture_active?: boolean;
 }
 
 export interface InputDeviceInfo {
@@ -408,6 +421,9 @@ export interface DesktopState {
   load_notice: string | null;
   revision: number;
   has_unsaved_changes: boolean;
+  plugin_state_capture_deferred?: boolean;
+  plugin_state_capture_incomplete?: boolean;
+  save_status_sequence?: number;
   sample_rate: number;
   tempo_bpm: number;
   tempo_changes: TempoChange[];
@@ -696,11 +712,19 @@ export type Command =
     }
   | {
       kind: "add_automation_point";
-      payload: { target: string; at: ClipPlacement; value: number };
+      payload: { target: string; at: ClipPlacement; value: number; curve?: AutomationCurve };
     }
   | {
       kind: "set_automation_curve";
-      payload: { target: string; point_count: number };
+      payload: { target: string; point_index: number; curve: AutomationCurve };
+    }
+  | {
+      kind: "update_automation_point";
+      payload: { target: string; point_index: number; expected: AutomationPoint; at: ClipPlacement; value: number };
+    }
+  | {
+      kind: "delete_automation_point";
+      payload: { target: string; point_index: number; expected: AutomationPoint };
     }
   | {
       kind: "clear_automation";
@@ -810,6 +834,7 @@ export type DesktopEvent =
   | { type: "revision"; revision: number; summary: DiffSummary | null }
   | { type: "drafts_changed"; drafts: Draft[] }
   | { type: "transport"; transport: TransportView }
+  | { type: "save_status"; status: Pick<DesktopState, "revision" | "save_status_sequence" | "has_unsaved_changes" | "plugin_state_capture_deferred" | "plugin_state_capture_incomplete"> }
   | { type: "plugin_health"; plugin_health: PluginHealthView[] }
   | { type: "backend"; backend: BackendStatus };
 

@@ -18,7 +18,60 @@ let currentData: MeteringData = {
 const listeners = new Set<() => void>();
 
 export function updateMetering(data: Partial<MeteringData>) {
-  currentData = { ...currentData, ...data };
+  let nextTracks = currentData.tracks;
+  if (data.tracks !== undefined) {
+    const updated: Record<string, [number, number]> = {};
+    let tracksChanged = false;
+    const incomingEntries = Object.entries(data.tracks);
+    const prevKeys = Object.keys(currentData.tracks);
+
+    if (incomingEntries.length !== prevKeys.length) {
+      tracksChanged = true;
+    }
+
+    for (const [trackId, [l, r]] of incomingEntries) {
+      const prev = currentData.tracks[trackId];
+      if (prev && prev[0] === l && prev[1] === r) {
+        // Reuse identical tuple reference to prevent spurious useSyncExternalStore re-renders
+        updated[trackId] = prev;
+      } else {
+        updated[trackId] = [l, r];
+        tracksChanged = true;
+      }
+    }
+    if (tracksChanged || incomingEntries.length === 0) {
+      nextTracks = updated;
+    }
+  }
+
+  let nextGr = currentData.gainReduction;
+  if (data.gainReduction !== undefined) {
+    const updated: Record<string, number> = {};
+    let grChanged = false;
+    const incomingEntries = Object.entries(data.gainReduction);
+    const prevKeys = Object.keys(currentData.gainReduction);
+
+    if (incomingEntries.length !== prevKeys.length) {
+      grChanged = true;
+    }
+
+    for (const [id, val] of incomingEntries) {
+      if (currentData.gainReduction[id] !== val) {
+        grChanged = true;
+      }
+      updated[id] = val;
+    }
+    if (grChanged || incomingEntries.length === 0) {
+      nextGr = updated;
+    }
+  }
+
+  currentData = {
+    ...currentData,
+    ...data,
+    tracks: nextTracks,
+    gainReduction: nextGr,
+  };
   for (const l of listeners) l();
 }
 
@@ -43,4 +96,14 @@ export function useTrackMeter(trackId: string): [number, number] | undefined {
     () => currentData.tracks[trackId],
     () => currentData.tracks[trackId]
   );
+}
+
+export function resetMeteringForTest() {
+  currentData = {
+    tracks: {},
+    master: null,
+    gainReduction: {},
+    spectrum: null,
+  };
+  listeners.clear();
 }

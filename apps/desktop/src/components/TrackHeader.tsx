@@ -1,11 +1,12 @@
 import { useState } from "react";
-import type { TrackDetail, ParameterMetadata } from "../types";
+import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
 import Knob, { formatPan } from "./Knob";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
 import { getParamDisplayName } from "./PluginEditorPage";
 import { useI18n } from "../i18n";
+import { automationTargetDetails } from "../automationTarget";
 
 interface Props {
   track: TrackDetail;
@@ -18,7 +19,7 @@ interface Props {
   inputSource?: string | null;
   inputDevices?: { id: string; name: string }[];
   onArm?: () => void;
-  onInputSource?: (id: string) => void;
+  onInputSource?: (id: string | null) => void;
   onSelect: () => void;
   onMixChange: (type: "volume" | "pan", value: number) => void;
   onCommit: (type: "volume" | "pan", value?: number) => void;
@@ -26,13 +27,13 @@ interface Props {
   onToggle: (type: "mute" | "solo") => void;
   onRename: (name: string) => void;
   onDelete: () => void;
-  onReorder: (toIndex: number) => void;
+  onReorder: (trackId: string, toIndex: number) => void;
   customColor?: string;
   onColorChange?: (color: string) => void;
   expanded: boolean;
   onToggleExpand: () => void;
   parameterMetadata: ParameterMetadata[];
-  onAddAutomationLane: (instanceId: string, paramId: string, defaultValue: number) => void;
+  onAddAutomationLane: (target: AutomationTarget, defaultValue: number) => void;
   onClearAutomation: (instanceId: string, paramId: string) => void;
 }
 
@@ -75,6 +76,28 @@ export default function TrackHeader({
   // The input picker occupies its own row so long device names never overlap
   // the arrangement canvas. Keep this base height in sync with Timeline.
   const headerHeight = 80 + (automationCount * 60) + (expanded ? 24 : 0);
+  const automationTargets: Array<{ value: string; target: AutomationTarget; defaultValue: number; label: string }> = [];
+  if (!(track.automation ?? []).some((lane) => lane.target.kind === "track_fader" && lane.target.track === track.track_id)) {
+    automationTargets.push({ value: "native:fader", target: { kind: "track_fader", track: track.track_id }, defaultValue: track.gain_db, label: t("track.gain") });
+  }
+  if (!(track.automation ?? []).some((lane) => lane.target.kind === "track_pan" && lane.target.track === track.track_id)) {
+    automationTargets.push({ value: "native:pan", target: { kind: "track_pan", track: track.track_id }, defaultValue: track.pan, label: t("track.panLabel") });
+  }
+  track.effects.forEach((effect) => {
+    Object.keys(effect.params).forEach((paramId) => {
+      const alreadyExists = (track.automation ?? []).some((lane) => lane.target.kind !== "track_fader" && lane.target.kind !== "track_pan"
+        && lane.target.instance_id === effect.id && lane.target.param_id === paramId);
+      if (alreadyExists) return;
+      const fullId = `${effect.id}:${paramId}`;
+      const meta = parameterMetadata.find((item) => item.id === fullId);
+      automationTargets.push({
+        value: `plugin:${effect.id}:${paramId}`,
+        target: { kind: "plugin", instance_id: effect.id, stable_slot_id: effect.stable_slot_id, plugin_id: effect.plugin_id, param_id: paramId },
+        defaultValue: effect.params[paramId] ?? meta?.default_value ?? 0.5,
+        label: meta ? `${effect.plugin_id.id} - ${meta.name}` : `${effect.plugin_id.id} - ${paramId}`,
+      });
+    });
+  });
 
   return (
     <article
@@ -85,7 +108,7 @@ export default function TrackHeader({
       style={{ borderLeftColor: activeColor, height: `${headerHeight}px` }}
       draggable
       onDragStart={(e) => {
-        e.dataTransfer.setData("text/plain", String(index));
+        e.dataTransfer.setData("application/x-float-track-id", track.track_id);
         e.dataTransfer.effectAllowed = "move";
       }}
       onDragOver={(e) => {
@@ -94,13 +117,8 @@ export default function TrackHeader({
       }}
       onDrop={(e) => {
         e.preventDefault();
-        const fromIndexStr = e.dataTransfer.getData("text/plain");
-        if (fromIndexStr) {
-          const fromIndex = parseInt(fromIndexStr, 10);
-          if (fromIndex !== index) {
-            onReorder(index);
-          }
-        }
+        const sourceTrackId = e.dataTransfer.getData("application/x-float-track-id");
+        if (sourceTrackId && sourceTrackId !== track.track_id) onReorder(sourceTrackId, index);
       }}
     >
       <div className="track-header-title">
@@ -263,13 +281,14 @@ export default function TrackHeader({
             e.stopPropagation();
             onToggleExpand();
           }}
-          style={{ width: "20px", fontWeight: "bold" }}
+          style={{ fontWeight: "bold" }}
         >
           A
         </button>
         {(track.kind === "audio" || track.kind === "midi") && (
           <button
-            aria-label={t("track.armAriaLabel", { name: track.name })}
+            aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
+            aria-pressed={armed}
             className={armed ? "record-arm active" : "record-arm"}
             onClick={(e) => {
               e.stopPropagation();
@@ -283,9 +302,10 @@ export default function TrackHeader({
           <select
             className="track-input-select"
             aria-label={t("track.inputAriaLabel", { name: track.name })}
+            title={inputDevices.find((device) => device.id === inputSource)?.name ?? t("track.defaultInput")}
             value={inputSource ?? ""}
             onClick={(e) => e.stopPropagation()}
-            onChange={(e) => onInputSource?.(e.target.value)}
+            onChange={(e) => onInputSource?.(e.target.value || null)}
           >
             <option value="">{t("track.defaultInput")}</option>
             {inputDevices
@@ -310,7 +330,7 @@ export default function TrackHeader({
             disabled={index === 0}
             onClick={(e) => {
               e.stopPropagation();
-              onReorder(index - 1);
+              onReorder(track.track_id, index - 1);
             }}
           >
             ▲
@@ -320,7 +340,7 @@ export default function TrackHeader({
             disabled={isLast}
             onClick={(e) => {
               e.stopPropagation();
-              onReorder(index + 1);
+              onReorder(track.track_id, index + 1);
             }}
           >
             ▼
@@ -331,20 +351,13 @@ export default function TrackHeader({
       {expanded && (
         <div className="track-automation-headers" style={{ borderTop: "1px solid var(--line)", padding: "4px 8px 4px 12px", background: "var(--surface-2)" }}>
           {(track.automation ?? []).map((lane, index) => {
-            const paramId = lane.target.param_id;
-            const instanceId = lane.target.instance_id;
-            const fullId = `${instanceId}:${paramId}`;
-            const metadataIndex = parameterMetadata.findIndex((m) => m.id === fullId);
-            const meta = metadataIndex >= 0 ? parameterMetadata[metadataIndex] : undefined;
-            const label = getParamDisplayName(
-              "external",
-              "",
-              paramId,
-              meta ? `${meta.name}` : paramId,
-              t,
+            const { prefix, paramId, meta, metadataIndex, labelKey, minimum, maximum } =
+              automationTargetDetails(lane.target, parameterMetadata);
+            const label = labelKey ? t(labelKey) : getParamDisplayName(
+              "external", "", paramId, meta?.name ?? paramId, t,
               metadataIndex >= 0 ? metadataIndex + 1 : index + 1,
             );
-            const rangeStr = meta ? `[${meta.minimum}..${meta.maximum}]` : "[0..1]";
+            const rangeStr = `[${minimum}..${maximum}]`;
             
             return (
               <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
@@ -357,7 +370,7 @@ export default function TrackHeader({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (window.confirm(t("automation.clearConfirm"))) {
-                        onClearAutomation(instanceId, paramId);
+                        onClearAutomation(prefix, paramId);
                       }
                     }}
                     style={{ fontSize: "8px", padding: "2px 4px", background: "var(--surface-2)", border: "none", borderRadius: "2px", color: "var(--text-primary)", cursor: "pointer" }}
@@ -375,29 +388,13 @@ export default function TrackHeader({
               onChange={(e) => {
                 const val = e.target.value;
                 if (!val) return;
-                const [instId, pId] = val.split(":");
-                const effect = track.effects.find((eff) => eff.id === instId);
-                const currentVal = effect ? (effect.params[pId] ?? 0.5) : 0.5;
-                onAddAutomationLane(instId, pId, currentVal);
+                const choice = automationTargets.find((target) => target.value === val);
+                if (choice) onAddAutomationLane(choice.target, choice.defaultValue);
               }}
               style={{ fontSize: "9px", width: "100%", background: "var(--surface-1)", color: "var(--text-primary)", border: "1px solid var(--line)", padding: "2px" }}
             >
               <option value="">{t("automation.paramSelect")}</option>
-              {track.effects.flatMap((effect) => {
-                return Object.keys(effect.params).filter(pId => {
-                  const alreadyExists = (track.automation ?? []).some(lane => lane.target.instance_id === effect.id && lane.target.param_id === pId);
-                  return !alreadyExists;
-                }).map((pId) => {
-                  const fullId = `${effect.id}:${pId}`;
-                  const meta = parameterMetadata.find((m) => m.id === fullId);
-                  const label = meta ? `${effect.plugin_id.id} - ${meta.name}` : `${effect.plugin_id.id} - ${pId}`;
-                  return (
-                    <option key={fullId} value={fullId}>
-                      {label}
-                    </option>
-                  );
-                });
-              })}
+              {automationTargets.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
             </select>
           </div>
         </div>

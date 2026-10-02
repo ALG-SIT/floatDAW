@@ -174,7 +174,7 @@ describe("ChannelStripInserts", () => {
     expect(onOpenEditor).toHaveBeenCalledWith("track-1", "eff-1");
   });
 
-  it("displays loading indicator '...' when openingPluginEditorId matches", async () => {
+  it("retains the effect name while openingPluginEditorId matches", async () => {
     const trackWithEffects: TrackDetail = {
       ...mockTrack,
       effects: [effect1, effect2],
@@ -183,7 +183,7 @@ describe("ChannelStripInserts", () => {
     await renderComponent({ track: trackWithEffects, openingPluginEditorId: "eff-1" });
 
     const slots = container.querySelectorAll(".insert-slot");
-    expect(slots[0].querySelector(".insert-name")?.textContent).toBe("...");
+    expect(slots[0].querySelector(".insert-name")?.textContent).toBe("AUMatrixReverb");
     expect((slots[0].querySelector(".insert-name") as HTMLButtonElement).disabled).toBe(true);
     expect(slots[1].querySelector(".insert-name")?.textContent).toBe("Pro-Q 3");
   });
@@ -220,5 +220,63 @@ describe("ChannelStripInserts", () => {
     // Second effect: available -> no badge
     expect(slots[1].classList.contains("unhealthy")).toBe(false);
     expect(slots[1].querySelector(".insert-health-badge")).toBeNull();
+  });
+
+  it("exposes the health badge to assistive technology (role + accessible name)", async () => {
+    const trackWithHealth: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1],
+      plugin_health: [
+        {
+          instance_id: "eff-1",
+          status: "crashed",
+          reason: "Process terminated unexpectedly",
+        },
+      ],
+    };
+
+    await renderComponent({ track: trackWithHealth });
+
+    const badge = container.querySelector(".insert-health-badge") as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge?.getAttribute("role")).toBe("img");
+    expect(badge?.getAttribute("aria-label")).toContain("crashed");
+    expect(badge?.getAttribute("aria-label")).toContain("Process terminated unexpectedly");
+  });
+
+  it("names the bypass action with the plugin and exposes state via aria-pressed", async () => {
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1, effect2],
+    };
+
+    await renderComponent({ track: trackWithEffects });
+
+    const toggles = [...container.querySelectorAll(".insert-bypass-toggle")] as HTMLButtonElement[];
+    expect(toggles.length).toBe(2);
+    // Enabled effect: pressing bypasses it; state is machine-readable.
+    expect(toggles[0].getAttribute("aria-pressed")).toBe("true");
+    expect(toggles[0].getAttribute("aria-label")).toContain("AUMatrixReverb");
+    expect(toggles[0].getAttribute("aria-label")).toContain("Bypass");
+    // Bypassed effect: pressing enables it.
+    expect(toggles[1].getAttribute("aria-pressed")).toBe("false");
+    expect(toggles[1].getAttribute("aria-label")).toContain("Pro-Q 3");
+    expect(toggles[1].getAttribute("aria-label")).toContain("Enable");
+  });
+
+  it("keeps the effect name in the accessible label while the editor is opening", async () => {
+    const trackWithEffects: TrackDetail = {
+      ...mockTrack,
+      effects: [effect1],
+    };
+
+    await renderComponent({ track: trackWithEffects, openingPluginEditorId: "eff-1" });
+
+    const nameButton = container.querySelector(".insert-name") as HTMLButtonElement | null;
+    expect(nameButton).not.toBeNull();
+    expect(nameButton?.disabled).toBe(true);
+    expect(nameButton?.getAttribute("aria-busy")).toBe("true");
+    // Loading preserves the effect name visually and for screen readers.
+    expect(nameButton?.getAttribute("aria-label")).toContain("AUMatrixReverb");
   });
 });

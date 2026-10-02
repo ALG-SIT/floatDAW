@@ -2,7 +2,7 @@
 
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StartupShell, isCommandNotFoundError } from "./StartupShell";
 import { I18nProvider } from "../i18n";
 import type { ProjectTemplateEntry, StartupState } from "../types";
@@ -37,6 +37,11 @@ describe("StartupShell", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => { root.unmount(); });
+    container.remove();
   });
 
   const renderShell = async (
@@ -219,6 +224,19 @@ describe("StartupShell", () => {
     expect(container.querySelector('[data-testid="startup-loading"]')).not.toBeNull();
     // No fake cancel button
     expect(container.querySelector(".startup-loading-cancel")).toBeNull();
+  });
+
+  it("skips the second project-start overlay after creating a project from the startup hub", async () => {
+    let phase: StartupState["phase"] = "ready";
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_startup_state") return { phase, error: null } as StartupState;
+      if (cmd === "choose_startup_project") { phase = "ready"; return null; }
+      if (cmd === "get_recent_projects" || cmd === "list_project_templates") return [];
+      return null;
+    });
+    await renderShell({ initialState: { phase: "hub", error: null }, disablePolling: true });
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="action-new-project"]')?.click());
+    expect(container.querySelector('[data-testid="daw-app-editor"]')?.getAttribute("data-skip-start")).toBe("true");
   });
 
   it("wires create_startup_from_template and does not call choose_startup_project", async () => {

@@ -78,6 +78,16 @@ function randomId(): string {
   }
 }
 
+export interface ApplySnapshotOptions {
+  /**
+   * Allows applying a snapshot carrying the same revision as the current cursor.
+   * Useful for runtime-only metadata transitions (e.g. `save_project` clearing
+   * `has_unsaved_changes` without bumping revision).
+   * Stale revisions (`revision < lastAppliedRevision`) are ALWAYS rejected.
+   */
+  allowSameRevision?: boolean;
+}
+
 /**
  * Owns the local cursor and coordinates single-flight recovery. One instance
  * per app; created in `App.tsx` and exposed for tests.
@@ -119,6 +129,9 @@ export class ResyncCoordinator<S extends Snapshot> {
     private readonly now: () => number = () => Date.now(),
     private readonly sleep: (delayMs: number) => Promise<void> = (delayMs) =>
       new Promise((resolve) => setTimeout(resolve, delayMs)),
+    // Runtime state can change without a project revision (transport/save capture).
+    // Refresh it on recovery without replacing project drafts or accepting stale revisions.
+    private readonly applyRuntime: (snapshot: S) => void = () => {},
   ) {}
 
   getStatus(): SyncStatus {
@@ -136,7 +149,7 @@ export class ResyncCoordinator<S extends Snapshot> {
    * Applies a freshly fetched snapshot under the monotonic guard.
    * Returns true if applied, false if dropped as stale/duplicate.
    */
-  applySnapshot(snapshot: S): boolean {
+  applySnapshot(snapshot: S, opts?: ApplySnapshotOptions): boolean {
     const rev = snapshot.revision;
     this.status.backendRevision = Math.max(this.status.backendRevision, rev);
     if (rev < this.status.lastAppliedRevision) {
@@ -144,7 +157,8 @@ export class ResyncCoordinator<S extends Snapshot> {
       this.log("stale-drop", { revision: rev, cursor: this.status.lastAppliedRevision });
       return false;
     }
-    if (rev === this.status.lastAppliedRevision) {
+    if (rev === this.status.lastAppliedRevision && !opts?.allowSameRevision) {
+      this.applyRuntime(snapshot);
       this.status.duplicateDropCount += 1;
       this.log("duplicate-drop", { revision: rev });
       return false;

@@ -1,28 +1,250 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
 
-interface Props { value: number; onChange: (value: number) => void; onCommit: () => void; onCancel?: () => void; }
+interface Props {
+  value: number;
+  onChange: (value: number) => void;
+  /** Commits an explicit value, so the parent never resolves it from a stale draft. */
+  onCommit: (value: number) => void;
+  onCancel?: () => void;
+}
+
+const WHEEL_COMMIT_DELAY_MS = 120;
+
+/**
+ * Mixer channel fader.
+ * - Pointer drag, wheel, keyboard, double-click reset, and typed entry all
+ *   preview through onChange and commit an explicit value through onCommit.
+ *   One finished gesture is one commit; gestures without movement commit nothing.
+ * - Wheel ticks preview immediately but commit once, trailing after the last
+ *   tick, so one scroll gesture stays one CommandBus transaction (one Undo
+ *   step) instead of spraying one transaction per wheel notch.
+ * - The wheel listener is native and non-passive: React attaches wheel
+ *   listeners as passive at the root, so a React onWheel preventDefault is
+ *   ignored and the page would scroll while adjusting the fader.
+ * - A pending wheel timer is dropped (never flushed) as soon as another
+ *   gesture starts or the pointer gesture is cancelled, so a trailing commit
+ *   can never confirm an abandoned preview. Only an uninterrupted wheel
+ *   gesture still pending at unmount is flushed.
+ */
 export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
   const { t } = useI18n();
   const [editing, setEditing] = useState(false);
+  const travelRef = useRef<HTMLDivElement | null>(null);
+  // Events fire faster than the parent re-renders, so gesture math must read
+  // the latest rendered value and callbacks through refs, never closures.
+  const valueRef = useRef(value);
+  const latest = useRef({ onChange, onCommit, onCancel });
+  useEffect(() => {
+    valueRef.current = value;
+    latest.current = { onChange, onCommit, onCancel };
+  });
+  // Last previewed value and whether the active gesture changed anything.
+  const lastSentRef = useRef(value);
+  const gestureDirtyRef = useRef(false);
+  const keyDirtyRef = useRef(false);
+  // Uncommitted wheel preview and its trailing commit timer.
+  const wheelPendingRef = useRef<number | null>(null);
+  const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Set while a typed entry is abandoned with Escape.
+  const editEscapedRef = useRef(false);
+
+  const send = (next: number) => {
+    lastSentRef.current = next;
+    onChange(next);
+  };
+  const sendLatest = (next: number) => {
+    lastSentRef.current = next;
+    latest.current.onChange(next);
+  };
+
+  const dropWheel = () => {
+    if (wheelTimerRef.current !== null) {
+      clearTimeout(wheelTimerRef.current);
+      wheelTimerRef.current = null;
+    }
+    wheelPendingRef.current = null;
+  };
+  const flushWheel = () => {
+    wheelTimerRef.current = null;
+    const pending = wheelPendingRef.current;
+    wheelPendingRef.current = null;
+    if (pending !== null) latest.current.onCommit(pending);
+  };
+
+  useEffect(() => {
+    const el = travelRef.current;
+    if (!el) return;
+    const onWheelNative = (event: WheelEvent) => {
+      if (event.deltaY === 0) return;
+      event.preventDefault();
+      const delta = (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 0.1 : 0.5);
+      // Accumulate from the uncommitted wheel preview, not the last render:
+      // ticks in the same frame would otherwise all send the same value.
+      const base = wheelPendingRef.current ?? valueRef.current;
+      const next = snapDb(Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, base + delta)), 0.12);
+      wheelPendingRef.current = next;
+      sendLatest(next);
+      if (wheelTimerRef.current !== null) clearTimeout(wheelTimerRef.current);
+      wheelTimerRef.current = setTimeout(flushWheel, WHEEL_COMMIT_DELAY_MS);
+    };
+    el.addEventListener("wheel", onWheelNative, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheelNative);
+      // Only an uninterrupted wheel gesture can still be pending here: every
+      // other gesture path and every cancel drops the timer first.
+      if (wheelTimerRef.current !== null) {
+        clearTimeout(wheelTimerRef.current);
+        wheelTimerRef.current = null;
+        const pending = wheelPendingRef.current;
+        wheelPendingRef.current = null;
+        if (pending !== null) latest.current.onCommit(pending);
+      }
+    };
+  }, []);
+
+  // M04: Shift fine-drag scales the delta from the gesture start (like Knob
+  // and the SVG drag gestures). A fine press anchors without jumping.
+  const gesture = useRef<{ startRaw: number; startValue: number } | null>(null);
+  const beginFineGesture = (element: HTMLElement, clientY: number) => {
+    const rect = element.getBoundingClientRect();
+    gesture.current = {
+      startRaw: unitToDb(1 - (clientY - rect.top) / rect.height),
+      // Absorb an uncommitted wheel preview so starting a drag right after a
+      // wheel gesture does not discard it.
+      startValue: wheelPendingRef.current ?? valueRef.current,
+    };
+    dropWheel();
+  };
   const setFromPointer = (element: HTMLElement, clientY: number, fine: boolean) => {
     const rect = element.getBoundingClientRect();
-    let next = unitToDb(1 - (clientY - rect.top) / rect.height);
-    if (fine) next = value + (next - value) * .15;
-    onChange(snapDb(next, fine ? .15 : .7));
+    const raw = unitToDb(1 - (clientY - rect.top) / rect.height);
+    if (fine) {
+      if (!gesture.current) beginFineGesture(element, clientY);
+      const g = gesture.current!;
+      send(snapDb(g.startValue + (raw - g.startRaw) * .15, .15));
+    } else {
+      gesture.current = null;
+      send(snapDb(raw, .7));
+    }
+    gestureDirtyRef.current = true;
   };
+
+  const KEY_DELTAS: Record<string, number> = {
+    ArrowUp: 0.5,
+    ArrowRight: 0.5,
+    ArrowDown: -0.5,
+    ArrowLeft: -0.5,
+    PageUp: 5,
+    PageDown: -5,
+  };
+  const handleTravelKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      if (keyDirtyRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        keyDirtyRef.current = false;
+        latest.current.onCancel?.();
+      }
+      return;
+    }
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      const next = event.key === "Home" ? FADER_MIN_DB : FADER_MAX_DB;
+      dropWheel();
+      send(next);
+      keyDirtyRef.current = true;
+      return;
+    }
+    const delta = KEY_DELTAS[event.key];
+    if (delta === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const scaled = event.shiftKey ? delta * 0.2 : delta;
+    // Auto-repeat arrives faster than re-renders: accumulate from the last
+    // preview while a keyboard gesture is in flight.
+    // A newer keyboard gesture supersedes a pending wheel preview; its keyup
+    // commit covers the final value.
+    dropWheel();
+    const base = keyDirtyRef.current ? lastSentRef.current : valueRef.current;
+    send(snapDb(Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, base + scaled)), 0.12));
+    keyDirtyRef.current = true;
+  };
+  const handleTravelKeyUp = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" && (KEY_DELTAS[event.key] !== undefined || event.key === "Home" || event.key === "End")) {
+      event.stopPropagation();
+      if (keyDirtyRef.current) {
+        keyDirtyRef.current = false;
+        onCommit(lastSentRef.current);
+      }
+    }
+  };
+
   return <div className="fader-control">
     <div className="fader-scale">{[6, 0, -24, -48, FADER_MIN_DB].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db <= FADER_MIN_DB ? "−∞" : db}</i>)}</div>
-    <div className="fader-travel" role="slider" aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB} aria-valuenow={value}
-      onDoubleClick={() => { onChange(0); queueMicrotask(onCommit); }}
-      onWheel={(event) => { event.preventDefault(); onChange(snapDb(Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, value + (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? .1 : .5))), .12)); queueMicrotask(onCommit); }}
-      onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); setFromPointer(event.currentTarget, event.clientY, event.shiftKey); }}
+    <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
+      aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
+      aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
+      onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); }}
+      onPointerDown={(event) => {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        gestureDirtyRef.current = false;
+        if (event.shiftKey) beginFineGesture(event.currentTarget, event.clientY);
+        else {
+          dropWheel();
+          setFromPointer(event.currentTarget, event.clientY, event.shiftKey);
+        }
+      }}
       onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) setFromPointer(event.currentTarget, event.clientY, event.shiftKey); }}
-      onPointerUp={(event) => { event.currentTarget.releasePointerCapture(event.pointerId); onCommit(); }}
-      onPointerCancel={() => onCancel?.()}>
+      onPointerUp={(event) => {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+        gesture.current = null;
+        if (gestureDirtyRef.current) {
+          gestureDirtyRef.current = false;
+          onCommit(lastSentRef.current);
+        }
+      }}
+      onPointerCancel={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); onCancel?.(); }}
+      onKeyDown={handleTravelKeyDown}
+      onKeyUp={handleTravelKeyUp}
+      onBlur={() => {
+        if (keyDirtyRef.current) {
+          keyDirtyRef.current = false;
+          onCommit(lastSentRef.current);
+        }
+      }}>
       <span style={{ bottom: `calc(${dbToUnit(value) * 100}% - 7px)` }} />
     </div>
-    {editing ? <input className="fader-value-input" autoFocus defaultValue={value.toFixed(1)} onBlur={(e) => { const next = Number(e.target.value); if (Number.isFinite(next)) { onChange(Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, next))); queueMicrotask(onCommit); } setEditing(false); }} onKeyDown={e => e.key === "Enter" && e.currentTarget.blur()} /> : <button className="fader-value" onClick={() => setEditing(true)}>{formatDb(value)} dB</button>}
+    {editing ? <input className="fader-value-input" type="text" inputMode="decimal" aria-label={t("track.gain")} autoFocus defaultValue={value.toFixed(1)} onFocus={event => event.currentTarget.select()}
+      onBlur={(e) => {
+        const raw = e.target.value.trim();
+        const escaped = editEscapedRef.current;
+        editEscapedRef.current = false;
+        // Escape or an empty/cleared field abandons the edit: never coerce "" to 0.
+        if (!escaped && raw !== "" && Number.isFinite(Number(raw))) {
+          const next = Math.max(FADER_MIN_DB, Math.min(FADER_MAX_DB, Number(raw)));
+          dropWheel();
+          send(next);
+          onCommit(next);
+        } else if (!escaped) {
+          onCancel?.();
+        }
+        setEditing(false);
+      }}
+      onKeyDown={e => {
+        if (e.key === "Enter") e.currentTarget.blur();
+        else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          // Abandon the edit without committing. Closing directly (rather than
+          // via blur) keeps a single onBlur path; if unmounting the focused
+          // input fires blur, the flag still guards it.
+          editEscapedRef.current = true;
+          onCancel?.();
+          setEditing(false);
+        }
+      }} /> : <button type="button" className="fader-value" onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>}
   </div>;
 }
