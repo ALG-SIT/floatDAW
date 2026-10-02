@@ -44,6 +44,13 @@ describe("Vite file watcher", () => {
         });
       });
 
+      // On Linux the aggregate ready event can precede registration of the
+      // fixture's file watches (Vite also watches nonexistent env/public paths).
+      // Wait for this file's registration before changing its initial contents.
+      await expect.poll(() => server!.watcher.getWatched()[path.dirname(normalFile)] ?? []).toContain(
+        path.basename(normalFile),
+      );
+
       const changedPaths: string[] = [];
       server.watcher.on("change", (filePath) => changedPaths.push(filePath));
       const watchedPaths = Object.entries(server.watcher.getWatched()).flatMap(([directory, entries]) => [
@@ -54,7 +61,9 @@ describe("Vite file watcher", () => {
       // treating a short absence of events as proof that target is excluded.
       const targetLink = path.join(appRoot, "src-tauri", "target");
       expect(watchedPaths.some((filePath) => filePath.startsWith(`${targetLink}${path.sep}`))).toBe(false);
-      expect(watchedPaths.some((filePath) => filePath === cargoTarget || filePath.startsWith(`${cargoTarget}${path.sep}`))).toBe(false);
+      expect(
+        watchedPaths.some((filePath) => filePath === cargoTarget || filePath.startsWith(`${cargoTarget}${path.sep}`)),
+      ).toBe(false);
 
       const frontendChanged = new Promise<void>((resolve, reject) => {
         const watcher = server!.watcher;
