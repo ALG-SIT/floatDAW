@@ -118,9 +118,12 @@ Windows で動かないこと、および未検証の範囲。
 - **Windows のプラグイン子プロセス**: 子ホストはメインスレッドで Win32 メッセージを処理し
   （NI の Massive X/Kontakt は必須）、プラグインの stdout をプロトコルから分離し、
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` の Job Object に入るため DAW が異常終了しても
-  残らない。ネイティブエディタは子プロセスが所有する HWND（Per-Monitor DPI v2）で開く。
-  ホストからの `setContentScaleFactor` を使わないプラグイン（実機では iZotope Ozone 10）は
-  150% 表示で 100% のまま描画される（既知の制約）。
+  残らない。ネイティブエディタは子プロセスが所有する HWND で開く。スケール対応を
+  明示的に返すビューは Per-Monitor DPI v2、非対応・拒否ビューは DPI-unaware の mixed
+  hosting で Windows が拡大する。Ozone 10 の OpenGL 描画を含め正しく拡大するため、
+  子プロセスの既定は unaware、GUI スレッドは PMv2 とする
+  （[ADR-0096](adr/0096-windows-vst3-editor-dpi.md)）。Bitmap 拡大は多少ぼやける。
+  複数モニター間の移動・実行中の DPI 設定変更は未検証。
 - **プラグイン補助バイナリは同梱される**。`npm run bundle` は
   `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの
   `externalBin` に渡す。インストール済みビルドは実行ファイルと同じディレクトリの

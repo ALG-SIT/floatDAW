@@ -86,8 +86,12 @@ Windows では VST3 SDK ブリッジがビルドされず（`build.rs` が早期
   `ConnectionProxy` を介さず直接つないでおり、処理スレッドからの `notify` が UI スレッド外で
   コントローラへ届きうる。今回の症状の原因ではなかったが、VST3 のスレッド規約上の
   リスクとして別途対応を推奨する。
-- **DPI**: Ozone 10 は 150% 表示でも 100% で描画される（ホストのスケール通知を使わない）。
-  混在 DPI ホスティング（プラグイン窓を system-aware で作る）の検討が必要。
+- **DPI（Task C 追補）**: Ozone 10 本体・EQ はスケール対応インターフェースを公開しない。
+  [ADR-0096](../adr/0096-windows-vst3-editor-dpi.md) の per-view mixed hosting と子プロセスの
+  unaware 既定で拡大する。今回の画面実測は 192 DPI（200%）で、本体の物理 client は
+  1130×553 → 2260×1106、EQ は 1130×470 → 2260×940。PMv2 プロセスのまま窓だけを
+  unaware にすると OpenGL の描画が小さく黒い領域に残るため、この構成は不採用。
+  Yamaha/Kontakt/Massive X の対応ビューは PMv2 を維持する。150% 実画面とモニター間移動は未確認。
 - **楽器の二重挿入**: Core はバックエンド ID から VST3 楽器を判別できず
   `MultipleInstruments` 検証をすり抜ける。UI は置換方式にしたが、RPC/AI 経由では
   Float Synth と Massive X が直列に入る構成を作れる。カタログの役割情報を使った検証が必要。

@@ -825,14 +825,23 @@ impl Vst3View {
     ///
     /// Views that do not expose the optional interface accept this as a no-op.
     pub fn set_content_scale_factor(&self, factor: f32) -> Result<(), Vst3Error> {
+        self.try_set_content_scale_factor(factor).map(|_| ())
+    }
+
+    /// Requests content scaling on the UI thread and reports explicit support.
+    ///
+    /// `Ok(true)` means the view returned `kResultTrue` and owns scaling of its
+    /// dimensions and content. `Ok(false)` means the optional interface is absent.
+    /// Rejection (including `kNotImplemented`) is an error, not support.
+    pub fn try_set_content_scale_factor(&self, factor: f32) -> Result<bool, Vst3Error> {
         // SAFETY: raw is a valid IPlugView and the bridge validates the factor.
         let ok = unsafe { ffi::float_vst3_view_set_content_scale_factor(self.raw, factor) };
-        if ok == 1 {
-            Ok(())
-        } else {
-            Err(Vst3Error::Runtime {
+        match ok {
+            1 => Ok(true),
+            2 => Ok(false),
+            _ => Err(Vst3Error::Runtime {
                 reason: "plug-in rejected editor content scale".to_owned(),
-            })
+            }),
         }
     }
 

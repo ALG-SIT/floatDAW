@@ -4897,6 +4897,8 @@ fn detach_view_before_window_drop(
 struct AttachedVst3View {
     view: float_vst3::Vst3View,
     attached: bool,
+    #[cfg(windows)]
+    native_window: *mut std::ffi::c_void,
 }
 
 impl AttachedVst3View {
@@ -4904,6 +4906,37 @@ impl AttachedVst3View {
         Self {
             view,
             attached: false,
+            #[cfg(windows)]
+            native_window: std::ptr::null_mut(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_windows_content(
+        &self,
+        width: i32,
+        height: i32,
+    ) -> Result<(*mut std::ffi::c_void, i32, i32), native_editor::NativeEditorError> {
+        use native_editor::{EditorDpiMode, NativeEditor};
+        // A hidden PMv2 parent identifies the actual initial monitor, rather
+        // than assuming the system/primary monitor's DPI. No view is attached yet.
+        let content = NativeEditor::create_content(width, height)?;
+        let _probe_dpi = NativeEditor::dpi_scope_raw(content);
+        let scale = NativeEditor::scale_factor_raw(content);
+        let accepted = matches!(self.view.try_set_content_scale_factor(scale), Ok(true));
+        let mode = EditorDpiMode::from_scale_acknowledgement(accepted);
+        if mode == EditorDpiMode::PerMonitor {
+            let (width, height) = self.view.size().unwrap_or((width, height));
+            Ok((content, width, height))
+        } else {
+            NativeEditor::destroy_content(content);
+            // A rejecting view may have partially applied the request. Restore
+            // 1.0 before attaching in the 96-DPI context; never double-scale.
+            let content = NativeEditor::create_content_with_dpi_mode(width, height, mode)?;
+            let _dpi = NativeEditor::dpi_scope_raw(content);
+            let _ = self.view.set_content_scale_factor(1.0);
+            let (width, height) = self.view.size().unwrap_or((width, height));
+            Ok((content, width, height))
         }
     }
 
@@ -4913,6 +4946,12 @@ impl AttachedVst3View {
         native_view: *mut std::ffi::c_void,
         frame_context: *mut std::ffi::c_void,
     ) -> Result<(), float_vst3::Vst3Error> {
+        #[cfg(windows)]
+        let _dpi = native_editor::NativeEditor::dpi_scope_raw(frame_context);
+        #[cfg(windows)]
+        {
+            self.native_window = frame_context;
+        }
         // SAFETY: the window stays alive through `removed`; the frame is
         // deactivated there, and the callback rejects non-UI threads.
         unsafe {
@@ -4929,9 +4968,8 @@ impl AttachedVst3View {
             self.detach();
             return Err(error);
         }
-        // Some views (iZotope Ozone 10) ignore a scale set before `attached`
-        // and keep drawing at 100% on a 150% monitor. Repeat it once the view
-        // has its parent; plug-ins that already applied it treat it as a no-op.
+        // Yamaha and other views finalize their scaled size only after attach.
+        // Bitmap-hosted views receive 1.0 because Windows owns their stretching.
         #[cfg(windows)]
         {
             let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
@@ -4941,6 +4979,9 @@ impl AttachedVst3View {
     }
 
     fn close_before_window_drop(&mut self, drop_window: impl FnOnce()) {
+        #[cfg(windows)]
+        let _dpi = (!self.native_window.is_null())
+            .then(|| native_editor::NativeEditor::dpi_scope_raw(self.native_window));
         let view = &self.view;
         detach_view_before_window_drop(
             &mut self.attached,
@@ -4949,6 +4990,10 @@ impl AttachedVst3View {
             },
             drop_window,
         );
+        #[cfg(windows)]
+        {
+            self.native_window = std::ptr::null_mut();
+        }
     }
 
     fn detach(&mut self) {
@@ -5353,13 +5398,14 @@ pub fn run_vst3_audio_child_with_options(
                             }
                             if shown {
                                 editor_visible = true;
-                                active_view
-                                    .as_ref()
-                                    .and_then(|view| view.size().ok())
-                                    .map_or_else(
-                                        || "error open_failed".to_owned(),
-                                        |(width, height)| format!("ok {width} {height}"),
-                                    )
+                                #[cfg(windows)]
+                                let size = editor.status();
+                                #[cfg(not(windows))]
+                                let size = active_view.as_ref().and_then(|view| view.size().ok());
+                                size.map_or_else(
+                                    || "error open_failed".to_owned(),
+                                    |(width, height)| format!("ok {width} {height}"),
+                                )
                             } else {
                                 "error open_failed".to_owned()
                             }
@@ -5392,9 +5438,13 @@ pub fn run_vst3_audio_child_with_options(
                                 }
                                 let mut opened = None;
                                 let window_setup_started = Instant::now();
-                                if let Ok(content) =
+                                #[cfg(target_os = "macos")]
+                                let content_setup =
                                     native_editor::NativeEditor::create_content(width, height)
-                                {
+                                        .map(|content| (content, width, height));
+                                #[cfg(windows)]
+                                let content_setup = view.create_windows_content(width, height);
+                                if let Ok((content, width, height)) = content_setup {
                                     #[cfg(target_os = "macos")]
                                     let editor =
                                         native_editor::NativeEditor::open_hidden_with_resize_callback(
@@ -5444,6 +5494,9 @@ pub fn run_vst3_audio_child_with_options(
                                                     stage_timings.show = show_started.elapsed();
                                                 }
                                                 editor_visible = true;
+                                                #[cfg(windows)]
+                                                let (width, height) =
+                                                    editor.status().unwrap_or((width, height));
                                                 opened = Some((editor, width, height));
                                             } else {
                                                 if is_editor_operation {
