@@ -254,9 +254,17 @@ Miriは`cargo +nightly miri test -p float-engine --test basedrop_adoption_gate s
 
 途中の失敗には、修正前の製品不具合とfixtureの誤りがある。HTTP Undoのfixtureは、実際の逆操作に必要な破壊的操作の承認を欠いていた。ExecuteSafeでの拒否と無変更を確認した後、明示承認でUndoを試験する形へ修正した。ブラウザーのsticky ruler試験は既存の5 px insetを0と仮定していたため、製品を変更せず期待値を訂正し、全45件を再実行した。
 
-WKWebViewのevent-loss E2Eは、保存状態からの再同期が欠落再現を迂回していた。テスト用の欠落区間でruntime refreshも抑止し、復帰時にauthoritative snapshotへ収束する試験へ修正した。新しいテスト用ビルドで4件が成功した（`e2e-v34.log`）。終了後にWebDriverのcleanup warningはあったが、app・driver・wdioの残留はなかった。製品ビルドにはe2e featureを有効化していない。
+WKWebViewのevent-loss E2Eは、保存状態からの再同期が欠落再現を迂回していた。テスト用の欠落区間でruntime refreshも抑止し、復帰時にauthoritative snapshotへ収束する試験へ修正した。新しいテスト用ビルドで4件が成功した（`e2e-v35.log`）。終了後にWebDriverのcleanup warningはあったが、app・driver・wdioの残留はなかった。製品ビルドにはe2e featureを有効化していない。
 
 本書のローカル検証終了時点では、GitHub Actionsは未実行だった。push・PR後のCI結果はPRのチェックで確認する。
+
+## PR作成後のCI修正
+
+[PR #17](https://github.com/ALG-SIT/floatAIDAW/pull/17)の初回CIでは、macOSのビルド確認が成功した一方、LinuxとWindowsでネイティブ画面のshow・hideが未定義となりコンパイルに失敗した。非対応OSでは明示的にエラーを返す定義を追加し、表示・非表示・focus・resizeが成功扱いにならない回帰テストを追加した。macOSの実装は変更していない。
+
+Linuxのフロントエンド試験では、ファイル変更通知を300 msだけ待つfixtureが失敗した。通知を待つ処理へ変更し、Rust targetを除外することは準備済みwatcherの監視対象一覧でも検査する。製品の性能閾値やテストの全体timeoutは変更していない。
+
+修正後のローカル検証では、対象sandbox crateのテスト、workspace strict Clippy、fmt、フロントエンドのbuild・全テストが成功した。非対応OS用の回帰はLinuxのCIで実行する。以後のCI結果はPRのチェックを参照する。v40のビルドハッシュと実GUI測定は、これらのCI修正前の検証結果として保持する。
 
 ## 独立レビューの範囲
 

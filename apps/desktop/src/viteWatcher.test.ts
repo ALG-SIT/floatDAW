@@ -46,9 +46,33 @@ describe("Vite file watcher", () => {
 
       const changedPaths: string[] = [];
       server.watcher.on("change", (filePath) => changedPaths.push(filePath));
+      const watchedPaths = Object.entries(server.watcher.getWatched()).flatMap(([directory, entries]) => [
+        directory,
+        ...entries.map((entry) => path.join(directory, entry)),
+      ]);
+      // Check exclusion against the ready watcher's registry, rather than
+      // treating a short absence of events as proof that target is excluded.
+      const targetLink = path.join(appRoot, "src-tauri", "target");
+      expect(watchedPaths.some((filePath) => filePath.startsWith(`${targetLink}${path.sep}`))).toBe(false);
+      expect(watchedPaths.some((filePath) => filePath === cargoTarget || filePath.startsWith(`${cargoTarget}${path.sep}`))).toBe(false);
+
+      const frontendChanged = new Promise<void>((resolve, reject) => {
+        const watcher = server!.watcher;
+        const timeout = setTimeout(() => {
+          watcher.off("change", onChange);
+          reject(new Error("Vite watcher did not report the frontend change"));
+        }, 5_000);
+        function onChange(filePath: string) {
+          if (filePath !== normalFile) return;
+          clearTimeout(timeout);
+          watcher.off("change", onChange);
+          resolve();
+        }
+        watcher.on("change", onChange);
+      });
       await writeFile(normalFile, "after");
       await writeFile(targetFile, "after");
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await frontendChanged;
 
       expect(changedPaths).toContain(normalFile);
       expect(changedPaths.some((filePath) => filePath.includes(`${path.sep}src-tauri${path.sep}target${path.sep}`))).toBe(

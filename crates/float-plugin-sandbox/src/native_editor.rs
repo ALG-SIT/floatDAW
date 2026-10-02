@@ -243,6 +243,18 @@ impl NativeEditor {
         None
     }
 
+    /// Rejects presentation on platforms without child-owned native windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn show(&self) -> Result<(), NativeEditorError> {
+        Err(NativeEditorError::OperationFailed)
+    }
+
+    /// Rejects hiding on platforms without child-owned native windows.
+    #[cfg(not(target_os = "macos"))]
+    pub fn hide(&self) -> Result<(), NativeEditorError> {
+        Err(NativeEditorError::OperationFailed)
+    }
+
     /// Rejects focus on platforms without child-owned native windows.
     #[cfg(not(target_os = "macos"))]
     pub fn focus(&self) -> Result<(), NativeEditorError> {
@@ -286,6 +298,21 @@ impl NativeEditor {
     #[cfg(not(target_os = "macos"))]
     pub fn fast_exit(code: i32) -> ! {
         std::process::exit(code)
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod unsupported_platform_tests {
+    use super::{NativeEditor, NativeEditorError};
+
+    #[test]
+    fn native_window_operations_reject_without_platform_support() {
+        let editor = NativeEditor {};
+        assert_eq!(editor.status(), None);
+        assert_eq!(editor.show(), Err(NativeEditorError::OperationFailed));
+        assert_eq!(editor.hide(), Err(NativeEditorError::OperationFailed));
+        assert_eq!(editor.focus(), Err(NativeEditorError::OperationFailed));
+        assert_eq!(editor.resize(640, 480), Err(NativeEditorError::OperationFailed));
     }
 }
 
