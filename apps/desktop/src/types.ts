@@ -967,7 +967,7 @@ export interface PluginSettings {
 }
 
 export type PluginBackendKind = "builtin" | "clap" | "vst3" | "au";
-export type PluginRole = "effect" | "instrument" | "midi";
+export type PluginRole = "effect" | "instrument" | "midi_effect";
 
 export interface PluginCatalogEntry {
   /** Stable backend-qualified identifier (e.g. "builtin:float.synth", "vst3:FabFilter Pro-Q 3") */

@@ -211,6 +211,33 @@ pub fn scan_vst3_isolated_with_timeout(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+    fn read_bounded(
+        mut reader: impl std::io::Read,
+        limit: usize,
+        drain_after_limit: bool,
+    ) -> std::io::Result<(Vec<u8>, bool)> {
+        let mut stored = Vec::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        let mut truncated = false;
+        loop {
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                return Ok((stored, truncated));
+            }
+            let remaining = limit.saturating_sub(stored.len());
+            stored.extend_from_slice(&buffer[..count.min(remaining)]);
+            if count > remaining {
+                truncated = true;
+                if !drain_after_limit {
+                    return Ok((stored, true));
+                }
+            }
+        }
+    }
+
     #[derive(Serialize)]
     struct Request<'a> {
         paths: &'a [PathBuf],
@@ -239,14 +266,40 @@ pub fn scan_vst3_isolated_with_timeout(
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    let mut scanner_job = {
+        let mut limits = win32job::ExtendedLimitInfo::new();
+        limits.limit_kill_on_job_close();
+        Some(
+            win32job::Job::create_with_limit_info(&limits).map_err(|error| {
+                std::io::Error::other(format!("could not create scanner job: {error}"))
+            })?,
+        )
+    };
     let mut child = command.spawn()?;
-    let terminate = |child: &mut std::process::Child| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        if let Err(error) = scanner_job
+            .as_ref()
+            .expect("scanner job exists")
+            .assign_process(child.as_raw_handle() as isize)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other(format!(
+                "could not contain scanner process: {error}"
+            ))
+            .into());
+        }
+    }
+    let mut terminate = |child: &mut std::process::Child| {
         // The scanner owns this fresh process group. Terminate descendants that
         // might otherwise retain its stdout pipe after the scanner exits.
         #[cfg(unix)]
@@ -255,6 +308,10 @@ pub fn scan_vst3_isolated_with_timeout(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        // Closing a kill-on-close Job Object terminates the scanner and every
+        // descendant before readers wait for inherited stdout/stderr handles.
+        #[cfg(windows)]
+        drop(scanner_job.take());
         let _ = child.kill();
         let _ = child.wait();
     };
@@ -268,43 +325,68 @@ pub fn scan_vst3_isolated_with_timeout(
         return Err(error.into());
     }
     let stdout = child.stdout.take().expect("piped scanner stdout");
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let stderr = child.stderr.take().expect("piped scanner stderr");
+    let (stdout_sender, stdout_receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = std::io::Read::take(&mut std::io::BufReader::new(stdout), 4 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sender.send(result);
+        let result = read_bounded(stdout, MAX_STDOUT_BYTES, false);
+        let _ = stdout_sender.send(result);
     });
-    let deadline = std::time::Instant::now() + timeout;
-    let mut output = None;
-    let output = loop {
-        if output.is_none()
-            && let Ok(result) = receiver.try_recv()
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        // Stderr is deliberately never returned or logged. Draining it avoids
+        // deadlock while retaining only a bounded, sanitized diagnostic signal.
+        let result = read_bounded(stderr, MAX_STDERR_BYTES, true);
+        let _ = stderr_sender.send(result);
+    });
+    let started = std::time::Instant::now();
+    let deadline = started.checked_add(timeout).unwrap_or(started);
+    let mut stdout_result = None;
+    let mut stderr_result = None;
+    let mut exit_status = None;
+    let (output, status) = loop {
+        if stdout_result.is_none()
+            && let Ok(result) = stdout_receiver.try_recv()
         {
             match result {
-                Ok(bytes) if bytes.len() > 4 * 1024 * 1024 => {
+                Ok((_, true)) => {
                     terminate(&mut child);
                     return Err(Vst3ScanError::OutputTooLarge);
                 }
-                Ok(bytes) => output = Some(bytes),
+                Ok((bytes, false)) => stdout_result = Some(bytes),
                 Err(error) => {
                     terminate(&mut child);
                     return Err(error.into());
                 }
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) if !status.success() => {
-                terminate(&mut child);
-                return Err(Vst3ScanError::Crashed);
+        if stderr_result.is_none()
+            && let Ok(result) = stderr_receiver.try_recv()
+        {
+            match result {
+                Ok((bytes, truncated)) => stderr_result = Some((bytes, truncated)),
+                Err(error) => {
+                    terminate(&mut child);
+                    return Err(error.into());
+                }
             }
-            Ok(Some(_)) if output.is_some() => break output.take().expect("checked output"),
-            Ok(_) => {}
-            Err(error) => {
-                terminate(&mut child);
-                return Err(error.into());
+        }
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate(&mut child);
+                    return Err(error.into());
+                }
             }
+        }
+        if stdout_result.is_some() && stderr_result.is_some() && exit_status.is_some() {
+            break (
+                stdout_result.take().expect("checked scanner stdout"),
+                exit_status.take().expect("checked scanner status"),
+            );
         }
         if std::time::Instant::now() >= deadline {
             terminate(&mut child);
@@ -312,7 +394,11 @@ pub fn scan_vst3_isolated_with_timeout(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    let response: Response = serde_json::from_slice(&output)?;
+    let response: Response = match serde_json::from_slice(&output) {
+        Ok(response) => response,
+        Err(_) if !status.success() => return Err(Vst3ScanError::Crashed),
+        Err(error) => return Err(error.into()),
+    };
     if !response.failures.is_empty() {
         return Err(Vst3ScanError::Rejected);
     }
@@ -1432,6 +1518,13 @@ pub const VST3_SEARCH_PATHS_ENV: &str = "FLOAT_VST3_SEARCH_PATHS";
 
 /// Cache layout version; a mismatch discards the file instead of misreading it.
 const SCAN_CACHE_VERSION: u32 = 2;
+const BLACKLIST_VERSION: u32 = 2;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+struct BundleFingerprint {
+    mtime: u64,
+    hash: String,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ScanCacheEntry {
@@ -1446,8 +1539,8 @@ struct ScanCacheEntry {
 }
 
 impl ScanCacheEntry {
-    fn is_verified_for(&self, mtime: u64, hash: &str) -> bool {
-        self.verified && self.mtime == mtime && self.hash == hash
+    fn is_verified_for(&self, fingerprint: &BundleFingerprint) -> bool {
+        self.verified && self.mtime == fingerprint.mtime && self.hash == fingerprint.hash
     }
 }
 
@@ -1467,9 +1560,29 @@ impl Default for ScanCache {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Blacklist {
-    paths: Vec<String>,
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, BundleFingerprint>,
+}
+
+impl Default for Blacklist {
+    fn default() -> Self {
+        Self {
+            version: BLACKLIST_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl Blacklist {
+    fn contains(&self, path: &str, fingerprint: &BundleFingerprint) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|blocked| blocked == fingerprint)
+    }
 }
 
 fn cache_dir() -> PathBuf {
@@ -1512,7 +1625,14 @@ fn save_cache(cache_dir: &Path, cache: &ScanCache) {
 fn load_blacklist(cache_dir: &Path) -> Blacklist {
     let path = get_blacklist_path(cache_dir);
     if let Ok(bytes) = std::fs::read(&path) {
-        serde_json::from_slice(&bytes).unwrap_or_default()
+        let blacklist: Blacklist = serde_json::from_slice(&bytes).unwrap_or_default();
+        if blacklist.version == BLACKLIST_VERSION {
+            blacklist
+        } else {
+            // Version 1 stored only paths. It could never tell a changed bundle
+            // from the crashing build, so discard it and allow one fresh scan.
+            Blacklist::default()
+        }
     } else {
         Blacklist::default()
     }
@@ -1525,39 +1645,91 @@ fn save_blacklist(cache_dir: &Path, blacklist: &Blacklist) {
     }
 }
 
-fn file_mtime_and_hash(path: &Path) -> Option<(u64, String)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let mtime = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let hash = hash_path(path).ok()?;
-    Some((mtime, hash))
+#[derive(Debug)]
+enum FingerprintError {
+    Io,
+    Deadline,
 }
 
-fn hash_path(path: &Path) -> std::io::Result<String> {
-    let metadata = std::fs::metadata(path)?;
+fn file_mtime_and_hash(path: &Path) -> Option<BundleFingerprint> {
+    file_mtime_and_hash_until(path, None).ok().flatten()
+}
+
+fn file_mtime_and_hash_until(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<BundleFingerprint>, FingerprintError> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return Err(FingerprintError::Deadline);
+    }
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    let Ok(modified) = metadata.modified() else {
+        return Ok(None);
+    };
+    let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return Ok(None);
+    };
+    let mtime = since_epoch.as_secs();
+    let hash = hash_path(path, deadline)?;
+    Ok(Some(BundleFingerprint { mtime, hash }))
+}
+
+fn hash_path(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, FingerprintError> {
+    fn update_from_file(
+        path: &Path,
+        hasher: &mut blake3::Hasher,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), FingerprintError> {
+        let mut file = std::fs::File::open(path).map_err(|_| FingerprintError::Io)?;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return Err(FingerprintError::Deadline);
+            }
+            let count = file.read(&mut buffer).map_err(|_| FingerprintError::Io)?;
+            if count == 0 {
+                return Ok(());
+            }
+            hasher.update(&buffer[..count]);
+        }
+    }
+
+    let metadata = std::fs::metadata(path).map_err(|_| FingerprintError::Io)?;
     if metadata.is_file() {
-        return Ok(blake3::hash(&std::fs::read(path)?).to_string());
+        let mut hasher = blake3::Hasher::new();
+        update_from_file(path, &mut hasher, deadline)?;
+        return Ok(hasher.finalize().to_string());
     }
 
     let mut hasher = blake3::Hasher::new();
     let mut stack = vec![path.to_path_buf()];
+    let mut visited_directories = std::collections::BTreeSet::new();
     while let Some(current) = stack.pop() {
-        let metadata = std::fs::metadata(&current)?;
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(FingerprintError::Deadline);
+        }
+        let metadata = std::fs::metadata(&current).map_err(|_| FingerprintError::Io)?;
         hasher.update(current.to_string_lossy().as_bytes());
         hasher.update(&metadata.len().to_le_bytes());
         if metadata.is_dir() {
-            let mut entries = std::fs::read_dir(&current)?
+            let canonical = std::fs::canonicalize(&current).map_err(|_| FingerprintError::Io)?;
+            if !visited_directories.insert(canonical) {
+                continue;
+            }
+            let mut entries = std::fs::read_dir(&current)
+                .map_err(|_| FingerprintError::Io)?
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
                 .collect::<Vec<_>>();
             entries.sort();
             stack.extend(entries.into_iter().rev());
         } else if metadata.is_file() {
-            hasher.update(&std::fs::read(&current)?);
+            update_from_file(&current, &mut hasher, deadline)?;
         }
     }
     Ok(hasher.finalize().to_string())
@@ -1626,6 +1798,9 @@ pub fn default_vst3_search_paths() -> Vec<PathBuf> {
         if let Some(common) = std::env::var_os("CommonProgramFiles") {
             paths.push(PathBuf::from(common).join("VST3"));
         }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(PathBuf::from(local).join("Programs/Common/VST3"));
+        }
     } else {
         if let Some(home) = &home {
             paths.push(home.join(".vst3"));
@@ -1639,33 +1814,76 @@ pub fn default_vst3_search_paths() -> Vec<PathBuf> {
 
 /// Lists installed `.vst3` bundles without loading any plug-in code.
 ///
-/// Vendors commonly nest bundles one directory deep, so the walk descends into
-/// plain directories but never into a bundle.
+/// Vendor layouts can be arbitrarily deep. The walk follows plain directories,
+/// but neither reparse/symlink entries nor package contents.
 pub fn installed_vst3_bundles() -> Vec<PathBuf> {
-    fn walk(directory: &Path, depth: usize, bundles: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "vst3")
-            {
-                bundles.push(path);
-            } else if depth > 0 && path.is_dir() {
-                walk(&path, depth - 1, bundles);
-            }
-        }
-    }
-
     let mut bundles = Vec::new();
+    let mut visited = std::collections::BTreeSet::new();
     for directory in default_vst3_search_paths() {
-        walk(&directory, 2, &mut bundles);
+        collect_vst3_bundles(&directory, None, &mut visited, &mut bundles);
     }
     bundles.sort();
     bundles.dedup();
     bundles
+}
+
+fn is_vst3_bundle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+}
+
+fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT. Avoid traversing junctions and vendor
+        // reparse entries even when Rust does not classify them as symlinks.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn collect_vst3_bundles(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    bundles: &mut Vec<PathBuf>,
+) -> bool {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return false;
+    }
+    if is_vst3_bundle(path) {
+        bundles.push(path.to_path_buf());
+        return true;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if is_link_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return true;
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return true;
+    };
+    if !visited.insert(canonical) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        if !collect_vst3_bundles(&entry.path(), deadline, visited, bundles) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Resolves a persisted VST3 plug-in identifier to a bundle and class.
@@ -1777,22 +1995,22 @@ impl Vst3Backend {
         let mut blacklist = load_blacklist(cache_dir);
         let scanner = discover_scanner_binary();
         let mut cache_dirty = false;
+        let mut blacklist_dirty = false;
 
         for path in &real_paths {
             let path_str = path.to_string_lossy().into_owned();
-            if blacklist.paths.contains(&path_str) {
+            let Some(fingerprint) = file_mtime_and_hash(path) else {
+                continue;
+            };
+            if blacklist.contains(&path_str, &fingerprint) {
                 // Skips blacklisted plugins
                 eprintln!("skipping blacklisted VST3: {path_str}");
                 continue;
             }
-
-            let Some((mtime, hash)) = file_mtime_and_hash(path) else {
-                continue;
-            };
+            blacklist_dirty |= blacklist.entries.remove(&path_str).is_some();
 
             if let Some(entry) = cache.entries.get(&path_str)
-                && entry.mtime == mtime
-                && entry.hash == hash
+                && entry.is_verified_for(&fingerprint)
             {
                 results.extend(entry.descriptors.iter().cloned());
                 continue;
@@ -1816,8 +2034,8 @@ impl Vst3Backend {
                     cache.entries.insert(
                         path_str.clone(),
                         ScanCacheEntry {
-                            mtime,
-                            hash,
+                            mtime: fingerprint.mtime,
+                            hash: fingerprint.hash.clone(),
                             verified: true,
                             descriptors,
                         },
@@ -1826,15 +2044,15 @@ impl Vst3Backend {
                 Err(Vst3ScanError::Crashed) => {
                     cache_dirty = true;
                     eprintln!("VST3 scanner CRASHED on plugin: {path_str}. Adding to blacklist.");
-                    if !blacklist.paths.contains(&path_str) {
-                        blacklist.paths.push(path_str.clone());
-                        save_blacklist(cache_dir, &blacklist);
-                    }
+                    blacklist_dirty = true;
+                    blacklist
+                        .entries
+                        .insert(path_str.clone(), fingerprint.clone());
                     cache.entries.insert(
                         path_str.clone(),
                         ScanCacheEntry {
-                            mtime,
-                            hash,
+                            mtime: fingerprint.mtime,
+                            hash: fingerprint.hash,
                             verified: false,
                             descriptors: Vec::new(),
                         },
@@ -1848,6 +2066,9 @@ impl Vst3Backend {
 
         if cache_dirty {
             save_cache(cache_dir, &cache);
+        }
+        if blacklist_dirty {
+            save_blacklist(cache_dir, &blacklist);
         }
         results
     }
@@ -1896,17 +2117,18 @@ impl PluginBackend for Vst3Backend {
             }));
         }
 
-        let blacklist = load_blacklist(&cache_dir());
-        if blacklist.paths.contains(&id.id) {
+        let cache_directory = cache_dir();
+        let target = resolve_vst3_target_in(&id.id, &cache_directory)
+            .ok_or_else(|| PluginError::NotFound(id.id.clone()))?;
+        let blacklist = load_blacklist(&cache_directory);
+        if file_mtime_and_hash(&target.bundle).is_some_and(|fingerprint| {
+            blacklist.contains(&target.bundle.to_string_lossy(), &fingerprint)
+        }) {
             return Err(PluginError::InstantiateFailed {
-                reason: format!(
-                    "Plugin is blacklisted because it previously crashed: {}",
-                    id.id
-                ),
+                reason: "Plugin is blacklisted because this bundle build previously crashed"
+                    .to_owned(),
             });
         }
-        let target =
-            resolve_vst3_target(&id.id).ok_or_else(|| PluginError::NotFound(id.id.clone()))?;
 
         let chain = float_plugin_sandbox::SandboxGainChain::new_vst3(
             &target.bundle,
@@ -2789,39 +3011,82 @@ impl Vst3Backend {
         additional_paths: &[PathBuf],
         budget: std::time::Duration,
     ) -> Vst3CatalogReport {
-        fn collect(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-            if path.extension().is_some_and(|ext| ext == "vst3") {
-                out.push(path.to_path_buf());
-            } else if depth > 0
-                && let Ok(entries) = std::fs::read_dir(path)
-            {
-                for entry in entries.filter_map(Result::ok) {
-                    collect(&entry.path(), depth - 1, out);
-                }
+        let started = std::time::Instant::now();
+        let deadline = started.checked_add(budget).unwrap_or(started);
+        let mut report = Vst3CatalogReport::default();
+        let mut paths = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        for directory in default_vst3_search_paths() {
+            if !collect_vst3_bundles(&directory, Some(deadline), &mut visited, &mut paths) {
+                report.timed_out = true;
+                report.failures.push(PluginScanFailure {
+                    bundle: directory,
+                    reason: "scan deadline exceeded during bundle discovery".into(),
+                });
+                return report;
             }
         }
-        let mut paths = installed_vst3_bundles();
         for path in additional_paths {
-            collect(path, 3, &mut paths);
+            if !collect_vst3_bundles(path, Some(deadline), &mut visited, &mut paths) {
+                report.timed_out = true;
+                report.failures.push(PluginScanFailure {
+                    bundle: path.clone(),
+                    reason: "scan deadline exceeded during bundle discovery".into(),
+                });
+                return report;
+            }
         }
         paths.sort();
         paths.dedup();
-        let deadline = std::time::Instant::now() + budget;
         let cache_directory = cache_dir();
         let mut cache = load_cache(&cache_directory);
+        let mut blacklist = load_blacklist(&cache_directory);
+        let mut blacklist_dirty = false;
         let scanner = discover_scanner_binary();
-        let mut report = Vst3CatalogReport::default();
         for path in paths {
+            if std::time::Instant::now() >= deadline {
+                report.timed_out = true;
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: "scan deadline exceeded".into(),
+                });
+                break;
+            }
             // A rescan continues past unchanged, successfully inspected bundles.
             // Old/failed cache entries never count as availability evidence.
-            let fingerprint = file_mtime_and_hash(&path);
-            if let Some((mtime, hash)) = &fingerprint
-                && let Some(entry) = cache.entries.get(&path.to_string_lossy().into_owned())
-                && entry.is_verified_for(*mtime, hash)
+            let fingerprint = match file_mtime_and_hash_until(&path, Some(deadline)) {
+                Ok(Some(fingerprint)) => fingerprint,
+                Ok(None) | Err(FingerprintError::Io) => {
+                    report.failures.push(PluginScanFailure {
+                        bundle: path,
+                        reason: "plugin bundle could not be fingerprinted".into(),
+                    });
+                    continue;
+                }
+                Err(FingerprintError::Deadline) => {
+                    report.timed_out = true;
+                    report.failures.push(PluginScanFailure {
+                        bundle: path,
+                        reason: "scan deadline exceeded while fingerprinting".into(),
+                    });
+                    break;
+                }
+            };
+            let path_key = path.to_string_lossy().into_owned();
+            if let Some(entry) = cache.entries.get(&path_key)
+                && entry.is_verified_for(&fingerprint)
             {
                 report.plugins.extend(entry.descriptors.iter().cloned());
                 continue;
             }
+            if blacklist.contains(&path_key, &fingerprint) {
+                report.failures.push(PluginScanFailure {
+                    bundle: path,
+                    reason: "bundle skipped after a previous scanner crash".into(),
+                });
+                continue;
+            }
+            blacklist_dirty |= blacklist.entries.remove(&path_key).is_some();
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 report.timed_out = true;
@@ -2829,7 +3094,7 @@ impl Vst3Backend {
                     bundle: path,
                     reason: "scan deadline exceeded".into(),
                 });
-                continue;
+                break;
             }
             match scan_vst3_isolated_with_timeout(
                 &scanner,
@@ -2840,35 +3105,55 @@ impl Vst3Backend {
                     for descriptor in &mut descriptors {
                         descriptor.bundle_path = Some(path.clone());
                     }
-                    if let Some((mtime, hash)) = fingerprint {
+                    cache.entries.insert(
+                        path_key,
+                        ScanCacheEntry {
+                            mtime: fingerprint.mtime,
+                            hash: fingerprint.hash,
+                            verified: true,
+                            descriptors: descriptors.clone(),
+                        },
+                    );
+                    report.plugins.extend(descriptors);
+                }
+                Err(error) => {
+                    if matches!(error, Vst3ScanError::Crashed) {
+                        blacklist_dirty = true;
+                        blacklist
+                            .entries
+                            .insert(path_key.clone(), fingerprint.clone());
                         cache.entries.insert(
-                            path.to_string_lossy().into_owned(),
+                            path_key,
                             ScanCacheEntry {
-                                mtime,
-                                hash,
-                                verified: true,
-                                descriptors: descriptors.clone(),
+                                mtime: fingerprint.mtime,
+                                hash: fingerprint.hash,
+                                verified: false,
+                                descriptors: Vec::new(),
                             },
                         );
                     }
-                    report.plugins.extend(descriptors);
-                }
-                Err(error) => report.failures.push(PluginScanFailure {
-                    bundle: path,
-                    reason: match error {
-                        Vst3ScanError::TimedOut => "plugin scanner timed out",
-                        Vst3ScanError::Rejected => {
-                            "bundle is incompatible or this build has no VST3 SDK"
+                    report.failures.push(PluginScanFailure {
+                        bundle: path,
+                        reason: match error {
+                            Vst3ScanError::TimedOut => "plugin scanner timed out",
+                            Vst3ScanError::Rejected => {
+                                "bundle is incompatible or this build has no VST3 SDK"
+                            }
+                            Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
+                            Vst3ScanError::OutputTooLarge => {
+                                "plugin scanner response was too large"
+                            }
+                            _ => "plugin scanner could not inspect this bundle",
                         }
-                        Vst3ScanError::Crashed => "plugin scanner terminated unexpectedly",
-                        Vst3ScanError::OutputTooLarge => "plugin scanner response was too large",
-                        _ => "plugin scanner could not inspect this bundle",
-                    }
-                    .to_owned(),
-                }),
+                        .to_owned(),
+                    });
+                }
             }
         }
         save_cache(&cache_directory, &cache);
+        if blacklist_dirty {
+            save_blacklist(&cache_directory, &blacklist);
+        }
         report
     }
 }
@@ -2878,15 +3163,107 @@ mod catalog_cache_trust_tests {
     use super::*;
     #[test]
     fn old_failed_or_changed_cache_entries_cannot_prove_catalog_availability() {
+        let bundle_a = BundleFingerprint {
+            mtime: 10,
+            hash: "bundle-a".into(),
+        };
         let mut entry: ScanCacheEntry = serde_json::from_value(serde_json::json!({
             "mtime": 10, "hash": "bundle-a", "descriptors": []
         }))
         .unwrap();
-        assert!(!entry.is_verified_for(10, "bundle-a"));
+        assert!(!entry.is_verified_for(&bundle_a));
         entry.verified = true;
-        assert!(entry.is_verified_for(10, "bundle-a"));
-        assert!(!entry.is_verified_for(11, "bundle-a"));
-        assert!(!entry.is_verified_for(10, "bundle-b"));
+        assert!(entry.is_verified_for(&bundle_a));
+        assert!(!entry.is_verified_for(&BundleFingerprint {
+            mtime: 11,
+            hash: "bundle-a".into(),
+        }));
+        assert!(!entry.is_verified_for(&BundleFingerprint {
+            mtime: 10,
+            hash: "bundle-b".into(),
+        }));
+    }
+
+    #[test]
+    fn streamed_file_fingerprint_preserves_existing_blake3_cache_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Large.vst3");
+        let bytes = vec![0x5a; 2 * 1024 * 1024 + 17];
+        std::fs::write(&bundle, &bytes).unwrap();
+
+        let fingerprint = file_mtime_and_hash(&bundle).unwrap();
+        assert_eq!(fingerprint.hash, blake3::hash(&bytes).to_string());
+    }
+
+    #[test]
+    fn fingerprint_does_not_start_after_the_catalog_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Large.vst3");
+        std::fs::write(&bundle, vec![0_u8; 1024 * 1024]).unwrap();
+
+        let result = file_mtime_and_hash_until(&bundle, Some(std::time::Instant::now()));
+        assert!(matches!(result, Err(FingerprintError::Deadline)));
+    }
+
+    #[test]
+    fn blacklist_matches_only_the_crashing_bundle_fingerprint() {
+        let path = "C:/plugins/Synth.vst3";
+        let crashing = BundleFingerprint {
+            mtime: 10,
+            hash: "old".into(),
+        };
+        let changed = BundleFingerprint {
+            mtime: 11,
+            hash: "new".into(),
+        };
+        let mut blacklist = Blacklist::default();
+        blacklist.entries.insert(path.into(), crashing.clone());
+
+        assert!(blacklist.contains(path, &crashing));
+        assert!(!blacklist.contains(path, &changed));
+        assert!(!blacklist.contains("C:/plugins/Other.vst3", &crashing));
+    }
+
+    #[test]
+    fn legacy_path_only_blacklist_is_migrated_by_retrying() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            get_blacklist_path(directory.path()),
+            br#"{"paths":["C:/plugins/Synth.vst3"]}"#,
+        )
+        .unwrap();
+
+        let blacklist = load_blacklist(directory.path());
+        assert_eq!(blacklist.version, BLACKLIST_VERSION);
+        assert!(blacklist.entries.is_empty());
+    }
+
+    #[test]
+    fn bundle_discovery_is_deep_case_insensitive_and_stops_at_packages() {
+        let directory = tempfile::tempdir().unwrap();
+        let deep = directory
+            .path()
+            .join("Vendor")
+            .join("Family")
+            .join("Generation")
+            .join("Deep.VST3");
+        std::fs::create_dir_all(&deep).unwrap();
+        let package = directory.path().join("Outer.vst3");
+        std::fs::create_dir_all(package.join("Contents/Nested.vst3")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(directory.path(), directory.path().join("loop")).unwrap();
+
+        let mut bundles = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        assert!(collect_vst3_bundles(
+            directory.path(),
+            None,
+            &mut visited,
+            &mut bundles
+        ));
+        bundles.sort();
+
+        assert_eq!(bundles, vec![package, deep]);
     }
 }
 
