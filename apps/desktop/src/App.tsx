@@ -37,6 +37,11 @@ import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { TrackSends } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary } from "./components/LoopLibrary";
+import {
+  BrowserPluginResults,
+  PluginCatalogBrowser,
+  type BuiltinPluginBrowserEntry,
+} from "./components/PluginCatalogBrowser";
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
@@ -202,6 +207,7 @@ import type {
   LoopEntry,
   PluginCatalogEntry,
   PluginCatalogSnapshot,
+  PluginScanStatus,
   PluginBusLayout,
   PluginBusPort,
   SendRoute,
@@ -211,6 +217,16 @@ import { formatMusicalTick } from "./renderer";
 
 type TranslateFn = (key: MessageKey, vars?: Record<string, string | number>) => string;
 const defaultT: TranslateFn = (key, vars) => formatMessage("en", key, vars);
+
+/** Platform-appropriate primary-modifier label used by visible shortcut hints. */
+export function primaryShortcutLabel(key: string, platform?: string): string {
+  const detectedPlatform = platform ?? (typeof navigator === "undefined" ? "" : navigator.platform);
+  return /mac|iphone|ipad|ipod/i.test(detectedPlatform) ? `⌘${key}` : `Ctrl+${key}`;
+}
+
+export function isPrimaryShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "metaKey" | "key">, key: string): boolean {
+  return (event.ctrlKey || event.metaKey) && event.key.toLocaleLowerCase() === key.toLocaleLowerCase();
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -696,8 +712,43 @@ export const BUILTIN_INSTRUMENT_TITLES = {
   "float.sampler": "sampler.title",
 } as const;
 
-export function isInstrumentEffect(effect: TrackDetail["effects"][number]): boolean {
-  return effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES;
+function builtinEffectBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[] {
+  return BUILTIN_EFFECT_CATALOG.map((item) => ({
+    plugin: {
+      id: `builtin:${item.id}`,
+      backend: "builtin",
+      name: t(`effect.${item.key}.name`),
+      role: "effect",
+      available: true,
+      enabled: true,
+      bundle_path: null,
+    },
+    description: t(`effect.${item.key}.description`),
+  }));
+}
+
+function builtinInstrumentBrowserEntries(t: TranslateFn): BuiltinPluginBrowserEntry[] {
+  return BUILTIN_INSTRUMENT_CATALOG.map((item) => ({
+    plugin: {
+      id: `builtin:${item.id}`,
+      backend: "builtin",
+      name: t(BUILTIN_INSTRUMENT_TITLES[item.id]),
+      role: "instrument",
+      available: true,
+      enabled: true,
+      bundle_path: null,
+    },
+    description: t(`instrument.${item.key}.description`),
+  }));
+}
+
+export function isInstrumentEffect(
+  effect: TrackDetail["effects"][number],
+  catalog: PluginCatalogEntry[] = [],
+): boolean {
+  if (effect.plugin_id.id in BUILTIN_INSTRUMENT_TITLES) return true;
+  const backend = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
+  return catalog.some((plugin) => plugin.id === `${backend}:${effect.plugin_id.id}` && plugin.role === "instrument");
 }
 
 /** Get localized or clean display name for any effect (built-in instrument, built-in effect, catalog plugin, or AU/VST3) */
@@ -800,6 +851,47 @@ export function makeAddMidiTrackWithInstrumentCommand(
 function commandPluginId(effect: TrackDetail["effects"][number]): string {
   const prefix = effect.plugin_id.backend === "built_in" ? "builtin" : effect.plugin_id.backend;
   return `${prefix}:${effect.plugin_id.id}`;
+}
+
+/** Inserts the first instrument at slot 0, or replaces the existing instrument slot. */
+export function makeInsertOrReplaceInstrumentCommand(
+  track: TrackDetail,
+  pluginId: string,
+  instanceId: string,
+  pluginName: string,
+  catalog: PluginCatalogEntry[],
+  t: TranslateFn = defaultT,
+): Batch {
+  const instrumentIndexes = track.effects.flatMap((effect, index) =>
+    isInstrumentEffect(effect, catalog) ? [index] : [],
+  );
+  if (instrumentIndexes.length === 0) {
+    return makeInsertPluginCommand(track.track_id, pluginId, instanceId, 0, pluginName, t);
+  }
+
+  let replacementInserted = false;
+  const pluginIds = track.effects.flatMap((effect) => {
+    if (!isInstrumentEffect(effect, catalog)) return [commandPluginId(effect)];
+    if (replacementInserted) return [];
+    replacementInserted = true;
+    return [pluginId];
+  });
+  return {
+    label: t("cmd.addPlugin", { name: pluginName || pluginId }),
+    commands: [{ kind: "replace_plugin_chain", payload: { track: track.track_id, plugin_ids: pluginIds } }],
+  };
+}
+
+export function canInsertCatalogPlugin(
+  plugin: PluginCatalogEntry,
+  selectedTrack: TrackDetail | null,
+  tracks: TrackDetail[],
+): boolean {
+  if (!plugin.available || !plugin.enabled) return false;
+  if (plugin.role === "instrument") return true;
+  const target = selectedTrack ?? tracks[0] ?? null;
+  if (!target) return false;
+  return plugin.role !== "midi_effect" || target.kind === "midi";
 }
 
 export function makeReplaceEffectChainCommand(
@@ -1402,6 +1494,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
   const [pluginNames, setPluginNames] = useState<PluginCatalogEntry[]>([]);
+  const [pluginCatalogScanActive, setPluginCatalogScanActive] = useState(false);
+  const handlePluginCatalogChange = useCallback((catalog: PluginCatalogSnapshot) => {
+    setPluginNames(catalog.plugins);
+  }, []);
   const [expandedTrackIds, setExpandedTrackIds] = useState<Set<string>>(() => new Set());
   const [refineFeedback, setRefineFeedback] = useState<Record<string, string>>({});
   const [refineRouting, setRefineRouting] = useState<Record<string, "replace" | "extend" | "adjust">>({});
@@ -1632,6 +1728,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [browserQuery, setBrowserQuery] = useState("");
+  const browserSearchRef = useRef<HTMLInputElement | null>(null);
   const [importActivity, setImportActivity] = useState<null | {
     fileName: string;
     current: number;
@@ -1950,6 +2047,27 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (parameters !== null) setParameterMetadata(parameters);
     if (catalog !== null && catalog.plugins) setPluginNames(catalog.plugins);
   }, []);
+
+  useEffect(() => {
+    if (!pluginCatalogScanActive) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      const status = await invoke<PluginScanStatus>("get_plugin_scan_status").catch(() => null);
+      if (cancelled) return;
+      if (status?.phase === "scanning") {
+        timer = setTimeout(() => void poll(), 800);
+        return;
+      }
+      setPluginCatalogScanActive(false);
+      await refreshExpensiveMetadata().catch(() => {});
+    };
+    timer = setTimeout(() => void poll(), 800);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [pluginCatalogScanActive, refreshExpensiveMetadata]);
 
   const run = useCallback(
     async (operation: () => Promise<unknown>, shouldRefresh = true): Promise<boolean> => {
@@ -2353,18 +2471,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const handleInsertPluginFromCatalog = useCallback(
     (plugin: PluginCatalogEntry) => {
       const currentSelectedTrack = tracks.find((track) => track.track_id === selectedTrackId) ?? null;
+      if (!canInsertCatalogPlugin(plugin, currentSelectedTrack, tracks)) return;
       const instanceId = crypto.randomUUID();
 
       if (plugin.role === "instrument") {
         if (currentSelectedTrack && currentSelectedTrack.kind === "midi") {
-          const at = currentSelectedTrack.effects.length;
           void applyBatch(
-            makeInsertPluginCommand(
-              currentSelectedTrack.track_id,
+            makeInsertOrReplaceInstrumentCommand(
+              currentSelectedTrack,
               plugin.id,
               instanceId,
-              at,
               plugin.name,
+              pluginNames,
               t,
             ),
           );
@@ -2397,10 +2515,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           );
         }
       }
-
-      setShowSettings(false);
     },
-    [selectedTrackId, tracks, applyBatch],
+    [selectedTrackId, tracks, applyBatch, pluginNames, t],
   );
 
   useEffect(() => {
@@ -2609,6 +2725,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const editing = target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']") ?? false;
+      const isCmdOrCtrl = event.metaKey || event.ctrlKey;
+      if (!event.isComposing && isPrimaryShortcut(event, "f")) {
+        event.preventDefault();
+        setBrowserOpen(true);
+        window.requestAnimationFrame(() => browserSearchRef.current?.focus());
+        return;
+      }
       if (editing || event.isComposing) {
         if (event.key === "Escape") {
           setPaletteOpen(false);
@@ -2617,8 +2740,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         }
         return;
       }
-
-      const isCmdOrCtrl = event.metaKey || event.ctrlKey;
 
       if (event.code === "Space") {
         event.preventDefault();
@@ -3285,6 +3406,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const filteredRecentFiles = normalizedBrowserQuery
     ? recentFiles.filter((path) => path.toLocaleLowerCase().includes(normalizedBrowserQuery))
     : recentFiles;
+  const builtinEffects = builtinEffectBrowserEntries(t);
+  const builtinInstruments = builtinInstrumentBrowserEntries(t);
   const paletteCommands = [
     { label: t("cmd.importAudio"), icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
     { label: t("cmd.addAudioTrack"), icon: "audio" as const, action: () => void addAudioTrack() },
@@ -3357,8 +3480,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}><Icon name="close" /></button>
           <label className="search-field">
             <Icon name="search" />
-            <input value={browserQuery} onChange={(event) => setBrowserQuery(event.target.value)} placeholder={t("browser.searchPlaceholder")} />
-            <kbd>⌘F</kbd>
+            <input
+              ref={browserSearchRef}
+              value={browserQuery}
+              onChange={(event) => setBrowserQuery(event.target.value)}
+              placeholder={t("browser.searchPlaceholder")}
+            />
+            <kbd>{primaryShortcutLabel("F")}</kbd>
           </label>
         </div>
         <nav className="browser-tabs" aria-label={t("browser.categoriesAriaLabel")}>
@@ -3371,10 +3499,27 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
             <div className="instrument-add">
               <button onClick={() => setInstrumentBrowserOpen(open => !open)}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
-              {instrumentBrowserOpen && <div className="effect-browser instrument-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void addMidiTrack(item.id); setInstrumentBrowserOpen(false); }}><strong>{t(item.key === "synth" ? "synth.title" : "drums.title")}</strong></button>)}</div>}
+              {instrumentBrowserOpen && (
+                <PluginCatalogBrowser
+                  ariaLabel={t("device.instrumentBrowser")}
+                  builtinEntries={builtinInstruments}
+                  catalog={pluginNames}
+                  roles={["instrument"]}
+                  onInsert={(plugin) => {
+                    handleInsertPluginFromCatalog(plugin);
+                    setInstrumentBrowserOpen(false);
+                  }}
+                />
+              )}
             </div>
             <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
+          <BrowserPluginResults
+            catalog={pluginNames}
+            query={browserQuery}
+            canInsert={(plugin) => canInsertCatalogPlugin(plugin, selectedTrack, tracks)}
+            onInsert={handleInsertPluginFromCatalog}
+          />
           <p className="tree-label">{t("browser.loopLibrary")}</p>
           <LoopLibrary
             entries={loopEntries}
@@ -4033,15 +4178,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
               <div className="real-device-chain">
-                {selectedTrack.kind === "midi" && !selectedTrack.effects.some(isInstrumentEffect) && (
+                {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
                   <div className="effect-add instrument-add">
                     <button onClick={() => setInstrumentBrowserOpen(open => !open)}>{t("device.addInstrument")}</button>
-                    {instrumentBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.instrumentBrowser")}>{BUILTIN_INSTRUMENT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), 0, t)); setInstrumentBrowserOpen(false); }}><strong>{t(BUILTIN_INSTRUMENT_TITLES[item.id])}</strong><small>{t(`instrument.${item.key}.description`)}</small></button>)}</div>}
+                    {instrumentBrowserOpen && (
+                      <PluginCatalogBrowser
+                        ariaLabel={t("device.instrumentBrowser")}
+                        builtinEntries={builtinInstruments}
+                        catalog={pluginNames}
+                        roles={["instrument"]}
+                        onInsert={(plugin) => {
+                          handleInsertPluginFromCatalog(plugin);
+                          setInstrumentBrowserOpen(false);
+                        }}
+                      />
+                    )}
                   </div>
                 )}
                 <div className="effect-add">
                   <button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>
-                  {effectBrowserOpen && <div className="effect-browser" role="dialog" aria-label={t("device.effectBrowser")}>{BUILTIN_EFFECT_CATALOG.map(item => <button key={item.id} onClick={() => { void applyBatch(makeInsertBuiltinEffectCommand(selectedTrack.track_id, item.id, crypto.randomUUID(), selectedTrack.effects.length, t)); setEffectBrowserOpen(false); }}><strong>{t(`effect.${item.key}.name`)}</strong><small>{t(`effect.${item.key}.description`)}</small></button>)}</div>}
+                  {effectBrowserOpen && (
+                    <PluginCatalogBrowser
+                      ariaLabel={t("device.effectBrowser")}
+                      builtinEntries={builtinEffects}
+                      catalog={pluginNames}
+                      roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                      onInsert={(plugin) => {
+                        handleInsertPluginFromCatalog(plugin);
+                        setEffectBrowserOpen(false);
+                      }}
+                    />
+                  )}
                 </div>
                 {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
                   const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
@@ -5152,7 +5319,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             if (latest) void persistSettings({ ...latest, ai }, false);
           }}
           onClose={() => setShowSettings(false)}
-          onInsertPlugin={handleInsertPluginFromCatalog}
+          onInsertPlugin={(plugin) => {
+            handleInsertPluginFromCatalog(plugin);
+            setShowSettings(false);
+          }}
+          onPluginCatalogChange={handlePluginCatalogChange}
+          onPluginScanStarted={() => setPluginCatalogScanActive(true)}
         />
       )}
       {showSaveTemplate && (

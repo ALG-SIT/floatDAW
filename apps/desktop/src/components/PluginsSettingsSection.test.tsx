@@ -236,6 +236,8 @@ describe("PluginsSettingsSection", () => {
   it("starts background scan and polls until completion", async () => {
     let currentPhase: "idle" | "scanning" | "ready" = "idle";
     let discovered = 0;
+    const onPluginCatalogChange = vi.fn();
+    const onPluginScanStarted = vi.fn();
 
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
@@ -261,7 +263,7 @@ describe("PluginsSettingsSection", () => {
       return null;
     });
 
-    await renderSection();
+    await renderSection({ onPluginCatalogChange, onPluginScanStarted });
 
     const scanBtn = container.querySelector(".btn-scan-plugins") as HTMLButtonElement;
     expect(scanBtn).toBeTruthy();
@@ -271,6 +273,7 @@ describe("PluginsSettingsSection", () => {
     });
 
     expect(mockInvoke).toHaveBeenCalledWith("start_plugin_scan");
+    expect(onPluginScanStarted).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Scanning…");
 
     // Advance 500ms to poll get_plugin_scan_status
@@ -281,6 +284,10 @@ describe("PluginsSettingsSection", () => {
     // Scan should now be complete and catalog reloaded
     expect(container.textContent).toContain("Catalog ready (4 plugins)");
     expect(container.textContent).toContain("Pro-Q 3");
+    expect(onPluginCatalogChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      plugins: defaultCatalog.plugins,
+      status: expect.objectContaining({ phase: "ready" }),
+    }));
   });
 
   it("shows visible error on scan failure and timeout with retry option", async () => {
