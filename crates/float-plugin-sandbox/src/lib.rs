@@ -4726,6 +4726,14 @@ impl AttachedVst3View {
             self.detach();
             return Err(error);
         }
+        // Some views (iZotope Ozone 10) ignore a scale set before `attached`
+        // and keep drawing at 100% on a 150% monitor. Repeat it once the view
+        // has its parent; plug-ins that already applied it treat it as a no-op.
+        #[cfg(windows)]
+        {
+            let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
+            let _ = self.view.set_content_scale_factor(scale);
+        }
         Ok(())
     }
 
