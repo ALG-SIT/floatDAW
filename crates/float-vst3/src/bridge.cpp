@@ -1,6 +1,7 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
 #include "pluginterfaces/gui/iplugview.h"
+#include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
@@ -12,10 +13,12 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/vstspeaker.h"
 #include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "connection_proxy.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +31,14 @@
 
 #if defined(FLOAT_VST3_MACOS)
 #include <CoreFoundation/CoreFoundation.h>
+#elif defined(FLOAT_VST3_WINDOWS)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -377,6 +388,68 @@ struct LoadedModule {
         CFRelease(cf_name);
         return fn;
     }
+#elif defined(FLOAT_VST3_WINDOWS)
+    HMODULE handle {nullptr};
+    using ModuleEntry = bool(PLUGIN_API*)();
+    using ModuleExit = bool(PLUGIN_API*)();
+    ModuleExit module_exit {nullptr};
+
+    template <typename T>
+    T function(const char* name) {
+        return reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(handle, name)));
+    }
+
+    static std::wstring widen(const std::string& utf8) {
+        if (utf8.empty()) return {};
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                                               static_cast<int>(utf8.size()), nullptr, 0);
+        if (length <= 0) return {};
+        std::wstring wide(static_cast<size_t>(length), L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                            static_cast<int>(utf8.size()), wide.data(), length);
+        return wide;
+    }
+
+    // A VST3 on Windows is either a bundle directory whose binary lives at
+    // `<name>.vst3/Contents/x86_64-win/<name>.vst3`, or the pre-3.6.10 layout
+    // where the `.vst3` file itself is the DLL. The SDK's own Win32Module
+    // accepts both, and installed vendors (iZotope, Yamaha) still ship both.
+    static std::wstring module_binary_path(const std::wstring& path) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return path;
+        }
+        std::wstring trimmed = path;
+        while (!trimmed.empty() && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+            trimmed.pop_back();
+        }
+        const auto separator = trimmed.find_last_of(L"\\/");
+        const std::wstring filename =
+            separator == std::wstring::npos ? trimmed : trimmed.substr(separator + 1);
+        return trimmed + L"\\Contents\\x86_64-win\\" + filename;
+    }
+
+    static std::string last_error_message(const char* operation) {
+        const DWORD code = GetLastError();
+        char* buffer = nullptr;
+        const DWORD written = FormatMessageA(
+            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                FORMAT_MESSAGE_IGNORE_INSERTS,
+            nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+            reinterpret_cast<LPSTR>(&buffer), 0, nullptr);
+        std::string message = std::string(operation) + " failed (error " + std::to_string(code) + ")";
+        if (written > 0 && buffer) {
+            std::string detail(buffer, written);
+            while (!detail.empty() && (detail.back() == '\r' || detail.back() == '\n' ||
+                                       detail.back() == ' ' || detail.back() == '.')) {
+                detail.pop_back();
+            }
+            if (!detail.empty()) message += ": " + detail;
+        }
+        if (buffer) LocalFree(buffer);
+        return message;
+    }
 #else
     void* handle {nullptr};
     using ModuleEntry = bool(PLUGIN_API*)(void*);
@@ -418,6 +491,39 @@ struct LoadedModule {
             return false;
         }
         factory = factory_proc();
+#elif defined(FLOAT_VST3_WINDOWS)
+        const std::wstring wide_path = widen(path ? std::string(path) : std::string());
+        if (wide_path.empty()) {
+            error = "VST3 path is not valid UTF-8";
+            return false;
+        }
+        const std::wstring binary = module_binary_path(wide_path);
+        // LOAD_WITH_ALTERED_SEARCH_PATH resolves the plug-in's own dependent
+        // DLLs from its directory instead of the host's, which vendors rely on.
+        // Suppress the "missing DLL" system dialog so a broken install fails
+        // the child cleanly instead of blocking it on a modal box.
+        const UINT previous_mode =
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+        handle = LoadLibraryExW(binary.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!handle) {
+            error = last_error_message("LoadLibraryExW");
+            SetErrorMode(previous_mode);
+            return false;
+        }
+        SetErrorMode(previous_mode);
+        auto factory_proc = function<FactoryProc>("GetPluginFactory");
+        if (!factory_proc) {
+            error = "GetPluginFactory export missing";
+            return false;
+        }
+        // InitDll and ExitDll are optional on Windows (VST3 module spec).
+        auto entry = function<ModuleEntry>("InitDll");
+        module_exit = function<ModuleExit>("ExitDll");
+        if (entry && !entry()) {
+            error = "InitDll failed";
+            return false;
+        }
+        factory = factory_proc();
 #else
         handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
@@ -450,10 +556,28 @@ struct LoadedModule {
         // CFBundleUnloadExecutable or dlclose is intentionally omitted here to prevent
         // POSIX static state corruption when same plug-in is loaded/unloaded multiple times
         // within a single child process.
+#if defined(FLOAT_VST3_WINDOWS)
+        // The module stays mapped (no FreeLibrary, same reason as above), but
+        // ExitDll must still pair every successful InitDll: vendors such as
+        // Native Instruments stop their worker threads there, and skipping it
+        // crashes the process at exit with those threads still running.
+        if (handle && module_exit) module_exit();
+#endif
     }
 };
 
 using EditorEventCallback = void (*)(void*, uint32_t, uint32_t, double, uint64_t);
+
+// Only the child UI message pump enters these scopes. A preset restart marks
+// the current input as a vendor transition; callbacks from that same browser
+// click must not acquire user-gesture ownership of Animator's permanent stream.
+static std::atomic<uint64_t> editor_input_sequence {0};
+static thread_local uint32_t editor_input_depth = 0;
+extern "C" void float_vst3_editor_input_begin() {
+    editor_input_sequence.fetch_add(1, std::memory_order_relaxed);
+    ++editor_input_depth;
+}
+extern "C" void float_vst3_editor_input_end() { if (editor_input_depth) --editor_input_depth; }
 
 class FloatComponentHandler final : public IComponentHandler {
 public:
@@ -467,6 +591,40 @@ public:
     void set_editor_event_sink(void* context, EditorEventCallback callback) {
         editor_context = context;
         editor_callback = callback;
+    }
+
+    void enable_native_input_attribution() { attribute_native_input = true; }
+
+#if defined(FLOAT_VST3_WINDOWS)
+    static bool physical_input_active() {
+        DWORD foreground_process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
+        if (foreground_process != GetCurrentProcessId()) return false;
+        // Only documented keys; reserved OEM codes can have a permanent high
+        // bit. A held drag remains user input if Qt defers its Begin callback
+        // until after DispatchMessage has returned.
+        constexpr int keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1,
+            VK_XBUTTON2, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_SPACE,
+            VK_TAB, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_HOME, VK_END,
+            VK_PRIOR, VK_NEXT, VK_DELETE, VK_BACK, VK_ESCAPE};
+        for (int key : keys) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        for (int key = '0'; key <= '9'; ++key) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        for (int key = 'A'; key <= 'Z'; ++key) if ((GetAsyncKeyState(key) & 0x8000) != 0) return true;
+        return false;
+    }
+#endif
+
+    bool user_input_active() const {
+#if defined(FLOAT_VST3_WINDOWS)
+        if (attribute_native_input) {
+            return std::this_thread::get_id() == ui_thread &&
+                (editor_input_depth != 0 || physical_input_active()) &&
+                (!vendor_transition.load(std::memory_order_acquire) ||
+                 editor_input_sequence.load(std::memory_order_relaxed) >
+                    vendor_transition_input.load(std::memory_order_acquire));
+        }
+#endif
+        return true;
     }
 
     void suppress_parameter_echo(ParamID parameter, ParamValue value) {
@@ -536,14 +694,22 @@ public:
     uint32 PLUGIN_API release() override { return 1000; }
 
     tresult PLUGIN_API beginEdit(ParamID parameter) override {
+        return begin_edit(parameter, user_input_active());
+    }
+
+    tresult begin_edit(ParamID parameter, bool user_input) {
         if (editor_callback) {
             // Repeated BeginEdit for an already-open parameter is a duplicate
             // notification, not a replacement gesture. Keep the original ID so
             // the eventual PerformEdit/EndEdit still closes the decoder's slot.
-            if (gesture_slot(parameter, false)) return kResultOk;
+            if (auto* old = gesture_slot(parameter, false)) {
+                if (!old->external || !user_input) return kResultOk;
+                old->active = false;
+            }
             auto *slot = gesture_slot(parameter, true);
             const uint64_t gesture = slot ? (slot->gesture = allocate_gesture()) : 0;
-            editor_callback(editor_context, 1, static_cast<uint32_t>(parameter), 0.0,
+            if (slot) slot->external = !user_input;
+            editor_callback(editor_context, user_input ? 1 : 8, static_cast<uint32_t>(parameter), 0.0,
                             gesture);
         }
         return kResultOk;
@@ -553,9 +719,15 @@ public:
             if (consume_parameter_echo(parameter, value)) return kResultOk;
             const auto *slot = gesture_slot(parameter, false);
             if (slot) {
-                editor_callback(editor_context, 2, static_cast<uint32_t>(parameter), value,
+                editor_callback(editor_context, slot->external ? 8 : 2, static_cast<uint32_t>(parameter), value,
                                 slot->gesture);
             } else {
+#if defined(FLOAT_VST3_WINDOWS)
+                if (attribute_native_input && !user_input_active()) {
+                    editor_callback(editor_context, 8, static_cast<uint32_t>(parameter), value, 0);
+                    return kResultOk;
+                }
+#endif
                 // Some controllers report a value without beginEdit/endEdit.
                 // Give each such edit a complete, nonzero gesture so the host can
                 // commit it without leaving a gesture slot active.
@@ -573,7 +745,8 @@ public:
     tresult PLUGIN_API endEdit(ParamID parameter) override {
         if (editor_callback) {
             const auto *slot = gesture_slot(parameter, false);
-            editor_callback(editor_context, 3, static_cast<uint32_t>(parameter), 0.0,
+            const bool external = slot ? slot->external : attribute_native_input && !user_input_active();
+            editor_callback(editor_context, external ? 8 : 3, static_cast<uint32_t>(parameter), 0.0,
                             slot ? slot->gesture : 0);
         }
         if (auto *slot = gesture_slot(parameter, false)) {
@@ -583,6 +756,16 @@ public:
         return kResultOk;
     }
     tresult PLUGIN_API restartComponent(int32 flags) override {
+        if (flags & (kParamValuesChanged | kReloadComponent)) {
+            // restartComponent may originate on a vendor worker. Publish a
+            // fence without racing the controller's UI input classification.
+            vendor_transition_input.store(editor_input_sequence.load(std::memory_order_relaxed),
+                                          std::memory_order_release);
+            vendor_transition.store(true, std::memory_order_release);
+        }
+        if (editor_callback && (flags & (kParamValuesChanged | kReloadComponent))) {
+            editor_callback(editor_context, 8, 0, 0.0, 0);
+        }
         if (restart_flags) {
             // Only the SDK-defined restart bits; the host keeps its own
             // control bits (worker pause handshake) in the upper half.
@@ -602,6 +785,7 @@ private:
         ParamID parameter {kNoParamId};
         uint64_t gesture {0};
         bool active {false};
+        bool external {false};
     };
 
     struct EchoSlot {
@@ -648,6 +832,10 @@ private:
     EditorEventCallback editor_callback {nullptr};
     uint64_t next_gesture {1};
     std::array<GestureSlot, 32> gestures {};
+    bool attribute_native_input {false};
+    std::atomic<bool> vendor_transition {false};
+    std::atomic<uint64_t> vendor_transition_input {0};
+    const std::thread::id ui_thread {std::this_thread::get_id()};
     std::mutex echo_mutex;
     std::array<EchoSlot, kSuppressedEchoCapacity> echoes {};
 };
@@ -665,6 +853,8 @@ struct FloatVst3Handle {
     bool processor_processing {false};
     IConnectionPoint* component_connection {nullptr};
     IConnectionPoint* controller_connection {nullptr};
+    FloatVst3ConnectionProxy* component_proxy {nullptr};
+    FloatVst3ConnectionProxy* controller_proxy {nullptr};
     ParameterChanges input_params;
     ParameterChanges output_params;
     std::array<OutputParameterSlot, kOutputParameterQueueCapacity> output_parameter_queue {};
@@ -729,10 +919,12 @@ struct FloatVst3Handle {
         if (component && component_active) {
             component->setActive(false);
         }
-        if (component_connection && controller_connection) {
-            component_connection->disconnect(controller_connection);
-            controller_connection->disconnect(component_connection);
-        }
+        if (component_proxy) component_proxy->deactivate();
+        if (controller_proxy) controller_proxy->deactivate();
+        if (component_proxy) component_proxy->disconnect();
+        if (controller_proxy) controller_proxy->disconnect();
+        release_if(controller_proxy);
+        release_if(component_proxy);
         release_if(controller_connection);
         release_if(component_connection);
         if (controller && !single_component_controller && controller_initialized) {
@@ -968,8 +1160,13 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
             handle.controller->queryInterface(
                 IConnectionPoint::iid,
                 reinterpret_cast<void**>(&handle.controller_connection)) == kResultOk) {
-            handle.component_connection->connect(handle.controller_connection);
-            handle.controller_connection->connect(handle.component_connection);
+            handle.component_proxy = new FloatVst3ConnectionProxy(handle.component_connection);
+            handle.controller_proxy = new FloatVst3ConnectionProxy(handle.controller_connection);
+            if (handle.component_proxy->connect(handle.controller_connection) != kResultTrue ||
+                handle.controller_proxy->connect(handle.component_connection) != kResultTrue) {
+                error = "VST3 component/controller proxy connection failed";
+                return false;
+            }
         }
     }
 
@@ -1260,6 +1457,7 @@ void float_vst3_set_editor_event_sink(FloatVst3Handle* handle, void* context,
                                       EditorEventCallback callback) {
     if (handle) {
         handle->handler.set_editor_event_sink(context, callback);
+        handle->handler.enable_native_input_attribution();
     }
 }
 
@@ -1490,6 +1688,75 @@ int32_t float_vst3_test_editor_gesture_sequence() {
     for (size_t index = 0; index < 32; ++index) {
         if (full_probe.events[index].gesture == bare_begin.gesture) return 0;
     }
+    FloatComponentHandler attributed_handler;
+    FloatVst3GestureProbe attributed_probe {};
+    attributed_handler.set_editor_event_sink(&attributed_probe, float_vst3_gesture_probe_callback);
+    attributed_handler.begin_edit(20, false); // Animator, without a user input.
+    attributed_handler.performEdit(20, 0.6);
+    attributed_handler.begin_edit(21, true); // Genuine drag during animation.
+    attributed_handler.performEdit(21, 0.7);
+    attributed_handler.performEdit(20, 0.5);
+    attributed_handler.endEdit(21);
+    attributed_handler.restartComponent(kParamValuesChanged);
+    if (attributed_probe.count != 7) return 0;
+    const uint32_t expected_kinds[] = {8, 8, 1, 2, 8, 3, 8};
+    for (size_t index = 0; index < 7; ++index) {
+        if (attributed_probe.events[index].kind != expected_kinds[index]) return 0;
+    }
+    // A later real drag can take over the same animated parameter; it keeps
+    // a new protected Begin/Perform/End instead of inheriting Animator's ID.
+    attributed_handler.begin_edit(20, true);
+    attributed_handler.performEdit(20, 0.9);
+    attributed_handler.endEdit(20);
+    if (attributed_probe.count != 10 || attributed_probe.events[7].kind != 1 ||
+        attributed_probe.events[8].kind != 2 || attributed_probe.events[9].kind != 3 ||
+        attributed_probe.events[7].gesture == attributed_probe.events[0].gesture) return 0;
+    // Preset-sized bursts use real handler Begin/Perform/End decoding, not
+    // preclassified fake transport events. Every slot must become reusable.
+    for (ParamID parameter = 1000; parameter < 6000; ++parameter) {
+        attributed_probe.count = 0;
+        attributed_handler.begin_edit(parameter, false);
+        attributed_handler.performEdit(parameter, 0.5);
+        attributed_handler.endEdit(parameter);
+        if (attributed_probe.count != 3) return 0;
+        for (size_t index = 0; index < 3; ++index) {
+            if (attributed_probe.events[index].kind != 8) return 0;
+        }
+    }
+#if defined(FLOAT_VST3_WINDOWS)
+    FloatComponentHandler input_handler;
+    FloatVst3GestureProbe input_probe {};
+    input_handler.set_editor_event_sink(&input_probe, float_vst3_gesture_probe_callback);
+    input_handler.enable_native_input_attribution();
+    float_vst3_editor_input_begin();
+    input_handler.beginEdit(30); // User already dragging when vendor restarts.
+    input_handler.restartComponent(kParamValuesChanged);
+    input_handler.beginEdit(20); // Animator starts during this browser input.
+    input_handler.performEdit(20, 0.5);
+    input_handler.performEdit(30, 0.8);
+    input_handler.endEdit(30);
+    float_vst3_editor_input_end();
+    const uint32_t input_kinds[] = {1, 8, 8, 8, 2, 3};
+    if (input_probe.count != 6) return 0;
+    for (size_t index = 0; index < 6; ++index) {
+        if (input_probe.events[index].kind != input_kinds[index]) return 0;
+    }
+    float_vst3_editor_input_begin();
+    input_handler.beginEdit(20); // A later user input can drag the same macro.
+    input_handler.performEdit(20, 0.7);
+    input_handler.endEdit(20);
+    float_vst3_editor_input_end();
+    if (input_probe.count != 9 || input_probe.events[6].kind != 1 ||
+        input_probe.events[7].kind != 2 || input_probe.events[8].kind != 3) return 0;
+    input_handler.restartComponent(kParamValuesChanged);
+    // Simulate 30 Hz vendor-only frames indefinitely without waiting in tests.
+    // No quiet frame or synthetic user End is needed to keep this classified.
+    for (size_t frame = 0; frame < 3000; ++frame) {
+        input_probe.count = 0;
+        input_handler.performEdit(40, static_cast<double>(frame % 30) / 30.0);
+        if (input_probe.count != 1 || input_probe.events[0].kind != 8) return 0;
+    }
+#endif
     return 1;
 }
 
@@ -1569,6 +1836,20 @@ int32_t float_vst3_test_duplicate_begin_converges() {
                    first.gesture == perform.gesture && first.gesture == end.gesture
                ? 1
                : 0;
+}
+
+// Offline pass reset deliberately keeps the component active: deactivation can
+// discard vendor sample/program resources and start another asynchronous load.
+int32_t float_vst3_reset_processing(FloatVst3Handle* handle) {
+    if (!handle || !handle->processor) return 0;
+    if (handle->processor_processing) {
+        if (handle->processor->setProcessing(false) != kResultOk) return 0;
+        handle->processor_processing = false;
+    }
+    auto result = handle->processor->setProcessing(true);
+    if (result != kResultOk && result != kNotImplemented) return 0;
+    handle->processor_processing = result == kResultOk;
+    return 1;
 }
 
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
@@ -1982,6 +2263,94 @@ int32_t float_vst3_view_on_size(IPlugView* view, int32_t width, int32_t height) 
     return view->onSize(&rect) == kResultOk ? 1 : 0;
 }
 
+int32_t float_vst3_view_can_resize(IPlugView* view) {
+    return view && view->canResize() == kResultTrue ? 1 : 0;
+}
+
+int32_t float_vst3_view_check_size_constraint(IPlugView* view, int32_t* width,
+                                              int32_t* height) {
+    if (!view || !width || !height || *width <= 0 || *height <= 0) return 0;
+    ViewRect rect {0, 0, *width, *height};
+    if (view->checkSizeConstraint(&rect) != kResultTrue) return 0;
+    const auto constrained_width = static_cast<int64_t>(rect.right) - rect.left;
+    const auto constrained_height = static_cast<int64_t>(rect.bottom) - rect.top;
+    if (constrained_width <= 0 || constrained_height <= 0 ||
+        constrained_width > kMaxNativeEditorDimension ||
+        constrained_height > kMaxNativeEditorDimension) {
+        return 0;
+    }
+    *width = static_cast<int32_t>(constrained_width);
+    *height = static_cast<int32_t>(constrained_height);
+    return 1;
+}
+
+int32_t float_vst3_view_set_content_scale_factor(IPlugView* view, float factor) {
+    if (!view || !std::isfinite(factor) || factor <= 0.f) return 0;
+    IPlugViewContentScaleSupport* scale_support = nullptr;
+    if (view->queryInterface(IPlugViewContentScaleSupport::iid,
+                             reinterpret_cast<void**>(&scale_support)) != kResultOk ||
+        !scale_support) {
+        // Distinguish optional-interface absence from an explicit acknowledgement.
+        return 2;
+    }
+    const auto result = scale_support->setContentScaleFactor(factor);
+    scale_support->release();
+    return result == kResultTrue ? 1 : 0;
+}
+
+// Exercise the optional-interface ABI without loading a vendor or creating a GUI.
+int32_t float_vst3_test_content_scale_negotiation() {
+    class View final : public IPlugView, public IPlugViewContentScaleSupport {
+    public:
+        bool expose = false;
+        tresult answer = kResultTrue;
+        uint32 refs = 1;
+        int calls = 0;
+        tresult PLUGIN_API queryInterface(const TUID iid, void** obj) override {
+            if (!obj) return kInvalidArgument;
+            *obj = nullptr;
+            if (expose && FUnknownPrivate::iidEqual(iid, IPlugViewContentScaleSupport::iid)) {
+                *obj = static_cast<IPlugViewContentScaleSupport*>(this);
+                addRef();
+                return kResultOk;
+            }
+            return kNoInterface;
+        }
+        uint32 PLUGIN_API addRef() override { return ++refs; }
+        uint32 PLUGIN_API release() override { return --refs; }
+        tresult PLUGIN_API setContentScaleFactor(float) override { ++calls; return answer; }
+        tresult PLUGIN_API isPlatformTypeSupported(FIDString) override { return kResultTrue; }
+        tresult PLUGIN_API attached(void*, FIDString) override { return kResultTrue; }
+        tresult PLUGIN_API removed() override { return kResultTrue; }
+        tresult PLUGIN_API onWheel(float) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyDown(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API onKeyUp(char16, int16, int16) override { return kResultFalse; }
+        tresult PLUGIN_API getSize(ViewRect*) override { return kNotImplemented; }
+        tresult PLUGIN_API onSize(ViewRect*) override { return kResultTrue; }
+        tresult PLUGIN_API onFocus(TBool) override { return kResultTrue; }
+        tresult PLUGIN_API setFrame(IPlugFrame*) override { return kResultTrue; }
+        tresult PLUGIN_API canResize() override { return kResultFalse; }
+        tresult PLUGIN_API checkSizeConstraint(ViewRect*) override { return kResultFalse; }
+    } view;
+    if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 2 || view.calls != 0)
+        return 0;
+    view.expose = true;
+    if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 1 || view.refs != 1)
+        return 0;
+    for (const auto result : {kResultFalse, kNotImplemented, kInternalError}) {
+        view.answer = result;
+        if (float_vst3_view_set_content_scale_factor(&view, 1.5f) != 0 || view.refs != 1)
+            return 0;
+    }
+    const auto calls = view.calls;
+    for (const auto factor : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                             std::numeric_limits<float>::quiet_NaN()}) {
+        if (float_vst3_view_set_content_scale_factor(&view, factor) != 0 || view.calls != calls)
+            return 0;
+    }
+    return float_vst3_view_set_content_scale_factor(nullptr, 1.5f) == 0 ? 1 : 0;
+}
+
 int32_t float_vst3_view_attached_native(IPlugView* view, void* parent, const char* platform_type) {
     if (!view) return 0;
     FIDString type = kPlatformTypeHWND;
@@ -2018,5 +2387,13 @@ int32_t float_vst3_view_set_frame(IPlugView* view, void* frame) {
     if (!view) return 0;
     return view->setFrame(static_cast<FloatVst3EditorFrame*>(frame)) == kResultOk ? 1 : 0;
 }
+
+#if defined(FLOAT_VST3_WINDOWS)
+// Ends the process without DLL_PROCESS_DETACH or CRT teardown; see
+// `float_vst3::terminate_without_teardown`.
+void float_vst3_terminate_process(int32_t code) {
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+}
+#endif
 
 } // extern "C"

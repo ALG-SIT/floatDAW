@@ -46,6 +46,13 @@ const MULTIBUS_TEST_PLUGIN_ID: &str = "dev.floatdaw.sandbox-multibus-test";
 pub(crate) struct ExternalPluginStateCapture {
     pub(crate) states: Vec<(InstanceId, Vec<u8>)>,
     pub(crate) failed_instances: Vec<InstanceId>,
+    pub(crate) sandbox_boundaries: Vec<CapturedSandboxBoundary>,
+}
+
+pub(crate) struct CapturedSandboxBoundary {
+    pub(crate) instance: InstanceId,
+    pub(crate) chain: Arc<SandboxGainChain>,
+    pub(crate) token: float_plugin_sandbox::SandboxEditorCaptureToken,
 }
 
 enum PluginPreloadKind {
@@ -741,7 +748,7 @@ pub enum GraphCompileError {
     InvalidPluginBusRoute(&'static str),
 }
 
-/// One effect that was bypassed while compiling a playable degraded graph.
+/// One graph fidelity warning associated with an effect instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphCompileWarning {
     /// Stable machine-readable warning code.
@@ -1928,6 +1935,23 @@ pub(crate) struct TransportRenderContext {
 }
 
 impl CompiledGraph {
+    /// Plug-in roles resolved by built-ins or the sandbox READY handshake.
+    /// This control-side query never runs on the audio callback.
+    pub(crate) fn resolved_plugin_roles(&self) -> Vec<(InstanceId, bool)> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .filter_map(|processor| {
+                let instrument = match &processor.processor {
+                    CompiledProcessorKind::BuiltIn(plugin) => plugin.is_instrument(),
+                    CompiledProcessorKind::SandboxGain(chain) => chain.is_instrument(),
+                    _ => return None,
+                };
+                Some((processor.instance_id, instrument))
+            })
+            .collect()
+    }
+
     /// Returns the negotiated bus layouts for every hosted sandbox instance.
     ///
     /// The descriptors are cloned on the control side; the audio callback never
@@ -2108,9 +2132,31 @@ impl CompiledGraph {
         }
     }
 
-    /// Returns effects bypassed during degraded compilation.
+    /// Returns bypass and offline loading warnings for this graph.
     pub fn warnings(&self) -> &[GraphCompileWarning] {
         &self.warnings
+    }
+
+    /// Isolated foreign processors for control-side offline preparation.
+    pub(crate) fn offline_processors(&self) -> Vec<(InstanceId, Arc<SandboxGainChain>)> {
+        self.tracks
+            .iter()
+            .flat_map(|track| &track.processors)
+            .filter_map(|processor| match &processor.processor {
+                CompiledProcessorKind::SandboxGain(chain) if !processor.is_bypassed() => {
+                    Some((processor.instance_id, Arc::clone(chain)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn add_offline_loading_warnings(&mut self, instances: &[InstanceId]) {
+        self.warnings
+            .extend(instances.iter().map(|instance_id| GraphCompileWarning {
+                code: "plugin_load_readiness_unverified",
+                instance_id: *instance_id,
+            }));
     }
 
     /// Applies graph-shape-invariant project parameters through RT-safe atomics.
@@ -2606,6 +2652,7 @@ impl CompiledGraph {
     pub(crate) fn capture_external_plugin_states(&self) -> ExternalPluginStateCapture {
         let mut states = Vec::new();
         let mut failed_instances = Vec::new();
+        let mut sandbox_boundaries = Vec::new();
         for track in &self.tracks {
             for processor in &track.processors {
                 let state = match &processor.processor {
@@ -2624,7 +2671,14 @@ impl CompiledGraph {
                             continue;
                         };
                         match chain.save_state() {
-                            Ok(state) if chain.editor_capture_token_is_current(token) => state,
+                            Ok(state) if chain.editor_capture_token_is_current(token) => {
+                                sandbox_boundaries.push(CapturedSandboxBoundary {
+                                    instance: processor.instance_id,
+                                    chain: Arc::clone(chain),
+                                    token,
+                                });
+                                state
+                            }
                             Ok(_) | Err(_) => {
                                 failed_instances.push(processor.instance_id);
                                 continue;
@@ -2651,6 +2705,7 @@ impl CompiledGraph {
         ExternalPluginStateCapture {
             states,
             failed_instances,
+            sandbox_boundaries,
         }
     }
 
@@ -2699,6 +2754,7 @@ impl CompiledGraph {
         let mut captured = ExternalPluginStateCapture {
             states: Vec::new(),
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         };
         for track in &self.tracks {
             for processor in &track.processors {

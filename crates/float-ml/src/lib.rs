@@ -957,6 +957,12 @@ impl ChildSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW: the GUI host has no console, so do not let the worker open one.
+            command.creation_flags(0x0800_0000);
+        }
         for (key, value) in environment {
             command.env(key, value);
         }

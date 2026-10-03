@@ -188,3 +188,87 @@ These are non-RT admission boundaries. They do not bypass CommandBus, change the
 project schema or add a mutex/wait to the audio callback. Unit coverage includes
 late edit rejection, final-save/seal ordering, pending-capture refusal, thaw after
 cancel/failure, native in-flight open ordering and atomic transport admission.
+
+## Recoverable vendor-state callback bursts (amendment, 2026-10-02)
+
+Callbacks published while no native-editor consumer is attached are not user
+gestures. The sandbox parent advances their bounded event stream without creating
+parameter Commands and records that an authoritative opaque-state capture is
+required. Attaching a consumer first absorbs this pre-session boundary; a cleanly
+acknowledged `WindowClosed` boundary detaches it again. Explicit Begin/Perform/End
+gestures observed while attached keep the commit, rollback, revision-fence, and
+single-Undo guarantees above.
+
+An event-ring overflow or a PerformEdit without a matching BeginEdit is treated as
+an opaque vendor state transition, as produced by vendor preset loading. The
+supervisor discards its incomplete parameter interpretation, does not restore
+project overrides over the processor, and does not force-close the editor. It
+acknowledges the drained stream as requiring authoritative capture. Other malformed
+explicit gesture boundaries and failed restores retain their protected rollback and
+close behavior.
+
+Uncertainty from an acknowledged opaque transition is recoverable. At a drained,
+gesture-free, restore-free boundary the parent may obtain a generation-fenced token,
+read the complete vendor blob, revalidate the token, store the blob, and commit its
+reference through the existing CommandBus maintenance transaction. That maintenance
+`LoadPluginPreset` command explicitly clears the instance's persisted parameter
+overrides in the same atomic draft and rebases the current Undo/Redo segment the
+same way as the state reference. Only after that commit may the matching sandbox
+token clear the recovery requirement; a later callback or restore keeps the save
+incomplete.
+
+This override removal is required by the verified load order: foreign processors
+restore the opaque blob and then apply `EffectInstance.params`. Keeping a partial
+callback-derived override would therefore overwrite the newly restored vendor
+state. Ordinary explicit preset loads do not set the maintenance-only clear flag
+and retain their previous behavior. The project schema is unchanged; older
+serialized Commands deserialize the additive flag as false.
+
+## Live VST3 preset and animated callback capture (amendment, 2026-10-03)
+
+Massive X Bassy Circuit demonstrated that an explicit SDK Begin is not sufficient
+evidence of a user gesture: its Animator opens Morpher X/Y gestures and sends
+continuous Perform notifications without End. The old supervisor retained two
+active gestures forever, made every Save incomplete, and could fail Close while
+trying to roll back values with no committed override. A bare-value-only recovery
+rule cannot handle this stream.
+
+On Windows, the child message pump gives the VST3 adapter a thread-bound input
+dispatch scope for real keyboard/pointer messages. Held physical input on the
+foreground child UI thread also covers deferred vendor UI callbacks after
+DispatchMessage returns; processing threads never call the Windows input APIs.
+Begin without either input signal is an opaque vendor notification.
+`restartComponent(kParamValuesChanged)` and
+`kReloadComponent` mark the current input generation as a vendor transition:
+Animator gestures started by that same preset-browser input are external too.
+A subsequent input can start a user gesture, including on the animated parameter.
+An already active user gesture stays protected across vendor restart/streaming
+and must receive its own End and CommandBus acknowledgement. Bare values during
+user input retain the existing synthetic coalescing/Undo path; bare vendor values
+are opaque. Other platforms retain their existing input attribution.
+
+The fixed sandbox mapping publishes separate protected and vendor sequences and
+a bounded producer-side active-user count. Capture fences the protected sequence,
+processor/descriptor identity, committed parameter/preset epochs and restore
+revision. Vendor-only notifications can continue during `getState` and between
+acquisition and maintenance commit without discarding the blob. This saves one
+authoritative vendor snapshot, rather than requiring Animator to stop. The usual
+stopped transport reservation and bounded vendor-state deadline still apply.
+Later vendor changes remain eligible for the next capture. Protected event loss,
+an active user gesture, unacknowledged user values, restore failure and malformed
+user boundaries still block capture. Vendor-only ring loss is recoverable and does
+not erase an active user Begin. Vendor notifications following WindowClosed do
+not make Close fail; protected notifications still invalidate that boundary.
+
+The existing CommandBus maintenance path commits the captured blob and clears
+superseded parameter overrides atomically. No project schema or automation RPC
+changes, direct state edits, audio-thread allocations/locks or new dependency are
+introduced. Parent and sidecar must use the same extended mapping layout.
+
+Input attribution is intentionally limited to host-observed native messages. An
+accessibility or vendor-asynchronous change without such a message is persisted
+as opaque state and is not promised a parameter Undo entry. The vendor's blob is
+a sampled snapshot; it does not promise that an animation will stop changing
+after Save. A vendor call can still use its existing 90-second deadline. Actual
+sample loading remains separate from blob restoration: the first Massive X
+offline pass was silent, while a later pass on the retained instance sounded.

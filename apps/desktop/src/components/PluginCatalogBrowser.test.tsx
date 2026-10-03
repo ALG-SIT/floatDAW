@@ -1,0 +1,174 @@
+// @vitest-environment jsdom
+
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  BrowserPluginResults,
+  PluginCatalogBrowser,
+  type BuiltinPluginBrowserEntry,
+} from "./PluginCatalogBrowser";
+import type { PluginCatalogEntry } from "../types";
+
+// @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+const vst3Catalog: PluginCatalogEntry[] = [
+  {
+    id: "vst3:5653544F7A6F6E65657175616C697A",
+    backend: "vst3",
+    name: "iZotope Ozone 11 Equalizer",
+    role: "effect",
+    available: true,
+    enabled: true,
+    bundle_path: "C:\\Program Files\\Common Files\\VST3\\iZotope\\Ozone 11 Equalizer.vst3",
+  },
+  {
+    id: "vst3:5653544D617373697665582D4E4921",
+    backend: "vst3",
+    name: "Massive X",
+    role: "instrument",
+    available: true,
+    enabled: true,
+    bundle_path: "C:\\Program Files\\Common Files\\VST3\\Massive X.vst3",
+  },
+  {
+    id: "vst3:554E415641494C41424C4521000000",
+    backend: "vst3",
+    name: "Unavailable Yamaha Effect",
+    role: "effect",
+    available: false,
+    enabled: true,
+    availability_reason: "scanner could not load the bundle",
+    bundle_path: "C:\\Program Files\\Common Files\\VST3\\Yamaha\\Unavailable.vst3",
+  },
+  {
+    id: "vst3:44495341424C454400000000000000",
+    backend: "vst3",
+    name: "Disabled Effect",
+    role: "effect",
+    available: true,
+    enabled: false,
+    bundle_path: "C:\\Program Files\\Common Files\\VST3\\Disabled.vst3",
+  },
+];
+
+const builtins: BuiltinPluginBrowserEntry[] = [{
+  plugin: {
+    id: "builtin:float.eq",
+    backend: "builtin",
+    name: "EQ",
+    role: "effect",
+    available: true,
+    enabled: true,
+    bundle_path: null,
+  },
+  description: "Shape tone",
+}];
+
+function buttonNamed(container: HTMLElement, name: string): HTMLButtonElement {
+  const button = [...container.querySelectorAll("button")]
+    .find((candidate) => candidate.textContent?.includes(name));
+  if (!(button instanceof HTMLButtonElement)) throw new Error(`button not found: ${name}`);
+  return button;
+}
+
+describe("PluginCatalogBrowser", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("lists real-shaped VST3 effects after built-ins and inserts the catalog id", async () => {
+    const onInsert = vi.fn();
+    await act(async () => {
+      root.render(
+        <PluginCatalogBrowser
+          ariaLabel="Effect browser"
+          builtinEntries={builtins}
+          catalog={vst3Catalog}
+          roles={["effect", "midi_effect"]}
+          onInsert={onInsert}
+        />,
+      );
+    });
+
+    expect(container.textContent?.indexOf("EQ")).toBeLessThan(container.textContent?.indexOf("iZotope Ozone") ?? -1);
+    expect(container.textContent).toContain("iZotope · VST3");
+    await act(async () => buttonNamed(container, "iZotope Ozone 11 Equalizer").click());
+    expect(onInsert).toHaveBeenCalledWith(expect.objectContaining({
+      id: "vst3:5653544F7A6F6E65657175616C697A",
+      role: "effect",
+    }));
+  });
+
+  it("shows unavailable and disabled entries but prevents insertion", async () => {
+    const onInsert = vi.fn();
+    await act(async () => {
+      root.render(
+        <PluginCatalogBrowser
+          ariaLabel="Effect browser"
+          builtinEntries={builtins}
+          catalog={vst3Catalog}
+          roles={["effect"]}
+          onInsert={onInsert}
+        />,
+      );
+    });
+
+    const unavailable = buttonNamed(container, "Unavailable Yamaha Effect");
+    const disabled = buttonNamed(container, "Disabled Effect");
+    expect(unavailable.disabled).toBe(true);
+    expect(unavailable.textContent).toContain("scanner could not load the bundle");
+    expect(disabled.disabled).toBe(true);
+    expect(disabled.textContent).toContain("Disabled");
+    unavailable.click();
+    disabled.click();
+    expect(onInsert).not.toHaveBeenCalled();
+  });
+
+  it("lists external instruments in the Instrument picker", async () => {
+    await act(async () => {
+      root.render(
+        <PluginCatalogBrowser
+          ariaLabel="Instrument browser"
+          builtinEntries={[]}
+          catalog={vst3Catalog}
+          roles={["instrument"]}
+          onInsert={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("Massive X");
+    expect(container.textContent).not.toContain("Ozone 11 Equalizer");
+  });
+
+  it("makes a catalog instrument discoverable from the main Browser query", async () => {
+    const onInsert = vi.fn();
+    await act(async () => {
+      root.render(
+        <BrowserPluginResults
+          catalog={vst3Catalog}
+          query="massive"
+          canInsert={() => true}
+          onInsert={onInsert}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("Massive X");
+    expect(container.textContent).not.toContain("Ozone");
+    await act(async () => buttonNamed(container, "Massive X").click());
+    expect(onInsert).toHaveBeenCalledWith(expect.objectContaining({ role: "instrument" }));
+  });
+});

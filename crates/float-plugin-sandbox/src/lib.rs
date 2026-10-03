@@ -18,6 +18,65 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod native_editor;
 
+#[cfg(windows)]
+struct AudioWorkerScheduling {
+    mmcss_handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+            AvSetMmThreadPriority,
+        };
+
+        const PRO_AUDIO: [u16; 10] = [80, 114, 111, 32, 65, 117, 100, 105, 111, 0];
+        let mut task_index = 0_u32;
+        // SAFETY: `PRO_AUDIO` is a static NUL-terminated UTF-16 string and
+        // `task_index` is a valid out pointer. The returned handle belongs to
+        // this worker thread and is released by `Drop` on the same thread.
+        let handle = unsafe {
+            AvSetMmThreadCharacteristicsW(PRO_AUDIO.as_ptr(), std::ptr::addr_of_mut!(task_index))
+        };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` was returned for the current thread immediately
+        // above and remains valid until it is reverted.
+        if unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) } == 0 {
+            // SAFETY: the unsuccessful priority request does not consume the
+            // characteristics handle, so this balances the successful opt-in.
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+            return None;
+        }
+        Some(Self {
+            mmcss_handle: handle,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AudioWorkerScheduling {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+
+        // SAFETY: this guard is created, held, and dropped by one processing
+        // worker; the handle is non-null and has not previously been reverted.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.mmcss_handle) };
+    }
+}
+
+#[cfg(not(windows))]
+struct AudioWorkerScheduling;
+
+#[cfg(not(windows))]
+impl AudioWorkerScheduling {
+    fn enter_pro_audio() -> Option<Self> {
+        None
+    }
+}
+
 /// Initializes the helper's AppKit policy before a vendor plug-in is loaded.
 ///
 /// The child binary calls this at process entry so plug-in code never makes the
@@ -112,8 +171,11 @@ const INPUT_STAT_RECOVERED_BLOCKS: usize = 0;
 const INPUT_STAT_LOST_BLOCKS: usize = 1;
 const INPUT_STAT_DROPPED_EVENTS: usize = 2;
 const INPUT_EVENT_STAT_COUNT: usize = 3;
-const MAP_LEN: usize =
+const EDITOR_PROTECTED_SEQUENCE: usize =
     INPUT_EVENT_STATS_BASE + INPUT_EVENT_STAT_COUNT * std::mem::size_of::<AtomicU64>();
+const EDITOR_VENDOR_SEQUENCE: usize = EDITOR_PROTECTED_SEQUENCE + 8;
+const EDITOR_ACTIVE_GESTURES: usize = EDITOR_VENDOR_SEQUENCE + 8;
+const MAP_LEN: usize = EDITOR_ACTIVE_GESTURES + 8;
 const _: () = assert!(INPUT_GENERATION_BASE.is_multiple_of(std::mem::align_of::<AtomicU64>()));
 /// Oldest skipped input generation a child can still recover, relative to the
 /// latest one. Publishing sequence `s` invalidates the slot of `s - 7` (the
@@ -332,6 +394,106 @@ pub struct SandboxSupervisor {
     intentional_shutdown: bool,
 }
 
+/// Waits for the next control line while keeping the child's main thread responsive.
+///
+/// On Windows the wait wakes for Win32 messages too, in 1 ms slices, so plug-in
+/// threads that `SendMessage` to main-thread windows are serviced immediately
+/// instead of once per command-poll period.
+fn recv_vst3_command(
+    commands: &std::sync::mpsc::Receiver<String>,
+    timeout: Duration,
+) -> Result<String, std::sync::mpsc::RecvTimeoutError> {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match commands.try_recv() {
+                Ok(command) => return Ok(command),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            native_editor::NativeEditor::wait_for_main_thread_messages(
+                (deadline - now).min(Duration::from_millis(1)),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    commands.recv_timeout(timeout)
+}
+
+/// Ties a sandbox child's lifetime to this process on Windows.
+///
+/// Unix children notice reparenting (`ParentWatch`), but a Windows process
+/// keeps running when its parent dies. Every child is placed in one
+/// process-wide Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; the job
+/// handle is intentionally never closed, so the OS kills the remaining plug-in
+/// hosts exactly when the DAW process ends, including on a crash or kill.
+#[cfg(windows)]
+fn contain_child(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    // The raw job handle is stored as an integer so the static is Send + Sync.
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    let job = JOB.get_or_init(|| {
+        // SAFETY: CreateJobObjectW accepts null security attributes and name.
+        // The limit struct is plain data, zero-initialised before use, and is
+        // passed with its exact size. The handle is owned by this static.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            (configured != 0).then_some(job as isize)
+        }
+    });
+    if let Some(job) = *job {
+        // SAFETY: `job` is the live job handle above and the child handle is
+        // valid for the lifetime of `child`. Failure (e.g. the child already
+        // exited) leaves the child uncontained, which is the previous behaviour.
+        unsafe {
+            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
+/// Unix children watch their parent themselves; see `ParentWatch`.
+#[cfg(not(windows))]
+fn contain_child(_child: &Child) {}
+
+/// Creates the command for a sandbox host process. On Windows the host is spawned with
+/// `CREATE_NO_WINDOW` so a GUI-subsystem DAW does not pop up a console per plug-in host.
+fn sandbox_command(executable: &Path) -> Command {
+    let command = Command::new(executable);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(0x0800_0000);
+        command
+    };
+    command
+}
+
 impl SandboxSupervisor {
     /// Spawns one sandbox process for one plug-in tenant.
     pub fn spawn(
@@ -339,13 +501,14 @@ impl SandboxSupervisor {
         tenant: &str,
         heartbeat_timeout: Duration,
     ) -> Result<Self, SandboxError> {
-        let mut child = Command::new(executable.as_ref())
+        let mut child = sandbox_command(executable.as_ref())
             .arg("--tenant")
             .arg(tenant)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        contain_child(&child);
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -804,6 +967,8 @@ pub enum SandboxEditorEventKind {
     SyntheticPerformEdit = 6,
     /// A parameter gesture synthesized for one bare value callback ended.
     SyntheticEndEdit = 7,
+    /// Vendor state notification without a host-observed user input gesture.
+    ExternalState = 8,
 }
 
 impl SandboxEditorEventKind {
@@ -816,6 +981,7 @@ impl SandboxEditorEventKind {
             5 => Some(Self::SyntheticBeginEdit),
             6 => Some(Self::SyntheticPerformEdit),
             7 => Some(Self::SyntheticEndEdit),
+            8 => Some(Self::ExternalState),
             _ => None,
         }
     }
@@ -863,23 +1029,37 @@ pub struct SandboxEditorEventBatch {
 
 /// Identifies a stable native-editor state boundary for an external-state capture.
 ///
-/// A token can only be issued after all currently published editor events have
-/// been drained and no parameter gesture is active. It becomes stale when a
-/// later editor event is published or drained, or when the host restores a
-/// rejected editor value.
+/// A token requires drained, acknowledged user events and no active user
+/// gesture. Later protected events or host restores invalidate it. Vendor-only
+/// notifications can continue while the authoritative blob is sampled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxEditorCaptureToken {
     event_sequence: u64,
     read_sequence: u64,
     restore_revision: u64,
+    uncertainty_revision: u64,
+    authoritative_capture_required: bool,
+    protected_sequence: u64,
+    vendor_sequence: u64,
+}
+
+impl SandboxEditorCaptureToken {
+    /// Whether this boundary needs an authoritative full-state commit before
+    /// editor uncertainty can be cleared.
+    pub const fn requires_authoritative_commit(self) -> bool {
+        self.authoritative_capture_required
+    }
 }
 
 #[derive(Default)]
 struct SandboxEditorGestureState {
     active: HashSet<u64>,
     uncertain: bool,
+    authoritative_capture_required: bool,
     consumer_pending: bool,
+    captured_vendor_sequence: u64,
     close_boundary_pending: bool,
+    consumer_attached: bool,
 }
 
 struct SandboxEditorRestoreGuard<'a> {
@@ -956,6 +1136,7 @@ pub struct SandboxGainChain {
     editor_read_sequence: AtomicU64,
     editor_gesture_state: Mutex<SandboxEditorGestureState>,
     editor_restore_revision: AtomicU64,
+    editor_uncertainty_revision: AtomicU64,
     active_editor_restores: AtomicUsize,
     last_event_offset: AtomicU32,
     last_event_id: AtomicU32,
@@ -1248,7 +1429,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(latency_samples)?;
-        let mut child = Command::new(executable.as_ref())
+        let mut child = sandbox_command(executable.as_ref())
             .arg("--tenant")
             .arg(tenant)
             .arg("--audio-shm")
@@ -1257,6 +1438,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
@@ -1330,7 +1512,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
-        let mut command = Command::new(executable.as_ref());
+        let mut command = sandbox_command(executable.as_ref());
         command
             .arg("--tenant")
             .arg(VST3_TENANT)
@@ -1351,6 +1533,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, _reader, line) =
@@ -1393,7 +1576,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
-        let mut command = Command::new(executable.as_ref());
+        let mut command = sandbox_command(executable.as_ref());
         command
             .arg("--tenant")
             .arg(AU_TENANT)
@@ -1410,6 +1593,7 @@ impl SandboxGainChain {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        contain_child(&child);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(SandboxError::Unhealthy)?;
         let (child, stdin, reader, line) =
@@ -1481,6 +1665,7 @@ impl SandboxGainChain {
             editor_read_sequence: AtomicU64::new(0),
             editor_gesture_state: Mutex::new(SandboxEditorGestureState::default()),
             editor_restore_revision: AtomicU64::new(0),
+            editor_uncertainty_revision: AtomicU64::new(0),
             active_editor_restores: AtomicUsize::new(0),
             last_event_offset: AtomicU32::new(u32::MAX),
             last_event_id: AtomicU32::new(u32::MAX),
@@ -1655,7 +1840,7 @@ impl SandboxGainChain {
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
         // Clear held voices on instruments before the first new render event.
-        // AudioUnitReset/VST3 activation cycling also resets DSP, but some
+        // AudioUnitReset/VST3 processing cycling also resets DSP, but some
         // sample instruments keep voices alive across those lifecycle calls.
         for channel in 0..16_u8 {
             for controller in [120_u8, 123_u8] {
@@ -1971,20 +2156,40 @@ impl SandboxGainChain {
             events.push(event);
             next = next.saturating_add(1);
         }
-        if dropped != 0 {
+        let was_uncertain = gesture_state.uncertain;
+        let protected_loss = dropped != 0
+            && self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > self.editor_read_sequence.load(Ordering::Acquire);
+        if protected_loss {
             gesture_state.uncertain = true;
+        } else if dropped != 0 {
+            gesture_state.authoritative_capture_required = true;
         }
-        if dropped != 0 || !events.is_empty() {
+        if protected_loss
+            || events
+                .iter()
+                .any(|event| !self.transport.editor_event_is_external(event.kind as u32))
+        {
             gesture_state.consumer_pending = true;
         }
         let mut saw_close_boundary = false;
         for event in &events {
+            if self.transport.editor_event_is_external(event.kind as u32) {
+                gesture_state.authoritative_capture_required = true;
+                continue;
+            }
             if saw_close_boundary && event.kind != SandboxEditorEventKind::WindowClosed {
                 // The consumer stops at the first close boundary. Any later
                 // parameter callback cannot be safely applied in that session.
                 gesture_state.uncertain = true;
             }
             match event.kind {
+                SandboxEditorEventKind::ExternalState => {
+                    unreachable!("external event already handled")
+                }
                 SandboxEditorEventKind::BeginEdit | SandboxEditorEventKind::SyntheticBeginEdit => {
                     if !gesture_state.active.insert(event.gesture_id) {
                         gesture_state.uncertain = true;
@@ -2018,7 +2223,37 @@ impl SandboxGainChain {
         let publication_sequence = next.saturating_sub(1);
         self.editor_read_sequence
             .store(publication_sequence, Ordering::Relaxed);
+        if gesture_state.uncertain && !was_uncertain {
+            gesture_state.authoritative_capture_required = true;
+            self.editor_uncertainty_revision
+                .fetch_add(1, Ordering::AcqRel);
+        }
         let capture_uncertain = gesture_state.uncertain;
+        if sandbox_diagnostics_enabled() && (!events.is_empty() || dropped != 0) {
+            let mut counts = [0_u64; 9];
+            for event in &events {
+                counts[event.kind as usize] += 1;
+                if event.kind == SandboxEditorEventKind::BeginEdit
+                    || event.kind == SandboxEditorEventKind::EndEdit
+                {
+                    eprintln!(
+                        "float_livecap phase={:?} parameter={} gesture={}",
+                        event.kind, event.parameter_id, event.gesture_id
+                    );
+                }
+            }
+            eprintln!(
+                "float_sandbox_diag op=editor_events epoch_ms={} counts={counts:?} dropped={dropped} active={} uncertain={} pending={} close={} sequence={publication_sequence} restart_flags={}",
+                diagnostic_epoch_millis(),
+                gesture_state.active.len(),
+                gesture_state.uncertain,
+                gesture_state.consumer_pending,
+                gesture_state.close_boundary_pending,
+                self.transport
+                    .restart_component_flags()
+                    .load(Ordering::Acquire)
+            );
+        }
         SandboxEditorEventBatch {
             events,
             dropped,
@@ -2035,16 +2270,17 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = self
+        let protected = self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire);
         let read = self.editor_read_sequence.load(Ordering::Acquire);
         if gesture_state.uncertain
             || gesture_state.close_boundary_pending
             || !gesture_state.active.is_empty()
             || publication_sequence != read
-            || published != read
+            || protected > read
+            || self.editor_has_active_user_gesture()
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
             return false;
@@ -2052,9 +2288,9 @@ impl SandboxGainChain {
         gesture_state.consumer_pending = false;
         if self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire)
-            != published
+            != protected
         {
             gesture_state.consumer_pending = true;
             return false;
@@ -2069,15 +2305,16 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let published = self
+        let protected = self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire);
         let read = self.editor_read_sequence.load(Ordering::Acquire);
         if !gesture_state.close_boundary_pending
             || gesture_state.uncertain
             || !gesture_state.active.is_empty()
-            || published != read
+            || protected > read
+            || self.editor_has_active_user_gesture()
             || publication_sequence != read
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
@@ -2085,11 +2322,12 @@ impl SandboxGainChain {
         }
         gesture_state.consumer_pending = false;
         gesture_state.close_boundary_pending = false;
+        gesture_state.consumer_attached = false;
         if self
             .transport
-            .editor_event_sequence()
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
             .load(Ordering::Acquire)
-            != published
+            != protected
         {
             gesture_state.uncertain = true;
             gesture_state.consumer_pending = true;
@@ -2106,7 +2344,91 @@ impl SandboxGainChain {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         gesture_state.uncertain = true;
+        gesture_state.authoritative_capture_required = true;
         gesture_state.consumer_pending = true;
+        self.editor_uncertainty_revision
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Attaches the host gesture consumer for one native-editor session.
+    ///
+    /// Callbacks published before this boundary cannot be user gestures because
+    /// no editor session existed. They are absorbed as opaque vendor state and
+    /// require a later authoritative full-state commit instead of parameter
+    /// commands.
+    pub fn attach_editor_consumer(&self) {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gesture_state.consumer_attached {
+            return;
+        }
+        self.absorb_unattended_editor_events(&mut gesture_state);
+        gesture_state.consumer_attached = true;
+    }
+
+    /// Detaches a consumer whose native view failed before a session existed.
+    pub fn detach_editor_consumer_after_failed_open(&self) {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gesture_state.consumer_attached = false;
+    }
+
+    /// Settles an overflow or orphan value callback as an opaque vendor state
+    /// change. No parameter command or rollback is performed.
+    pub fn acknowledge_editor_external_state_change(&self, publication_sequence: u64) -> bool {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = self.editor_read_sequence.load(Ordering::Acquire);
+        if publication_sequence != read
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+            || self.editor_has_active_user_gesture()
+            || gesture_state.close_boundary_pending
+        {
+            return false;
+        }
+        gesture_state.active.clear();
+        let was_uncertain = gesture_state.uncertain;
+        gesture_state.uncertain = false;
+        gesture_state.authoritative_capture_required = true;
+        gesture_state.consumer_pending = false;
+        if was_uncertain {
+            self.editor_uncertainty_revision
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        self.transport
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+            .load(Ordering::Acquire)
+            <= read
+    }
+
+    fn absorb_unattended_editor_events(&self, gesture_state: &mut SandboxEditorGestureState) {
+        let published = self
+            .transport
+            .editor_event_sequence()
+            .load(Ordering::Acquire);
+        let read = self.editor_read_sequence.load(Ordering::Acquire);
+        if published != read {
+            self.editor_read_sequence
+                .store(published, Ordering::Release);
+            gesture_state.active.clear();
+            gesture_state.uncertain = false;
+            gesture_state.authoritative_capture_required = true;
+            gesture_state.consumer_pending = false;
+            gesture_state.close_boundary_pending = false;
+            self.editor_uncertainty_revision
+                .fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// Returns a capture token when the native editor is at a drained,
@@ -2117,10 +2439,13 @@ impl SandboxGainChain {
     /// through the sandbox event protocol; it cannot detect vendor UI changes
     /// that do not emit editor events.
     pub fn editor_capture_token(&self) -> Option<SandboxEditorCaptureToken> {
-        let gesture_state = self
+        let mut gesture_state = self
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !gesture_state.consumer_attached {
+            self.absorb_unattended_editor_events(&mut gesture_state);
+        }
         let event_sequence = self
             .transport
             .editor_event_sequence()
@@ -2130,26 +2455,52 @@ impl SandboxGainChain {
             || !gesture_state.active.is_empty()
             || gesture_state.consumer_pending
             || gesture_state.close_boundary_pending
-            || event_sequence != read_sequence
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read_sequence
+            || (gesture_state.consumer_attached && self.editor_has_active_user_gesture())
             || self.active_editor_restores.load(Ordering::Acquire) != 0
         {
+            if sandbox_diagnostics_enabled() {
+                eprintln!(
+                    "float_livecap capture_block active={} uncertain={} pending={} close={} published={event_sequence} read={read_sequence} restores={}",
+                    gesture_state.active.len(),
+                    gesture_state.uncertain,
+                    gesture_state.consumer_pending,
+                    gesture_state.close_boundary_pending,
+                    self.active_editor_restores.load(Ordering::Acquire)
+                );
+            }
             return None;
         }
         // Close the producer race between the first sequence read and token
         // construction. A later publish still invalidates the token at the
         // caller's post-capture recheck.
-        if self
+        let protected_sequence = self
             .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire)
-            != event_sequence
-        {
+            .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+            .load(Ordering::Acquire);
+        if protected_sequence > read_sequence {
             return None;
         }
         Some(SandboxEditorCaptureToken {
             event_sequence,
             read_sequence,
             restore_revision: self.editor_restore_revision.load(Ordering::Acquire),
+            uncertainty_revision: self.editor_uncertainty_revision.load(Ordering::Acquire),
+            authoritative_capture_required: gesture_state.authoritative_capture_required
+                || self
+                    .transport
+                    .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                    .load(Ordering::Acquire)
+                    != gesture_state.captured_vendor_sequence,
+            protected_sequence,
+            vendor_sequence: self
+                .transport
+                .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .load(Ordering::Acquire),
         })
     }
 
@@ -2160,16 +2511,29 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let event_sequence = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         !gesture_state.active.is_empty()
             || (!gesture_state.uncertain && gesture_state.consumer_pending)
             || gesture_state.close_boundary_pending
-            || event_sequence != read_sequence
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                > read_sequence
+            || self.editor_has_active_user_gesture()
             || self.active_editor_restores.load(Ordering::Acquire) != 0
+    }
+
+    /// Whether the producer has a user Begin without a matching End.
+    pub fn editor_has_active_user_gesture(&self) -> bool {
+        self.transport
+            .atomic_u64(EDITOR_ACTIVE_GESTURES)
+            .load(Ordering::Acquire)
+            != 0
+    }
+    /// Classifies VST3 bare values and explicitly attributed vendor notifications.
+    pub fn is_external_editor_event(&self, kind: SandboxEditorEventKind) -> bool {
+        self.transport.editor_event_is_external(kind as u32)
     }
 
     fn begin_editor_restore(&self) -> SandboxEditorRestoreGuard<'_> {
@@ -2188,20 +2552,59 @@ impl SandboxGainChain {
             .editor_gesture_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let event_sequence = self
-            .transport
-            .editor_event_sequence()
-            .load(Ordering::Acquire);
         let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
         !gesture_state.uncertain
             && gesture_state.active.is_empty()
             && !gesture_state.consumer_pending
             && !gesture_state.close_boundary_pending
-            && event_sequence == read_sequence
-            && event_sequence == token.event_sequence
-            && read_sequence == token.read_sequence
+            && self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                == token.protected_sequence
+            && token.protected_sequence <= read_sequence
+            && (!gesture_state.consumer_attached || !self.editor_has_active_user_gesture())
             && self.active_editor_restores.load(Ordering::Acquire) == 0
             && self.editor_restore_revision.load(Ordering::Acquire) == token.restore_revision
+            && self.editor_uncertainty_revision.load(Ordering::Acquire)
+                == token.uncertainty_revision
+    }
+
+    /// Clears recoverable editor uncertainty only after the captured full state
+    /// has been committed through the project persistence transaction.
+    pub fn acknowledge_authoritative_editor_state(&self, token: SandboxEditorCaptureToken) -> bool {
+        let mut gesture_state = self
+            .editor_gesture_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_sequence = self.editor_read_sequence.load(Ordering::Acquire);
+        if gesture_state.uncertain
+            || !gesture_state.active.is_empty()
+            || gesture_state.consumer_pending
+            || gesture_state.close_boundary_pending
+            || self
+                .transport
+                .atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .load(Ordering::Acquire)
+                != token.protected_sequence
+            || token.protected_sequence > read_sequence
+            || (gesture_state.consumer_attached && self.editor_has_active_user_gesture())
+            || self.active_editor_restores.load(Ordering::Acquire) != 0
+            || self.editor_restore_revision.load(Ordering::Acquire) != token.restore_revision
+            || self.editor_uncertainty_revision.load(Ordering::Acquire)
+                != token.uncertainty_revision
+        {
+            return false;
+        }
+        gesture_state.authoritative_capture_required = self
+            .transport
+            .atomic_u64(EDITOR_VENDOR_SEQUENCE)
+            .load(Ordering::Acquire)
+            != token.vendor_sequence;
+        gesture_state.captured_vendor_sequence = token.vendor_sequence;
+        self.editor_uncertainty_revision
+            .fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// Returns the latency reported to PDC.
@@ -3264,13 +3667,24 @@ fn worker_request_timeout(
     command: impl FnOnce(std::sync::mpsc::SyncSender<String>) -> PluginWorkerCommand,
     timeout: Duration,
 ) -> String {
-    let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
-    if tx.try_send(command(response_tx)).is_err() {
-        return "error worker_busy".to_owned();
+    // Windows plug-ins (Massive X) SendMessage from their processing thread to
+    // windows owned by this main thread. Blocking here without retrieving
+    // messages deadlocks that call until the timeout, which turned an editor
+    // close boundary into `worker_timeout` after a vendor preset change.
+    #[cfg(windows)]
+    {
+        worker_request_pumping(tx, command, timeout)
     }
-    response_rx
-        .recv_timeout(timeout)
-        .unwrap_or_else(|_| "error worker_timeout".to_owned())
+    #[cfg(not(windows))]
+    {
+        let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.try_send(command(response_tx)).is_err() {
+            return "error worker_busy".to_owned();
+        }
+        response_rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| "error worker_timeout".to_owned())
+    }
 }
 
 fn editor_close_diagnostic_category(response: &str) -> &'static str {
@@ -3304,23 +3718,47 @@ fn diagnostic_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" {
     fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" fn float_native_vst3_resize(
     context: *mut std::ffi::c_void,
     width: i32,
     height: i32,
 ) -> i32 {
     // `context` is the live IPlugView pointer. The callback runs on the child
-    // AppKit thread and the view remains owned by `active_view` until close.
+    // native UI thread and the view remains owned by `active_view` until close.
     unsafe { float_vst3_view_on_size(context, width, height) }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(windows)]
+unsafe extern "C" {
+    fn float_vst3_view_check_size_constraint(
+        view: *mut std::ffi::c_void,
+        width: *mut i32,
+        height: *mut i32,
+    ) -> i32;
+    fn float_vst3_view_set_content_scale_factor(view: *mut std::ffi::c_void, factor: f32) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn float_native_vst3_constrain(
+    context: *mut std::ffi::c_void,
+    width: *mut i32,
+    height: *mut i32,
+) -> i32 {
+    unsafe { float_vst3_view_check_size_constraint(context, width, height) }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn float_native_vst3_scale(context: *mut std::ffi::c_void, factor: f32) -> i32 {
+    unsafe { float_vst3_view_set_content_scale_factor(context, factor) }
+}
+
+#[cfg(any(target_os = "macos", windows))]
 unsafe extern "C" fn float_native_vst3_resize_window(
     context: *mut std::ffi::c_void,
     width: i32,
@@ -3747,6 +4185,7 @@ pub fn run_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxError> {
             .load(Ordering::Acquire)
             .min(MAX_SANDBOX_LATENCY_SAMPLES as u32),
     );
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -3914,6 +4353,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -4016,6 +4456,7 @@ pub fn run_midi_probe_child(path: impl AsRef<Path>) -> Result<(), SandboxError> 
     let mut last_heartbeat = Instant::now();
     let mut idle = IdleBackoff::new();
     let mut parent = ParentWatch::new();
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     while child_process_health_allows_work(transport.health().load(Ordering::Acquire)) {
         if parent.parent_is_gone() {
             break;
@@ -4164,6 +4605,7 @@ fn run_vst3_processor_worker(
     mut processor: float_vst3::Vst3Processor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
     let bus_descriptor = processor.audio_bus_descriptor();
     let mut bus_input_left = [[0.0_f32; MAX_SANDBOX_BLOCK_FRAMES]; MAX_AUDIO_BUSES];
@@ -4565,10 +5007,12 @@ fn detach_view_before_window_drop(
     drop_window();
 }
 
-/// Tracks whether an IPlugView is attached to its child-owned AppKit content view.
+/// Tracks whether an IPlugView is attached to its child-owned native content view.
 struct AttachedVst3View {
     view: float_vst3::Vst3View,
     attached: bool,
+    #[cfg(windows)]
+    native_window: *mut std::ffi::c_void,
 }
 
 impl AttachedVst3View {
@@ -4576,30 +5020,82 @@ impl AttachedVst3View {
         Self {
             view,
             attached: false,
+            #[cfg(windows)]
+            native_window: std::ptr::null_mut(),
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    fn create_windows_content(
+        &self,
+        width: i32,
+        height: i32,
+    ) -> Result<(*mut std::ffi::c_void, i32, i32), native_editor::NativeEditorError> {
+        use native_editor::{EditorDpiMode, NativeEditor};
+        // A hidden PMv2 parent identifies the actual initial monitor, rather
+        // than assuming the system/primary monitor's DPI. No view is attached yet.
+        let content = NativeEditor::create_content(width, height)?;
+        let _probe_dpi = NativeEditor::dpi_scope_raw(content);
+        let scale = NativeEditor::scale_factor_raw(content);
+        let accepted = matches!(self.view.try_set_content_scale_factor(scale), Ok(true));
+        let mode = EditorDpiMode::from_scale_acknowledgement(accepted);
+        if mode == EditorDpiMode::PerMonitor {
+            let (width, height) = self.view.size().unwrap_or((width, height));
+            Ok((content, width, height))
+        } else {
+            NativeEditor::destroy_content(content);
+            // A rejecting view may have partially applied the request. Restore
+            // 1.0 before attaching in the 96-DPI context; never double-scale.
+            let content = NativeEditor::create_content_with_dpi_mode(width, height, mode)?;
+            let _dpi = NativeEditor::dpi_scope_raw(content);
+            let _ = self.view.set_content_scale_factor(1.0);
+            let (width, height) = self.view.size().unwrap_or((width, height));
+            Ok((content, width, height))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     fn attach_to_native_view(
         &mut self,
         native_view: *mut std::ffi::c_void,
         frame_context: *mut std::ffi::c_void,
     ) -> Result<(), float_vst3::Vst3Error> {
+        #[cfg(windows)]
+        let _dpi = native_editor::NativeEditor::dpi_scope_raw(frame_context);
+        #[cfg(windows)]
+        {
+            self.native_window = frame_context;
+        }
         // SAFETY: the window stays alive through `removed`; the frame is
-        // deactivated there, and the callback rejects non-AppKit threads.
+        // deactivated there, and the callback rejects non-UI threads.
         unsafe {
             self.view
                 .set_native_frame(frame_context, float_native_vst3_resize_window)?;
+        }
+        #[cfg(windows)]
+        {
+            let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
+            let _ = self.view.set_content_scale_factor(scale);
         }
         self.attached = true;
         if let Err(error) = self.view.attached_to_native_view(native_view) {
             self.detach();
             return Err(error);
         }
+        // Yamaha and other views finalize their scaled size only after attach.
+        // Bitmap-hosted views receive 1.0 because Windows owns their stretching.
+        #[cfg(windows)]
+        {
+            let scale = native_editor::NativeEditor::scale_factor_raw(frame_context);
+            let _ = self.view.set_content_scale_factor(scale);
+        }
         Ok(())
     }
 
     fn close_before_window_drop(&mut self, drop_window: impl FnOnce()) {
+        #[cfg(windows)]
+        let _dpi = (!self.native_window.is_null())
+            .then(|| native_editor::NativeEditor::dpi_scope_raw(self.native_window));
         let view = &self.view;
         detach_view_before_window_drop(
             &mut self.attached,
@@ -4608,6 +5104,10 @@ impl AttachedVst3View {
             },
             drop_window,
         );
+        #[cfg(windows)]
+        {
+            self.native_window = std::ptr::null_mut();
+        }
     }
 
     fn detach(&mut self) {
@@ -4631,7 +5131,83 @@ impl Drop for AttachedVst3View {
 
 #[cfg(test)]
 mod vst3_native_view_lifecycle_tests {
-    use super::detach_view_before_window_drop;
+    use super::*;
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn broken_vst3_response_pipe_still_stops_and_joins_the_worker() {
+        const CHILD_SHM: &str = "FLOAT_VST3_BROKEN_RESPONSE_CHILD_SHM";
+        const TEST: &str = "vst3_native_view_lifecycle_tests::broken_vst3_response_pipe_still_stops_and_joins_the_worker";
+        let Some(bundle) =
+            float_vst3::sdk_bundle_or_skip("AGain", float_vst3::discover_again_bundle())
+        else {
+            return;
+        };
+        if let Some(path) = std::env::var_os(CHILD_SHM) {
+            assert!(matches!(
+                run_vst3_audio_child_with_options(
+                    PathBuf::from(path),
+                    bundle,
+                    None,
+                    SandboxPrepareOptions::default()
+                ),
+                Err(SandboxError::Io(_))
+            ));
+            return;
+        }
+
+        let transport = SandboxTransport::create(0).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_SHM, transport.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        contain_child(&child);
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(line)) = read_bounded_line(&mut reader) {
+                if line.starts_with("ready ") {
+                    // Closing the only reader makes the next response fail.
+                    drop(reader);
+                    let _ = ready_tx.send(());
+                    break;
+                }
+            }
+        });
+        if ready_rx.recv_timeout(SANDBOX_STARTUP_TIMEOUT).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            reader.join().unwrap();
+            panic!("isolated VST3 child did not become ready");
+        }
+        reader.join().unwrap();
+        writeln!(stdin, "probe_broken_pipe").unwrap();
+        stdin.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("VST3 worker did not exit after response-pipe failure");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status.success(), "isolated child failed: {status}");
+        assert_eq!(
+            transport.health().load(Ordering::Acquire),
+            HEALTH_INTENTIONALLY_CLOSED,
+            "response failure skipped the shared worker cleanup"
+        );
+    }
 
     #[test]
     fn shutdown_detaches_once_before_the_native_window_is_dropped() {
@@ -4663,7 +5239,7 @@ pub fn run_vst3_audio_child_with_options(
     class_id: Option<&str>,
     options: SandboxPrepareOptions,
 ) -> Result<(), SandboxError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     native_editor::NativeEditor::prepare_appkit();
     let options = options.validated()?;
     let path = path.as_ref().to_path_buf();
@@ -4671,9 +5247,9 @@ pub fn run_vst3_audio_child_with_options(
     let observer = SandboxTransport::open_observer(&path)?;
     // Sample players such as Kontakt 8 log to stdout while restoring state; the
     // parent must never read those lines as protocol responses.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let mut protocol_stdout = separate_plugin_stdout()?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let mut protocol_stdout = std::io::stdout();
     transport
         .restart_component_flags()
@@ -4687,7 +5263,7 @@ pub fn run_vst3_audio_child_with_options(
         restart_flags_ptr,
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     native_editor::NativeEditor::prepare_appkit();
     processor.set_editor_event_sink(
         transport.as_ref().get_ref() as *const SandboxTransport as *mut std::ffi::c_void,
@@ -4719,7 +5295,7 @@ pub fn run_vst3_audio_child_with_options(
             });
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let (view_width, view_height) = (640, 480);
     let msg = ReadyMessage {
         latency: processor.latency_samples(),
@@ -4765,6 +5341,7 @@ pub fn run_vst3_audio_child_with_options(
     let mut active_view: Option<AttachedVst3View> = None;
     let mut editor_visible = false;
     let mut parent = ParentWatch::new();
+    let mut protocol_error = None;
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
         let loop_started = Instant::now();
         let mut stage_timings = Vst3EditorStageTimings::default();
@@ -4776,7 +5353,7 @@ pub fn run_vst3_audio_child_with_options(
                 stage_timings.accessory_policy = started.elapsed();
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             let started = Instant::now();
             native_editor::NativeEditor::pump_main_run_loop();
@@ -4811,7 +5388,7 @@ pub fn run_vst3_audio_child_with_options(
             mark_crashed_unless_intentionally_closed(observer.health());
             break;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if active_editor.is_some() && editor_visible {
             let editor_events_started = Instant::now();
             native_editor::NativeEditor::pump_events();
@@ -4830,7 +5407,7 @@ pub fn run_vst3_audio_child_with_options(
             }
         }
         let command_wait_started = Instant::now();
-        if let Ok(command) = cmd_rx.recv_timeout(Duration::from_millis(10)) {
+        if let Ok(command) = recv_vst3_command(&cmd_rx, Duration::from_millis(10)) {
             if sandbox_diagnostics_enabled() {
                 stage_timings.loop_prefix = loop_started.elapsed();
                 stage_timings.command_wait = command_wait_started.elapsed();
@@ -4935,19 +5512,20 @@ pub fn run_vst3_audio_child_with_options(
                             }
                             if shown {
                                 editor_visible = true;
-                                active_view
-                                    .as_ref()
-                                    .and_then(|view| view.size().ok())
-                                    .map_or_else(
-                                        || "error open_failed".to_owned(),
-                                        |(width, height)| format!("ok {width} {height}"),
-                                    )
+                                #[cfg(windows)]
+                                let size = editor.status();
+                                #[cfg(not(windows))]
+                                let size = active_view.as_ref().and_then(|view| view.size().ok());
+                                size.map_or_else(
+                                    || "error open_failed".to_owned(),
+                                    |(width, height)| format!("ok {width} {height}"),
+                                )
                             } else {
                                 "error open_failed".to_owned()
                             }
                         }
                     } else {
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         let view_setup_started = Instant::now();
                         if active_view.is_none() {
                             active_view = editor_host.create_view().map(AttachedVst3View::new);
@@ -4955,19 +5533,33 @@ pub fn run_vst3_audio_child_with_options(
                         if active_view.is_none() {
                             "error no_view".to_owned()
                         } else {
-                            #[cfg(target_os = "macos")]
+                            #[cfg(any(target_os = "macos", windows))]
                             {
                                 let view = active_view.as_mut().expect("view was created above");
                                 let (width, height) =
                                     view.size().unwrap_or((view_width, view_height));
+                                #[cfg(windows)]
+                                let (width, height, resizable) = if view.can_resize() {
+                                    let (width, height) = view
+                                        .constrain_size(width, height)
+                                        .unwrap_or((width, height));
+                                    (width, height, true)
+                                } else {
+                                    (width, height, false)
+                                };
                                 if is_editor_operation {
                                     stage_timings.view_setup = view_setup_started.elapsed();
                                 }
                                 let mut opened = None;
                                 let window_setup_started = Instant::now();
-                                if let Ok(content) =
+                                #[cfg(target_os = "macos")]
+                                let content_setup =
                                     native_editor::NativeEditor::create_content(width, height)
-                                {
+                                        .map(|content| (content, width, height));
+                                #[cfg(windows)]
+                                let content_setup = view.create_windows_content(width, height);
+                                if let Ok((content, width, height)) = content_setup {
+                                    #[cfg(target_os = "macos")]
                                     let editor =
                                         native_editor::NativeEditor::open_hidden_with_resize_callback(
                                             content,
@@ -4976,6 +5568,19 @@ pub fn run_vst3_audio_child_with_options(
                                             arg,
                                             view.as_raw(),
                                             Some(float_native_vst3_resize),
+                                        );
+                                    #[cfg(windows)]
+                                    let editor =
+                                        native_editor::NativeEditor::open_hidden_with_callbacks(
+                                            content,
+                                            width,
+                                            height,
+                                            arg,
+                                            resizable,
+                                            view.as_raw(),
+                                            Some(float_native_vst3_resize),
+                                            resizable.then_some(float_native_vst3_constrain),
+                                            Some(float_native_vst3_scale),
                                         );
                                     if is_editor_operation {
                                         stage_timings.window_setup = window_setup_started.elapsed();
@@ -5003,6 +5608,9 @@ pub fn run_vst3_audio_child_with_options(
                                                     stage_timings.show = show_started.elapsed();
                                                 }
                                                 editor_visible = true;
+                                                #[cfg(windows)]
+                                                let (width, height) =
+                                                    editor.status().unwrap_or((width, height));
                                                 opened = Some((editor, width, height));
                                             } else {
                                                 if is_editor_operation {
@@ -5026,7 +5634,7 @@ pub fn run_vst3_audio_child_with_options(
                                     }
                                 }
                             }
-                            #[cfg(not(target_os = "macos"))]
+                            #[cfg(not(any(target_os = "macos", windows)))]
                             {
                                 let _ = arg;
                                 active_view.take();
@@ -5105,8 +5713,15 @@ pub fn run_vst3_audio_child_with_options(
                 }
                 _ => "error unsupported_command".to_owned(),
             };
-            writeln!(protocol_stdout, "{response}")?;
-            protocol_stdout.flush()?;
+            // A broken response pipe must use the same main-thread teardown
+            // as quit. Returning early would detach the JoinHandle and leave
+            // the processing worker holding the final native owner.
+            if let Err(error) =
+                writeln!(protocol_stdout, "{response}").and_then(|()| protocol_stdout.flush())
+            {
+                protocol_error = Some(error);
+                break;
+            }
             if let Some(event_id) = diagnostic_id {
                 let result = if response == "ok" || response.starts_with("ok ") {
                     "ok"
@@ -5157,7 +5772,11 @@ pub fn run_vst3_audio_child_with_options(
     }
     drop(worker_tx);
     let _ = worker.join();
-    Ok(())
+    // Keep the final native owner on the creating thread through worker join.
+    // IConnectionPoint disconnect and controller terminate are UI-thread calls,
+    // including for headless instances that never created an editor view.
+    drop(editor_host);
+    protocol_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
 /// Runs an AUv2 AudioComponent audio child loop.
@@ -5171,6 +5790,7 @@ fn run_au_processor_worker(
     mut processor: float_au::AuProcessor,
     command_rx: std::sync::mpsc::Receiver<PluginWorkerCommand>,
 ) -> Result<(), SandboxError> {
+    let _scheduling = AudioWorkerScheduling::enter_pro_audio();
     let mut last_sequence = 0_u64;
     let mut events = Box::new(InputEventCollector::new());
     let bus_descriptor = processor.audio_bus_descriptor();
@@ -5436,6 +6056,37 @@ fn separate_plugin_stdout() -> io::Result<File> {
 
     // SAFETY: `protocol_fd` is a newly duplicated, exclusively owned descriptor.
     Ok(unsafe { File::from_raw_fd(protocol_fd) })
+}
+
+/// Windows counterpart of the macOS stdout split.
+///
+/// The protocol keeps a private, non-inheritable duplicate of the stdout pipe.
+/// Both the Win32 standard handle and the C runtime's descriptor 1 are then
+/// pointed at stderr, so `printf`/`std::cout` diagnostics from vendor DLLs
+/// (Kontakt logs while restoring state) can never be read as READY or as a
+/// command response.
+#[cfg(windows)]
+fn separate_plugin_stdout() -> io::Result<File> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+
+    let protocol = File::from(std::io::stdout().as_handle().try_clone_to_owned()?);
+    // SAFETY: GetStdHandle/SetStdHandle take no pointers; this only swaps the
+    // process's STD_OUTPUT_HANDLE slot for the stderr handle before any plug-in
+    // code is loaded. `_dup2` on the CRT's own descriptors 2 -> 1 is defined
+    // for valid descriptors and reports failure through its return value.
+    unsafe {
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        if SetStdHandle(STD_OUTPUT_HANDLE, stderr) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::dup2(2, 1) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(protocol)
 }
 
 /// Runs an AUv2 audio child with explicit project preparation settings.
@@ -5865,6 +6516,13 @@ impl SandboxTransport {
             .store(latency_samples, Ordering::Release);
         self.restart_component_flags().store(0, Ordering::Release);
         self.editor_event_sequence().store(0, Ordering::Release);
+        for offset in [
+            EDITOR_PROTECTED_SEQUENCE,
+            EDITOR_VENDOR_SEQUENCE,
+            EDITOR_ACTIVE_GESTURES,
+        ] {
+            self.atomic_u64(offset).store(0, Ordering::Release);
+        }
         for sequence in 0..MAX_EDITOR_EVENTS as u64 {
             self.editor_event_slot_sequence(sequence)
                 .store(0, Ordering::Release);
@@ -6411,11 +7069,44 @@ impl SandboxTransport {
         self.publish_editor_event(raw_kind, 0, 0.0, 0);
     }
 
+    fn editor_event_is_external(&self, kind: u32) -> bool {
+        kind == SandboxEditorEventKind::ExternalState as u32
+    }
+
     fn publish_editor_event(&self, kind: u32, parameter_id: u32, value: f64, gesture_id: u64) {
         let sequence = self
             .editor_event_sequence()
             .load(Ordering::Relaxed)
             .wrapping_add(1);
+        if self.editor_event_is_external(kind) {
+            self.atomic_u64(EDITOR_VENDOR_SEQUENCE)
+                .store(sequence, Ordering::Release);
+        } else {
+            self.atomic_u64(EDITOR_PROTECTED_SEQUENCE)
+                .store(sequence, Ordering::Release);
+            match SandboxEditorEventKind::from_raw(kind) {
+                Some(
+                    SandboxEditorEventKind::BeginEdit | SandboxEditorEventKind::SyntheticBeginEdit,
+                ) => {
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                Some(
+                    SandboxEditorEventKind::EndEdit | SandboxEditorEventKind::SyntheticEndEdit,
+                ) => {
+                    let active = self
+                        .atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .load(Ordering::Acquire);
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .store(active.saturating_sub(1), Ordering::Release);
+                }
+                Some(SandboxEditorEventKind::WindowClosed) => {
+                    self.atomic_u64(EDITOR_ACTIVE_GESTURES)
+                        .store(0, Ordering::Release);
+                }
+                _ => {}
+            }
+        }
         self.editor_event_parameter_id(sequence)
             .store(parameter_id, Ordering::Relaxed);
         self.editor_event_value(sequence)
@@ -7525,24 +8216,175 @@ mod editor_event_tests {
     }
 
     #[test]
-    fn capture_token_requires_all_published_editor_events_to_be_drained() {
+    fn external_value_stream_does_not_invalidate_authoritative_capture() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 1));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        let token = chain
+            .editor_capture_token()
+            .expect("external stream boundary");
+        for gesture in 2..302 {
+            chain
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, gesture));
+        }
+        assert!(
+            chain.editor_capture_token_is_current(token),
+            "vendor-only notifications during getState must not discard the blob"
+        );
+        chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        let token = chain.editor_capture_token().unwrap();
+        assert!(chain.acknowledge_authoritative_editor_state(token));
+        assert!(
+            !chain
+                .editor_capture_token()
+                .unwrap()
+                .requires_authoritative_commit(),
+            "a fully captured vendor boundary must not keep clearing later user overrides"
+        );
+    }
+
+    #[test]
+    fn external_stream_acknowledgement_preserves_active_user_gesture() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 1));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        chain.acknowledge_editor_external_state_change(batch.publication_sequence);
+        assert!(
+            chain.editor_capture_token().is_none(),
+            "a vendor value cannot fabricate End for the user's active Begin"
+        );
+    }
+
+    #[test]
+    fn thousands_of_preset_gestures_recover_without_losing_an_active_user_boundary() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        for gesture in 1..4001 {
+            for kind in [
+                SandboxEditorEventKind::BeginEdit,
+                SandboxEditorEventKind::PerformEdit,
+                SandboxEditorEventKind::EndEdit,
+            ] {
+                chain
+                    .transport
+                    .push_editor_event(editor_event(kind, gesture));
+            }
+        }
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(batch.dropped > 10_000);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        let token = chain.editor_capture_token().unwrap();
+        assert!(token.requires_authoritative_commit());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 5000));
+        for gesture in 6000..10000 {
+            chain
+                .transport
+                .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, gesture));
+        }
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!chain.editor_capture_token_is_current(token));
+        assert!(!chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 5000));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn restart_notification_and_vendor_stream_preserve_real_gesture_commit_ack() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        // ExternalState is also restartComponent(kParamValuesChanged).
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        let token = chain.editor_capture_token().unwrap();
+        assert!(token.requires_authoritative_commit());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_none());
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 42));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(
+            chain.editor_capture_token().is_none(),
+            "End waits for CommandBus commit acknowledgement"
+        );
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
+        assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn vendor_notifications_after_close_allow_reopen_without_false_uncertainty() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::ExternalState, 0));
+        assert!(chain.acknowledge_editor_close(batch.publication_sequence));
+        chain.attach_editor_consumer();
+        assert!(chain.editor_capture_token().is_some());
+    }
+
+    #[test]
+    fn vendor_callbacks_without_an_editor_are_absorbed_for_authoritative_capture() {
         let chain = SandboxGainChain::local_fallback(0);
         assert!(chain.editor_capture_token().is_some());
 
         chain
             .transport
             .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 1));
-        assert!(chain.editor_capture_token().is_none());
-        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
-        assert_eq!(batch.events.len(), 1);
-        // A PerformEdit without its BeginEdit means the host cannot prove that
-        // this was outside an active gesture.
-        assert!(chain.editor_capture_token().is_none());
+        let token = chain
+            .editor_capture_token()
+            .expect("an unattended callback is opaque vendor state");
+        assert!(token.requires_authoritative_commit());
+        assert!(chain.editor_capture_token_is_current(token));
+        assert!(chain.acknowledge_authoritative_editor_state(token));
+        assert!(
+            !chain
+                .editor_capture_token()
+                .unwrap()
+                .requires_authoritative_commit()
+        );
     }
 
     #[test]
     fn capture_token_tracks_drained_gesture_begin_and_end() {
         let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
         chain
             .transport
             .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 17));
@@ -7566,6 +8408,19 @@ mod editor_event_tests {
             .transport
             .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 18));
         assert!(!chain.editor_capture_token_is_current(token));
+    }
+
+    #[test]
+    fn unattended_begin_is_vendor_state_without_fabricating_a_user_end() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        let token = chain
+            .editor_capture_token()
+            .expect("no editor consumer owns a user gesture");
+        assert!(chain.editor_capture_token_is_current(token));
+        assert!(chain.acknowledge_authoritative_editor_state(token));
     }
 
     #[test]
@@ -7608,8 +8463,9 @@ mod editor_event_tests {
     }
 
     #[test]
-    fn event_overflow_keeps_capture_unavailable_until_editor_close_boundary() {
+    fn event_overflow_recovers_at_an_authoritative_state_boundary() {
         let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
         for index in 0..=(MAX_EDITOR_EVENTS as u64) {
             chain
                 .transport
@@ -7618,14 +8474,35 @@ mod editor_event_tests {
         let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
         assert!(batch.dropped > 0);
         assert!(chain.editor_capture_token().is_none());
+        assert!(chain.acknowledge_editor_external_state_change(batch.publication_sequence));
+        let token = chain
+            .editor_capture_token()
+            .expect("overflow is now drained");
+        assert!(token.requires_authoritative_commit());
+        assert!(chain.acknowledge_authoritative_editor_state(token));
+    }
+
+    #[test]
+    fn explicit_open_editor_gesture_remains_blocked_until_host_acknowledgement() {
+        let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::BeginEdit, 42));
+        chain
+            .transport
+            .push_editor_event(editor_event(SandboxEditorEventKind::PerformEdit, 42));
+        let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
+        assert!(!batch.capture_uncertain);
+        assert!(chain.editor_capture_token().is_none());
 
         chain
             .transport
-            .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
+            .push_editor_event(editor_event(SandboxEditorEventKind::EndEdit, 42));
         let batch = chain.drain_editor_events(MAX_EDITOR_EVENTS);
         assert!(chain.editor_capture_token().is_none());
-        assert!(batch.capture_uncertain);
-        assert!(!chain.acknowledge_editor_close(batch.publication_sequence));
+        assert!(chain.acknowledge_editor_events(batch.publication_sequence));
+        assert!(chain.editor_capture_token().is_some());
     }
 
     #[test]
@@ -7648,6 +8525,7 @@ mod editor_event_tests {
     #[test]
     fn editor_close_preserves_events_for_supervisor_before_close_boundary() {
         let mut chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
         chain.cross_process = true;
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
         let (response_tx, response_rx) = std::sync::mpsc::sync_channel(1);
@@ -7688,6 +8566,7 @@ mod editor_event_tests {
     #[test]
     fn closed_editor_boundary_requires_consumer_ack_after_drain() {
         let chain = SandboxGainChain::local_fallback(0);
+        chain.attach_editor_consumer();
         chain
             .transport
             .push_editor_event(editor_event(SandboxEditorEventKind::WindowClosed, 0));
@@ -8306,7 +9185,91 @@ mod bounded_control_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, windows))]
+mod windows_child_containment_tests {
+    use super::{contain_child, sandbox_command};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn sandbox_child_has_no_console_and_preserves_piped_stdout() {
+        // Observe the child's actual console association instead of checking flags.
+        let probe = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; [Console]::WriteLine([ConsoleProbe]::GetConsoleWindow().ToInt64())"#;
+        let output = sandbox_command(std::path::Path::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", probe])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("launch console probe");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+    }
+
+    #[test]
+    fn contained_children_die_with_a_killed_supervisor() {
+        const CHILD_MARKER: &str = "FLOAT_SANDBOX_CONTAINMENT_SUPERVISOR";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            // Supervisor role: start a long-lived plug-in stand-in, contain it,
+            // report its pid and wait to be killed.
+            let mut child = Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .expect("spawn stand-in");
+            contain_child(&child);
+            println!("grandchild {}", child.id());
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+
+        let mut supervisor = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "windows_child_containment_tests::contained_children_die_with_a_killed_supervisor",
+                "--nocapture",
+            ])
+            .env(CHILD_MARKER, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn supervisor");
+        let mut reader = BufReader::new(supervisor.stdout.take().unwrap());
+        let grandchild = loop {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "supervisor exited"
+            );
+            if let Some(pid) = line.trim().strip_prefix("grandchild ") {
+                break pid.parse::<u32>().unwrap();
+            }
+        };
+        assert!(process_alive(grandchild));
+        supervisor.kill().unwrap();
+        supervisor.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_alive(grandchild) {
+            assert!(
+                Instant::now() < deadline,
+                "contained child {grandchild} outlived its supervisor"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod au_stdout_isolation_tests {
     use super::separate_plugin_stdout;
     use std::io::Write;
@@ -8321,6 +9284,14 @@ mod au_stdout_isolation_tests {
         if std::env::var_os(CHILD_MARKER).is_some() {
             let mut protocol = separate_plugin_stdout().expect("split AU stdout");
             println!("{NOISE}");
+            // Vendor DLLs write through the C runtime, not Rust's stdout.
+            let crt_noise = std::ffi::CString::new(NOISE).expect("marker has no NUL");
+            // SAFETY: `puts` reads one NUL-terminated string; `fflush(NULL)`
+            // flushes every C stream and takes no other pointer.
+            unsafe {
+                libc::puts(crt_noise.as_ptr());
+                libc::fflush(std::ptr::null_mut());
+            }
             writeln!(protocol, "{PROTOCOL}").expect("write protocol marker");
             protocol.flush().expect("flush protocol marker");
             return;

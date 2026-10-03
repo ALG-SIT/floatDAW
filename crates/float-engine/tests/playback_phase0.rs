@@ -1623,7 +1623,13 @@ fn sandbox_gain_test_runs_in_live_compiled_graph_and_offline_matches_rt() {
     let offline = service.render_current(0, 256).unwrap();
     let other_range = service.render_current(0, 384).unwrap();
     let offline_repeat = service.render_current(0, 256).unwrap();
-    assert!(offline.warnings.is_empty());
+    assert_eq!(
+        offline.warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: instance,
+        }]
+    );
     assert!(offline.samples[..256].iter().all(|sample| *sample == 0.0));
     assert!(offline.samples[256..].iter().all(|sample| *sample == 0.125));
     assert!(offline.samples.iter().any(|sample| *sample != 0.0));
@@ -1773,10 +1779,12 @@ fn a_foreign_vst3_instrument_renders_midi_notes_in_the_compiled_graph() {
     )
     .unwrap();
     let rendered = service.render_current(0, 4_096).unwrap();
-    assert!(
-        rendered.warnings.is_empty(),
-        "instrument did not instantiate: {:?}",
-        rendered.warnings
+    assert_eq!(
+        rendered.warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: InstanceId::from_uuid(Uuid::from_u128(7_061)),
+        }]
     );
     // Proof that a live child is doing the work: a bypassed or missing plug-in
     // would report Unavailable here and the audio below would be the built-in
@@ -1891,7 +1899,13 @@ fn a_midi_track_with_a_foreign_effect_still_renders_its_preview_tone() {
     )
     .unwrap();
     let rendered = service.render_current(0, 4_096).unwrap();
-    assert!(rendered.warnings.is_empty(), "{:?}", rendered.warnings);
+    assert_eq!(
+        rendered.warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: InstanceId::from_uuid(Uuid::from_u128(7_071)),
+        }]
+    );
     assert!(
         rendered.samples.iter().any(|sample| *sample != 0.0),
         "the preview tone was swallowed by an effect that generates nothing"
@@ -2120,11 +2134,17 @@ fn sdk_again_runs_in_child_over_shared_memory_live_compiled_graph() {
     )
     .unwrap();
     let first = service.render_current(0, 128).unwrap();
-    assert!(first.warnings.is_empty());
+    assert_eq!(
+        first.warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: instance,
+        }]
+    );
     assert!(first.samples.iter().all(|sample| *sample == 0.0));
     thread::sleep(std::time::Duration::from_millis(20));
     let offline = service.render_current(128, 128).unwrap();
-    assert!(offline.warnings.is_empty());
+    assert_eq!(offline.warnings, first.warnings);
     assert!(
         offline
             .samples
@@ -3697,6 +3717,7 @@ fn preset_load_graph_swaps_and_undo_restores_state_ref_audio() {
                 vec![Command::LoadPluginPreset(LoadPluginPreset {
                     instance,
                     preset_ref: state_ref.hash.clone(),
+                    clear_parameter_overrides: false,
                 })],
             ),
             ApplyContext::execute(

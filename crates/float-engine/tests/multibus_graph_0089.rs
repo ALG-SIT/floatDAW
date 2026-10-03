@@ -1315,7 +1315,13 @@ fn offline_service_render_current_matches_render_offline_block() {
     let service = EngineService::new(float_core::CommandBus::new(project), playback, 64).unwrap();
 
     let service_out = service.render_current(0, 256).unwrap();
-    assert!(service_out.warnings.is_empty());
+    assert_eq!(
+        service_out.warnings,
+        vec![float_engine::GraphCompileWarning {
+            code: "plugin_load_readiness_unverified",
+            instance_id: inst,
+        }]
+    );
 
     assert!(
         offline_block_out.iter().any(|sample| *sample != 0.0),

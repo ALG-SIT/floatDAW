@@ -15,12 +15,19 @@ pub struct NativePluginEditor {
 impl NativePluginEditor {
     /// Opens or focuses the child-owned native view.
     pub fn open(&self, title: &str) -> Result<(i32, i32), SandboxError> {
-        if let Some(size) = self.chain.editor_status()? {
-            self.chain.focus_editor()?;
-            Ok(size)
-        } else {
-            self.chain.open_editor(title)
+        self.chain.attach_editor_consumer();
+        let result = (|| {
+            if let Some(size) = self.chain.editor_status()? {
+                self.chain.focus_editor()?;
+                Ok(size)
+            } else {
+                self.chain.open_editor(title)
+            }
+        })();
+        if result.is_err() {
+            self.chain.detach_editor_consumer_after_failed_open();
         }
+        result
     }
     /// Closes only the native view.
     pub fn close(&self) -> Result<(), SandboxError> {
@@ -34,6 +41,14 @@ impl NativePluginEditor {
     pub fn drain_events(&self, maximum: usize) -> SandboxEditorEventBatch {
         self.chain.drain_editor_events(maximum)
     }
+    /// Whether this callback represents opaque vendor state, without a user gesture.
+    pub fn is_external_event(&self, kind: SandboxEditorEventKind) -> bool {
+        self.chain.is_external_editor_event(kind)
+    }
+    /// Whether a real user gesture still awaits its End callback.
+    pub fn has_active_user_gesture(&self) -> bool {
+        self.chain.editor_has_active_user_gesture()
+    }
     /// Acknowledges events after their CommandBus effects and rollbacks finish.
     pub fn acknowledge_events(&self, publication_sequence: u64) -> bool {
         self.chain.acknowledge_editor_events(publication_sequence)
@@ -45,6 +60,11 @@ impl NativePluginEditor {
     /// Acknowledges close after the consumer commits or rolls back its gestures.
     pub fn acknowledge_close(&self, publication_sequence: u64) -> bool {
         self.chain.acknowledge_editor_close(publication_sequence)
+    }
+    /// Treats an overflow or orphan callback burst as opaque vendor state.
+    pub fn acknowledge_external_state_change(&self, publication_sequence: u64) -> bool {
+        self.chain
+            .acknowledge_editor_external_state_change(publication_sequence)
     }
     /// Keeps capture blocked after an unsafe or failed rollback.
     pub fn mark_capture_uncertain(&self) {

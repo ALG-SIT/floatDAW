@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Knob from "./Knob";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry } from "../types";
+import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry, PluginCatalogSnapshot } from "../types";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
@@ -34,6 +34,8 @@ export interface SettingsModalProps {
   onClose: () => void;
   initialTab?: SettingsTab;
   onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
+  onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
+  onPluginScanStarted?: () => void;
 }
 
 const TABS: SettingsTab[] = ["general", "audio", "plugins", "ai"];
@@ -56,6 +58,8 @@ export default function SettingsModal({
   onClose,
   initialTab,
   onInsertPlugin,
+  onPluginCatalogChange,
+  onPluginScanStarted,
 }: SettingsModalProps) {
   const { language, t } = useI18n();
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "general");
@@ -461,6 +465,8 @@ export default function SettingsModal({
           <PluginsSettingsSection
             settings={settings}
             onInsertPlugin={onInsertPlugin}
+            onPluginCatalogChange={onPluginCatalogChange}
+            onPluginScanStarted={onPluginScanStarted}
           />
         )}
 

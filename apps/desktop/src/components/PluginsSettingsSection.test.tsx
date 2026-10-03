@@ -180,6 +180,41 @@ describe("PluginsSettingsSection", () => {
     expect(container.textContent).not.toContain("Diva");
   });
 
+  it("accepts and filters the Rust midi_effect wire value", async () => {
+    const midiEffect: PluginCatalogEntry = {
+      id: "vst3:0123456789ABCDEF0123456789ABCDEF",
+      backend: "vst3",
+      name: "Real-shaped MIDI Transform",
+      role: "midi_effect",
+      available: true,
+      enabled: true,
+      bundle_path: "C:\\Program Files\\Common Files\\VST3\\Vendor\\MidiTransform.vst3",
+    };
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_plugin_catalog") {
+        return {
+          plugins: [defaultCatalog.plugins[0], midiEffect],
+          status: { phase: "ready", scan_id: 7, discovered: 2, error: null },
+        } satisfies PluginCatalogSnapshot;
+      }
+      if (cmd === "get_app_settings") {
+        return { plugins: { vst3_paths: [], clap_paths: [], disabled: [] } };
+      }
+      return null;
+    });
+
+    await renderSection();
+    const roleSelect = container.querySelectorAll(".plugins-filter-select")[1] as HTMLSelectElement;
+    await act(async () => {
+      setNativeInputValue(roleSelect, "midi_effect");
+    });
+
+    expect(container.textContent).toContain("Real-shaped MIDI Transform");
+    const roleBadge = container.querySelector(".plugin-badge.role-midi_effect");
+    expect(roleBadge?.textContent).toBe("MIDI");
+    expect(container.textContent).not.toContain("Pro-Q 3");
+  });
+
   it("renders empty state when catalog is empty and offers scan", async () => {
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
@@ -201,6 +236,8 @@ describe("PluginsSettingsSection", () => {
   it("starts background scan and polls until completion", async () => {
     let currentPhase: "idle" | "scanning" | "ready" = "idle";
     let discovered = 0;
+    const onPluginCatalogChange = vi.fn();
+    const onPluginScanStarted = vi.fn();
 
     mockInvoke.mockImplementation(async (cmd) => {
       if (cmd === "get_plugin_catalog") {
@@ -226,7 +263,7 @@ describe("PluginsSettingsSection", () => {
       return null;
     });
 
-    await renderSection();
+    await renderSection({ onPluginCatalogChange, onPluginScanStarted });
 
     const scanBtn = container.querySelector(".btn-scan-plugins") as HTMLButtonElement;
     expect(scanBtn).toBeTruthy();
@@ -236,6 +273,7 @@ describe("PluginsSettingsSection", () => {
     });
 
     expect(mockInvoke).toHaveBeenCalledWith("start_plugin_scan");
+    expect(onPluginScanStarted).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Scanning…");
 
     // Advance 500ms to poll get_plugin_scan_status
@@ -246,6 +284,10 @@ describe("PluginsSettingsSection", () => {
     // Scan should now be complete and catalog reloaded
     expect(container.textContent).toContain("Catalog ready (4 plugins)");
     expect(container.textContent).toContain("Pro-Q 3");
+    expect(onPluginCatalogChange).toHaveBeenLastCalledWith(expect.objectContaining({
+      plugins: defaultCatalog.plugins,
+      status: expect.objectContaining({ phase: "ready" }),
+    }));
   });
 
   it("shows visible error on scan failure and timeout with retry option", async () => {

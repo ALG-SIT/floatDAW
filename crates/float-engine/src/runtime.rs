@@ -536,6 +536,7 @@ impl PlaybackRuntime {
             return crate::graph::ExternalPluginStateCapture {
                 states: Vec::new(),
                 failed_instances,
+                sandbox_boundaries: Vec::new(),
             };
         };
         while self.rt_metrics.callback_active.load(Ordering::Acquire) {

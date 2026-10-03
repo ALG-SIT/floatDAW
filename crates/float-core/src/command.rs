@@ -116,6 +116,11 @@ pub enum CommandError {
     /// A track cannot contain more than one instrument.
     #[error("track {0:?} cannot contain multiple instruments")]
     MultipleInstruments(TrackId),
+    /// A native plug-in role could not be resolved on a track containing an instrument.
+    #[error(
+        "plug-in role is unresolved on instrument track {0:?}; scan or retry the plug-in first"
+    )]
+    PluginRoleUnresolved(TrackId),
     /// An effect instance identifier was already present.
     #[error("effect instance {0:?} already exists")]
     DuplicateEffect(InstanceId),
@@ -1006,7 +1011,8 @@ pub struct SetMidiEventValue {
     pub value: u16,
 }
 
-/// v2 §3.2: planned effect insertion.
+/// Inserts one plug-in instance at a chain slot.
+/// CommandBus rejects a second instrument using built-in and host-resolved roles.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InsertEffect {
     /// Destination track.
@@ -1057,9 +1063,18 @@ pub struct LoadPluginPreset {
     pub instance: InstanceId,
     /// Provider-defined preset reference.
     pub preset_ref: String,
+    /// Whether this authoritative captured state supersedes persisted parameter
+    /// overrides. This is reserved for the CommandBus maintenance capture path;
+    /// ordinary user preset loads retain their existing override semantics.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_parameter_overrides: bool,
 }
 
-/// v2 §3.2: planned destructive chain replacement.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Replaces a chain, rejecting multiple built-in or host-resolved instruments.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplacePluginChain {
     /// Track whose chain would be replaced.
@@ -2301,9 +2316,13 @@ pub(crate) fn apply_command(command: &Command, project: &mut Project) -> Result<
                 .set_media_slot(command.slot as usize, command.media);
         }
         Command::LoadPluginPreset(command) => {
-            find_effect_mut(project, command.instance)?.set_state_ref(StateBlobRef {
+            let effect = find_effect_mut(project, command.instance)?;
+            effect.set_state_ref(StateBlobRef {
                 hash: command.preset_ref.clone(),
             });
+            if command.clear_parameter_overrides {
+                effect.clear_params();
+            }
         }
         Command::ReplacePluginChain(command) => {
             let track = project

@@ -469,12 +469,12 @@ impl Vst3Processor {
         ffi::restart_component(self.owner.raw);
     }
 
-    /// Clears processor history by cycling processing and active state.
+    /// Clears processor history by cycling processing while remaining active.
     ///
-    /// The component state is not replaced, so sample-based instruments keep
-    /// their loaded programs while their delay/voice history is reset.
+    /// Neither component activation nor saved state is changed. Deactivating a
+    /// sample instrument may restart asynchronous loading before an offline pass.
     pub fn reset(&mut self) -> Result<(), Vst3Error> {
-        ffi::restart_component_result(self.owner.raw)
+        ffi::reset_processing_result(self.owner.raw)
             .then_some(())
             .ok_or_else(|| Vst3Error::Runtime {
                 reason: "failed to reset VST3 processor".to_owned(),
@@ -635,11 +635,12 @@ impl Vst3Processor {
         self.editor_host().create_view()
     }
 
-    /// Returns a non-owning main-thread editor host.
+    /// Returns a main-thread controller host that retains the native owner.
     ///
-    /// The returned host is valid only while this processor remains alive on
-    /// its worker thread. It lets the child main thread create a view lazily
-    /// without moving the processor or making a second instance.
+    /// Retain this host on the creating thread until after the processing worker
+    /// has joined, even without an editor. The final native disconnect/terminate
+    /// then runs on that thread. It also supports lazy view creation without
+    /// moving the processor or making a second instance.
     pub fn editor_host(&self) -> Vst3EditorHost {
         Vst3EditorHost {
             owner: Arc::clone(&self.owner),
@@ -647,7 +648,7 @@ impl Vst3Processor {
     }
 }
 
-/// Non-owning main-thread access to one processor's VST3 controller.
+/// Main-thread access that retains one processor's VST3 controller and owner.
 pub struct Vst3EditorHost {
     owner: Arc<Vst3ProcessorOwner>,
 }
@@ -797,12 +798,63 @@ impl Vst3View {
         }
     }
 
+    /// Returns whether the plug-in permits user-driven editor resizing.
+    pub fn can_resize(&self) -> bool {
+        // SAFETY: raw is a valid IPlugView.
+        unsafe { ffi::float_vst3_view_can_resize(self.raw) == 1 }
+    }
+
+    /// Applies the plug-in's editor size constraint to a proposed client size.
+    pub fn constrain_size(&self, width: i32, height: i32) -> Result<(i32, i32), Vst3Error> {
+        let mut width = width;
+        let mut height = height;
+        // SAFETY: raw is a valid IPlugView and both dimensions are live locals.
+        let ok = unsafe {
+            ffi::float_vst3_view_check_size_constraint(self.raw, &mut width, &mut height)
+        };
+        if ok == 1 {
+            Ok((width, height))
+        } else {
+            Err(Vst3Error::Runtime {
+                reason: "plug-in rejected editor size".to_owned(),
+            })
+        }
+    }
+
+    /// Notifies a view that supports `IPlugViewContentScaleSupport` of its DPI scale.
+    ///
+    /// Views that do not expose the optional interface accept this as a no-op.
+    pub fn set_content_scale_factor(&self, factor: f32) -> Result<(), Vst3Error> {
+        self.try_set_content_scale_factor(factor).map(|_| ())
+    }
+
+    /// Requests content scaling on the UI thread and reports explicit support.
+    ///
+    /// `Ok(true)` means the view returned `kResultTrue` and owns scaling of its
+    /// dimensions and content. `Ok(false)` means the optional interface is absent.
+    /// Rejection (including `kNotImplemented`) is an error, not support.
+    pub fn try_set_content_scale_factor(&self, factor: f32) -> Result<bool, Vst3Error> {
+        // SAFETY: raw is a valid IPlugView and the bridge validates the factor.
+        let ok = unsafe { ffi::float_vst3_view_set_content_scale_factor(self.raw, factor) };
+        match ok {
+            1 => Ok(true),
+            2 => Ok(false),
+            _ => Err(Vst3Error::Runtime {
+                reason: "plug-in rejected editor content scale".to_owned(),
+            }),
+        }
+    }
+
     /// Attaches the view to a child-owned native content view.
     pub fn attached_to_native_view(
         &self,
         native_view: *mut std::ffi::c_void,
     ) -> Result<(), Vst3Error> {
-        self.attached(native_view as usize, "NSView")
+        #[cfg(windows)]
+        let platform_type = "HWND";
+        #[cfg(not(windows))]
+        let platform_type = "NSView";
+        self.attached(native_view as usize, platform_type)
     }
 
     /// Installs an `IPlugFrame` that forwards plug-in resize requests to the
@@ -953,6 +1005,27 @@ pub enum Vst3Error {
     },
 }
 
+/// Ends the current process after a plug-in has been used, skipping vendor teardown.
+///
+/// Call this only from a child process that has already written its result
+/// and torn down every processor. On Windows `ExitProcess` (and so
+/// `std::process::exit`) still runs each loaded DLL's `DLL_PROCESS_DETACH`,
+/// where vendor code can crash after the host is done with it — Massive X
+/// asserts in its bundled ZeroMQ — turning a complete scan into an apparent
+/// crash. Elsewhere this is the ordinary exit path.
+pub fn terminate_without_teardown(code: i32) -> ! {
+    #[cfg(all(windows, float_vst3_sdk_bridge))]
+    {
+        unsafe extern "C" {
+            fn float_vst3_terminate_process(code: i32);
+        }
+        // SAFETY: the bridge function only calls TerminateProcess on the
+        // current-process pseudo-handle and takes no pointers.
+        unsafe { float_vst3_terminate_process(code) };
+    }
+    std::process::exit(code)
+}
+
 #[cfg(float_vst3_sdk_bridge)]
 mod ffi {
     use std::ffi::{CStr, CString};
@@ -1068,6 +1141,7 @@ mod ffi {
             handle: *mut FloatVst3Handle,
         ) -> c_ulonglong;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
+        fn float_vst3_reset_processing(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
@@ -1172,6 +1246,13 @@ mod ffi {
             height: *mut c_int,
         ) -> c_int;
         pub fn float_vst3_view_on_size(view: *mut c_void, width: c_int, height: c_int) -> c_int;
+        pub fn float_vst3_view_can_resize(view: *mut c_void) -> c_int;
+        pub fn float_vst3_view_check_size_constraint(
+            view: *mut c_void,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> c_int;
+        pub fn float_vst3_view_set_content_scale_factor(view: *mut c_void, factor: f32) -> c_int;
         pub fn float_vst3_view_attached_native(
             view: *mut c_void,
             parent: *mut c_void,
@@ -1429,6 +1510,12 @@ mod ffi {
 
     pub fn restart_component_result(raw: *mut FloatVst3Handle) -> bool {
         !raw.is_null() && unsafe { float_vst3_restart_component(raw) } == 1
+    }
+
+    pub fn reset_processing_result(raw: *mut FloatVst3Handle) -> bool {
+        // SAFETY: the owning Vst3Processor holds a live handle; its worker
+        // serializes reset with process and destruction. Null is rejected.
+        !raw.is_null() && unsafe { float_vst3_reset_processing(raw) } == 1
     }
 
     pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
@@ -1891,6 +1978,10 @@ mod ffi {
         false
     }
 
+    pub fn reset_processing_result(_raw: *mut FloatVst3Handle) -> bool {
+        false
+    }
+
     pub fn set_editor_event_sink(
         _raw: *mut FloatVst3Handle,
         _context: *mut std::ffi::c_void,
@@ -2053,6 +2144,22 @@ mod ffi {
     ) -> std::os::raw::c_int {
         0
     }
+    pub unsafe fn float_vst3_view_can_resize(_view: *mut std::ffi::c_void) -> i32 {
+        0
+    }
+    pub unsafe fn float_vst3_view_check_size_constraint(
+        _view: *mut std::ffi::c_void,
+        _width: *mut std::os::raw::c_int,
+        _height: *mut std::os::raw::c_int,
+    ) -> i32 {
+        0
+    }
+    pub unsafe fn float_vst3_view_set_content_scale_factor(
+        _view: *mut std::ffi::c_void,
+        _factor: f32,
+    ) -> i32 {
+        0
+    }
     pub unsafe fn float_vst3_view_attached_native(
         _view: *mut std::ffi::c_void,
         _parent: *mut std::ffi::c_void,
@@ -2083,6 +2190,40 @@ mod ffi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(float_vst3_sdk_bridge)]
+    fn connection_proxy_contract(scenario: i32) {
+        unsafe extern "C" {
+            fn float_vst3_test_connection_proxy(scenario: i32) -> i32;
+        }
+        // SAFETY: the probe owns its endpoints/messages, joins its worker, and
+        // releases all proxy references before returning. No pointers escape.
+        assert_eq!(unsafe { float_vst3_test_connection_proxy(scenario) }, 1);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_delivers_ui_messages_synchronously_in_order() {
+        connection_proxy_contract(0);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_rejects_worker_notify_without_touching_message() {
+        connection_proxy_contract(1);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_disconnect_disables_both_directions_and_releases_references() {
+        connection_proxy_contract(2);
+    }
+
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn connection_proxy_failed_connect_rolls_back_retained_reference() {
+        connection_proxy_contract(3);
+    }
 
     #[cfg(float_vst3_sdk_bridge)]
     #[test]
@@ -2307,6 +2448,13 @@ mod tests {
         second.set_state(&loaded).unwrap();
         let mut second_left = [0.0_f32; 128];
         let mut second_right = [0.0_f32; 128];
+        second.reset().unwrap();
+        second
+            .process(&input, &input, &mut second_left, &mut second_right)
+            .unwrap();
+        assert_eq!(first_left, second_left);
+        assert_eq!(first_right, second_right);
+        second.reset().unwrap();
         second
             .process(&input, &input, &mut second_left, &mut second_right)
             .unwrap();
@@ -2363,6 +2511,49 @@ mod tests {
         if let Some(adelay) = sdk_bundle_or_skip("ADelay", discover_adelay_bundle()) {
             let adelay = Vst3Processor::load(&adelay, 48_000.0, 128, std::ptr::null_mut()).unwrap();
             assert_eq!(adelay.latency_samples(), 0);
+        }
+    }
+}
+
+/// UI-thread scope attributing native Windows input dispatch to VST3 gestures.
+///
+/// Create only around an actual keyboard/pointer message dispatch, never on an
+/// audio/processing thread. The guard cannot move to another thread. A vendor
+/// preset restart fences callbacks from its own browser input as external state.
+#[cfg(windows)]
+pub struct Vst3EditorInputScope {
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(windows, float_vst3_sdk_bridge))]
+unsafe extern "C" {
+    fn float_vst3_editor_input_begin();
+    fn float_vst3_editor_input_end();
+}
+
+#[cfg(windows)]
+impl Vst3EditorInputScope {
+    /// Enters one native UI input dispatch until this thread-bound guard drops.
+    pub fn enter() -> Self {
+        #[cfg(float_vst3_sdk_bridge)]
+        // SAFETY: the bridge updates an atomic generation and this thread's
+        // bounded dispatch depth. No pointer, allocation or blocking call is used.
+        unsafe {
+            float_vst3_editor_input_begin();
+        }
+        Self {
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Vst3EditorInputScope {
+    fn drop(&mut self) {
+        #[cfg(float_vst3_sdk_bridge)]
+        // SAFETY: the non-Send guard balances enter on the same UI thread.
+        unsafe {
+            float_vst3_editor_input_end();
         }
     }
 }

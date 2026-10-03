@@ -15,6 +15,8 @@ import { Icon } from "./Icon";
 export interface PluginsSettingsSectionProps {
   settings?: AppSettings;
   onInsertPlugin?: (plugin: PluginCatalogEntry) => void;
+  onPluginCatalogChange?: (catalog: PluginCatalogSnapshot) => void;
+  onPluginScanStarted?: () => void;
   pollIntervalMs?: number;
 }
 
@@ -27,6 +29,8 @@ const DEFAULT_PREFERENCES: PluginSettings = {
 export function PluginsSettingsSection({
   settings,
   onInsertPlugin,
+  onPluginCatalogChange,
+  onPluginScanStarted,
   pollIntervalMs = 800,
 }: PluginsSettingsSectionProps) {
   const { t } = useI18n();
@@ -43,6 +47,10 @@ export function PluginsSettingsSection({
   const [newClapPath, setNewClapPath] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+
+  useEffect(() => {
+    if (catalog) onPluginCatalogChange?.(catalog);
+  }, [catalog, onPluginCatalogChange]);
 
   const activeRef = useRef(true);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,6 +154,7 @@ export function PluginsSettingsSection({
     try {
       const status = await invoke<PluginScanStatus>("start_plugin_scan");
       if (!activeRef.current) return;
+      onPluginScanStarted?.();
       if (status && typeof status === "object" && "phase" in status) {
         setCatalog((prev) => (prev ? { ...prev, status } : null));
       }
@@ -155,7 +164,7 @@ export function PluginsSettingsSection({
         setActionError(t("plugins.statusFailed", { message: String(err) }));
       }
     }
-  }, [t]);
+  }, [onPluginScanStarted, t]);
 
   // Save updated preferences via dedicated command and update local catalog enablement
   const savePreferences = useCallback(
@@ -368,7 +377,7 @@ export function PluginsSettingsSection({
           <option value="all">{t("plugins.roleFilterAll")}</option>
           <option value="effect">{t("plugins.roleEffect")}</option>
           <option value="instrument">{t("plugins.roleInstrument")}</option>
-          <option value="midi">{t("plugins.roleMidi")}</option>
+          <option value="midi_effect">{t("plugins.roleMidi")}</option>
         </select>
       </div>
 
@@ -436,7 +445,7 @@ export function PluginsSettingsSection({
                         <span className={`plugin-badge role-${plugin.role}`}>
                           {plugin.role === "instrument"
                             ? t("plugins.roleInstrument")
-                            : plugin.role === "midi"
+                            : plugin.role === "midi_effect"
                             ? t("plugins.roleMidi")
                             : t("plugins.roleEffect")}
                         </span>

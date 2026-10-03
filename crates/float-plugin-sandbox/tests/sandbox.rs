@@ -725,6 +725,20 @@ fn vst3_instrument_child_renders_notes_from_the_sample_offset_queue() {
     }
     assert!(audible, "a held note produced silence through the sandbox");
     assert!(output.iter().all(|sample| sample.is_finite()));
+    let peak = output
+        .iter()
+        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    let rms = (output
+        .iter()
+        .map(|sample| f64::from(*sample).powi(2))
+        .sum::<f64>()
+        / output.len() as f64)
+        .sqrt();
+    eprintln!(
+        "SDK synth final block: peak={peak:.8} rms={rms:.8} health={:?} underruns={}",
+        chain.poll_health(),
+        chain.underrun_count()
+    );
 }
 
 #[test]
@@ -952,7 +966,11 @@ fn vst3_dynamic_latency_pdc_resolution() {
 
     let input = [1.0; 256];
     let mut output = [0.0; 256];
-    for _ in 0..10 {
+    // The latency change crosses process -> restartComponent -> main-thread
+    // service -> shared memory. Poll to a bounded deadline instead of a fixed
+    // block count so a loaded machine does not miss the window.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while chain.dynamic_latency_samples() == initial_lat && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
         chain.poll_health();
@@ -985,7 +1003,9 @@ fn vst3_latency_clamp_surfacing() {
 
     let input = [1.0; 256];
     let mut output = [0.0; 256];
-    for _ in 0..15 {
+    // Bounded poll, as in vst3_dynamic_latency_pdc_resolution.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !chain.is_latency_clamped() && std::time::Instant::now() < deadline {
         let _ = chain.process_interleaved_block_rt(&input, &mut output);
         std::thread::sleep(Duration::from_millis(15));
         chain.poll_health();

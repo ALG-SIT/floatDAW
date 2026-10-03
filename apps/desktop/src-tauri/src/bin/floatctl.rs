@@ -28,7 +28,7 @@ USAGE
 
   floatctl <target> <method> [json-params]
       Call any RPC/Tauri method by name. Params are one JSON object (snake_case keys).
-      e.g. floatctl --project P transport_control '{\"action\":{\"type\":\"seek\",\"sample\":0}}'
+      e.g. floatctl --project P transport_control '{\"action\":{\"action\":\"seek\",\"sample\":0}}'
 
   floatctl <target> <subcommand> ...
       describe                      list methods and param hints
@@ -40,7 +40,7 @@ USAGE
       capture PATH --seconds N      capture_start, wait, capture_stop → report
       events [--count N] [--seconds S]   subscribe and print events as JSON lines
       script FILE                   JSON-lines {\"method\",\"params\"} executed in order
-      shutdown                      ask the runtime to exit
+      shutdown                      exit; report discarded edits and autosave availability
 
 TARGET (one of)
   --project P            read P/.floatdaw/automation.json
@@ -205,6 +205,65 @@ impl Connection {
         })
     }
 
+    /// Prints runtime events from the HTTP shim's SSE stream as JSON lines.
+    ///
+    /// Windows has no Unix socket, so this is the `events` subcommand's only
+    /// transport there; each `data:` frame is one `{"event","payload"}` object.
+    #[cfg(windows)]
+    fn stream_events(&self, count: Option<usize>, duration: Option<Duration>) {
+        let runtime = tokio::runtime::Runtime::new().unwrap_or_else(|error| fail(error));
+        let url = format!("{}/events", self.http_url.trim_end_matches('/'));
+        let token = self.token.clone();
+        let deadline = duration.map(|duration| tokio::time::Instant::now() + duration);
+        let result: Result<(), String> = runtime.block_on(async move {
+            let mut response = reqwest::Client::new()
+                .get(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            if !response.status().is_success() {
+                return Err(format!("HTTP {}", response.status()));
+            }
+            let mut pending = String::new();
+            let mut seen = 0usize;
+            loop {
+                if count.is_some_and(|max| seen >= max) {
+                    return Ok(());
+                }
+                let chunk = match deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline, response.chunk()).await {
+                            Ok(chunk) => chunk,
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                    None => response.chunk().await,
+                };
+                let Some(bytes) = chunk.map_err(|error| error.to_string())? else {
+                    return Ok(());
+                };
+                pending.push_str(&String::from_utf8_lossy(&bytes));
+                // SSE frames end with a blank line; comments (":") are keep-alives.
+                while let Some(end) = pending.find("\n\n") {
+                    let frame: String = pending.drain(..end + 2).collect();
+                    for line in frame.lines() {
+                        if let Some(data) = line.strip_prefix("data: ") {
+                            println!("{data}");
+                            seen += 1;
+                        }
+                    }
+                    if count.is_some_and(|max| seen >= max) {
+                        return Ok(());
+                    }
+                }
+            }
+        });
+        if let Err(error) = result {
+            fail(format!("events: {error}"));
+        }
+    }
+
     fn must(&mut self, method: &str, params: Value) -> Value {
         self.call(method, params)
             .unwrap_or_else(|error| fail(format!("{method}: {error}")))
@@ -243,7 +302,32 @@ fn launch(args: &[String]) {
             }
         }
     }
-    command.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    if wait {
+        command.stderr(Stdio::inherit());
+    } else {
+        // A detached runtime must not keep the caller's stderr open: a caller
+        // capturing floatctl's output (`subprocess.run(capture_output=True)`,
+        // `$(...)`, a pipe) would otherwise wait for EOF until the runtime exits.
+        let log = std::env::temp_dir().join(format!(
+            "floatctl-runtime-{}.log",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or_default()
+        ));
+        match std::fs::File::create(&log) {
+            Ok(file) => {
+                eprintln!("floatctl: runtime stderr -> {}", log.display());
+                command.stderr(file);
+            }
+            Err(_) => {
+                command.stderr(Stdio::null());
+            }
+        }
+        #[cfg(windows)]
+        stop_inheriting_console_handles();
+    }
     let mut child = command
         .spawn()
         .unwrap_or_else(|error| fail(format!("launch: {error}")));
@@ -264,6 +348,36 @@ fn launch(args: &[String]) {
     } else {
         // Deliberately detach: the headless runtime owns its lifetime via RPC `shutdown`.
         std::mem::forget(child);
+    }
+}
+
+/// Marks this process's own standard handles as non-inheritable.
+///
+/// Windows `CreateProcess` (as used by `std::process::Command`) hands every
+/// inheritable handle to the child, not just the stdio it was given. floatctl's
+/// stdout/stderr are usually inherited pipes from its caller, so a detached
+/// runtime would hold the caller's pipe open forever and `floatctl launch | …`
+/// or a captured `launch` never sees EOF. `Command` duplicates the handles it
+/// passes explicitly, so this does not affect the child's configured stdio.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn stop_inheriting_console_handles() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: GetStdHandle takes no pointers and returns this process's
+        // handle (or null/INVALID). SetHandleInformation only clears the
+        // inherit flag on that handle; failure leaves it unchanged.
+        unsafe {
+            let handle = GetStdHandle(id);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 
@@ -388,7 +502,12 @@ fn main() {
         }
         "events" => {
             #[cfg(windows)]
-            fail("events streaming is not yet available in the Windows floatctl client");
+            {
+                let count: Option<usize> = flag_value(&args, "--count");
+                let seconds: Option<f64> = flag_value(&args, "--seconds");
+                connection.stream_events(count, seconds.map(Duration::from_secs_f64));
+                return;
+            }
             #[cfg(unix)]
             {
                 let count: Option<usize> = flag_value(&args, "--count");

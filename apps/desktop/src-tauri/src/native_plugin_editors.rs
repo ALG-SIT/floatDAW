@@ -105,7 +105,7 @@ impl NativeEditors {
         operation()
     }
 
-    /// Returns false if this processor has no native view, allowing a generic editor.
+    /// Returns false when no usable native view opens, allowing a generic editor.
     pub(crate) fn open(
         &self,
         facade: &DesktopFacade,
@@ -171,19 +171,23 @@ impl NativeEditors {
                     // Let an already-closed window's supervisor consume its
                     // close boundary; sending another close could create a
                     // second boundary after the one it is acknowledging.
-                    stop_and_reap(session, false).map_err(str::to_owned)?;
+                    reap_before_reopen(stop_and_reap(session, false), || {
+                        editor.mark_capture_uncertain()
+                    });
                 }
             }
             Some(Err(session)) => {
-                stop_and_reap(session, true).map_err(str::to_owned)?;
+                reap_before_reopen(stop_and_reap(session, true), || {
+                    editor.mark_capture_uncertain()
+                });
             }
             None => {}
         }
         if editor.open(title).is_err() {
-            // Do not silently replace a failed native editor with generic controls.
-            // Sandbox errors can contain child-process details and are intentionally
-            // reduced to a user-safe message at this boundary.
-            return Err("native plugin editor could not be opened".into());
+            // A processor can advertise a view yet fail to attach it on this host.
+            // Preserve the existing generic-editor indication instead of turning
+            // that vendor-specific native failure into an application error.
+            return Ok(false);
         }
         let id = uuid::Uuid::new_v4();
         let stop = Arc::new(AtomicBool::new(false));
@@ -407,6 +411,19 @@ fn join_worker(
         .map_err(|_| "plugin editor lifecycle failed")?
 }
 
+/// Settles a previous session's outcome before a new window is opened.
+///
+/// The previous supervisor has already been joined and removed from the
+/// registry, so a failed close must not block the user forever: it used to
+/// return "plugin editor could not be closed" on every later open. The failure
+/// only means the close boundary could not be proven, so external-state
+/// capture stays blocked until the next clean boundary.
+fn reap_before_reopen(reaped: Result<(), &'static str>, mark_uncertain: impl FnOnce()) {
+    if reaped.is_err() {
+        mark_uncertain();
+    }
+}
+
 fn stop_and_reap(mut session: Session, request_stop: bool) -> Result<(), &'static str> {
     if request_stop {
         session.stop.store(true, Ordering::Release);
@@ -444,6 +461,32 @@ enum GestureEndAction {
     AbortBatch,
     ContinueNoop,
     CommitValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnsafeEditorEventAction {
+    CaptureExternalState,
+    CloseAndRollback,
+}
+
+fn unsafe_editor_event_action(
+    dropped: u64,
+    kind: Option<SandboxEditorEventKind>,
+    has_active_protected_gesture: bool,
+) -> UnsafeEditorEventAction {
+    if dropped > 0
+        || kind == Some(SandboxEditorEventKind::ExternalState)
+        || matches!(
+            kind,
+            Some(
+                SandboxEditorEventKind::PerformEdit | SandboxEditorEventKind::SyntheticPerformEdit
+            )
+        ) && !has_active_protected_gesture
+    {
+        UnsafeEditorEventAction::CaptureExternalState
+    } else {
+        UnsafeEditorEventAction::CloseAndRollback
+    }
 }
 
 fn gesture_end_action(
@@ -563,7 +606,7 @@ fn gesture_origin(kind: SandboxEditorEventKind) -> Option<GestureOrigin> {
         SandboxEditorEventKind::SyntheticBeginEdit
         | SandboxEditorEventKind::SyntheticPerformEdit
         | SandboxEditorEventKind::SyntheticEndEdit => Some(GestureOrigin::Synthetic),
-        SandboxEditorEventKind::WindowClosed => None,
+        SandboxEditorEventKind::WindowClosed | SandboxEditorEventKind::ExternalState => None,
     }
 }
 
@@ -858,6 +901,7 @@ fn supervise(
     let mut close_boundary_sequence = None;
     let mut close_boundary_uncertain = false;
     let mut editor_current = true;
+    let mut pending_external_state_sequence = None;
 
     loop {
         let mut close_requested = stop.load(Ordering::Acquire);
@@ -949,24 +993,35 @@ fn supervise(
         }
 
         let batch = editor.drain_events(128);
-        if batch.dropped > 0 {
-            // Lost event order makes both active and held previews uncertain.
-            editor.mark_capture_uncertain();
-            for (id, gesture) in gestures.drain() {
-                if !rollback(facade, instance, editor, id, &gesture) {
-                    editor.mark_capture_uncertain();
-                }
+        let unsafe_action = unsafe_editor_event_action(
+            batch
+                .dropped
+                .max(u64::from(pending_external_state_sequence.is_some())),
+            None,
+            !gestures.is_empty(),
+        );
+        if unsafe_action == UnsafeEditorEventAction::CaptureExternalState
+            && (batch.capture_uncertain
+                || (gestures.is_empty() && !editor.has_active_user_gesture()))
+            && !batch
+                .events
+                .iter()
+                .any(|event| event.kind == SandboxEditorEventKind::WindowClosed)
+        {
+            // A vendor preset can publish more callbacks than the gesture ring,
+            // or continue a burst while the host catches up. Rolling back the
+            // retained tail would apply stale project overrides over the vendor
+            // state. Discard parameter interpretation and recover with one full
+            // state capture while keeping the editor open.
+            if !editor.has_active_user_gesture() {
+                gestures.clear();
+                pending_synthetic.clear();
+                pending_ack_sequence = None;
             }
-            if !rollback_pending_synthetic(facade, instance, editor, &mut pending_synthetic) {
-                editor.mark_capture_uncertain();
-            }
-            if !close_sent {
-                close_sent = true;
-                close_error = editor.close().is_err();
-                if close_error {
-                    break;
-                }
-            }
+            pending_external_state_sequence = (!editor
+                .acknowledge_external_state_change(batch.publication_sequence))
+            .then_some(batch.publication_sequence);
+            std::thread::sleep(Duration::from_millis(30));
             continue;
         }
 
@@ -976,9 +1031,16 @@ fn supervise(
         }
         let batch_uncertain = batch.capture_uncertain;
         let mut close_requested_by_event = false;
+        let mut external_state_change = false;
 
         for event in batch.events {
+            if editor.is_external_event(event.kind) {
+                continue;
+            }
             match event.kind {
+                SandboxEditorEventKind::ExternalState => {
+                    unreachable!("external event already handled")
+                }
                 SandboxEditorEventKind::WindowClosed => {
                     boundary_seen = true;
                     close_boundary_sequence = Some(batch.publication_sequence);
@@ -1089,8 +1151,17 @@ fn supervise(
                             close_requested_by_event = true;
                         }
                     } else {
-                        editor.mark_capture_uncertain();
-                        close_requested_by_event = true;
+                        match unsafe_editor_event_action(0, Some(event.kind), !gestures.is_empty())
+                        {
+                            UnsafeEditorEventAction::CaptureExternalState => {
+                                external_state_change = true;
+                                break;
+                            }
+                            UnsafeEditorEventAction::CloseAndRollback => {
+                                editor.mark_capture_uncertain();
+                                close_requested_by_event = true;
+                            }
+                        }
                     }
                 }
                 SandboxEditorEventKind::EndEdit | SandboxEditorEventKind::SyntheticEndEdit => {
@@ -1182,6 +1253,17 @@ fn supervise(
             // Finalization below flushes completed values, rolls back active
             // gestures, then acknowledges this boundary in that order.
             break;
+        }
+
+        if external_state_change {
+            gestures.clear();
+            pending_synthetic.clear();
+            pending_ack_sequence = None;
+            pending_external_state_sequence = (!editor
+                .acknowledge_external_state_change(batch.publication_sequence))
+            .then_some(batch.publication_sequence);
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
         }
 
         if batch_uncertain {
@@ -1499,6 +1581,28 @@ mod tests {
         assert!(!can_acknowledge_event_batch(true, false, false, 0, 0));
         assert!(!can_acknowledge_event_batch(false, true, false, 0, 0));
         assert!(can_acknowledge_event_batch(false, false, false, 0, 0));
+    }
+
+    #[test]
+    fn overflow_and_orphan_perform_capture_vendor_state_without_force_close() {
+        assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::ExternalState), true),
+            UnsafeEditorEventAction::CaptureExternalState,
+            "vendor streaming does not force-close or roll back a simultaneous user gesture"
+        );
+        assert_eq!(
+            unsafe_editor_event_action(1, None, false),
+            UnsafeEditorEventAction::CaptureExternalState
+        );
+        assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::PerformEdit), false,),
+            UnsafeEditorEventAction::CaptureExternalState
+        );
+        assert_eq!(
+            unsafe_editor_event_action(0, Some(SandboxEditorEventKind::PerformEdit), true),
+            UnsafeEditorEventAction::CloseAndRollback,
+            "a malformed active user gesture keeps the protected rollback path"
+        );
     }
 
     #[test]
@@ -1854,6 +1958,19 @@ mod tests {
     fn completed_successful_supervisor_can_be_reaped_before_reopen() {
         let worker = std::thread::spawn(|| Ok(()));
         assert_eq!(join_worker(worker), Ok(()));
+    }
+
+    #[test]
+    fn failed_close_is_reaped_without_poisoning_the_next_open() {
+        let worker = std::thread::spawn(|| Err("plugin editor could not be closed"));
+        let mut uncertain = false;
+        let reopen = || -> Result<bool, &'static str> {
+            reap_before_reopen(join_worker(worker), || uncertain = true);
+            // The old failure cannot short-circuit the new vendor open.
+            Ok(true)
+        };
+        assert_eq!(reopen(), Ok(true));
+        assert!(uncertain, "an unproven old close still protects capture");
     }
 
     #[test]

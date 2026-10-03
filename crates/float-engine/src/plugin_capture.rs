@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-use crate::graph::ExternalPluginStateCapture;
+use crate::graph::{CapturedSandboxBoundary, ExternalPluginStateCapture};
 
 #[derive(Clone)]
 pub(crate) struct SandboxCaptureTarget {
@@ -20,6 +20,7 @@ pub(crate) fn capture_sandbox_targets(
     let mut captured = ExternalPluginStateCapture {
         states: Vec::new(),
         failed_instances: Vec::new(),
+        sandbox_boundaries: Vec::new(),
     };
     for target in targets {
         if cancelled.load(Ordering::Acquire)
@@ -42,6 +43,12 @@ pub(crate) fn capture_sandbox_targets(
                     .is_some_and(|token| target.chain.editor_capture_token_is_current(token)) =>
             {
                 captured.states.push((target.effect.id(), bytes));
+                let token = target.editor_token.expect("successful capture has a token");
+                captured.sandbox_boundaries.push(CapturedSandboxBoundary {
+                    instance: target.effect.id(),
+                    chain: Arc::clone(&target.chain),
+                    token,
+                });
             }
             Ok(_) | Err(_) => captured.failed_instances.push(target.effect.id()),
         }
@@ -146,6 +153,7 @@ mod tests {
         ExternalPluginStateCapture {
             states: Vec::new(),
             failed_instances: Vec::new(),
+            sandbox_boundaries: Vec::new(),
         }
     }
 

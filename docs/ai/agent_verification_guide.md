@@ -7,7 +7,7 @@
 
 ```powershell
 # リポジトリルート
-cargo build -p float-desktop -p float-tools --bins
+cargo build -p float-desktop -p float-tools -p float-plugin-sandbox -p float-plugin --bins
 cd apps/desktop
 npm ci
 npm run build
@@ -16,6 +16,8 @@ cd ../..
 
 Windows は MSVC Build Tools と WebView2 が必要。別 worktree のバイナリや server を使用しない。
 Windows では起動中の exe を再ビルドできないので、Rust のビルド／テスト前に検証用アプリを終了する。
+`float-plugin-host` と `float-vst3-scanner` も同じビルドから用意しないと、外部プラグインは
+別ビルドの補助バイナリで動くか degrade する。
 
 ## バックエンドと音声
 
@@ -43,6 +45,78 @@ PowerShell のネイティブ引数 quoting を避ける場合、JSON-lines の
 標準受け入れは、ビルド後に `scripts/agent_accept.sh --work tmp/agent-check/accept --keep`。
 Windows では Git Bash から実行する（PowerShell からは Git の bash.exe を指定できる）。
 ゴールデン回帰は `cargo test -p float-engine --test golden_render_0082`。
+
+## 外部プラグイン（VST3）
+
+SDK の取得とリファレンスプラグインのビルドは `docs/windows_build.md` を参照。
+カタログはスキャンしてから class id（`vst3:<32桁hex>`）で挿入する。
+
+```powershell
+target/debug/floatctl.exe --project P start_plugin_scan '{}'
+target/debug/floatctl.exe --project P get_plugin_scan_status '{}'   # phase が ready / timed_out になるまで
+target/debug/floatctl.exe --project P get_plugin_catalog '{}'
+# apply_batch: add_track → insert_effect {"plugin_id":"vst3:<CLASSID>"} → add_clip
+target/debug/floatctl.exe --project P state              # tracks[].plugin_health の status / underruns
+target/debug/floatctl.exe --project P events --seconds 30 # 書き出し進捗やヘルス変化（Windows は SSE）
+```
+
+`plugin_health[].underruns` は測定区間の前後差で評価し、`capture` の dropped/xrun とは区別する。
+保存後は `project.json` の各 chain の `state_ref` が null でないこと、`query_state` の
+`plugin_state_capture_incomplete` が false であることを確認する（ベンダー state の保存漏れ検出）。
+Windows の live preset 検証ではエディタを開いたまま vendor browser からプリセットを選び、
+継続アニメーション中にも保存し、終了・再起動後のプリセット名と RT capture を確認する。
+`FLOAT_SANDBOX_DIAGNOSTICS=1` は非RT側の `editor_events` に時刻、種類別件数、
+active/pending/uncertain、restart flags を記録する。ユーザー Begin が残る間は保存を保留し、
+vendor-only 通知は blob capture を妨げない（[ADR-0095 追補](../adr/0095-plugin-state-capture-and-undo.md)）。
+オフライン preview の sample readiness は別に測り、無音の初回結果を RT 成功で置き換えない。
+初回・状態変更後の外部個体は非RT workerで5秒間の無音処理を実時間で行う
+（[ADR-0098](../adr/0098-offline-foreign-plugin-preparation.md)）。同じオフライン個体の
+再レンダーはこの待機を繰り返さない。共通のロード完了APIがないため、previewの
+`fidelity.warnings` と書き出しの `ExportProgress.warnings` に
+`plugin_load_readiness_unverified` が残る。5秒を超える音色・サンプルロードの
+完了保証ではなく、警告は実際のバイパスや無音を検出した意味でもない。
+実測では別ランタイムへ開き直し、最初のpreviewと最初のexportをそれぞれ測る。
+Windows で `floatctl launch` の出力をパイプしても、ランタイムは呼び出し元の stdout/stderr を
+保持しない（stderr は `%TEMP%\floatctl-runtime-*.log`）。Git Bash から RPC へパスを渡す場合は
+`cygpath -w` で Windows 形式にする（`/c/...` はランタイムで `C:\c\...` と解釈される）。
+ネイティブエディタは GUI 起動時のみ `open_plugin_editor` で開け、子プロセスの HWND として現れる。
+Windows の DPI 検証では、その実行時の `GetDpiForWindow` / ウィンドウの awareness と
+物理 client サイズを記録する。対応ビューは PMv2 と content scale、非対応・拒否ビューは
+unaware 窓を Windows が拡大する（[ADR-0097](../adr/0097-windows-vst3-editor-dpi.md)）。
+`getSize` / `onSize` は窓内の座標系、Windows sandbox の open/status/resize は物理 px。
+撮影側も DPI-aware にして `GetWindowRect` と画面コピーを行い、窓だけが大きくなって
+描画が一部に残っていないこと、文字サイズ、再オープン後の表示を画像で確認する。
+
+コンポーネントとコントローラの接続はUIスレッドへ固定したプロキシを通す。
+UIスレッドの `notify` は同期転送し、それ以外はSDK参照ホストと同じく `kResultFalse` で拒否する
+（[ADR-0033追補](../adr/0033-vst3-formal-teardown-sequencing.md)）。GUIを開かずにこの契約と
+実プラグインの処理・state復元を検証できる。
+
+```powershell
+# SDK環境とFLOAT_PLUGIN_HOSTを自分のworktreeのビルドへ設定して実行。
+cargo test -p float-vst3 connection_proxy -- --test-threads=1
+# 実機のバンドルパスをFLOAT_VST3_REAL_{YAMAHA,OZONE,KONTAKT,MASSIVE}_BUNDLEへ設定。
+cargo test -p float-plugin-sandbox --test vst3_connection_compatibility -- --test-threads=1 --nocapture
+```
+
+実プラグインテストは未設定のバンドルをskipする。処理済みのブロックだけでpeak/rmsを集計し、
+同一インスタンスへの復元と子プロセス再作成後の復元を確認する。終了ログの `graceful=false` は
+既存の500ms期限を超えて強制終了した意味で、正常teardown成功とは扱わない。
+
+## headless の楽器・終了検証
+
+スキャン後も `apply_batch` の外部楽器二重挿入は `MultipleInstruments` でBatch全体が拒否される。
+エフェクトの追加は許可される。Serviceがsandbox READYとスキャン済みVST3情報から役割を解決し、Coreが検証する。
+楽器のあるチェーンで外部役割が未解決なら `PluginRoleUnresolved` で拒否する。
+既存の二重楽器チェーンは読み込め、`query_state.load_notice` を確認して修復する。
+`get_plugin_editor_state` の `name` は確認済みカタログ製品名、未解決時はbundle stem／backend名。
+
+`floatctl --project P shutdown` は保存せず終了し、JSONで
+`shutting_down`, `unsaved_changes_discarded`, `recovery_location_kind`, `autosave_available` を返す。
+`recovery_location_kind="project_autosave"` はP内の `autosave/` を示す。パスは返さない。
+autosaveの存在は全変更の回復保証ではなく、終了時の最終autosaveも作らない。
+通常終了後の起動は自動回復を保証しない。変更を残す検証は終了前に `save_project` と
+`query_state.has_unsaved_changes=false` を確認する。破棄フラグは終了要求時点の状態である。
 
 ## UI
 
