@@ -1,0 +1,34 @@
+/* Preserve the native scroll interaction while keeping idle chrome quiet. */
+.scrollbar-transient {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color 140ms ease-out;
+}
+.scrollbar-transient.scroll-active {
+  scrollbar-color: #969696 transparent;
+}
+.scrollbar-transient::-webkit-scrollbar { width: 8px; height: 8px; }
+.scrollbar-transient::-webkit-scrollbar-track { background: transparent; }
+.scrollbar-transient::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  background-clip: padding-box;
+}
+.scrollbar-transient.scroll-active::-webkit-scrollbar-thumb {
+  background-color: #969696;
+}
+.timeline-scrollbar {
+  box-sizing: border-box;
+  width: 100%;
+  height: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scroll-behavior: auto;
+  outline-offset: -2px;
+}
+.timeline-scrollbar-spacer { height: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .scrollbar-transient { transition: none; }
+}

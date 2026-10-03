@@ -131,6 +131,30 @@ it("does not enable a zero-length loop on a ruler click", async () => {
 it("shows marker names without hovering", () => {
   expect(container.querySelector(".timeline-marker")?.textContent).toBe("Intro");
 });
+it("binds the native horizontal scrollbar to the timeline sample offset", async () => {
+  const tracks = [audioTrack("track", [audioClip("first"), audioClip("later", 480_000)])];
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => document.querySelector<HTMLElement>(".timeline-toolbar button:nth-child(2)")!.click());
+  const scrollbar = document.querySelector<HTMLElement>(".timeline-scrollbar")!;
+  expect(scrollbar.tabIndex).toBe(0);
+  expect(document.querySelector(".timeline-range")).toBeNull();
+  await act(async () => {
+    scrollbar.scrollLeft = 20;
+    scrollbar.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  expect(Number(scrollbar.getAttribute("aria-valuenow"))).toBeGreaterThan(0);
+});
+it("leaves an ordinary vertical wheel available to the arrangement scroller", () => {
+  const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 40 });
+  container.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(false);
+});
 it("places a pinned marker's context menu at the pointer in scrolling-container coordinates", async () => {
   vi.spyOn(container, "getBoundingClientRect").mockReturnValue({ left: 100, top: -200 } as DOMRect);
   const lane = container.querySelector<HTMLElement>(".timeline-marker-lane")!;
