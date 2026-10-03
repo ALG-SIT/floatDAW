@@ -45,6 +45,7 @@ import {
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
+import "./plugin-ux.css";
 import type { MessageKey } from "./locales/en";
 
 export interface ChatMessage {
@@ -4187,13 +4188,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <div className="real-device-chain">
                 {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
                   <div className="effect-add instrument-add">
-                    <button onClick={() => setInstrumentBrowserOpen(open => !open)}>{t("device.addInstrument")}</button>
+                    <button type="button" aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => {
+                      setEffectBrowserOpen(false);
+                      setInstrumentBrowserOpen(open => !open);
+                    }}>{t("device.addInstrument")}</button>
                     {instrumentBrowserOpen && (
                       <PluginCatalogBrowser
                         ariaLabel={t("device.instrumentBrowser")}
                         builtinEntries={builtinInstruments}
                         catalog={pluginNames}
                         roles={["instrument"]}
+                        onDismiss={() => setInstrumentBrowserOpen(false)}
+                        overlay
                         onInsert={(plugin) => {
                           handleInsertPluginFromCatalog(plugin);
                           setInstrumentBrowserOpen(false);
@@ -4203,13 +4209,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   </div>
                 )}
                 <div className="effect-add">
-                  <button onClick={() => setEffectBrowserOpen(open => !open)}>{t("device.addEffect")}</button>
+                  <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
+                    setInstrumentBrowserOpen(false);
+                    setEffectBrowserOpen(open => !open);
+                  }}>{t("device.addEffect")}</button>
                   {effectBrowserOpen && (
                     <PluginCatalogBrowser
                       ariaLabel={t("device.effectBrowser")}
                       builtinEntries={builtinEffects}
                       catalog={pluginNames}
                       roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                      onDismiss={() => setEffectBrowserOpen(false)}
+                      overlay
                       onInsert={(plugin) => {
                         handleInsertPluginFromCatalog(plugin);
                         setEffectBrowserOpen(false);

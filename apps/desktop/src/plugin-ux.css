@@ -1,0 +1,77 @@
+/* Keep the device strip stable while a searchable plugin picker is open. */
+.plugin-ux-picker-anchor { display: none; }
+.effect-browser.plugin-ux-picker {
+  position: fixed;
+  z-index: 1000;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  margin: 0;
+  overflow: auto;
+  box-sizing: border-box;
+  box-shadow: 0 16px 40px rgb(0 0 0 / 38%);
+}
+
+.device-dock-container { gap: 10px; }
+.real-device-chain {
+  gap: 8px;
+  padding: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+}
+.real-device-chain > .effect-add {
+  flex: 0 0 104px;
+  min-width: 104px;
+  align-self: flex-start;
+  padding-top: 1px;
+}
+.real-device-chain > .effect-add > button {
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 8px;
+  font-size: 10px;
+  line-height: 1.2;
+}
+.real-device-chain > .dock-empty {
+  min-width: 150px;
+  min-height: 34px;
+  align-self: flex-start;
+}
+.real-device-chain .rack-device {
+  flex: 0 0 220px;
+  min-width: 0;
+  max-height: 100%;
+  padding: 7px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.rack-device > strong { line-height: 1.25; overflow-wrap: anywhere; }
+.rack-device .device-actions { gap: 4px; margin: 3px 0; flex-wrap: wrap; }
+.rack-device .device-actions button { min-height: 24px; padding: 3px 6px; font-size: 9px; }
+.rack-device > button { min-height: 26px; margin: 2px 0; }
+.rack-device .plugin-health { margin: 2px 0; }
+.rack-device .effect-param-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+  margin-top: 4px;
+}
+.rack-device .effect-param-grid > label { gap: 2px; font-size: 9px; }
+.rack-device .effect-param-grid input[type="range"] { height: 10px; }
+.rack-device .plugin-editor-search-row { margin: 4px 0; }
+.rack-device .synth-editor { gap: 5px; margin-top: 4px; padding: 6px; }
+.rack-device .synth-controls { gap: 5px 4px; }
+.rack-device .synth-waveforms button,
+.rack-device .synth-presets button { min-height: 24px; padding: 3px 6px; }
+.mixer-strips .channel-strip-inserts {
+  height: 90px;
+  min-height: 90px;
+  overflow: hidden;
+}
+.mixer-strips .inserts-list { max-height: 58px; }
+
+@media (max-width: 700px) {
+  .device-dock-container { gap: 6px; }
+  .real-device-chain { gap: 6px; padding: 6px; }
+  .real-device-chain > .effect-add { flex-basis: 92px; min-width: 92px; }
+  .real-device-chain .rack-device { flex-basis: 205px; }
+}
