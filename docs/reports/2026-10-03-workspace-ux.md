@@ -70,6 +70,10 @@ build passed; 54 Chromium UI tests passed. New interaction coverage is in
 `playwright/workspace-ux.spec.ts`, PianoRoll tests, Timeline interaction tests, picker
 tests and the independent meter-decay test.
 
+`cargo fmt --all -- --check` and workspace Clippy with warnings denied passed.
+`cargo test --workspace` completed with 992 passed and 13 ignored tests; ignored
+device, live-service and performance gates were not counted as verified.
+
 Real backend verification used a fresh build from this checkout:
 
 ```sh
