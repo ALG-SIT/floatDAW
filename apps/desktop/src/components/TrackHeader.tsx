@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
 import Knob, { formatPan } from "./Knob";
@@ -69,6 +69,91 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const [menu, setMenu] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const isCancellingRef = useRef(false);
+  const colorTriggerRef = useRef<HTMLButtonElement>(null);
+  const colorPaletteRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPickerOpen(false);
+        colorTriggerRef.current?.focus();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        !(target instanceof Node) ||
+        colorPaletteRef.current?.contains(target) ||
+        colorTriggerRef.current?.contains(target)
+      ) return;
+      setPickerOpen(false);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        !colorPaletteRef.current?.contains(target) &&
+        !colorTriggerRef.current?.contains(target)
+      ) {
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [pickerOpen]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenu(false);
+        menuTriggerRef.current?.focus();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        !(target instanceof Node) ||
+        menuRef.current?.contains(target) ||
+        menuTriggerRef.current?.contains(target)
+      ) return;
+      setMenu(false);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        !menuRef.current?.contains(target) &&
+        !menuTriggerRef.current?.contains(target)
+      ) {
+        setMenu(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("focusin", onFocusIn);
+    menuRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [menu]);
 
   const activeColor = customColor || trackColor(index);
 
@@ -124,6 +209,8 @@ export default function TrackHeader({
       <div className="track-header-title">
         <div className="track-color-picker-container" style={{ position: "relative", display: "inline-block", marginRight: "6px" }}>
           <button
+            ref={colorTriggerRef}
+            type="button"
             className="track-color-chip"
             style={{
               width: "12px",
@@ -137,14 +224,21 @@ export default function TrackHeader({
             }}
             onClick={(e) => {
               e.stopPropagation();
-              setPickerOpen(!pickerOpen);
+              setMenu(false);
+              setPickerOpen((open) => !open);
             }}
             title={t("timeline.menuColor")}
             aria-label={t("track.chooseColor")}
+            aria-expanded={pickerOpen}
+            aria-haspopup="dialog"
           />
           {pickerOpen && (
             <div
+              ref={colorPaletteRef}
               className="track-color-palette"
+              role="dialog"
+              aria-label={t("track.chooseColor")}
+              aria-modal="false"
               style={{
                 position: "absolute",
                 top: "16px",
@@ -163,6 +257,7 @@ export default function TrackHeader({
               {TRACK_COLORS.map((c) => (
                 <button
                   key={c}
+                  type="button"
                   style={{
                     width: "16px",
                     height: "16px",
@@ -174,6 +269,7 @@ export default function TrackHeader({
                   onClick={() => {
                     onColorChange?.(c);
                     setPickerOpen(false);
+                    colorTriggerRef.current?.focus();
                   }}
                   aria-label={t("track.colorSwatch", { color: c })}
                 />
@@ -183,47 +279,108 @@ export default function TrackHeader({
         </div>
         {editing ? (
           <input
+            ref={renameInputRef}
             autoFocus
             defaultValue={track.name}
+            aria-label={t("track.promptName")}
             onClick={(e) => e.stopPropagation()}
             onBlur={(e) => {
+              if (isCancellingRef.current) {
+                isCancellingRef.current = false;
+                setEditing(false);
+                return;
+              }
               const name = e.target.value.trim();
               if (name && name !== track.name) onRename(name);
               setEditing(false);
             }}
-            onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              e.nativeEvent?.stopImmediatePropagation?.();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                isCancellingRef.current = true;
+                e.currentTarget.value = track.name;
+                setEditing(false);
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                const name = e.currentTarget.value.trim();
+                if (name && name !== track.name) onRename(name);
+                isCancellingRef.current = true;
+                setEditing(false);
+              }
+            }}
+            onKeyUp={(e) => {
+              e.stopPropagation();
+              e.nativeEvent?.stopImmediatePropagation?.();
+            }}
+            onKeyPress={(e) => {
+              e.stopPropagation();
+              e.nativeEvent?.stopImmediatePropagation?.();
+            }}
           />
         ) : (
-          <strong onDoubleClick={(e) => { e.stopPropagation(); setEditing(true); }}>
+          <strong
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setPickerOpen(false);
+              setMenu(false);
+              isCancellingRef.current = false;
+              setEditing(true);
+            }}
+          >
             {track.name}
           </strong>
         )}
         <small>{track.kind.toUpperCase()}</small>
         <button
+          ref={menuTriggerRef}
+          type="button"
           className="track-menu"
           aria-label={t("track.moreActionsAriaLabel", { name: track.name })}
           aria-expanded={menu}
+          aria-haspopup="menu"
           onClick={(e) => {
             e.stopPropagation();
-            setMenu(!menu);
+            setPickerOpen(false);
+            setMenu((open) => !open);
           }}
         >
           <Icon name="more" />
         </button>
         {menu && (
           <div
+            ref={menuRef}
             className="track-context-menu"
+            role="menu"
+            aria-label={t("track.moreActionsAriaLabel", { name: track.name })}
+            onKeyDown={(event) => {
+              if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+              const current = items.findIndex(item => item === document.activeElement);
+              const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+                : (current + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+              items[next]?.focus();
+            }}
             onClick={(e) => e.stopPropagation()}
           >
             <button
+              type="button"
+              role="menuitem"
               onClick={() => {
-                setEditing(true);
+                setPickerOpen(false);
                 setMenu(false);
+                isCancellingRef.current = false;
+                setEditing(true);
               }}
             >
               {t("track.rename")}
             </button>
             <button
+              type="button"
+              role="menuitem"
               onClick={() => {
                 setPickerOpen(true);
                 setMenu(false);
@@ -232,10 +389,12 @@ export default function TrackHeader({
               {t("track.changeColor")}
             </button>
             <button
+              type="button"
+              role="menuitem"
               className="track-delete-item"
               onClick={() => {
-                onDelete();
                 setMenu(false);
+                onDelete();
               }}
             >
               {t("track.delete")}

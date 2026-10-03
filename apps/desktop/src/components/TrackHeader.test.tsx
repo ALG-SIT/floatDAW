@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
+// @ts-expect-error IS_REACT_ACT_ENVIRONMENT is standard for React 18/19
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 import React from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import TrackHeader from "./TrackHeader";
 import type { TrackDetail } from "../types";
 import { updateMetering } from "../meteringStore";
@@ -165,4 +167,426 @@ it("names native fader and pan automation instead of showing undefined plug-in p
   expect(html).toContain("[-60..6]");
   expect(html).toContain("[-1..1]");
   expect(html).not.toContain("Parameter 1");
+});
+
+describe("track color picker & context menu popovers", () => {
+  let host: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it("color picker dismisses on Escape and restores trigger focus", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const colorChip = host.querySelector<HTMLButtonElement>(".track-color-chip")!;
+    expect(colorChip.getAttribute("aria-expanded")).toBe("false");
+    expect(colorChip.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(host.querySelector(".track-color-palette")).toBeNull();
+
+    // Open color picker
+    await act(async () => {
+      colorChip.click();
+    });
+    expect(colorChip.getAttribute("aria-expanded")).toBe("true");
+    const palette = host.querySelector<HTMLDivElement>(".track-color-palette")!;
+    expect(palette).not.toBeNull();
+    expect(palette.getAttribute("role")).toBe("dialog");
+
+    // Press Escape
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(colorChip.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(colorChip);
+  });
+
+  it("color picker dismisses on outside pointer and outside focus", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const colorChip = host.querySelector<HTMLButtonElement>(".track-color-chip")!;
+
+    // 1. Outside pointer dismiss
+    await act(async () => {
+      colorChip.click();
+    });
+    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+
+    await act(async () => {
+      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(host.querySelector(".track-color-palette")).toBeNull();
+
+    // 2. Outside focus dismiss
+    await act(async () => {
+      colorChip.click();
+    });
+    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+
+    await act(async () => {
+      document.body.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(host.querySelector(".track-color-palette")).toBeNull();
+  });
+
+  it("context menu dismisses on Escape and restores trigger focus", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    expect(menuButton.getAttribute("aria-expanded")).toBe("false");
+    expect(menuButton.getAttribute("aria-haspopup")).toBe("menu");
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+
+    // Open menu
+    await act(async () => {
+      menuButton.click();
+    });
+    expect(menuButton.getAttribute("aria-expanded")).toBe("true");
+    const menu = host.querySelector<HTMLDivElement>(".track-context-menu")!;
+    expect(menu).not.toBeNull();
+    expect(menu.getAttribute("role")).toBe("menu");
+    const menuItems = menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]');
+    expect(menuItems.length).toBe(3);
+
+    // Press Escape
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(menuButton.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(menuButton);
+  });
+
+  it("context menu dismisses on outside pointer and outside focus", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+
+    // 1. Outside pointer dismiss
+    await act(async () => {
+      menuButton.click();
+    });
+    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+
+    await act(async () => {
+      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+
+    // 2. Outside focus dismiss
+    await act(async () => {
+      menuButton.click();
+    });
+    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+
+    await act(async () => {
+      document.body.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    });
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+  });
+
+  it("closes other picker on opening one", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const colorChip = host.querySelector<HTMLButtonElement>(".track-color-chip")!;
+    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+
+    // Open color picker
+    await act(async () => {
+      colorChip.click();
+    });
+    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+
+    // Opening context menu closes color picker
+    await act(async () => {
+      menuButton.click();
+    });
+    expect(host.querySelector(".track-color-palette")).toBeNull();
+    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+
+    // Opening color picker closes context menu
+    await act(async () => {
+      colorChip.click();
+    });
+    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+
+    // Clicking "Change color" from context menu opens color picker and closes menu
+    await act(async () => {
+      menuButton.click();
+    });
+    expect(host.querySelector(".track-context-menu")).not.toBeNull();
+    const changeColorBtn = [...host.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
+      .find((btn) => btn.textContent?.includes("Change color"))!;
+    await act(async () => {
+      changeColorBtn.click();
+    });
+    expect(host.querySelector(".track-color-palette")).not.toBeNull();
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+  });
+});
+
+describe("inline track rename", () => {
+  let host: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it("Escape cancels rename without blur committing edited name", async () => {
+    const onRename = vi.fn();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} onRename={onRename} />
+        </I18nProvider>
+      );
+    });
+
+    const title = host.querySelector<HTMLElement>(".track-header-title strong")!;
+    // Double click to enter edit mode
+    await act(async () => {
+      title.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    const input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+    expect(input).not.toBeNull();
+    expect(input.getAttribute("aria-label")).toBe("Track name");
+
+    // Type a new name
+    input.value = "Voice Lead";
+
+    // Press Escape
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+
+    // Simulate subsequent blur event
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      input.dispatchEvent(new Event("blur", { bubbles: true }));
+    });
+
+    // onRename must NOT have been called
+    expect(onRename).not.toHaveBeenCalled();
+    // Input is unmounted, original track name displayed
+    expect(host.querySelector(".track-header-title input")).toBeNull();
+    expect(host.querySelector(".track-header-title strong")?.textContent).toBe("Voice");
+  });
+
+  it("Enter commits rename and subsequent blur does not commit again", async () => {
+    const onRename = vi.fn();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} onRename={onRename} />
+        </I18nProvider>
+      );
+    });
+
+    const title = host.querySelector<HTMLElement>(".track-header-title strong")!;
+    await act(async () => {
+      title.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    const input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+    input.value = "New Voice Name";
+
+    // Press Enter
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+
+    // Simulate subsequent blur event
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      input.dispatchEvent(new Event("blur", { bubbles: true }));
+    });
+
+    // onRename called exactly once with the trimmed name
+    expect(onRename).toHaveBeenCalledExactlyOnceWith("New Voice Name");
+    expect(host.querySelector(".track-header-title input")).toBeNull();
+  });
+
+  it("committing without changes or with empty input does not call onRename", async () => {
+    const onRename = vi.fn();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} onRename={onRename} />
+        </I18nProvider>
+      );
+    });
+
+    // 1. Enter on unchanged name
+    const title = host.querySelector<HTMLElement>(".track-header-title strong")!;
+    await act(async () => {
+      title.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    let input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(onRename).not.toHaveBeenCalled();
+
+    // 2. Enter on blank name
+    const title2 = host.querySelector<HTMLElement>(".track-header-title strong")!;
+    await act(async () => {
+      title2.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+    input.value = "    ";
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(onRename).not.toHaveBeenCalled();
+  });
+
+  it("blur commits the edited name if no Escape or Enter was pressed", async () => {
+    const onRename = vi.fn();
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} onRename={onRename} />
+        </I18nProvider>
+      );
+    });
+
+    const title = host.querySelector<HTMLElement>(".track-header-title strong")!;
+    await act(async () => {
+      title.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+
+    const input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+    input.value = "Renamed By Blur";
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      input.dispatchEvent(new Event("blur", { bubbles: true }));
+    });
+
+    expect(onRename).toHaveBeenCalledExactlyOnceWith("Renamed By Blur");
+    expect(host.querySelector(".track-header-title input")).toBeNull();
+  });
+
+  it("stops keyboard events from propagating to global Delete/Space/transport shortcuts", async () => {
+    const windowListener = vi.fn();
+    window.addEventListener("keydown", windowListener);
+
+    try {
+      await act(async () => {
+        root.render(
+          <I18nProvider initialLanguage="en">
+            <TrackHeader {...defaultProps} />
+          </I18nProvider>
+        );
+      });
+
+      const title = host.querySelector<HTMLElement>(".track-header-title strong")!;
+      await act(async () => {
+        title.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      });
+
+      const input = host.querySelector<HTMLInputElement>(".track-header-title input")!;
+
+      // Space key
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }));
+      });
+      // Delete key
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, cancelable: true }));
+      });
+      // Backspace key
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+      });
+      // Transport shortcut key (e.g. 'r' for record)
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, cancelable: true }));
+      });
+
+      // Window listener should not have been called because input stopped propagation
+      expect(windowListener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", windowListener);
+    }
+  });
+
+  it("can trigger rename from context menu", async () => {
+    await act(async () => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <TrackHeader {...defaultProps} />
+        </I18nProvider>
+      );
+    });
+
+    const menuButton = host.querySelector<HTMLButtonElement>(".track-menu")!;
+    await act(async () => {
+      menuButton.click();
+    });
+
+    const renameBtn = [...host.querySelectorAll<HTMLButtonElement>(".track-context-menu button")]
+      .find((btn) => btn.textContent?.includes("Rename"))!;
+    await act(async () => {
+      renameBtn.click();
+    });
+
+    expect(host.querySelector(".track-context-menu")).toBeNull();
+    expect(host.querySelector(".track-header-title input")).not.toBeNull();
+  });
 });
