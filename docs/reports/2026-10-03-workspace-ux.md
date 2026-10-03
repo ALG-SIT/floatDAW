@@ -29,6 +29,10 @@ transport stopped polling meters when stopped, leaving the last reading visible.
   previews the length while drawing by drag. Click reuses the last note length.
   Double-click deletes the pointed note; empty double-click in Select mode adds one.
   MIDI editing continues to commit through the existing batch commands and Undo.
+  Velocity and CC/Pitch Bend lanes start collapsed and open independently from the
+  toolbar. Closing both returns about 96px to the note grid without increasing the
+  dock height. Revealing a lane restores horizontal alignment; hiding controllers
+  clears hidden event selection and cancels an unfinished controller gesture.
 - The top toolbar uses named icon buttons with tooltips instead of repeated text.
   Right-click timeline menus are portaled and constrained to the window, with Escape
   and outside dismissal. Existing localized accessible names remain available.
@@ -65,8 +69,8 @@ npm run build
 FLOAT_UI_TEST_PORT=1438 npx playwright test --reporter=line
 ```
 
-Results: 53 Vitest files / 531 tests plus nine sidecar script tests passed; production
-build passed; 54 Chromium UI tests passed. New interaction coverage is in
+Results: 53 Vitest files / 532 tests plus nine sidecar script tests passed; production
+build passed; 55 Chromium UI tests passed. New interaction coverage is in
 `playwright/workspace-ux.spec.ts`, PianoRoll tests, Timeline interaction tests, picker
 tests and the independent meter-decay test.
 
@@ -111,7 +115,8 @@ Local screenshots and machine logs remain generated artifacts, not committed fil
 - `tmp/ux-review/real-midi.png` and `real-devices.png`: React with real backend.
 - `tmp/ux-review/after-midi.png`, `after-devices.png`, `after-mixer.png`, `after-scroll.png`:
   reproducible browser layout cases.
-- `tmp/ux-review/unit-final3.log`, `build-final3.log`, `browser-final5.log`,
+- `tmp/ux-review/after-midi-collapsed.png`: expression lanes closed by default.
+- `tmp/ux-review/unit-lanes2.log`, `build-lanes2.log`, `browser-lanes2.log`,
   `fmt-final.log`, `clippy-final.log`, `rust-final.log`: gate output.
 
 ## Boundaries

@@ -109,7 +109,9 @@ The lower dock exposes the selected clip, MIDI editor, mixer and device chain. I
 read-only source-content preview uses actual peaks/notes; processing controls continue
 to issue existing commands. The lower editor starts at 280px, preserves its resized
 height across tabs, and collapses with its header button or Cmd/Ctrl+J. Small windows
-retain arrangement space instead of automatically maximizing Piano Roll. Device
+retain arrangement space instead of automatically maximizing Piano Roll.
+Velocity and CC/Pitch Bend lanes start collapsed, with independent toolbar toggles
+that return their space to the note grid. Device
 pickers open as anchored overlays; routine mixer controls remain visible while sends
 expand on demand. Arrangement scrolling uses native scrollbars with transient thumbs.
 See `docs/reports/2026-10-03-workspace-ux.md`,

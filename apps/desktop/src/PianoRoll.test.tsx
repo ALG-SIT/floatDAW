@@ -88,6 +88,34 @@ describe("PianoRoll Coordinates and Helpers", () => {
   });
 
   describe("Keyboard routing", () => {
+    it("clears hidden controller selection and cancels its drag without touching MIDI data", async () => {
+      const clip = makeMidiClip([]);
+      if (clip.content.type === "midi") clip.content.value.events = [{ at: 0, channel: 0, kind: { kind: "pitch_bend", value: 8192 } }];
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={clip} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="off" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const toggle = host.querySelectorAll<HTMLButtonElement>(".piano-lane-toggles button")[1];
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      await act(async () => toggle.click());
+      const lane = host.querySelector<HTMLElement>(".cc-timeline-wrapper")!;
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 26 })));
+      expect(host.querySelector(".cc-event-node.selected")).not.toBeNull();
+      await act(async () => toggle.click());
+      expect(host.querySelector(".cc-event-node.selected")).toBeNull();
+      await act(async () => toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })));
+      await act(async () => toggle.click());
+      await act(async () => lane.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 80, clientY: 40 })));
+      await act(async () => lane.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0 })));
+      expect(onApplyBatch).not.toHaveBeenCalled();
+      await act(async () => root.unmount());
+      host.remove();
+    });
+
     it("keeps destructive timeline shortcuts in the piano editor after toolbar focus", async () => {
       const clip = makeMidiClip([{ start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 96 }]);
       const host = document.createElement("div");
@@ -109,6 +137,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
       document.body.removeEventListener("keydown", escapedEditor);
       expect(onApplyBatch).not.toHaveBeenCalled();
 
+      await act(async () => host.querySelector<HTMLButtonElement>(".piano-lane-toggles button")!.click());
       const velocityLane = host.querySelector<HTMLElement>(".velocity-timeline-wrapper")!;
       await act(async () => velocityLane.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })));
       expect(document.activeElement).toBe(host.querySelector(".piano-roll-workspace"));

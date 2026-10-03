@@ -50,6 +50,35 @@ test("toolbar icons retain localized names without forcing a second toolbar row"
   expect((await page.locator(".workspace-toolbar").boundingBox())!.height).toBeLessThan(65);
 });
 
+test("expression lanes start collapsed, restore horizontal alignment and give space back to notes", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  await selectClip(page);
+  await page.getByRole("tab", { name: "Piano Roll", exact: true }).click();
+  const workspace = page.locator(".piano-roll-workspace");
+  const velocity = page.getByRole("button", { name: "Velocity", exact: true });
+  const controllers = page.getByRole("button", { name: "CC / Pitch Bend", exact: true });
+  await expect(velocity).toHaveAttribute("aria-expanded", "false");
+  await expect(controllers).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".piano-velocity-lane")).toBeHidden();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeHidden();
+  const height = (await workspace.boundingBox())!.height;
+  await workspace.evaluate(node => { node.scrollLeft = 400; });
+  await velocity.click();
+  await controllers.click();
+  await expect(page.locator(".piano-velocity-lane")).toBeVisible();
+  await expect(page.locator(".piano-cc-pb-lane")).toBeVisible();
+  expect(height - (await workspace.boundingBox())!.height).toBeGreaterThanOrEqual(90);
+  const scrolls = await page.evaluate(() => [".piano-roll-workspace", ".velocity-timeline-wrapper", ".cc-timeline-wrapper"].map(selector => document.querySelector(selector)!.scrollLeft));
+  expect(scrolls).toEqual([400, 400, 400]);
+  await velocity.click();
+  await controllers.click();
+  expect((await workspace.boundingBox())!.height).toBe(height);
+  expect((await page.locator(".bottom-dock").boundingBox())!.height).toBe(280);
+  await expect(controllers).toBeFocused();
+  await page.screenshot({ path: "../../tmp/ux-review/after-midi-collapsed.png" });
+});
+
 test("meters keep reading stopped output and decay after silence", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.addInitScript(() => {

@@ -47,6 +47,9 @@
 }
 .piano-roll-container .grid-note { cursor: inherit; }
 .piano-roll-workspace:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px; }
+.piano-lane-toggles { display: flex; flex: 0 0 auto; gap: 4px; }
+.piano-roll-container .piano-velocity-lane[hidden],
+.piano-roll-container .piano-cc-pb-lane[hidden] { display: none !important; }
 .piano-roll-container .grid-notes-area.piano-draw-mode .grid-note { cursor: ew-resize; }
 .piano-roll-container .grid-notes-area.piano-draw-mode .grid-note .resize-handle { cursor: ew-resize; }
 

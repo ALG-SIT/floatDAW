@@ -433,6 +433,8 @@ export const de: Record<MessageKey, string> = {
   "piano.shorter": "Kürzer",
   "piano.longer": "Länger",
   "piano.velocity": "Anschlagsstärke",
+  "piano.expressionLanes": "MIDI-Ausdrucksspuren",
+  "piano.controllerLane": "CC / Pitchbend",
   "piano.delete": "Löschen",
   "piano.quantize": "Quantisieren",
   "piano.transposeUp": "Transponieren +1",

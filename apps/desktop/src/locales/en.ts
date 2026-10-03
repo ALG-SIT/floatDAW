@@ -442,6 +442,8 @@ export const en = {
   "piano.shorter": "Shorter",
   "piano.longer": "Longer",
   "piano.velocity": "Velocity",
+  "piano.expressionLanes": "MIDI expression lanes",
+  "piano.controllerLane": "CC / Pitch Bend",
   "piano.delete": "Delete",
   "piano.quantize": "Quantize",
   "piano.transposeUp": "Transpose +1",

@@ -1,5 +1,5 @@
 import { Icon } from "./components/Icon";
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
@@ -248,6 +248,9 @@ export function PianoRoll({
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
+  const [velocityOpen, setVelocityOpen] = useState(false);
+  const [controllersOpen, setControllersOpen] = useState(false);
+  const laneId = useId();
 
   // Mouse editing states
   const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity" | "cc_move">("idle");
@@ -277,6 +280,11 @@ export function PianoRoll({
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
   const lastAutoScrolledClipIdRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const left = scrollContainerRef.current?.scrollLeft ?? 0;
+    if (velocityOpen && velocityContainerRef.current) velocityContainerRef.current.scrollLeft = left;
+    if (controllersOpen && ccTimelineContainerRef.current) ccTimelineContainerRef.current.scrollLeft = left;
+  }, [velocityOpen, controllersOpen]);
 
   useEffect(() => {
     setSelectedNotes([]);
@@ -305,26 +313,26 @@ export function PianoRoll({
   const handleScroll = useCallback(() => {
     if (scrollContainerRef.current) {
       const scrollLeft = scrollContainerRef.current.scrollLeft;
-      if (velocityContainerRef.current) {
+      if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
-      if (ccTimelineContainerRef.current) {
+      if (controllersOpen && ccTimelineContainerRef.current) {
         ccTimelineContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, []);
+  }, [velocityOpen, controllersOpen]);
 
   const handleCcScroll = useCallback(() => {
-    if (ccTimelineContainerRef.current) {
+    if (controllersOpen && ccTimelineContainerRef.current) {
       const scrollLeft = ccTimelineContainerRef.current.scrollLeft;
       if (scrollContainerRef.current) {
         scrollContainerRef.current.scrollLeft = scrollLeft;
       }
-      if (velocityContainerRef.current) {
+      if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, []);
+  }, [velocityOpen, controllersOpen]);
 
   const activeEvents = useMemo(() => {
     const allEvents = midiContent?.events ?? [];
@@ -1327,6 +1335,26 @@ export function PianoRoll({
           </div>
         </div>
 
+        <div className="piano-lane-toggles" role="group" aria-label={t("piano.expressionLanes")}>
+          <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
+            aria-controls={`${laneId}-velocity`} title={t("piano.velocity")}
+            onClick={() => {
+              setVelocityOpen(open => !open);
+              if (editMode === "velocity") { setEditMode("idle"); setVelocityDragVal(null); }
+            }}>
+            <Icon name="audio" /> {t("piano.velocity")}
+          </button>
+          <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
+            aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
+            onClick={() => {
+              setControllersOpen(open => !open);
+              setSelectedEventIndices([]);
+              if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
+            }}>
+            <Icon name="mix" /> <span aria-hidden="true">CC/PB</span>
+          </button>
+        </div>
+
         {/* Selected note tools */}
         <details className="piano-note-actions" onKeyDown={(event) => {
           if (event.key === "Escape") {
@@ -1575,7 +1603,7 @@ export function PianoRoll({
       </div>
 
       {/* 3. Lower Velocity Lane */}
-      <div className="piano-velocity-lane piano-ux-velocity-lane">
+      <div id={`${laneId}-velocity`} className="piano-velocity-lane piano-ux-velocity-lane" hidden={!velocityOpen}>
         <div className="velocity-keyboard-spacer" style={{ width: "60px" }} />
         <div
           className="velocity-timeline-wrapper"
@@ -1627,7 +1655,7 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
+      <div id={`${laneId}-controllers`} className="piano-cc-pb-lane" hidden={!controllersOpen} style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
         {/* Left selector sidebar */}
         <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid var(--line)", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
           <select

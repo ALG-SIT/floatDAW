@@ -433,6 +433,8 @@ export const ja: Record<MessageKey, string> = {
   "piano.shorter": "短く",
   "piano.longer": "長く",
   "piano.velocity": "ベロシティ",
+  "piano.expressionLanes": "MIDI表現レーン",
+  "piano.controllerLane": "CC / ピッチベンド",
   "piano.delete": "削除",
   "piano.quantize": "クオンタイズ",
   "piano.transposeUp": "半音上げる",
