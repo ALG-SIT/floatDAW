@@ -272,6 +272,12 @@ pub fn scan_vst3_isolated_with_timeout(
         command.process_group(0);
     }
     #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: the GUI host has no console, so do not let the scanner open one.
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(windows)]
     let mut scanner_job = {
         let mut limits = win32job::ExtendedLimitInfo::new();
         limits.limit_kill_on_job_close();
@@ -298,7 +304,7 @@ pub fn scan_vst3_isolated_with_timeout(
             .into());
         }
     }
-    let mut terminate = |child: &mut std::process::Child| {
+    let terminate = |child: &mut std::process::Child| {
         // The scanner owns this fresh process group. Terminate descendants that
         // might otherwise retain its stdout pipe after the scanner exits.
         #[cfg(unix)]
@@ -314,6 +320,8 @@ pub fn scan_vst3_isolated_with_timeout(
         let _ = child.kill();
         let _ = child.wait();
     };
+    #[cfg(windows)]
+    let mut terminate = terminate;
     if let Err(error) = child
         .stdin
         .take()

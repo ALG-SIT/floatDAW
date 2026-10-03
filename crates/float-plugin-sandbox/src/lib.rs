@@ -480,6 +480,20 @@ fn contain_child(child: &Child) {
 #[cfg(not(windows))]
 fn contain_child(_child: &Child) {}
 
+/// Creates the command for a sandbox host process. On Windows the host is spawned with
+/// `CREATE_NO_WINDOW` so a GUI-subsystem DAW does not pop up a console per plug-in host.
+fn sandbox_command(executable: &Path) -> Command {
+    let command = Command::new(executable);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(0x0800_0000);
+        command
+    };
+    command
+}
+
 impl SandboxSupervisor {
     /// Spawns one sandbox process for one plug-in tenant.
     pub fn spawn(
@@ -487,7 +501,7 @@ impl SandboxSupervisor {
         tenant: &str,
         heartbeat_timeout: Duration,
     ) -> Result<Self, SandboxError> {
-        let mut child = Command::new(executable.as_ref())
+        let mut child = sandbox_command(executable.as_ref())
             .arg("--tenant")
             .arg(tenant)
             .stdin(Stdio::piped())
@@ -1415,7 +1429,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(latency_samples)?;
-        let mut child = Command::new(executable.as_ref())
+        let mut child = sandbox_command(executable.as_ref())
             .arg("--tenant")
             .arg(tenant)
             .arg("--audio-shm")
@@ -1498,7 +1512,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
-        let mut command = Command::new(executable.as_ref());
+        let mut command = sandbox_command(executable.as_ref());
         command
             .arg("--tenant")
             .arg(VST3_TENANT)
@@ -1562,7 +1576,7 @@ impl SandboxGainChain {
     ) -> Result<Self, SandboxError> {
         let options = options.validated()?;
         let transport = SandboxTransport::create(0)?;
-        let mut command = Command::new(executable.as_ref());
+        let mut command = sandbox_command(executable.as_ref());
         command
             .arg("--tenant")
             .arg(AU_TENANT)
@@ -9173,10 +9187,25 @@ mod bounded_control_tests {
 
 #[cfg(all(test, windows))]
 mod windows_child_containment_tests {
-    use super::contain_child;
+    use super::{contain_child, sandbox_command};
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn sandbox_child_has_no_console_and_preserves_piped_stdout() {
+        // Observe the child's actual console association instead of checking flags.
+        let probe = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); }'; [Console]::WriteLine([ConsoleProbe]::GetConsoleWindow().ToInt64())"#;
+        let output = sandbox_command(std::path::Path::new("powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", probe])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("launch console probe");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+    }
 
     fn process_alive(pid: u32) -> bool {
         let output = Command::new("tasklist")

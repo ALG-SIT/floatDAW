@@ -72,6 +72,10 @@ finally {
     Pop-Location
 }
 
+if (-not $DebugBundle) {
+    & (Join-Path $PSScriptRoot 'test_windows_subsystem.ps1')
+}
+
 # $profile は PowerShell の自動変数なので別名を使う。
 $profileName = if ($DebugBundle) { 'debug' } else { 'release' }
 # cargo workspace なので成果物は workspace ルートの target/ に出る。

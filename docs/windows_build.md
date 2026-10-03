@@ -56,6 +56,13 @@ git checkout では symlink が通常ファイルとして展開されるため�
 `e2e` feature はテスト専用なので、リリースビルドでは決して有効化しない
 （`npm run bundle` は既定 feature のままビルドする）。
 
+Windowsのrelease本体はGUI subsystemでビルドし、起動時にコンソールウィンドウを
+表示しない。プラグインホスト・スキャナー・ML workerも`CREATE_NO_WINDOW`で起動する。
+開発用debug本体と`floatctl`はコンソールを維持し、headless/MCPのパイプ通信も維持する。
+既存のインストールには再ビルドした製品版への更新が必要。
+`build_windows_installer.ps1`はrelease生成後に本体とCLIのPE subsystemを検査する。
+単独検査は`powershell -File scripts/test_windows_subsystem.ps1`で実行できる。
+
 ## 3. CI でビルドする
 
 `.github/workflows/release.yml` が Windows インストーラーを作る。
