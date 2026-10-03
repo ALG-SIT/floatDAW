@@ -238,7 +238,10 @@ test('spectrum uses the shared light canvas palette and exposes its accessible n
   await page.getByRole('tab', { name: 'Mixer', exact: true }).click();
   const canvas = page.getByRole('img', { name: 'Spectrum Analyzer', exact: true });
   await expect(canvas).toBeVisible();
-  const pixel = await canvas.evaluate(node => Array.from((node as HTMLCanvasElement).getContext('2d')!.getImageData(219,1,1,1).data));
+  const pixel = await canvas.evaluate(node => {
+    const canvas = node as HTMLCanvasElement;
+    return Array.from(canvas.getContext('2d')!.getImageData(canvas.width - 1, 1, 1, 1).data);
+  });
   expect(pixel).toEqual([251,250,248,255]);
   await page.screenshot({ path: '../../artifacts/theme-controls/master-spectrum.png' });
 });

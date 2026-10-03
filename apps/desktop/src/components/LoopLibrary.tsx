@@ -69,7 +69,7 @@ export function LoopLibrary({
         </button>
       ) : filteredEntries.length === 0 ? (
         <p className="loop-library-empty loop-library-no-match">
-          {t("plugins.noMatch")}
+          {t("browser.noMatches")}
         </p>
       ) : (
         <>

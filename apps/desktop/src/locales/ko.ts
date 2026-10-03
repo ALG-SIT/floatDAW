@@ -165,7 +165,9 @@ export const ko: Record<MessageKey, string> = {
   "browser.title": "브라우저",
   "browser.library": "라이브러리",
   "browser.close": "브라우저 닫기",
-  "browser.searchPlaceholder": "파일, 플러그인, 프리셋 검색",
+  "browser.searchPlaceholder": "플러그인, 루프, 프로젝트 파일 검색",
+  "browser.noMatches": "이 카테고리에 결과가 없습니다. 검색어나 카테고리를 바꿔 보세요.",
+  "browser.noTracks": "아직 트랙이 없습니다. 트랙을 추가하거나 가져와 시작하세요.",
   "browser.tabProject": "프로젝트",
   "browser.tabPlugins": "플러그인",
   "browser.tabPresets": "프리셋",
@@ -204,6 +206,8 @@ export const ko: Record<MessageKey, string> = {
   "sync.stale": "동기화에 실패하여 보기가 최신이 아닐 수 있습니다.",
   "sync.retry": "다시 시도",
   "topbar.layoutProfile": "레이아웃 프로필",
+  "transport.returnToStart": "처음으로 돌아가기",
+  "transport.invalidTempo": "템포를 20~400 BPM 사이로 입력하세요.",
   "transport.tempo": "BPM",
   "transport.musicalPosition": "음악적 위치 (마디.박.펄스, 960 PPQ)",
   "transport.undo": "실행 취소",
@@ -553,6 +557,7 @@ export const ko: Record<MessageKey, string> = {
 
   // Palette
   "palette.searchPlaceholder": "명령어 검색 또는 파트너에게 질문…",
+  "palette.noMatches": "명령을 찾을 수 없습니다. 다른 검색어를 입력해 보세요.",
   "palette.availableCommands": "사용 가능한 명령어",
   "palette.commandMeta": "명령어",
   "palette.partnerRequestMeta": "파트너 요청",

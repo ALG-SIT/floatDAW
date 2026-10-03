@@ -27,6 +27,8 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
   const [clip, setClip] = useState(false);
   const [hold, setHold] = useState(0);
   const clipTimer = useRef<number | undefined>(undefined);
+  const latestLevel = useRef(level);
+  latestLevel.current = level;
 
   useEffect(() => {
     if (!level) return;
@@ -39,6 +41,19 @@ export default function PeakMeter({ trackId, level: propLevel, orientation = "ve
   }, [level]);
 
   useEffect(() => () => window.clearTimeout(clipTimer.current), []);
+
+  // Silence snapshots reuse their tuple. Decay with elapsed time as well as
+  // incoming samples so a held peak cannot freeze after transport stops.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const peak = Math.max(...(latestLevel.current ?? [0, 0]));
+      setHold(current => {
+        const next = Math.max(peak, current * 0.75);
+        return next < 0.001 ? 0 : next;
+      });
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, []);
 
   if (!level) return null;
 

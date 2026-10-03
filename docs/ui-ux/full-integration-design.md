@@ -107,8 +107,15 @@ meter projections define section labels and boundaries, including coincident mar
 Library and contextual assistance open on demand without resizing the arrangement.
 The lower dock exposes the selected clip, MIDI editor, mixer and device chain. Its
 read-only source-content preview uses actual peaks/notes; processing controls continue
-to issue existing commands. Small windows prioritize the note editor when Piano Roll
-is active. See `docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
+to issue existing commands. The lower editor starts at 280px, preserves its resized
+height across tabs, and collapses with its header button or Cmd/Ctrl+J. Small windows
+retain arrangement space instead of automatically maximizing Piano Roll.
+Velocity and CC/Pitch Bend lanes start collapsed, with independent toolbar toggles
+that return their space to the note grid. Device
+pickers open as anchored overlays; routine mixer controls remain visible while sends
+expand on demand. Arrangement scrolling uses native scrollbars with transient thumbs.
+See `docs/reports/2026-10-03-workspace-ux.md`,
+`docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
 for behavior, validation evidence and explicit platform limitations.
 
 ## Shared light theme and rotary controls (2026-09-13)
@@ -124,3 +131,30 @@ A release creates one command, cancellation restores the initial value, and fini
 track drafts stop masking authoritative state so Undo remains visible. Vertical mixer
 faders and timeline navigation retain their original forms for comparison/navigation.
 See `docs/reports/2026-09-13-theme-and-knob-audit.md` for coverage and limitations.
+
+
+## Library, inspector and transport refinement (2026-10-03 follow-up)
+
+The library and inspector remain separate, on-demand surfaces because they serve
+sources and selection respectively. The library has functional Add / Project / Loops
+tabs, a shared category search and one entry point for each add action. Project
+contains actual tracks and recently previewed files. Inactive Favorites and Recent
+shortcuts and the duplicate import footer are removed. The instrument catalog is a
+portal overlay: opening it cannot change the library geometry. It repositions when
+the window resizes and dismisses on Escape, outside focus/pointer or anchor scrolling.
+
+The inspector edits track gain/pan and clip gain through the existing CommandBus;
+failed edits restore the authoritative values. Sound-character controls are optional
+and collapsed, with one route to full device/clip editing in the lower dock. Its
+redundant Basic/Detail explanatory tabs are removed. Same-track effect edits and Undo
+refresh the sound-character projection. The mixer explicitly fills the lower dock,
+so increasing its height lengthens faders and meters instead of leaving blank space.
+
+Loop enable/disable and Return to start are always visible in the transport. An
+unset loop retains the actionable ruler-range hint. Seeking uses the runtime
+transport acknowledgement and is disabled during recording or plug-in state capture.
+Recording options dismiss with Escape/outside focus, and tempo commits on blur or
+Enter, with validation and rollback on command refusal. Template save, export and
+the command palette share keyboard focus containment/restoration; dialogs consume
+application shortcuts. The palette supports arrow navigation and Enter execution.
+No schema, DSP, RT or permission changes are introduced.

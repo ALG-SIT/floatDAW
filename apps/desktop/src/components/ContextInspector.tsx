@@ -1,10 +1,11 @@
-import Knob from "./Knob";
+import Knob, { formatPan } from "./Knob";
 import { Icon } from "./Icon";
 import { useEffect, useState, useRef } from "react";
 import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n, formatMessage } from "../i18n";
 import type { MessageKey } from "../locales/en";
 import type { Batch, Command, TrackDetail, ClipDetail } from "../types";
+import "../browser-inspector-ux.css";
 
 // ---- helper ----------------------------------------------------------------
 
@@ -75,18 +76,43 @@ function TrackPanel({
       : t("contextInspector.track.effectsCount", {
           count: track.effects.length,
         });
-  const [detailOpen, setDetailOpen] = useState(false);
   const currentTrack = useRef(track);
   currentTrack.current = track;
   const [abstractValues, setAbstractValues] = useState(() => abstractValuesForTrack(track));
+  const [gainDraft, setGainDraft] = useState(track.gain_db);
+  const [panDraft, setPanDraft] = useState(track.pan);
   useEffect(() => setAbstractValues(abstractValuesForTrack(track)), [track]);
+  useEffect(() => {
+    setGainDraft(track.gain_db);
+    setPanDraft(track.pan);
+  }, [track.track_id, track.gain_db, track.pan]);
+
+  const commitTrackParam = async (type: "volume" | "pan", value: number) => {
+    try {
+      const applied = await onApplyBatch({
+        label: type === "volume"
+          ? t("cmd.setTrackParamNamed", { param: t("contextInspector.track.volumeLabel"), track: track.name })
+          : t("cmd.setTrackParamNamed", { param: t("contextInspector.track.panLabel"), track: track.name }),
+        commands: [{ kind: "set_track_param", payload: { track: track.track_id, value: { type, value } } }],
+      });
+      if (applied === false && currentTrack.current.track_id === track.track_id) {
+        setGainDraft(currentTrack.current.gain_db);
+        setPanDraft(currentTrack.current.pan);
+      }
+    } catch {
+      if (currentTrack.current.track_id === track.track_id) {
+        setGainDraft(currentTrack.current.gain_db);
+        setPanDraft(currentTrack.current.pan);
+      }
+    }
+  };
 
   const commitAbstract = async (control: AbstractControl, value: number) => {
     try {
       const applied = await onApplyBatch(buildAbstractTrackBatch(track, control, value, t));
-      if (applied === false && currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
+      if (applied === false && currentTrack.current.track_id === track.track_id) setAbstractValues(abstractValuesForTrack(currentTrack.current));
     } catch {
-      if (currentTrack.current === track) setAbstractValues(abstractValuesForTrack(track));
+      if (currentTrack.current.track_id === track.track_id) setAbstractValues(abstractValuesForTrack(currentTrack.current));
     }
   };
 
@@ -139,21 +165,23 @@ function TrackPanel({
         <span className="ci-track-kind" aria-label={track.kind}>
           {track.kind.toUpperCase()}
         </span>
-        <h3 className="ci-track-name">{track.name}</h3>
+        <h3 className="ci-track-name" title={track.name}>{track.name}</h3>
       </header>
 
       {/* Mixer snapshot — read-only; editable from bottom dock / mixer */}
       <dl className="ci-props">
         <dt>{t("contextInspector.track.volumeLabel")}</dt>
-        <dd data-testid="ci-track-volume">{formatGainDb(track.gain_db)}</dd>
+        <dd data-testid="ci-track-volume">
+          <Knob size="small" label={`${track.name}, ${t("contextInspector.track.volumeLabel")}`} value={gainDraft} min={-60} max={6} step={0.5} defaultValue={0}
+            disabled={busy} format={formatGainDb} onChange={setGainDraft} onCommit={value => void commitTrackParam("volume", value)}
+            onCancel={() => setGainDraft(currentTrack.current.gain_db)} />
+        </dd>
 
         <dt>{t("contextInspector.track.panLabel")}</dt>
         <dd data-testid="ci-track-pan">
-          {track.pan === 0
-            ? "C"
-            : track.pan > 0
-            ? `R ${Math.round(Math.abs(track.pan) * 100)}`
-            : `L ${Math.round(Math.abs(track.pan) * 100)}`}
+          <Knob size="small" label={`${track.name}, ${t("contextInspector.track.panLabel")}`} value={panDraft} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
+            disabled={busy} format={formatPan} onChange={setPanDraft} onCommit={value => void commitTrackParam("pan", value)}
+            onCancel={() => setPanDraft(currentTrack.current.pan)} />
         </dd>
       </dl>
 
@@ -187,12 +215,10 @@ function TrackPanel({
         <dd>{allClipsUseSamples ? formatSampleTime(totalDuration, sampleRate) : "—"}</dd>
       </dl>
 
-      <div className="ci-abstract-controls" aria-label={t("contextInspector.soundCharacterAriaLabel")}>
-        <div className="ci-mode-row" role="tablist" aria-label={t("contextInspector.detailLevelAriaLabel")}>
-          <button role="tab" aria-selected={!detailOpen} className={!detailOpen ? "active" : ""} onClick={() => setDetailOpen(false)}>{t("contextInspector.tabBasic")}</button>
-          <button role="tab" aria-selected={detailOpen} className={detailOpen ? "active" : ""} onClick={() => setDetailOpen(true)}>{t("contextInspector.tabDetail")}</button>
-        </div>
-        {!detailOpen ? ((["presence", "brightness", "width", "space"] as const).map((control) => (
+      <details className="ci-abstract-details">
+        <summary>{t("contextInspector.soundCharacterAriaLabel")}</summary>
+        <div className="ci-abstract-controls">
+          {(["presence", "brightness", "width", "space"] as const).map((control) => (
           <div className="ci-abstract-knob" key={control}>
             <span>{abstractControlLabel(control, terminologyMode, t)}</span>
             <Knob label={abstractControlLabel(control, terminologyMode, t)} value={abstractValues[control]} min={0} max={1} step={0.01} defaultValue={0.5}
@@ -200,16 +226,9 @@ function TrackPanel({
               onChange={value => setAbstractValues(current => ({ ...current, [control]: value }))}
               onCommit={value => commitAbstract(control, value)} onCancel={() => setAbstractValues(abstractValuesForTrack(track))} />
           </div>
-        ))) : (
-          <div className="ci-technical-map">
-            <p><strong>{t("contextInspector.labelPresence")}</strong><span>{t("contextInspector.descPresence")}</span></p>
-            <p><strong>{t("contextInspector.labelBrightness")}</strong><span>{t("contextInspector.descBrightness")}</span></p>
-            <p><strong>{t("contextInspector.labelWidth")}</strong><span>{t("contextInspector.descWidth")}</span></p>
-            <p><strong>{t("contextInspector.labelSpace")}</strong><span>{t("contextInspector.descSpace")}</span></p>
-            <button className="ci-link-btn" onClick={onShowDeviceChain}>{t("contextInspector.track.showDetail")}</button>
-          </div>
-        )}
-      </div>
+          ))}
+        </div>
+      </details>
 
       {/* Effects summary with navigation shortcut */}
       <div className="ci-row-link" role="group">
@@ -244,6 +263,22 @@ function ClipPanel({
   onShowClipDetail,
 }: ClipPanelProps) {
   const { t } = useI18n();
+  const [gainDraft, setGainDraft] = useState(clip.gain_db);
+  const currentClip = useRef(clip);
+  currentClip.current = clip;
+  useEffect(() => setGainDraft(clip.gain_db), [clip.clip_id, clip.gain_db]);
+
+  const commitGain = async (gain: number) => {
+    try {
+      const applied = await onApplyBatch({
+        label: t("cmd.setClipGain"),
+        commands: [{ kind: "set_clip_gain", payload: { clip: clip.clip_id, gain } }],
+      });
+      if (applied === false && currentClip.current.clip_id === clip.clip_id) setGainDraft(currentClip.current.gain_db);
+    } catch {
+      if (currentClip.current.clip_id === clip.clip_id) setGainDraft(currentClip.current.gain_db);
+    }
+  };
 
   const startSamples =
     clip.placement.type === "absolute"
@@ -276,13 +311,17 @@ function ClipPanel({
         <span className="ci-track-kind" aria-label={clipKind}>
           {clipKind}
         </span>
-        <h3 className="ci-track-name">{track.name}</h3>
+        <h3 className="ci-track-name" title={`${track.name} · ${clip.clip_id}`}>{track.name}</h3>
       </header>
 
       {/* Clip metrics */}
       <dl className="ci-props">
         <dt>{t("contextInspector.clip.gainLabel")}</dt>
-        <dd data-testid="ci-clip-gain">{formatGainDb(clip.gain_db)}</dd>
+        <dd data-testid="ci-clip-gain">
+          <Knob size="small" label={t("contextInspector.clip.gainLabel")} value={gainDraft} min={-60} max={12} step={0.5} defaultValue={0}
+            disabled={busy} format={formatGainDb} onChange={setGainDraft} onCommit={value => void commitGain(value)}
+            onCancel={() => setGainDraft(currentClip.current.gain_db)} />
+        </dd>
 
         <dt>{t("contextInspector.clip.startLabel")}</dt>
         <dd data-testid="ci-clip-start">

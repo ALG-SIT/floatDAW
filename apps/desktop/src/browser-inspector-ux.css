@@ -1,0 +1,82 @@
+/* Keep the browser's navigation and search stable while its result area scrolls. */
+.browser-pane { min-height: 0; overflow: hidden; }
+.browser-pane .pane-header { flex: 0 0 auto; }
+.browser-pane .search-field { min-width: 0; box-sizing: border-box; }
+.browser-pane .search-field input[type="search"],
+.plugin-browser-search {
+  min-width: 0;
+  min-height: 0;
+  box-sizing: border-box;
+  border: 0;
+  outline: 0;
+  box-shadow: none;
+}
+.browser-pane .search-field:focus-within { border-color: var(--mint); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 22%, transparent); }
+.browser-pane .search-field input { appearance: none; background: transparent; }
+.browser-pane .search-field input::-webkit-search-cancel-button { appearance: none; }
+.browser-pane .browser-search-clear { display: grid; place-items: center; min-width: 26px; min-height: 26px; padding: 2px; border: 0; background: transparent; }
+.browser-pane .loop-library { max-height: none; overflow: visible; }
+.browser-folder-add { display: flex; align-items: center; gap: 6px; margin: 0 5px 8px; }
+.browser-pane .browser-tabs { display: flex; flex: 0 0 auto; gap: 4px; margin: 0 0 8px; }
+.browser-pane .browser-tabs [role="tab"] {
+  flex: 1;
+  min-height: 34px;
+  border: 1px solid transparent;
+  border-radius: 6px 6px 0 0;
+  padding: 7px 5px;
+  text-align: center;
+  text-transform: none;
+}
+.browser-pane .browser-tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--line-soft);
+  border-bottom-color: var(--surface-1);
+  background: var(--surface-2);
+  box-shadow: inset 0 -2px var(--mint);
+}
+.browser-pane .browser-tabs [role="tab"]:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
+.browser-pane .browser-tree { flex: 1 1 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.browser-empty-state { margin: 12px 6px; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }
+
+/* The add menu is a portal popover, so opening it never pushes the library. */
+.plugin-ux-picker-anchor { display: none; }
+.effect-browser.plugin-ux-picker {
+  position: fixed;
+  z-index: 1000;
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  margin: 0;
+  overflow: auto;
+  box-sizing: border-box;
+  box-shadow: 0 16px 40px rgb(0 0 0 / 38%);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.plugin-ux-picker .plugin-browser-search { position: sticky; top: 0; z-index: 2; width: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; background: var(--surface-0); }
+.plugin-ux-picker .plugin-browser-search:focus { border-color: var(--mint); box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint) 22%, transparent); }
+.plugin-browser-group h3 { position: sticky; top: 42px; z-index: 1; padding: 6px 4px; background: var(--surface-1); }
+.plugin-browser-group > button { min-height: 42px; border-radius: 4px; }
+.plugin-browser-group > button:hover:not(:disabled) { background: var(--surface-2); }
+.plugin-browser-group > button:disabled { cursor: not-allowed; opacity: .58; }
+.plugin-browser-empty { margin: 12px 6px; color: var(--text-secondary); font-size: 12px; }
+
+/* Inspector content remains readable in narrow and short right panes. */
+.ai-pane:has(.ci-panel) { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.ci-panel { min-width: 0; }
+.ci-track-name { min-width: 0; }
+.ci-props { grid-template-columns: minmax(0, 1fr) auto; gap: 7px 12px; }
+.ci-props dd { text-align: right; }
+.ci-abstract-controls { min-width: 0; }
+.ci-abstract-details { border: 1px solid var(--line-soft); border-radius: 7px; background: var(--surface-1); }
+.ci-abstract-details > summary { padding: 9px 10px; color: var(--text-primary); font-size: 12px; font-weight: 600; cursor: pointer; }
+.ci-abstract-details[open] > summary { border-bottom: 1px solid var(--line-soft); }
+.ci-abstract-details .ci-abstract-controls { padding: 8px 10px; }
+.ci-props .knob-control { margin: -4px 0; }
+.ci-technical-map p { display: grid; gap: 3px; margin: 0 0 10px; line-height: 1.4; }
+.ci-technical-map p span { font-size: 11px; }
+.ci-row-link { min-width: 0; }
+.ci-effects-count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-height: 650px) {
+  .ci-panel { gap: 8px; padding: 10px 12px; }
+  .ci-no-selection { padding-top: 18px; }
+  .ci-abstract-knob { padding-block: 2px; }
+}

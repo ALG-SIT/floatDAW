@@ -171,4 +171,60 @@ describe("PluginCatalogBrowser", () => {
     await act(async () => buttonNamed(container, "Massive X").click());
     expect(onInsert).toHaveBeenCalledWith(expect.objectContaining({ role: "instrument" }));
   });
+
+  it("focuses search, dismisses from Escape or outside click, and returns focus to its trigger", async () => {
+    const onDismiss = vi.fn();
+    const onInsert = vi.fn();
+    await act(async () => {
+      root.render(
+        <div>
+          <button type="button">Add effect</button>
+          <PluginCatalogBrowser
+            ariaLabel="Effect browser"
+            builtinEntries={builtins}
+            catalog={vst3Catalog}
+            roles={["effect"]}
+            onInsert={onInsert}
+            onDismiss={onDismiss}
+            overlay
+          />
+        </div>,
+      );
+    });
+
+    const trigger = buttonNamed(container, "Add effect");
+    const search = document.body.querySelector<HTMLInputElement>(".plugin-ux-picker .plugin-browser-search");
+    expect(search).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+    expect(container.querySelector(".plugin-ux-picker")).toBeNull();
+    await act(async () => search!.parentElement!.dispatchEvent(new Event("scroll")));
+    expect(onDismiss).not.toHaveBeenCalled();
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(trigger);
+
+    await act(async () => document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })));
+    expect(onDismiss).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the portal picker inside the viewport when its trigger is near the edge", async () => {
+    await act(async () => {
+      root.render(
+        <div>
+          <button type="button">Add effect</button>
+          <PluginCatalogBrowser ariaLabel="Effect browser" builtinEntries={builtins} catalog={vst3Catalog}
+            roles={["effect"]} onInsert={vi.fn()} overlay />
+        </div>,
+      );
+    });
+    const trigger = buttonNamed(container, "Add effect");
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+      x: window.innerWidth - 20, y: 120, left: window.innerWidth - 20, right: window.innerWidth - 4,
+      top: 120, bottom: 148, width: 16, height: 28, toJSON: () => ({}),
+    });
+    await act(async () => window.dispatchEvent(new Event("resize")));
+    const picker = document.body.querySelector<HTMLElement>(".plugin-ux-picker");
+    expect(picker).not.toBeNull();
+    expect(Number.parseFloat(picker!.style.left)).toBeLessThanOrEqual(window.innerWidth - 360);
+  });
 });

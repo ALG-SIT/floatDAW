@@ -1,5 +1,5 @@
 import { Icon } from "./components/Icon";
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, MidiEvent, MidiEventKind } from "./types";
 import { type SnapMode } from "./arrangementEditing";
@@ -248,6 +248,9 @@ export function PianoRoll({
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [toolMode, setToolMode] = useState<"select" | "draw">("draw");
+  const [velocityOpen, setVelocityOpen] = useState(false);
+  const [controllersOpen, setControllersOpen] = useState(false);
+  const laneId = useId();
 
   // Mouse editing states
   const [editMode, setEditMode] = useState<"idle" | "move" | "resize" | "draw" | "rubberband" | "velocity" | "cc_move">("idle");
@@ -277,6 +280,11 @@ export function PianoRoll({
   const velocityContainerRef = useRef<HTMLDivElement>(null);
   const ccTimelineContainerRef = useRef<HTMLDivElement>(null);
   const lastAutoScrolledClipIdRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const left = scrollContainerRef.current?.scrollLeft ?? 0;
+    if (velocityOpen && velocityContainerRef.current) velocityContainerRef.current.scrollLeft = left;
+    if (controllersOpen && ccTimelineContainerRef.current) ccTimelineContainerRef.current.scrollLeft = left;
+  }, [velocityOpen, controllersOpen]);
 
   useEffect(() => {
     setSelectedNotes([]);
@@ -305,26 +313,26 @@ export function PianoRoll({
   const handleScroll = useCallback(() => {
     if (scrollContainerRef.current) {
       const scrollLeft = scrollContainerRef.current.scrollLeft;
-      if (velocityContainerRef.current) {
+      if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
-      if (ccTimelineContainerRef.current) {
+      if (controllersOpen && ccTimelineContainerRef.current) {
         ccTimelineContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, []);
+  }, [velocityOpen, controllersOpen]);
 
   const handleCcScroll = useCallback(() => {
-    if (ccTimelineContainerRef.current) {
+    if (controllersOpen && ccTimelineContainerRef.current) {
       const scrollLeft = ccTimelineContainerRef.current.scrollLeft;
       if (scrollContainerRef.current) {
         scrollContainerRef.current.scrollLeft = scrollLeft;
       }
-      if (velocityContainerRef.current) {
+      if (velocityOpen && velocityContainerRef.current) {
         velocityContainerRef.current.scrollLeft = scrollLeft;
       }
     }
-  }, []);
+  }, [velocityOpen, controllersOpen]);
 
   const activeEvents = useMemo(() => {
     const allEvents = midiContent?.events ?? [];
@@ -437,8 +445,15 @@ export function PianoRoll({
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.nativeEvent.isComposing) return;
       const target = e.target as HTMLElement | null;
       if (target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']")) return;
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "v")) {
+        e.preventDefault();
+        e.stopPropagation();
+        setToolMode(e.key.toLowerCase() === "d" ? "draw" : "select");
+        return;
+      }
       const isTimelineEditShortcut = e.key === "Delete" || e.key === "Backspace"
         || ((e.metaKey || e.ctrlKey) && ["d", "e"].includes(e.key.toLowerCase()));
       if (busy || !midiContent) {
@@ -687,10 +702,22 @@ export function PianoRoll({
         });
       }
     } else {
-      // Draw mode uses one click. Select mode keeps single-click rubberband
-      // selection and creates a note on explicit double-click below.
+      // Drawing starts on press and can set the note length with a drag.
+      // Select mode keeps single-click rubberband selection.
       if (toolMode === "draw") {
-        if (e.detail === 1) addNoteAtPoint(x, y, useSnap);
+        if (e.detail >= 2) return;
+        const note = createMidiNoteAtGridPosition(
+          x, y, zoomX, zoomY, snapMode, useSnap, lastNoteLen, clipLen,
+          (value) => snapLocalTick(value, useSnap),
+        );
+        if (note) {
+          note.channel = midiChannel;
+          setEditMode("draw");
+          setDragStartTick(note.start);
+          setDragStartKey(note.key);
+          setDraggedNotes([note]);
+          setSelectedEventIndices([]);
+        }
       } else if (e.detail === 1) {
         // Start rubberband selection
         setEditMode("rubberband");
@@ -707,15 +734,20 @@ export function PianoRoll({
   };
 
   const handleGridDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent || e.button !== 0 || toolMode !== "select") return;
+    if (busy || !midiContent || e.button !== 0) return;
     const { x, y } = getMouseCoords(e);
-    if (findNoteAtPoint(x, y)) return;
+    const note = findNoteAtPoint(x, y);
     e.preventDefault();
     e.stopPropagation();
     setEditMode("idle");
     setRubberbandStart(null);
     setRubberbandCurrent(null);
-    addNoteAtPoint(x, y, !e.altKey);
+    if (note) {
+      onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands: [{ kind: "delete_notes", payload: { clip: clip.clip_id, notes: [note] } }] });
+      setSelectedNotes(previous => previous.filter(selected => !isNoteSelected(selected, [note])));
+    } else if (toolMode === "select") {
+      addNoteAtPoint(x, y, !e.altKey);
+    }
   };
 
   const handleGridMouseMove = (e: MouseEvent<HTMLDivElement>) => {
@@ -727,7 +759,12 @@ export function PianoRoll({
     const useSnap = !e.altKey;
     const snTick = snapLocalTick(tick, useSnap);
 
-    if (editMode === "move" && selectedNotes.length > 0) {
+    if (editMode === "draw" && draggedNotes?.length) {
+      const start = dragStartTick;
+      const end = Math.max(start + MIN_NOTE_LEN, snTick);
+      const len = Math.min(clipLen - start, end - start);
+      setDraggedNotes([{ ...draggedNotes[0], len: Math.max(Math.min(MIN_NOTE_LEN, clipLen - start), len) }]);
+    } else if (editMode === "move" && selectedNotes.length > 0) {
       const requestedDelta = snTick - dragStartTick;
       const earliestStart = Math.min(...selectedNotes.map((note) => note.start));
       const latestEnd = Math.max(...selectedNotes.map((note) => note.start + note.len));
@@ -800,7 +837,15 @@ export function PianoRoll({
       return;
     }
 
-    if (editMode === "move" && draggedNotes) {
+    if (editMode === "draw" && draggedNotes?.length) {
+      const note = draggedNotes[0];
+      onApplyBatch({
+        label: t("cmd.addMidiNote"),
+        commands: [{ kind: "add_notes", payload: { clip: clip.clip_id, notes: [note] } }],
+      });
+      setLastNoteLen(note.len);
+      setSelectedNotes([note]);
+    } else if (editMode === "move" && draggedNotes) {
       // Core applies commands sequentially. Move first, then identify notes by
       // their moved values before transposing, otherwise a two-axis drag fails.
       const movePairs = selectedNotes.map((orig, idx) => ({ orig, moved: draggedNotes[idx] }));
@@ -1209,7 +1254,7 @@ export function PianoRoll({
   return (
     <section className="piano-roll-container" onKeyDown={handleKeyDown}>
       {/* 1. Header Toolbar */}
-      <div className="piano-roll-toolbar">
+      <div className="piano-roll-toolbar piano-ux-toolbar">
         <div className="toolbar-left">
           <h2 className="sr-only">{t("piano.title")}</h2>
           <span className="notes-counter">
@@ -1223,7 +1268,7 @@ export function PianoRoll({
             <button
               className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
               onClick={() => setToolMode("select")}
-              title={t("piano.selectToolHint")}
+              title={`${t("piano.selectToolHint")} (V)`}
               aria-pressed={toolMode === "select"}
             >
               <Icon name="select" /> {t("piano.selectTool")}
@@ -1231,7 +1276,7 @@ export function PianoRoll({
             <button
               className={`tool-btn ${toolMode === "draw" ? "active" : ""}`}
               onClick={() => setToolMode("draw")}
-              title={t("piano.drawToolHint")}
+              title={`${t("piano.drawToolHint")} (D)`}
               aria-pressed={toolMode === "draw"}
             >
               <Icon name="draw" /> {t("piano.drawTool")}
@@ -1288,6 +1333,26 @@ export function PianoRoll({
             <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.max(12, z - 4))}><Icon name="minus" /></button>
             <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.min(60, z + 4))}><Icon name="plus" /></button>
           </div>
+        </div>
+
+        <div className="piano-lane-toggles" role="group" aria-label={t("piano.expressionLanes")}>
+          <button type="button" className={`tool-btn${velocityOpen ? " active" : ""}`} aria-expanded={velocityOpen}
+            aria-controls={`${laneId}-velocity`} title={t("piano.velocity")}
+            onClick={() => {
+              setVelocityOpen(open => !open);
+              if (editMode === "velocity") { setEditMode("idle"); setVelocityDragVal(null); }
+            }}>
+            <Icon name="audio" /> {t("piano.velocity")}
+          </button>
+          <button type="button" className={`tool-btn${controllersOpen ? " active" : ""}`} aria-expanded={controllersOpen}
+            aria-controls={`${laneId}-controllers`} aria-label={t("piano.controllerLane")} title={t("piano.controllerLane")}
+            onClick={() => {
+              setControllersOpen(open => !open);
+              setSelectedEventIndices([]);
+              if (editMode === "cc_move") { setEditMode("idle"); setDraggedEvents(null); setCcDragStartIndex(null); }
+            }}>
+            <Icon name="mix" /> <span aria-hidden="true">CC/PB</span>
+          </button>
         </div>
 
         {/* Selected note tools */}
@@ -1368,8 +1433,7 @@ export function PianoRoll({
         onScroll={handleScroll}
         onWheel={(event) => event.stopPropagation()}
         tabIndex={0}
-        aria-label={t("piano.ariaLabel")}
-        style={{ outline: "none" }}
+        aria-label={`${t("piano.ariaLabel")} (${toolMode === "draw" ? t("piano.drawTool") : t("piano.selectTool")})`}
       >
         <div
           className="piano-roll-grid-wrapper"
@@ -1480,7 +1544,7 @@ export function PianoRoll({
 
           {/* Notes Interactive Area */}
           <div
-            className="grid-notes-area"
+            className={`grid-notes-area ${toolMode === "draw" ? "piano-draw-mode" : ""}`}
             onMouseDown={handleGridMouseDown}
             onMouseMove={handleGridMouseMove}
             onMouseUp={handleGridMouseUp}
@@ -1492,7 +1556,7 @@ export function PianoRoll({
               left: "60px",
               right: 0,
               height: "100%",
-              cursor: editMode === "resize" ? "ew-resize" : toolMode === "draw" ? "crosshair" : "default",
+              cursor: editMode === "resize" ? "ew-resize" : undefined,
             }}
           >
             {/* Render midi notes */}
@@ -1512,7 +1576,7 @@ export function PianoRoll({
                     height: `${zoomY - 1}px`,
                     position: "absolute",
                   }}
-                  title={t("piano.noteTitle", { key: note.key, velocity: note.velocity })}
+                  title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
                 >
                   <span className="note-text-label">{getKeyName(note.key)}</span>
                   <div className="resize-handle" />
@@ -1539,7 +1603,7 @@ export function PianoRoll({
       </div>
 
       {/* 3. Lower Velocity Lane */}
-      <div className="piano-velocity-lane">
+      <div id={`${laneId}-velocity`} className="piano-velocity-lane piano-ux-velocity-lane" hidden={!velocityOpen}>
         <div className="velocity-keyboard-spacer" style={{ width: "60px" }} />
         <div
           className="velocity-timeline-wrapper"
@@ -1591,7 +1655,7 @@ export function PianoRoll({
       </div>
 
       {/* 4. CC/PitchBend Lane */}
-      <div className="piano-cc-pb-lane" style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
+      <div id={`${laneId}-controllers`} className="piano-cc-pb-lane" hidden={!controllersOpen} style={{ display: "flex", flex: "0 0 auto", borderTop: "1px solid var(--border-color, var(--line))", height: `${ccLaneHeight + 30}px`, backgroundColor: "var(--surface-1)" }}>
         {/* Left selector sidebar */}
         <div className="cc-selector-sidebar" style={{ width: "60px", display: "flex", flexDirection: "column", gap: "4px", padding: "4px", boxSizing: "border-box", borderRight: "1px solid var(--line)", backgroundColor: "var(--surface-2)", zIndex: 2 }}>
           <select

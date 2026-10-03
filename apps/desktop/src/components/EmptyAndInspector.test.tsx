@@ -7,7 +7,10 @@ import { renderToString } from "react-dom/server";
 import { EmptyTimelinePrompt } from "./EmptyTimelinePrompt";
 import { ContextInspector, buildAbstractTrackBatch } from "./ContextInspector";
 import type { InspectorSelection } from "./ContextInspector";
-import type { TrackDetail, ClipDetail } from "../types";
+import type { Batch, TrackDetail, ClipDetail } from "../types";
+
+// @ts-expect-error React act support is enabled by the jsdom test environment.
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 // ---------------------------------------------------------------------------
 // Minimal track / clip fixtures
@@ -225,6 +228,78 @@ describe("ContextInspector – track selection state", () => {
     expect(html).toContain("ci-toggle-btn active");
   });
 
+  it("keeps optional sound-character controls collapsed by default", () => {
+    const html = renderToString(
+      <ContextInspector selection={{ kind: "track", track: makeTrack() }} sampleRate={48000} busy={false}
+        onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />,
+    );
+    expect(html).toContain("<details class=\"ci-abstract-details\">");
+    expect(html).not.toContain("role=\"tablist\"");
+    expect(html.match(/Show device chain/g)).toHaveLength(1);
+  });
+
+  it("refreshes abstract control values when the same track's effect state changes", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const eq = (midGain: number) => ({
+      id: "eq-1", plugin_id: { backend: "built_in" as const, id: "float.eq" }, stable_slot_id: "eq",
+      params: { mid_gain_db: midGain }, state_ref: null, latency_samples: 0, enabled: true,
+    });
+    const render = (track: TrackDetail) => <ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
+      onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />;
+    await act(async () => root.render(render(makeTrack({ effects: [eq(0)] }))));
+    const details = container.querySelector<HTMLDetailsElement>(".ci-abstract-details")!;
+    await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
+    const presence = container.querySelector<HTMLInputElement>(".ci-abstract-controls input[type=range]")!;
+    expect(presence.value).toBe("0.5");
+    await act(async () => root.render(render(makeTrack({ effects: [eq(-4)] }))));
+    expect(container.querySelector<HTMLInputElement>(".ci-abstract-controls input[type=range]")!.value).toBe("0");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it("restores authoritative track gain when the command is refused", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onApplyBatch = vi.fn(async (_batch: Batch) => false);
+    await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ gain_db: -6 }) }} sampleRate={48000} busy={false}
+      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />));
+    const gain = container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] input[type="range"]')!;
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-track-volume"] .knob-value')!.click());
+    await act(async () => {
+      const entry = container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] .knob-value-input')!;
+      entry.value = "-5.5";
+      entry.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(gain.value).toBe("-6");
+    expect(onApplyBatch.mock.calls[0][0].commands).toEqual([{ kind: "set_track_param", payload: { track: "track-1", value: { type: "volume", value: -5.5 } } }]);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  it("does not let a stale rejected edit overwrite a newly selected track", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let rejectEdit!: (error: Error) => void;
+    const onApplyBatch = vi.fn(() => new Promise<boolean>((_resolve, reject) => { rejectEdit = reject; }));
+    const render = (track: TrackDetail) => <ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
+      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />;
+    await act(async () => root.render(render(makeTrack({ gain_db: -3 }))));
+    const gain = () => container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] input[type="range"]')!;
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-track-volume"] .knob-value')!.click());
+    await act(async () => {
+      const entry = container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] .knob-value-input')!;
+      entry.value = "-2.5";
+      entry.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => root.render(render(makeTrack({ track_id: "track-2", name: "Second", gain_db: -12 }))));
+    expect(gain().value).toBe("-12");
+    await act(async () => rejectEdit(new Error("command refused")));
+    expect(gain().value).toBe("-12");
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
   it("shows effect count", () => {
     const track = makeTrack({
       effects: [
@@ -267,6 +342,23 @@ describe("ContextInspector – track selection state", () => {
 });
 
 describe("ContextInspector – clip selection state", () => {
+  it("commits clip gain through set_clip_gain", async () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const onApplyBatch = vi.fn(async (_batch: Batch) => true);
+    await act(async () => root.render(<ContextInspector selection={{ kind: "clip", track: makeTrack(), clip: makeClip({ gain_db: -3 }) }}
+      sampleRate={48000} busy={false} onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-clip-gain"] .knob-value')!.click());
+    await act(async () => {
+      const entry = container.querySelector<HTMLInputElement>('[data-testid="ci-clip-gain"] .knob-value-input')!;
+      entry.value = "-2";
+      entry.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onApplyBatch.mock.calls[0][0].commands).toEqual([{ kind: "set_clip_gain", payload: { clip: "clip-abcdefgh", gain: -2 } }]);
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
   it("renders clip panel with gain and start", () => {
     const track = makeTrack();
     const clip = makeClip({ gain_db: -3 });

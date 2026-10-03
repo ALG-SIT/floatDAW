@@ -83,7 +83,7 @@ describe("LoopLibrary", () => {
 
     const noMatchEl = container.querySelector(".loop-library-empty.loop-library-no-match");
     expect(noMatchEl).not.toBeNull();
-    expect(noMatchEl?.textContent).toContain("No plugins match the current filters.");
+    expect(noMatchEl?.textContent).toContain("No results in this category.");
 
     expect(container.querySelectorAll(".loop-entry").length).toBe(0);
     expect(container.querySelector(".loop-library-pages")).toBeNull();

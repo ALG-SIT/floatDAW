@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import type { PluginBackendKind, PluginCatalogEntry, PluginRole } from "../types";
 
@@ -13,6 +14,8 @@ interface PluginCatalogBrowserProps {
   catalog: PluginCatalogEntry[];
   roles: PluginRole[];
   onInsert: (plugin: PluginCatalogEntry) => void;
+  onDismiss?: () => void;
+  overlay?: boolean;
 }
 
 interface BrowserPluginResultsProps {
@@ -91,6 +94,8 @@ export function PluginCatalogBrowser({
   catalog,
   roles,
   onInsert,
+  onDismiss,
+  overlay = false,
 }: PluginCatalogBrowserProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -116,15 +121,81 @@ export function PluginCatalogBrowser({
       .map(([group, entries]) => [group, entries.sort((left, right) => left.name.localeCompare(right.name))] as const);
   }, [builtinLabel, catalog, query, roles]);
   const hasMatches = filteredBuiltins.length > 0 || groupedExternal.length > 0;
+  const browserRef = useRef<HTMLDivElement>(null);
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const [position, setPosition] = useState({ top: 8, left: 8 });
 
-  return (
-    <div className="effect-browser plugin-catalog-browser" role="dialog" aria-label={ariaLabel}>
+  useEffect(() => {
+    const trigger = anchorRef.current?.parentElement?.querySelector<HTMLButtonElement>(":scope > button");
+    const positionPicker = () => {
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const pickerHeight = Math.min(420, window.innerHeight - 16);
+      const pickerWidth = Math.min(360, window.innerWidth - 16);
+      const top = rect.bottom + pickerHeight + 6 <= window.innerHeight - 8
+        ? rect.bottom + 6
+        : Math.max(8, rect.top - pickerHeight - 6);
+      setPosition({
+        top,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - pickerWidth - 8)),
+      });
+    };
+    if (overlay) positionPicker();
+    if (overlay) searchRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      onDismissRef.current?.();
+      trigger?.focus();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)
+        || browserRef.current?.contains(target)
+        || trigger?.contains(target)) return;
+      onDismissRef.current?.();
+    };
+    const onScroll = (event: Event) => {
+      // The catalog is itself scrollable. Only moving its anchor dismisses it.
+      if (event.target instanceof Node && browserRef.current?.contains(event.target)) return;
+      onDismissRef.current?.();
+    };
+    const onResize = () => positionPicker();
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof Node && !browserRef.current?.contains(event.target) && !trigger?.contains(event.target)) {
+        onDismissRef.current?.();
+      }
+    };
+    if (overlay) {
+      document.addEventListener("keydown", onKeyDown);
+      document.addEventListener("pointerdown", onPointerDown);
+      document.addEventListener("scroll", onScroll, true);
+      document.addEventListener("focusin", onFocusIn);
+      window.addEventListener("resize", onResize);
+    }
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [overlay]);
+
+  const browser = (
+    <div ref={browserRef} className={`effect-browser plugin-catalog-browser${overlay ? " plugin-ux-picker" : ""}`} role="dialog" aria-label={ariaLabel} aria-modal="false" style={overlay ? { top: position.top, left: position.left } : undefined}>
       <input
+        ref={searchRef}
         className="plugin-browser-search"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         placeholder={t("plugins.searchPlaceholder")}
         aria-label={t("plugins.searchPlaceholder")}
+        autoComplete="off"
+        spellCheck={false}
       />
       {filteredBuiltins.length > 0 && (
         <section className="plugin-browser-group" aria-label={builtinLabel}>
@@ -156,6 +227,11 @@ export function PluginCatalogBrowser({
       {!hasMatches && <p className="plugin-browser-empty">{t("plugins.noMatch")}</p>}
     </div>
   );
+
+  return <>
+    <span ref={anchorRef} className="plugin-ux-picker-anchor" aria-hidden="true" />
+    {overlay ? createPortal(browser, document.body) : browser}
+  </>;
 }
 
 /** Plug-in hits shown by the main Browser pane's shared search field. */

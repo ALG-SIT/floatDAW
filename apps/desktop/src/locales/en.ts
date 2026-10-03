@@ -32,6 +32,8 @@ export const en = {
   "transport.record": "Record",
   "transport.play": "Play",
   "transport.stop": "Stop",
+  "transport.returnToStart": "Return to start",
+  "transport.invalidTempo": "Enter a tempo between 20 and 400 BPM.",
   "transport.loopRangeHint": "Drag across the timeline ruler to set a loop range, then enable Loop.",
   "transport.disabledWhileSaving": "Plug-in state is saving; transport unavailable",
   "statusbar.audioActive": "Audio active",
@@ -163,7 +165,9 @@ export const en = {
   "browser.title": "Browser",
   "browser.library": "LIBRARY",
   "browser.close": "Close browser",
-  "browser.searchPlaceholder": "Search files, plugins, presets",
+  "browser.searchPlaceholder": "Search plugins, loops and project files",
+  "browser.noMatches": "No results in this category. Try another search or category.",
+  "browser.noTracks": "No tracks yet. Add or import a track to get started.",
   "browser.tabProject": "Project",
   "browser.tabPlugins": "Plugins",
   "browser.tabPresets": "Presets",
@@ -442,6 +446,8 @@ export const en = {
   "piano.shorter": "Shorter",
   "piano.longer": "Longer",
   "piano.velocity": "Velocity",
+  "piano.expressionLanes": "MIDI expression lanes",
+  "piano.controllerLane": "CC / Pitch Bend",
   "piano.delete": "Delete",
   "piano.quantize": "Quantize",
   "piano.transposeUp": "Transpose +1",
@@ -566,6 +572,7 @@ export const en = {
 
   // Palette
   "palette.searchPlaceholder": "Search commands or ask Partner…",
+  "palette.noMatches": "No commands found. Try another search.",
   "palette.availableCommands": "AVAILABLE COMMANDS",
   "palette.commandMeta": "Command",
   "palette.partnerRequestMeta": "Partner request",
@@ -1112,6 +1119,11 @@ export const en = {
 
   // Layout
   "layout.resizerMixerEditor": "Mixer and Editor panel height resizer",
+  "piano.deleteNoteHint": "Double-click to delete",
+  "shortcuts.toggleEditor": "Toggle lower editor",
+  "shortcuts.pianoTools": "Draw / select notes (Piano Roll)",
+  "layout.hideEditor": "Hide editor",
+  "layout.showEditor": "Show editor",
   "layout.editorDetailPanels": "Editor detail panels",
   "layout.contextPanels": "Context panels",
 

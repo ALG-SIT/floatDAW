@@ -29,6 +29,7 @@ test("clip selection changes the effect target and the piano roll fits a small w
   const selectedBounds = await clip.boundingBox();
   await page.mouse.click(selectedBounds!.x + 40, selectedBounds!.y + 15);
   await page.getByRole("tab", { name: "Piano Roll" }).click();
+  await page.getByRole("button", { name: "CC / Pitch Bend", exact: true }).click();
   await page.setViewportSize({ width: 1280, height: 720 });
   await expect.poll(async () => {
     const lane = await page.locator(".piano-cc-pb-lane").boundingBox();

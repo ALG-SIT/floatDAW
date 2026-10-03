@@ -131,16 +131,41 @@ it("does not enable a zero-length loop on a ruler click", async () => {
 it("shows marker names without hovering", () => {
   expect(container.querySelector(".timeline-marker")?.textContent).toBe("Intro");
 });
-it("places a pinned marker's context menu at the pointer in scrolling-container coordinates", async () => {
+it("binds the native horizontal scrollbar to the timeline sample offset", async () => {
+  const tracks = [audioTrack("track", [audioClip("first"), audioClip("later", 480_000)])];
+  await act(async () => root.render(<I18nProvider><Timeline
+    tracks={tracks} markers={[]} sampleRate={48_000} tempoBpm={120} revision={0} playheadSample={0} playing={false}
+    selectedClipIds={new Set()} lastSelectedClipId={null} snapMode="off"
+    onSnapModeChange={() => {}} onSelectionChange={() => {}} onApplyBatch={apply}
+    onApplyInternalBatch={() => {}} onConsolidate={() => {}}
+    loopEnabled={false} loopStart={0} loopEnd={0} expandedTrackIds={new Set()} parameterMetadata={[]}
+  /></I18nProvider>));
+  await act(async () => document.querySelector<HTMLElement>(".timeline-toolbar button:nth-child(2)")!.click());
+  const scrollbar = document.querySelector<HTMLElement>(".timeline-scrollbar")!;
+  expect(scrollbar.tabIndex).toBe(0);
+  expect(document.querySelector(".timeline-range")).toBeNull();
+  await act(async () => {
+    scrollbar.scrollLeft = 20;
+    scrollbar.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  expect(Number(scrollbar.getAttribute("aria-valuenow"))).toBeGreaterThan(0);
+});
+it("leaves an ordinary vertical wheel available to the arrangement scroller", () => {
+  const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 40 });
+  container.dispatchEvent(event);
+  expect(event.defaultPrevented).toBe(false);
+});
+it("portals a pinned marker's context menu at the viewport pointer despite arrangement scrolling", async () => {
   vi.spyOn(container, "getBoundingClientRect").mockReturnValue({ left: 100, top: -200 } as DOMRect);
   const lane = container.querySelector<HTMLElement>(".timeline-marker-lane")!;
   vi.spyOn(lane, "getBoundingClientRect").mockReturnValue({ left: 100, top: 30 } as DOMRect);
   await act(async () => container.querySelector(".timeline-marker")!.dispatchEvent(new MouseEvent("pointerdown", {
     bubbles: true, button: 2, clientX: 120, clientY: 66,
   })));
-  const menu = container.querySelector<HTMLElement>(".timeline-context-menu")!;
-  expect(menu.style.left).toBe("20px");
-  expect(menu.style.top).toBe("266px");
+  const menu = document.querySelector<HTMLElement>(".timeline-context-menu")!;
+  expect(menu.parentElement).toBe(document.body);
+  expect(menu.style.left).toBe("120px");
+  expect(menu.style.top).toBe("66px");
 });
 it("cancels native wheel defaults without a passive React listener", async () => {
   const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -10 });
