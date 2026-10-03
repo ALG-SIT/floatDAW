@@ -165,7 +165,9 @@ export const de: Record<MessageKey, string> = {
   "browser.title": "Browser",
   "browser.library": "BIBLIOTHEK",
   "browser.close": "Browser schließen",
-  "browser.searchPlaceholder": "Dateien, Plugins, Presets suchen",
+  "browser.searchPlaceholder": "Plugins, Loops und Projektdateien durchsuchen",
+  "browser.noMatches": "Keine Ergebnisse in dieser Kategorie. Ändere die Suche oder wähle eine andere Kategorie.",
+  "browser.noTracks": "Noch keine Spuren. Füge eine Spur hinzu oder importiere eine Audiodatei.",
   "browser.tabProject": "Projekt",
   "browser.tabPlugins": "Plugins",
   "browser.tabPresets": "Presets",
@@ -204,6 +206,8 @@ export const de: Record<MessageKey, string> = {
   "sync.stale": "Die Ansicht ist möglicherweise veraltet, da die Synchronisierung fehlgeschlagen ist.",
   "sync.retry": "Erneut versuchen",
   "topbar.layoutProfile": "Layout-Profil",
+  "transport.returnToStart": "Zum Anfang zurückkehren",
+  "transport.invalidTempo": "Gib ein Tempo zwischen 20 und 400 BPM ein.",
   "transport.tempo": "BPM",
   "transport.musicalPosition": "Musikalische Position (Takt.Schlag.Puls, 960 PPQ)",
   "transport.undo": "Rückgängig",
@@ -555,6 +559,7 @@ export const de: Record<MessageKey, string> = {
 
   // Palette
   "palette.searchPlaceholder": "Befehle suchen oder Partner befragen…",
+  "palette.noMatches": "Keine Befehle gefunden. Ändere den Suchbegriff.",
   "palette.availableCommands": "VERFÜGBARE BEFEHLE",
   "palette.commandMeta": "Befehl",
   "palette.partnerRequestMeta": "Partner-Anfrage",

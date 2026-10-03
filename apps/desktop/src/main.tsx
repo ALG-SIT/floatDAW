@@ -13,8 +13,11 @@ import "./startup-hub.css";
 import "./plugin-editor.css";
 import "./piano-ux.css";
 import "./plugin-ux.css";
+import "./browser-inspector-ux.css";
 import "./workspace-ux.css";
 import "./scroll-ux.css";
+import "./components/SaveTemplateModal.css";
+import "./components/CommandPalette.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();

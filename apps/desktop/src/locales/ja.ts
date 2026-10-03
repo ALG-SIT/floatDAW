@@ -30,6 +30,8 @@ export const ja: Record<MessageKey, string> = {
   "transport.record": "録音",
   "transport.play": "再生",
   "transport.stop": "停止",
+  "transport.returnToStart": "先頭に戻る",
+  "transport.invalidTempo": "テンポは20〜400 BPMで入力してください。",
   "transport.loopRangeHint": "タイムラインのルーラーをドラッグしてループ範囲を設定してください。",
   "transport.disabledWhileSaving": "プラグイン状態を保存中のため利用できません",
   "statusbar.audioActive": "音声出力中",
@@ -159,7 +161,9 @@ export const ja: Record<MessageKey, string> = {
   "browser.title": "ブラウザ",
   "browser.library": "ライブラリ",
   "browser.close": "ブラウザを閉じる",
-  "browser.searchPlaceholder": "ファイル、プラグイン、プリセットを検索",
+  "browser.searchPlaceholder": "プラグイン・ループ・プロジェクト内を検索",
+  "browser.noMatches": "このカテゴリに一致する項目がありません。検索語やカテゴリを変更してください。",
+  "browser.noTracks": "まだトラックがありません。トラックの追加や音声の読み込みから始められます。",
   "browser.tabProject": "プロジェクト",
   "browser.tabPlugins": "プラグイン",
   "browser.tabPresets": "プリセット",
@@ -555,6 +559,7 @@ export const ja: Record<MessageKey, string> = {
 
   // Palette
   "palette.searchPlaceholder": "コマンドを検索、またはパートナーに尋ねる…",
+  "palette.noMatches": "一致するコマンドがありません。検索語を変更してください。",
   "palette.availableCommands": "使用可能なコマンド",
   "palette.commandMeta": "コマンド",
   "palette.partnerRequestMeta": "パートナーへのリクエスト",

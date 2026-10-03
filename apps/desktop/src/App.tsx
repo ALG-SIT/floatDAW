@@ -35,11 +35,13 @@ import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
+import { CommandPalette } from "./components/CommandPalette";
 import { TrackSends } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary } from "./components/LoopLibrary";
 import {
   BrowserPluginResults,
+  filterCatalogPlugins,
   PluginCatalogBrowser,
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
@@ -152,6 +154,8 @@ export function canUseAdjustRouting(plan: AiPlanStep[]): boolean {
 }
 import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
+import { useModalFocus } from "./useModalFocus";
+import { TransportOptions } from "./components/TransportOptions";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
@@ -1735,9 +1739,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, [bottomHeight]);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [paletteQuery, setPaletteQuery] = useState("");
   const [browserQuery, setBrowserQuery] = useState("");
+  const [browserTab, setBrowserTab] = useState<"add" | "project" | "loops">("add");
   const browserSearchRef = useRef<HTMLInputElement | null>(null);
+  const browserToggleRef = useRef<HTMLButtonElement | null>(null);
   const [importActivity, setImportActivity] = useState<null | {
     fileName: string;
     current: number;
@@ -1780,6 +1785,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgressReceived, setExportProgressReceived] = useState(false);
+  const exportFocus = useModalFocus({ open: showExportDialog, onEscape: isExporting ? undefined : () => setShowExportDialog(false) });
   const [inputDevices, setInputDevices] = useState<InputDeviceInfo[]>([]);
   const [trackColors, setTrackColors] = useState<Record<string, string>>(() => {
     try {
@@ -2272,8 +2278,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [run]);
 
-  const controlTransport = useCallback(async (action: "play" | "stop") => {
-    if (action === "play" && isCaptureActive) {
+  const controlTransport = useCallback(async (action: "play" | "stop" | "seek") => {
+    if ((action !== "stop" && isCaptureActive) || (action === "seek" && ui.project?.recording.recording)) {
       return;
     }
     const started = performance.now();
@@ -2288,7 +2294,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         loop_end: number;
         plugin_state_capture_active?: boolean;
       }>("transport_control", {
-        action: { action },
+        action: action === "seek" ? { action, sample: 0 } : { action },
       });
       dispatch({
         type: "transport_ack",
@@ -2303,7 +2309,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     } catch (error) {
       dispatch({ type: "error", error: errorMessage(error) });
     }
-  }, [isCaptureActive]);
+  }, [isCaptureActive, ui.project?.recording.recording]);
 
   const toggleLoop = useCallback(async (source: "ui" | "keyboard" = "ui") => {
     if (!transport) return;
@@ -2737,6 +2743,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
+      if (target?.closest('[role="dialog"][aria-modal="true"]')) return;
       const editing = target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']") ?? false;
       const isCmdOrCtrl = event.metaKey || event.ctrlKey;
       if (!event.isComposing && isPrimaryShortcut(event, "f")) {
@@ -2833,7 +2840,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
       if (event.key === "0" && !isCmdOrCtrl && !event.shiftKey) {
         event.preventDefault();
-        void invoke("transport_control", { action: { action: "seek", sample: 0 } }).then(refresh);
+        void controlTransport("seek");
         return;
       }
 
@@ -3489,34 +3496,59 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           onGuidedTemplate={() => void startGuidedTemplate()}
         />
       )}
-      <aside className="browser-pane" aria-label={t("browser.title")}>
+      <aside className="browser-pane" aria-label={t("browser.title")} onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setBrowserOpen(false);
+        browserToggleRef.current?.focus();
+      }}>
         <div className="pane-header">
           <div className="pane-title">
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <button className="icon-button pane-close-btn" onClick={() => setBrowserOpen(false)} aria-label={t("browser.close")}><Icon name="close" /></button>
+          <button className="icon-button pane-close-btn" onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} aria-label={t("browser.close")}><Icon name="close" /></button>
           <label className="search-field">
             <Icon name="search" />
             <input
               ref={browserSearchRef}
+              type="search"
+              aria-label={t("browser.searchPlaceholder")}
               value={browserQuery}
               onChange={(event) => setBrowserQuery(event.target.value)}
               placeholder={t("browser.searchPlaceholder")}
             />
-            <kbd>{primaryShortcutLabel("F")}</kbd>
+            {browserQuery ? <button type="button" className="browser-search-clear" aria-label={t("plugins.clearSearch")} onClick={() => { setBrowserQuery(""); browserSearchRef.current?.focus(); }}><Icon name="close" size={14} /></button> : <kbd>{primaryShortcutLabel("F")}</kbd>}
           </label>
         </div>
-        <nav className="browser-tabs" aria-label={t("browser.categoriesAriaLabel")}>
-          <button className="active">{t("browser.add")}</button><button>{t("browser.tabProject")}</button><button onClick={() => void addLoopFolder()}>{t("browser.loops")}</button>
+        <nav className="browser-tabs" role="tablist" aria-label={t("browser.categoriesAriaLabel")} onKeyDown={(event) => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          event.stopPropagation();
+          const tabs = ["add", "project", "loops"] as const;
+          const current = tabs.indexOf(browserTab);
+          const next = tabs[(current + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length];
+          setBrowserTab(next);
+          event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[tabs.indexOf(next)]?.focus();
+        }}>
+          {([
+            ["add", t("browser.add")],
+            ["project", t("browser.tabProject")],
+            ["loops", t("browser.loops")],
+          ] as const).map(([tab, label]) => (
+            <button id={`browser-tab-${tab}`} aria-controls="browser-results" key={tab} type="button" role="tab" aria-selected={browserTab === tab} tabIndex={browserTab === tab ? 0 : -1}
+              className={browserTab === tab ? "active" : ""} onClick={() => setBrowserTab(tab)}>{label}</button>
+          ))}
         </nav>
-        <div className="browser-tree">
+        <div id="browser-results" className="browser-tree" role="tabpanel" aria-labelledby={`browser-tab-${browserTab}`} aria-label={browserTab === "add" ? t("browser.add") : browserTab === "project" ? t("browser.tabProject") : t("browser.loops")}>
+          {browserTab === "add" && <>
           <p className="tree-label">{t("browser.addToProject")}</p>
           <div className="add-surface" aria-label={t("browser.addToProject")}>
             <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
             <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
             <div className="instrument-add">
-              <button onClick={() => setInstrumentBrowserOpen(open => !open)}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
+              <button aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => setInstrumentBrowserOpen(open => !open)}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
               {instrumentBrowserOpen && (
                 <PluginCatalogBrowser
                   ariaLabel={t("device.instrumentBrowser")}
@@ -3527,10 +3559,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     handleInsertPluginFromCatalog(plugin);
                     setInstrumentBrowserOpen(false);
                   }}
+                  onDismiss={() => setInstrumentBrowserOpen(false)}
+                  overlay
                 />
               )}
             </div>
-            <button onClick={() => void addLoopFolder()}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
+            <button onClick={() => setBrowserTab("loops")}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <BrowserPluginResults
             catalog={pluginNames}
@@ -3538,17 +3572,23 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             canInsert={(plugin) => canInsertCatalogPlugin(plugin, selectedTrack, tracks)}
             onInsert={handleInsertPluginFromCatalog}
           />
-          <p className="tree-label">{t("browser.loopLibrary")}</p>
-          <LoopLibrary
-            entries={loopEntries}
-            query={browserQuery}
-            playingPreview={playingPreview}
-            onChooseFolder={() => void addLoopFolder()}
-            onPreview={(path) => void playFilePreview(path)}
-            onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
-          />
+          {normalizedBrowserQuery && filterCatalogPlugins(pluginNames, browserQuery).length === 0 && <p className="browser-empty-state" role="status">{t("browser.noMatches")}</p>}
+          </>}
+          {browserTab === "loops" && <>
+            <p className="tree-label">{t("browser.loopLibrary")}</p>
+            {loopEntries.length > 0 && <button className="browser-folder-add" disabled={ui.busy} onClick={() => void addLoopFolder()}><Icon name="folderOpen" />{t("browser.chooseLoopFolder")}</button>}
+            <LoopLibrary
+              entries={loopEntries}
+              query={browserQuery}
+              playingPreview={playingPreview}
+              onChooseFolder={() => void addLoopFolder()}
+              onPreview={(path) => void playFilePreview(path)}
+              onImport={(path) => void importFiles([path], selectedTrack?.kind === "audio" ? selectedTrack.track_id : null, transport?.position_sample ?? 0)}
+            />
+          </>}
+          {browserTab === "project" && <>
           <p className="tree-label">{t("browser.projectTracks")}</p>
-          {filteredTracks.map((track, index) => (
+          {filteredTracks.length === 0 ? <p className="browser-empty-state" role="status">{t(normalizedBrowserQuery ? "browser.noMatches" : "browser.noTracks")}</p> : filteredTracks.map((track, index) => (
             <button className="tree-item" key={track.track_id} onClick={() => {
               setSelectedTrackId(track.track_id);
               setSelectedClipIds(new Set());
@@ -3560,22 +3600,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <b>{track.effects.length}</b>
             </button>
           ))}
-          <p className="tree-label">{t("browser.quickAccess")}</p>
-          <button className="tree-item" onClick={() => setBrowserQuery("")}>
-            <i style={{ background: "transparent" }} />
-            <span>
-              <strong title={t("browser.recentMedia")}>{t("browser.recentMedia")}</strong>
-              <small>{t("browser.recentMediaDetail")}</small>
-            </span>
-          </button>
-          <button className="tree-item" disabled title={t("ui.comingSoon")}>
-            <i style={{ background: "transparent" }} />
-            <span>
-              <strong title={t("browser.favorites")}>{t("browser.favorites")}</strong>
-              <small>{t("browser.favoritesDetail")}</small>
-            </span>
-          </button>
-          
           <p className="tree-label">{t("browser.previewTitle")}</p>
           <div className="preview-list" style={{ padding: "0 8px 8px 8px" }}>
             <div style={{ display: "flex", gap: "4px", marginBottom: "8px" }}>
@@ -3703,10 +3727,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               </div>
             )}
           </div>
+          </>}
         </div>
-        <button className="import-drop" disabled={ui.busy || !!importActivity} onClick={() => void chooseAndImportAudio()}>
-          <Icon name="plus" /><strong>{t("browser.importAudio")}</strong><small>{t("browser.importAudioDetail")}</small>
-        </button>
       </aside>
 
       <div
@@ -3729,7 +3751,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button className="library-toggle" title={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button ref={browserToggleRef} className="library-toggle" title={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
             <button className="assist-toggle" title={t("song.assist")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("song.assist")}</span></button>
             <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
@@ -3784,6 +3806,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
         <nav className="transport">
           <div className="transport-group transport-main">
+            <button className="transport-start" disabled={isCaptureActive || ui.project.recording.recording}
+              title={`${t("transport.returnToStart")} (0)`} onClick={() => void controlTransport("seek")}>
+              <Icon name="start" /><span className="sr-only">{t("transport.returnToStart")}</span>
+            </button>
             <button
               className={`transport-play${transport?.playing ? " active" : ""}`}
               disabled={isCaptureActive}
@@ -3827,14 +3853,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               {transport?.musical.bar ?? 1}.{transport?.musical.beat ?? 1}.{formatMusicalTick(transport?.musical.tick ?? 0)}
             </span>
           </div>
-          <details className="transport-options"><summary aria-label={t("song.tools")}><Icon name="metronome" /></summary><div className="transport-options-popover">
-            <button
-              className={transport?.loop_enabled ? "active" : ""}
-              onClick={() => void toggleLoop()}
-              aria-pressed={transport?.loop_enabled ?? false} title={t("transport.loop")}
-            >
-              <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
-            </button>
+          <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
+            disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
+            aria-pressed={transport?.loop_enabled ?? false}
+            title={`${t("transport.loop")} (L)${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
+            <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
+          </button>
+          <TransportOptions label={t("song.tools")}>
+          <div className="transport-options-popover">
             <button
               className={transport?.metronome_enabled ? "active" : ""}
               onClick={() => void toggleMetronome()}
@@ -3846,7 +3872,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               value={transport?.metronome_volume ?? 1} defaultValue={1} onCommit={(_id, value) => updateMetronomeVolume(value)} />
           <label className="count-in-control">{t("transport.countIn")} <select value={ui.project.recording.count_in_bars} disabled={ui.project.recording.recording} onChange={event => void invoke("arm_recording", { track: ui.project?.recording.armed_track ?? null, inputSource: ui.project?.recording.input_source ?? null, countInBars: Number(event.target.value) }).then(refresh)}><option value={0}>{t("transport.countInOff")}</option><option value={1}>{t("transport.countInOneBar")}</option><option value={2}>{t("transport.countInTwoBars")}</option></select></label>
 
-          </div></details>
+          </div></TransportOptions>
           <label className="tempo-control">
             <input
               key={`tempo-${ui.project.tempo_bpm}`}
@@ -3861,12 +3887,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 if (event.key !== "Enter") {
                   return;
                 }
-                const bpm = Number((event.target as HTMLInputElement).value);
-                if (Number.isFinite(bpm) && bpm > 0 && bpm !== ui.project?.tempo_bpm) {
+                event.currentTarget.blur();
+              }}
+              onBlur={(event) => {
+                const bpm = Number(event.currentTarget.value);
+                if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400) {
+                  event.currentTarget.value = String(ui.project?.tempo_bpm ?? 120);
+                  dispatch({ type: "error", error: t("transport.invalidTempo") });
+                } else if (bpm !== ui.project?.tempo_bpm) {
+                  const input = event.currentTarget;
                   void applyBatch({
                     label: t("cmd.setTempoBpm", { bpm }),
                     commands: [{ kind: "set_tempo", payload: { bpm, at: null } }],
-                  });
+                  }).then(applied => { if (!applied) input.value = String(ui.project?.tempo_bpm ?? 120); });
                 }
               }}
             />
@@ -4174,7 +4207,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   </div>
                 )}
               </div>
-              <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}>S</button></div>
+              <div className="channel-buttons"><button disabled={ui.busy} aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`} aria-pressed={track.mute} className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}>M</button><button disabled={ui.busy} aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`} aria-pressed={track.solo} className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}>S</button></div>
               {track.kind !== "master" && (
                 <details className="mixer-routing" onClick={event => event.stopPropagation()}>
                 <summary>{t("track.sends")}</summary>
@@ -4389,15 +4422,24 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         onKeyDown={handleRightKeyDown}
       />
 
-      <aside className="ai-pane" aria-label={t("inspector.askPartner")} hidden={!contextOpen}>
+      <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
         <div className="context-header">
           <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
           <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
-        <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")}>
-          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
+        <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const tabs = ["inspector", "partner", "history", "analysis"] as const;
+          const index = tabs.indexOf(contextTab);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+          setContextTab(tabs[next]);
+          event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
+        }}>
+          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
         </nav>
-        {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel">
+        {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel" aria-labelledby="context-tab-analysis">
           <div className="semantic-panel">
             <div className="section-heading">
               <div>
@@ -4899,7 +4941,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </section>}
 
         {contextTab === "inspector" && (
-          <div id="context-panel-inspector" role="tabpanel"><ContextInspector
+          <div id="context-panel-inspector" role="tabpanel" aria-labelledby="context-tab-inspector"><ContextInspector
             selection={(
               selectedClip
                 ? { kind: "clip", track: selectedClip.track, clip: selectedClip.clip }
@@ -4913,7 +4955,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               // Abstract controls can insert multiple effects in one structural batch. Fence the
               // commit to the projection that produced that batch so a second gesture cannot
               // duplicate the chain while the first revision is still being reconciled.
-              void applyBatch(batch, "ui", undefined, ui.project?.revision);
+              return applyBatch(batch, "ui", undefined, ui.project?.revision);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
@@ -5001,7 +5043,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           </div>
         </section>}
 
-        {contextTab === "history" && <section id="context-panel-history" role="tabpanel" className="history-section">
+        {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
           <div className="section-heading">
             <div>
               <h2>{t("history.title")}</h2>
@@ -5157,24 +5199,30 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         )}
         <button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
-      {paletteOpen && <div className="palette-backdrop" onMouseDown={() => setPaletteOpen(false)}>
-        <section className="command-palette" role="dialog" aria-modal="true" aria-label={t("palette.availableCommands")} onMouseDown={(event) => event.stopPropagation()}>
-          <label><Icon name="search" /><input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)} placeholder={t("palette.searchPlaceholder")} /><kbd>ESC</kbd></label>
-          <p className="tree-label">{t("palette.availableCommands")}</p>
-          {paletteCommands.filter((item) => item.label.toLowerCase().includes(paletteQuery.toLowerCase())).map((item) => <button key={item.label} onClick={() => { item.action(); setPaletteOpen(false); setPaletteQuery(""); }}><Icon name={item.icon} /><strong>{item.label}</strong><small>{item.icon !== "partner" ? t("palette.commandMeta") : t("palette.partnerRequestMeta")}</small></button>)}
-        </section>
-      </div>}
+      {paletteOpen && <CommandPalette
+        commands={paletteCommands.map((item) => ({
+          ...item,
+          meta: item.icon !== "partner" ? t("palette.commandMeta") : t("palette.partnerRequestMeta"),
+        }))}
+        title={t("palette.availableCommands")}
+        searchPlaceholder={t("palette.searchPlaceholder")}
+        emptyMessage={t("palette.noMatches")}
+        clearLabel={t("plugins.clearSearch")}
+        escapeLabel="ESC"
+        onClose={() => setPaletteOpen(false)}
+      />}
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
-          <div className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
+          <div ref={exportFocus.dialogRef} onKeyDown={exportFocus.onKeyDown} tabIndex={-1} className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
             <h3 id="export-title">{t("export.title")}</h3>
 
             <div className="export-fields">
               <div className="export-field">
-                <label>{t("export.outputPath")}</label>
+                <label htmlFor="export-output-path">{t("export.outputPath")}</label>
                 <div className="path-row">
                   <input
                     type="text"
+                    id="export-output-path"
                     value={exportConfig.output_path}
                     onChange={(e) => setExportConfig({ ...exportConfig, output_path: e.target.value })}
                     placeholder={t("export.outputPathPlaceholder")}
@@ -5205,8 +5253,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               </div>
 
               <div className="export-field">
-                <label>{t("export.sampleRate")}</label>
+                <label htmlFor="export-sample-rate">{t("export.sampleRate")}</label>
                 <select
+                  id="export-sample-rate"
                   value={exportConfig.target_hz}
                   onChange={(e) => setExportConfig({ ...exportConfig, target_hz: parseInt(e.target.value) })}
                   disabled={isExporting}
@@ -5219,8 +5268,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               </div>
 
               <div className="export-field">
-                <label>{t("export.bitDepth")}</label>
+                <label htmlFor="export-bit-depth">{t("export.bitDepth")}</label>
                 <select
+                  id="export-bit-depth"
                   value={exportConfig.bits_per_sample}
                   onChange={(e) => setExportConfig({ ...exportConfig, bits_per_sample: parseInt(e.target.value) })}
                   disabled={isExporting}
@@ -5232,8 +5282,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               </div>
 
               <div className="export-field">
-                <label>{t("export.range")}</label>
+                <label htmlFor="export-range">{t("export.range")}</label>
                 <select
+                  id="export-range"
                   value={exportConfig.range_kind}
                   onChange={(e) => setExportConfig({ ...exportConfig, range_kind: e.target.value as "all" | "loop" })}
                   disabled={isExporting}
@@ -5255,12 +5306,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               </div>
 
               <div className="export-field">
-                <label>{t("export.tailSeconds")}</label>
+                <label htmlFor="export-tail-seconds">{t("export.tailSeconds")}</label>
                 <input
                   type="number"
                   min={0}
                   max={120}
                   step={0.1}
+                  id="export-tail-seconds"
                   value={exportConfig.tail_seconds}
                   onChange={(e) => setExportConfig({ ...exportConfig, tail_seconds: Number(e.target.value) })}
                   disabled={isExporting}

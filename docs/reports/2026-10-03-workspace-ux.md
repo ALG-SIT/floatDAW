@@ -133,3 +133,76 @@ Native WKWebView/Windows visual acceptance, foreign vendor editor windows and re
 audio/MIDI devices were not exercised. Arbitrarily large plugin parameter collections
 and specialized sampler/drum editors can still require internal scrolling or a larger
 user-resized dock; controls remain reachable.
+
+
+## Follow-up: library, inspector, resizing and transport
+
+### Findings and adopted structure
+
+- The mixer used `height: max-content` and start alignment alongside fractional
+  grid rows. Explicit cross-axis sizing makes faders/meters consume the resized
+  dock, while the minimum strip size preserves scrolling in very short docks.
+- Browser tabs were inert and also hidden by old CSS. They now select Add, Project
+  and Loops, with keyboard navigation. The instrument picker is portaled and does
+  not displace the sidebar. A rendered test detected that a component CSS import
+  was evaluated before global styles; the entry point now owns the override order,
+  and the search field has one border/focus treatment.
+- The source library and selection inspector retain distinct responsibilities.
+  Removing either would hide useful source/selection actions; combining both would
+  compete for the same pane. Removed inactive Favorites/Recent shortcuts, duplicate
+  import footer, and inspector Basic/Detail explanatory tabs. Actual preview files
+  remain in Project. Loop-folder selection remains available after folders exist.
+- Inspector track gain/pan and clip gain are directly editable using existing batch
+  commands. Refusal restores authoritative values and stale failures cannot update
+  a different selection. Undo/effect-state changes refresh sound-character controls,
+  which are now an optional disclosure. Full device/clip editing remains in the dock.
+- Loop was hidden inside recording options. Loop and Return to start are now direct
+  transport buttons, with L/0 shortcuts and backend acknowledgement. A loop without
+  a range reports how to set it; the UI does not invent a range. Seek is unavailable
+  while recording or capturing plug-in state.
+- Additional confirmed defects: command palette lacked keyboard candidate selection;
+  export lacked focus containment/restoration; track menus could not dismiss and
+  Escape during track renaming could commit the typed name. These are fixed. Tempo
+  also commits on blur, validates 20–400 BPM and restores a refused edit. All new
+  text is translated across the 16 supported locale dictionaries.
+
+Gemini 3.8 Flash (`agy --model gemini-3.8-flash-high`) independently audited the source
+and implemented the scoped TrackHeader fixes. Two GPT6Luna Workers handled browser /
+inspector and template / palette work. Per the user’s correction, all changes were
+integrated on the existing `codex/ux-workspace-refinement` branch and PR #21. Workers
+were assigned separate files/regions; only the coordinator commits and pushes.
+
+### Verification
+
+- `npm ci`, `npm run build`: passed. Existing Vite dynamic-import/chunk-size warnings
+  remain; dependency audit warnings were not addressed by changing the lockfile.
+- `npm test`: 55 Vitest files, 560 tests plus 9 sidecar tests passed.
+- `FLOAT_UI_TEST_PORT=1442 npx playwright test --reporter=line`: 62 Chromium tests
+  passed. Follow-up tests cover dock growth, loop/seek contract, working browser
+  categories and stable menu geometry, one search frame, dialogs at 620×440,
+  recording-options dismissal, tempo commit, palette keyboard execution, and rename
+  cancellation. Standard workspace checks include 960×720 and 1280×720.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`:
+  passed. `PATH="$PWD/training_venv/bin:$PATH" cargo test --workspace`: 992 passed,
+  13 ignored because their device/performance prerequisites were not enabled.
+- `scripts/ui_layout_check.sh --work /Volumes/FastSSD02/dev/floatAIDAW/tmp/ux-followup/real-layout-absolute --keep`:
+  passed with 0 violations, using the real headless backend and React UI.
+- `scripts/agent_accept.sh --work /Volumes/FastSSD02/dev/floatAIDAW/tmp/ux-followup/agent-accept --keep`:
+  passed; peak 0.5, 49,152 captured frames, 0 discontinuities. This is functional
+  verification under null audio, not physical-device RT performance acceptance.
+- Real backend follow-up: `floatctl launch --project P --new-project --no-audio
+  --http-port 0`, `add-track`, `apply_batch(set_loop_region)`, `seek 48000`, then
+  `floatui --project P --port 1445 open` and UI clicks on Loop / Return to start plus
+  one inspector gain keyboard step. `floatctl state` confirmed revision 4,
+  loop_enabled=true, position_sample=0, gain_db=-0.5. UI and backend agree.
+  The local reproduction script is `tmp/ux-followup/live-verification.py` and its
+  measurement is `tmp/ux-followup/live-result.json`; generated files are not committed.
+- Screenshots: `tmp/ux-followup/mixer-compact.png`, `mixer-expanded.png`, `browser.png`,
+  `template-short.png`, `real-inspector.png`, `real-browser.png`. Browser test traces
+  and JSON resize measurements are generated under `apps/desktop/test-results/`.
+- No changes to Rust, backend IPC, project schema, engine graph or RT code. Native
+  WKWebView/Windows rendering, real audio/MIDI devices and vendor editor windows
+  remain unverified; browser and synthetic-input success does not establish them.
+
+GitHub Actions for the final pushed head must be checked separately from these local
+results. Prior runs of PR #21 do not verify this follow-up.

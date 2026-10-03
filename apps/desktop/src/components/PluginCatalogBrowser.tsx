@@ -130,17 +130,20 @@ export function PluginCatalogBrowser({
 
   useEffect(() => {
     const trigger = anchorRef.current?.parentElement?.querySelector<HTMLButtonElement>(":scope > button");
-    if (overlay && trigger) {
+    const positionPicker = () => {
+      if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
       const pickerHeight = Math.min(420, window.innerHeight - 16);
+      const pickerWidth = Math.min(360, window.innerWidth - 16);
       const top = rect.bottom + pickerHeight + 6 <= window.innerHeight - 8
         ? rect.bottom + 6
         : Math.max(8, rect.top - pickerHeight - 6);
       setPosition({
         top,
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - 360)),
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - pickerWidth - 8)),
       });
-    }
+    };
+    if (overlay) positionPicker();
     if (overlay) searchRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
@@ -160,6 +163,7 @@ export function PluginCatalogBrowser({
       if (event.target instanceof Node && browserRef.current?.contains(event.target)) return;
       onDismissRef.current?.();
     };
+    const onResize = () => positionPicker();
     const onFocusIn = (event: FocusEvent) => {
       if (event.target instanceof Node && !browserRef.current?.contains(event.target) && !trigger?.contains(event.target)) {
         onDismissRef.current?.();
@@ -170,14 +174,14 @@ export function PluginCatalogBrowser({
       document.addEventListener("pointerdown", onPointerDown);
       document.addEventListener("scroll", onScroll, true);
       document.addEventListener("focusin", onFocusIn);
-      window.addEventListener("resize", onScroll);
+      window.addEventListener("resize", onResize);
     }
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("focusin", onFocusIn);
-      window.removeEventListener("resize", onScroll);
+      window.removeEventListener("resize", onResize);
     };
   }, [overlay]);
 
@@ -190,6 +194,8 @@ export function PluginCatalogBrowser({
         onChange={(event) => setQuery(event.target.value)}
         placeholder={t("plugins.searchPlaceholder")}
         aria-label={t("plugins.searchPlaceholder")}
+        autoComplete="off"
+        spellCheck={false}
       />
       {filteredBuiltins.length > 0 && (
         <section className="plugin-browser-group" aria-label={builtinLabel}>

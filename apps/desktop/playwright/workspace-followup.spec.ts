@@ -1,0 +1,202 @@
+import { expect, test } from "@playwright/test";
+import { installTauriFixture } from "./tauriFixture";
+import type { TrackDetail } from "../src/types";
+
+test.use({ viewport: { width: 1280, height: 900 }, launchOptions: { args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] } });
+
+const track: TrackDetail = {
+  track_id: "piano", name: "Piano", kind: "midi", gain_db: 0, pan: 0,
+  mute: false, solo: false, effects: [], plugin_health: [], automation: [], clips: [],
+};
+
+test("mixer fader and meters grow with the resized editor", async ({ page }, testInfo) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  await page.getByRole("tab", { name: "Mixer", exact: true }).click();
+  const fader = page.locator(".fader-travel");
+  const initial = (await fader.boundingBox())!.height;
+  await page.screenshot({ path: "../../tmp/ux-followup/mixer-compact.png" });
+  const separator = page.locator(".resizer-bottom");
+  await separator.focus();
+  for (let i = 0; i < 15; i++) await separator.press("ArrowUp");
+  await page.screenshot({ path: "../../tmp/ux-followup/mixer-expanded.png" });
+  const expanded = (await fader.boundingBox())!.height;
+  await testInfo.attach("mixer-resize-measurements", { body: JSON.stringify({ viewport: "1280x900", dock: "280 → 430px", faderBeforePx: initial, faderAfterPx: expanded }), contentType: "application/json" });
+  expect(expanded - initial).toBeGreaterThan(120);
+  const strips = page.locator(".mixer-strips");
+  expect(await strips.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThan(2);
+});
+
+test("loop and return-to-start stay directly accessible and use the backend contract", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.addInitScript(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const invoke = ipc.invoke;
+    const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    let position = 48_000;
+    let loop = false;
+    const decorate = (state: Record<string, unknown>) => ({ ...state, transport: {
+      ...(state.transport as object), position_sample: position, loop_enabled: loop, loop_start: 0, loop_end: 96_000,
+    } });
+    ipc.invoke = async (command, args = {}) => {
+      if (command === "test_calls") return calls;
+      if (command === "query_state") return decorate(await invoke(command, args) as Record<string, unknown>);
+      calls.push({ command, args });
+      if (command === "apply_batch") {
+        const batch = args.batch as { commands: Array<{ kind: string; payload: { enabled?: boolean } }> };
+        const entry = batch.commands.find(item => item.kind === "set_loop_region");
+        if (entry) loop = !!entry.payload.enabled;
+      }
+      if (command === "transport_control") {
+        const action = args.action as { action: string; sample?: number };
+        if (action.action === "seek") position = action.sample ?? position;
+        return { playing: false, position_sample: position, loop_enabled: loop, loop_start: 0, loop_end: 96_000 };
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto("/");
+  const loop = page.getByRole("button", { name: "Toggle Loop", exact: true });
+  await expect(loop).toBeVisible();
+  await loop.click();
+  await expect(loop).toHaveAttribute("aria-pressed", "true");
+  await loop.click();
+  await expect(loop).toHaveAttribute("aria-pressed", "false");
+  const home = page.getByRole("button", { name: "Return to start", exact: true });
+  await home.click();
+  await expect(page.locator(".transport-position strong")).toHaveText("0:00");
+  const calls = await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_calls"));
+  expect(calls).toContainEqual({ command: "transport_control", args: { action: { action: "seek", sample: 0 } } });
+});
+
+test("browser categories work, search has one frame and instrument menu never moves content", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Browser", exact: true }).click();
+  const browser = page.getByRole("complementary", { name: "Browser", exact: true });
+  const search = browser.getByRole("searchbox");
+  await search.focus();
+  expect(await search.evaluate(node => getComputedStyle(node).borderWidth)).toBe("0px");
+  expect(await search.evaluate(node => getComputedStyle(node).outlineWidth)).toBe("0px");
+  const tabs = browser.getByRole("tablist");
+  const before = await tabs.boundingBox();
+  const instrument = browser.getByRole("button", { name: "Instrument", exact: true });
+  await instrument.click();
+  const picker = page.getByRole("dialog", { name: "Instrument browser" });
+  await expect(picker).toBeVisible();
+  expect(await tabs.boundingBox()).toEqual(before);
+  expect(await picker.evaluate(node => node.parentElement === document.body)).toBe(true);
+  await picker.getByRole("textbox").press("Escape");
+  await expect(picker).toBeHidden();
+  await expect(instrument).toBeFocused();
+  await browser.getByRole("tab", { name: "Project", exact: true }).click();
+  await expect(browser.locator(".tree-item").filter({ hasText: "Piano" })).toBeVisible();
+  await search.fill("no-such-track");
+  await expect(browser.getByRole("status")).toContainText("No results");
+  await browser.getByRole("button", { name: "Clear search" }).click();
+  await expect(search).toBeFocused();
+  await browser.getByRole("tab", { name: "Project", exact: true }).press("ArrowRight");
+  await expect(browser.getByRole("tab", { name: "Loops", exact: true })).toBeFocused();
+  await expect(browser.locator(".loop-library-empty")).toBeVisible();
+  await page.screenshot({ path: "../../tmp/ux-followup/browser.png" });
+  await search.press("Escape");
+  await expect(browser).toBeHidden();
+  await expect(page.getByRole("button", { name: "Browser", exact: true })).toBeFocused();
+});
+
+test("template and export dialogs contain focus, dismiss from fields and restore the opener", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  const template = page.getByRole("button", { name: "Save as Template…", exact: true });
+  await template.click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("textbox", { name: "Template name" })).toBeFocused();
+  await page.setViewportSize({ width: 620, height: 440 });
+  const box = (await dialog.boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y + box.height).toBeLessThanOrEqual(440);
+  expect(await dialog.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThan(2);
+  await page.screenshot({ path: "../../tmp/ux-followup/template-short.png" });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(template).toBeFocused();
+  const exportButton = page.getByRole("button", { name: "Export WAV", exact: true });
+  await exportButton.click();
+  const output = page.locator(".export-audio-dialog input").first();
+  await output.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest(".export-audio-dialog"))).toBe(true);
+  await output.focus();
+  await output.press("Escape");
+  await expect(page.locator(".export-audio-dialog")).toBeHidden();
+  await expect(exportButton).toBeFocused();
+});
+
+test("recording options dismiss and tempo commits on blur without duplicate Enter commits", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  const options = page.locator(".transport-options");
+  await options.locator("summary").click();
+  await expect(options).toHaveAttribute("open", "");
+  await options.getByRole("combobox").press("Escape");
+  await expect(options).not.toHaveAttribute("open", "");
+  await expect(options.locator("summary")).toBeFocused();
+  await page.evaluate(() => {
+    const ipc = window.__TAURI_INTERNALS__!;
+    const invoke = ipc.invoke;
+    ipc.invoke = async (command, args) => {
+      if (command === "apply_batch") document.body.dataset.tempoBatch = JSON.stringify(args);
+      return invoke(command, args);
+    };
+  });
+  const tempo = page.getByRole("spinbutton", { name: "BPM", exact: true });
+  await tempo.fill("130");
+  await tempo.press("Tab");
+  await expect.poll(() => page.locator("body").getAttribute("data-tempo-batch")).toContain('"bpm":130');
+  await tempo.fill("999");
+  await tempo.press("Enter");
+  await expect(tempo).toHaveValue("120");
+});
+
+test("command palette executes from the keyboard and cannot leak transport shortcuts", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  const opener = page.getByRole("button", { name: "Commands", exact: true });
+  await opener.click();
+  const palette = page.locator(".command-palette");
+  const search = palette.getByRole("combobox");
+  await expect(search).toBeFocused();
+  await search.fill("no-command");
+  await expect(palette.getByRole("status")).toContainText("No commands found");
+  await search.fill("Add audio track");
+  await expect(palette.getByRole("option")).toHaveCount(1);
+  await search.press("Enter");
+  await expect(palette).toBeHidden();
+  await expect(page.locator(".track-header")).toHaveCount(2);
+  await expect(opener).toBeFocused();
+  await opener.click();
+  await palette.getByRole("combobox").press("Escape");
+  await expect(palette).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+test("track menus support keyboard navigation and Escape abandons a renamed track", async ({ page }) => {
+  await installTauriFixture(page, { tracks: [track] });
+  await page.goto("/");
+  const header = page.locator(".track-header").first();
+  const trigger = header.getByRole("button", { name: "Piano, more actions" });
+  await trigger.click();
+  const menu = header.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "Rename", exact: true })).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(menu.getByRole("menuitem", { name: "Delete track", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await header.locator(".track-header-title > strong").dblclick();
+  const input = header.getByRole("textbox");
+  await input.fill("Wrong name");
+  await input.press("Escape");
+  await expect(input).toBeHidden();
+  await expect(header.locator(".track-header-title > strong")).toHaveText("Piano");
+});

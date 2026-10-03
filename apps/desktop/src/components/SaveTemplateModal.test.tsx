@@ -166,4 +166,50 @@ describe("SaveTemplateModal", () => {
 
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("restores the opener and closes from the backdrop", async () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const onClose = vi.fn();
+    await renderModal({ onClose });
+
+    const dialog = container.querySelector<HTMLDivElement>("[role='dialog']")!;
+    await act(async () => triggerInputChange(dialog.querySelector<HTMLInputElement>("input")!, "Template"));
+    expect(document.activeElement).toBe(dialog.querySelector("input"));
+
+    const backdrop = container.querySelector<HTMLDivElement>("[data-testid='save-template-backdrop']")!;
+    await act(async () => {
+      backdrop.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(onClose).toHaveBeenCalledOnce();
+
+    act(() => root.unmount());
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it("shows save progress and prevents dismissal while the request is pending", async () => {
+    let resolveSave!: (entry: ProjectTemplateEntry) => void;
+    mockInvoke.mockImplementationOnce(() => new Promise<ProjectTemplateEntry>((resolve) => { resolveSave = resolve; }));
+    const onClose = vi.fn();
+    await renderModal({ onClose });
+    const input = container.querySelector<HTMLInputElement>("input")!;
+    const form = container.querySelector("form")!;
+    await act(async () => triggerInputChange(input, "Template"));
+    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+
+    expect(container.textContent).toContain("Saving template…");
+    expect(container.querySelector<HTMLButtonElement>("button[type='submit']")?.disabled).toBe(true);
+    const backdrop = container.querySelector<HTMLDivElement>("[data-testid='save-template-backdrop']")!;
+    await act(async () => backdrop.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
+    expect(onClose).not.toHaveBeenCalled();
+
+    const entry: ProjectTemplateEntry = {
+      id: "user:template", name: "Template", description: "", factory_key: null,
+      kind: "template", user_created: true, required_plugins: [],
+    };
+    await act(async () => resolveSave(entry));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

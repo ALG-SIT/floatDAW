@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import { useI18n } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type { ProjectTemplateEntry } from "../types";
+import { useModalFocus } from "../useModalFocus";
 
 export interface SaveTemplateModalProps {
   onClose: () => void;
@@ -17,17 +18,10 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
   const [error, setError] = useState<string | null>(null);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    nameInputRef.current?.focus();
-  }, []);
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape" && !busy) {
-      e.preventDefault();
-      onClose();
-    }
-  };
+  const { dialogRef, onKeyDown } = useModalFocus({
+    onEscape: busy ? undefined : onClose,
+    initialFocusRef: nameInputRef,
+  });
 
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
@@ -36,6 +30,7 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
       if (!trimmedName || busy) return;
 
       setBusy(true);
+      dialogRef.current?.focus();
       setError(null);
 
       try {
@@ -56,15 +51,24 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
 
   return (
     <div
-      className="settings-overlay"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="save-template-title"
-      onKeyDown={handleKeyDown}
-      data-testid="save-template-dialog"
+      className="save-template-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+      data-testid="save-template-backdrop"
     >
-      <div className="settings-dialog" style={{ maxWidth: 480 }}>
-        <div className="settings-header">
+      <div
+        ref={dialogRef}
+        className="save-template-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-busy={busy}
+        aria-labelledby="save-template-title"
+        onKeyDown={onKeyDown}
+        data-testid="save-template-dialog"
+        tabIndex={-1}
+      >
+        <div className="save-template-header">
           <h2 id="save-template-title">{t("template.saveTitle")}</h2>
           <button
             type="button"
@@ -77,15 +81,15 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+        <form onSubmit={handleSubmit} className="save-template-form">
           {error && (
-            <div className="settings-error-banner" role="alert">
+            <div className="settings-error-banner" role="alert" aria-live="assertive">
               <Icon name="alert" size={18} />
               <span>{error}</span>
             </div>
           )}
 
-          <div className="export-field">
+          <div className="export-field save-template-field">
             <label htmlFor="save-template-name-input">
               {t("template.nameLabel")}
             </label>
@@ -99,10 +103,12 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
               maxLength={120}
               required
               disabled={busy}
+              aria-describedby="save-template-name-hint"
             />
+            <small id="save-template-name-hint">{name.length}/120</small>
           </div>
 
-          <div className="export-field">
+          <div className="export-field save-template-field">
             <label htmlFor="save-template-desc-input">
               {t("template.descriptionLabel")}
             </label>
@@ -113,22 +119,12 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
               maxLength={2000}
               rows={3}
               disabled={busy}
-              style={{
-                width: "100%",
-                boxSizing: "border-box",
-                background: "var(--surface-2, #18181b)",
-                border: "1px solid var(--border, #27272a)",
-                borderRadius: 6,
-                padding: "8px 10px",
-                color: "inherit",
-                fontFamily: "inherit",
-                fontSize: 13,
-                resize: "vertical",
-              }}
+              aria-describedby="save-template-description-hint"
             />
+            <small id="save-template-description-hint">{description.length}/2000</small>
           </div>
 
-          <div className="export-actions">
+          <div className="export-actions save-template-actions">
             <button
               type="button"
               className="startup-hub-btn"
