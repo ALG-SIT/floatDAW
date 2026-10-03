@@ -138,6 +138,37 @@ describe("PianoRoll Coordinates and Helpers", () => {
   });
 
   describe("Note drawing", () => {
+    it("shows the pencil tool and lets a drag set the new note length", async () => {
+      const clip = makeMidiClip([]);
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={clip} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="1/16" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+
+      const grid = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      expect(grid.classList.contains("piano-draw-mode")).toBe(true);
+      const workspace = host.querySelector<HTMLElement>(".piano-roll-workspace")!;
+      await act(async () => workspace.dispatchEvent(new KeyboardEvent("keydown", { key: "v", bubbles: true, cancelable: true })));
+      expect(grid.classList.contains("piano-draw-mode")).toBe(false);
+      await act(async () => workspace.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true, cancelable: true })));
+      expect(grid.classList.contains("piano-draw-mode")).toBe(true);
+      await act(async () => grid.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 0, clientY: 1000 })));
+      await act(async () => grid.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 100, clientY: 1000 })));
+      await act(async () => grid.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 100, clientY: 1000 })));
+
+      const added = onApplyBatch.mock.calls[0]?.[0];
+      expect(added?.commands[0]).toMatchObject({
+        kind: "add_notes",
+        payload: { notes: [{ start: 0, len: 720_000, velocity: 96 }] },
+      });
+      await act(async () => root.unmount());
+      host.remove();
+    });
+
     it("creates a snapped note at the clicked pitch", () => {
       const note = createMidiNoteAtGridPosition(
         52,
