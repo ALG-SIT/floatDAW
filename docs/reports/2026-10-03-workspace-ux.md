@@ -78,6 +78,12 @@ tests and the independent meter-decay test.
 `cargo test --workspace` completed with 992 passed and 13 ignored tests; ignored
 device, live-service and performance gates were not counted as verified.
 
+The first Linux `agent-acceptance` run passed all 54 then-current browser tests but
+the real-backend layout gate detected geometry from closed mixer sends. Closed
+disclosure contents now explicitly leave layout; the gate itself was not relaxed.
+`scripts/ui_layout_check.sh --work "$PWD/tmp/ux-review/layout-gate" --keep` passed
+with zero containment violations, and all EQ/Reverb/Drums sliders remained reachable.
+
 Real backend verification used a fresh build from this checkout:
 
 ```sh

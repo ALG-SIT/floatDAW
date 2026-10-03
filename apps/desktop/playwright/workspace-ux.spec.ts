@@ -187,5 +187,10 @@ test("mixer gain, pan, mute and inserts fit the compact dock and routing stays o
     expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height + 1);
   }
   await expect(page.locator(".mixer-routing")).not.toHaveAttribute("open", "");
+  expect(await page.locator(".mixer-routing .mixer-sends").boundingBox()).toBeNull();
   await page.screenshot({ path: "../../tmp/ux-review/after-mixer.png" });
+  await page.locator(".mixer-routing summary").click();
+  await expect(page.locator(".mixer-routing .mixer-sends")).toBeVisible();
+  await page.locator(".mixer-routing summary").click();
+  await expect(page.locator(".mixer-routing .mixer-sends")).toBeHidden();
 });

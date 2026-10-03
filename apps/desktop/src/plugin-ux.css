@@ -103,6 +103,7 @@
 .mixer-strips .channel-buttons { grid-column: 1 / -1; grid-row: 4; justify-content: center; }
 .mixer-routing { grid-column: 1 / -1; grid-row: 5; width: 100%; font-size: 10px; max-height: 80px; overflow: auto; }
 .mixer-routing summary { cursor: pointer; padding: 3px; }
+.mixer-routing:not([open]) > :not(summary) { display: none; }
 .mixer-routing .mixer-sends { margin-top: 2px; padding-top: 2px; }
 .mixer-strips .channel-strip.master-strip { min-width: 400px; }
 .mixer-strips .master-extra-meters { flex-direction: row; align-items: center; gap: 6px; min-width: 0; }
