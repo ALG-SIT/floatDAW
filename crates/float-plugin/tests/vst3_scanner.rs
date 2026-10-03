@@ -20,20 +20,13 @@ fn isolated_scanner_rejects_unloadable_candidates_instead_of_claiming_availabili
 fn scanner_crash_is_contained_to_child_process() {
     // Exercise process isolation without a filename-triggered abort backdoor in
     // the production scanner or macOS's disruptive crash-report dialog.
-    #[cfg(unix)]
     let temp = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    let fixture = {
-        use std::os::unix::fs::PermissionsExt;
-        let fixture = temp.path().join("terminated-scanner.sh");
-        std::fs::write(&fixture, "#!/bin/sh\nkill -KILL $$\n").unwrap();
-        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o755)).unwrap();
-        fixture
-    };
-    #[cfg(windows)]
-    let fixture = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-        .join("System32")
-        .join("where.exe");
+    let fixture = fake_scanner(
+        temp.path(),
+        "terminated-scanner",
+        "kill -KILL $$",
+        "exit /b 7",
+    );
     let error = scan_vst3_isolated(&fixture, &[]).unwrap_err();
     assert!(matches!(error, Vst3ScanError::Crashed));
 }
@@ -54,14 +47,20 @@ fn fake_scanner(directory: &Path, name: &str, unix_body: &str, windows_body: &st
     {
         use std::os::unix::fs::PermissionsExt;
         let path = directory.join(format!("{name}.sh"));
-        std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+        // Match the real scanner protocol: consume the request before responding or exiting.
+        // Otherwise a fast fixture can close stdin before the parent writes its request.
+        std::fs::write(&path, format!("#!/bin/sh\ncat >/dev/null\n{unix_body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
     #[cfg(windows)]
     {
         let path = directory.join(format!("{name}.cmd"));
-        std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("@echo off\r\nset /p FLOAT_SCANNER_REQUEST=\r\n{windows_body}\r\n"),
+        )
+        .unwrap();
         path
     }
 }

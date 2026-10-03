@@ -94,6 +94,8 @@ jobs:
         run: |
           ulimit -l
           cargo test -p float-engine --lib -- --test-threads=1
+      - name: Test scanner IPC regressions before full workspace build
+        run: cargo test -p float-plugin --test vst3_scanner -- --test-threads=1
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"

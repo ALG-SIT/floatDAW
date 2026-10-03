@@ -35,6 +35,8 @@ actionlint .github/workflows/ci.yml .github/workflows/release.yml
 engineのlibテストもClippy直後に実行する。sandboxのロックメモリー解放などの
 回帰をworkspace全テストのビルド前に検出する。ランナーのmemlock上限は変更せず表示し、
 後続のworkspace全体テストも維持する。
+同じ段階でVST3 scannerのIPCテストも先に実行する。fixtureの早期終了などを
+全workspaceのビルド前に検出し、タイムアウト・不完全応答・crashの判定は維持する。
 
 2026-10-03にGitHub APIで確認したキャッシュは16件 / 5,285,109,928 bytes。
 既存PRのログでもmainのRustキャッシュを復元していた。容量上限に迫っていないため
