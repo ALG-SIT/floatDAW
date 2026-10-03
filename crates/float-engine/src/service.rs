@@ -6974,6 +6974,17 @@ mod async_plugin_capture_tests {
         assert!(reloaded_effect.params().is_empty());
         assert_eq!(reloaded_effect.state_ref().unwrap().hash, expected_hash);
 
+        // Model closing and reopening the project: do not keep both two-tenant runtimes
+        // locked in memory at once. A panic while compiling the second graph would also
+        // bypass the first runtime's basedrop collector and poison subsequent tests.
+        let old_chains = instances
+            .iter()
+            .map(|id| Arc::downgrade(&service.runtime.native_plugin_editor(*id).unwrap().chain))
+            .collect::<Vec<_>>();
+        drop(editor);
+        service.shutdown().unwrap();
+        assert!(old_chains.iter().all(|chain| chain.upgrade().is_none()));
+
         let graph = crate::GraphCompiler::with_project_dir(dir.path())
             .compile(loaded.project(), &PlaybackMedia::new(), 2)
             .unwrap();
@@ -6984,7 +6995,6 @@ mod async_plugin_capture_tests {
             .find_map(|(id, bytes)| (*id == instance).then_some(bytes))
             .unwrap();
         assert_eq!(blake3::hash(bytes).to_hex().as_str(), expected_hash);
-        service.shutdown().unwrap();
     }
 
     #[test]

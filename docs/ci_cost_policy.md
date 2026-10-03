@@ -32,6 +32,9 @@ actionlint .github/workflows/ci.yml .github/workflows/release.yml
 整形チェックはRust toolchain準備の直後、ClippyはRustキャッシュ復元の直後に実行する。
 失敗した変更ではPython/npm導入やテスト実行へ進まない。成功時の検証範囲・ジョブは
 省略しない。mainの再検証も維持する。
+engineのlibテストもClippy直後に実行する。sandboxのロックメモリー解放などの
+回帰をworkspace全テストのビルド前に検出する。ランナーのmemlock上限は変更せず表示し、
+後続のworkspace全体テストも維持する。
 
 2026-10-03にGitHub APIで確認したキャッシュは16件 / 5,285,109,928 bytes。
 既存PRのログでもmainのRustキャッシュを復元していた。容量上限に迫っていないため

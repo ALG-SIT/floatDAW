@@ -88,6 +88,12 @@ jobs:
           prefix-key: v1-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Catch lifecycle/locked-memory regressions before compiling every workspace test.
+      # Keep the runner's memory-lock limit; the full workspace gate still runs below.
+      - name: Test engine unit regressions before full workspace build
+        run: |
+          ulimit -l
+          cargo test -p float-engine --lib -- --test-threads=1
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
