@@ -263,16 +263,5 @@ body { min-width: 0; }
 .clip-advanced summary { cursor: pointer; }
 .clip-advanced-fields { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; padding: 12px 0; }
 .clip-advanced-fields label { display: flex; flex-direction: column; gap: 5px; }
-/* Detailed note editing keeps the song map but gives the keyboard priority. */
-.detail-piano .editor-pane > .timeline-section { flex: 0 0 96px; min-height: 96px; }
-.detail-piano .bottom-dock { flex: 1 1 0 !important; height: auto !important; }
-.detail-piano .selection-toolbar { display: none; }
-.detail-piano .piano-roll-workspace { min-height: 120px; }
-.detail-piano .piano-roll-container { min-height: 300px; }
-@media (max-height: 760px) {
-  .detail-piano .song-overview { flex-basis: 58px; }
-  .detail-piano .editor-pane > .timeline-section { flex-basis: 62px; min-height: 62px; }
-  .detail-piano .tempo-map-editor { display: none; }
-}
 
 .ai-pane .btn-confirm { background: #8f513d; color: #fff; border-color: #8f513d; }

@@ -425,7 +425,7 @@ export function calculateContextWidth(
 }
 
 /** Bottom dock height the piano roll grows to when opened from the compact mixer layout. */
-export const PIANO_ROLL_MIN_DOCK_HEIGHT = 420;
+export const PIANO_ROLL_MIN_DOCK_HEIGHT = 280;
 
 export function clampBottomHeight(
   value: unknown,
@@ -1570,7 +1570,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved ?? 270, initialEditorHeight);
+    return clampBottomHeight(saved ?? PIANO_ROLL_MIN_DOCK_HEIGHT, initialEditorHeight);
   });
 
   useEffect(() => {
@@ -1739,20 +1739,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
+  const [bottomOpen, setBottomOpen] = useState(true);
+  const openBottomTab = useCallback((tab: "mixer" | "device" | "piano" | "clip") => {
+    setBottomTab(tab);
+    setBottomOpen(true);
+  }, []);
+
   const pluginHealthAttentionRef = useRef<HTMLDetailsElement | null>(null);
   const pendingPluginHealthTargetRef = useRef<{ trackId: string; effectId: string } | null>(null);
   const pluginHealthCardsRef = useRef(new Map<string, HTMLElement>());
   const pluginHealthRetryButtonsRef = useRef(new Map<string, HTMLButtonElement>());
-
-  // Give the active editor room for its controls without squeezing labels to zero height.
-  // The existing resizer still allows the user to choose a larger workspace.
-  useEffect(() => {
-    if (!["piano", "device", "mixer"].includes(bottomTab)) return;
-    const editorPane = document.querySelector(".editor-pane");
-    const editorHeight = editorPane ? editorPane.getBoundingClientRect().height : windowHeight;
-    const target = clampBottomHeight(bottomTab === "piano" ? PIANO_ROLL_MIN_DOCK_HEIGHT : bottomTab === "device" ? 420 : 350, editorHeight);
-    setBottomHeight((current) => (current < target ? target : current));
-  }, [bottomTab, windowHeight]);
 
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
   const [instrumentBrowserOpen, setInstrumentBrowserOpen] = useState(false);
@@ -2232,7 +2228,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     setLayoutProfile(profile);
     if (profile === "mix") {
       setBrowserOpen(false);
-      setBottomTab("mixer");
+      openBottomTab("mixer");
       setContextOpen(false);
     } else if (profile === "partner") {
       setBrowserOpen(false);
@@ -2256,7 +2252,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       setSelectedTrackId(trackId);
       setSelectedClipIds(new Set([clipId]));
       setLastSelectedClipId(clipId);
-      setBottomTab("piano");
+      openBottomTab("piano");
     }
   }, [run]);
 
@@ -2707,7 +2703,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       },
       {
         intervalMs: 100,
-        enabled: ui.transport?.playing ?? false,
+        enabled: true,
         onSuccess: ({ levels, master, gainReduction, spectrum }) => {
           const update: Partial<import("./meteringStore").MeteringData> = {};
           if (levels) update.tracks = Object.fromEntries(levels.map((level) => [level.track_id, [level.peak_l, level.peak_r]]));
@@ -2719,7 +2715,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       }
     );
     return () => handle.stop();
-  }, [ui.transport?.playing]);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -2738,6 +2734,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           setShowShortcutsHelp(false);
           if (!isExporting) setShowExportDialog(false);
         }
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key.toLowerCase() === "j") {
+        event.preventDefault();
+        setBottomOpen(open => !open);
         return;
       }
 
@@ -3452,11 +3454,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     if (section) timelineRef.current?.focusRange(section.start, section.end);
     else timelineRef.current?.fit();
   };
-  const detailVisible = bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip;
+  const detailVisible = bottomOpen && (bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip);
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomTab} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}${partnerFullScreen ? " partner-fullscreen" : ""}`}
+      className={`app-shell song-map-shell detail-${bottomOpen ? bottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}${partnerFullScreen ? " partner-fullscreen" : ""}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -3711,21 +3713,22 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <div className="brand-row"><h1>Float</h1><span role="status" title={isCaptureActive ? t("topbar.pluginStateCapturingHelp") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncompleteHelp") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePendingHelp") : undefined} className={`project-state${ui.project.has_unsaved_changes || ui.project.plugin_state_capture_incomplete || ui.project.plugin_state_capture_deferred ? " project-state-unsaved" : ""}`}>{isSaving || isCaptureActive ? t("app.saving") : ui.project.plugin_state_capture_incomplete ? t("topbar.pluginStateIncomplete") : ui.project.plugin_state_capture_deferred ? t("topbar.pluginStatePending") : ui.project.has_unsaved_changes ? t("topbar.unsaved") : t("topbar.saved")}</span></div>
           </div>
           <div className="topbar-actions">
-            <button className="library-toggle" aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="plus" /> {t("browser.title")}</button>
-            <button className="assist-toggle" aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /> {t("song.assist")}</button>
-            <button className="details-toggle" aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
+            <button className="library-toggle" title={t("browser.title")} aria-expanded={browserOpen} onClick={() => { setBrowserOpen(!browserOpen); setContextOpen(false); }}><Icon name="sidebar" /><span className="sr-only">{t("browser.title")}</span></button>
+            <button className="assist-toggle" title={t("song.assist")} aria-expanded={contextOpen && contextTab === "partner"} onClick={() => contextOpen && contextTab === "partner" ? closeContext() : revealContextPanel("partner")}><Icon name="partner" /><span className="sr-only">{t("song.assist")}</span></button>
+            <button className="details-toggle" title={t("song.details")} aria-label={t("song.details")} aria-expanded={contextOpen && contextTab === "inspector"} onClick={() => contextOpen && contextTab === "inspector" ? closeContext() : revealContextPanel("inspector")}><Icon name="mix" /></button>
             <button
               disabled={ui.busy || !!importActivity}
               onClick={() => void chooseAndImportAudio()}
+              title={t("app.import")}
             >
-              {t("app.import")}
+              <Icon name="folderOpen" /><span className="sr-only">{t("app.import")}</span>
             </button>
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
-              className="save-project-button" aria-busy={isSaving}
+              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (⌘/Ctrl+S)`}
             >
-              {t("app.save")}
+              <Icon name="save" /><span className="sr-only">{t("app.save")}</span>
             </button>
             <button
               disabled={ui.busy || isSaving}
@@ -3733,7 +3736,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               className="save-template-button"
               title={t("app.saveAsTemplate")}
             >
-              {t("app.saveAsTemplate")}
+              <Icon name="template" /><span className="sr-only">{t("app.saveAsTemplate")}</span>
             </button>
             <button
               className="settings-button"
@@ -3857,9 +3860,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <div className="transport-group transport-actions">
             <button
               onClick={() => setShowExportDialog(true)}
-              title={t("export.title")}
+              title={t("transport.exportWav")}
             >
-              {t("transport.exportWav")}
+              <Icon name="fileAudio" /><span className="sr-only">{t("transport.exportWav")}</span>
             </button>
             <button
               className="transport-icon-button"
@@ -4110,14 +4113,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           onKeyDown={handleBottomKeyDown}
         />
 
-        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 64}px`, height: `${detailVisible ? bottomHeight : 64}px` }}>
+        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
+          <div className="dock-header">
+            <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
+              {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomOpen && bottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && bottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
+            </nav>
+            <button className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
+          </div>
+          <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
           {selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
             <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
             <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
           </div>}
-          <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
-            {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomTab === tab} key={tab} className={bottomTab === tab ? "active" : ""} onClick={() => setBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
-          </nav>
           {bottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
               setSelectedTrackId(track.track_id);
@@ -4136,7 +4143,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 onToggleBypass={(tTrack, eEffect) => toggleEffectEnabled(tTrack, eEffect)}
                 onAddEffect={(trackId) => {
                   setSelectedTrackId(trackId);
-                  setBottomTab("device");
+                  openBottomTab("device");
                   setEffectBrowserOpen(true);
                 }}
               />
@@ -4333,6 +4340,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           ))}
           {bottomTab === "clip" && selectedClip && <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />}
           {bottomTab === "clip" && (selectedClip ? <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
+          </div>
         </section>
 
       </section>
@@ -4877,8 +4885,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               void applyBatch(batch, "ui", undefined, ui.project?.revision);
             }}
             onOpenPartner={() => revealContextPanel("partner")}
-            onShowDeviceChain={() => { setBottomTab("device"); closeContext(); }}
-            onShowClipDetail={() => { setBottomTab("clip"); closeContext(); }}
+            onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
+            onShowClipDetail={() => { openBottomTab("clip"); closeContext(); }}
             terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
@@ -5105,7 +5113,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     onClick={() => {
                       pendingPluginHealthTargetRef.current = { trackId: track.track_id, effectId: effect.id };
                       setSelectedTrackId(track.track_id);
-                      setBottomTab("device");
+                      openBottomTab("device");
                       if (pluginHealthAttentionRef.current) pluginHealthAttentionRef.current.open = false;
                     }}
                   >

@@ -69,4 +69,13 @@ describe("PeakMeter clip indication", () => {
     expect(parseFloat(afterOneDrop)).toBeLessThan(parseFloat(loud));
     view.unmount();
   });
+
+  it("decays a held peak to silence even when no new level tuple arrives", () => {
+    const view = mount([0.9, 0.9]);
+    view.render([0, 0]);
+    act(() => void vi.advanceTimersByTime(3000));
+    expect((view.meter().querySelector(".peak-meter-hold") as HTMLElement).style.left).toBe("0%");
+    expect((view.meter().querySelector("i") as HTMLElement).style.width).toBe("0%");
+    view.unmount();
+  });
 });

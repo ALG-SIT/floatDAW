@@ -1110,6 +1110,8 @@ export const ja: Record<MessageKey, string> = {
   "plugins.installedPluginsAriaLabel": "インストール済みプラグイン",
   "plugins.optionAudioUnit": "Audio Unit (AU)",
   "layout.resizerMixerEditor": "ミキサーとエディタパネルの高さ変更",
+  "layout.hideEditor": "編集パネルを隠す",
+  "layout.showEditor": "編集パネルを表示",
   "layout.editorDetailPanels": "エディタ詳細パネル",
   "layout.contextPanels": "コンテキストパネル",
   "importJob.failed": "インポートに失敗しました",

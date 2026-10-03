@@ -1,0 +1,21 @@
+/* The arrangement and dock share the window; opening a tab never maximizes it. */
+.song-map-shell .workspace-toolbar { min-height: 52px; padding: 6px 0; gap: 6px 12px; }
+.song-map-shell .topbar-actions { width: auto; flex: 0 0 auto; gap: 4px; }
+.song-map-shell .topbar-actions > button,
+.song-map-shell .transport-actions > button { display: inline-flex; align-items: center; justify-content: center; min-width: 30px; width: 30px; height: 30px; padding: 5px; }
+.song-map-shell .project-state { min-width: 0; font-size: 10px; }
+.song-map-shell .bottom-dock { padding: 4px 10px 8px; overflow: hidden; }
+.song-map-shell .bottom-dock.detail-empty { min-height: 40px; }
+.dock-header { display: flex; align-items: center; gap: 8px; flex: 0 0 30px; min-height: 30px; }
+.dock-header .deck-tabs { flex: 1; min-width: 0; }
+.dock-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 30px; height: 28px; padding: 4px; }
+.dock-content { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; overflow: auto; }
+.dock-content[hidden] { display: none; }
+.dock-content > .piano-roll-container { flex: 1 1 0; height: auto; min-height: 0; }
+.detail-piano .selection-toolbar { display: none; }
+.dock-content > .mixer-strips { flex: 1 1 0; min-height: 0; }
+@media (max-width: 900px) {
+  .song-map-shell .workspace-toolbar { gap: 4px 8px; }
+  .song-map-shell .topbar-actions { margin-left: auto; }
+  .song-map-shell .topbar-actions > button { min-width: 28px; width: 28px; }
+}

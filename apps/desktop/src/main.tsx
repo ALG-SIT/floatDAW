@@ -11,6 +11,7 @@ import "./song-map.css";
 import "./theme.css";
 import "./startup-hub.css";
 import "./plugin-editor.css";
+import "./workspace-ux.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();
@@ -35,4 +36,3 @@ createRoot(document.getElementById("root")!).render(
     </I18nProvider>
   </StrictMode>,
 );
-

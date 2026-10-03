@@ -1112,6 +1112,8 @@ export const en = {
 
   // Layout
   "layout.resizerMixerEditor": "Mixer and Editor panel height resizer",
+  "layout.hideEditor": "Hide editor",
+  "layout.showEditor": "Show editor",
   "layout.editorDetailPanels": "Editor detail panels",
   "layout.contextPanels": "Context panels",
 
