@@ -5,7 +5,6 @@ import type { Batch, ClipDetail, MidiNote, TempoChange, MeterSegment, Command, M
 import { type SnapMode } from "./arrangementEditing";
 import { meterPosition, nearestBarTick, sampleToBeatTick } from "./renderer";
 import { useI18n } from "./i18n";
-import "./piano-ux.css";
 
 // Constants
 export const TICKS_PER_QUARTER = 960_000;
@@ -438,6 +437,7 @@ export function PianoRoll({
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLDivElement>) => {
+      if (e.nativeEvent.isComposing) return;
       const target = e.target as HTMLElement | null;
       if (target?.matches("input:not([type='range']), textarea, select, [contenteditable='true']")) return;
       if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === "d" || e.key.toLowerCase() === "v")) {
@@ -726,15 +726,20 @@ export function PianoRoll({
   };
 
   const handleGridDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent || e.button !== 0 || toolMode !== "select") return;
+    if (busy || !midiContent || e.button !== 0) return;
     const { x, y } = getMouseCoords(e);
-    if (findNoteAtPoint(x, y)) return;
+    const note = findNoteAtPoint(x, y);
     e.preventDefault();
     e.stopPropagation();
     setEditMode("idle");
     setRubberbandStart(null);
     setRubberbandCurrent(null);
-    addNoteAtPoint(x, y, !e.altKey);
+    if (note) {
+      onApplyBatch({ label: t("cmd.deleteMidiNotes"), commands: [{ kind: "delete_notes", payload: { clip: clip.clip_id, notes: [note] } }] });
+      setSelectedNotes(previous => previous.filter(selected => !isNoteSelected(selected, [note])));
+    } else if (toolMode === "select") {
+      addNoteAtPoint(x, y, !e.altKey);
+    }
   };
 
   const handleGridMouseMove = (e: MouseEvent<HTMLDivElement>) => {
@@ -1401,7 +1406,6 @@ export function PianoRoll({
         onWheel={(event) => event.stopPropagation()}
         tabIndex={0}
         aria-label={`${t("piano.ariaLabel")} (${toolMode === "draw" ? t("piano.drawTool") : t("piano.selectTool")})`}
-        style={{ outline: "none" }}
       >
         <div
           className="piano-roll-grid-wrapper"
@@ -1544,7 +1548,7 @@ export function PianoRoll({
                     height: `${zoomY - 1}px`,
                     position: "absolute",
                   }}
-                  title={t("piano.noteTitle", { key: note.key, velocity: note.velocity })}
+                  title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
                 >
                   <span className="note-text-label">{getKeyName(note.key)}</span>
                   <div className="resize-handle" />

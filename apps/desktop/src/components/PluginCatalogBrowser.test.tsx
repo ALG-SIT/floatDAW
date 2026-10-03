@@ -196,6 +196,8 @@ describe("PluginCatalogBrowser", () => {
     const search = document.body.querySelector<HTMLInputElement>(".plugin-ux-picker .plugin-browser-search");
     expect(search).not.toBeNull();
     expect(document.activeElement).toBe(search);
+    await act(async () => search!.parentElement!.dispatchEvent(new Event("scroll")));
+    expect(onDismiss).not.toHaveBeenCalled();
     await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(onDismiss).toHaveBeenCalledTimes(1);
     expect(document.activeElement).toBe(trigger);

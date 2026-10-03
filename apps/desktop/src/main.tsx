@@ -11,7 +11,10 @@ import "./song-map.css";
 import "./theme.css";
 import "./startup-hub.css";
 import "./plugin-editor.css";
+import "./piano-ux.css";
+import "./plugin-ux.css";
 import "./workspace-ux.css";
+import "./scroll-ux.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();

@@ -1112,6 +1112,9 @@ export const en = {
 
   // Layout
   "layout.resizerMixerEditor": "Mixer and Editor panel height resizer",
+  "piano.deleteNoteHint": "Double-click to delete",
+  "shortcuts.toggleEditor": "Toggle lower editor",
+  "shortcuts.pianoTools": "Draw / select notes (Piano Roll)",
   "layout.hideEditor": "Hide editor",
   "layout.showEditor": "Show editor",
   "layout.editorDetailPanels": "Editor detail panels",

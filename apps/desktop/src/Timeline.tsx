@@ -1,4 +1,5 @@
 import { Icon } from "./components/Icon";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, forwardRef, useImperativeHandle } from "react";
@@ -194,6 +195,34 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [dragVersion, setDragVersion] = useState(0);
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!menu || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const x = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
+    const y = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+    if (x !== menu.x || y !== menu.y) setMenu(current => current ? { ...current, x, y } : null);
+  }, [menu]);
+  const menuOpen = menu !== null;
+  useEffect(() => {
+    if (!menuOpen) return;
+    menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) setMenu(null);
+    };
+    const dismissOnScroll = (event: Event) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      setMenu(null);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("scroll", dismissOnScroll, true);
+    window.addEventListener("resize", dismissOnScroll);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("scroll", dismissOnScroll, true);
+      window.removeEventListener("resize", dismissOnScroll);
+    };
+  }, [menuOpen]);
   const [dropTarget, setDropTarget] = useState<{ top: number; height: number; trackId: string | null } | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [markerDrag, setMarkerDrag] = useState<{ id: string; startX: number; originalSample: number; altPressed?: boolean } | null>(null);
@@ -1011,7 +1040,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         <option value="auto">{t("timeline.snapAuto")}</option>
       </select></label>
     </div>
-    <div ref={containerRef} className="timeline-container" style={{ position: "relative", height: totalHeight, overflow: "clip" }}
+    <div ref={containerRef} className="timeline-container" tabIndex={-1} style={{ position: "relative", height: totalHeight, overflow: "clip" }}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onDragOver={(e) => {
         e.preventDefault();
@@ -1048,7 +1077,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
         const layout = trackLayouts.find((item) => p.y >= item.top && p.y < item.top + item.height);
         const vp = buildViewport();
         const sample = vp ? quantize(Math.max(0, Math.round(xToSample(p.x * vp.dpr, vp)))) : 0;
-        setMenu({ x: p.x, y: p.y, clipId: hit?.clip.clip_id ?? null, trackId: layout?.trackId ?? null, sample });
+        setMenu({ x: event.clientX, y: event.clientY, clipId: hit?.clip.clip_id ?? null, trackId: layout?.trackId ?? null, sample });
       }}>
       <canvas id="timeline-region-canvas" ref={glRef} style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
       {peakError && <button className="timeline-peak-error" type="button" onClick={() => { setPeakError(null); setPeakVersion((version) => version + 1); }}>
@@ -1143,10 +1172,9 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
                   setMarkerDrag({ id: marker.id, startX: e.clientX, originalSample: sample });
                 } else if (e.button === 2) { // Right click for context menu
                   e.preventDefault();
-                  // The menu is absolute in the scrolling container, unlike
-                  // seeking, which uses the sticky marker lane's local Y.
-                  const rect = containerRef.current!.getBoundingClientRect();
-                  setMenu({ x: e.clientX - rect.left, y: e.clientY - rect.top, clipId: null, markerId: marker.id });
+                  // The portaled menu uses viewport coordinates, independently
+                  // of seeking in the sticky marker lane's local coordinates.
+                  setMenu({ x: e.clientX, y: e.clientY, clipId: null, markerId: marker.id });
                 }
               }}
             >{marker.name}</div>
@@ -1198,7 +1226,14 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       />}
       {rubberBand && <div className="timeline-rubber-band" style={{ left: Math.min(rubberBand.startX, rubberBand.x), top: Math.min(rubberBand.startY, rubberBand.y),
         width: Math.abs(rubberBand.x - rubberBand.startX), height: Math.abs(rubberBand.y - rubberBand.startY) }} />}
-      {menu && <div className="timeline-context-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
+      {menu && createPortal(<div ref={menuRef} className="timeline-context-menu" style={{ position: "fixed", left: menu.x, top: menu.y, maxHeight: "calc(100dvh - 16px)", overflowY: "auto", zIndex: 1000 }} onPointerDown={(event) => event.stopPropagation()} onKeyDown={event => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setMenu(null);
+          containerRef.current?.focus();
+        }
+        event.stopPropagation();
+      }}>
         {menu.clipId ? (
           <>
             <button onClick={() => { copy(); remove(); setMenu(null); }}>{t("timeline.menuCut")}</button>
@@ -1235,7 +1270,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button disabled={!clipboardRef.current.length} onClick={() => { paste(); setMenu(null); }}>{t("timeline.menuPaste")}</button>
           </>
         )}
-      </div>}
+      </div>, document.body)}
     </div>
     <div
       ref={horizontalScrollRef}
@@ -1248,6 +1283,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       aria-valuenow={Math.round(Math.min(view.startSample, maxScroll))}
       aria-controls="timeline-region-canvas"
       tabIndex={0}
+      onKeyDown={event => {
+        if (event.metaKey || event.ctrlKey) return;
+        event.stopPropagation();
+        const element = event.currentTarget;
+        const page = element.clientWidth;
+        const delta = event.key === "ArrowRight" ? page / 10 : event.key === "ArrowLeft" ? -page / 10
+          : event.key === "PageDown" ? page : event.key === "PageUp" ? -page : null;
+        if (delta !== null || event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          element.scrollLeft = event.key === "Home" ? 0 : event.key === "End" ? element.scrollWidth : element.scrollLeft + (delta ?? 0);
+        }
+      }}
       onScroll={(event) => {
         const startSample = samplesFromScrollOffset(event.currentTarget.scrollLeft);
         setView((current) => Math.abs(current.startSample - startSample) < current.samplesPerPixel ? current : { ...current, startSample });

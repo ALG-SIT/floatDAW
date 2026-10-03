@@ -9,6 +9,7 @@ import GenericEffectParameterGrid, { metadataForEffect } from "./components/Gene
 import DrumRackDevice from "./components/DrumRackDevice";
 import SamplerRackDevice from "./components/SamplerRackDevice";
 import { startAsyncPoll } from "./asyncPoll";
+import { revealTransientScrollbar } from "./useScrollVisibility";
 import { updateMetering } from "./meteringStore";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -45,7 +46,6 @@ import {
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
-import "./plugin-ux.css";
 import type { MessageKey } from "./locales/en";
 
 export interface ChatMessage {
@@ -1462,6 +1462,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [outputDevices, setOutputDevices] = useState<OutputDeviceView[]>([]);
+  useEffect(() => {
+    const onScroll = (event: Event) => {
+      if (event.target instanceof HTMLElement) revealTransientScrollbar(event.target);
+    };
+    document.addEventListener("scroll", onScroll, true);
+    return () => document.removeEventListener("scroll", onScroll, true);
+  }, []);
+
   const transport = ui.transport ?? ui.project?.transport;
   const isCaptureActive = Boolean(transport?.plugin_state_capture_active);
   const tracks = ui.project?.tracks ?? [];
@@ -1741,6 +1749,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
   const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
   const [bottomOpen, setBottomOpen] = useState(true);
+  const bottomToggleRef = useRef<HTMLButtonElement>(null);
   const openBottomTab = useCallback((tab: "mixer" | "device" | "piano" | "clip") => {
     setBottomTab(tab);
     setBottomOpen(true);
@@ -1753,6 +1762,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
   const [instrumentBrowserOpen, setInstrumentBrowserOpen] = useState(false);
+  useEffect(() => {
+    if (bottomOpen) return;
+    if (document.activeElement?.closest(".dock-content, .plugin-ux-picker")) bottomToggleRef.current?.focus();
+    setEffectBrowserOpen(false);
+    setInstrumentBrowserOpen(false);
+  }, [bottomOpen]);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
     output_path: "",
@@ -2691,6 +2706,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [refreshExpensiveMetadata, ui.project]);
 
+  // Meter taps report actual output, including plugin previews and tails while stopped.
   useEffect(() => {
     const handle = startAsyncPoll(
       async () => {
@@ -2729,18 +2745,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         window.requestAnimationFrame(() => browserSearchRef.current?.focus());
         return;
       }
+      if (!event.isComposing && isPrimaryShortcut(event, "j")) {
+        event.preventDefault();
+        setBottomOpen(open => !open);
+        return;
+      }
       if (editing || event.isComposing) {
         if (event.key === "Escape") {
           setPaletteOpen(false);
           setShowShortcutsHelp(false);
           if (!isExporting) setShowExportDialog(false);
         }
-        return;
-      }
-
-      if (isCmdOrCtrl && event.key.toLowerCase() === "j") {
-        event.preventDefault();
-        setBottomOpen(open => !open);
         return;
       }
 
@@ -4119,10 +4134,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
               {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomOpen && bottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && bottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
             </nav>
-            <button className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
+            <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
-          {selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
+          {bottomTab === "clip" && selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
             <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
             <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
           </div>}
@@ -4155,12 +4170,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
                     <MasterMeter />
-                    <SpectrumAnalyzer />
+                    <SpectrumAnalyzer width={140} height={80} />
                   </div>
                 )}
               </div>
               <div className="channel-buttons"><button className={track.mute ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "mute", value: !track.mute }, track.name, t))}>M</button><button className={track.solo ? "active" : ""} onClick={() => void applyBatch(makeSetTrackCommand(track.track_id, { type: "solo", value: !track.solo }, track.name, t))}>S</button></div>
               {track.kind !== "master" && (
+                <details className="mixer-routing" onClick={event => event.stopPropagation()}>
+                <summary>{t("track.sends")}</summary>
                 <TrackSends
                   track={track}
                   tracks={tracks}
@@ -4180,54 +4197,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   onAddSend={addSendRoute}
                   onUpdateSendRoute={updateSendRoute}
                 />
+                </details>
               )}
             </article>)}
           </div>}
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
               <div className="real-device-chain">
-                {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
-                  <div className="effect-add instrument-add">
-                    <button type="button" aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => {
-                      setEffectBrowserOpen(false);
-                      setInstrumentBrowserOpen(open => !open);
-                    }}>{t("device.addInstrument")}</button>
-                    {instrumentBrowserOpen && (
-                      <PluginCatalogBrowser
-                        ariaLabel={t("device.instrumentBrowser")}
-                        builtinEntries={builtinInstruments}
-                        catalog={pluginNames}
-                        roles={["instrument"]}
-                        onDismiss={() => setInstrumentBrowserOpen(false)}
-                        overlay
-                        onInsert={(plugin) => {
-                          handleInsertPluginFromCatalog(plugin);
-                          setInstrumentBrowserOpen(false);
-                        }}
-                      />
-                    )}
-                  </div>
-                )}
-                <div className="effect-add">
-                  <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
-                    setInstrumentBrowserOpen(false);
-                    setEffectBrowserOpen(open => !open);
-                  }}>{t("device.addEffect")}</button>
-                  {effectBrowserOpen && (
-                    <PluginCatalogBrowser
-                      ariaLabel={t("device.effectBrowser")}
-                      builtinEntries={builtinEffects}
-                      catalog={pluginNames}
-                      roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
-                      onDismiss={() => setEffectBrowserOpen(false)}
-                      overlay
-                      onInsert={(plugin) => {
-                        handleInsertPluginFromCatalog(plugin);
-                        setEffectBrowserOpen(false);
-                      }}
-                    />
-                  )}
-                </div>
                 {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
                   const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
                   const move = (offset: number) => {
@@ -4263,7 +4239,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}>{t("device.remove")}</button>
                       </div>
                       <PluginHealthIndicator healthEntry={health} />
-                      <button className={effect.enabled ? "active" : ""} aria-pressed={effect.enabled} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
+                      <button className={`device-bypass${effect.enabled ? " active" : ""}`} aria-pressed={effect.enabled} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
                       {canRetryPlugin(health?.status ?? "available") && <button ref={(node) => {
                         if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
                         else pluginHealthRetryButtonsRef.current.delete(effect.id);
@@ -4308,6 +4284,50 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     </article>
                   );
                 })}
+                <div className="device-add-controls">
+                {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
+                  <div className="effect-add instrument-add">
+                    <button type="button" aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => {
+                      setEffectBrowserOpen(false);
+                      setInstrumentBrowserOpen(open => !open);
+                    }}>{t("device.addInstrument")}</button>
+                    {instrumentBrowserOpen && (
+                      <PluginCatalogBrowser
+                        ariaLabel={t("device.instrumentBrowser")}
+                        builtinEntries={builtinInstruments}
+                        catalog={pluginNames}
+                        roles={["instrument"]}
+                        onDismiss={() => setInstrumentBrowserOpen(false)}
+                        overlay
+                        onInsert={(plugin) => {
+                          handleInsertPluginFromCatalog(plugin);
+                          setInstrumentBrowserOpen(false);
+                        }}
+                      />
+                    )}
+                  </div>
+                )}
+                <div className="effect-add">
+                  <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
+                    setInstrumentBrowserOpen(false);
+                    setEffectBrowserOpen(open => !open);
+                  }}>{t("device.addEffect")}</button>
+                  {effectBrowserOpen && (
+                    <PluginCatalogBrowser
+                      ariaLabel={t("device.effectBrowser")}
+                      builtinEntries={builtinEffects}
+                      catalog={pluginNames}
+                      roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                      onDismiss={() => setEffectBrowserOpen(false)}
+                      overlay
+                      onInsert={(plugin) => {
+                        handleInsertPluginFromCatalog(plugin);
+                        setEffectBrowserOpen(false);
+                      }}
+                    />
+                  )}
+                </div>
+                </div>
               </div>
               {selectedTrack.kind !== "master" && (
                 <TrackSends
@@ -5386,6 +5406,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
                 <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘S / Ctrl+S</kbd>
                 <span>{t("shortcuts.save")}</span>
+
+                <kbd>⌘J / Ctrl+J</kbd>
+                <span>{t("shortcuts.toggleEditor")}</span>
+
+                <kbd>D / V</kbd>
+                <span>{t("shortcuts.pianoTools")}</span>
 
                 <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Delete / Backspace</kbd>
                 <span>{t("shortcuts.delete")}</span>

@@ -155,16 +155,17 @@ it("leaves an ordinary vertical wheel available to the arrangement scroller", ()
   container.dispatchEvent(event);
   expect(event.defaultPrevented).toBe(false);
 });
-it("places a pinned marker's context menu at the pointer in scrolling-container coordinates", async () => {
+it("portals a pinned marker's context menu at the viewport pointer despite arrangement scrolling", async () => {
   vi.spyOn(container, "getBoundingClientRect").mockReturnValue({ left: 100, top: -200 } as DOMRect);
   const lane = container.querySelector<HTMLElement>(".timeline-marker-lane")!;
   vi.spyOn(lane, "getBoundingClientRect").mockReturnValue({ left: 100, top: 30 } as DOMRect);
   await act(async () => container.querySelector(".timeline-marker")!.dispatchEvent(new MouseEvent("pointerdown", {
     bubbles: true, button: 2, clientX: 120, clientY: 66,
   })));
-  const menu = container.querySelector<HTMLElement>(".timeline-context-menu")!;
-  expect(menu.style.left).toBe("20px");
-  expect(menu.style.top).toBe("266px");
+  const menu = document.querySelector<HTMLElement>(".timeline-context-menu")!;
+  expect(menu.parentElement).toBe(document.body);
+  expect(menu.style.left).toBe("120px");
+  expect(menu.style.top).toBe("66px");
 });
 it("cancels native wheel defaults without a passive React listener", async () => {
   const event = new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -10 });

@@ -30,6 +30,7 @@ export function useScrollVisibility<T extends HTMLElement>(ref: RefObject<T | nu
       element.removeEventListener("wheel", show);
       element.removeEventListener("keydown", show);
       element.removeEventListener("pointerdown", show);
+      element.removeEventListener("focus", show);
       element.classList.remove("scroll-active");
       const timer = hideTimers.get(element);
       if (timer !== undefined) window.clearTimeout(timer);

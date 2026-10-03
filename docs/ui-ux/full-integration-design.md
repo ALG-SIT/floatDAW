@@ -107,8 +107,13 @@ meter projections define section labels and boundaries, including coincident mar
 Library and contextual assistance open on demand without resizing the arrangement.
 The lower dock exposes the selected clip, MIDI editor, mixer and device chain. Its
 read-only source-content preview uses actual peaks/notes; processing controls continue
-to issue existing commands. Small windows prioritize the note editor when Piano Roll
-is active. See `docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
+to issue existing commands. The lower editor starts at 280px, preserves its resized
+height across tabs, and collapses with its header button or Cmd/Ctrl+J. Small windows
+retain arrangement space instead of automatically maximizing Piano Roll. Device
+pickers open as anchored overlays; routine mixer controls remain visible while sends
+expand on demand. Arrangement scrolling uses native scrollbars with transient thumbs.
+See `docs/reports/2026-10-03-workspace-ux.md`,
+`docs/reports/2026-09-13-song-map-interface.md` and root `design-qa.md`
 for behavior, validation evidence and explicit platform limitations.
 
 ## Shared light theme and rotary controls (2026-09-13)

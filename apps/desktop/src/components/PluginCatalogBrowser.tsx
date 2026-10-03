@@ -155,16 +155,29 @@ export function PluginCatalogBrowser({
         || trigger?.contains(target)) return;
       onDismissRef.current?.();
     };
-    const onScroll = () => onDismissRef.current?.();
+    const onScroll = (event: Event) => {
+      // The catalog is itself scrollable. Only moving its anchor dismisses it.
+      if (event.target instanceof Node && browserRef.current?.contains(event.target)) return;
+      onDismissRef.current?.();
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      if (event.target instanceof Node && !browserRef.current?.contains(event.target) && !trigger?.contains(event.target)) {
+        onDismissRef.current?.();
+      }
+    };
     if (overlay) {
       document.addEventListener("keydown", onKeyDown);
       document.addEventListener("pointerdown", onPointerDown);
       document.addEventListener("scroll", onScroll, true);
+      document.addEventListener("focusin", onFocusIn);
+      window.addEventListener("resize", onScroll);
     }
     return () => {
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("focusin", onFocusIn);
+      window.removeEventListener("resize", onScroll);
     };
   }, [overlay]);
 

@@ -138,6 +138,24 @@ describe("PianoRoll Coordinates and Helpers", () => {
   });
 
   describe("Note drawing", () => {
+    it("deletes only the double-clicked note through an undoable batch", async () => {
+      const note = { start: 0, len: DEFAULT_NOTE_LEN, key: 60, velocity: 96 };
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const onApplyBatch = vi.fn();
+      await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+        clip={makeMidiClip([note])} busy={false} onApplyBatch={onApplyBatch} playheadSample={0} playing={false}
+        sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="1/16" onSnapModeChange={() => {}}
+      /></I18nProvider>));
+      const grid = host.querySelector<HTMLElement>(".grid-notes-area")!;
+      const renderedNote = host.querySelector<HTMLElement>(".grid-note")!;
+      await act(async () => grid.dispatchEvent(new MouseEvent("dblclick", {
+        bubbles: true, button: 0, clientX: 5, clientY: parseFloat(renderedNote.style.top) + 5,
+      })));
+      expect(onApplyBatch).toHaveBeenCalledWith(expect.objectContaining({ commands: [{ kind: "delete_notes", payload: { clip: "clip-1", notes: [note] } }] }));
+      await act(async () => root.unmount());
+    });
     it("shows the pencil tool and lets a drag set the new note length", async () => {
       const clip = makeMidiClip([]);
       const host = document.createElement("div");

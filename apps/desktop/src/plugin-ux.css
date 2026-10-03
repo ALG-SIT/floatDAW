@@ -12,6 +12,8 @@
 }
 
 .device-dock-container { gap: 10px; }
+.detail-device .dock-content > .device-dock-container { height: auto; min-height: 0; flex: 1 1 0; overflow: hidden; }
+.detail-device .real-device-chain { min-height: 0; box-sizing: border-box; }
 .real-device-chain {
   gap: 8px;
   padding: 8px;
@@ -25,6 +27,9 @@
   align-self: flex-start;
   padding-top: 1px;
 }
+.device-add-controls { display: flex; flex-direction: column; gap: 6px; flex: 0 0 104px; min-width: 104px; align-self: flex-start; }
+.device-add-controls > .effect-add { min-width: 0; }
+.device-add-controls > .effect-add > button { width: 100%; min-height: 30px; padding: 4px 6px; font-size: 10px; }
 .real-device-chain > .effect-add > button {
   width: 100%;
   min-height: 34px;
@@ -45,21 +50,37 @@
   overflow-x: hidden;
   overflow-y: auto;
 }
+.real-device-chain .rack-device:has(.effect-param-grid) { flex-basis: 320px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 6px; }
+.rack-device:has(.effect-param-grid) > strong { grid-column: 1; grid-row: 1; }
+.rack-device:has(.effect-param-grid) > .device-actions { grid-column: 2; grid-row: 1; margin: 0; }
+.rack-device:has(.effect-param-grid) > .plugin-health { grid-column: 1; grid-row: 2; }
+.rack-device:has(.effect-param-grid) > .device-bypass { grid-column: 2; grid-row: 2; }
+.rack-device > .effect-param-grid, .rack-device > .plugin-editor-search-row,
+.rack-device > .gain-reduction-meter { grid-column: 1 / -1; }
 .rack-device > strong { line-height: 1.25; overflow-wrap: anywhere; }
 .rack-device .device-actions { gap: 4px; margin: 3px 0; flex-wrap: wrap; }
 .rack-device .device-actions button { min-height: 24px; padding: 3px 6px; font-size: 9px; }
 .rack-device > button { min-height: 26px; margin: 2px 0; }
 .rack-device .plugin-health { margin: 2px 0; }
 .rack-device .effect-param-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px 8px;
   margin-top: 4px;
 }
 .rack-device .effect-param-grid > label { gap: 2px; font-size: 9px; }
 .rack-device .effect-param-grid input[type="range"] { height: 10px; }
 .rack-device .plugin-editor-search-row { margin: 4px 0; }
-.rack-device .synth-editor { gap: 5px; margin-top: 4px; padding: 6px; }
+.rack-device .synth-editor { gap: 4px; margin-top: 2px; padding: 0; }
 .rack-device .synth-controls { gap: 5px 4px; }
+.real-device-chain .rack-device:has(.synth-editor) { flex-basis: 640px; min-width: 640px; max-width: 640px; }
+.rack-device .synth-controls { grid-template-columns: repeat(9, minmax(0, 1fr)); }
+.rack-device .parameter-knob { gap: 2px; }
+.rack-device .parameter-knob > span { font-size: 10px; line-height: 1.2; }
+.rack-device .parameter-knob .knob-body { width: 28px; height: 28px; }
+.rack-device .parameter-knob .knob-control { gap: 0; }
+.rack-device .parameter-knob .knob-value { min-height: 16px; line-height: 16px; }
+.rack-device .knob-value { font-size: 10px; }
+.rack-device .synth-section > span, .rack-device .synth-presets > span { min-width: 0; text-transform: none; }
 .rack-device .synth-waveforms button,
 .rack-device .synth-presets button { min-height: 24px; padding: 3px 6px; }
 .mixer-strips .channel-strip-inserts {
@@ -68,6 +89,24 @@
   overflow: hidden;
 }
 .mixer-strips .inserts-list { max-height: 58px; }
+
+/* Pan and gain share a row; routing expands only when requested. */
+.mixer-strips .channel-strip { display: grid; flex-basis: 116px; grid-template-columns: 36px minmax(0, 1fr); grid-template-rows: 18px 64px minmax(60px, 1fr) 22px auto; gap: 3px; align-items: center; box-sizing: border-box; min-height: 0; }
+.mixer-strips .channel-strip > strong { grid-column: 1 / -1; grid-row: 1; }
+.mixer-strips .channel-strip > small { display: none; }
+.mixer-strips .channel-strip .channel-strip-inserts { grid-column: 1 / -1; grid-row: 2; height: 64px; min-height: 64px; margin: 0; }
+.mixer-strips .channel-strip .inserts-list { max-height: 38px; }
+.mixer-strips .channel-strip > .knob-control { grid-column: 1; grid-row: 3; }
+.mixer-strips .channel-strip > .channel-fader { grid-column: 2; grid-row: 3; height: 100%; min-height: 0; }
+.mixer-strips .fader-control { height: 100%; min-height: 0; grid-template-rows: minmax(0, 1fr) 18px; }
+.mixer-strips .peak-meter.vertical { height: 100%; }
+.mixer-strips .channel-buttons { grid-column: 1 / -1; grid-row: 4; justify-content: center; }
+.mixer-routing { grid-column: 1 / -1; grid-row: 5; width: 100%; font-size: 10px; max-height: 80px; overflow: auto; }
+.mixer-routing summary { cursor: pointer; padding: 3px; }
+.mixer-routing .mixer-sends { margin-top: 2px; padding-top: 2px; }
+.mixer-strips .channel-strip.master-strip { min-width: 400px; }
+.mixer-strips .master-extra-meters { flex-direction: row; align-items: center; gap: 6px; min-width: 0; }
+.mixer-strips .master-meter-container { flex: 1; min-width: 130px; padding: 4px; height: 80px; }
 
 @media (max-width: 700px) {
   .device-dock-container { gap: 6px; }
