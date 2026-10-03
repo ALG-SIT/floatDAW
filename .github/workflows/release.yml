@@ -59,6 +59,9 @@ jobs:
         run: npm run bundle
         working-directory: apps/desktop
 
+      - name: Verify Windows GUI and CLI subsystems
+        run: ./scripts/test_windows_subsystem.ps1
+
       # 成果物は workspace ルートの target/ に出る（apps/desktop/src-tauri/target
       # ではない）。
       - name: List bundle output

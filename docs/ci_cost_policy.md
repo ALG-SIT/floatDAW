@@ -19,12 +19,28 @@ actionlint .github/workflows/ci.yml .github/workflows/release.yml
 
 - CIのRustキャッシュはmainだけで保存し、PRでは復元する。OSとジョブ別の既存キーを維持する。
 - npm/pipはlockfile/requirementsに基づくダウンロードキャッシュを維持する。Playwrightはdesktopのlockfileが変わるまでChromiumを再利用する。OSの依存パッケージは毎回確認する。
+- Playwrightは`actions/cache/restore`で復元し、保存はmainでcache missのときだけ行う。
+  PRではmainのキャッシュを読み、lockfileが変わった場合はブラウザをインストールして
+  テストするがPR専用アーカイブは保存しない。既存キーを維持する。
 - Miriはローカルでゲートが通った`nightly-2026-06-11`に固定する。更新時はMiriゲートを検証してから日付を変更する。
 - ReleaseのRustキャッシュは`v2-release`を使う。mainの手動実行でだけ保存し、タグでは復元のみ行う。異なるタグのキャッシュは共有できる前提にしない。
 
 リリース準備でmainのReleaseを手動実行し、`publish=false`で正常にビルドした場合、そのキャッシュを後続タグで復元できる。キャッシュを作るためだけの定期ビルドは追加しない。初回、toolchain更新、依存変更、キャッシュの失効時にはcold buildが必要になる。
 
 ## 実行上限と確認
+
+整形チェックはRust toolchain準備の直後、ClippyはRustキャッシュ復元の直後に実行する。
+失敗した変更ではPython/npm導入やテスト実行へ進まない。成功時の検証範囲・ジョブは
+省略しない。mainの再検証も維持する。
+
+2026-10-03にGitHub APIで確認したキャッシュは16件 / 5,285,109,928 bytes。
+既存PRのログでもmainのRustキャッシュを復元していた。容量上限に迫っていないため
+既存キャッシュの削除やキー変更は行わない。追加の節約策はPRでのPlaywright保存抑制と
+失敗検知の前倒しで、正常実行時の時間短縮率は未測定。
+
+変更後のworkflowはactionlint v1.7.12で検証成功。差分判定の既存unittestは
+Windows上で6件中1件が、ファイル名に改行を含むfixtureを作れず失敗した。
+判定スクリプトとそのテストは変更せず、Linuxの`changes`ジョブで全6件を検証する。
 
 ジョブの上限はchanges 5分、platform-build 30分、test 60分、Miri 30分、agent-acceptance 45分、Release 60分。これらは無制限な継続を防ぐ上限であり、測定済みの最適値ではない。正常なcold buildが上限に達する場合はログと所要時間を確認して調整する。PRの古い実行をキャンセルする既存設定、artifactの保持期間7日/14日は維持する。
 

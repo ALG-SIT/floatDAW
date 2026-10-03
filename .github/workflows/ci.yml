@@ -81,10 +81,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # Fail before dependency installs and test builds when cheap checks reject a change.
+      - run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-test
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -104,8 +107,6 @@ jobs:
         working-directory: apps/desktop
       - run: npm test
         working-directory: apps/desktop
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
       # Timing assertions share a runner with heavy 64-track playback tests.
       # Run tests serially to avoid test-generated CPU contention; keep every assertion.
       - run: cargo test --workspace -- --test-threads=1
@@ -171,7 +172,7 @@ jobs:
       # Playwright のブラウザバイナリ（約 150MB）は package-lock.json が変わるまで再利用する。
       - name: Cache Playwright browsers
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('apps/desktop/package-lock.json') }}
@@ -183,6 +184,13 @@ jobs:
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps chromium
         working-directory: apps/desktop
+      # PRs restore main's cache but never create branch-scoped duplicate browser archives.
+      - name: Save Playwright browsers on main
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - name: Test browser interaction regressions
         run: npm run test:ui
         working-directory: apps/desktop
