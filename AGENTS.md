@@ -183,6 +183,15 @@ docs: 開発者向けのテスト手順を追加する
 - 更新した文書、schema migration、利用者の作業、または「該当なし」
 ```
 
+### PRの進め方（マージまで）
+
+リポジトリは`maluyuu/floatAIDAW`（旧`ALG-SIT/floatAIDAW`）。PRは次の順で進める。
+
+1. Draft PRを作り、GitHub Actionsをすべて通す。
+2. Actionsが通ったらReady for Reviewにする。
+3. Ready for ReviewにするとCodexが自動でレビューする。指摘は検証して修正をpushし、スレッドに返信して解決する。push後は再びActionsが通ることを確認する。
+4. Actionsが通っていて、Codexから新しい指摘が出なくなったら（最新コミットのレビューが指摘なしで完了したら）`main`へマージする。
+
 レビューしやすいよう、大きなPRは責務単位で分割します。PR本文にはファイル一覧ではなく、利用者とシステムに起きる振る舞いの変化を書いてください。Draft PRは未確定事項を早期共有するときに使い、レビュー依頼前にCI、説明、スクリーンショット、migration情報を揃えます。
 
 ## 完了条件

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AutomationTarget, TrackDetail, ParameterMetadata } from "../types";
 import { Icon } from "./Icon";
 import Knob, { formatPan } from "./Knob";
+import { dbToUnit, FADER_MIN_DB, formatDb, unitToDb } from "./dbMapping";
 import PeakMeter from "./PeakMeter";
 import { TRACK_COLORS, trackColor } from "./trackColors";
 import { getParamDisplayName } from "./PluginEditorPage";
@@ -69,6 +70,8 @@ export default function TrackHeader({
   const [editing, setEditing] = useState(false);
   const [menu, setMenu] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  // Lane whose "clear automation" is awaiting an inline confirm (undoable via CommandBus, but destructive enough for two steps).
+  const [clearingLane, setClearingLane] = useState<string | null>(null);
   const isCancellingRef = useRef(false);
   const colorTriggerRef = useRef<HTMLButtonElement>(null);
   const colorPaletteRef = useRef<HTMLDivElement>(null);
@@ -154,6 +157,12 @@ export default function TrackHeader({
       document.removeEventListener("focusin", onFocusIn);
     };
   }, [menu]);
+
+  useEffect(() => {
+    if (!clearingLane) return;
+    const timer = window.setTimeout(() => setClearingLane(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [clearingLane]);
 
   const activeColor = customColor || trackColor(index);
 
@@ -388,6 +397,7 @@ export default function TrackHeader({
             >
               {t("track.changeColor")}
             </button>
+            <hr role="separator" className="track-menu-divider" />
             <button
               type="button"
               role="menuitem"
@@ -404,13 +414,15 @@ export default function TrackHeader({
       </div>
       <div className="track-header-controls">
         <div className="track-mix-knobs">
-          <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={-60} max={6} step={0.5} defaultValue={0}
-            format={value => `${value.toFixed(1)} dB`} onChange={value => onMixChange("volume", value)} onCommit={value => onCommit("volume", value)} onCancel={() => onCancel("volume")} />
+          <Knob size="small" label={`${track.name}, ${t("track.gain")}`} value={gain} min={FADER_MIN_DB} max={6} step={0.5} defaultValue={0}
+            taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0}
+            format={value => `${formatDb(value)} dB`} onChange={value => onMixChange("volume", value)} onCommit={value => onCommit("volume", value)} onCancel={() => onCancel("volume")} />
           <Knob size="small" label={`${track.name}, ${t("track.panLabel")}`} value={pan} min={-1} max={1} step={0.01} defaultValue={0} centerSnap
             format={formatPan} onChange={value => onMixChange("pan", value)} onCommit={value => onCommit("pan", value)} onCancel={() => onCancel("pan")} />
         </div>
         <button
           className={track.mute ? "active" : ""}
+          title={t("contextInspector.track.muteLabel")}
           aria-label={`${track.name}, ${t("contextInspector.track.muteLabel")}`}
           aria-pressed={track.mute}
           onClick={(e) => {
@@ -422,6 +434,7 @@ export default function TrackHeader({
         </button>
         <button
           className={track.solo ? "active" : ""}
+          title={t("contextInspector.track.soloLabel")}
           aria-label={`${track.name}, ${t("contextInspector.track.soloLabel")}`}
           aria-pressed={track.solo}
           onClick={(e) => {
@@ -446,6 +459,7 @@ export default function TrackHeader({
         </button>
         {(track.kind === "audio" || track.kind === "midi") && (
           <button
+            title={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
             aria-label={t(armed ? "track.disarmAriaLabel" : "track.armAriaLabel", { name: track.name })}
             aria-pressed={armed}
             className={armed ? "record-arm active" : "record-arm"}
@@ -521,21 +535,33 @@ export default function TrackHeader({
             return (
               <div key={lane.id} className="automation-lane-header" style={{ height: "60px", display: "flex", flexDirection: "column", justifyContent: "center", borderBottom: "1px solid var(--line)" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: "10px", color: "var(--text-primary)" }}>{label}</strong>
-                  <span style={{ fontSize: "8px", color: "var(--text-secondary)" }}>{rangeStr}</span>
+                  <strong style={{ fontSize: "12px", color: "var(--text-primary)" }}>{label}</strong>
+                  <span style={{ fontSize: "10px", color: "var(--text-secondary)" }}>{rangeStr}</span>
                 </div>
                 <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (window.confirm(t("automation.clearConfirm"))) {
-                        onClearAutomation(prefix, paramId);
-                      }
-                    }}
-                    style={{ fontSize: "8px", padding: "2px 4px", background: "var(--surface-2)", border: "none", borderRadius: "2px", color: "var(--text-primary)", cursor: "pointer" }}
-                  >
-                    {t("automation.clear")}
-                  </button>
+                  {clearingLane === lane.id ? (
+                    <span role="group" aria-label={t("automation.clear")} style={{ display: "flex", gap: "6px", alignItems: "center" }}
+                      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setClearingLane(null); } }}>
+                      <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>{t("track.clearAutomationPrompt")}</span>
+                      <button
+                        autoFocus
+                        className="automation-clear-confirm"
+                        onClick={(e) => { e.stopPropagation(); setClearingLane(null); onClearAutomation(prefix, paramId); }}
+                        style={{ fontSize: "11px", padding: "3px 8px", border: "1px solid var(--danger)", borderRadius: "3px", color: "var(--danger)", background: "var(--surface-2)", cursor: "pointer" }}
+                      >{t("track.confirm")}</button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); setClearingLane(null); }}
+                        style={{ fontSize: "11px", padding: "3px 8px", border: "1px solid var(--line)", borderRadius: "3px", color: "var(--text-primary)", background: "var(--surface-2)", cursor: "pointer" }}
+                      >{t("track.cancel")}</button>
+                    </span>
+                  ) : (
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setClearingLane(lane.id); }}
+                      style={{ fontSize: "11px", padding: "3px 8px", background: "var(--surface-2)", border: "none", borderRadius: "3px", color: "var(--text-primary)", cursor: "pointer" }}
+                    >
+                      {t("automation.clear")}
+                    </button>
+                  )}
                 </div>
               </div>
             );

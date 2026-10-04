@@ -20,6 +20,10 @@ import {
   PianoRoll,
   getPianoRollInitialScrollTop,
   clipRelativePlayheadTick,
+  anchoredScrollOffset,
+  clampZoom,
+  noteHitZone,
+  PIANO_ZOOM_X_RANGE,
 } from "./PianoRoll";
 import { I18nProvider } from "./i18n";
 import type { ClipDetail, MidiNote } from "./types";
@@ -150,6 +154,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
     it("returns correct snap ticks for various modes", () => {
       expect(getSnapTicks("bar")).toBe(TICKS_PER_QUARTER * 4);
       expect(getSnapTicks("beat")).toBe(TICKS_PER_QUARTER);
+      expect(getSnapTicks("auto")).toBe(TICKS_PER_QUARTER / 4);
       expect(getSnapTicks("1/16")).toBe(TICKS_PER_QUARTER / 4);
       expect(getSnapTicks("off")).toBe(1);
     });
@@ -344,7 +349,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
         });
         expect(workspace!.scrollTop).toBe(getPianoRollInitialScrollTop(
           [{ start: 0, len: DEFAULT_NOTE_LEN, key: 24, velocity: 96 }],
-          24,
+          18, // default vertical zoom
           240,
           128 * 24,
         ));
@@ -453,5 +458,46 @@ describe("MIDI channel identity and Program Change", () => {
     expect(yToMidiValue(0, "program_change", 100)).toBe(127);
     expect(yToMidiValue(100, "program_change", 100)).toBe(0);
     expect(midiValueToY(64, "program_change", 100)).toBeCloseTo(100 - 64 / 127 * 100);
+  });
+});
+
+describe("Piano roll UX helpers", () => {
+  it("keeps the content under the pointer fixed when zooming", () => {
+    // pointer 100px into the viewport, 60px sticky keyboard, scrolled 200px: grid x = 240
+    const next = anchoredScrollOffset(200, 100, 2, 60);
+    expect(next + 100 - 60).toBeCloseTo(240 * 2);
+    expect(anchoredScrollOffset(0, 0, 0.5)).toBe(0);
+    expect(clampZoom(5000, PIANO_ZOOM_X_RANGE)).toBe(1000);
+  });
+
+  it("distinguishes note body from the resize edge", () => {
+    const note = { start: 0, len: TICKS_PER_QUARTER, key: 60 };
+    const y = keyToY(60, 20) + 5;
+    expect(noteHitZone(note, 20, y, 100, 20)).toBe("body");
+    expect(noteHitZone(note, 95, y, 100, 20)).toBe("resize");
+    expect(noteHitZone(note, 150, y, 100, 20)).toBe("none");
+  });
+
+  it("labels toolbar groups, exposes toggles and shows an empty-state hint", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><PianoRoll
+      clip={makeMidiClip([])} busy={false} onApplyBatch={() => {}} playheadSample={0} playing={false}
+      sampleRate={48_000} tempoBpm={120} tempoChanges={[]} snapMode="1/16" onSnapModeChange={() => {}}
+    /></I18nProvider>));
+    const snap = host.querySelector<HTMLButtonElement>('button[aria-label="Snap"]')!;
+    expect(snap.getAttribute("aria-pressed")).toBe("true");
+    expect(snap.title).toContain("Snap");
+    expect(host.querySelector('select[aria-label="Snap grid size"]')).not.toBeNull();
+    expect(host.querySelector('[role="group"][aria-label="Zoom H:"]')).not.toBeNull();
+    expect(host.querySelector('[role="group"][aria-label="Zoom V:"]')).not.toBeNull();
+    expect(host.querySelector(".piano-empty-hint")).not.toBeNull();
+    // Every C row is labelled with its octave.
+    const labels = [...host.querySelectorAll(".keyboard-key .key-label")].map((n) => n.textContent);
+    expect(labels).toContain("C4");
+    expect(labels).toHaveLength(11);
+    await act(async () => root.unmount());
+    host.remove();
   });
 });

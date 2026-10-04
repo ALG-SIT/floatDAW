@@ -4,6 +4,10 @@ import { useEffect, useRef, useState } from "react";
 interface Props {
   value: number; min: number; max: number; defaultValue: number; label: string;
   size?: "small" | "normal"; centerSnap?: boolean; step?: number; disabled?: boolean; logarithmic?: boolean;
+  /** Optional non-linear taper (e.g. the fader dB law): value -> unit and back. Unit need not be normalised to the range. */
+  taper?: { toUnit: (value: number) => number; fromUnit: (unit: number) => number };
+  /** Value to mark with a fixed tick on the dial (e.g. unity gain). */
+  tickValue?: number;
   format?: (value: number) => string; onChange: (value: number) => void;
   onCommit: (value: number) => void; onCancel?: () => void;
 }
@@ -13,7 +17,7 @@ interface Props {
  * One release is one commit. Scrolling over a dial never changes the sound.
  */
 export default function Knob({ value, min, max, defaultValue, label, size = "normal", centerSnap,
-  step = (max - min) / 100, disabled = false, logarithmic = false, format = String, onChange, onCommit, onCancel }: Props) {
+  step = (max - min) / 100, disabled = false, logarithmic = false, taper, tickValue, format = String, onChange, onCommit, onCancel }: Props) {
   const { t } = useI18n();
   const drag = useRef<{ y: number; value: number; fine: boolean } | null>(null);
   const latest = useRef(value);
@@ -23,8 +27,12 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
   const [editing, setEditing] = useState(false);
   const editDone = useRef(false);
   useEffect(() => { latest.current = value; }, [value]);
-  const normalized = (next: number) => logarithmic && min > 0 ? Math.log(Math.max(min, next) / min) / Math.log(max / min) : (next - min) / (max - min);
-  const fromNormalized = (next: number) => logarithmic && min > 0 ? min * (max / min) ** next : min + next * (max - min);
+  const normalized = (next: number) => taper
+    ? (taper.toUnit(next) - taper.toUnit(min)) / (taper.toUnit(max) - taper.toUnit(min))
+    : logarithmic && min > 0 ? Math.log(Math.max(min, next) / min) / Math.log(max / min) : (next - min) / (max - min);
+  const fromNormalized = (next: number) => taper
+    ? taper.fromUnit(taper.toUnit(min) + next * (taper.toUnit(max) - taper.toUnit(min)))
+    : logarithmic && min > 0 ? min * (max / min) ** next : min + next * (max - min);
   const clamp = (next: number) => Math.max(min, Math.min(max, next));
   const update = (next: number, precision = step) => {
     if (disabled || !Number.isFinite(next)) return;
@@ -49,10 +57,12 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
     if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw.trim()) && Number.isFinite(Number(raw))) { update(Number(raw)); commit(); }
     setEditing(false); input.current?.focus();
   };
-  const angle = -135 + normalized(value) * 270;
+  const angle = -135 + Math.max(0, Math.min(1, normalized(value))) * 270;
+  const tickAngle = tickValue === undefined ? null : -135 + Math.max(0, Math.min(1, normalized(tickValue))) * 270;
   return <div className={`knob-control ${size}`} title={`${label}: ${format(value)} · ${t("knob.help")}`} onClick={event => event.stopPropagation()}>
     <div className="knob-body">
-      <div className="knob-face" aria-hidden="true"><i style={{ transform: `rotate(${angle}deg)` }} /></div>
+      <div className="knob-face" aria-hidden="true">
+        {tickAngle !== null && <b className="knob-tick" style={{ transform: `rotate(${tickAngle}deg)` }} />}<i style={{ transform: `rotate(${angle}deg)` }} /></div>
       <input ref={input} type="range" className="knob" min={min} max={max} step="any" value={value} disabled={disabled}
         aria-label={label} aria-valuetext={format(value)}
         onChange={event => update(Number(event.target.value))}
@@ -60,6 +70,8 @@ export default function Knob({ value, min, max, defaultValue, label, size = "nor
         onPointerDown={event => {
           if (disabled || event.button !== 0) return;
           event.preventDefault(); event.stopPropagation(); event.currentTarget.focus();
+          // Alt-click resets to the default, matching double-click.
+          if (event.altKey) { update(defaultValue); commit(); return; }
           drag.current = { y: event.clientY, value: latest.current, fine: event.shiftKey };
           event.currentTarget.setPointerCapture?.(event.pointerId);
         }}

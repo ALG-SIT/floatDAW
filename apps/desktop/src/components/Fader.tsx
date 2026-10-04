@@ -183,12 +183,14 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
   };
 
   return <div className="fader-control">
-    <div className="fader-scale">{[6, 0, -24, -48, FADER_MIN_DB].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db <= FADER_MIN_DB ? "−∞" : db}</i>)}</div>
+    <div className="fader-scale">{[6, 0, -30, FADER_MIN_DB].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db <= FADER_MIN_DB ? "−∞" : db}</i>)}</div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
       onDoubleClick={() => { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); }}
       onPointerDown={(event) => {
+        // Alt-click resets to unity, matching double-click.
+        if (event.altKey) { gesture.current = null; gestureDirtyRef.current = false; dropWheel(); send(0); onCommit(0); return; }
         event.currentTarget.setPointerCapture(event.pointerId);
         gestureDirtyRef.current = false;
         if (event.shiftKey) beginFineGesture(event.currentTarget, event.clientY);

@@ -1,6 +1,6 @@
 import {
   AlertCircle, ArrowDown, ArrowRight, ArrowUp, AudioLines,
-  Circle, Clock, Disc, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
+  Circle, Clock, Copy, Disc, Download, FileInput, Keyboard, Scissors, Ellipsis, FileAudio, FolderOpen, Home, Info, KeyboardMusic, LayoutTemplate,
   Loader2, Magnet, Maximize2, MessageSquare, Metronome, Minimize2, Minus, MousePointer2, PanelLeft,
   Pencil, Play, Plus, Redo2, RefreshCw, Repeat2, Save, Search, Settings,
   SendHorizontal, SkipBack, SlidersHorizontal, Square, Target, Trash2, Undo2, X,
@@ -13,6 +13,7 @@ const icons = {
   loader: Loader2, snap: Magnet, expand: Maximize2, collapse: Minimize2, partner: MessageSquare, metronome: Metronome, minus: Minus,
   select: MousePointer2, sidebar: PanelLeft, draw: Pencil, play: Play, plus: Plus,
   redo: Redo2, refresh: RefreshCw, loop: Repeat2, save: Save, search: Search, settings: Settings,
+  cut: Scissors, copy: Copy, keyboard: Keyboard, importFile: FileInput, exportFile: Download,
   send: SendHorizontal, start: SkipBack, mix: SlidersHorizontal, stop: Square, target: Target, delete: Trash2, undo: Undo2, close: X,
 } as const;
 export type IconName = keyof typeof icons;

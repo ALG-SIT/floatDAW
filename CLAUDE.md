@@ -130,6 +130,7 @@ training_venv/bin/python -m pytest training
 - コミットプレフィックスは`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`（必要なら`fix(engine): ...`のようにscope付与）。
 - rebase、force-push、履歴書き換えは共同作業者への影響を確認してから行う。
 - PR本文の必須項目（Summary / Design・Risk / Test plan / UI・Performance / Documentation・Migration）は[AGENTS.md](AGENTS.md)のテンプレートに従う。
+- PRはDraftで作成 → GitHub Actionsを通す → Ready for Review → Codexの自動レビュー指摘を修正 → 指摘が出なくなったら`main`へマージ、の順で進める（詳細は[AGENTS.md](AGENTS.md)の「PRの進め方」）。
 
 ## 完了条件
 

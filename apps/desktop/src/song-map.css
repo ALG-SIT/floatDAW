@@ -265,3 +265,41 @@ body { min-width: 0; }
 .clip-advanced-fields label { display: flex; flex-direction: column; gap: 5px; }
 
 .ai-pane .btn-confirm { background: #8f513d; color: #fff; border-color: #8f513d; }
+
+/* Keyboard shortcuts reference */
+.settings-modal.shortcuts-dialog { width: min(760px, 100%); }
+.shortcuts-search { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-0); color: var(--text-secondary); }
+.shortcuts-search input { flex: 1; min-width: 0; border: 0 !important; background: transparent !important; padding: 8px 0; font: inherit; color: var(--text-primary); outline: none; }
+.shortcuts-search:focus-within { outline: 2px solid var(--focus, #3b6fd8); outline-offset: 1px; }
+.shortcuts-body { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 24px; align-content: start; }
+.shortcuts-group h3 { margin: 8px 0 4px; font-size: 11px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--text-secondary); }
+.shortcuts-group dl { margin: 0; }
+.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.shortcut-row dt { font-size: 13px; color: var(--text-primary); }
+.shortcut-row dd { margin: 0; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.shortcut-chord { display: inline-flex; align-items: center; gap: 3px; }
+.shortcut-or { margin: 0 4px; font-size: 11px; color: var(--text-secondary); }
+.shortcut-row kbd { min-width: 1.6em; text-align: center; font: 600 11px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-primary); background: var(--surface-0); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 6px; }
+.shortcuts-empty { color: var(--text-secondary); }
+
+/* Inline tempo map editing */
+.tempo-map-editor[open] { max-height: 180px; }
+.tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
+.tempo-map-list { display: contents; list-style: none; }
+.tempo-map-entry { display: inline-flex; align-items: center; gap: 4px; }
+.tempo-map-entry form, .tempo-map-add { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.tempo-map-entry label, .tempo-map-add label { color: var(--text-secondary); }
+.tempo-map-entry label, .tempo-map-add label { display: inline-flex; align-items: center; gap: 6px; }
+.tempo-map-entry input, .tempo-map-add input { width: 76px; }
+.tempo-map-error { color: var(--danger, #b3402a); }
+.danger-text { color: var(--danger, #b3402a); }
+
+/* Undo offer after destructive edits */
+.undo-notice .undo-notice-action { font-weight: 650; text-decoration: underline; text-underline-offset: 2px; background: transparent; border: 0; cursor: pointer; color: inherit; padding: 2px 6px; }
+.channel-strip .strip-rename { width: 100%; box-sizing: border-box; font: inherit; font-weight: 650; text-align: center; }
+
+/* Lower dock resizer: a visible grip and a comfortable hit area. */
+.resizer-bottom { position: relative; height: 10px; min-height: 10px; margin: -3px 0; background: transparent; cursor: row-resize; touch-action: none; }
+.resizer-bottom::after { content: ""; position: absolute; left: 50%; top: 50%; width: 40px; height: 4px; transform: translate(-50%, -50%); border-radius: 2px; background: var(--line); opacity: .7; transition: opacity var(--motion-fast, 120ms), width var(--motion-fast, 120ms); }
+.resizer-bottom:hover, .resizer-bottom:focus-visible { background: transparent; }
+.resizer-bottom:hover::after, .resizer-bottom:focus-visible::after { opacity: 1; width: 72px; background: var(--text-secondary); }

@@ -33,11 +33,11 @@ test('section navigation reveals the real range without editing, with optional c
   await expect(page.locator('.clip-preview')).toBeVisible();
   await page.screenshot({ path: '../../artifacts/song-map/desktop.png' });
   const before = await page.locator('.timeline-viewport').boundingBox();
-  await page.getByRole('button', { name: 'Assist', exact: true }).click();
+  await page.getByRole('button', { name: 'AI Partner', exact: true }).click();
   await expect(page.locator('.ai-pane')).toBeVisible();
   await page.getByRole('button', { name: 'Close panel', exact: true }).click();
   expect(await page.locator('.timeline-viewport').boundingBox()).toEqual(before);
-  await expect(page.getByRole('button', { name: 'Assist', exact: true })).toBeFocused();
+  await expect(page.getByRole('button', { name: 'AI Partner', exact: true })).toBeFocused();
   await page.getByRole('navigation', { name: 'Sections', exact: true }).getByRole('button', { name: 'Whole song' }).click();
   await expect(section).not.toHaveAttribute('aria-current', 'location');
   await expect(page.getByTestId('statusbar-tracks')).toHaveAttribute('data-revision', '0');
@@ -48,7 +48,7 @@ test('compact and reduced-motion layouts keep playback, sections and edit contro
   await page.setViewportSize({ width: 760, height: 740 }); await page.emulateMedia({ reducedMotion: 'reduce' });
   await openSong(page);
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeInViewport();
-  await expect(page.getByRole('button', { name: 'Assist', exact: true })).toBeInViewport();
+  await expect(page.getByRole('button', { name: 'AI Partner', exact: true })).toBeInViewport();
   const metrics = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, viewport: innerWidth }));
   expect(metrics.width).toBeLessThanOrEqual(metrics.viewport);
   await page.screenshot({ path: '../../artifacts/song-map/compact.png' });

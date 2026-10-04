@@ -20,13 +20,30 @@
   font-size: 10px;
   gap: 3px;
 }
-.piano-roll-container .piano-ux-toolbar .piano-tool-selector .tool-btn { font-size: 0; }
-.piano-roll-container .piano-ux-toolbar .piano-tool-selector svg { width: 15px; height: 15px; }
-.piano-roll-container .piano-ux-toolbar .zoom-label { display: none; }
-.piano-roll-container .piano-ux-toolbar .control-group { gap: 3px; }
+.piano-roll-container .piano-ux-toolbar .tool-btn svg { width: 14px; height: 14px; }
+.piano-roll-container .piano-ux-toolbar .control-group { gap: 3px; flex: 0 0 auto; }
+/* Visual grouping: separator + small caption per control group */
+.piano-roll-container .piano-ux-toolbar .toolbar-middle > .control-group,
+.piano-roll-container .piano-ux-toolbar .toolbar-middle > .tool-btn { flex: 0 0 auto; }
+.piano-roll-container .piano-ux-toolbar .toolbar-middle > * + * {
+  border-left: 1px solid var(--line);
+  padding-left: 8px;
+  margin-left: 3px;
+}
+.piano-roll-container .piano-ux-toolbar .group-label {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.piano-roll-container .piano-ux-toolbar .tool-btn[aria-pressed="true"],
+.piano-roll-container .piano-ux-toolbar .tool-btn.active {
+  box-shadow: inset 0 -2px 0 var(--mint);
+  font-weight: 600;
+}
 .piano-roll-container .piano-ux-toolbar .snap-select { max-width: 72px; font-size: 10px; padding: 3px; }
-.piano-roll-container .piano-ux-toolbar > .toolbar-middle > .tool-btn { font-size: 0; }
-.piano-roll-container .piano-ux-toolbar > .toolbar-middle > .tool-btn svg { width: 15px; height: 15px; }
 .piano-roll-container .piano-ux-toolbar .piano-note-actions summary { padding: 5px 7px; font-size: 10px; }
 
 .piano-roll-container .piano-ux-velocity-lane { flex-basis: 42px; height: 42px; }
@@ -45,16 +62,82 @@
 .piano-roll-container .grid-notes-area.piano-draw-mode {
   cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'%3E%3Cpath d='M3 14.5 13.8 3.7l2.5 2.5L5.5 17H3z' fill='%23f8fafc' stroke='%230f172a' stroke-width='1.5'/%3E%3Cpath d='m12.5 5 2.5 2.5' stroke='%23f59e0b' stroke-width='2'/%3E%3C/svg%3E") 3 16, crosshair;
 }
-.piano-roll-container .grid-note { cursor: inherit; }
 .piano-roll-workspace:focus-visible { outline: 2px solid var(--mint); outline-offset: -2px; }
 .piano-lane-toggles { display: flex; flex: 0 0 auto; gap: 4px; }
 .piano-roll-container .piano-velocity-lane[hidden],
 .piano-roll-container .piano-cc-pb-lane[hidden] { display: none !important; }
-.piano-roll-container .grid-notes-area.piano-draw-mode .grid-note { cursor: ew-resize; }
-.piano-roll-container .grid-notes-area.piano-draw-mode .grid-note .resize-handle { cursor: ew-resize; }
 
 @media (max-width: 900px) {
   .piano-roll-container .piano-ux-toolbar { flex-wrap: nowrap; }
   .piano-roll-container .piano-ux-toolbar .toolbar-middle { flex: 1 1 auto; min-width: 0; }
   .piano-roll-container .piano-ux-toolbar .piano-note-actions { margin-left: 0; }
+}
+
+/* Real-piano keyboard: white keys span full width, black keys are short overlays */
+.piano-roll-container .keyboard-key { cursor: default; overflow: visible; }
+.piano-roll-container .keyboard-key.white,
+.piano-roll-container .keyboard-key.black {
+  width: 100% !important;
+  background: #f8fafc;
+  color: #334155;
+  border: 0;
+  border-bottom: 1px solid #e2e8f0;
+  border-right: 1px solid #94a3b8;
+  box-shadow: none;
+  z-index: 0;
+}
+.piano-roll-container .keyboard-key.white.edge { border-bottom-color: #94a3b8; }
+.piano-roll-container .keyboard-key.black { border-bottom-color: transparent; }
+.piano-roll-container .keyboard-key.black::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 1px;
+  bottom: 1px;
+  width: 62%;
+  background: linear-gradient(90deg, #020617, #1e293b);
+  border-radius: 0 3px 3px 0;
+  box-shadow: 1px 1px 2px rgba(0, 0, 0, 0.45);
+  z-index: 1;
+}
+.piano-roll-container .keyboard-key.hot { background: #fde68a; }
+.piano-roll-container .keyboard-key.black.hot { background: #f8fafc; }
+.piano-roll-container .keyboard-key.black.hot::before { background: linear-gradient(90deg, #92400e, #b45309); }
+.piano-roll-container .keyboard-key:active.white { background: #fcd34d; }
+.piano-roll-container .keyboard-key .key-label {
+  position: relative;
+  z-index: 2;
+  font-size: 10px;
+  padding-right: 5px;
+  color: #475569;
+}
+.piano-roll-container .grid-lane.hot { background: var(--surface-2); }
+
+/* Notes: velocity bar, strong selection, cursor feedback comes from the grid area */
+.piano-roll-container .grid-note { cursor: inherit; overflow: hidden; }
+.piano-roll-container .grid-notes-area.piano-draw-mode .grid-note .resize-handle,
+.piano-roll-container .grid-note .resize-handle { cursor: ew-resize; width: 5px; opacity: 0.6; }
+.piano-roll-container .grid-note .note-velocity {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.75);
+  pointer-events: none;
+}
+.piano-roll-container .grid-note.selected {
+  outline: 2px solid #fff;
+  outline-offset: 0;
+}
+.piano-roll-container .piano-empty-hint {
+  position: absolute;
+  left: 16px;
+  padding: 4px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--text-secondary);
+  font-size: 11px;
+  pointer-events: none;
+  white-space: nowrap;
 }

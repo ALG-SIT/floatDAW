@@ -16,7 +16,7 @@ import {
   type LocatedClip,
   type SnapMode,
 } from "./arrangementEditing";
-import { trackColor } from "./components/trackColors";
+import { TRACK_COLORS, trackColor } from "./components/trackColors";
 import {
   beatTickToSample,
   clipEndSample,
@@ -108,6 +108,11 @@ interface DragState {
   altPressed?: boolean;
 }
 interface RubberBand { startX: number; startY: number; x: number; y: number }
+type MarkerPosition = { type: "absolute"; start: number } | { type: "musical"; start: ReturnType<typeof sampleToBeatTick> };
+type EditorState =
+  | { kind: "marker-add"; x: number; y: number; position: MarkerPosition }
+  | { kind: "marker-rename"; x: number; y: number; markerId: string; initial: string }
+  | { kind: "clip-color"; x: number; y: number; clipId: string; initial: string | null };
 interface MenuState { x: number; y: number; clipId: string | null; markerId?: string | null; trackId?: string | null; sample?: number }
 
 export interface TimelineRef {
@@ -196,6 +201,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [rubberBand, setRubberBand] = useState<RubberBand | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const [editor, setEditor] = useState<EditorState | null>(null);
   useLayoutEffect(() => {
     if (!menu || !menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
@@ -206,6 +212,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const menuOpen = menu !== null;
   useEffect(() => {
     if (!menuOpen) return;
+    menuRef.current?.querySelectorAll<HTMLButtonElement>("button").forEach(button => button.setAttribute("role", "menuitem"));
     menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
     const dismiss = (event: PointerEvent) => {
       if (event.target instanceof Node && !menuRef.current?.contains(event.target)) setMenu(null);
@@ -712,7 +719,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }
     if (rubberBand) { setRubberBand({ ...rubberBand, x, y }); return; }
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      // Hover affordance: resize cursor on clip edges, grab cursor over clip bodies.
+      const hover = hitTest(x, y);
+      const cursor = !hover ? "" : hover.kind === "move" ? "grab" : "ew-resize";
+      if (event.currentTarget instanceof HTMLElement && event.currentTarget.style.cursor !== cursor) event.currentTarget.style.cursor = cursor;
+      return;
+    }
     drag.deltaSamples = Math.round((event.clientX - drag.pointerStartX) * view.samplesPerPixel);
     drag.altPressed = event.altKey;
     if (drag.kind === "move") {
@@ -727,7 +740,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       if (valid) drag.trackDelta = candidate;
     }
     setDragVersion((n) => n + 1);
-  }, [rubberBand, seekAt, tracks, trackLayouts, view.samplesPerPixel, buildViewport, quantize, markerDrag]);
+  }, [rubberBand, seekAt, tracks, trackLayouts, view.samplesPerPixel, buildViewport, quantize, markerDrag, hitTest]);
 
   const finishRubberBand = useCallback((band: RubberBand) => {
     const left = Math.min(band.startX, band.x), right = Math.max(band.startX, band.x);
@@ -928,16 +941,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     }}] });
   }, [lastSelectedClipId, located, onApplyBatch, playheadSample, quantize, timebase]);
 
-  const renameMarker = useCallback((markerId: string) => {
+  const renameMarker = useCallback((markerId: string, x: number, y: number) => {
     const marker = markers.find((m) => m.id === markerId);
     if (!marker) return;
-    const name = window.prompt(t("timeline.promptNewMarkerName"), marker.name);
-    if (!name) return;
+    setEditor({ kind: "marker-rename", x, y, markerId, initial: marker.name });
+  }, [markers]);
+
+  const commitMarkerRename = useCallback((markerId: string, name: string) => {
     onApplyBatch({
       label: t("cmd.renameMarker"),
       commands: [{ kind: "rename_marker", payload: { marker_id: markerId, name } }]
     });
-  }, [markers, onApplyBatch]);
+  }, [onApplyBatch]);
 
   const deleteMarker = useCallback((markerId: string) => {
     onApplyBatch({
@@ -956,17 +971,18 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
     });
   }, [located, onApplyBatch]);
 
-  const changeColor = useCallback((clipId: string) => {
+  const changeColor = useCallback((clipId: string, x: number, y: number) => {
     const item = located.get(clipId);
     if (!item) return;
-    const color = window.prompt(t("timeline.promptColor"), item.clip.color ?? "#ff0000");
-    if (color === null) return;
-    const payloadColor = color.trim() === "" ? null : color.trim();
+    setEditor({ kind: "clip-color", x, y, clipId, initial: item.clip.color ?? null });
+  }, [located]);
+
+  const commitClipColor = useCallback((clipId: string, payloadColor: string | null) => {
     onApplyBatch({
       label: t("cmd.setClipColor"),
       commands: [{ kind: "set_clip_color", payload: { clip_id: clipId, color: payloadColor } }]
     });
-  }, [located, onApplyBatch]);
+  }, [onApplyBatch]);
 
   const toggleReverse = useCallback((clipId: string) => {
     const item = located.get(clipId);
@@ -1103,22 +1119,10 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           if (!vp) return;
           const sample = Math.max(0, Math.round(xToSample(clickX * vp.dpr, vp)));
           const snapped = quantize(sample);
-          const name = window.prompt(t("timeline.promptMarkerName"));
-          if (!name) return;
-          const position = snapMode === "off"
-            ? { type: "absolute" as const, start: snapped }
-            : { type: "musical" as const, start: sampleToBeatTick(snapped, vp) };
-          onApplyBatch({
-            label: t("cmd.addMarker"),
-            commands: [{
-              kind: "add_marker",
-              payload: {
-                marker_id: crypto.randomUUID(),
-                name,
-                position,
-              },
-            }],
-          });
+          const position: MarkerPosition = snapMode === "off"
+            ? { type: "absolute", start: snapped }
+            : { type: "musical", start: sampleToBeatTick(snapped, vp) };
+          setEditor({ kind: "marker-add", x: event.clientX, y: event.clientY, position });
         }}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -1226,8 +1230,31 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       />}
       {rubberBand && <div className="timeline-rubber-band" style={{ left: Math.min(rubberBand.startX, rubberBand.x), top: Math.min(rubberBand.startY, rubberBand.y),
         width: Math.abs(rubberBand.x - rubberBand.startX), height: Math.abs(rubberBand.y - rubberBand.startY) }} />}
-      {menu && createPortal(<div ref={menuRef} className="timeline-context-menu" style={{ position: "fixed", left: menu.x, top: menu.y, maxHeight: "calc(100dvh - 16px)", overflowY: "auto", zIndex: 1000 }} onPointerDown={(event) => event.stopPropagation()} onKeyDown={event => {
+      {editor && createPortal(<TimelineEditPopover editor={editor}
+        onCancel={() => { setEditor(null); containerRef.current?.focus(); }}
+        onCommit={(value) => {
+          if (editor.kind === "marker-add") {
+            onApplyBatch({ label: t("cmd.addMarker"), commands: [{ kind: "add_marker", payload: { marker_id: crypto.randomUUID(), name: value ?? "", position: editor.position } }] });
+          } else if (editor.kind === "marker-rename") commitMarkerRename(editor.markerId, value ?? "");
+          else commitClipColor(editor.clipId, value);
+          setEditor(null);
+          containerRef.current?.focus();
+        }} />, document.body)}
+      {menu && createPortal(<div ref={menuRef} role="menu" aria-label={t("timeline.contextMenu")} className="timeline-context-menu" style={{ position: "fixed", left: menu.x, top: menu.y, maxHeight: "calc(100dvh - 16px)", overflowY: "auto", zIndex: 1000 }} onPointerDown={(event) => event.stopPropagation()} onKeyDown={event => {
         if (event.key === "Escape") {
+          event.preventDefault();
+          setMenu(null);
+          containerRef.current?.focus();
+        } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+          event.preventDefault();
+          const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+          if (items.length) {
+            const index = items.indexOf(document.activeElement as HTMLButtonElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+              : event.key === "ArrowDown" ? (index + 1) % items.length : (index <= 0 ? items.length - 1 : index - 1);
+            items[next].focus();
+          }
+        } else if (event.key === "Tab") {
           event.preventDefault();
           setMenu(null);
           containerRef.current?.focus();
@@ -1243,7 +1270,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
             <button onClick={() => { split(); setMenu(null); }}>{t("timeline.menuSplit")}</button>
             <button onClick={() => { remove(); setMenu(null); }}>{t("timeline.menuDelete")}</button>
             <button onClick={() => { toggleMute(menu.clipId!); setMenu(null); }}>{t("timeline.menuMute")}</button>
-            <button onClick={() => { changeColor(menu.clipId!); setMenu(null); }}>{t("timeline.menuColor")}</button>
+            <button onClick={() => { changeColor(menu.clipId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuColor")}</button>
             <button onClick={() => { toggleReverse(menu.clipId!); setMenu(null); }}>{t("timeline.menuReverse")}</button>
             <button disabled={selectedLocated().some((item) => item.clip.content.type !== "audio")
               || new Set(selectedLocated().map((item) => item.track.track_id)).size !== 1}
@@ -1261,7 +1288,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
           </>
         ) : menu.markerId ? (
           <>
-            <button onClick={() => { renameMarker(menu.markerId!); setMenu(null); }}>{t("timeline.menuRenameMarker")}</button>
+            <button onClick={() => { renameMarker(menu.markerId!, menu.x, menu.y); setMenu(null); }}>{t("timeline.menuRenameMarker")}</button>
             <button onClick={() => { deleteMarker(menu.markerId!); setMenu(null); }}>{t("timeline.menuDeleteMarker")}</button>
           </>
         ) : (
@@ -1306,6 +1333,76 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       <div role="option" aria-selected={selectedClipIds.has(clip.clip_id)} key={`accessible-${clip.clip_id}`}>{t("timeline.clipAriaOption", { trackName: track.name, start: clipStartSample(clip, timebase) })}</div>))}</div>
   </div>;
 });
+
+const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+/** Small inline popover replacing native window.prompt for marker names and clip colors. */
+function TimelineEditPopover({ editor, onCommit, onCancel }: { editor: EditorState; onCommit: (value: string | null) => void; onCancel: () => void }) {
+  const { t } = useI18n();
+  const ref = useRef<HTMLFormElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const isColor = editor.kind === "clip-color";
+  const [value, setValue] = useState(editor.kind === "marker-rename" ? editor.initial : editor.kind === "clip-color" ? editor.initial ?? "" : "");
+  const [error, setError] = useState<string | null>(null);
+  const [pos, setPos] = useState({ x: editor.x, y: editor.y });
+  useLayoutEffect(() => {
+    const rect = ref.current?.getBoundingClientRect();
+    if (!rect) return;
+    setPos({ x: Math.max(8, Math.min(editor.x, window.innerWidth - rect.width - 8)), y: Math.max(8, Math.min(editor.y, window.innerHeight - rect.height - 8)) });
+  }, [editor.x, editor.y]);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !ref.current?.contains(event.target)) onCancel();
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    return () => document.removeEventListener("pointerdown", dismiss, true);
+  }, [onCancel]);
+  const title = editor.kind === "marker-add" ? t("timeline.promptMarkerName") : editor.kind === "marker-rename" ? t("timeline.promptNewMarkerName") : t("timeline.promptColor");
+  const submit = (raw: string) => {
+    const trimmed = raw.trim();
+    if (isColor) {
+      if (trimmed !== "" && !COLOR_RE.test(trimmed)) { setError(t("timeline.colorInvalid")); return; }
+      onCommit(trimmed === "" ? null : trimmed.toLowerCase());
+      return;
+    }
+    if (trimmed === "") { setError(t("timeline.markerNameRequired")); return; }
+    onCommit(trimmed);
+  };
+  const errorId = "timeline-edit-error";
+  return (
+    <form ref={ref} className="timeline-edit-popover" role="dialog" aria-label={title}
+      style={{ position: "fixed", left: pos.x, top: pos.y, zIndex: 1001 }}
+      onPointerDown={event => event.stopPropagation()}
+      onKeyDown={event => {
+        event.stopPropagation();
+        if (event.key === "Escape") { event.preventDefault(); onCancel(); }
+      }}
+      onSubmit={event => { event.preventDefault(); submit(value); }}>
+      <label className="timeline-edit-label" htmlFor="timeline-edit-input">{title}</label>
+      {isColor && <div className="timeline-edit-swatches" role="group" aria-label={t("timeline.colorPalette")}>
+        {TRACK_COLORS.map(color => (
+          <button key={color} type="button" className="timeline-edit-swatch" style={{ background: color }} aria-label={color}
+            aria-pressed={value.toLowerCase() === color} onClick={() => onCommit(color)} />
+        ))}
+      </div>}
+      <div className="timeline-edit-row">
+        <input id="timeline-edit-input" ref={inputRef} value={value} spellCheck={false} autoComplete="off"
+          placeholder={isColor ? "#RRGGBB" : undefined} aria-invalid={error !== null} aria-describedby={error ? errorId : undefined}
+          onChange={event => { setValue(event.target.value); setError(null); }} />
+        {isColor && <input type="color" aria-label={t("timeline.colorCustom")} value={COLOR_RE.test(value.trim()) ? value.trim().toLowerCase() : "#c48872"}
+          onChange={event => { setValue(event.target.value); setError(null); }} />}
+      </div>
+      {error && <p id={errorId} className="timeline-edit-error" role="alert">{error}</p>}
+      <div className="timeline-edit-actions">
+        {isColor && <button type="button" onClick={() => onCommit(null)}>{t("timeline.colorClear")}</button>}
+        <button type="button" onClick={onCancel}>{t("timeline.editCancel")}</button>
+        <button type="submit" className="primary">{t("timeline.editOk")}</button>
+      </div>
+    </form>
+  );
+}
 
 interface AutomationLaneViewProps {
   lane: AutomationLane;
