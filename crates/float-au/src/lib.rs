@@ -532,6 +532,31 @@ pub struct AuProcessor {
     owner: Arc<AuProcessorOwner>,
 }
 
+/// Render context requested before an Audio Unit initializes its resources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuRenderMode {
+    /// Process audio under the normal realtime calling contract.
+    Realtime,
+    /// Tell the Audio Unit that rendering has no realtime deadline.
+    Offline,
+}
+
+/// Effective host mode after asking an Audio Unit to enable offline rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuRenderModeOutcome {
+    /// No offline mode was requested.
+    Realtime,
+    /// The offline property was writable, set, and read back as enabled.
+    /// The Audio Unit may still ignore the mode internally.
+    OfflineEnabled,
+    /// The property was unavailable or could not be confirmed as enabled.
+    OfflineUnsupported {
+        /// Audio Unit status when the property query or readback failed.
+        /// `None` means the property was present but read-only, malformed, or false.
+        status: Option<i32>,
+    },
+}
+
 struct AuProcessorOwner {
     inner: UnsafeCell<platform::AuProcessorInner>,
 }
@@ -647,15 +672,36 @@ impl AuProcessor {
         sample_rate: f64,
         max_frames: u32,
     ) -> Result<Self, AuError> {
-        Ok(Self {
-            owner: Arc::new(AuProcessorOwner {
-                inner: UnsafeCell::new(platform::AuProcessorInner::instantiate(
-                    descriptor,
-                    sample_rate,
-                    max_frames,
-                )?),
-            }),
-        })
+        Self::instantiate_with_render_mode(
+            descriptor,
+            sample_rate,
+            max_frames,
+            AuRenderMode::Realtime,
+        )
+        .map(|(processor, _)| processor)
+    }
+
+    /// Instantiates an Audio Unit and sets its render mode before initialization.
+    ///
+    /// Offline mode is best-effort: unsupported or unconfirmed property state is
+    /// returned as [`AuRenderModeOutcome::OfflineUnsupported`], while unrelated
+    /// Audio Unit errors fail initialization.
+    pub fn instantiate_with_render_mode(
+        descriptor: &AuDescriptor,
+        sample_rate: f64,
+        max_frames: u32,
+        mode: AuRenderMode,
+    ) -> Result<(Self, AuRenderModeOutcome), AuError> {
+        let (inner, outcome) =
+            platform::AuProcessorInner::instantiate(descriptor, sample_rate, max_frames, mode)?;
+        Ok((
+            Self {
+                owner: Arc::new(AuProcessorOwner {
+                    inner: UnsafeCell::new(inner),
+                }),
+            },
+            outcome,
+        ))
     }
 
     /// Clears accumulated DSP history while retaining the loaded AU state.
@@ -819,7 +865,8 @@ mod platform {
 
     use super::{
         AuAudioBusDescriptor, AuBusDescriptor, AuBusRole, AuDescriptor, AuError, AuInputBus,
-        AuOutputBus, AuParameter, MAX_AUDIO_BUSES, clear_output_when_audio_unit_reports_silence,
+        AuOutputBus, AuParameter, AuRenderMode, AuRenderModeOutcome, MAX_AUDIO_BUSES,
+        clear_output_when_audio_unit_reports_silence,
     };
 
     type OSStatus = i32;
@@ -833,6 +880,7 @@ mod platform {
     const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 1 << 3;
     const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
     const K_AUDIO_UNIT_PROPERTY_CLASS_INFO: u32 = 0;
+    const K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER: u32 = 37;
     const K_AUDIO_UNIT_PROPERTY_PARAMETER_LIST: u32 = 3;
     const K_AUDIO_UNIT_PROPERTY_PARAMETER_INFO: u32 = 4;
     const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
@@ -849,6 +897,109 @@ mod platform {
     const K_AUDIO_UNIT_PARAMETER_FLAG_CF_NAME_RELEASE: u32 = 1 << 4;
     const K_CF_PROPERTY_LIST_XML_FORMAT_V1_0: u32 = 100;
     const K_CF_PROPERTY_LIST_IMMUTABLE: u32 = 0;
+    const K_AUDIO_UNIT_ERR_INVALID_PROPERTY: i32 = -10879;
+    const K_AUDIO_UNIT_ERR_PROPERTY_NOT_WRITABLE: i32 = -10865;
+
+    fn set_offline_render_property(unit: AudioUnit) -> Result<AuRenderModeOutcome, AuError> {
+        let mut property_size = 0_u32;
+        let mut writable = 0_u8;
+        // SAFETY: the Audio Unit is instantiated and both output pointers are valid.
+        let status = unsafe {
+            AudioUnitGetPropertyInfo(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                &mut property_size,
+                &mut writable,
+            )
+        };
+        match status {
+            NO_ERR => {}
+            K_AUDIO_UNIT_ERR_INVALID_PROPERTY | K_AUDIO_UNIT_ERR_PROPERTY_NOT_WRITABLE => {
+                return Ok(AuRenderModeOutcome::OfflineUnsupported {
+                    status: Some(status),
+                });
+            }
+            status => {
+                return Err(AuError::OsStatus {
+                    operation: "AudioUnitGetPropertyInfo(OfflineRender)",
+                    status,
+                });
+            }
+        }
+        if property_size != std::mem::size_of::<u32>() as u32 || writable == 0 {
+            return Ok(AuRenderModeOutcome::OfflineUnsupported { status: None });
+        }
+
+        let enabled = 1_u32;
+        // SAFETY: the property is reported writable with the expected UInt32 size.
+        let status = unsafe {
+            AudioUnitSetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                (&enabled as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        match status {
+            NO_ERR => {}
+            K_AUDIO_UNIT_ERR_INVALID_PROPERTY | K_AUDIO_UNIT_ERR_PROPERTY_NOT_WRITABLE => {
+                return Ok(AuRenderModeOutcome::OfflineUnsupported {
+                    status: Some(status),
+                });
+            }
+            status => {
+                return Err(AuError::OsStatus {
+                    operation: "AudioUnitSetProperty(OfflineRender)",
+                    status,
+                });
+            }
+        }
+
+        let mut readback = 0_u32;
+        let mut readback_size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: readback points to one UInt32 and readback_size reports its capacity.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                (&mut readback as *mut u32).cast(),
+                &mut readback_size,
+            )
+        };
+        if status != NO_ERR {
+            disable_offline_render_property(unit)?;
+            return Ok(AuRenderModeOutcome::OfflineUnsupported {
+                status: Some(status),
+            });
+        }
+        if readback_size != std::mem::size_of::<u32>() as u32 || readback != enabled {
+            disable_offline_render_property(unit)?;
+            return Ok(AuRenderModeOutcome::OfflineUnsupported { status: None });
+        }
+        Ok(AuRenderModeOutcome::OfflineEnabled)
+    }
+
+    fn disable_offline_render_property(unit: AudioUnit) -> Result<(), AuError> {
+        let disabled = 0_u32;
+        // SAFETY: `disabled` is a valid UInt32 value for the global offline property.
+        let status = unsafe {
+            AudioUnitSetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_OFFLINE_RENDER,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                (&disabled as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        check(status, "AudioUnitSetProperty(OfflineRender fallback)")
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -1271,7 +1422,8 @@ mod platform {
             descriptor: &AuDescriptor,
             sample_rate: f64,
             max_frames: u32,
-        ) -> Result<Self, AuError> {
+            mode: AuRenderMode,
+        ) -> Result<(Self, AuRenderModeOutcome), AuError> {
             let query = AudioComponentDescription {
                 componentType: descriptor.component_type,
                 componentSubType: descriptor.component_subtype,
@@ -1326,16 +1478,21 @@ mod platform {
                 parameters: Vec::new(),
                 editor_listener: None,
             };
-            inner.configure(sample_rate, max_frames)?;
+            let render_mode_outcome = inner.configure(sample_rate, max_frames, mode)?;
             inner.parameters = inner.enumerate_parameters();
-            Ok(inner)
+            Ok((inner, render_mode_outcome))
         }
 
         pub fn parameters(&self) -> &[AuParameter] {
             &self.parameters
         }
 
-        fn configure(&mut self, _sample_rate: f64, max_frames: u32) -> Result<(), AuError> {
+        fn configure(
+            &mut self,
+            _sample_rate: f64,
+            max_frames: u32,
+            mode: AuRenderMode,
+        ) -> Result<AuRenderModeOutcome, AuError> {
             self.set_all_stream_formats(
                 &self
                     .input_buses
@@ -1410,11 +1567,17 @@ mod platform {
                 )
             };
 
-            // SAFETY: unit is fully configured.
+            let render_mode_outcome = match mode {
+                AuRenderMode::Realtime => AuRenderModeOutcome::Realtime,
+                AuRenderMode::Offline => set_offline_render_property(self.unit.as_ptr())?,
+            };
+
+            // SAFETY: unit is fully configured, including the requested render mode.
             check(
                 unsafe { AudioUnitInitialize(self.unit.as_ptr()) },
                 "AudioUnitInitialize",
-            )
+            )?;
+            Ok(render_mode_outcome)
         }
 
         fn set_all_stream_formats(
@@ -2386,7 +2549,10 @@ mod platform {
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
-    use super::{AuBusDescriptor, AuDescriptor, AuError, AuInputBus, AuOutputBus, AuParameter};
+    use super::{
+        AuBusDescriptor, AuDescriptor, AuError, AuInputBus, AuOutputBus, AuParameter, AuRenderMode,
+        AuRenderModeOutcome,
+    };
 
     pub fn scan_types(_types: &[super::FourCc]) -> Result<Vec<AuDescriptor>, AuError> {
         Ok(Vec::new())
@@ -2455,7 +2621,8 @@ mod platform {
             descriptor: &AuDescriptor,
             _sample_rate: f64,
             _max_frames: u32,
-        ) -> Result<Self, AuError> {
+            _mode: AuRenderMode,
+        ) -> Result<(Self, AuRenderModeOutcome), AuError> {
             Err(AuError::NotFound {
                 id: descriptor.stable_id(),
             })

@@ -12,16 +12,31 @@ fn option_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(|pair| pair[1].as_str())
 }
 
-fn preparation_options(args: &[String]) -> float_plugin_sandbox::SandboxPrepareOptions {
+fn preparation_options(
+    args: &[String],
+) -> Result<float_plugin_sandbox::SandboxPrepareOptions, String> {
     let mut options = float_plugin_sandbox::SandboxPrepareOptions::default();
-    if let Some(value) = option_value(args, "--sample-rate").and_then(|value| value.parse().ok()) {
-        options.sample_rate = value;
+    if let Some(value) = option_value(args, "--sample-rate") {
+        options.sample_rate = value
+            .parse()
+            .map_err(|_| format!("invalid --sample-rate value: {value}"))?;
     }
-    if let Some(value) = option_value(args, "--max-block").and_then(|value| value.parse().ok()) {
-        options.max_block_frames = value;
+    if let Some(value) = option_value(args, "--max-block") {
+        options.max_block_frames = value
+            .parse()
+            .map_err(|_| format!("invalid --max-block value: {value}"))?;
+    }
+    if let Some(value) = option_value(args, "--vst3-process-mode") {
+        options.vst3_process_mode = float_plugin_sandbox::Vst3ProcessMode::parse(value)
+            .ok_or_else(|| format!("invalid --vst3-process-mode value: {value}"))?;
+    }
+    if let Some(value) = option_value(args, "--offline-rendering") {
+        options.offline_rendering = value
+            .parse()
+            .map_err(|_| format!("invalid --offline-rendering value: {value}"))?;
     }
     options.startup_timeout = Duration::from_secs(2);
-    options
+    Ok(options)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &args[3],
                 &args[5],
                 class_id,
-                preparation_options(&args),
+                preparation_options(&args)?,
             ),
         );
     }
@@ -49,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             float_plugin_sandbox::run_au_audio_child_with_options(
                 &args[3],
                 &args[5],
-                preparation_options(&args),
+                preparation_options(&args)?,
             ),
         );
     }
@@ -77,4 +92,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_options_default_vst3_to_realtime() {
+        let options = preparation_options(&[]).unwrap();
+        assert_eq!(
+            options.vst3_process_mode,
+            float_plugin_sandbox::Vst3ProcessMode::Realtime
+        );
+    }
+
+    #[test]
+    fn preparation_options_accept_offline_vst3_mode() {
+        let args = vec![
+            "--vst3-process-mode".to_owned(),
+            "offline".to_owned(),
+            "--sample-rate".to_owned(),
+            "48000".to_owned(),
+            "--max-block".to_owned(),
+            "1024".to_owned(),
+        ];
+        let options = preparation_options(&args).unwrap();
+        assert_eq!(
+            options.vst3_process_mode,
+            float_plugin_sandbox::Vst3ProcessMode::Offline
+        );
+        assert_eq!(options.sample_rate, 48_000.0);
+        assert_eq!(options.max_block_frames, 1024);
+    }
+
+    #[test]
+    fn preparation_options_reject_unknown_vst3_mode() {
+        let args = vec!["--vst3-process-mode".to_owned(), "prefetch".to_owned()];
+        assert!(preparation_options(&args).is_err());
+    }
+
+    #[test]
+    fn preparation_options_parse_au_offline_rendering_flag() {
+        let args = vec!["--offline-rendering".to_owned(), "true".to_owned()];
+        assert!(preparation_options(&args).unwrap().offline_rendering);
+    }
 }

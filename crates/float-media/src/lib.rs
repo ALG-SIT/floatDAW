@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+mod mp4_edit;
 mod peaks;
 mod streaming;
 mod verify;
@@ -70,6 +71,20 @@ pub enum MediaError {
     /// The f32 WAV proxy could not be encoded.
     #[error("proxy WAV encode failed: {0}")]
     ProxyEncode(String),
+    /// A proxy needs recovery, but no original media is available to rebuild it.
+    #[error("proxy cannot be recovered because its original is unavailable: {proxy_path}")]
+    ProxyRecoveryUnavailable {
+        /// Proxy path that failed validation.
+        proxy_path: PathBuf,
+    },
+    /// A recovery source does not match the source hash recorded in the project.
+    #[error("proxy recovery source hash mismatch: expected {expected}, found {actual}")]
+    ProxyRecoveryHashMismatch {
+        /// Hash recorded when the media was imported.
+        expected: String,
+        /// Hash of the candidate original file.
+        actual: String,
+    },
     /// A relink candidate's content hash did not match the import record.
     #[error("relink hash mismatch: expected {expected}, found {actual}")]
     RelinkHashMismatch {
@@ -668,6 +683,7 @@ fn decode_audio(
         .flatten()
         .map(|reader| u64::from(reader.duration()))
         .filter(|frames| *frames > 0);
+    let container = Arc::clone(&bytes);
     let stream = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(extension);
@@ -691,6 +707,8 @@ fn decode_audio(
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
         .map_err(decode_error)?;
     let track_id = track.id;
+    // Symphonia trims a delay it reports itself; only an unreported MP4 edit is ours.
+    let container_reports_delay = track.delay.is_some();
     let mut samples = Vec::new();
     let mut channels = None;
     let mut sample_rate = None;
@@ -734,6 +752,12 @@ fn decode_audio(
 
     let channels = channels.ok_or(MediaError::InvalidAudioLayout)?;
     let sample_rate = sample_rate.ok_or(MediaError::InvalidAudioLayout)?;
+    if matches!(extension, "m4a" | "mp4" | "aac")
+        && !container_reports_delay
+        && let Some(edit) = mp4_edit::audio_edit_range(&container, sample_rate)
+    {
+        trim_to_edit(&mut samples, usize::from(channels), edit);
+    }
     if samples.is_empty() || samples.len() % usize::from(channels) != 0 {
         return Err(MediaError::InvalidAudioLayout);
     }
@@ -742,6 +766,21 @@ fn decode_audio(
         channels,
         sample_rate,
     })
+}
+
+/// Drops encoder priming and padding so the decoded audio covers exactly the edit's range.
+fn trim_to_edit(samples: &mut Vec<f32>, channels: usize, edit: mp4_edit::EditRange) {
+    let total = samples.len() / channels;
+    let skip = usize::try_from(edit.skip).unwrap_or(usize::MAX).min(total);
+    let keep = edit
+        .frames
+        .and_then(|frames| usize::try_from(frames).ok())
+        .map_or(total - skip, |frames| frames.min(total - skip));
+    if keep == 0 {
+        return;
+    }
+    samples.drain(..skip * channels);
+    samples.truncate(keep * channels);
 }
 
 /// Resamples an interleaved audio buffer to a new target sample rate using FftFixedIn.
@@ -874,6 +913,31 @@ pub fn write_f32_wave(
     writer
         .finalize()
         .map_err(|error| MediaError::ProxyEncode(error.to_string()))
+}
+
+/// Atomically writes interleaved 32-bit float PCM, replacing the destination only after the
+/// complete WAV has been encoded in the same directory.
+pub fn write_f32_wave_atomic(
+    path: &Path,
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+) -> Result<(), MediaError> {
+    if channels == 0
+        || sample_rate == 0
+        || samples.is_empty()
+        || !samples.len().is_multiple_of(usize::from(channels))
+    {
+        return Err(MediaError::InvalidAudioLayout);
+    }
+
+    create_parent(path)?;
+    let temp_path = temp_sibling_path(path);
+    if let Err(error) = write_f32_wave(&temp_path, samples, channels, sample_rate) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    publish_atomically(&temp_path, path)
 }
 
 /// Bounded-memory WAV encoder for long offline renders.

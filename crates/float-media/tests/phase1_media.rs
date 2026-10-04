@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use float_core::{MediaId, MediaStorageMode};
 use float_media::{
-    ImportOwnership, MediaBuffer, MediaImportService, MediaIssue, MissingFileResolution,
-    PeakPyramid, load_or_rebuild_peak_pyramid, load_playback_buffer, peaks_cache_path,
-    resolve_missing_original, verify_media_asset, verify_pool,
+    ImportOwnership, MediaBuffer, MediaError, MediaImportService, MediaIssue,
+    MissingFileResolution, PeakPyramid, load_or_rebuild_peak_pyramid, load_playback_buffer,
+    load_wav_buffer, peaks_cache_path, resolve_media_ref, resolve_missing_original,
+    verify_media_asset, verify_pool,
 };
 use tempfile::tempdir;
 use uuid::Uuid;
@@ -24,6 +25,33 @@ fn write_test_wave(path: &std::path::Path, sample_rate: u32, samples: &[f32]) {
         writer.write_sample(*sample).unwrap();
     }
     writer.finalize().unwrap();
+}
+
+fn write_test_pcm16_wave(path: &std::path::Path, sample_rate: u32, samples: &[i16]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for sample in samples {
+        writer.write_sample(*sample).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+fn add_junk_chunk_before_pcm_data(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[36..40], b"data");
+    bytes.splice(
+        36..36,
+        [b'J', b'U', b'N', b'K', 4, 0, 0, 0, b't', b'e', b's', b't'],
+    );
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) + 12;
+    bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -152,6 +180,132 @@ fn silent_placeholder_when_proxy_is_also_missing() {
     let buffer = load_playback_buffer(project_dir.path(), &asset, 2, 1000, 48_000).unwrap();
     assert_eq!(buffer.frames(), 1000);
     assert!(buffer.samples().iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
+fn valid_pcm16_project_rate_proxy_still_loads_without_its_original() {
+    let project_dir = tempdir().unwrap();
+    let proxy = project_dir.path().join("media/proxy/pcm16.wav");
+    let values = [8192_i16, -16384, 24576, -32768];
+    write_test_pcm16_wave(&proxy, 48_000, &values);
+    add_junk_chunk_before_pcm_data(&proxy);
+    let asset = float_core::MediaAsset::new(
+        media_id(20),
+        None,
+        "media/proxy/pcm16.wav",
+        "hash-pcm16",
+        MediaStorageMode::ProxyOnlyRecovered,
+    );
+
+    let buffer = load_playback_buffer(project_dir.path(), &asset, 1, 1, 48_000).unwrap();
+    assert_eq!(buffer.sample_rate(), 48_000);
+    assert!(buffer.is_resident());
+    assert_eq!(buffer.samples().len(), values.len());
+    for (actual, expected) in buffer.samples().iter().zip(values) {
+        assert!((*actual - f32::from(expected) / 32768.0).abs() <= 1.0 / 32768.0);
+    }
+}
+
+fn import_96k_recovery_fixture(
+    project_dir: &std::path::Path,
+    id: u128,
+) -> (float_core::MediaAsset, Vec<f32>, Vec<f32>) {
+    let source = project_dir.join(format!("source-{id}.wav"));
+    let original: Vec<f32> = (0..9600)
+        .map(|index| ((index as f32) * 0.031).sin() * 0.7)
+        .collect();
+    write_test_wave(&source, 96_000, &original);
+    let imported = MediaImportService::new(project_dir, 48_000)
+        .import_wav(&source, media_id(id))
+        .unwrap();
+    let expected_project_samples = imported.buffer().samples().to_vec();
+    (imported.asset().clone(), original, expected_project_samples)
+}
+
+#[test]
+fn wrong_rate_proxy_recovers_from_hash_verified_original_without_changing_asset() {
+    let project_dir = tempdir().unwrap();
+    let (asset, original, expected) = import_96k_recovery_fixture(project_dir.path(), 21);
+    let proxy = resolve_media_ref(project_dir.path(), asset.proxy_ref());
+    write_test_wave(&proxy, 96_000, &original);
+    let asset_before = asset.clone();
+
+    let recovered = load_playback_buffer(project_dir.path(), &asset, 2, 1, 48_000).unwrap();
+
+    assert_eq!(recovered.sample_rate(), 48_000);
+    assert_eq!(recovered.frames(), expected.len());
+    assert_eq!(recovered.samples(), expected);
+    assert_eq!(asset, asset_before);
+    assert_eq!(
+        hound::WavReader::open(proxy).unwrap().spec().sample_rate,
+        48_000
+    );
+}
+
+#[test]
+fn truncated_proxy_recovers_from_hash_verified_original() {
+    let project_dir = tempdir().unwrap();
+    let (asset, _original, expected) = import_96k_recovery_fixture(project_dir.path(), 22);
+    let proxy = resolve_media_ref(project_dir.path(), asset.proxy_ref());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&proxy)
+        .unwrap()
+        .set_len(80)
+        .unwrap();
+
+    let recovered = load_playback_buffer(project_dir.path(), &asset, 2, 1, 48_000).unwrap();
+    assert_eq!(recovered.sample_rate(), 48_000);
+    assert_eq!(recovered.samples(), expected);
+}
+
+#[test]
+fn proxy_recovery_rejects_original_with_a_different_hash() {
+    let project_dir = tempdir().unwrap();
+    let (asset, original, _) = import_96k_recovery_fixture(project_dir.path(), 23);
+    let proxy = resolve_media_ref(project_dir.path(), asset.proxy_ref());
+    write_test_wave(&proxy, 96_000, &original);
+    let original_path = resolve_media_ref(project_dir.path(), asset.original_ref().unwrap());
+    write_test_wave(&original_path, 96_000, &[0.25; 128]);
+
+    let error = load_playback_buffer(project_dir.path(), &asset, 2, 1, 48_000).unwrap_err();
+    assert!(matches!(
+        error,
+        MediaError::ProxyRecoveryHashMismatch { .. }
+    ));
+}
+
+#[test]
+fn proxy_recovery_rejects_missing_original_instead_of_silencing() {
+    let project_dir = tempdir().unwrap();
+    let (asset, original, _) = import_96k_recovery_fixture(project_dir.path(), 24);
+    let proxy = resolve_media_ref(project_dir.path(), asset.proxy_ref());
+    write_test_wave(&proxy, 96_000, &original);
+    std::fs::remove_file(resolve_media_ref(
+        project_dir.path(),
+        asset.original_ref().unwrap(),
+    ))
+    .unwrap();
+
+    let error = load_playback_buffer(project_dir.path(), &asset, 2, 1, 48_000).unwrap_err();
+    assert!(matches!(error, MediaError::ProxyRecoveryUnavailable { .. }));
+}
+
+#[test]
+fn proxy_recovery_atomically_replaces_file_without_invalidating_existing_mapping() {
+    let project_dir = tempdir().unwrap();
+    let (asset, original, expected) = import_96k_recovery_fixture(project_dir.path(), 25);
+    let proxy = resolve_media_ref(project_dir.path(), asset.proxy_ref());
+    write_test_wave(&proxy, 96_000, &original);
+    let old_mapping = load_wav_buffer(&proxy).unwrap();
+
+    let recovered = load_playback_buffer(project_dir.path(), &asset, 2, 1, 48_000).unwrap();
+
+    // Atomic publication leaves an already mapped old inode readable until its owner drops it.
+    assert_eq!(old_mapping.sample_rate(), 96_000);
+    assert_eq!(old_mapping.samples(), original.as_slice());
+    assert_eq!(recovered.sample_rate(), 48_000);
+    assert_eq!(recovered.samples(), expected);
 }
 
 /// Peak pyramid: levels agree with brute-force min/max and survive a save/load roundtrip.

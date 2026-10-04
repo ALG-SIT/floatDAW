@@ -17,6 +17,22 @@ pub type EditorEventCallback = extern "C" fn(*mut std::ffi::c_void, u32, u32, f6
 /// Maximum number of audio buses accepted by the adapter.
 pub const MAX_AUDIO_BUSES: usize = 16;
 
+/// Processing mode selected before a VST3 component is activated.
+///
+/// Offline mode is appropriate for file rendering and tells plug-ins that
+/// processing calls may run faster than the project clock. The mode is passed
+/// to both `ProcessSetup` and every `ProcessData`; changing between realtime
+/// and offline requires a new `setupProcessing` call on the VST3 control thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Vst3ProcessMode {
+    /// Device-driven or otherwise realtime-paced processing.
+    #[default]
+    Realtime = 0,
+    /// Non-realtime file rendering.
+    Offline = 2,
+}
+
 /// Role of an audio bus in a VST3 component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vst3BusRole {
@@ -413,12 +429,36 @@ impl Vst3Processor {
         max_samples_per_block: i32,
         restart_flags: *mut u32,
     ) -> Result<Self, Vst3Error> {
+        Self::load_class_with_process_mode(
+            bundle_path,
+            class_id,
+            sample_rate,
+            max_samples_per_block,
+            restart_flags,
+            Vst3ProcessMode::Realtime,
+        )
+    }
+
+    /// Loads a VST3 class with a processing mode fixed before activation.
+    ///
+    /// `process_mode` is configured on the child control thread during
+    /// `setupProcessing`, before the component becomes active. The adapter
+    /// sends the same value on every processing call.
+    pub fn load_class_with_process_mode(
+        bundle_path: impl AsRef<Path>,
+        class_id: Option<&str>,
+        sample_rate: f64,
+        max_samples_per_block: i32,
+        restart_flags: *mut u32,
+        process_mode: Vst3ProcessMode,
+    ) -> Result<Self, Vst3Error> {
         ffi::create(
             bundle_path.as_ref(),
             class_id,
             sample_rate,
             max_samples_per_block,
             restart_flags,
+            process_mode,
         )
         .map(|raw| Self {
             owner: Arc::new(Vst3ProcessorOwner { raw }),
@@ -462,23 +502,6 @@ impl Vst3Processor {
     /// Returns the plugin-reported processing latency.
     pub fn latency_samples(&self) -> u32 {
         ffi::latency_samples(self.owner.raw)
-    }
-
-    /// Restarts the component by cycling its active state (e.g. to update latency).
-    pub fn restart_component(&mut self) {
-        ffi::restart_component(self.owner.raw);
-    }
-
-    /// Clears processor history by cycling processing while remaining active.
-    ///
-    /// Neither component activation nor saved state is changed. Deactivating a
-    /// sample instrument may restart asynchronous loading before an offline pass.
-    pub fn reset(&mut self) -> Result<(), Vst3Error> {
-        ffi::reset_processing_result(self.owner.raw)
-            .then_some(())
-            .ok_or_else(|| Vst3Error::Runtime {
-                reason: "failed to reset VST3 processor".to_owned(),
-            })
     }
 
     /// Sets a normalized VST3 parameter value.
@@ -719,6 +742,10 @@ impl Vst3EditorHost {
     }
 
     /// Restarts processing and refreshes latency on the designated control thread.
+    ///
+    /// The host must quiesce its processing worker before calling this method.
+    /// VST3 requires `IComponent::setActive` on the UI/control thread; calling
+    /// this while the component is processing or from its audio worker is invalid.
     pub fn restart_component(&self) -> Result<(), Vst3Error> {
         // SAFETY: the owner keeps the native handle alive; callers must invoke this
         // control operation from the VST3 designated main/control thread.
@@ -1033,7 +1060,7 @@ mod ffi {
     use std::path::Path;
     use std::ptr;
 
-    use super::Vst3Error;
+    use super::{Vst3Error, Vst3ProcessMode};
 
     #[repr(C)]
     pub struct FloatVst3Handle {
@@ -1102,6 +1129,8 @@ mod ffi {
         fn float_vst3_state_stream_contract() -> c_int;
         #[cfg(test)]
         fn float_vst3_editor_frame_contract() -> c_int;
+        #[cfg(test)]
+        fn float_vst3_test_process_mode_contract() -> c_int;
         fn float_vst3_scan_bundle(
             bundle_path: *const c_char,
             out: *mut FloatVst3ClassInfo,
@@ -1115,6 +1144,7 @@ mod ffi {
             sample_rate: c_double,
             max_block: c_int,
             restart_flags: *mut u32,
+            process_mode: c_int,
             error: *mut c_char,
             error_len: usize,
         ) -> *mut FloatVst3Handle;
@@ -1141,7 +1171,6 @@ mod ffi {
             handle: *mut FloatVst3Handle,
         ) -> c_ulonglong;
         fn float_vst3_restart_component(handle: *mut FloatVst3Handle) -> c_int;
-        fn float_vst3_reset_processing(handle: *mut FloatVst3Handle) -> c_int;
         fn float_vst3_set_param(
             handle: *mut FloatVst3Handle,
             parameter_id: c_uint,
@@ -1439,6 +1468,7 @@ mod ffi {
         sample_rate: f64,
         max_block: i32,
         restart_flags: *mut u32,
+        process_mode: Vst3ProcessMode,
     ) -> Result<*mut FloatVst3Handle, Vst3Error> {
         let path =
             CString::new(path.to_string_lossy().as_bytes()).map_err(|_| Vst3Error::Runtime {
@@ -1460,6 +1490,7 @@ mod ffi {
                 sample_rate,
                 max_block,
                 restart_flags,
+                process_mode as c_int,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -1502,20 +1533,8 @@ mod ffi {
         unsafe { float_vst3_output_parameter_change_overflow_count(raw) }
     }
 
-    pub fn restart_component(raw: *mut FloatVst3Handle) {
-        if !raw.is_null() {
-            unsafe { float_vst3_restart_component(raw) };
-        }
-    }
-
     pub fn restart_component_result(raw: *mut FloatVst3Handle) -> bool {
         !raw.is_null() && unsafe { float_vst3_restart_component(raw) } == 1
-    }
-
-    pub fn reset_processing_result(raw: *mut FloatVst3Handle) -> bool {
-        // SAFETY: the owning Vst3Processor holds a live handle; its worker
-        // serializes reset with process and destruction. Null is rejected.
-        !raw.is_null() && unsafe { float_vst3_reset_processing(raw) } == 1
     }
 
     pub fn clear_parameter_changes(raw: *mut FloatVst3Handle) {
@@ -1569,6 +1588,12 @@ mod ffi {
     pub fn editor_frame_contract() -> bool {
         // SAFETY: the bridge probe owns its callback context and frame lifetime.
         unsafe { float_vst3_editor_frame_contract() == 1 }
+    }
+
+    #[cfg(test)]
+    pub fn process_mode_contract() -> bool {
+        // SAFETY: the bridge probe uses only stack-allocated SDK POD structs.
+        unsafe { float_vst3_test_process_mode_contract() == 1 }
     }
 
     #[cfg(test)]
@@ -1922,6 +1947,7 @@ mod ffi {
         _sample_rate: f64,
         _max_block: i32,
         _restart_flags: *mut u32,
+        _process_mode: super::Vst3ProcessMode,
     ) -> Result<*mut FloatVst3Handle, Vst3Error> {
         Err(Vst3Error::SdkUnavailable {
             reason: "float-vst3 was built without STEINBERG_VST3_SDK_DIR".to_owned(),
@@ -1972,13 +1998,7 @@ mod ffi {
         0
     }
 
-    pub fn restart_component(_raw: *mut FloatVst3Handle) {}
-
     pub fn restart_component_result(_raw: *mut FloatVst3Handle) -> bool {
-        false
-    }
-
-    pub fn reset_processing_result(_raw: *mut FloatVst3Handle) -> bool {
         false
     }
 
@@ -2237,6 +2257,14 @@ mod tests {
         assert!(ffi::editor_frame_contract());
     }
 
+    #[cfg(float_vst3_sdk_bridge)]
+    #[test]
+    fn process_setup_and_process_data_use_the_selected_mode() {
+        assert!(ffi::process_mode_contract());
+        assert_eq!(Vst3ProcessMode::Realtime as i32, 0);
+        assert_eq!(Vst3ProcessMode::Offline as i32, 2);
+    }
+
     #[cfg(not(float_vst3_sdk_bridge))]
     #[test]
     fn absent_compiled_bridge_reports_unavailable_even_with_bundle_path() {
@@ -2249,6 +2277,19 @@ mod tests {
             Vst3Processor::load(temp.path(), 48000.0, 128, std::ptr::null_mut()),
             Err(Vst3Error::SdkUnavailable { .. })
         ));
+        for mode in [Vst3ProcessMode::Realtime, Vst3ProcessMode::Offline] {
+            assert!(matches!(
+                Vst3Processor::load_class_with_process_mode(
+                    temp.path(),
+                    None,
+                    48000.0,
+                    128,
+                    std::ptr::null_mut(),
+                    mode,
+                ),
+                Err(Vst3Error::SdkUnavailable { .. })
+            ));
+        }
     }
 
     #[cfg(float_vst3_sdk_bridge)]
@@ -2448,13 +2489,13 @@ mod tests {
         second.set_state(&loaded).unwrap();
         let mut second_left = [0.0_f32; 128];
         let mut second_right = [0.0_f32; 128];
-        second.reset().unwrap();
+        second.editor_host().restart_component().unwrap();
         second
             .process(&input, &input, &mut second_left, &mut second_right)
             .unwrap();
         assert_eq!(first_left, second_left);
         assert_eq!(first_right, second_right);
-        second.reset().unwrap();
+        second.editor_host().restart_component().unwrap();
         second
             .process(&input, &input, &mut second_left, &mut second_right)
             .unwrap();
@@ -2487,6 +2528,20 @@ mod tests {
             left: Some(&input),
             right: Some(&input),
         };
+        let output_bus = Vst3OutputBus {
+            channels: 2,
+            left: &mut left,
+            right: &mut right,
+        };
+        processor
+            .process_buses(std::slice::from_ref(&input_bus), &mut [output_bus])
+            .unwrap();
+        assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
+        let latency_before_reset = processor.latency_samples();
+        processor.editor_host().restart_component().unwrap();
+        assert_eq!(processor.latency_samples(), latency_before_reset);
+        let descriptor = processor.audio_bus_descriptor();
+        assert!(descriptor.inputs[0].active);
         let output_bus = Vst3OutputBus {
             channels: 2,
             left: &mut left,

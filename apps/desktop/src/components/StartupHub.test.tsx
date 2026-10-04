@@ -536,10 +536,10 @@ describe("StartupHub", () => {
         required_plugins: [],
       },
       {
-        id: "factory:pulse",
-        name: "Pulse study",
-        description: "A short rhythmic bass and synth pattern.",
-        factory_key: "pulse",
+        id: "factory:pixel",
+        name: "Pixel Lanterns",
+        description: "A chill retro-game tune.",
+        factory_key: "pixel",
         kind: "sample",
         user_created: false,
         required_plugins: ["builtin:float.synth"],
@@ -563,8 +563,8 @@ describe("StartupHub", () => {
       sampleNavBtn?.click();
     });
 
-    // Factory sample translated: "プリズム・アフターグロウ"
-    expect(container.textContent).toContain("プリズム・アフターグロウ");
+    // Factory sample translated: "ピクセル・ランタン"
+    expect(container.textContent).toContain("ピクセル・ランタン");
   });
 
   it("calls onCreateFromTemplate instead of choose_startup_project for templates", async () => {

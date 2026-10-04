@@ -843,6 +843,7 @@ private:
 struct FloatVst3Handle {
     LoadedModule module;
     FloatHostApplication host_application;
+    int32 process_mode {kRealtime};
     IComponent* component {nullptr};
     IAudioProcessor* processor {nullptr};
     IEditController* controller {nullptr};
@@ -1098,7 +1099,16 @@ bool fill_audio_bus_info(FloatVst3Handle& handle, std::string& error) {
     return true;
 }
 
-bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, std::string& error) {
+void configure_process_mode(ProcessSetup& setup, int32 process_mode) {
+    setup.processMode = process_mode;
+}
+
+void configure_process_mode(ProcessData& data, int32 process_mode) {
+    data.processMode = process_mode;
+}
+
+bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, int32 process_mode,
+                std::string& error) {
     for (int32_t ch = 0; ch < 16; ++ch) {
         std::fill(handle.midi_mapping[ch], handle.midi_mapping[ch] + kCountCtrlNumber + 1, kNoParamId);
     }
@@ -1221,7 +1231,7 @@ bool initialize(FloatVst3Handle& handle, double sample_rate, int32 max_block, st
     }
 
     ProcessSetup setup {};
-    setup.processMode = kRealtime;
+    configure_process_mode(setup, process_mode);
     setup.symbolicSampleSize = kSample32;
     setup.maxSamplesPerBlock = max_block;
     setup.sampleRate = sample_rate;
@@ -1377,13 +1387,19 @@ int32_t float_vst3_scan_bundle(const char* bundle_path, FloatVst3ClassInfo* out,
 
 FloatVst3Handle* float_vst3_create_class(const char* bundle_path, const char* class_id,
                                          double sample_rate, int32_t max_block,
-                                         uint32_t* restart_flags, char* error, size_t error_len) {
+                                         uint32_t* restart_flags, int32_t process_mode,
+                                         char* error, size_t error_len) {
+    if (process_mode != kRealtime && process_mode != kOffline) {
+        set_error(error, error_len, "unsupported VST3 process mode");
+        return nullptr;
+    }
     auto handle = new FloatVst3Handle();
     handle->restart_flags = reinterpret_cast<std::atomic<uint32_t>*>(restart_flags);
+    handle->process_mode = process_mode;
     std::string message;
     if (!handle->module.load(bundle_path, message) ||
         !create_component(*handle, class_id, message) ||
-        !initialize(*handle, sample_rate, max_block, message)) {
+        !initialize(*handle, sample_rate, max_block, process_mode, message)) {
         set_error(error, error_len, message);
         delete handle;
         return nullptr;
@@ -1395,7 +1411,7 @@ FloatVst3Handle* float_vst3_create_class(const char* bundle_path, const char* cl
 FloatVst3Handle* float_vst3_create(const char* bundle_path, double sample_rate, int32_t max_block,
                                    uint32_t* restart_flags, char* error, size_t error_len) {
     return float_vst3_create_class(bundle_path, nullptr, sample_rate, max_block, restart_flags,
-                                   error, error_len);
+                                   kRealtime, error, error_len);
 }
 
 int32_t float_vst3_audio_input_bus_count(FloatVst3Handle* handle) {
@@ -1838,20 +1854,6 @@ int32_t float_vst3_test_duplicate_begin_converges() {
                : 0;
 }
 
-// Offline pass reset deliberately keeps the component active: deactivation can
-// discard vendor sample/program resources and start another asynchronous load.
-int32_t float_vst3_reset_processing(FloatVst3Handle* handle) {
-    if (!handle || !handle->processor) return 0;
-    if (handle->processor_processing) {
-        if (handle->processor->setProcessing(false) != kResultOk) return 0;
-        handle->processor_processing = false;
-    }
-    auto result = handle->processor->setProcessing(true);
-    if (result != kResultOk && result != kNotImplemented) return 0;
-    handle->processor_processing = result == kResultOk;
-    return 1;
-}
-
 int32_t float_vst3_restart_component(FloatVst3Handle* handle) {
     if (!handle) return 0;
     if (handle->processor && handle->processor_processing) {
@@ -2078,6 +2080,20 @@ int32_t float_vst3_set_transport_context(FloatVst3Handle* handle,
     return 1;
 }
 
+int32_t float_vst3_test_process_mode_contract() {
+    for (const auto mode : {kRealtime, kOffline}) {
+        ProcessSetup setup {};
+        ProcessData data {};
+        configure_process_mode(setup, mode);
+        configure_process_mode(data, mode);
+        if (setup.processMode != mode || data.processMode != mode ||
+            setup.processMode != data.processMode) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBus* inputs,
                                  int32_t input_count, const FloatVst3OutputBus* outputs,
                                  int32_t output_count, int32_t frames) {
@@ -2115,7 +2131,7 @@ int32_t float_vst3_process_buses(FloatVst3Handle* handle, const FloatVst3InputBu
     }
 
     ProcessData data {};
-    data.processMode = kRealtime;
+    configure_process_mode(data, handle->process_mode);
     data.symbolicSampleSize = kSample32;
     data.numSamples = frames;
     data.numInputs = input_count;
