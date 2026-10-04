@@ -1018,4 +1018,11 @@ export const nl: Record<MessageKey, string> = {
   "pluginEditor.nextPage": "Volgende",
   "mixer.inserts": "Inserts",
   "mixer.emptyInsert": "Lege sleuf",
+  "timeline.contextMenu": "Tijdlijnacties",
+  "timeline.colorInvalid": "Gebruik een kleur zoals #RRGGBB.",
+  "timeline.markerNameRequired": "Voer een naam in.",
+  "timeline.colorPalette": "Kleurenpalet",
+  "timeline.colorCustom": "Eigen kleur",
+  "timeline.colorClear": "Herstellen",
+  "timeline.editCancel": "Annuleren",
 };
