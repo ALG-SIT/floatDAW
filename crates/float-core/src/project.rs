@@ -1844,6 +1844,84 @@ pub struct Project {
     loop_region: LoopRegion,
 }
 
+fn rate_scoped_proxy_ref(asset: &MediaAsset, sample_rate: u32) -> String {
+    let hash = asset.hash();
+    let safe_basename = if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        hash.to_owned()
+    } else {
+        asset.id().as_uuid().to_string()
+    };
+    let candidate = format!("media/proxy/{safe_basename}-{sample_rate}.wav");
+    if candidate != asset.proxy_ref() {
+        return candidate;
+    }
+
+    let uuid_basename = asset.id().as_uuid();
+    let fallback = format!("media/proxy/{uuid_basename}-{sample_rate}.wav");
+    if fallback != asset.proxy_ref() {
+        return fallback;
+    }
+
+    format!("media/proxy/{uuid_basename}-{sample_rate}-converted.wav")
+}
+
+fn rescale_sample_i64(
+    sample: i64,
+    old_sample_rate: u32,
+    new_sample_rate: u32,
+) -> Result<i64, TimeModelError> {
+    if old_sample_rate == 0 || new_sample_rate == 0 {
+        return Err(TimeModelError::ZeroSampleRate);
+    }
+    let numerator = i128::from(sample) * i128::from(new_sample_rate);
+    let denominator = i128::from(old_sample_rate);
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded = if remainder.unsigned_abs() * 2 >= denominator as u128 {
+        quotient + if numerator < 0 { -1 } else { 1 }
+    } else {
+        quotient
+    };
+    i64::try_from(rounded).map_err(|_| TimeModelError::ArithmeticOverflow { kind: "SampleTime" })
+}
+
+fn rescale_sample_u64(
+    sample: u64,
+    old_sample_rate: u32,
+    new_sample_rate: u32,
+) -> Result<u64, TimeModelError> {
+    if old_sample_rate == 0 || new_sample_rate == 0 {
+        return Err(TimeModelError::ZeroSampleRate);
+    }
+    let numerator = u128::from(sample) * u128::from(new_sample_rate);
+    let denominator = u128::from(old_sample_rate);
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let rounded = if remainder * 2 >= denominator {
+        quotient + 1
+    } else {
+        quotient
+    };
+    u64::try_from(rounded).map_err(|_| TimeModelError::ArithmeticOverflow { kind: "SampleTime" })
+}
+
+fn rescale_clip_placement(
+    placement: ClipPlacement,
+    old_sample_rate: u32,
+    new_sample_rate: u32,
+) -> Result<ClipPlacement, TimeModelError> {
+    match placement {
+        ClipPlacement::Absolute { start } => Ok(ClipPlacement::Absolute {
+            start: SampleTime::new(rescale_sample_i64(
+                start.get(),
+                old_sample_rate,
+                new_sample_rate,
+            )?)?,
+        }),
+        ClipPlacement::Musical { start } => Ok(ClipPlacement::Musical { start }),
+    }
+}
+
 impl Project {
     /// Creates and validates an immutable project snapshot.
     pub fn new(
@@ -1977,7 +2055,7 @@ impl Project {
         })
     }
 
-    /// Resamples the project snapshot to a new sample rate, scaling all absolute clip positions and durations.
+    /// Resamples the project snapshot, scaling project-time sample-domain positions and lengths.
     pub fn resample(&self, new_sample_rate: u32) -> Result<Self, ProjectError> {
         let old_sample_rate = self.meta.sample_rate();
         if old_sample_rate == new_sample_rate {
@@ -1997,23 +2075,11 @@ impl Project {
         for track in self.tracks.iter() {
             let mut new_clips = Vec::new();
             for clip in track.clips.iter() {
-                let new_placement = match clip.placement {
-                    ClipPlacement::Absolute { start } => {
-                        let old_samples = start.get() as f64;
-                        let new_samples = (old_samples * new_sample_rate as f64
-                            / old_sample_rate as f64)
-                            .round() as i64;
-                        ClipPlacement::Absolute {
-                            start: SampleTime::new(new_samples).unwrap(),
-                        }
-                    }
-                    ClipPlacement::Musical { start } => ClipPlacement::Musical { start },
-                };
+                let new_placement =
+                    rescale_clip_placement(clip.placement, old_sample_rate, new_sample_rate)?;
                 let new_extent = match clip.extent {
                     ClipExtent::Samples { len } => {
-                        let old_len = len as f64;
-                        let new_len = (old_len * new_sample_rate as f64 / old_sample_rate as f64)
-                            .round() as i64;
+                        let new_len = rescale_sample_i64(len, old_sample_rate, new_sample_rate)?;
                         ClipExtent::Samples { len: new_len }
                     }
                     ClipExtent::Musical { len } => ClipExtent::Musical { len },
@@ -2023,9 +2089,8 @@ impl Project {
                 if let Some(in_fade) = &mut new_fades.fade_in {
                     in_fade.len = match in_fade.len {
                         DurationValue::Samples(len) => {
-                            let new_len = (len as f64 * new_sample_rate as f64
-                                / old_sample_rate as f64)
-                                .round() as i64;
+                            let new_len =
+                                rescale_sample_i64(len, old_sample_rate, new_sample_rate)?;
                             DurationValue::Samples(new_len)
                         }
                         DurationValue::Musical(beats) => DurationValue::Musical(beats),
@@ -2034,20 +2099,30 @@ impl Project {
                 if let Some(out_fade) = &mut new_fades.fade_out {
                     out_fade.len = match out_fade.len {
                         DurationValue::Samples(len) => {
-                            let new_len = (len as f64 * new_sample_rate as f64
-                                / old_sample_rate as f64)
-                                .round() as i64;
+                            let new_len =
+                                rescale_sample_i64(len, old_sample_rate, new_sample_rate)?;
                             DurationValue::Samples(new_len)
                         }
                         DurationValue::Musical(beats) => DurationValue::Musical(beats),
                     };
                 }
 
+                let mut new_content = clip.content.clone();
+                if let ClipContent::Audio(audio) = &mut new_content {
+                    audio.source_start = SampleTime::new(rescale_sample_i64(
+                        audio.source_start.get(),
+                        old_sample_rate,
+                        new_sample_rate,
+                    )?)?;
+                    audio.source_len =
+                        rescale_sample_i64(audio.source_len, old_sample_rate, new_sample_rate)?;
+                }
+
                 let mut new_clip = Clip::new(
                     clip.id,
                     new_placement,
                     new_extent,
-                    clip.content.clone(),
+                    new_content,
                     new_fades,
                     clip.gain,
                 )?;
@@ -2059,16 +2134,30 @@ impl Project {
 
             let mut new_track = track.clone();
             new_track.clips = Arc::new(new_clips);
+            if track.automation.iter().any(|lane| {
+                lane.timebase == AutomationTimebase::AbsoluteSample
+                    && lane
+                        .points
+                        .iter()
+                        .any(|point| matches!(point.at, ClipPlacement::Absolute { .. }))
+            }) {
+                let automation = Arc::make_mut(&mut new_track.automation);
+                for lane in automation {
+                    if lane.timebase == AutomationTimebase::AbsoluteSample {
+                        for point in &mut lane.points {
+                            point.at =
+                                rescale_clip_placement(point.at, old_sample_rate, new_sample_rate)?;
+                        }
+                    }
+                }
+            }
             new_tracks.push(new_track);
         }
 
-        let scale_loop_sample = |sample: u64| {
-            ((sample as f64 * new_sample_rate as f64 / old_sample_rate as f64).round()) as u64
-        };
         let loop_region = LoopRegion::new(
             self.loop_region.enabled(),
-            scale_loop_sample(self.loop_region.start()),
-            scale_loop_sample(self.loop_region.end()),
+            rescale_sample_u64(self.loop_region.start(), old_sample_rate, new_sample_rate)?,
+            rescale_sample_u64(self.loop_region.end(), old_sample_rate, new_sample_rate)?,
         )?;
 
         let pool = self
@@ -2076,23 +2165,52 @@ impl Project {
             .iter()
             .cloned()
             .map(|mut asset| {
-                let expected_suffix = format!("-{old_sample_rate}.wav");
-                if asset.proxy_ref.starts_with("media/proxy/")
-                    && asset.proxy_ref.ends_with(&expected_suffix)
-                {
-                    asset.proxy_ref = format!("media/proxy/{}-{new_sample_rate}.wav", asset.hash);
-                }
+                // A proxy is a cache of samples at one project rate. Never reuse its
+                // current reference: it may be an older UUID-only/template path, and
+                // readers can still hold a mapping of that file while the rate changes.
+                asset.proxy_ref = rate_scoped_proxy_ref(&asset, new_sample_rate);
                 asset
             })
             .collect();
+
+        let markers = self
+            .markers
+            .iter()
+            .cloned()
+            .map(|mut marker| -> Result<_, ProjectError> {
+                marker.position =
+                    rescale_clip_placement(marker.position, old_sample_rate, new_sample_rate)?;
+                Ok(marker)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let creative_intents = self
+            .creative_intents
+            .iter()
+            .cloned()
+            .map(|mut intent| -> Result<_, ProjectError> {
+                if let IntentScope::Section {
+                    start_sample,
+                    end_sample,
+                    ..
+                } = &mut intent.scope
+                {
+                    *start_sample =
+                        rescale_sample_u64(*start_sample, old_sample_rate, new_sample_rate)?;
+                    *end_sample =
+                        rescale_sample_u64(*end_sample, old_sample_rate, new_sample_rate)?;
+                }
+                Ok(intent)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         Self::with_project_state(
             new_meta,
             new_tracks,
             (*self.mixer).clone(),
             pool,
-            self.markers.iter().cloned().collect(),
-            self.creative_intents.iter().cloned().collect(),
+            markers,
+            creative_intents,
             loop_region,
         )
     }
@@ -2304,6 +2422,7 @@ pub(crate) fn track_accepts_clip(kind: TrackKind, content: &ClipContent) -> bool
 #[cfg(test)]
 mod phase3_compatibility_tests {
     use super::*;
+    use crate::{AudioClipContent, BeatTick, ClipFades, StretchMode};
 
     #[test]
     fn phase2_placeholder_effect_and_lane_json_remain_loadable() {
@@ -2316,5 +2435,403 @@ mod phase3_compatibility_tests {
         assert_eq!(effect.plugin_id().id, "float.placeholder");
         assert!(effect.enabled());
         assert_eq!(lane.state(), &AutomationLaneState::OrphanedMissingTarget);
+    }
+
+    #[test]
+    fn resample_moves_template_proxy_refs_to_a_distinct_rate_scoped_path() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(501));
+        let media_id = MediaId::from_uuid(Uuid::from_u128(502));
+        let hash = "a".repeat(64);
+        let proxy_ref = format!("media/proxy/{}.wav", media_id.as_uuid());
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                Some("media/original/source.wav".to_owned()),
+                proxy_ref.clone(),
+                hash.clone(),
+                MediaStorageMode::CopiedOriginal,
+            )],
+        )
+        .unwrap();
+
+        let resampled = project.resample(96_000).unwrap();
+
+        assert_eq!(
+            project.media_asset(media_id).unwrap().proxy_ref(),
+            proxy_ref
+        );
+        assert_eq!(
+            resampled.media_asset(media_id).unwrap().proxy_ref(),
+            format!("media/proxy/{hash}-96000.wav")
+        );
+    }
+
+    #[test]
+    fn resample_does_not_use_opaque_hash_as_a_path_component() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(601));
+        let media_id = MediaId::from_uuid(Uuid::from_u128(602));
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/legacy.wav",
+                "../../outside",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+
+        let resampled = project.resample(96_000).unwrap();
+        let proxy_ref = resampled.media_asset(media_id).unwrap().proxy_ref();
+
+        assert_eq!(
+            proxy_ref,
+            format!("media/proxy/{}-96000.wav", media_id.as_uuid())
+        );
+        assert!(!proxy_ref.contains(".."));
+    }
+
+    #[test]
+    fn resample_avoids_a_reference_already_named_for_target_rate() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(701));
+        let media_id = MediaId::from_uuid(Uuid::from_u128(702));
+        let hash = "b".repeat(64);
+        let proxy_ref = format!("media/proxy/{hash}-96000.wav");
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                proxy_ref.clone(),
+                hash,
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+
+        let resampled = project.resample(96_000).unwrap();
+
+        let new_ref = resampled.media_asset(media_id).unwrap().proxy_ref();
+        assert_ne!(new_ref, proxy_ref);
+        assert_eq!(
+            new_ref,
+            format!("media/proxy/{}-96000.wav", media_id.as_uuid())
+        );
+    }
+
+    #[test]
+    fn resample_scales_audio_source_window_with_project_rate() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(801));
+        let track_id = TrackId::from_uuid(Uuid::from_u128(802));
+        let clip_id = ClipId::from_uuid(Uuid::from_u128(803));
+        let media_id = MediaId::from_uuid(Uuid::from_u128(804));
+        let source_start = SampleTime::new(48_000).unwrap();
+        let source_len = 9_303_009;
+        let mut audio = AudioClipContent::new(
+            media_id,
+            source_start,
+            source_len,
+            StretchMode::rate(1.25).unwrap(),
+        )
+        .unwrap();
+        audio.pitch_semitones = -4.5;
+        audio.looped = true;
+        let clip = Clip::new(
+            clip_id,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(24_000).unwrap(),
+            },
+            ClipExtent::Samples { len: source_len },
+            ClipContent::Audio(audio),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let project = Project::new(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![Track::with_clips(
+                track_id,
+                TrackKind::Audio,
+                "Audio",
+                vec![clip],
+                TrackMixState::default(),
+            )],
+            MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/source.wav",
+                "c".repeat(64),
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+
+        let resampled = project.resample(96_000).unwrap();
+        let (_, clip) = resampled.clip(clip_id).unwrap();
+        let ClipContent::Audio(audio) = &clip.content else {
+            panic!("audio content should remain audio");
+        };
+
+        assert_eq!(audio.source_start.get(), 96_000);
+        assert_eq!(audio.source_len, 18_606_018);
+        assert_eq!(audio.stretch, StretchMode::rate(1.25).unwrap());
+        assert_eq!(audio.pitch_semitones, -4.5);
+        assert!(audio.looped);
+        assert_eq!(clip.extent, ClipExtent::Samples { len: 18_606_018 });
+        assert_eq!(
+            clip.placement,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(48_000).unwrap()
+            }
+        );
+
+        let round_trip = resampled.resample(48_000).unwrap();
+        let (_, clip) = round_trip.clip(clip_id).unwrap();
+        let ClipContent::Audio(audio) = &clip.content else {
+            panic!("audio content should remain audio");
+        };
+        assert_eq!(audio.source_start, source_start);
+        assert_eq!(audio.source_len, source_len);
+
+        let resampled_44_1 = project.resample(44_100).unwrap();
+        let (_, clip) = resampled_44_1.clip(clip_id).unwrap();
+        let ClipContent::Audio(audio) = &clip.content else {
+            panic!("audio content should remain audio");
+        };
+        assert_eq!(audio.source_start.get(), 44_100);
+        assert_eq!(audio.source_len, 8_547_140);
+        assert_eq!(clip.extent, ClipExtent::Samples { len: 8_547_140 });
+    }
+
+    #[test]
+    fn resample_updates_only_absolute_marker_automation_and_intent_samples() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(901));
+        let track_id = TrackId::from_uuid(Uuid::from_u128(902));
+        let absolute_lane_id = AutomationLaneId::from_uuid(Uuid::from_u128(903));
+        let musical_lane_id = AutomationLaneId::from_uuid(Uuid::from_u128(904));
+        let absolute_point = AutomationPoint {
+            at: ClipPlacement::Absolute {
+                start: SampleTime::new(48_000).unwrap(),
+            },
+            value: 0.25,
+            curve: CurveShape::Hold,
+        };
+        let musical_point = AutomationPoint {
+            at: ClipPlacement::Musical {
+                start: BeatTick::new(960).unwrap(),
+            },
+            value: 0.75,
+            curve: CurveShape::Linear,
+        };
+        let mut absolute_lane = AutomationLane::placeholder(absolute_lane_id);
+        absolute_lane.timebase = AutomationTimebase::AbsoluteSample;
+        absolute_lane.points = vec![absolute_point];
+        let mut musical_lane = AutomationLane::placeholder(musical_lane_id);
+        musical_lane.points = vec![musical_point];
+        let track = Track::from_parts(
+            track_id,
+            TrackKind::Audio,
+            "Audio",
+            Vec::new(),
+            Vec::new(),
+            vec![absolute_lane, musical_lane],
+            TrackMixState::default(),
+        );
+        let absolute_marker = Marker {
+            id: MarkerId::from_uuid(Uuid::from_u128(905)),
+            name: "absolute".to_owned(),
+            position: ClipPlacement::Absolute {
+                start: SampleTime::new(24_000).unwrap(),
+            },
+        };
+        let musical_marker = Marker {
+            id: MarkerId::from_uuid(Uuid::from_u128(906)),
+            name: "musical".to_owned(),
+            position: ClipPlacement::Musical {
+                start: BeatTick::new(1_920).unwrap(),
+            },
+        };
+        let intent = CreativeIntent::new(
+            CreativeIntentId::from_uuid(Uuid::from_u128(907)),
+            IntentScope::Section {
+                track: Some(track_id),
+                start_sample: 48_000,
+                end_sample: 144_000,
+            },
+            IntentStatement {
+                text: "section".to_owned(),
+                timestamp_ms: 1,
+            },
+        );
+        let project = Project::with_markers_and_creative_intents(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            vec![track],
+            MixerState::default(),
+            Vec::new(),
+            vec![absolute_marker.clone(), musical_marker.clone()],
+            vec![intent],
+        )
+        .unwrap();
+
+        let resampled = project.resample(96_000).unwrap();
+        let track = &resampled.tracks()[0];
+        let absolute_lane = track
+            .automation()
+            .iter()
+            .find(|lane| lane.id() == absolute_lane_id)
+            .unwrap();
+        let musical_lane = track
+            .automation()
+            .iter()
+            .find(|lane| lane.id() == musical_lane_id)
+            .unwrap();
+        assert_eq!(
+            absolute_lane.points()[0].at,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(96_000).unwrap()
+            }
+        );
+        assert_eq!(absolute_lane.points()[0].value, absolute_point.value);
+        assert_eq!(absolute_lane.points()[0].curve, absolute_point.curve);
+        assert_eq!(musical_lane.points(), &[musical_point]);
+        assert_eq!(
+            resampled.markers()[0].position,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(48_000).unwrap()
+            }
+        );
+        assert_eq!(resampled.markers()[1], musical_marker);
+        assert_eq!(
+            resampled.creative_intents()[0].scope(),
+            &IntentScope::Section {
+                track: Some(track_id),
+                start_sample: 96_000,
+                end_sample: 288_000,
+            }
+        );
+
+        let resampled_44_1 = project.resample(44_100).unwrap();
+        assert_eq!(
+            resampled_44_1.markers()[0].position,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(22_050).unwrap()
+            }
+        );
+        assert_eq!(resampled_44_1.markers()[1], musical_marker);
+        assert_eq!(
+            resampled_44_1.creative_intents()[0].scope(),
+            &IntentScope::Section {
+                track: Some(track_id),
+                start_sample: 44_100,
+                end_sample: 132_300,
+            }
+        );
+    }
+
+    #[test]
+    fn sample_rate_integer_scaling_preserves_large_values_and_rounds_half_away() {
+        let large_i64 = 9_007_199_254_741_111_i64;
+        let large_u64 = 9_007_199_254_741_111_u64;
+        assert_eq!(rescale_sample_i64(large_i64, 1, 2).unwrap(), large_i64 * 2);
+        assert_eq!(rescale_sample_u64(large_u64, 1, 2).unwrap(), large_u64 * 2);
+        assert_eq!(rescale_sample_i64(1, 2, 1).unwrap(), 1);
+        assert_eq!(rescale_sample_i64(-1, 2, 1).unwrap(), -1);
+        assert_eq!(rescale_sample_u64(1, 2, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn sample_rate_integer_scaling_reports_overflow() {
+        let overflow = TimeModelError::ArithmeticOverflow { kind: "SampleTime" };
+        assert_eq!(
+            rescale_sample_i64(i64::MAX, 48_000, u32::MAX),
+            Err(overflow.clone())
+        );
+        assert_eq!(
+            rescale_sample_u64(u64::MAX, 48_000, u32::MAX),
+            Err(overflow)
+        );
+    }
+
+    #[test]
+    fn resample_rejects_intent_section_overflow() {
+        let project_id = ProjectId::from_uuid(Uuid::from_u128(951));
+        let intent = CreativeIntent::new(
+            CreativeIntentId::from_uuid(Uuid::from_u128(952)),
+            IntentScope::Section {
+                track: None,
+                start_sample: u64::MAX - 1,
+                end_sample: u64::MAX,
+            },
+            IntentStatement {
+                text: "overflow".to_owned(),
+                timestamp_ms: 1,
+            },
+        );
+        let project = Project::with_creative_intents(
+            ProjectMeta::new(
+                1,
+                project_id,
+                48_000,
+                TempoMap::constant(48_000, 120.0).unwrap(),
+                TimeSignature::new(4, 4).unwrap(),
+            )
+            .unwrap(),
+            Vec::new(),
+            MixerState::default(),
+            Vec::new(),
+            vec![intent],
+        )
+        .unwrap();
+
+        assert_eq!(
+            project.resample(u32::MAX),
+            Err(ProjectError::Time(TimeModelError::ArithmeticOverflow {
+                kind: "SampleTime"
+            }))
+        );
     }
 }

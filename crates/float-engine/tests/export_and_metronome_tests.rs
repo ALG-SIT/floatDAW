@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use float_core::{
     AudioClipContent, BeatTick, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement,
-    Db, MediaAsset, MediaId, MediaStorageMode, MeterChangeId, MeterMap, Project, ProjectId,
-    ProjectMeta, SampleTime, StretchMode, TempoChangeId, TimeSignature, Track, TrackId, TrackKind,
-    TrackMixState,
+    Db, MediaAsset, MediaId, MediaStorageMode, MeterChangeId, MeterMap, MixerState, Project,
+    ProjectId, ProjectMeta, SampleTime, SendRoute, StretchMode, TempoChangeId, TimeSignature,
+    Track, TrackId, TrackKind, TrackMixState,
 };
 use float_engine::{EngineService, ExportConfig, PlaybackMedia};
 use float_media::MediaBuffer;
@@ -275,6 +275,149 @@ fn test_audio_export_mixdown_and_stems() {
     assert_eq!(reader1.spec().bits_per_sample, 24);
     let wav_samples1: Vec<i32> = reader1.samples::<i32>().map(Result::unwrap).collect();
     assert_eq!(wav_samples1.len(), 96000);
+}
+
+#[test]
+fn bus_stem_exports_only_the_selected_bus_output() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let source_a_id = media_id(301);
+    let source_b_id = media_id(302);
+    let source_a_track = track_id(301);
+    let source_b_track = track_id(302);
+    let bus_track = track_id(303);
+    let clip = |id, media_id| {
+        Clip::new(
+            id,
+            ClipPlacement::Absolute {
+                start: SampleTime::new(0).unwrap(),
+            },
+            ClipExtent::samples(48000).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(
+                    media_id,
+                    SampleTime::new(0).unwrap(),
+                    48000,
+                    StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap()
+    };
+    let tracks = vec![
+        Track::from_parts(
+            source_a_track,
+            TrackKind::Audio,
+            "SourceA",
+            vec![clip(clip_id(301), source_a_id)],
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        ),
+        Track::from_parts(
+            source_b_track,
+            TrackKind::Audio,
+            "SourceB",
+            vec![clip(clip_id(302), source_b_id)],
+            Vec::new(),
+            Vec::new(),
+            TrackMixState::default(),
+        ),
+        Track::new(bus_track, TrackKind::Bus, "BusReturn"),
+    ];
+    let mixer = MixerState::with_sends(
+        None,
+        vec![SendRoute {
+            source: source_a_track,
+            destination: bus_track,
+            gain: Db::UNITY,
+            enabled: true,
+            pre_fader: false,
+            source_output: None,
+            destination_input: None,
+        }],
+    );
+    let meta = ProjectMeta::new(
+        1,
+        project_id(301),
+        SAMPLE_RATE,
+        float_core::TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+        TimeSignature::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let project = Project::new(
+        meta,
+        tracks,
+        mixer,
+        vec![media_asset(source_a_id), media_asset(source_b_id)],
+    )
+    .unwrap();
+    let mut media = HashMap::new();
+    media.insert(
+        source_a_id,
+        MediaBuffer::new(vec![0.25; 96000], 2, SAMPLE_RATE).unwrap(),
+    );
+    media.insert(
+        source_b_id,
+        MediaBuffer::new(vec![0.5; 96000], 2, SAMPLE_RATE).unwrap(),
+    );
+    let mut service = EngineService::new(float_core::CommandBus::new(project), media, 128).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    service
+        .export_audio(
+            ExportConfig {
+                output_path: temp_dir.path().join("bus-stems.wav"),
+                target_hz: SAMPLE_RATE,
+                bits_per_sample: 16,
+                range_kind: "all".to_owned(),
+                is_stem: true,
+                tail_seconds: 0.0,
+            },
+            Box::new(move |progress| {
+                let _ = tx.send(progress);
+            }),
+        )
+        .unwrap();
+    loop {
+        let progress = rx.recv().unwrap();
+        if progress.done {
+            assert!(progress.error.is_none());
+            break;
+        }
+    }
+    let project_name = temp_dir.path().file_name().unwrap().to_str().unwrap();
+    for (name, expected) in [("SourceA", 0.5), ("SourceB", 0.5)] {
+        let path = temp_dir.path().join(format!(
+            "{project_name}_{name}_{}.wav",
+            if name == "SourceA" { 0 } else { 1 }
+        ));
+        let mut source_reader = hound::WavReader::open(path).unwrap();
+        let source_samples = source_reader
+            .samples::<i16>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        for sample in source_samples {
+            assert!((sample as f32 / 32768.0 - expected).abs() < 0.001);
+        }
+    }
+    let bus_path = temp_dir
+        .path()
+        .join(format!("{project_name}_BusReturn_2.wav"));
+    let mut reader = hound::WavReader::open(bus_path).unwrap();
+    let samples = reader
+        .samples::<i16>()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(samples.len(), 96000);
+    for (frame, pair) in samples.chunks_exact(2).enumerate() {
+        let left = pair[0] as f32 / 32768.0;
+        let right = pair[1] as f32 / 32768.0;
+        assert!((left - 0.25).abs() < 0.001, "left frame {frame}: {left}");
+        assert!((right - 0.25).abs() < 0.001, "right frame {frame}: {right}");
+    }
+    service.shutdown().unwrap();
 }
 
 #[test]

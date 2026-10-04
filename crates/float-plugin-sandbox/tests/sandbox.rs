@@ -4,10 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use float_plugin_sandbox::{
-    MAX_SANDBOX_BLOCK_FRAMES, MIDI_PROBE_STALL_PARAMETER, PluginHealth, SandboxGainChain,
-    SandboxInputBus, SandboxMidiEvent, SandboxNoteEvent, SandboxOutputBus, SandboxParameterEvent,
-    SandboxPrepareOptions, SandboxSupervisor, SandboxTransportInfo, TRANSPORT_FLAG_PLAYING,
-    TRANSPORT_FLAG_VALID,
+    MAX_SANDBOX_BLOCK_FRAMES, MIDI_PROBE_STALL_PARAMETER, PluginHealth, SandboxBusBuffer,
+    SandboxGainChain, SandboxInputBus, SandboxMidiEvent, SandboxNoteEvent, SandboxOutputBus,
+    SandboxParameterEvent, SandboxPrepareOptions, SandboxSupervisor, SandboxTransportInfo,
+    TRANSPORT_FLAG_PLAYING, TRANSPORT_FLAG_VALID,
 };
 
 fn host_binary() -> &'static Path {
@@ -508,6 +508,20 @@ fn multibus_contract_bounds_oversized_and_killed_child_offline() {
     assert!(!result.ready);
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(output[..4], [0.0; 4]);
+
+    let main_input = SandboxBusBuffer::new(0, 2, chain.block_frames());
+    let sidechain_input = SandboxBusBuffer::new(1, 2, chain.block_frames());
+    let main_output = SandboxBusBuffer::new(0, 2, chain.block_frames());
+    let auxiliary_output = SandboxBusBuffer::new(1, 1, chain.block_frames());
+    assert!(
+        chain
+            .process_bus_buffers_offline_block_checked(
+                4,
+                &[main_input, sidechain_input],
+                &[main_output, auxiliary_output],
+            )
+            .is_err()
+    );
 }
 
 #[test]

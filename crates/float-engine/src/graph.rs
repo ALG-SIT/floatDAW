@@ -138,13 +138,15 @@ fn preload_foreign_processors(
                     let Some(task) = task else {
                         break;
                     };
-                    let options = float_plugin_sandbox::SandboxPrepareOptions {
-                        sample_rate,
-                        max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
-                        ..Default::default()
-                    };
                     let result = match task.kind {
                         PluginPreloadKind::Vst3 { bundle, class_id } => {
+                            let options = float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate,
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                vst3_process_mode: compiler.vst3_process_mode,
+                                offline_rendering: compiler.offline_rendering,
+                                ..Default::default()
+                            };
                             SandboxGainChain::new_vst3_with_options(
                                 bundle,
                                 class_id.as_deref(),
@@ -152,6 +154,12 @@ fn preload_foreign_processors(
                             )
                         }
                         PluginPreloadKind::Au(component_id) => {
+                            let options = float_plugin_sandbox::SandboxPrepareOptions {
+                                sample_rate,
+                                max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                offline_rendering: compiler.offline_rendering,
+                                ..Default::default()
+                            };
                             SandboxGainChain::new_au_with_options(&component_id, options)
                         }
                     }
@@ -571,6 +579,35 @@ mod plugin_bus_planner_tests {
     use super::*;
 
     #[test]
+    fn offline_compiler_changes_only_its_own_foreign_plugin_mode() {
+        let live = GraphCompiler::new();
+        let offline = live.clone().with_offline_rendering();
+        assert_eq!(
+            live.vst3_process_mode,
+            float_plugin_sandbox::Vst3ProcessMode::Realtime
+        );
+        assert!(!live.offline_rendering);
+        assert_eq!(
+            offline.vst3_process_mode,
+            float_plugin_sandbox::Vst3ProcessMode::Offline
+        );
+        assert!(offline.offline_rendering);
+    }
+
+    #[test]
+    fn offline_mode_warning_distinguishes_confirmed_and_fallback_children() {
+        assert_eq!(offline_mode_warning_code(Some(true)), None);
+        assert_eq!(
+            offline_mode_warning_code(Some(false)),
+            Some("plugin_offline_render_unsupported")
+        );
+        assert_eq!(
+            offline_mode_warning_code(None),
+            Some("plugin_offline_render_mode_unverified")
+        );
+    }
+
+    #[test]
     fn planner_requires_explicit_mono_conversion_direction() {
         assert_eq!(
             channel_mode_for(1, 2).unwrap(),
@@ -757,6 +794,14 @@ pub struct GraphCompileWarning {
     pub instance_id: InstanceId,
 }
 
+fn offline_mode_warning_code(enabled: Option<bool>) -> Option<&'static str> {
+    match enabled {
+        Some(true) => None,
+        Some(false) => Some("plugin_offline_render_unsupported"),
+        None => Some("plugin_offline_render_mode_unverified"),
+    }
+}
+
 /// Runtime health for one plug-in instance in the compiled graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginHealthSnapshot {
@@ -782,6 +827,10 @@ pub struct GraphCompiler {
     disabled_plugins: std::collections::HashSet<String>,
     /// Largest render block handed to a sandboxed plug-in; `0` means the default.
     max_block_frames: usize,
+    /// Process mode for VST3 children created by this compiler.
+    vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode,
+    /// Whether Audio Unit children should request the offline-render property.
+    offline_rendering: bool,
 }
 
 /// Environment variable listing plug-in backends to treat as unavailable
@@ -901,6 +950,8 @@ impl GraphCompiler {
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
             max_block_frames: 0,
+            vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
+            offline_rendering: false,
         }
     }
 
@@ -911,6 +962,8 @@ impl GraphCompiler {
             disabled_backends: DisabledPluginBackends::from_env(),
             disabled_plugins: Default::default(),
             max_block_frames: 0,
+            vst3_process_mode: float_plugin_sandbox::Vst3ProcessMode::Realtime,
+            offline_rendering: false,
         }
     }
 
@@ -930,6 +983,13 @@ impl GraphCompiler {
     /// `1..=MAX_SANDBOX_BLOCK_FRAMES`.
     pub fn with_max_block_frames(mut self, frames: usize) -> Self {
         self.max_block_frames = frames.clamp(1, float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES);
+        self
+    }
+
+    /// Selects offline processing for VST3 and Audio Unit children.
+    pub(crate) fn with_offline_rendering(mut self) -> Self {
+        self.vst3_process_mode = float_plugin_sandbox::Vst3ProcessMode::Offline;
+        self.offline_rendering = true;
         self
     }
 
@@ -1152,6 +1212,8 @@ impl GraphCompiler {
                                     sample_rate: f64::from(project.meta().sample_rate()),
                                     max_block_frames:
                                         float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                    vst3_process_mode: self.vst3_process_mode,
+                                    offline_rendering: self.offline_rendering,
                                     ..Default::default()
                                 },
                             )
@@ -1288,6 +1350,7 @@ impl GraphCompiler {
                             float_plugin_sandbox::SandboxPrepareOptions {
                                 sample_rate: f64::from(project.meta().sample_rate()),
                                 max_block_frames: float_plugin_sandbox::MAX_SANDBOX_BLOCK_FRAMES,
+                                offline_rendering: self.offline_rendering,
                                 ..Default::default()
                             },
                         )
@@ -1301,6 +1364,15 @@ impl GraphCompiler {
                         });
                         continue;
                     };
+                    if self.offline_rendering
+                        && let Some(code) =
+                            offline_mode_warning_code(chain.offline_rendering_enabled())
+                    {
+                        warnings.push(GraphCompileWarning {
+                            code,
+                            instance_id: effect.id(),
+                        });
+                    }
                     if let Some(state) = state.as_deref()
                         && chain.load_state(state).is_err()
                     {
@@ -1579,9 +1651,19 @@ impl GraphCompiler {
                             let channels = usize::from(buffer.channels());
                             let mut source =
                                 Vec::with_capacity(source_len.saturating_mul(channels));
+                            // Graph compilation runs off the audio thread. Read the complete
+                            // resident or mapped proxy here; `sample_at` only consults the
+                            // bounded RT read-ahead ring and returns silence on a cache miss.
+                            let mapped_samples = buffer.samples();
                             for frame in source_start..source_start.saturating_add(source_len) {
+                                let sample_start = frame.saturating_mul(channels);
                                 for channel in 0..channels {
-                                    source.push(buffer.sample_at(frame, channel));
+                                    source.push(
+                                        mapped_samples
+                                            .get(sample_start.saturating_add(channel))
+                                            .copied()
+                                            .unwrap_or(0.0),
+                                    );
                                 }
                             }
                             let pitched = float_dsp::pitch_shift_interleaved(
@@ -1932,6 +2014,12 @@ pub(crate) struct TransportRenderContext {
     pub(crate) loop_start: u64,
     pub(crate) loop_end: u64,
     pub(crate) timeline_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SourceRenderMode {
+    idle: bool,
+    offline: bool,
 }
 
 impl CompiledGraph {
@@ -2813,7 +2901,7 @@ impl CompiledGraph {
         events: &mut crate::event::RtEventReceiver,
         transport: TransportRenderContext,
     ) {
-        self.render_block_impl(timeline_start, output, Some(events), transport);
+        let _ = self.render_block_impl(timeline_start, output, Some(events), transport, None);
         self.master_meter.capture(output);
     }
 
@@ -2859,8 +2947,50 @@ impl CompiledGraph {
                 loop_end: self.loop_region.end(),
                 timeline_epoch: 0,
             },
+            None,
         );
         self.master_meter.capture(output);
+    }
+
+    /// Renders one offline block and fails if a sandboxed processor cannot produce it.
+    pub fn render_offline_block_checked(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+    ) -> Result<(), InstanceId> {
+        self.render_offline_block_checked_with_target(timeline_start, output, None)
+    }
+
+    /// Renders offline with an optional selected track as the master input.
+    ///
+    /// This non-RT override supports bus stems while preserving normal upstream routing.
+    pub(crate) fn render_offline_block_checked_with_target(
+        &self,
+        timeline_start: u64,
+        output: &mut [f32],
+        master_sum_target: Option<usize>,
+    ) -> Result<(), InstanceId> {
+        let failure = self.render_block_impl(
+            timeline_start,
+            output,
+            None,
+            TransportRenderContext {
+                playing: true,
+                recording: false,
+                loop_enabled: self.loop_region.enabled(),
+                loop_start: self.loop_region.start(),
+                loop_end: self.loop_region.end(),
+                timeline_epoch: 0,
+            },
+            master_sum_target,
+        );
+        self.master_meter.capture(output);
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Resolves a compiled track output slot on the non-RT side.
+    pub(crate) fn output_index_for_track(&self, track_id: TrackId) -> Option<usize> {
+        self.tracks.iter().position(|track| track.id == track_id)
     }
 
     pub(crate) fn parallel_track_count(&self) -> usize {
@@ -3048,7 +3178,10 @@ impl CompiledGraph {
                     timeline_sample,
                     self.tempo_at_sample(timeline_sample),
                     self.note_chase_enabled.load(Ordering::Relaxed),
-                    self.timeline_idle.load(Ordering::Relaxed),
+                    SourceRenderMode {
+                        idle: self.timeline_idle.load(Ordering::Relaxed),
+                        offline: false,
+                    },
                     &mut left,
                     &mut right,
                 );
@@ -3067,27 +3200,38 @@ impl CompiledGraph {
         output: &mut [f32],
         mut events: Option<&mut crate::event::RtEventReceiver>,
         transport: TransportRenderContext,
-    ) {
+        master_sum_target: Option<usize>,
+    ) -> Option<InstanceId> {
         let frames = output.len() / 2;
         if frames <= self.block_frames || self.tracks.iter().all(|track| track.staged.is_none()) {
-            self.render_chunk(timeline_start, output, events, 0, transport);
-            return;
+            return self.render_chunk(
+                timeline_start,
+                output,
+                events,
+                0,
+                transport,
+                master_sum_target,
+            );
         }
         // A sandbox call carries at most `block_frames`. Longer renders are split
         // so staged plug-ins keep a constant latency; graphs without sandboxes
         // keep rendering the whole block at once.
         let mut offset = 0;
+        let mut first_failure = None;
         while offset < frames {
             let chunk = (frames - offset).min(self.block_frames);
-            self.render_chunk(
+            let failure = self.render_chunk(
                 timeline_start.saturating_add(offset as u64),
                 &mut output[offset * 2..(offset + chunk) * 2],
                 events.as_deref_mut(),
                 offset,
                 transport,
+                master_sum_target,
             );
+            first_failure = first_failure.or(failure);
             offset += chunk;
         }
+        first_failure
     }
 
     fn render_chunk(
@@ -3097,7 +3241,8 @@ impl CompiledGraph {
         mut events: Option<&mut crate::event::RtEventReceiver>,
         event_base: usize,
         transport: TransportRenderContext,
-    ) {
+        master_sum_target: Option<usize>,
+    ) -> Option<InstanceId> {
         let offline = events.is_none();
         let transport_info = self.transport_info(timeline_start, transport);
         output.fill(0.0);
@@ -3130,6 +3275,7 @@ impl CompiledGraph {
                 .store(pending, Ordering::Release);
         }
         let release_pending = self.timeline_release_pending.load(Ordering::Acquire);
+        let mut first_failure = None;
         let idle = self.timeline_idle.load(Ordering::Relaxed) || release_pending;
         for frame_offset in 0..frames {
             if let Some(receiver) = events.as_deref_mut() {
@@ -3160,6 +3306,7 @@ impl CompiledGraph {
                             frame_offset,
                             self.note_chase_enabled.load(Ordering::Relaxed),
                             idle,
+                            offline,
                         );
                     } else if let Some(staged) = &track.staged {
                         track.render_staged_source_sample(
@@ -3168,7 +3315,7 @@ impl CompiledGraph {
                             frame_offset,
                             tempo,
                             self.note_chase_enabled.load(Ordering::Relaxed),
-                            idle,
+                            SourceRenderMode { idle, offline },
                         );
                     } else {
                         let mut left = 0.0;
@@ -3177,7 +3324,7 @@ impl CompiledGraph {
                             timeline_sample,
                             tempo,
                             self.note_chase_enabled.load(Ordering::Relaxed),
-                            idle,
+                            SourceRenderMode { idle, offline },
                             &mut left,
                             &mut right,
                         );
@@ -3208,23 +3355,25 @@ impl CompiledGraph {
             match track.kind {
                 TrackKind::Audio | TrackKind::Midi => {
                     if track.staged.is_some() {
-                        self.run_stages(
+                        first_failure = first_failure.or(self.run_stages(
                             track_index,
                             timeline_start,
                             frames,
                             offline,
                             &transport_info,
-                        );
+                        ));
                         self.finish_staged_track(track_index, timeline_start, frames, None);
                     }
                 }
-                TrackKind::Bus => self.render_bus(
-                    track_index,
-                    timeline_start,
-                    frames,
-                    offline,
-                    &transport_info,
-                ),
+                TrackKind::Bus => {
+                    first_failure = first_failure.or(self.render_bus(
+                        track_index,
+                        timeline_start,
+                        frames,
+                        offline,
+                        &transport_info,
+                    ))
+                }
                 TrackKind::Master => {}
             }
         }
@@ -3232,15 +3381,21 @@ impl CompiledGraph {
         for frame in 0..frames {
             let mut left = 0.0;
             let mut right = 0.0;
-            for (track_index, track) in self.tracks.iter().enumerate() {
-                if matches!(
-                    track.kind,
-                    TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
-                ) {
-                    let (track_left, track_right) =
-                        self.track_output_scratch[track_index][frame].load();
-                    left += track_left;
-                    right += track_right;
+            if let Some(track_index) = master_sum_target {
+                if let Some(samples) = self.track_output_scratch.get(track_index) {
+                    (left, right) = samples[frame].load();
+                }
+            } else {
+                for (track_index, track) in self.tracks.iter().enumerate() {
+                    if matches!(
+                        track.kind,
+                        TrackKind::Audio | TrackKind::Midi | TrackKind::Bus
+                    ) {
+                        let (track_left, track_right) =
+                            self.track_output_scratch[track_index][frame].load();
+                        left += track_left;
+                        right += track_right;
+                    }
                 }
             }
             if let Some(master_index) = self.master {
@@ -3273,13 +3428,13 @@ impl CompiledGraph {
             if master.hosted_chain.is_some() {
                 self.finish_hosted_track_to_output(master_index, timeline_start, frames, output);
             } else if master.staged.is_some() {
-                self.run_stages(
+                first_failure = first_failure.or(self.run_stages(
                     master_index,
                     timeline_start,
                     frames,
                     offline,
                     &transport_info,
-                );
+                ));
                 self.finish_staged_track(master_index, timeline_start, frames, Some(output));
             }
         }
@@ -3288,6 +3443,7 @@ impl CompiledGraph {
                 track.resume_after_stop.store(false, Ordering::Release);
             }
         }
+        first_failure
     }
 
     /// Mixes a bus track's sends and plug-in routes, then runs its chain.
@@ -3298,7 +3454,7 @@ impl CompiledGraph {
         frames: usize,
         offline: bool,
         transport: &SandboxTransportInfo,
-    ) {
+    ) -> Option<InstanceId> {
         let track = &self.tracks[track_index];
         for frame in 0..frames {
             let mut left = 0.0;
@@ -3351,9 +3507,11 @@ impl CompiledGraph {
                     track.apply_staged_foreign_automation(staged, timeline_sample, frame);
                 }
             }
-            self.run_stages(track_index, timeline_start, frames, offline, transport);
+            let failure = self.run_stages(track_index, timeline_start, frames, offline, transport);
             self.finish_staged_track(track_index, timeline_start, frames, None);
+            return failure;
         }
+        None
     }
 
     /// Stores one pre-fader frame and its mixed result for sends and the master.
@@ -3447,12 +3605,13 @@ impl CompiledGraph {
         frames: usize,
         offline: bool,
         transport: &SandboxTransportInfo,
-    ) {
+    ) -> Option<InstanceId> {
         use crate::bus_stage::{load, store};
         let track = &self.tracks[track_index];
         let Some(staged) = &track.staged else {
-            return;
+            return None;
         };
+        let mut first_failure = None;
         for (segment_index, segment) in staged.segments.iter().enumerate() {
             match segment {
                 StageSegment::BuiltIn { start, end } => {
@@ -3531,19 +3690,46 @@ impl CompiledGraph {
                         }
                         continue;
                     }
-                    let block = if offline {
+                    let (block, offline_failed) = if offline {
                         stage.chain.push_transport_info(*transport);
-                        stage.chain.process_bus_buffers_offline_block(
+                        match stage.chain.process_bus_buffers_offline_block_checked(
                             frames,
                             &stage.inputs,
                             &stage.outputs,
-                        )
+                        ) {
+                            Ok(
+                                float_plugin_sandbox::SandboxOfflineBlockOutcome::Ready(block)
+                                | float_plugin_sandbox::SandboxOfflineBlockOutcome::Priming(block),
+                            ) => (block, false),
+                            Err(_) => {
+                                first_failure
+                                    .get_or_insert(track.processors[stage.processor].instance_id);
+                                for bus in &stage.outputs {
+                                    for frame in 0..bus.frames() {
+                                        store(bus.left(), frame, 0.0);
+                                        if bus.channels() == 2 {
+                                            store(bus.right(), frame, 0.0);
+                                        }
+                                    }
+                                }
+                                (
+                                    float_plugin_sandbox::SandboxBusBlock {
+                                        output_frames: frames,
+                                        ready: false,
+                                    },
+                                    true,
+                                )
+                            }
+                        }
                     } else {
-                        stage.chain.process_bus_buffers_rt_block_with_transport(
-                            frames,
-                            &stage.inputs,
-                            &stage.outputs,
-                            Some(transport),
+                        (
+                            stage.chain.process_bus_buffers_rt_block_with_transport(
+                                frames,
+                                &stage.inputs,
+                                &stage.outputs,
+                                Some(transport),
+                            ),
+                            false,
                         )
                     };
                     for (position, fifos) in stage.fifos.iter().enumerate() {
@@ -3557,7 +3743,7 @@ impl CompiledGraph {
                                     left
                                 };
                                 (left, right)
-                            } else if Some(position) == stage.main_output {
+                            } else if !offline_failed && Some(position) == stage.main_output {
                                 (
                                     load(&stage.previous_left, frame),
                                     load(&stage.previous_right, frame),
@@ -3616,6 +3802,7 @@ impl CompiledGraph {
                 }
             }
         }
+        first_failure
     }
 
     /// Applies the fader stage to a staged plane and publishes the result.
@@ -4206,7 +4393,7 @@ impl CompiledTrack {
         timeline_sample: i64,
         tempo: f64,
         note_chase_enabled: bool,
-        idle: bool,
+        mode: SourceRenderMode,
         left: &mut f32,
         right: &mut f32,
     ) {
@@ -4214,9 +4401,14 @@ impl CompiledTrack {
         let mut track_right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        if !idle {
+        if !mode.idle {
             for clip in &self.clips {
-                clip.render_sample(source_sample, &mut track_left, &mut track_right);
+                clip.render_sample(
+                    source_sample,
+                    mode.offline,
+                    &mut track_left,
+                    &mut track_right,
+                );
             }
             if !self.instrument_processors.is_empty() {
                 let previous = self.last_midi_sample.swap(source_sample, Ordering::AcqRel);
@@ -4328,7 +4520,7 @@ impl CompiledTrack {
         frame_offset: usize,
         tempo: f64,
         note_chase_enabled: bool,
-        idle: bool,
+        mode: SourceRenderMode,
     ) {
         // Mute and solo silence a track at the mix point, never at its chain
         // input, so the chain stays tied to the timeline (phase 0086).
@@ -4336,7 +4528,7 @@ impl CompiledTrack {
         let mut right = 0.0;
         let source_sample = timeline_sample
             .saturating_sub(i64::from(self.compensated_delay.load(Ordering::Acquire)));
-        if !idle {
+        if !mode.idle {
             let discontinuous = if self.instrument_processors.is_empty()
                 && self.external_midi_processors.is_empty()
             {
@@ -4352,7 +4544,7 @@ impl CompiledTrack {
                 discontinuous,
             );
             for clip in &self.clips {
-                clip.render_sample(source_sample, &mut left, &mut right);
+                clip.render_sample(source_sample, mode.offline, &mut left, &mut right);
             }
             if !self.instrument_processors.is_empty() {
                 self.dispatch_builtin_midi(source_sample, note_chase_enabled, discontinuous);
@@ -4460,6 +4652,7 @@ impl CompiledTrack {
         frame_offset: usize,
         note_chase_enabled: bool,
         idle: bool,
+        offline: bool,
     ) {
         let Some(chain) = &self.hosted_chain else {
             return;
@@ -4471,7 +4664,7 @@ impl CompiledTrack {
         if !idle {
             self.queue_external_midi_events(source_sample, frame_offset, note_chase_enabled);
             for clip in &self.clips {
-                clip.render_sample(source_sample, &mut left, &mut right);
+                clip.render_sample(source_sample, offline, &mut left, &mut right);
             }
             if !self.has_external_instrument {
                 for note in &self.midi_notes {
@@ -6044,7 +6237,7 @@ impl CompiledMidiNote {
 }
 
 impl CompiledClip {
-    fn render_sample(&self, timeline_sample: i64, left: &mut f32, right: &mut f32) {
+    fn render_sample(&self, timeline_sample: i64, offline: bool, left: &mut f32, right: &mut f32) {
         if self.muted.load(Ordering::Acquire) {
             return;
         }
@@ -6079,6 +6272,21 @@ impl CompiledClip {
                 source_left
             } else {
                 precompiled[source_frame * channels + 1]
+            };
+            (source_left, source_right)
+        } else if offline {
+            // Offline rendering is not paced by the audio callback. Read from the complete
+            // mapped proxy so a distant render range cannot outrun its asynchronous RT ring.
+            let samples = self.buffer.samples();
+            let sample_index = source_frame.saturating_mul(channels);
+            let source_left = samples.get(sample_index).copied().unwrap_or(0.0);
+            let source_right = if channels == 1 {
+                source_left
+            } else {
+                samples
+                    .get(sample_index.saturating_add(1))
+                    .copied()
+                    .unwrap_or(0.0)
             };
             (source_left, source_right)
         } else {
@@ -7200,6 +7408,151 @@ mod mix_parameter_update_tests {
             graph.tracks[0].gain_db_bits.load(Ordering::Acquire),
             (-4.0_f64).to_bits(),
             "failed preflight must not partially change the live graph"
+        );
+    }
+}
+
+#[cfg(test)]
+mod offline_streaming_media_tests {
+    use super::*;
+    use float_core::{
+        AudioClipContent, Clip, ClipContent, ClipExtent, ClipFades, ClipId, ClipPlacement, Db,
+        MediaAsset, MediaStorageMode, ProjectId, SampleTime, TempoMap, TimeSignature, Track,
+        TrackId, TrackKind, TrackMixState,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn offline_audio_clip_matches_resident_media_after_streaming_ring_seek() {
+        const SAMPLE_RATE: u32 = 48_000;
+        const SOURCE_FRAMES: usize = 16_384;
+        const SEEK_FRAME: u64 = 8_192;
+        const RENDER_START: u64 = 512;
+        const RENDER_FRAMES: usize = 128;
+
+        let source = (0..SOURCE_FRAMES)
+            .map(|frame| 0.1 + frame as f32 / SOURCE_FRAMES as f32 * 0.5)
+            .collect::<Vec<_>>();
+        let temp = tempfile::tempdir().unwrap();
+        let proxy_path = temp.path().join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &proxy_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: SAMPLE_RATE,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for sample in &source {
+            writer.write_sample(*sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let media_id = float_core::MediaId::from_uuid(uuid::Uuid::from_u128(0xfeed));
+        let clip = Clip::new(
+            ClipId::from_uuid(uuid::Uuid::from_u128(0xbeef)),
+            ClipPlacement::Absolute {
+                start: SampleTime::ZERO,
+            },
+            ClipExtent::samples(SOURCE_FRAMES as i64).unwrap(),
+            ClipContent::Audio(
+                AudioClipContent::new(
+                    media_id,
+                    SampleTime::ZERO,
+                    SOURCE_FRAMES as i64,
+                    float_core::StretchMode::None,
+                )
+                .unwrap(),
+            ),
+            ClipFades::default(),
+            Db::UNITY,
+        )
+        .unwrap();
+        let track_id = TrackId::from_uuid(uuid::Uuid::from_u128(0xcafe));
+        let track = Track::with_clips(
+            track_id,
+            TrackKind::Audio,
+            "Streaming source",
+            vec![clip],
+            TrackMixState::default(),
+        );
+        let meta = float_core::ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(uuid::Uuid::from_u128(0xabcd)),
+            SAMPLE_RATE,
+            TempoMap::constant(SAMPLE_RATE, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap();
+        let project = Project::new(
+            meta,
+            vec![track],
+            float_core::MixerState::default(),
+            vec![MediaAsset::new(
+                media_id,
+                None,
+                "media/proxy/source.wav",
+                "fixture",
+                MediaStorageMode::ProxyOnlyRecovered,
+            )],
+        )
+        .unwrap();
+
+        let streaming = float_media::MediaBuffer::from_streaming(
+            float_media::StreamingProxy::open(&proxy_path, 256).unwrap(),
+        );
+        let resident =
+            float_media::MediaBuffer::new(std::sync::Arc::<[f32]>::from(source), 1, SAMPLE_RATE)
+                .unwrap();
+        let compiler = GraphCompiler::new();
+        let streaming_graph = compiler
+            .compile(
+                &project,
+                &PlaybackMedia::from([(media_id, streaming.clone())]),
+                1,
+            )
+            .unwrap();
+        let resident_graph = compiler
+            .compile(&project, &PlaybackMedia::from([(media_id, resident)]), 2)
+            .unwrap();
+
+        // Move the read-ahead window away from the render cursor and wait until
+        // that sparse request is known to be resident. The worker is then in its
+        // normal 2 ms sleep interval, making the rewind miss reproducible.
+        let seek_sample = streaming.samples()[SEEK_FRAME as usize];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while streaming.sample_at(SEEK_FRAME as usize, 0) != seek_sample {
+            assert!(
+                Instant::now() < deadline,
+                "read-ahead worker did not reach seek frame"
+            );
+            std::thread::yield_now();
+        }
+        let underruns_before = streaming.underruns();
+
+        let mut actual = vec![0.0; RENDER_FRAMES * 2];
+        let mut expected = vec![0.0; RENDER_FRAMES * 2];
+        streaming_graph
+            .render_offline_block_checked(RENDER_START, &mut actual)
+            .unwrap();
+        resident_graph
+            .render_offline_block_checked(RENDER_START, &mut expected)
+            .unwrap();
+        let underrun_delta = streaming.underruns().saturating_sub(underruns_before);
+        let first_difference = actual
+            .iter()
+            .zip(&expected)
+            .position(|(actual, expected)| actual.to_bits() != expected.to_bits());
+        eprintln!(
+            "offline streaming repro: underrun_delta={underrun_delta}, first_difference={first_difference:?}"
+        );
+
+        assert_eq!(actual, expected, "offline audio must match resident media");
+        assert_eq!(
+            underrun_delta, 0,
+            "offline reads must bypass the RT read-ahead ring"
         );
     }
 }

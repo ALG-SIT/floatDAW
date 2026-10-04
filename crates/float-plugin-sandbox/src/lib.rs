@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "vst3-child", feature = "au-child"))]
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
@@ -289,6 +290,35 @@ pub enum SandboxError {
     UnknownParameter(String),
 }
 
+/// VST3 process mode selected when an SDK-backed child starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vst3ProcessMode {
+    /// Device-paced processing. This remains the default for live graphs.
+    #[default]
+    Realtime,
+    /// Non-realtime processing used by offline file renders.
+    Offline,
+}
+
+impl Vst3ProcessMode {
+    /// Returns the child-process argument spelling for this mode.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Realtime => "realtime",
+            Self::Offline => "offline",
+        }
+    }
+
+    /// Parses a command-line spelling supported by the VST3 child.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "realtime" => Some(Self::Realtime),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+}
+
 /// Preparation values used when starting an SDK-backed child.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SandboxPrepareOptions {
@@ -296,6 +326,10 @@ pub struct SandboxPrepareOptions {
     pub sample_rate: f64,
     /// Maximum processing block in frames.
     pub max_block_frames: usize,
+    /// VST3 processing mode for this child.
+    pub vst3_process_mode: Vst3ProcessMode,
+    /// Request Audio Unit's `kAudioUnitProperty_OfflineRender` before initialize.
+    pub offline_rendering: bool,
     /// Bounded child startup wait.
     pub startup_timeout: Duration,
 }
@@ -305,6 +339,8 @@ impl Default for SandboxPrepareOptions {
         Self {
             sample_rate: 48_000.0,
             max_block_frames: DEFAULT_SANDBOX_BLOCK_FRAMES,
+            vst3_process_mode: Vst3ProcessMode::Realtime,
+            offline_rendering: false,
             startup_timeout: SANDBOX_STARTUP_TIMEOUT,
         }
     }
@@ -399,6 +435,7 @@ pub struct SandboxSupervisor {
 /// On Windows the wait wakes for Win32 messages too, in 1 ms slices, so plug-in
 /// threads that `SendMessage` to main-thread windows are serviced immediately
 /// instead of once per command-poll period.
+#[cfg(feature = "vst3-child")]
 fn recv_vst3_command(
     commands: &std::sync::mpsc::Receiver<String>,
     timeout: Duration,
@@ -726,6 +763,28 @@ pub struct SandboxBusBlock {
     pub output_frames: usize,
     /// Whether those frames came from a healthy child output.
     pub ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SandboxBlockStatus {
+    Ready,
+    Priming,
+    Failed,
+}
+
+/// Result of a checked non-RT sandbox block transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxOfflineBlockOutcome {
+    /// The preceding child block was copied into the output buses.
+    Ready(SandboxBusBlock),
+    /// The offline sequence is still inside the reset/rebase latency prefix.
+    Priming(SandboxBusBlock),
+}
+
+/// An offline sandbox block failed validation, health checks, or its bounded wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxOfflineBlockError {
+    output_frames: usize,
 }
 
 /// Engine-owned bus buffer that can cross the sandbox boundary from `&self`.
@@ -1118,6 +1177,9 @@ struct ReadyMessage {
     /// instrument, so this is deliberately narrower than `accepts_midi`.
     #[serde(default)]
     is_instrument: bool,
+    /// Whether the child confirmed its requested non-realtime rendering mode.
+    #[serde(default)]
+    offline_rendering_enabled: Option<bool>,
 }
 
 /// Wait-free host-side bridge for one stereo sandbox tenant.
@@ -1127,6 +1189,7 @@ pub struct SandboxGainChain {
     transport: SandboxTransport,
     child: Mutex<Option<Child>>,
     cross_process: bool,
+    reset_requires_control_thread: bool,
     monitor: Mutex<SandboxHealthMonitor>,
     input_sequence: AtomicU64,
     output_sequence: AtomicU64,
@@ -1151,6 +1214,7 @@ pub struct SandboxGainChain {
     bus_outputs: Vec<SandboxBusDescriptor>,
     accepts_midi: bool,
     is_instrument: bool,
+    offline_rendering_enabled: Option<bool>,
     control_tx: Mutex<Option<std::sync::mpsc::SyncSender<String>>>,
     control_rx: Mutex<Option<std::sync::mpsc::Receiver<String>>>,
     control_request_lock: Mutex<()>,
@@ -1208,6 +1272,9 @@ const SANDBOX_CONTROL_TIMEOUT: Duration = Duration::from_millis(750);
 /// .nki and its sample headers synchronously), which takes tens of seconds for
 /// large libraries.
 const SANDBOX_STATE_TIMEOUT: Duration = Duration::from_secs(90);
+/// VST3 reset must wait for the processing worker to quiesce before cycling
+/// component activation on the child control thread.
+const SANDBOX_VST3_RESET_TIMEOUT: Duration = Duration::from_secs(100);
 /// Native editor commands run on the child's main thread, which vendor UI
 /// toolkits (Qt, JUCE, NI's GUI) can occupy for seconds: Kontakt 8 needs well
 /// over a second to create its view and blocks while loading an instrument.
@@ -1451,6 +1518,7 @@ impl SandboxGainChain {
             Some(child),
             stdin,
             Some(reader),
+            false,
         ))
     }
 
@@ -1524,7 +1592,9 @@ impl SandboxGainChain {
             .arg("--sample-rate")
             .arg(options.sample_rate.to_string())
             .arg("--max-block")
-            .arg(options.max_block_frames.to_string());
+            .arg(options.max_block_frames.to_string())
+            .arg("--vst3-process-mode")
+            .arg(options.vst3_process_mode.as_str());
         if let Some(class_id) = class_id {
             command.arg("--vst3-class").arg(class_id);
         }
@@ -1557,6 +1627,7 @@ impl SandboxGainChain {
             Some(child),
             stdin,
             Some(_reader),
+            true,
         ))
     }
 
@@ -1587,7 +1658,9 @@ impl SandboxGainChain {
             .arg("--sample-rate")
             .arg(options.sample_rate.to_string())
             .arg("--max-block")
-            .arg(options.max_block_frames.to_string());
+            .arg(options.max_block_frames.to_string())
+            .arg("--offline-rendering")
+            .arg(options.offline_rendering.to_string());
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1606,6 +1679,7 @@ impl SandboxGainChain {
             Some(child),
             stdin,
             Some(reader),
+            false,
         ))
     }
 
@@ -1622,11 +1696,13 @@ impl SandboxGainChain {
                 bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
                 accepts_midi: false,
                 is_instrument: false,
+                offline_rendering_enabled: None,
             },
             DEFAULT_SANDBOX_BLOCK_FRAMES,
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -1637,6 +1713,7 @@ impl SandboxGainChain {
         child: Option<Child>,
         stdin: Option<ChildStdin>,
         stdout: Option<BufReader<ChildStdout>>,
+        reset_requires_control_thread: bool,
     ) -> Self {
         transport.initialize_bus_descriptors(&ready.bus_inputs, &ready.bus_outputs);
         let cross_process = child.is_some();
@@ -1656,6 +1733,7 @@ impl SandboxGainChain {
             transport,
             child: Mutex::new(child),
             cross_process,
+            reset_requires_control_thread,
             monitor: Mutex::new(SandboxHealthMonitor::new()),
             input_sequence: AtomicU64::new(0),
             output_sequence: AtomicU64::new(0),
@@ -1680,6 +1758,7 @@ impl SandboxGainChain {
             bus_outputs: ready.bus_outputs,
             accepts_midi: ready.accepts_midi,
             is_instrument: ready.is_instrument,
+            offline_rendering_enabled: ready.offline_rendering_enabled,
             control_tx: Mutex::new(control_tx),
             control_rx: Mutex::new(control_rx),
             control_request_lock: Mutex::new(()),
@@ -1689,6 +1768,15 @@ impl SandboxGainChain {
     /// Returns the parameters supported by the child process plug-in.
     pub fn plugin_parameters(&self) -> &[SandboxParameterInfo] {
         &self.plugin_parameters
+    }
+
+    /// Returns whether the child confirmed the requested offline render mode.
+    ///
+    /// `None` means the child was not asked to use offline mode or predates
+    /// this readiness field. `Some(false)` identifies an explicit realtime
+    /// fallback by a backend that does not support offline rendering.
+    pub fn offline_rendering_enabled(&self) -> Option<bool> {
+        self.offline_rendering_enabled
     }
 
     /// Returns the fixed input and sidechain bus layout reported by the child.
@@ -1829,7 +1917,12 @@ impl SandboxGainChain {
             self.last_block_valid.store(false, Ordering::Release);
             self.last_block_frames.store(0, Ordering::Release);
         } else {
-            let response = self.send_command_and_wait("reset\n")?;
+            let timeout = if self.reset_requires_control_thread {
+                SANDBOX_VST3_RESET_TIMEOUT
+            } else {
+                SANDBOX_CONTROL_TIMEOUT
+            };
+            let response = self.send_command_and_wait_timeout("reset\n", timeout)?;
             if response != "ok" {
                 return Err(SandboxError::SharedMemory(format!(
                     "offline processor reset failed: {response}"
@@ -1840,7 +1933,7 @@ impl SandboxGainChain {
         self.last_block_valid.store(false, Ordering::Release);
         self.last_block_frames.store(0, Ordering::Release);
         // Clear held voices on instruments before the first new render event.
-        // AudioUnitReset/VST3 processing cycling also resets DSP, but some
+        // AudioUnitReset/VST3 control-thread activation cycling also resets DSP, but some
         // sample instruments keep voices alive across those lifecycle calls.
         for channel in 0..16_u8 {
             for controller in [120_u8, 123_u8] {
@@ -1850,6 +1943,24 @@ impl SandboxGainChain {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Rebases host-side sequencing after offline warmup without resetting the plug-in.
+    ///
+    /// Call only from an offline service thread after warmup input has stopped.
+    /// This waits for the final published block, then treats all warmup output as
+    /// pre-render history and invalidates the cached block shape. It does not send
+    /// a command to the child or alter plug-in state.
+    pub fn rebase_offline_render_after_warmup(&self) -> Result<(), SandboxError> {
+        let base = self.input_sequence.load(Ordering::Acquire);
+        if self.cross_process && !self.wait_for_output_offline(base) {
+            return Err(SandboxError::Unhealthy);
+        }
+        self.offline_render_base.store(base, Ordering::Release);
+        self.output_sequence.store(base, Ordering::Release);
+        self.last_block_valid.store(false, Ordering::Release);
+        self.last_block_frames.store(0, Ordering::Release);
         Ok(())
     }
 
@@ -3052,7 +3163,10 @@ impl SandboxGainChain {
         outputs: &mut [SandboxOutputBus<'_>],
     ) -> SandboxBusBlock {
         let output_frames = self.last_block_frames.load(Ordering::Acquire);
-        let ready = self.process_buses_rt_impl(frames, inputs, outputs);
+        let ready = matches!(
+            self.process_buses_rt_impl(frames, inputs, outputs),
+            SandboxBlockStatus::Ready
+        );
         SandboxBusBlock {
             output_frames,
             ready,
@@ -3070,6 +3184,14 @@ impl SandboxGainChain {
         outputs: &mut [SandboxOutputBus<'_>],
     ) -> SandboxBusBlock {
         self.process_offline_block_generic(frames, inputs, outputs)
+            .map(|outcome| match outcome {
+                SandboxOfflineBlockOutcome::Ready(block)
+                | SandboxOfflineBlockOutcome::Priming(block) => block,
+            })
+            .unwrap_or_else(|error| SandboxBusBlock {
+                output_frames: error.output_frames,
+                ready: false,
+            })
     }
 
     /// Offline variant of [`Self::process_bus_buffers_rt_block`] with a bounded wait.
@@ -3081,6 +3203,24 @@ impl SandboxGainChain {
         inputs: &[SandboxBusBuffer],
         outputs: &[SandboxBusBuffer],
     ) -> SandboxBusBlock {
+        self.process_offline_block_generic(frames, inputs, &mut AtomicSinks(outputs))
+            .map(|outcome| match outcome {
+                SandboxOfflineBlockOutcome::Ready(block)
+                | SandboxOfflineBlockOutcome::Priming(block) => block,
+            })
+            .unwrap_or_else(|error| SandboxBusBlock {
+                output_frames: error.output_frames,
+                ready: false,
+            })
+    }
+
+    /// Checked offline variant that distinguishes expected reset latency from a real failure.
+    pub fn process_bus_buffers_offline_block_checked(
+        &self,
+        frames: usize,
+        inputs: &[SandboxBusBuffer],
+        outputs: &[SandboxBusBuffer],
+    ) -> Result<SandboxOfflineBlockOutcome, SandboxOfflineBlockError> {
         self.process_offline_block_generic(frames, inputs, &mut AtomicSinks(outputs))
     }
 
@@ -3102,7 +3242,10 @@ impl SandboxGainChain {
         outputs: &[SandboxBusBuffer],
     ) -> SandboxBusBlock {
         let output_frames = self.last_block_frames.load(Ordering::Acquire);
-        let ready = self.process_buses_rt_impl(frames, inputs, &mut AtomicSinks(outputs));
+        let ready = matches!(
+            self.process_buses_rt_impl(frames, inputs, &mut AtomicSinks(outputs)),
+            SandboxBlockStatus::Ready
+        );
         SandboxBusBlock {
             output_frames,
             ready,
@@ -3128,7 +3271,7 @@ impl SandboxGainChain {
         frames: usize,
         inputs: &S,
         outputs: &mut O,
-    ) -> SandboxBusBlock {
+    ) -> Result<SandboxOfflineBlockOutcome, SandboxOfflineBlockError> {
         let output_frames = self.last_block_frames.load(Ordering::Acquire);
         let sequence = self
             .input_sequence
@@ -3140,10 +3283,7 @@ impl SandboxGainChain {
                 .store(frames.min(self.block_frames), Ordering::Release);
             self.last_block_valid.store(false, Ordering::Release);
             outputs.zero(output_frames);
-            return SandboxBusBlock {
-                output_frames,
-                ready: false,
-            };
+            return Err(SandboxOfflineBlockError { output_frames });
         }
         if sequence > 1 && !self.wait_for_output_offline(sequence.saturating_sub(1)) {
             self.record_invalid_bus_block(frames);
@@ -3151,13 +3291,10 @@ impl SandboxGainChain {
                 .store(frames.min(self.block_frames), Ordering::Release);
             self.last_block_valid.store(false, Ordering::Release);
             outputs.zero(output_frames);
-            return SandboxBusBlock {
-                output_frames,
-                ready: false,
-            };
+            return Err(SandboxOfflineBlockError { output_frames });
         }
-        let ready = self.process_buses_rt_impl(frames, inputs, outputs);
-        if ready {
+        let status = self.process_buses_rt_impl(frames, inputs, outputs);
+        if status == SandboxBlockStatus::Ready {
             let expected = sequence.saturating_sub(1);
             if expected != 0 {
                 let previous_frames =
@@ -3167,16 +3304,20 @@ impl SandboxGainChain {
                         .min(MAX_SANDBOX_BLOCK_FRAMES as u32) as usize;
                 if !self.wait_for_output_offline(expected) {
                     outputs.zero(previous_frames);
-                    return SandboxBusBlock {
+                    return Err(SandboxOfflineBlockError {
                         output_frames: previous_frames,
-                        ready: false,
-                    };
+                    });
                 }
             }
         }
-        SandboxBusBlock {
+        let block = SandboxBusBlock {
             output_frames,
-            ready,
+            ready: status == SandboxBlockStatus::Ready,
+        };
+        match status {
+            SandboxBlockStatus::Ready => Ok(SandboxOfflineBlockOutcome::Ready(block)),
+            SandboxBlockStatus::Priming => Ok(SandboxOfflineBlockOutcome::Priming(block)),
+            SandboxBlockStatus::Failed => Err(SandboxOfflineBlockError { output_frames }),
         }
     }
 
@@ -3196,7 +3337,7 @@ impl SandboxGainChain {
         frames: usize,
         inputs: &S,
         outputs: &mut O,
-    ) -> bool {
+    ) -> SandboxBlockStatus {
         let output_frames = self
             .last_block_frames
             .swap(frames.min(self.block_frames), Ordering::AcqRel);
@@ -3209,7 +3350,7 @@ impl SandboxGainChain {
         {
             self.record_invalid_bus_block(frames);
             outputs.zero(output_frames);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         let active_input_count = self
             .bus_inputs
@@ -3233,18 +3374,18 @@ impl SandboxGainChain {
         {
             self.record_invalid_bus_block(frames);
             outputs.zero(output_frames);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         if inputs.count() != active_input_count || outputs.count() != active_output_count {
             self.record_invalid_bus_block(frames);
             outputs.zero(output_frames);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         for position in 0..inputs.count() {
             let Some(descriptor) = self.bus_inputs.iter().filter(|d| d.active).nth(position) else {
                 self.record_invalid_bus_block(frames);
                 outputs.zero(output_frames);
-                return false;
+                return SandboxBlockStatus::Failed;
             };
             if inputs.index(position) != descriptor.index
                 || inputs.channels(position) != descriptor.channels
@@ -3253,7 +3394,7 @@ impl SandboxGainChain {
             {
                 self.record_invalid_bus_block(frames);
                 outputs.zero(output_frames);
-                return false;
+                return SandboxBlockStatus::Failed;
             }
         }
         for position in 0..outputs.count() {
@@ -3261,7 +3402,7 @@ impl SandboxGainChain {
             else {
                 self.record_invalid_bus_block(frames);
                 outputs.zero(output_frames);
-                return false;
+                return SandboxBlockStatus::Failed;
             };
             if outputs.index(position) != descriptor.index
                 || outputs.channels(position) != descriptor.channels
@@ -3270,13 +3411,13 @@ impl SandboxGainChain {
             {
                 self.record_invalid_bus_block(frames);
                 outputs.zero(output_frames);
-                return false;
+                return SandboxBlockStatus::Failed;
             }
         }
         if self.health() != PluginHealth::Available {
             self.record_invalid_bus_block(frames);
             outputs.zero(output_frames);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         let sequence = self.advance_input_sequence();
         self.input_block
@@ -3347,7 +3488,7 @@ impl SandboxGainChain {
         if expected <= self.offline_render_base.load(Ordering::Acquire) {
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
-            return false;
+            return SandboxBlockStatus::Priming;
         }
         if self.transport.output_sequence().load(Ordering::Acquire) < expected
             || !self.transport.has_output_block(expected)
@@ -3355,12 +3496,12 @@ impl SandboxGainChain {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         if !previous_valid {
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         let previous_frames = self
             .transport
@@ -3383,11 +3524,11 @@ impl SandboxGainChain {
             self.underruns.fetch_add(1, Ordering::AcqRel);
             outputs.zero(output_frames);
             self.last_block_valid.store(true, Ordering::Release);
-            return false;
+            return SandboxBlockStatus::Failed;
         }
         self.output_sequence.store(expected, Ordering::Release);
         self.last_block_valid.store(true, Ordering::Release);
-        true
+        SandboxBlockStatus::Ready
     }
 
     fn record_invalid_bus_block(&self, frames: usize) {
@@ -3618,7 +3759,7 @@ enum PluginWorkerCommand {
     Load(PathBuf, std::sync::mpsc::SyncSender<String>),
     Parameter(u32, std::sync::mpsc::SyncSender<String>),
     RestoreProcessor(u32, f64, std::sync::mpsc::SyncSender<String>),
-    Reset(std::sync::mpsc::SyncSender<String>),
+    AudioUnitReset(std::sync::mpsc::SyncSender<String>),
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     WindowClosed,
     WindowClosedSync(std::sync::mpsc::SyncSender<String>),
@@ -3697,6 +3838,7 @@ fn editor_close_diagnostic_category(response: &str) -> &'static str {
 }
 
 #[derive(Default)]
+#[cfg(feature = "vst3-child")]
 struct Vst3EditorStageTimings {
     loop_prefix: Duration,
     accessory_policy: Duration,
@@ -3714,16 +3856,17 @@ struct Vst3EditorStageTimings {
     close_boundary: Duration,
 }
 
+#[cfg(feature = "vst3-child")]
 fn diagnostic_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
 unsafe extern "C" {
     fn float_vst3_view_on_size(view: *mut std::ffi::c_void, width: i32, height: i32) -> i32;
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
 unsafe extern "C" fn float_native_vst3_resize(
     context: *mut std::ffi::c_void,
     width: i32,
@@ -3734,7 +3877,7 @@ unsafe extern "C" fn float_native_vst3_resize(
     unsafe { float_vst3_view_on_size(context, width, height) }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "vst3-child", windows))]
 unsafe extern "C" {
     fn float_vst3_view_check_size_constraint(
         view: *mut std::ffi::c_void,
@@ -3744,7 +3887,7 @@ unsafe extern "C" {
     fn float_vst3_view_set_content_scale_factor(view: *mut std::ffi::c_void, factor: f32) -> i32;
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "vst3-child", windows))]
 unsafe extern "C" fn float_native_vst3_constrain(
     context: *mut std::ffi::c_void,
     width: *mut i32,
@@ -3753,12 +3896,12 @@ unsafe extern "C" fn float_native_vst3_constrain(
     unsafe { float_vst3_view_check_size_constraint(context, width, height) }
 }
 
-#[cfg(windows)]
+#[cfg(all(feature = "vst3-child", windows))]
 unsafe extern "C" fn float_native_vst3_scale(context: *mut std::ffi::c_void, factor: f32) -> i32 {
     unsafe { float_vst3_view_set_content_scale_factor(context, factor) }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(feature = "vst3-child", any(target_os = "macos", windows)))]
 unsafe extern "C" fn float_native_vst3_resize_window(
     context: *mut std::ffi::c_void,
     width: i32,
@@ -4329,6 +4472,7 @@ pub fn run_multibus_audio_child(path: impl AsRef<Path>) -> Result<(), SandboxErr
         bus_outputs: outputs,
         accepts_midi: false,
         is_instrument: false,
+        offline_rendering_enabled: None,
     };
     println!("ready {}", serde_json::to_string(&ready).unwrap());
     std::io::stdout().flush()?;
@@ -4600,6 +4744,7 @@ pub fn run_vst3_audio_child(
     run_vst3_audio_child_with_options(path, bundle, class_id, SandboxPrepareOptions::default())
 }
 
+#[cfg(feature = "vst3-child")]
 fn run_vst3_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
     mut processor: float_vst3::Vst3Processor,
@@ -4662,12 +4807,8 @@ fn run_vst3_processor_worker(
                         "error restore_queue_full".to_owned()
                     });
                 }
-                PluginWorkerCommand::Reset(response) => {
-                    let result = processor.reset().map_err(|error| error.to_string());
-                    let _ = response.send(match result {
-                        Ok(()) => "ok".to_owned(),
-                        Err(error) => format!("error {error}"),
-                    });
+                PluginWorkerCommand::AudioUnitReset(response) => {
+                    let _ = response.send("error VST3 reset must run on control thread".to_owned());
                 }
                 PluginWorkerCommand::WindowClosed => {
                     transport.push_editor_event(SandboxEditorEvent {
@@ -4854,6 +4995,7 @@ fn run_vst3_processor_worker(
     Ok(())
 }
 
+#[cfg(feature = "vst3-child")]
 fn pause_vst3_worker(transport: &SandboxTransport) -> Result<(), SandboxError> {
     transport
         .restart_component_flags()
@@ -4878,14 +5020,144 @@ fn pause_vst3_worker(transport: &SandboxTransport) -> Result<(), SandboxError> {
     Ok(())
 }
 
+#[cfg(feature = "vst3-child")]
 fn resume_vst3_worker(transport: &SandboxTransport) {
     transport
         .restart_component_flags()
         .fetch_and(!RESTART_PAUSE_REQUEST, Ordering::AcqRel);
 }
 
+#[cfg(feature = "vst3-child")]
+fn finish_vst3_control_operation_while_paused(
+    transport: &SandboxTransport,
+    operation: impl FnOnce() -> Result<(), SandboxError>,
+) -> Result<(), SandboxError> {
+    if transport.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
+        return Err(SandboxError::Unhealthy);
+    }
+    match operation() {
+        Ok(()) => {
+            resume_vst3_worker(transport);
+            Ok(())
+        }
+        Err(error) => {
+            // A failed lifecycle operation may leave the component inactive
+            // or partially restarted. Do not let the worker resume it.
+            transport.health().store(HEALTH_CRASHED, Ordering::Release);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(feature = "vst3-child")]
+fn restart_vst3_component_on_main(
+    editor_host: &float_vst3::Vst3EditorHost,
+    transport: &SandboxTransport,
+) -> Result<(), SandboxError> {
+    pause_vst3_worker(transport)?;
+    finish_vst3_control_operation_while_paused(transport, || {
+        editor_host
+            .restart_component()
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        publish_vst3_latency(transport, editor_host.latency_samples());
+        Ok(())
+    })
+}
+
+#[cfg(all(test, feature = "vst3-child"))]
+mod vst3_control_reset_tests {
+    use super::*;
+
+    fn spawn_pausing_worker(
+        path: PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let observer = SandboxTransport::open_observer(path).expect("open transport observer");
+            let flags = observer.restart_component_flags();
+            loop {
+                let current = flags.load(Ordering::Acquire);
+                if current & RESTART_PAUSE_REQUEST != 0 {
+                    flags.fetch_or(RESTART_PAUSED, Ordering::AcqRel);
+                    while flags.load(Ordering::Acquire) & RESTART_PAUSE_REQUEST != 0 {
+                        if stop.load(Ordering::Acquire)
+                            || observer.health().load(Ordering::Acquire) == HEALTH_CRASHED
+                        {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                    flags.fetch_and(!RESTART_PAUSED, Ordering::AcqRel);
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        })
+    }
+
+    fn pause_test_worker(transport: &SandboxTransport) {
+        transport
+            .restart_component_flags()
+            .fetch_or(RESTART_PAUSE_REQUEST, Ordering::AcqRel);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport.restart_component_flags().load(Ordering::Acquire) & RESTART_PAUSED == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not acknowledge pause"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn control_reset_runs_after_worker_pause_on_calling_thread() {
+        let transport = SandboxTransport::create(0).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = spawn_pausing_worker(transport.path().to_owned(), stop.clone());
+        let control_thread = std::thread::current().id();
+        let control_flags = transport.restart_component_flags();
+        pause_test_worker(&transport);
+
+        finish_vst3_control_operation_while_paused(&transport, || {
+            assert_eq!(std::thread::current().id(), control_thread);
+            assert_ne!(control_flags.load(Ordering::Acquire) & RESTART_PAUSED, 0);
+            Ok(())
+        })
+        .unwrap();
+
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(
+            control_flags.load(Ordering::Acquire) & (RESTART_PAUSE_REQUEST | RESTART_PAUSED),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_control_reset_crashes_child_without_resuming_worker() {
+        let transport = SandboxTransport::create(0).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = spawn_pausing_worker(transport.path().to_owned(), stop.clone());
+        let flags = transport.restart_component_flags();
+        pause_test_worker(&transport);
+
+        let result = finish_vst3_control_operation_while_paused(&transport, || {
+            Err(SandboxError::SharedMemory("restart failed".to_owned()))
+        });
+        assert!(result.is_err());
+        assert_eq!(transport.health().load(Ordering::Acquire), HEALTH_CRASHED);
+        assert_ne!(flags.load(Ordering::Acquire) & RESTART_PAUSE_REQUEST, 0);
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+    }
+}
+
+#[cfg(feature = "vst3-child")]
 const VST3_RESTART_LATENCY_CHANGED: u32 = 1 << 3;
 
+#[cfg(feature = "vst3-child")]
 fn publish_vst3_latency(transport: &SandboxTransport, raw_latency: u32) {
     let is_clamped = raw_latency > MAX_SANDBOX_LATENCY_SAMPLES as u32;
     transport.child_delay_samples().store(
@@ -4900,6 +5172,7 @@ fn publish_vst3_latency(transport: &SandboxTransport, raw_latency: u32) {
         .store(raw_latency, Ordering::Release);
 }
 
+#[cfg(feature = "vst3-child")]
 fn service_vst3_parameter_changes_on_main(
     editor_host: &float_vst3::Vst3EditorHost,
 ) -> Result<(), SandboxError> {
@@ -4909,6 +5182,7 @@ fn service_vst3_parameter_changes_on_main(
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))
 }
 
+#[cfg(feature = "vst3-child")]
 fn service_vst3_restart_on_main(
     editor_host: &float_vst3::Vst3EditorHost,
     transport: &SandboxTransport,
@@ -4994,6 +5268,7 @@ fn service_vst3_restart_on_main(
     result
 }
 
+#[cfg(feature = "vst3-child")]
 fn detach_view_before_window_drop(
     attached: &mut bool,
     detach_view: impl FnOnce(),
@@ -5008,6 +5283,7 @@ fn detach_view_before_window_drop(
 }
 
 /// Tracks whether an IPlugView is attached to its child-owned native content view.
+#[cfg(feature = "vst3-child")]
 struct AttachedVst3View {
     view: float_vst3::Vst3View,
     attached: bool,
@@ -5015,6 +5291,7 @@ struct AttachedVst3View {
     native_window: *mut std::ffi::c_void,
 }
 
+#[cfg(feature = "vst3-child")]
 impl AttachedVst3View {
     fn new(view: float_vst3::Vst3View) -> Self {
         Self {
@@ -5115,6 +5392,7 @@ impl AttachedVst3View {
     }
 }
 
+#[cfg(feature = "vst3-child")]
 impl std::ops::Deref for AttachedVst3View {
     type Target = float_vst3::Vst3View;
 
@@ -5123,13 +5401,14 @@ impl std::ops::Deref for AttachedVst3View {
     }
 }
 
+#[cfg(feature = "vst3-child")]
 impl Drop for AttachedVst3View {
     fn drop(&mut self) {
         self.detach();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vst3-child"))]
 mod vst3_native_view_lifecycle_tests {
     use super::*;
 
@@ -5233,6 +5512,7 @@ mod vst3_native_view_lifecycle_tests {
 }
 
 /// Runs an SDK-backed VST3 audio child with explicit project preparation settings.
+#[cfg(feature = "vst3-child")]
 pub fn run_vst3_audio_child_with_options(
     path: impl AsRef<Path>,
     bundle: impl AsRef<Path>,
@@ -5255,12 +5535,16 @@ pub fn run_vst3_audio_child_with_options(
         .restart_component_flags()
         .store(0, Ordering::Release);
     let restart_flags_ptr = transport.restart_component_flags() as *const AtomicU32 as *mut u32;
-    let mut processor = float_vst3::Vst3Processor::load_class(
+    let mut processor = float_vst3::Vst3Processor::load_class_with_process_mode(
         bundle.as_ref(),
         class_id,
         options.sample_rate,
         options.max_block_frames as i32,
         restart_flags_ptr,
+        match options.vst3_process_mode {
+            Vst3ProcessMode::Realtime => float_vst3::Vst3ProcessMode::Realtime,
+            Vst3ProcessMode::Offline => float_vst3::Vst3ProcessMode::Offline,
+        },
     )
     .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
     #[cfg(any(target_os = "macos", windows))]
@@ -5304,6 +5588,8 @@ pub fn run_vst3_audio_child_with_options(
         bus_outputs: vst3_ready_bus_descriptors(&processor, SandboxBusDirection::Output),
         accepts_midi: processor.event_input_bus_count() > 0,
         is_instrument: processor.audio_input_bus_count() == 0,
+        offline_rendering_enabled: (options.vst3_process_mode == Vst3ProcessMode::Offline)
+            .then_some(true),
     };
     writeln!(
         protocol_stdout,
@@ -5436,7 +5722,8 @@ pub fn run_vst3_audio_child_with_options(
                     editor_visible = false;
                     worker_request(&worker_tx, PluginWorkerCommand::Quit)
                 }
-                "reset" => worker_request(&worker_tx, PluginWorkerCommand::Reset),
+                "reset" => restart_vst3_component_on_main(&editor_host, &observer)
+                    .map_or_else(|error| format!("error {error}"), |_| "ok".to_owned()),
                 "save" => match pause_vst3_worker(&observer) {
                     Ok(()) => {
                         let result = editor_host
@@ -5785,6 +6072,7 @@ pub fn run_au_audio_child(path: impl AsRef<Path>, component_id: &str) -> Result<
     run_au_audio_child_with_options(path, component_id, SandboxPrepareOptions::default())
 }
 
+#[cfg(feature = "au-child")]
 fn run_au_processor_worker(
     transport: Pin<Box<SandboxTransport>>,
     mut processor: float_au::AuProcessor,
@@ -5849,7 +6137,7 @@ fn run_au_processor_worker(
                         Err(error) => format!("error {error}"),
                     });
                 }
-                PluginWorkerCommand::Reset(response) => {
+                PluginWorkerCommand::AudioUnitReset(response) => {
                     let result = processor.reset().map_err(|error| error.to_string());
                     let _ = response.send(match result {
                         Ok(()) => "ok".to_owned(),
@@ -6090,6 +6378,7 @@ fn separate_plugin_stdout() -> io::Result<File> {
 }
 
 /// Runs an AUv2 audio child with explicit project preparation settings.
+#[cfg(feature = "au-child")]
 pub fn run_au_audio_child_with_options(
     path: impl AsRef<Path>,
     component_id: &str,
@@ -6107,12 +6396,31 @@ pub fn run_au_audio_child_with_options(
     let mut protocol_stdout = std::io::stdout();
     let descriptor = float_au::AuDescriptor::from_stable_id(component_id)
         .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
-    let mut processor = float_au::AuProcessor::instantiate(
-        &descriptor,
-        options.sample_rate,
-        options.max_block_frames as u32,
-    )
-    .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+    let (mut processor, offline_rendering_enabled) = if options.offline_rendering {
+        let (processor, outcome) = float_au::AuProcessor::instantiate_with_render_mode(
+            &descriptor,
+            options.sample_rate,
+            options.max_block_frames as u32,
+            float_au::AuRenderMode::Offline,
+        )
+        .map_err(|error| SandboxError::SharedMemory(error.to_string()))?;
+        let enabled = match outcome {
+            float_au::AuRenderModeOutcome::OfflineEnabled => Some(true),
+            float_au::AuRenderModeOutcome::OfflineUnsupported { .. } => Some(false),
+            float_au::AuRenderModeOutcome::Realtime => Some(false),
+        };
+        (processor, enabled)
+    } else {
+        (
+            float_au::AuProcessor::instantiate(
+                &descriptor,
+                options.sample_rate,
+                options.max_block_frames as u32,
+            )
+            .map_err(|error| SandboxError::SharedMemory(error.to_string()))?,
+            None,
+        )
+    };
     #[cfg(target_os = "macos")]
     native_editor::NativeEditor::prepare_appkit();
     processor.set_editor_event_sink(
@@ -6148,6 +6456,7 @@ pub fn run_au_audio_child_with_options(
         bus_outputs: au_ready_bus_descriptors(&processor, SandboxBusDirection::Output),
         accepts_midi: descriptor.accepts_midi(),
         is_instrument: descriptor.is_instrument(),
+        offline_rendering_enabled,
     };
     writeln!(
         protocol_stdout,
@@ -6184,6 +6493,10 @@ pub fn run_au_audio_child_with_options(
     while child_process_health_allows_work(observer.health().load(Ordering::Acquire)) {
         #[cfg(target_os = "macos")]
         native_editor::NativeEditor::maintain_accessory_policy();
+        // Audio Units may dispatch asynchronous instrument work from their
+        // processing worker onto this child's main queue, even with no editor open.
+        #[cfg(target_os = "macos")]
+        native_editor::NativeEditor::pump_main_run_loop();
         if parent.parent_is_gone() {
             observer.health().store(HEALTH_CRASHED, Ordering::Release);
             break;
@@ -6219,7 +6532,7 @@ pub fn run_au_audio_child_with_options(
                 }
                 "reset" => worker_request_pumping(
                     &worker_tx,
-                    PluginWorkerCommand::Reset,
+                    PluginWorkerCommand::AudioUnitReset,
                     SANDBOX_CONTROL_TIMEOUT,
                 ),
                 "save" => worker_request_pumping(
@@ -7487,6 +7800,7 @@ fn parse_ready_json(line: &str) -> Option<ReadyMessage> {
                 bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
                 accepts_midi: false,
                 is_instrument: false,
+                offline_rendering_enabled: None,
             })
         }
         (Some("ready"), None, None, None) => Some(ReadyMessage {
@@ -7496,8 +7810,29 @@ fn parse_ready_json(line: &str) -> Option<ReadyMessage> {
             bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
             accepts_midi: false,
             is_instrument: false,
+            offline_rendering_enabled: None,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod offline_mode_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn ready_message_preserves_explicit_offline_mode_fallback() {
+        let ready = parse_ready_json(
+            r#"ready {"latency":0,"parameters":[],"offline_rendering_enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(ready.offline_rendering_enabled, Some(false));
+    }
+
+    #[test]
+    fn older_ready_message_leaves_offline_mode_unverified() {
+        let ready = parse_ready_json(r#"ready {"latency":0,"parameters":[]}"#).unwrap();
+        assert_eq!(ready.offline_rendering_enabled, None);
     }
 }
 
@@ -8015,6 +8350,74 @@ mod discover_host_binary_tests {
         assert_eq!(
             discover_host_binary_in(None, Some(bin.join("float-desktop")), temp.path(), false),
             Some(raw)
+        );
+    }
+}
+
+#[cfg(test)]
+mod offline_block_result_tests {
+    use super::*;
+
+    #[test]
+    fn checked_offline_result_allows_only_the_expected_priming_prefix() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let frames = chain.block_frames();
+        let input = SandboxBusBuffer::new(0, 2, frames);
+        let output = SandboxBusBuffer::new(0, 2, frames);
+        chain.rebase_offline_render_after_warmup().unwrap();
+
+        let priming = chain
+            .process_bus_buffers_offline_block_checked(
+                frames,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            )
+            .unwrap();
+        assert!(matches!(priming, SandboxOfflineBlockOutcome::Priming(_)));
+
+        let ready = chain
+            .process_bus_buffers_offline_block_checked(
+                frames,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            )
+            .unwrap();
+        assert!(matches!(ready, SandboxOfflineBlockOutcome::Ready(_)));
+    }
+
+    #[test]
+    fn checked_offline_result_reports_unhealthy_processor_instead_of_priming() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let frames = chain.block_frames();
+        let input = SandboxBusBuffer::new(0, 2, frames);
+        let output = SandboxBusBuffer::new(0, 2, frames);
+        chain.set_health(PluginHealth::Crashed);
+
+        assert!(matches!(
+            chain.process_bus_buffers_offline_block_checked(
+                frames,
+                std::slice::from_ref(&input),
+                std::slice::from_ref(&output),
+            ),
+            Err(SandboxOfflineBlockError { .. })
+        ));
+    }
+
+    #[test]
+    fn checked_offline_result_rejects_invalid_bus_shapes() {
+        let chain = SandboxGainChain::local_fallback(0);
+        let frames = chain.block_frames();
+        let wrong_input = SandboxBusBuffer::new(1, 2, frames);
+        let output = SandboxBusBuffer::new(0, 2, frames);
+
+        assert!(
+            chain
+                .process_bus_buffers_offline_block_checked(
+                    frames,
+                    std::slice::from_ref(&wrong_input),
+                    std::slice::from_ref(&output),
+                )
+                .is_err()
         );
     }
 }
@@ -8732,8 +9135,9 @@ mod editor_event_tests {
                     bus_outputs: default_bus_descriptors(SandboxBusDirection::Output, true),
                     accepts_midi: false,
                     is_instrument: false,
+                    offline_rendering_enabled: None,
                 };
-                SandboxGainChain::from_transport(transport, ready, FRAMES, None, None, None)
+                SandboxGainChain::from_transport(transport, ready, FRAMES, None, None, None, false)
             })
             .collect::<Vec<_>>();
         let inputs = (0..CHAINS)
@@ -8986,6 +9390,7 @@ mod editor_event_tests {
         }
     }
 
+    #[cfg(feature = "vst3-child")]
     #[test]
     fn native_latency_publication_clamps_pdc_but_keeps_raw_value() {
         let transport = SandboxTransport::anonymous(0).unwrap();

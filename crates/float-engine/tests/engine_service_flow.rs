@@ -106,11 +106,15 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
     let rt = service
         .take_rt_processor_with_worker_pool(WorkerPoolConfig::new(2, 16, 8, 1_000_000))
         .unwrap();
-    let mut stream = NullBackend::new()
-        .open_output(StreamRequest::stereo(48_000, 16), rt.into_callback())
-        .unwrap();
+    let mut rt = rt;
     let mut timestamp = 3;
+    let mut verify_count = 0;
+    let mut previous_healthy: Option<Vec<f32>> = None;
     let mut verify = |service: &mut EngineService, command: Command| {
+        if verify_count == 1 {
+            rt.force_next_worker_pool_miss_for_test();
+        }
+        verify_count += 1;
         let edit_context = ApplyContext::execute(
             Actor::User,
             Timestamp::new(timestamp),
@@ -122,11 +126,42 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
             .unwrap();
         timestamp += 1;
         let offline = service.render_current(0, 16).unwrap();
-        service.transport().seek(0);
         let mut live = [0.0_f32; 32];
-        stream.process_block(&mut live).unwrap();
-        assert_eq!(live.as_slice(), offline.samples.as_slice());
-        offline.samples
+        for attempt in 0..32 {
+            service.transport().seek(0);
+            let xruns_before = rt.xrun_count();
+            rt.process(&mut live);
+            let xruns_after = rt.xrun_count();
+            if xruns_after == xruns_before {
+                assert_eq!(live.as_slice(), offline.samples.as_slice());
+                previous_healthy = Some(live.to_vec());
+                return offline.samples;
+            }
+
+            assert_eq!(
+                xruns_after,
+                xruns_before + 1,
+                "unexpected xrun counter jump"
+            );
+            if let Some(previous) = &previous_healthy {
+                assert_eq!(
+                    live.as_slice(),
+                    previous.as_slice(),
+                    "deadline fallback must be the previous complete block"
+                );
+            } else {
+                assert!(
+                    live.iter().all(|sample| *sample == 0.0),
+                    "the first deadline fallback must be the initialized silent block"
+                );
+            }
+            assert!(
+                attempt < 31,
+                "worker pool did not produce a healthy block after bounded retries"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        unreachable!("bounded retries either produce a healthy block or assert above")
     };
 
     let reversed = verify(
@@ -223,7 +258,7 @@ fn committed_audio_edits_are_reflected_offline_and_in_the_worker_pool_rt_graph()
         Command::DeleteClip(DeleteClip { clip: right }),
     );
     assert!(deleted[12..].iter().all(|sample| *sample == 0.0));
-    drop(stream);
+    drop(rt);
     service.shutdown().unwrap();
 }
 
@@ -801,6 +836,10 @@ fn sample_rate_change_prepares_media_and_graph_before_atomic_publish() {
             context(1),
         )
         .unwrap();
+    let old_proxy_ref = service.project().pool()[0].proxy_ref().to_owned();
+    let old_proxy_path = project_dir.path().join(&old_proxy_ref);
+    let old_proxy_bytes = std::fs::read(&old_proxy_path).unwrap();
+    service.save_project(project_dir.path(), "test").unwrap();
     let before = service.snapshot();
     assert!(service.update_sample_rate(0).is_err());
     assert_eq!(service.revision(), before.revision());
@@ -812,6 +851,244 @@ fn sample_rate_change_prepares_media_and_graph_before_atomic_publish() {
     assert!(service.snapshot().history().is_empty());
     let asset = &service.project().pool()[0];
     assert!(asset.proxy_ref().ends_with("-44100.wav"));
+    assert_ne!(asset.proxy_ref(), old_proxy_ref);
+    assert_eq!(std::fs::read(&old_proxy_path).unwrap(), old_proxy_bytes);
     assert!(project_dir.path().join(asset.proxy_ref()).exists());
     service.render_current(0, 100).unwrap();
+
+    let persisted_before_save = float_persist::load_project(project_dir.path())
+        .into_loaded()
+        .unwrap()
+        .project()
+        .clone();
+    assert_eq!(persisted_before_save.meta().sample_rate(), 48_000);
+    assert_eq!(
+        persisted_before_save.pool()[0].proxy_ref(),
+        old_proxy_ref.as_str()
+    );
+
+    service.save_project(project_dir.path(), "test").unwrap();
+    let saved = float_persist::load_project(project_dir.path())
+        .into_loaded()
+        .unwrap()
+        .project()
+        .clone();
+    assert_eq!(saved.meta().sample_rate(), 44_100);
+    let saved_asset = saved.pool().first().unwrap();
+    let saved_buffer = float_media::load_playback_buffer(
+        project_dir.path(),
+        saved_asset,
+        2,
+        1,
+        saved.meta().sample_rate(),
+    )
+    .unwrap();
+    assert_eq!(saved_buffer.sample_rate(), 44_100);
+
+    let current_proxy = project_dir.path().join(saved_asset.proxy_ref());
+    let current_proxy_bytes = std::fs::read(&current_proxy).unwrap();
+    let blocker = project_dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"block").unwrap();
+    service.enable_history_log(&blocker);
+    let stable_revision = service.revision();
+    assert!(service.update_sample_rate(96_000).is_err());
+    assert_eq!(service.revision(), stable_revision);
+    assert_eq!(service.project().meta().sample_rate(), 44_100);
+    assert_eq!(std::fs::read(&current_proxy).unwrap(), current_proxy_bytes);
+    let persisted_after_failure = float_persist::load_project(project_dir.path())
+        .into_loaded()
+        .unwrap()
+        .project()
+        .clone();
+    assert_eq!(persisted_after_failure.meta().sample_rate(), 44_100);
+}
+
+#[test]
+fn sample_rate_change_scales_audio_source_window_and_keeps_it_after_reload() {
+    const SOURCE_RATE: u32 = 48_000;
+    const TARGET_RATE: u32 = 96_000;
+    const CLIP_START_48K: i64 = 24_000;
+    const CLIP_LEN_48K: i64 = 48_000;
+    const SOURCE_START_48K: i64 = 96_000;
+    const SOURCE_LEN_48K: i64 = 48_000;
+
+    let project_dir = tempdir().unwrap();
+    let source_path = project_dir.path().join("offset-tone.wav");
+    let mut writer = hound::WavWriter::create(
+        &source_path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: SOURCE_RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    // The source's second half is a distinct 660 Hz tone. The clip reads only
+    // this one-second source window while starting a half second into the song.
+    for frame in 0..(SOURCE_RATE * 4) {
+        let frequency = if frame < SOURCE_RATE * 2 {
+            220.0
+        } else {
+            660.0
+        };
+        let phase = std::f32::consts::TAU * frequency * frame as f32 / SOURCE_RATE as f32;
+        writer.write_sample(phase.sin() * 0.4).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let project = Project::new(
+        ProjectMeta::new(
+            1,
+            ProjectId::from_uuid(id(9_510)),
+            SOURCE_RATE,
+            float_core::TempoMap::constant(SOURCE_RATE, 120.0).unwrap(),
+            TimeSignature::new(4, 4).unwrap(),
+        )
+        .unwrap(),
+        Vec::new(),
+        MixerState::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut service = EngineService::new(CommandBus::new(project), HashMap::new(), 16).unwrap();
+    service.enable_history_log(project_dir.path());
+    let media = MediaId::from_uuid(id(9_511));
+    service
+        .import_wav(
+            &MediaImportService::new(project_dir.path(), SOURCE_RATE),
+            &source_path,
+            media,
+            context(1),
+        )
+        .unwrap();
+
+    let track = TrackId::from_uuid(id(9_512));
+    let clip = ClipId::from_uuid(id(9_513));
+    service
+        .apply_batch(
+            Batch::new(
+                "offset audio clip",
+                vec![
+                    Command::AddTrack(AddTrack {
+                        id: track,
+                        kind: TrackKind::Audio,
+                        name: "second-half source".into(),
+                    }),
+                    Command::AddClip(AddClip {
+                        track,
+                        clip,
+                        placement: ClipPlacement::Absolute {
+                            start: SampleTime::new(CLIP_START_48K).unwrap(),
+                        },
+                        extent: ClipExtent::samples(CLIP_LEN_48K).unwrap(),
+                        content: ClipContent::Audio(
+                            AudioClipContent::new(
+                                media,
+                                SampleTime::new(SOURCE_START_48K).unwrap(),
+                                SOURCE_LEN_48K,
+                                StretchMode::None,
+                            )
+                            .unwrap(),
+                        ),
+                    }),
+                ],
+            ),
+            context(2),
+        )
+        .unwrap();
+
+    let estimate_hz = |samples: &[f32], sample_rate: u32, start_frame: usize, end_frame: usize| {
+        let mut previous = samples[start_frame * 2];
+        let mut positive_crossings = 0usize;
+        for frame in (start_frame + 1)..end_frame {
+            let current = samples[frame * 2];
+            if previous <= 0.0 && current > 0.0 {
+                positive_crossings += 1;
+            }
+            previous = current;
+        }
+        positive_crossings as f64 * f64::from(sample_rate) / (end_frame - start_frame) as f64
+    };
+
+    let before = service.render_current(0, 72_000).unwrap();
+    let before_window_hz = estimate_hz(&before.samples, SOURCE_RATE, 36_000, 60_000);
+    assert!(
+        (640.0..680.0).contains(&before_window_hz),
+        "{before_window_hz}"
+    );
+
+    service.update_sample_rate(TARGET_RATE).unwrap();
+    let changed_clip = service.project().clip(clip).unwrap().1;
+    assert_eq!(
+        changed_clip.placement,
+        ClipPlacement::Absolute {
+            start: SampleTime::new(CLIP_START_48K * 2).unwrap()
+        }
+    );
+    assert_eq!(
+        changed_clip.extent,
+        ClipExtent::samples(CLIP_LEN_48K * 2).unwrap()
+    );
+    let ClipContent::Audio(changed_audio) = &changed_clip.content else {
+        panic!("audio clip content must survive sample-rate change");
+    };
+    assert_eq!(changed_audio.source_start.get(), SOURCE_START_48K * 2);
+    assert_eq!(changed_audio.source_len, SOURCE_LEN_48K * 2);
+
+    let after = service.render_current(0, 144_000).unwrap();
+    let after_window_hz = estimate_hz(&after.samples, TARGET_RATE, 72_000, 120_000);
+    assert!(
+        (640.0..680.0).contains(&after_window_hz),
+        "{after_window_hz}"
+    );
+    assert!(
+        after.samples[72_000 * 2..120_000 * 2]
+            .iter()
+            .map(|sample| f64::from(*sample).powi(2))
+            .sum::<f64>()
+            > 1.0
+    );
+
+    service.save_project(project_dir.path(), "test").unwrap();
+    let loaded = float_persist::load_project(project_dir.path())
+        .into_loaded()
+        .unwrap();
+    let revision = loaded.revision();
+    let reopened_project = loaded.project().clone();
+    assert_eq!(reopened_project.meta().sample_rate(), TARGET_RATE);
+    let reopened_clip = reopened_project.clip(clip).unwrap().1;
+    assert_eq!(
+        reopened_clip.extent,
+        ClipExtent::samples(CLIP_LEN_48K * 2).unwrap()
+    );
+    let ClipContent::Audio(reopened_audio) = &reopened_clip.content else {
+        panic!("saved audio clip content must survive reload");
+    };
+    assert_eq!(reopened_audio.source_start.get(), SOURCE_START_48K * 2);
+    assert_eq!(reopened_audio.source_len, SOURCE_LEN_48K * 2);
+
+    let reopened_asset = reopened_project.media_asset(media).unwrap();
+    let reopened_buffer =
+        float_media::load_playback_buffer(project_dir.path(), reopened_asset, 2, 1, TARGET_RATE)
+            .unwrap();
+    assert_eq!(reopened_buffer.sample_rate(), TARGET_RATE);
+    assert!(
+        reopened_audio.source_start.get() as usize + reopened_audio.source_len as usize
+            <= reopened_buffer.frames()
+    );
+    let reopened_service = EngineService::new(
+        CommandBus::with_revision(reopened_project, revision),
+        HashMap::from([(media, reopened_buffer)]),
+        16,
+    )
+    .unwrap();
+    let reopened_render = reopened_service.render_current(0, 144_000).unwrap();
+    let reopened_window_hz = estimate_hz(&reopened_render.samples, TARGET_RATE, 72_000, 120_000);
+    assert!(
+        (640.0..680.0).contains(&reopened_window_hz),
+        "{reopened_window_hz}"
+    );
+    reopened_service.shutdown().unwrap();
+    service.shutdown().unwrap();
 }

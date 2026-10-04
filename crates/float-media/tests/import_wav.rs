@@ -143,3 +143,29 @@ fn non_wave_input_is_rejected_before_project_files_are_created() {
     assert!(result.is_err());
     assert!(!project_dir.path().join("media").exists());
 }
+
+#[test]
+fn aac_import_drops_encoder_priming_and_padding() {
+    // FFmpeg-encoded AAC (1024 priming frames recorded in the MP4 edit list) of
+    // 24 000 frames with a 3 kHz burst starting exactly at frame 12 000.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/aac_priming_click.m4a");
+    let project = tempdir().unwrap();
+    let imported = MediaImportService::new(project.path(), 48_000)
+        .import_wav(&fixture, MediaId::from_uuid(Uuid::new_v4()))
+        .unwrap();
+    let buffer = imported.buffer();
+    assert_eq!(
+        buffer.frames(),
+        24_000,
+        "edit-list length is the audible length"
+    );
+    let onset = (0..buffer.frames())
+        .find(|&frame| buffer.sample_at(frame, 0).abs() > 0.05)
+        .unwrap();
+    // The burst's Hann window needs a few dozen frames to cross the threshold.
+    assert!(
+        (12_000..12_080).contains(&onset),
+        "burst onset at {onset}, expected just after 12 000"
+    );
+}
