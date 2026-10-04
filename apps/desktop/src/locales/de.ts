@@ -1010,4 +1010,11 @@ export const de: Record<MessageKey, string> = {
   "pluginEditor.nextPage": "Weiter",
   "mixer.inserts": "Inserts",
   "mixer.emptyInsert": "Leerer Slot",
+  "timeline.contextMenu": "Timeline-Aktionen",
+  "timeline.colorInvalid": "Bitte eine Farbe wie #RRGGBB verwenden.",
+  "timeline.markerNameRequired": "Bitte einen Namen eingeben.",
+  "timeline.colorPalette": "Farbpalette",
+  "timeline.colorCustom": "Eigene Farbe",
+  "timeline.colorClear": "Zurücksetzen",
+  "timeline.editCancel": "Abbrechen",
 };

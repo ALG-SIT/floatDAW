@@ -79,12 +79,12 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
     const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
     const x = sampleToX(s, vp);
-    ctx.fillRect(x, timeScaleHeight - 6 * vp.dpr, vp.dpr, 5 * vp.dpr);
+    ctx.fillRect(x, timeScaleHeight - 4 * vp.dpr, vp.dpr, 3 * vp.dpr);
     const position = meterPosition(beatIndex * TICKS_PER_QUARTER, vp.meterSegments);
     const label = beatStride === 1 && !position.isBar
       ? `${position.bar}.${position.beat}`
       : `${position.bar}`;
-    ctx.fillText(label, x + 2 * vp.dpr, 4 * vp.dpr);
+    ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
   }
 
   for (const change of vp.tempoChanges ?? []) {
@@ -93,7 +93,8 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     ctx.fillStyle = "#86513b";
     ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
     ctx.font = `${8 * vp.dpr}px monospace`;
-    ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 14 * vp.dpr);
+    // Tempo labels sit on their own line below the bar numbers so they never collide.
+    ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 12.5 * vp.dpr);
     ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.fillStyle = "#66625c";
   }
@@ -285,8 +286,9 @@ export class WebGL2Renderer implements TimelineRenderer {
             }
             const span = Math.max(12, maxKey - minKey + 1);
             const lowKey = (minKey + maxKey) / 2 - span / 2;
-            const innerTop = cy + 16 * vp.dpr;
-            const innerH = Math.max(4 * vp.dpr, px.h - 20 * vp.dpr);
+            // Reserve a title band (the HTML clip label) so notes never draw under the name.
+            const innerTop = cy + 24 * vp.dpr;
+            const innerH = Math.max(4 * vp.dpr, px.h - 30 * vp.dpr);
             const rowH = innerH / span;
             const clipLen = midiClipTicks;
             const localStart = clip.content.value.local_start;
@@ -295,7 +297,7 @@ export class WebGL2Renderer implements TimelineRenderer {
             for (let i = 0; i < notes.length; i += step) {
               const note = notes[i];
               const nx = px.fullX + ((note.start - localStart) / clipLen) * px.fullW;
-              const nw = Math.max(vp.dpr, (note.len / clipLen) * px.fullW);
+              const nw = Math.max(2 * vp.dpr, (note.len / clipLen) * px.fullW);
               const x0 = Math.max(px.x, nx);
               const x1 = Math.min(px.x + px.w, nx + nw);
               if (x1 <= x0) continue;
