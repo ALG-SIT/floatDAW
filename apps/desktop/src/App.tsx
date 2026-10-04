@@ -1598,9 +1598,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    // Default to ~40% of the window so mixer faders and the piano roll have
-    // usable travel on first launch; the user's resize is remembered.
-    return clampBottomHeight(saved ?? Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.round(initialEditorHeight * 0.4)), initialEditorHeight);
+    return clampBottomHeight(saved ?? PIANO_ROLL_MIN_DOCK_HEIGHT, initialEditorHeight);
   });
 
   useEffect(() => {

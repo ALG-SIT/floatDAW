@@ -714,6 +714,7 @@ export const en = {
   "shortcuts.home": "Move Playhead to Start",
   "shortcuts.fit": "Zoom to Fit",
   "shortcuts.help": "Show Shortcut Help",
+  "piano.snapAuto": "Auto (1/16)",
   "layout.resizerHint": "Drag to resize · double-click to toggle height",
   "shortcuts.groupTransport": "Transport",
   "shortcuts.groupEdit": "Edit",

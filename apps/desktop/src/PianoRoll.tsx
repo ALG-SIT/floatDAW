@@ -131,6 +131,9 @@ export function getSnapTicks(snapMode: SnapMode): number {
     case "1/8":
       return TICKS_PER_QUARTER / 2;
     case "1/16":
+    // The arrangement's zoom-adaptive "auto" grid maps to 1/16 notes in the
+    // piano roll, the conventional default for note entry.
+    case "auto":
       return TICKS_PER_QUARTER / 4;
     case "1/32":
       return TICKS_PER_QUARTER / 8;
@@ -1398,6 +1401,7 @@ export function PianoRoll({
               className="snap-select" aria-label={t("piano.snapGrid")} title={t("piano.snapGrid")}
             >
               <option value="off">{t("timeline.snapOff")}</option>
+              <option value="auto">{t("piano.snapAuto")}</option>
               <option value="bar">Bar</option>
               <option value="1/2">1/2</option>
               <option value="beat">1/4 (Beat)</option>

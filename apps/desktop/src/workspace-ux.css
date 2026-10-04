@@ -49,8 +49,8 @@
 .knob-face i { z-index: 2; }
 
 /* ---- Mixer strip: dial + M/S in a left column, fader with its scale on the right ---- */
-.mixer-strips .channel-strip { flex-basis: 150px; grid-template-columns: 58px minmax(0, 1fr); grid-template-rows: 20px 64px minmax(96px, 1fr) auto; column-gap: 6px; padding-inline: 6px; }
-.mixer-strips .channel-strip > strong { font-size: 13px; }
+.mixer-strips .channel-strip { flex-basis: 150px; grid-template-columns: 58px minmax(0, 1fr); grid-template-rows: 18px 64px minmax(60px, 1fr) auto; column-gap: 6px; padding-inline: 6px; }
+.mixer-strips .channel-strip > strong { font-size: 13px; line-height: 18px; min-height: 18px; }
 .mixer-strips .channel-strip > .knob-control { grid-column: 1; grid-row: 3; align-self: start; min-width: 0; width: 100%; }
 .mixer-strips .channel-strip > .knob-control .knob-body { width: 36px; height: 36px; }
 .mixer-strips .channel-strip > .knob-control .knob-value { font-size: 11px; }
@@ -61,7 +61,7 @@
 .mixer-strips .fader-control { grid-template-columns: 26px 30px; }
 .mixer-strips .fader-scale i { right: 4px; line-height: 1; }
 .dock-content .mixer-strips .fader-scale i { font-size: 10px; }
-.dock-content .mixer-strips .fader-value { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.dock-content .mixer-strips .fader-value { min-height: 18px; height: 18px; line-height: 18px; padding: 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-primary); }
 .mixer-strips .peak-meter.vertical { width: 12px; }
 .mixer-strips .mixer-routing { grid-row: 4; font-size: 12px; }
 .mixer-strips .channel-strip .channel-strip-inserts { height: 64px; min-height: 64px; font-size: 10px; }

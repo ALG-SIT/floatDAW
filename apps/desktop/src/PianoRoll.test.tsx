@@ -154,6 +154,7 @@ describe("PianoRoll Coordinates and Helpers", () => {
     it("returns correct snap ticks for various modes", () => {
       expect(getSnapTicks("bar")).toBe(TICKS_PER_QUARTER * 4);
       expect(getSnapTicks("beat")).toBe(TICKS_PER_QUARTER);
+      expect(getSnapTicks("auto")).toBe(TICKS_PER_QUARTER / 4);
       expect(getSnapTicks("1/16")).toBe(TICKS_PER_QUARTER / 4);
       expect(getSnapTicks("off")).toBe(1);
     });

@@ -612,6 +612,7 @@ export const ja: Record<MessageKey, string> = {
   "shortcuts.home": "プレイヘッドを先頭へ移動",
   "shortcuts.fit": "全体表示",
   "shortcuts.help": "ショートカットヘルプを表示",
+  "piano.snapAuto": "自動（1/16）",
   "layout.resizerHint": "ドラッグで高さを変更・ダブルクリックで切り替え",
   "shortcuts.groupTransport": "トランスポート",
   "shortcuts.groupEdit": "編集",
