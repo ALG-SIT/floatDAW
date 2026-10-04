@@ -38,6 +38,7 @@ import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
 import { TempoMapEditor } from "./components/TempoMapEditor";
+import { useUndoNotice } from "./useUndoNotice";
 import { TrackSends } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary } from "./components/LoopLibrary";
@@ -2204,12 +2205,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   // Destructive edits are undoable, so they run immediately and offer Undo
   // instead of interrupting with a blocking confirmation dialog.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
-  const [undoNotice, setUndoNotice] = useState<{ message: string } | null>(null);
-  useEffect(() => {
-    if (!undoNotice) return;
-    const timer = window.setTimeout(() => setUndoNotice(null), 8000);
-    return () => window.clearTimeout(timer);
-  }, [undoNotice]);
+  const { notice: undoNotice, show: showUndoNotice, dismiss: dismissUndoNotice, canUndo: undoNoticeCanUndo } = useUndoNotice(ui.project?.revision);
   const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
     if (saveGateRef.current) return;
@@ -4090,7 +4086,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => {
                     void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }))
-                      .then(applied => { if (applied) setUndoNotice({ message: t("notice.trackDeleted", { name: track.name })}); });
+                      .then(applied => { if (applied) showUndoNotice(t("notice.trackDeleted", { name: track.name })); });
                   }}
                   onReorder={(sourceTrackId, toIndex) => {
                     const sourceTrack = ui.project?.tracks.find(candidate => candidate.track_id === sourceTrackId);
@@ -4177,7 +4173,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   pendingTimelineSource.current = "ui";
                   const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
                   void run(() => invoke("confirm_destructive", { batch, source, actionId: "command.delete_clip", baseRevision: ui.project?.revision }))
-                    .then(applied => { if (applied) setUndoNotice({ message: t("notice.clipsDeleted", { count })}); });
+                    .then(applied => { if (applied) showUndoNotice(t("notice.clipsDeleted", { count })); });
                 } else {
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
@@ -5178,11 +5174,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         {undoNotice && (
           <div className="notice undo-notice" role="status">
             <span>{undoNotice.message}</span>
-            <button className="undo-notice-action" disabled={ui.busy || !ui.project.can_undo} onClick={() => {
-              setUndoNotice(null);
+            <button className="undo-notice-action" disabled={ui.busy || !ui.project.can_undo || !undoNoticeCanUndo} onClick={() => {
+              dismissUndoNotice();
               void run(() => invoke("undo"));
             }}>{t("transport.undo")}</button>
-            <button onClick={() => setUndoNotice(null)} aria-label={t("error.dismiss")}>
+            <button onClick={dismissUndoNotice} aria-label={t("error.dismiss")}>
               <Icon name="close" />
             </button>
           </div>

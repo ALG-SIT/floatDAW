@@ -28,7 +28,10 @@ const parsePositive = (value: string): number | null => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
 
+/** Rounded beat for labels only; never used as an edit value. */
 const roundBeat = (beat: number): string => String(Math.round(beat * 100) / 100);
+/** Exact beat for prefilling edits, so an unchanged Move round-trips to the same BeatTick. */
+const exactBeat = (beatTick: number): string => String(beatTick / TICKS_PER_BEAT);
 
 /**
  * Inline tempo-map editor. Every edit is a form inside the disclosure, so the
@@ -84,12 +87,12 @@ export function TempoMapEditor({ changes, busy, currentBpm, t, onAdd, onSetBpm, 
                 <form onSubmit={submit} onKeyDown={onFormKeyDown}>
                   {editing.mode === "bpm" ? (
                     <label>{t("tempomap.promptTempo")}
-                      <input type="number" min={20} max={400} step={0.1} autoFocus value={editing.bpm}
+                      <input type="number" min={20} max={400} step="any" autoFocus value={editing.bpm}
                         onChange={event => setEditing({ ...editing, bpm: event.target.value })} />
                     </label>
                   ) : (
                     <label>{t("tempomap.promptNewBeat")}
-                      <input type="number" min={0} step={0.25} autoFocus value={editing.beat}
+                      <input type="number" min={0} step="any" autoFocus value={editing.beat}
                         onChange={event => setEditing({ ...editing, beat: event.target.value })} />
                     </label>
                   )}
@@ -103,7 +106,7 @@ export function TempoMapEditor({ changes, busy, currentBpm, t, onAdd, onSetBpm, 
               <button disabled={busy} title={t("tempomap.editBpmTitle")}
                 onClick={() => { setError(null); setEditing({ mode: "bpm", id: change.id, bpm: String(change.bpm) }); }}>{label}</button>
               {index > 0 && <button disabled={busy}
-                onClick={() => { setError(null); setEditing({ mode: "move", id: change.id, beat: roundBeat(beat) }); }}>{t("tempomap.move")}</button>}
+                onClick={() => { setError(null); setEditing({ mode: "move", id: change.id, beat: exactBeat(change.start_beat) }); }}>{t("tempomap.move")}</button>}
               {index > 0 && <button disabled={busy} className="danger-text" onClick={() => onDelete(change.id)}>{t("tempomap.delete")}</button>}
             </li>
           );
@@ -112,11 +115,11 @@ export function TempoMapEditor({ changes, busy, currentBpm, t, onAdd, onSetBpm, 
       {editing?.mode === "add" ? (
         <form className="tempo-map-add" onSubmit={submit} onKeyDown={onFormKeyDown}>
           <label>{t("tempomap.promptBeat")}
-            <input type="number" min={0} step={0.25} autoFocus value={editing.beat}
+            <input type="number" min={0} step="any" autoFocus value={editing.beat}
               onChange={event => setEditing({ ...editing, beat: event.target.value })} />
           </label>
           <label>{t("tempomap.promptTempo")}
-            <input type="number" min={20} max={400} step={0.1} value={editing.bpm}
+            <input type="number" min={20} max={400} step="any" value={editing.bpm}
               onChange={event => setEditing({ ...editing, bpm: event.target.value })} />
           </label>
           {formActions}
@@ -126,7 +129,7 @@ export function TempoMapEditor({ changes, busy, currentBpm, t, onAdd, onSetBpm, 
           setError(null);
           // Prefill four 4/4 bars after the last change: a typical next section.
           const lastBeat = Math.max(0, ...changes.map(change => change.start_beat / TICKS_PER_BEAT));
-          setEditing({ mode: "add", beat: roundBeat(lastBeat + 16), bpm: String(currentBpm) });
+          setEditing({ mode: "add", beat: String(lastBeat + 16), bpm: String(currentBpm) });
         }}>{t("tempomap.addChange")}</button>
       )}
     </div>

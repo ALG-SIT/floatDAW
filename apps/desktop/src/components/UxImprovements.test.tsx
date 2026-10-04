@@ -8,6 +8,7 @@ import type { MessageKey } from "../locales/en";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SHORTCUT_GROUPS, ShortcutsDialog, chordLabel, shortcutHint } from "./ShortcutsDialog";
 import { TempoMapEditor } from "./TempoMapEditor";
+import { useUndoNotice } from "../useUndoNotice";
 
 // @ts-expect-error React act test environment flag
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -120,5 +121,58 @@ describe("tempo map editor", () => {
     });
     expect(container.querySelector(".tempo-map-add")).toBeNull();
     expect(prompt).not.toHaveBeenCalled();
+  });
+});
+
+describe("tempo map precision", () => {
+  it("prefills and resubmits off-grid positions at full BeatTick precision", async () => {
+    const onMove = vi.fn();
+    const changes = [
+      { id: "t0", start_beat: 0, start_sample: 0, bpm: 120, curve: "constant" as const },
+      { id: "t1", start_beat: 4.125 * 960_000, start_sample: 0, bpm: 96, curve: "constant" as const },
+    ];
+    await act(async () => root.render(<TempoMapEditor changes={changes} busy={false} currentBpm={120} t={t}
+      onAdd={vi.fn()} onSetBpm={vi.fn()} onMove={onMove} onDelete={vi.fn()} />));
+    await act(async () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === t("tempomap.move"))!.click());
+    const input = container.querySelector<HTMLInputElement>(".tempo-map-entry.editing input")!;
+    expect(input.value).toBe("4.125");
+    expect(input.step).toBe("any");
+    expect(input.checkValidity()).toBe(true);
+    await act(async () => container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(onMove).toHaveBeenCalledWith("t1", 4.125);
+  });
+});
+
+describe("undo notice", () => {
+  function Harness({ revision, onState }: { revision: number; onState: (state: ReturnType<typeof useUndoNotice>) => void }) {
+    const state = useUndoNotice(revision);
+    onState(state);
+    return null;
+  }
+
+  it("stays actionable only while the deletion is the latest revision", async () => {
+    let state!: ReturnType<typeof useUndoNotice>;
+    const render = (revision: number) => act(async () => root.render(<Harness revision={revision} onState={next => { state = next; }} />));
+    await render(5);
+    await act(async () => state.show("Deleted 1 clip"));
+    expect(state.notice?.revision).toBe(5);
+    expect(state.canUndo).toBe(true);
+    // Another edit (or Undo from elsewhere) moves the revision: the notice must not undo it.
+    await render(6);
+    expect(state.notice).toBeNull();
+    expect(state.canUndo).toBe(false);
+  });
+
+  it("dismisses itself after the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      let state!: ReturnType<typeof useUndoNotice>;
+      await act(async () => root.render(<Harness revision={1} onState={next => { state = next; }} />));
+      await act(async () => state.show("Deleted track"));
+      await act(async () => { vi.advanceTimersByTime(8000); });
+      expect(state.notice).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
