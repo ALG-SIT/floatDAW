@@ -151,12 +151,12 @@ GitHub ActionsはLinuxの最新stable RustとPython 3.12で実行されます。
 
 ### PRタイトル
 
-コミットと同じ形式を推奨します。
+PRのタイトルと本文は日本語で書いてください（2026-10-04のユーザー指示。今後のPRにも適用）。`fix:`などの種別、コード識別子、コマンド、製品名は元の表記を保ちます。タイトルはコミットと同じ形式を推奨します。
 
 ```text
-fix(dsp): keep stereo processing compatible with current Clippy
-feat(desktop): add automation lane editing
-docs: add contributor test workflow
+fix(dsp): 最新のClippyでもステレオ処理を維持する
+feat(desktop): オートメーションレーンの編集を追加する
+docs: 開発者向けのテスト手順を追加する
 ```
 
 ### PR本文
@@ -164,22 +164,22 @@ docs: add contributor test workflow
 最低限、次の内容を記載してください。
 
 ```markdown
-## Summary
+## 概要
 - 何を、なぜ変更したか
 
-## Design / Risk
+## 設計・リスク
 - Command、RT、schema、権限、互換性への影響
 - 採用しなかった案や既知の制約（該当時）
 
-## Test plan
+## 検証
 - [x] 実行したコマンドと結果
 - [ ] 未実行の実機／手動確認と理由
 
-## UI / Performance
+## UI・性能
 - UI変更の画像・動画、または「該当なし」
 - 性能変更の測定条件とbefore/after、または「該当なし」
 
-## Documentation / Migration
+## 文書・移行
 - 更新した文書、schema migration、利用者の作業、または「該当なし」
 ```
 
