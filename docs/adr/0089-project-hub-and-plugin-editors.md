@@ -100,3 +100,22 @@ CPU/callback metrics are recorded separately from NullBackend and fixture result
 AUv3, VST2, ARA and non-macOS live testing are outside this delivery. Installed
 bundles alone do not establish compatibility. Unavailable licenses/hardware remain
 explicit unverified entries rather than successful tests.
+
+## macOS application launch completion (addendum, 2026-10-04)
+
+The child manually pumps AppKit rather than calling `NSApplication.run`, which
+[normally calls `finishLaunching`](https://developer.apple.com/documentation/appkit/nsapplication/finishlaunching%28%29).
+Creating an NSApplication and selecting Accessory policy alone did not make the
+ADSR editor visible, even when the native open/show protocol reported success.
+In a controlled copy, changing only the helper to finish launching at presentation
+made the actual native window visible; the GUI executable retained its Mach-O UUID.
+
+Complete launch once on the main thread immediately before an explicit native
+window presentation (immediate-show or hidden-view show). Set the process-local
+guard before calling AppKit because launch notifications can synchronously re-enter
+presentation. Audio-only bootstrap and hidden parent creation retain their existing
+policy and do not finish launching. This adds no editor instance, permission grant,
+state mutation or RT operation. A main-thread native subprocess fixture covers both
+presentation paths, reentrancy, off-main show rejection, repeated show/hide, and the
+absence of launch notifications or windows during bootstrap. Real window evidence
+does not establish sample assignment or vendor DSP compatibility.

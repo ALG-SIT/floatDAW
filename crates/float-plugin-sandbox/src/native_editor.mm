@@ -28,6 +28,20 @@ static void float_native_apply_accessory_policy(bool force) {
     }
 }
 
+static void float_native_finish_launching_for_presentation() {
+    // The child services AppKit with a manual event pump instead of NSApplication.run.
+    // Finish launching only for explicit editor presentation, so audio-only children
+    // and hidden parent views do not trigger application launch notifications.
+    // AppKit callers are main-thread owned; reject accidental off-main initialization
+    // before touching the process-local guard. Set this before notifying observers:
+    // a vendor's synchronous launch callback may re-enter editor presentation.
+    if (![NSThread isMainThread]) return;
+    static bool finishLaunchingStarted = false;
+    if (finishLaunchingStarted) return;
+    finishLaunchingStarted = true;
+    [[NSApplication sharedApplication] finishLaunching];
+}
+
 @interface FloatNativeEditorWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, assign) void *context;
 @property(nonatomic, assign) FloatNativeResizeCallback callback;
@@ -120,6 +134,7 @@ void *float_native_editor_open(void *content, int width, int height, const char 
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (show) {
+        float_native_finish_launching_for_presentation();
         [window makeKeyAndOrderFront:nil];
         [application activateIgnoringOtherApps:YES];
         [[NSRunningApplication currentApplication]
@@ -130,6 +145,7 @@ void *float_native_editor_open(void *content, int width, int height, const char 
 
 int float_native_editor_show(void *raw) {
     if (!raw || ![NSThread isMainThread]) return 0;
+    float_native_finish_launching_for_presentation();
     NSWindow *window = (__bridge NSWindow *)raw;
     if ([window isKindOfClass:[FloatNativeEditorWindow class]]) {
         ((FloatNativeEditorWindow *)window).closeRequested = NO;
