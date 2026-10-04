@@ -414,6 +414,13 @@ export const nl: Record<MessageKey, string> = {
   "device.tone": "Klank",
 
   "piano.noteActions": "Noottacties",
+  "piano.groupTool": "Gereedschap",
+  "piano.snapGrid": "Rasterstap",
+  "piano.snapOn": "aan",
+  "piano.snapOffState": "uit",
+  "piano.snapAltHint": "houd Alt ingedrukt om te omzeilen",
+  "piano.keyboard": "Pianotoetsenbord",
+  "piano.wheelHint": "Ctrl/Cmd + wiel: zoomen (met Alt verticaal), Shift + wiel: zijwaarts scrollen",
   "piano.title": "Pianorol",
   "piano.notesCount": "{count} noten",
   "piano.addNote": "Noot toevoegen",

@@ -422,6 +422,13 @@ export const ja: Record<MessageKey, string> = {
 
   // Piano Roll
   "piano.noteActions": "ノート操作",
+  "piano.groupTool": "ツール",
+  "piano.snapGrid": "スナップ間隔",
+  "piano.snapOn": "オン",
+  "piano.snapOffState": "オフ",
+  "piano.snapAltHint": "Altを押しながら操作で一時的に無効",
+  "piano.keyboard": "ピアノ鍵盤",
+  "piano.wheelHint": "Ctrl/Cmd + ホイール: ズーム（Altを加えると縦）、Shift + ホイール: 横スクロール",
   "piano.title": "ピアノロール",
   "piano.notesCount": "{count} 音符",
   "piano.addNote": "音符を追加",

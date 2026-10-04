@@ -422,6 +422,13 @@ export const de: Record<MessageKey, string> = {
 
   // Piano Roll
   "piano.noteActions": "Notenaktionen",
+  "piano.groupTool": "Werkzeug",
+  "piano.snapGrid": "Raster-Einrastgröße",
+  "piano.snapOn": "an",
+  "piano.snapOffState": "aus",
+  "piano.snapAltHint": "Alt gedrückt halten zum Umgehen",
+  "piano.keyboard": "Klaviertastatur",
+  "piano.wheelHint": "Strg/Cmd + Mausrad: Zoom (mit Alt vertikal), Umschalt + Mausrad: seitlich scrollen",
   "piano.title": "Piano Roll",
   "piano.notesCount": "{count} Noten",
   "piano.addNote": "Note hinzufügen",
