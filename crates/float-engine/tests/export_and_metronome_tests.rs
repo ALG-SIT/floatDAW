@@ -411,7 +411,7 @@ fn bus_stem_exports_only_the_selected_bus_output() {
         .map(Result::unwrap)
         .collect::<Vec<_>>();
     assert_eq!(samples.len(), 96000);
-    for (frame, pair) in samples.chunks_exact(2).enumerate() {
+    for (frame, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
         let left = pair[0] as f32 / 32768.0;
         let right = pair[1] as f32 / 32768.0;
         assert!((left - 0.25).abs() < 0.001, "left frame {frame}: {left}");
