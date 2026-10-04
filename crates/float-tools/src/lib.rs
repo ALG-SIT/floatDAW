@@ -5,6 +5,7 @@
 
 mod api;
 mod bridge;
+mod demos;
 mod http;
 mod launcher;
 mod mcp;

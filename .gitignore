@@ -1,6 +1,7 @@
 /target/
 /training_venv/
 /ml_venv/
+/scripts/demos/__pycache__/
 node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/gen/
