@@ -2,7 +2,7 @@ import { ClipPreview } from "./components/ClipPreview";
 import { SongOverview, SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
 import { ProgressIndicator } from "./components/ProgressIndicator";
-import { Icon } from "./components/Icon";
+import { Icon, type IconName } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import GenericEffectParameterGrid, { metadataForEffect } from "./components/GenericEffectParameterGrid";
@@ -36,6 +36,8 @@ import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
+import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
+import { TempoMapEditor } from "./components/TempoMapEditor";
 import { TrackSends } from "./components/TrackSends";
 import { ChannelStripInserts } from "./components/ChannelStripInserts";
 import { LoopLibrary } from "./components/LoopLibrary";
@@ -2187,6 +2189,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [isSaving, setIsSaving] = useState(false);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
+  // Destructive edits are undoable, so they run immediately and offer Undo
+  // instead of interrupting with a blocking confirmation dialog.
+  const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
+  const [undoNotice, setUndoNotice] = useState<{ message: string } | null>(null);
+  useEffect(() => {
+    if (!undoNotice) return;
+    const timer = window.setTimeout(() => setUndoNotice(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [undoNotice]);
   const saveGateRef = useRef(false);
   const saveProject = useCallback(async () => {
     if (saveGateRef.current) return;
@@ -2401,10 +2412,35 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     await refresh();
   }, [refresh, ui.project?.recording]);
 
+  /** Track that Record would use: the armed track, or else the selected recordable track. */
+  const recordTargetTrack = useMemo(() => {
+    const armed = ui.project?.recording.armed_track;
+    if (armed) return tracks.find(track => track.track_id === armed) ?? null;
+    const selected = tracks.find(track => track.track_id === selectedTrackId);
+    return selected && (selected.kind === "audio" || selected.kind === "midi") ? selected : null;
+  }, [tracks, selectedTrackId, ui.project?.recording.armed_track]);
+
   const toggleRecording = useCallback(async () => {
     if (isCaptureActive && !ui.project?.recording.recording) return;
+    if (!ui.project?.recording.recording && !ui.project?.recording.armed_track) {
+      // Record with nothing armed: arm the selected track instead of failing,
+      // so "select a track, press R" works like other DAWs.
+      if (!recordTargetTrack) {
+        dispatch({ type: "error", error: t("transport.recordNeedsArm") });
+        return;
+      }
+      await run(async () => {
+        await invoke<RecordingStatus>("arm_recording", {
+          track: recordTargetTrack.track_id,
+          inputSource: ui.project?.recording.input_source ?? null,
+          countInBars: ui.project?.recording.count_in_bars ?? 0,
+        });
+        await invoke("start_recording");
+      });
+      return;
+    }
     await run(() => invoke(ui.project?.recording.recording ? "stop_recording" : "start_recording"));
-  }, [run, ui.project?.recording.recording, isCaptureActive]);
+  }, [run, ui.project?.recording.recording, ui.project?.recording.armed_track, ui.project?.recording.input_source, ui.project?.recording.count_in_bars, isCaptureActive, recordTargetTrack, t]);
 
 
   const openSettings = useCallback(async () => {
@@ -2783,6 +2819,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         return;
       }
 
+      if (isCmdOrCtrl && !event.shiftKey && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        void run(() => invoke("redo"));
+        return;
+      }
+
+      if (isCmdOrCtrl && event.key === ",") {
+        event.preventDefault();
+        void openSettings();
+        return;
+      }
+
       if (isCmdOrCtrl && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void saveProject();
@@ -2837,7 +2885,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         return;
       }
 
-      if (event.key === "0" && !isCmdOrCtrl && !event.shiftKey) {
+      if ((event.key === "0" || event.key === "Home") && !isCmdOrCtrl && !event.shiftKey) {
         event.preventDefault();
         void controlTransport("seek");
         return;
@@ -2865,11 +2913,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         setPaletteOpen(false);
         setShowShortcutsHelp(false);
         if (!isExporting) setShowExportDialog(false);
+        // The library is a temporary overlay; Escape dismisses it even when
+        // focus stayed on its toggle, matching the Assist/Details panel.
+        if (browserOpen && !event.defaultPrevented) {
+          setBrowserOpen(false);
+          browserToggleRef.current?.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive]);
+  }, [controlTransport, run, saveProject, ui.transport, ui.project?.transport, toggleRecording, selectedTrackId, tracks, applyBatch, toggleLoop, refresh, isExporting, isCaptureActive, openSettings, browserOpen]);
 
   const pendingDrafts = ui.drafts.filter((draft) => draft.status === "pending");
   const visiblePendingDrafts = useMemo(
@@ -3432,16 +3486,43 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     : recentFiles;
   const builtinEffects = builtinEffectBrowserEntries(t);
   const builtinInstruments = builtinInstrumentBrowserEntries(t);
+  type PaletteGroup = "transport" | "edit" | "view" | "app" | "partner";
+  const paletteItem = (group: PaletteGroup, labelKey: MessageKey, icon: IconName, action: () => void, options: { shortcut?: string; disabled?: boolean; label?: string } = {}) => ({
+    group, label: options.label ?? t(labelKey), keywords: defaultT(labelKey), icon, action, shortcut: options.shortcut, disabled: options.disabled,
+  });
+  const isPlaying = (transport ?? ui.project?.transport)?.playing ?? false;
   const paletteCommands = [
-    { label: t("cmd.importAudio"), icon: "fileAudio" as const, action: () => void chooseAndImportAudio() },
-    { label: t("cmd.addAudioTrack"), icon: "audio" as const, action: () => void addAudioTrack() },
-    { label: t("cmd.addMidiTrackAction"), icon: "instrument" as const, action: () => void addMidiTrack() },
-    ...(selectedTrack?.kind === "midi" ? [{ label: t("cmd.createMidiClip"), icon: "instrument" as const, action: () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0) }] : []),
-    { label: t("cmd.saveProject"), icon: "save" as const, action: () => void saveProject() },
-    { label: t("app.saveAsTemplate"), icon: "template" as const, action: () => setShowSaveTemplate(true) },
-    { label: t("cmd.askPartnerAboutSelection"), icon: "partner" as const, action: () => revealContextPanel("partner") },
-    { label: browserOpen ? t("cmd.hideLibraryBrowser") : t("cmd.showLibraryBrowser"), icon: "sidebar" as const, action: () => setBrowserOpen(!browserOpen) },
+    paletteItem("transport", isPlaying ? "transport.stop" : "transport.play", isPlaying ? "stop" : "play", () => void controlTransport(isPlaying ? "stop" : "play"), { shortcut: shortcutHint("play") }),
+    paletteItem("transport", "transport.record", "record", () => void toggleRecording(), { shortcut: shortcutHint("record"), disabled: !ui.project?.recording.recording && !recordTargetTrack }),
+    paletteItem("transport", "transport.returnToStart", "start", () => void controlTransport("seek"), { shortcut: shortcutHint("home") }),
+    paletteItem("transport", "transport.loop", "loop", () => void toggleLoop(), { shortcut: shortcutHint("loop") }),
+    paletteItem("transport", "transport.metronome", "metronome", () => void toggleMetronome()),
+    paletteItem("edit", "transport.undo", "undo", () => void run(() => invoke("undo")), { shortcut: shortcutHint("undo"), disabled: !ui.project?.can_undo }),
+    paletteItem("edit", "transport.redo", "redo", () => void run(() => invoke("redo")), { shortcut: shortcutHint("redo"), disabled: !ui.project?.can_redo }),
+    paletteItem("edit", "shortcuts.split", "cut", () => timelineRef.current?.split(), { shortcut: shortcutHint("split"), disabled: selectedClipIds.size === 0 }),
+    paletteItem("edit", "shortcuts.duplicate", "copy", () => timelineRef.current?.duplicate(), { shortcut: shortcutHint("duplicate"), disabled: selectedClipIds.size === 0 }),
+    paletteItem("edit", "shortcuts.delete", "delete", () => timelineRef.current?.remove(), { shortcut: shortcutHint("delete"), disabled: selectedClipIds.size === 0 }),
+    paletteItem("edit", "cmd.importAudio", "importFile", () => void chooseAndImportAudio()),
+    paletteItem("edit", "cmd.addAudioTrack", "audio", () => void addAudioTrack()),
+    paletteItem("edit", "cmd.addMidiTrackAction", "instrument", () => void addMidiTrack()),
+    ...(selectedTrack?.kind === "midi" ? [paletteItem("edit", "cmd.createMidiClip", "instrument", () => void createMidiClip(selectedTrack.track_id, transport?.position_sample ?? 0))] : []),
+    paletteItem("view", "shortcuts.fit", "expand", () => timelineRef.current?.fit(), { shortcut: shortcutHint("fit") }),
+    paletteItem("view", "shortcuts.toggleEditor", "collapse", () => setBottomOpen(open => !open), { shortcut: shortcutHint("editor") }),
+    paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setBrowserOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
+    paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
+    paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
+    paletteItem("app", "app.saveAsTemplate", "template", () => setShowSaveTemplate(true)),
+    paletteItem("app", "transport.exportWav", "exportFile", () => setShowExportDialog(true)),
+    paletteItem("app", "app.settings", "settings", () => void openSettings(), { shortcut: shortcutHint("settings") }),
+    paletteItem("partner", "cmd.askPartnerAboutSelection", "partner", () => revealContextPanel("partner")),
   ];
+  const paletteGroupLabel = (group: PaletteGroup): string => ({
+    transport: t("shortcuts.groupTransport"),
+    edit: t("shortcuts.groupEdit"),
+    view: t("shortcuts.groupView"),
+    app: t("shortcuts.groupApp"),
+    partner: t("palette.partnerRequestMeta"),
+  })[group];
   const renameTrack = (track: TrackDetail, name: string) => void applyBatch({ label: t("cmd.renameTrackNamed", { track: track.name }), commands: [{ kind: "rename_track", payload: { track: track.track_id, name } }] });
 
   const commitEffectParam = (
@@ -3748,12 +3829,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               onClick={() => void chooseAndImportAudio()}
               title={t("app.import")}
             >
-              <Icon name="folderOpen" /><span className="sr-only">{t("app.import")}</span>
+              <Icon name="importFile" /><span className="sr-only">{t("app.import")}</span>
             </button>
             <button
               disabled={ui.busy}
               onClick={() => void saveProject()}
-              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (⌘/Ctrl+S)`}
+              className="save-project-button" aria-busy={isSaving} title={`${t("app.save")} (${shortcutHint("save")})`}
             >
               <Icon name="save" /><span className="sr-only">{t("app.save")}</span>
             </button>
@@ -3796,14 +3877,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         <nav className="transport">
           <div className="transport-group transport-main">
             <button className="transport-start" disabled={isCaptureActive || ui.project.recording.recording}
-              title={`${t("transport.returnToStart")} (0)`} onClick={() => void controlTransport("seek")}>
+              title={`${t("transport.returnToStart")} (${shortcutHint("home")})`} onClick={() => void controlTransport("seek")}>
               <Icon name="start" /><span className="sr-only">{t("transport.returnToStart")}</span>
             </button>
             <button
               className={`transport-play${transport?.playing ? " active" : ""}`}
               disabled={isCaptureActive}
               aria-pressed={transport?.playing ?? false}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : t("transport.play")}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : `${t("transport.play")} (${shortcutHint("play")})`}
               aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
               onClick={() =>
                 void controlTransport("play")
@@ -3813,7 +3894,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </button>
             <button
               className="transport-stop"
-              title={t("transport.stop")}
+              title={`${t("transport.stop")} (${shortcutHint("play")})`}
               onClick={() =>
                 void controlTransport("stop")
               }
@@ -3822,10 +3903,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </button>
             <button
               className={`transport-record recording${ui.project.recording.recording ? " active" : ""}`}
-              disabled={!ui.project.recording.armed_track || ui.busy || isCaptureActive}
+              disabled={(!ui.project.recording.recording && !recordTargetTrack) || ui.busy || isCaptureActive}
               onClick={() => void toggleRecording()}
               aria-pressed={ui.project.recording.recording}
-              title={isCaptureActive ? t("transport.disabledWhileSaving") : t("transport.record")}
+              title={isCaptureActive ? t("transport.disabledWhileSaving") : !ui.project.recording.recording && !recordTargetTrack ? t("transport.recordNeedsArm") : `${t("transport.record")} (${shortcutHint("record")})`}
               aria-describedby={isCaptureActive ? "transport-capture-status" : undefined}
             >
               <Icon name="record" /><span className="sr-only">{t("transport.record")}</span>
@@ -3845,7 +3926,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <button className={`transport-loop${transport?.loop_enabled ? " active" : ""}`}
             disabled={ui.busy || isCaptureActive} onClick={() => void toggleLoop()}
             aria-pressed={transport?.loop_enabled ?? false}
-            title={`${t("transport.loop")} (L)${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
+            title={`${t("transport.loop")} (${shortcutHint("loop")})${(transport?.loop_end ?? 0) <= (transport?.loop_start ?? 0) ? ` · ${t("transport.loopRangeHint")}` : ""}`}>
             <Icon name="loop" /><span className="sr-only">{t("transport.loop")}</span>
           </button>
           <TransportOptions label={t("song.tools")}>
@@ -3900,12 +3981,12 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               onClick={() => setShowExportDialog(true)}
               title={t("transport.exportWav")}
             >
-              <Icon name="fileAudio" /><span className="sr-only">{t("transport.exportWav")}</span>
+              <Icon name="exportFile" /><span className="sr-only">{t("transport.exportWav")}</span>
             </button>
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_undo || ui.busy}
-              title={t("transport.undo")}
+              title={`${t("transport.undo")} (${shortcutHint("undo")})`}
               onClick={() => void run(() => invoke("undo"))}
             >
               <Icon name="undo" /><span className="sr-only">{t("transport.undo")}</span>
@@ -3913,7 +3994,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <button
               className="transport-icon-button"
               disabled={!ui.project.can_redo || ui.busy}
-              title={t("transport.redo")}
+              title={`${t("transport.redo")} (${shortcutHint("redo")})`}
               onClick={() => void run(() => invoke("redo"))}
             >
               <Icon name="redo" /><span className="sr-only">{t("transport.redo")}</span>
@@ -3928,55 +4009,28 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
               : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
           </summary>
-          <button
-            disabled={ui.busy}
-            onClick={() => {
-              const beatText = window.prompt(t("tempomap.promptBeat"), "4");
-              const bpmText = window.prompt(t("tempomap.promptTempo"), String(ui.project?.tempo_bpm ?? 120));
-              if (beatText === null || bpmText === null) return;
-              const beat = Number(beatText);
-              const bpm = Number(bpmText);
-              if (!Number.isFinite(beat) || beat <= 0 || !Number.isFinite(bpm) || bpm <= 0) return;
-              void applyBatch({
-                label: t("cmd.addTempoBpm", { bpm }),
-                commands: [{ kind: "add_tempo_change", payload: {
-                  id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm,
-                } }],
-              });
-            }}
-          >{t("tempomap.addChange")}</button>
-          {ui.project.tempo_changes.map((change, index) => (
-            <span className="tempo-map-entry" key={change.id}>
-              <button
-                disabled={ui.busy}
-                title={t("tempomap.editBpmTitle")}
-                onClick={() => {
-                  const value = window.prompt(t("tempomap.promptTempo"), String(change.bpm));
-                  if (value === null) return;
-                  const bpm = Number(value);
-                  if (Number.isFinite(bpm) && bpm > 0) void applyBatch({
-                    label: t("cmd.setTempoBpm", { bpm }),
-                    commands: [{ kind: "set_tempo_change_bpm", payload: { id: change.id, bpm } }],
-                  });
-                }}
-              >{t("tempomap.editBpm", { beat: (change.start_beat / 960_000).toFixed(2), bpm: change.bpm.toFixed(1) })}</button>
-              {index > 0 && <button disabled={ui.busy} onClick={() => {
-                const value = window.prompt(t("tempomap.promptNewBeat"), String(change.start_beat / 960_000));
-                if (value === null) return;
-                const beat = Number(value);
-                if (Number.isFinite(beat) && beat > 0) void applyBatch({
-                  label: t("cmd.moveTempoChange"),
-                  commands: [{ kind: "move_tempo_change", payload: {
-                    id: change.id, position: Math.round(beat * 960_000),
-                  } }],
-                });
-              }}>{t("tempomap.move")}</button>}
-              {index > 0 && <button disabled={ui.busy} onClick={() => void applyBatch({
-                label: t("cmd.deleteTempoChange"),
-                commands: [{ kind: "delete_tempo_change", payload: { id: change.id } }],
-              })}>{t("tempomap.delete")}</button>}
-            </span>
-          ))}
+          <TempoMapEditor
+            changes={ui.project.tempo_changes}
+            busy={ui.busy}
+            currentBpm={ui.project.tempo_bpm}
+            t={t}
+            onAdd={(beat, bpm) => void applyBatch({
+              label: t("cmd.addTempoBpm", { bpm }),
+              commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
+            })}
+            onSetBpm={(id, bpm) => void applyBatch({
+              label: t("cmd.setTempoBpm", { bpm }),
+              commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
+            })}
+            onMove={(id, beat) => void applyBatch({
+              label: t("cmd.moveTempoChange"),
+              commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
+            })}
+            onDelete={id => void applyBatch({
+              label: t("cmd.deleteTempoChange"),
+              commands: [{ kind: "delete_tempo_change", payload: { id } }],
+            })}
+          />
         </details>
 
         <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
@@ -4023,9 +4077,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   onToggle={type => void applyBatch(makeSetTrackCommand(track.track_id, { type, value: !track[type] } as TrackParamValue, track.name, t))}
                   onRename={name => renameTrack(track, name)}
                   onDelete={() => {
-                    if (window.confirm(t("confirm.deleteTrack", { name: track.name }))) {
-                      void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }));
-                    }
+                    void run(() => invoke("confirm_destructive", { batch: { label: t("cmd.deleteTrackNamed", { track: track.name }), commands: [{ kind: "delete_track", payload: { track: track.track_id } }] }, source: "ui", actionId: "command.delete_track", baseRevision: ui.project?.revision }))
+                      .then(applied => { if (applied) setUndoNotice({ message: t("notice.trackDeleted", { name: track.name })}); });
                   }}
                   onReorder={(sourceTrackId, toIndex) => {
                     const sourceTrack = ui.project?.tracks.find(candidate => candidate.track_id === sourceTrackId);
@@ -4108,13 +4161,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 // Delete clip goes through confirm_destructive; others through apply_batch
                 const hasDelete = batch.commands.some((c) => c.kind === "delete_clip");
                 if (hasDelete) {
-                  if (window.confirm(t("confirm.deleteClip"))) {
-                    const source = pendingTimelineSource.current;
-                    pendingTimelineSource.current = "ui";
-                    void run(() => invoke("confirm_destructive", { batch, source, actionId: "command.delete_clip", baseRevision: ui.project?.revision }));
-                  } else {
-                    pendingTimelineSource.current = "ui";
-                  }
+                  const source = pendingTimelineSource.current;
+                  pendingTimelineSource.current = "ui";
+                  const count = batch.commands.filter((c) => c.kind === "delete_clip").length;
+                  void run(() => invoke("confirm_destructive", { batch, source, actionId: "command.delete_clip", baseRevision: ui.project?.revision }))
+                    .then(applied => { if (applied) setUndoNotice({ message: t("notice.clipsDeleted", { count })}); });
                 } else {
                   const source = pendingTimelineSource.current;
                   pendingTimelineSource.current = "ui";
@@ -4169,7 +4220,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               setSelectedClipIds(new Set());
               setLastSelectedClipId(null);
             }}>
-              <strong onDoubleClick={() => { const name = window.prompt(t("track.promptName"), track.name)?.trim(); if (name) renameTrack(track, name); }}>{track.name}</strong><small>{track.kind}</small>
+              {renamingStripId === track.track_id
+                ? <input className="strip-rename" aria-label={t("track.promptName")} defaultValue={track.name} autoFocus
+                    onClick={event => event.stopPropagation()}
+                    onKeyDown={event => {
+                      if (event.key === "Enter") event.currentTarget.blur();
+                      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setRenamingStripId(null); }
+                    }}
+                    onBlur={event => {
+                      const name = event.currentTarget.value.trim();
+                      setRenamingStripId(null);
+                      if (name && name !== track.name) renameTrack(track, name);
+                    }} />
+                : <strong title={t("mixer.renameHint")} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
               <ChannelStripInserts
                 track={track}
                 getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
@@ -5091,6 +5154,18 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             </button>
           </div>
         )}
+        {undoNotice && (
+          <div className="notice undo-notice" role="status">
+            <span>{undoNotice.message}</span>
+            <button className="undo-notice-action" disabled={ui.busy || !ui.project.can_undo} onClick={() => {
+              setUndoNotice(null);
+              void run(() => invoke("undo"));
+            }}>{t("transport.undo")}</button>
+            <button onClick={() => setUndoNotice(null)} aria-label={t("error.dismiss")}>
+              <Icon name="close" />
+            </button>
+          </div>
+        )}
         {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
@@ -5179,9 +5254,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         <button onClick={() => setPaletteOpen(true)}>{t("statusbar.btnCommands")}</button>
       </footer>
       {paletteOpen && <CommandPalette
-        commands={paletteCommands.map((item) => ({
+        commands={paletteCommands.map(({ group, ...item }) => ({
           ...item,
-          meta: item.icon !== "partner" ? t("palette.commandMeta") : t("palette.partnerRequestMeta"),
+          meta: paletteGroupLabel(group),
         }))}
         title={t("palette.availableCommands")}
         searchPlaceholder={t("palette.searchPlaceholder")}
@@ -5406,78 +5481,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           }}
         />
       )}
-      {showShortcutsHelp && (
-        <div className="settings-modal-backdrop export-dialog-backdrop" onClick={() => setShowShortcutsHelp(false)}>
-          <div className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-dialog-title" onClick={(e) => e.stopPropagation()}
-            onKeyDown={event => {
-              if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setShowShortcutsHelp(false); }
-              if (event.key !== "Tab") return;
-              const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
-              const first = buttons[0], last = buttons[buttons.length - 1];
-              if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-              else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-            }}>
-            <div className="modal-header">
-              <h2 id="shortcuts-dialog-title">{t("shortcuts.title")}</h2>
-              <button className="close-button" aria-label={t("shortcuts.close")} onClick={() => setShowShortcutsHelp(false)}><Icon name="close" /></button>
-            </div>
-            <div className="modal-body" style={{ overflowY: "auto", maxHeight: "400px" }}>
-              <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "12px", padding: "8px" }}>
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Space</kbd>
-                <span>{t("shortcuts.space")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>R</kbd>
-                <span>{t("shortcuts.r")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘Z / Ctrl+Z</kbd>
-                <span>{t("shortcuts.undo")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘⇧Z / Ctrl+⇧Z</kbd>
-                <span>{t("shortcuts.redo")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘S / Ctrl+S</kbd>
-                <span>{t("shortcuts.save")}</span>
-
-                <kbd>⌘J / Ctrl+J</kbd>
-                <span>{t("shortcuts.toggleEditor")}</span>
-
-                <kbd>D / V</kbd>
-                <span>{t("shortcuts.pianoTools")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>Delete / Backspace</kbd>
-                <span>{t("shortcuts.delete")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘D / Ctrl+D</kbd>
-                <span>{t("shortcuts.duplicate")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⌘E / Ctrl+E</kbd>
-                <span>{t("shortcuts.split")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>M</kbd>
-                <span>{t("shortcuts.mute")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>L</kbd>
-                <span>{t("shortcuts.loop")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>+ / -</kbd>
-                <span>{t("shortcuts.zoom")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>0</kbd>
-                <span>{t("shortcuts.home")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>⇧F</kbd>
-                <span>{t("shortcuts.fit")}</span>
-
-                <kbd style={{ background: "var(--surface-2)", padding: "2px 6px", borderRadius: "3px", justifySelf: "start" }}>?</kbd>
-                <span>{t("shortcuts.help")}</span>
-              </div>
-            </div>
-            <div className="modal-actions" style={{ justifyContent: "flex-end" }}>
-              <button onClick={() => setShowShortcutsHelp(false)}>{t("shortcuts.close")}</button>
-            </div>
-          </div>
-        </div>
-      )}
+      {showShortcutsHelp && <ShortcutsDialog t={t} onClose={() => setShowShortcutsHelp(false)} />}
       {showCloudConsentWarning && (
         <div className="export-dialog-backdrop" style={{ zIndex: 9999 }} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
           <div className="export-dialog-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "450px" }}>

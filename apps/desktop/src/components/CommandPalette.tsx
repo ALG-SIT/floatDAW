@@ -7,6 +7,11 @@ export interface PaletteCommand {
   icon: IconName;
   meta: string;
   action: () => void;
+  /** Keyboard shortcut hint shown beside the command, already platform-formatted. */
+  shortcut?: string;
+  /** Extra search terms (synonyms, English names in localized UIs). */
+  keywords?: string;
+  disabled?: boolean;
 }
 
 export interface CommandPaletteProps {
@@ -37,10 +42,14 @@ export function CommandPalette({
   const id = useId();
   const { dialogRef, onKeyDown } = useModalFocus({ onEscape: onClose, initialFocusRef: inputRef });
   const filteredCommands = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase();
-    return needle
-      ? commands.filter((command) => command.label.toLocaleLowerCase().includes(needle))
-      : commands;
+    // Every whitespace-separated term must match somewhere in the label or
+    // keywords, so "add midi" and "midi track" both find "Add MIDI track".
+    const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return commands;
+    return commands.filter((command) => {
+      const haystack = `${command.label} ${command.keywords ?? ""}`.toLocaleLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
   }, [commands, query]);
   const selectedIndex = filteredCommands.length ? Math.min(activeIndex, filteredCommands.length - 1) : -1;
 
@@ -51,7 +60,7 @@ export function CommandPalette({
 
   const runCommand = (index: number) => {
     const command = filteredCommands[index];
-    if (!command) return;
+    if (!command || command.disabled) return;
     command.action();
     onCommand?.();
     onClose();
@@ -129,6 +138,7 @@ export function CommandPalette({
                 key={`${item.label}-${index}`}
                 role="option"
                 aria-selected={index === selectedIndex}
+                aria-disabled={item.disabled || undefined}
                 onMouseEnter={() => setActiveIndex(index)}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={() => runCommand(index)}
@@ -136,6 +146,7 @@ export function CommandPalette({
                 <Icon name={item.icon} />
                 <strong>{item.label}</strong>
                 <small>{item.meta}</small>
+                {item.shortcut && <kbd className="palette-shortcut">{item.shortcut}</kbd>}
               </div>
           ))}
         </div>
