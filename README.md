@@ -85,9 +85,22 @@ Codex等からraw `float-desktop` を直接GUI起動すると、親アプリの�
 
 ## 配布用ビルド
 
-`apps/desktop`で`npm run bundle`を実行すると、プラグインホストとVST3スキャナをreleaseビルドしてTauriのsidecarとして同梱し、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。macOSではプラグインホストをDock非表示の独立アプリバンドル（`FloatPluginHost.app`）として`Contents/Helpers`へ同梱するため、macOS bundleの生成には必ず`npm run bundle`を指定してください（内部で`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`を`tauri build --config`で読み込みます）。sidecarとmacOS helperの設定は生成済みファイルを用いる梱包時だけ適用し、通常の`cargo build` / `cargo test`は生成物なしで実行できます。インストーラー生成には各OSとも`npm run bundle`を使用してください。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。
+`apps/desktop`で`npm run bundle`を実行すると、プラグインホストとVST3スキャナをreleaseビルドしてTauriのsidecarとして同梱し、実行したOSに対応するインストーラーが生成されます（Windows: NSIS形式の`.exe`とMSI、macOS: `.app`と`.dmg`）。`floatctl`と`float-desktop`はapp packageのbinターゲットとして同梱されるため（macOS実`.app`の`Contents/MacOS/`・Windows MSIのFile tableで確認済み）、インストール後はソースcheckout・cargo・npmなしでheadless操作できます（`docs/ai/agent_verification_guide.md`の「インストール済み配布物からの操作」を参照）。macOSではプラグインホストをDock非表示の独立アプリバンドル（`FloatPluginHost.app`）として`Contents/Helpers`へ同梱するため、macOS bundleの生成には必ず`npm run bundle`を指定してください（内部で`prepare-sidecars.mjs`が生成する`sidecars.bundle.conf.json`を`tauri build --config`で読み込みます）。sidecarとmacOS helperの設定は生成済みファイルを用いる梱包時だけ適用し、通常の`cargo build` / `cargo test`は生成物なしで実行できます。インストーラー生成には各OSとも`npm run bundle`を使用してください。成果物はリポジトリルートの`target/release/bundle/`以下に出力されます。
 
-Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。
+
+インストール済みアプリの `floatctl guide` は、Codex／Claude Code向けの操作ガイドを
+ソースなしで表示します。[同梱ガイド](docs/installed_agent_guide.md)に起動、プラグイン選択、
+MIDI制作、パラメータ編集、保存・再起動をまとめています。`describe` と
+`get_command_schema` から、そのバージョンが実際に受け付ける編集コマンドを取得できます。
+
+Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。`prepare-sidecars.mjs`は梱包時にstageしたスキャナ実物へ`--capabilities`を実行して
+`vst3_sdk_bridge:true` を検証し、`src-tauri/binaries/sidecars.manifest.json`
+（`vst3_sdk_bridge`真偽・stageしたファイル一覧）へビルド用の監査記録を保存します。
+このmanifestは配布物へ同梱しません。配布物の能力は、同梱の`float-vst3-scanner`
+（Windowsでは`float-vst3-scanner.exe`）に`--capabilities`を渡し、`vst3_sdk_bridge:true`を確認します。
+bridge不在・検証不可の梱包は既定で
+失敗し、`FLOAT_ALLOW_STUB_VST3=1` を付けた開発用の場合のみ警告付きで通します。
+配布ビルドでVST3を使うにはビルド時にSDKが必要です。
 
 ## テスト
 

@@ -23,6 +23,8 @@ concurrency:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  FLOAT_REQUIRE_VST3_SDK: "1"
+  STEINBERG_VST3_SDK_DIR: ${{ github.workspace }}/external/vst3sdk
 
 jobs:
   windows-installer:
@@ -34,6 +36,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+
+      # Release executables must contain the real VST3 bridge. Pin the SDK
+      # and its submodules; a source-only checkout would silently build stubs.
+      - name: Checkout VST3 SDK
+        uses: actions/checkout@v7
+        with:
+          repository: steinbergmedia/vst3sdk
+          ref: 58f8da7936800732561402d7936584ca4505de07
+          path: external/vst3sdk
+          submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -61,6 +73,35 @@ jobs:
 
       - name: Verify Windows GUI and CLI subsystems
         run: ./scripts/test_windows_subsystem.ps1
+
+      - name: Verify installed headless workflow
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          if (-not $installer) { throw 'NSIS installer missing' }
+          # MultiUser.nsh (installMode=both) resets $INSTDIR during initialization.
+          # Select the supported per-user mode and read the location actually registered.
+          $process = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', '/CurrentUser', '/NS') -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          $registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW'
+          if ($registration.DisplayName -ne 'Float DAW') { throw 'Installed product registration missing' }
+          if ([string]::IsNullOrWhiteSpace($registration.InstallLocation)) { throw 'Registered install location missing' }
+          $installDir = $registration.InstallLocation.Trim('"')
+          if (-not $installDir -or -not (Test-Path -LiteralPath $installDir -PathType Container)) { throw 'Registered install directory missing' }
+          Get-ChildItem -LiteralPath $installDir -Filter '*.exe' | Select-Object Name, Length
+          python scripts/verify_installed_headless.py --install-root "$installDir" --output "$env:RUNNER_TEMP/float-installed-acceptance"
+          if ($LASTEXITCODE -ne 0) { throw 'Installed headless acceptance failed' }
+
+      - name: Upload installed headless evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: float-daw-installed-headless
+          path: |
+            ${{ runner.temp }}/float-installed-acceptance/report.json
+            target/release/nsis/**/installer.nsi
+            apps/desktop/src-tauri/binaries/sidecars.manifest.json
+          if-no-files-found: warn
 
       # 成果物は workspace ルートの target/ に出る（apps/desktop/src-tauri/target
       # ではない）。

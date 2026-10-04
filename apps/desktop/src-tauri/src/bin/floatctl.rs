@@ -11,9 +11,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,6 +20,8 @@ use uuid::Uuid;
 const USAGE: &str = "floatctl — Float DAW Automation RPC client
 
 USAGE
+  floatctl guide
+      Print the bundled headless production guide; no project or source checkout needed.
   floatctl launch --project P [--new-project] [--no-audio] [--http-port N] [--wait]
       Start `float-desktop --headless` for project P. Prints the discovery JSON line and
       detaches (use --wait to stay attached until the runtime exits).
@@ -32,6 +32,8 @@ USAGE
 
   floatctl <target> <subcommand> ...
       describe                      list methods and param hints
+      get_command_schema JSON       typed schema for a command kind (see guide)
+      scan-plugins [--seconds N]    finish bounded, cached discovery passes (default 120s)
       state                         query_state
       play | stop | seek SAMPLE     transport
       add-track NAME [audio|midi]   apply_batch(add_track) with a fresh id
@@ -46,6 +48,15 @@ TARGET (one of)
   --project P            read P/.floatdaw/automation.json
   --discovery FILE       read an explicit discovery file
   --socket PATH --token T
+
+RUNTIME
+  `launch` starts a `float-desktop --headless` runtime next to this floatctl
+  when it can find one, else falls back to PATH. Search order:
+    1. $FLOAT_DESKTOP_BIN (explicit installed-runtime override)
+    2. next to this floatctl executable
+    3. the enclosing .app bundle's Contents/MacOS (if copied within the bundle)
+    4. platform install directories (Windows Program Files / LocalAppData)
+    5. PATH (`float-desktop`)
 
 Exit codes: 0 ok, 1 RPC/transport error, 2 usage error.";
 
@@ -280,13 +291,126 @@ fn reopen_after_idle(discovery: &Discovery, connection: Connection) -> Connectio
     Connection::open(discovery)
 }
 
+/// Environment override pointing `launch` at an installed runtime binary.
+///
+/// Installed app directories are usually not on PATH, so headless agents
+/// (Codex, Claude Code) driving an installed Float DAW set this instead of
+/// relying on sibling/PATH discovery.
+const RUNTIME_BIN_ENV: &str = "FLOAT_DESKTOP_BIN";
+
+/// Runtime executable names probed in each candidate directory, in order.
+/// Verified against the actual distribution: the Windows MSI File table and
+/// `scripts/test_windows_subsystem.ps1` both name the main binary
+/// `float-desktop.exe` (cargo bin name, not the product display name).
+#[cfg(windows)]
+const RUNTIME_EXE_NAMES: &[&str] = &["float-desktop.exe"];
+/// Runtime executable names probed in each candidate directory, in order.
+#[cfg(not(windows))]
+const RUNTIME_EXE_NAMES: &[&str] = &["float-desktop"];
+
+/// Inputs for [`resolve_runtime_exe`], kept borrow-based so tests can point
+/// the search at fixture directories.
+struct RuntimeSearch<'a> {
+    /// Explicit `$FLOAT_DESKTOP_BIN` override. Returned as-is when set.
+    env_override: Option<&'a Path>,
+    /// This floatctl's own executable path, for sibling/bundle discovery.
+    current_exe_file: Option<&'a Path>,
+    /// Platform install directories (Windows Program Files / LocalAppData).
+    extra_dirs: &'a [PathBuf],
+    /// Executable file names probed per directory, in order.
+    exe_names: &'a [&'a str],
+    /// PATH fallback when nothing on disk matches.
+    path_fallback: &'a str,
+}
+
+/// Resolves the `float-desktop --headless` runtime `launch` should start.
+///
+/// Prefers an existing file so an installed floatctl finds its installed
+/// runtime; when nothing matches, preserves the PATH fallback.
+fn resolve_runtime_exe(search: &RuntimeSearch) -> PathBuf {
+    if let Some(path) = search.env_override {
+        return path.to_path_buf();
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(exe) = search.current_exe_file
+        && let Some(dir) = exe.parent()
+    {
+        for name in search.exe_names {
+            candidates.push(dir.join(name));
+        }
+        // Also accept a CLI copied within the enclosing macOS bundle,
+        // including Contents/Resources. The normal installed layout
+        // places both binaries in Contents/MacOS (the sibling probe).
+        let mut cursor = Some(dir);
+        for _ in 0..3 {
+            let Some(current) = cursor else { break };
+            if current.join("Contents").is_dir() {
+                for name in search.exe_names {
+                    candidates.push(current.join("Contents").join("MacOS").join(name));
+                }
+                break;
+            }
+            // A directory literally named `Contents` means the parent is the
+            // bundle root (e.g. floatctl directly in `Contents/MacOS/` is
+            // already covered by the sibling probe above).
+            if current.file_name().is_some_and(|name| name == "Contents")
+                && let Some(root) = current.parent()
+            {
+                for name in search.exe_names {
+                    candidates.push(root.join("Contents").join("MacOS").join(name));
+                }
+                break;
+            }
+            cursor = current.parent();
+        }
+    }
+    for dir in search.extra_dirs {
+        for name in search.exe_names {
+            candidates.push(dir.join(name));
+        }
+    }
+    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        return found;
+    }
+    PathBuf::from(search.path_fallback)
+}
+
+/// Tauri NSIS conventional install locations, including MultiUser's per-user
+/// Programs directory. Missing entries are skipped; `$FLOAT_DESKTOP_BIN` wins.
+#[cfg(windows)]
+fn windows_install_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = std::env::var_os("ProgramFiles") {
+        dirs.push(PathBuf::from(root).join("Float DAW"));
+    }
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(&root).join("Programs").join("Float DAW"));
+        dirs.push(PathBuf::from(root).join("Float DAW"));
+    }
+    dirs
+}
+
+/// Builds the production search: explicit override, this executable's
+/// directory, platform install directories, then the PATH fallback.
+fn launch_runtime_exe() -> PathBuf {
+    let current_exe = std::env::current_exe().ok();
+    let env_override = std::env::var_os(RUNTIME_BIN_ENV).map(PathBuf::from);
+    #[cfg(windows)]
+    let extra_dirs = windows_install_dirs();
+    #[cfg(not(windows))]
+    let extra_dirs: Vec<PathBuf> = Vec::new();
+    resolve_runtime_exe(&RuntimeSearch {
+        env_override: env_override.as_deref(),
+        current_exe_file: current_exe.as_deref(),
+        extra_dirs: &extra_dirs,
+        exe_names: RUNTIME_EXE_NAMES,
+        path_fallback: "float-desktop",
+    })
+}
+
 fn launch(args: &[String]) {
     let wait = args.iter().any(|arg| arg == "--wait");
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|dir| dir.join("float-desktop")))
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| PathBuf::from("float-desktop"));
+    let exe = launch_runtime_exe();
     let mut command = Command::new(exe);
     command.arg("--headless");
     let mut iter = args.iter();
@@ -414,8 +538,70 @@ fn parse_notes(notes: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Finish cold discovery through bounded passes, reusing successful scan cache.
+/// A reporting timeout never authorizes an overlapping worker: start_scan keeps
+/// its singleton gate, and only known busy responses are polled and retried.
+fn scan_plugins(
+    mut call: impl FnMut(&str, Value) -> Result<Value, String>,
+    budget: Duration,
+    poll: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .unwrap_or_else(Instant::now);
+    let mut start = true;
+    let mut attempts = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("plugin discovery did not finish within the requested budget; inspect get_plugin_scan_status and get_plugin_catalog".into());
+        }
+        if start {
+            match call("start_plugin_scan", json!({})) {
+                Ok(_) => attempts += 1,
+                Err(error)
+                    if error.contains("worker is still") || error.contains("already running") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let status = call("get_plugin_scan_status", json!({}))?;
+        match status.get("phase").and_then(Value::as_str) {
+            Some("scanning") => start = false,
+            Some("timed_out") => start = true,
+            Some("ready" | "failed") => {
+                let mut snapshot = call("get_plugin_catalog", json!({}))?;
+                snapshot["scan_attempts"] = json!(attempts);
+                return Ok(snapshot);
+            }
+            _ => return Err("unexpected plugin scan status".into()),
+        }
+        std::thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// Accepts UTF-8 JSON-lines, including PowerShell 5's initial UTF-8 BOM.
+fn parse_script_line(line: &str, index: usize) -> Result<Option<Value>, String> {
+    let line = if index == 0 {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
+    } else {
+        line
+    };
+    if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        return Ok(None);
+    }
+    serde_json::from_str(line)
+        .map(Some)
+        .map_err(|error| format!("script line {}: {error}", index + 1))
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "guide") {
+        print!(
+            "{}",
+            include_str!("../../../../../docs/installed_agent_guide.md")
+        );
+        return;
+    }
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         usage()
     }
@@ -431,6 +617,15 @@ fn main() {
     let mut connection = Connection::open(&discovery);
     let result = match method.as_str() {
         "describe" => connection.must("describe", json!({})),
+        "scan-plugins" => {
+            let seconds: u64 = flag_value(&args, "--seconds").unwrap_or(120);
+            scan_plugins(
+                |method, params| connection.call(method, params),
+                Duration::from_secs(seconds),
+                Duration::from_millis(200),
+            )
+            .unwrap_or_else(|error| fail(format!("scan-plugins: {error}")))
+        }
         "state" => connection.must("query_state", json!({})),
         "play" => connection.must("transport_control", json!({"action": {"action": "play"}})),
         "stop" => connection.must("transport_control", json!({"action": {"action": "stop"}})),
@@ -553,13 +748,13 @@ fn main() {
             let reader =
                 BufReader::new(std::fs::File::open(file).unwrap_or_else(|error| fail(error)));
             let mut out = Vec::new();
-            for line in reader.lines() {
+            for (index, line) in reader.lines().enumerate() {
                 let line = line.unwrap_or_else(|error| fail(error));
-                if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                let Some(request) =
+                    parse_script_line(&line, index).unwrap_or_else(|error| fail(error))
+                else {
                     continue;
-                }
-                let request: Value = serde_json::from_str(&line)
-                    .unwrap_or_else(|error| fail(format!("script line {line:?}: {error}")));
+                };
                 let method = request
                     .get("method")
                     .and_then(Value::as_str)
@@ -585,6 +780,192 @@ fn main() {
         }
     };
     println!("{}", serde_json::to_string_pretty(&result).expect("JSON"));
+}
+
+#[cfg(test)]
+mod resolve_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn powershell_utf8_scripts_accept_bom_and_report_safe_line_numbers() {
+        let script =
+            "\u{feff}# generated by PowerShell\r\n\r\n{\"method\":\"state\",\"params\":{}}\r\n";
+        let requests: Vec<_> = script
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| parse_script_line(line, index).unwrap())
+            .collect();
+        assert_eq!(requests, vec![json!({"method":"state","params":{}})]);
+        assert_eq!(
+            parse_script_line("\u{feff}{\"method\":\"state\"}", 0).unwrap(),
+            Some(json!({"method":"state"})),
+        );
+        let error = parse_script_line("{\"private_value\":\"do not echo this\",", 3).unwrap_err();
+        assert!(error.starts_with("script line 4:"));
+        assert!(!error.contains("private_value"));
+        assert!(!error.contains("do not echo this"));
+        assert!(parse_script_line("\u{feff}{}", 1).is_err());
+    }
+
+    fn fixture_root(prefix: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple().to_string()[..8].to_owned()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"fixture").unwrap();
+    }
+
+    fn search<'a>(
+        current_exe_file: Option<&'a Path>,
+        extra_dirs: &'a [PathBuf],
+    ) -> RuntimeSearch<'a> {
+        RuntimeSearch {
+            env_override: None,
+            current_exe_file,
+            extra_dirs,
+            exe_names: RUNTIME_EXE_NAMES,
+            path_fallback: "float-desktop",
+        }
+    }
+
+    #[test]
+    fn discovery_retries_partial_pass_and_waits_for_the_existing_worker() {
+        let mut expected = std::collections::VecDeque::from([
+            ("start_plugin_scan", Ok(json!(1))),
+            ("get_plugin_scan_status", Ok(json!({"phase":"timed_out"}))),
+            (
+                "start_plugin_scan",
+                Err("previous worker is still running".to_owned()),
+            ),
+            ("get_plugin_scan_status", Ok(json!({"phase":"timed_out"}))),
+            ("start_plugin_scan", Ok(json!(2))),
+            ("get_plugin_scan_status", Ok(json!({"phase":"scanning"}))),
+            ("get_plugin_scan_status", Ok(json!({"phase":"ready"}))),
+            (
+                "get_plugin_catalog",
+                Ok(json!({"plugins":[{"id":"vst3:late-class"}],"status":{"phase":"ready"}})),
+            ),
+        ]);
+        let result = scan_plugins(
+            |method, _| {
+                let (expected_method, result) = expected.pop_front().unwrap();
+                assert_eq!(method, expected_method);
+                result
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(expected.is_empty());
+        assert_eq!(result["scan_attempts"], 2);
+        assert_eq!(result["plugins"][0]["id"], "vst3:late-class");
+    }
+
+    #[test]
+    fn discovery_propagates_failure_and_never_retries_permission_errors() {
+        let error = scan_plugins(
+            |_, _| Err("permission denied".into()),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(error, "permission denied");
+        let error = scan_plugins(
+            |_, _| panic!("expired budget must not start a worker"),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.contains("budget"));
+    }
+
+    #[test]
+    fn env_override_wins_without_touching_disk() {
+        let search = RuntimeSearch {
+            env_override: Some(Path::new("/installed/Float DAW/float-desktop")),
+            current_exe_file: None,
+            extra_dirs: &[],
+            exe_names: RUNTIME_EXE_NAMES,
+            path_fallback: "float-desktop",
+        };
+        assert_eq!(
+            resolve_runtime_exe(&search),
+            PathBuf::from("/installed/Float DAW/float-desktop")
+        );
+    }
+
+    #[test]
+    fn sibling_runtime_is_preferred() {
+        let root = fixture_root("floatctl_sibling");
+        let exe = if cfg!(windows) {
+            root.join("floatctl.exe")
+        } else {
+            root.join("floatctl")
+        };
+        touch(&exe);
+        let runtime = root.join(RUNTIME_EXE_NAMES[0]);
+        touch(&runtime);
+        assert_eq!(resolve_runtime_exe(&search(Some(&exe), &[])), runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installed_bundle_resources_finds_contents_macos_runtime() {
+        let root = fixture_root("floatctl_bundle");
+        let macos = root.join("Contents").join("MacOS");
+        let resources = root.join("Contents").join("Resources");
+        let exe = resources.join(if cfg!(windows) {
+            "floatctl.exe"
+        } else {
+            "floatctl"
+        });
+        touch(&exe);
+        let runtime = macos.join(RUNTIME_EXE_NAMES[0]);
+        touch(&runtime);
+        assert_eq!(resolve_runtime_exe(&search(Some(&exe), &[])), runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn extra_install_dirs_cover_non_path_installs() {
+        let root = fixture_root("floatctl_extradir");
+        let install = root.join("Float DAW");
+        let runtime = install.join(RUNTIME_EXE_NAMES[0]);
+        touch(&runtime);
+        let elsewhere = root.join("bin").join("floatctl");
+        touch(&elsewhere);
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&elsewhere), &[install])),
+            runtime
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_installed_runtime_falls_back_to_path() {
+        let root = fixture_root("floatctl_fallback");
+        let exe = root.join("floatctl");
+        // A CLI copied outside the app can still find a runtime on PATH.
+        assert_eq!(
+            resolve_runtime_exe(&search(Some(&exe), &[])),
+            PathBuf::from("float-desktop")
+        );
+        // With no current exe at all: PATH fallback.
+        assert_eq!(
+            resolve_runtime_exe(&search(None, &[])),
+            PathBuf::from("float-desktop")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]

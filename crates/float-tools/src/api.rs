@@ -84,7 +84,7 @@ impl std::fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 impl ToolError {
-    /// Creates an error with a controlled, project-independent message.
+    /// Creates an error with a controlled message, without user text or internal paths.
     pub fn new(code: ToolErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -4376,6 +4376,28 @@ fn map_service_error(error: EngineServiceError) -> ToolError {
             "The project could not be saved.",
         )
         .with_detail("reason", json!(error.to_string())),
+        EngineServiceError::OfflinePluginNotReady(instance) => ToolError::new(
+            ToolErrorCode::CompileFailed,
+            format!(
+                "Offline plug-in {} did not become ready before the timeout.",
+                instance.as_uuid()
+            ),
+        )
+        .with_detail("instance_id", json!(instance))
+        .with_detail("reason", "offline_plugin_not_ready")
+        .with_hint("Inspect plug-in health and its library or activation state before retrying."),
+        EngineServiceError::OfflinePluginProcessingFailed(instance) => ToolError::new(
+            ToolErrorCode::CompileFailed,
+            format!(
+                "Offline plug-in {} failed while rendering.",
+                instance.as_uuid()
+            ),
+        )
+        .with_detail("instance_id", json!(instance))
+        .with_detail("reason", "offline_plugin_processing_failed")
+        .with_hint(
+            "Inspect this instance's health; test real-time capture or bypass it before retrying.",
+        ),
         error => ToolError::new(
             ToolErrorCode::Internal,
             "The Float DAW Service could not complete the operation.",
@@ -4532,6 +4554,28 @@ mod tests {
 
     fn test_uuid(value: u128) -> Uuid {
         Uuid::from_u128(value)
+    }
+
+    #[test]
+    fn offline_plugin_errors_identify_the_failing_instance_and_recovery() {
+        let instance = InstanceId::from_uuid(test_uuid(42));
+        for (source, reason) in [
+            (
+                EngineServiceError::OfflinePluginNotReady(instance),
+                "offline_plugin_not_ready",
+            ),
+            (
+                EngineServiceError::OfflinePluginProcessingFailed(instance),
+                "offline_plugin_processing_failed",
+            ),
+        ] {
+            let error = map_service_error(source);
+            assert_eq!(error.code(), ToolErrorCode::CompileFailed);
+            assert!(error.to_string().contains(&instance.as_uuid().to_string()));
+            assert_eq!(error.details()["instance_id"], json!(instance));
+            assert_eq!(error.details()["reason"], reason);
+            assert!(error.hint().is_some());
+        }
     }
 
     fn test_empty_project() -> Project {

@@ -9,9 +9,16 @@ fn main() {
     // after STEINBERG_VST3_SDK_DIR was set, and SDK-gated tests silently stayed
     // on the unavailable path.
     println!("cargo:rerun-if-env-changed=STEINBERG_VST3_SDK_DIR");
+    println!("cargo:rerun-if-env-changed=FLOAT_REQUIRE_VST3_SDK");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
     println!("cargo:rerun-if-changed=src/connection_proxy.h");
     println!("cargo:rerun-if-changed=src/connection_proxy_tests.cpp");
+
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let default_sdk_path = manifest.join("../../external/vst3sdk");
+    println!("cargo:rerun-if-changed={}", default_sdk_path.display());
+
+    let require_sdk = std::env::var_os("FLOAT_REQUIRE_VST3_SDK").is_some();
 
     // Build scripts run on the host, so `cfg!(target_os = ...)` would report the
     // host OS rather than the target cargo is building for.
@@ -22,20 +29,32 @@ fn main() {
     // (dlopen) loader paths. Windows GNU toolchains are not supported by the
     // SDK's hosting sources, so they keep degrading to the stub.
     if target_os == "windows" && target_env != "msvc" {
+        if require_sdk {
+            panic!(
+                "FLOAT_REQUIRE_VST3_SDK was set but Windows GNU target cannot build the SDK bridge"
+            );
+        }
         return;
     }
 
     let sdk = std::env::var_os("STEINBERG_VST3_SDK_DIR")
         .map(PathBuf::from)
-        .or_else(|| {
-            let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
-            let path = manifest.join("../../external/vst3sdk");
-            path.is_dir().then_some(path)
-        });
+        .or_else(|| default_sdk_path.is_dir().then_some(default_sdk_path));
     let Some(sdk) = sdk else {
+        if require_sdk {
+            panic!(
+                "FLOAT_REQUIRE_VST3_SDK was set but Steinberg VST3 SDK was not found in STEINBERG_VST3_SDK_DIR or external/vst3sdk"
+            );
+        }
         return;
     };
     if !sdk.join("pluginterfaces").is_dir() || !sdk.join("public.sdk").is_dir() {
+        if require_sdk {
+            panic!(
+                "FLOAT_REQUIRE_VST3_SDK was set but SDK directory {} is missing pluginterfaces or public.sdk",
+                sdk.display()
+            );
+        }
         return;
     }
 

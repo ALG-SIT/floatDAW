@@ -85,3 +85,30 @@ vendor feature works. Regression coverage checks synchronous ordering/results,
 off-thread rejection concurrent with teardown without message access,
 bidirectional disconnect suppression, reference release, failed-connect rollback,
 SDK bundles, and opt-in headless real-plug-in processing/state recreation.
+
+## 2026-10-04 amendment: isolated discovery and macOS module entry
+
+The scanner uses the same child-process exit boundary as the audio sandbox.
+Vendor C/OS stdout is redirected to stderr before loading a module; a preserved
+protocol pipe carries only the flushed JSON response. After scanner-owned
+module/factory objects are destroyed, the child exits without process-wide
+static destructors. Real NI bundles crashed in Qt/static teardown after emitting
+valid metadata, and Komplete Kontrol/Piapro additionally wrote vendor logs to the
+protocol stdout. These are separate failures; tolerating malformed JSON would
+hide the transport problem rather than fixing it.
+
+On macOS, `bundleExit` now pairs a **successful** `bundleEntry` after factory
+release. Missing exports and rejected entry do not invoke cleanup. Modules remain
+mapped as before; this does not reintroduce `CFBundleUnloadExecutable`/`dlclose`.
+A native scanner fixture verifies vendor log isolation, skipped `atexit` handlers,
+and successful/rejected module-entry pairing. Existing version-2 failure
+blacklists are invalidated once because they can reflect the old scanner rather
+than a broken vendor bundle. Current crashes remain fingerprinted and blocked.
+
+Distribution builds must verify the **staged executable's** SDK capability,
+not a cached Cargo build-script output. A release checkout fetches the pinned
+SDK recursively; SDK-less packaging fails unless explicitly requested as a
+local development stub. Cold catalogs may need multiple bounded passes:
+`floatctl scan-plugins` reuses scan cache and respects the existing singleton
+worker and per-pass deadlines. It never starts another worker merely because
+the reporting timeout expired.

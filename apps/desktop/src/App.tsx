@@ -45,6 +45,7 @@ import {
   PluginCatalogBrowser,
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
+import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
 import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
@@ -1766,12 +1767,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const pluginHealthRetryButtonsRef = useRef(new Map<string, HTMLButtonElement>());
 
   const [effectBrowserOpen, setEffectBrowserOpen] = useState(false);
-  const [instrumentBrowserOpen, setInstrumentBrowserOpen] = useState(false);
   useEffect(() => {
     if (bottomOpen) return;
     if (document.activeElement?.closest(".dock-content, .plugin-ux-picker")) bottomToggleRef.current?.focus();
     setEffectBrowserOpen(false);
-    setInstrumentBrowserOpen(false);
   }, [bottomOpen]);
   const [showExportDialog, setShowExportDialog] = useState(false);
   const [exportConfig, setExportConfig] = useState<ExportConfig>({
@@ -3547,23 +3546,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <div className="add-surface" aria-label={t("browser.addToProject")}>
             <button onClick={() => void startRecordingFromEmpty()}><Icon name="record" /><strong>{t("browser.record")}</strong></button>
             <button onClick={() => void chooseAndImportAudio()}><Icon name="fileAudio" /><strong>{t("browser.file")}</strong></button>
-            <div className="instrument-add">
-              <button aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => setInstrumentBrowserOpen(open => !open)}><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></button>
-              {instrumentBrowserOpen && (
-                <PluginCatalogBrowser
-                  ariaLabel={t("device.instrumentBrowser")}
-                  builtinEntries={builtinInstruments}
-                  catalog={pluginNames}
-                  roles={["instrument"]}
-                  onInsert={(plugin) => {
-                    handleInsertPluginFromCatalog(plugin);
-                    setInstrumentBrowserOpen(false);
-                  }}
-                  onDismiss={() => setInstrumentBrowserOpen(false)}
-                  overlay
-                />
-              )}
-            </div>
+            <InstrumentCatalogPicker
+              ariaLabel={t("device.instrumentBrowser")}
+              builtinEntries={builtinInstruments}
+              catalog={pluginNames}
+              trigger={<><Icon name="instrument" /><strong>{t("browser.instrument")}</strong></>}
+              onInsert={handleInsertPluginFromCatalog}
+            />
             <button onClick={() => setBrowserTab("loops")}><Icon name="loop" /><strong>{t("browser.loops")}</strong></button>
           </div>
           <BrowserPluginResults
@@ -4319,30 +4308,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 })}
                 <div className="device-add-controls">
                 {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
-                  <div className="effect-add instrument-add">
-                    <button type="button" aria-haspopup="dialog" aria-expanded={instrumentBrowserOpen} onClick={() => {
-                      setEffectBrowserOpen(false);
-                      setInstrumentBrowserOpen(open => !open);
-                    }}>{t("device.addInstrument")}</button>
-                    {instrumentBrowserOpen && (
-                      <PluginCatalogBrowser
-                        ariaLabel={t("device.instrumentBrowser")}
-                        builtinEntries={builtinInstruments}
-                        catalog={pluginNames}
-                        roles={["instrument"]}
-                        onDismiss={() => setInstrumentBrowserOpen(false)}
-                        overlay
-                        onInsert={(plugin) => {
-                          handleInsertPluginFromCatalog(plugin);
-                          setInstrumentBrowserOpen(false);
-                        }}
-                      />
-                    )}
+                  <div className="effect-add">
+                    <InstrumentCatalogPicker
+                      key={`${selectedTrack.track_id}:${bottomOpen}`}
+                      ariaLabel={t("device.instrumentBrowser")}
+                      builtinEntries={builtinInstruments}
+                      catalog={pluginNames}
+                      trigger={t("device.addInstrument")}
+                      onOpen={() => setEffectBrowserOpen(false)}
+                      onInsert={handleInsertPluginFromCatalog}
+                    />
                   </div>
                 )}
                 <div className="effect-add">
                   <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
-                    setInstrumentBrowserOpen(false);
                     setEffectBrowserOpen(open => !open);
                   }}>{t("device.addEffect")}</button>
                   {effectBrowserOpen && (

@@ -6304,15 +6304,16 @@ fn run_au_processor_worker(
     Ok(())
 }
 
-/// Separates AU-internal stdout messages from the sandbox control stream.
+/// Preserves a child-process protocol pipe and redirects vendor stdout to stderr.
 ///
-/// Some Audio Units start helper processes that inherit file descriptor 1 and
+/// Some plug-ins start helper processes that inherit file descriptor 1 and
 /// write logs there. The host supervisor reserves the original stdout pipe for
 /// its line-based READY and command responses, so keep a close-on-exec copy for
 /// that protocol and redirect plugin-inherited stdout to stderr before loading
-/// the component.
+/// the component. Call once, before loading any plug-in, in a dedicated child
+/// process; this changes that process's global stdout destination.
 #[cfg(target_os = "macos")]
-fn separate_plugin_stdout() -> io::Result<File> {
+pub fn separate_plugin_stdout() -> io::Result<File> {
     use std::os::fd::FromRawFd;
 
     // SAFETY: `dup` only reads the valid stdout descriptor and returns a new
@@ -6354,7 +6355,7 @@ fn separate_plugin_stdout() -> io::Result<File> {
 /// (Kontakt logs while restoring state) can never be read as READY or as a
 /// command response.
 #[cfg(windows)]
-fn separate_plugin_stdout() -> io::Result<File> {
+pub fn separate_plugin_stdout() -> io::Result<File> {
     use std::os::windows::io::AsHandle;
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,

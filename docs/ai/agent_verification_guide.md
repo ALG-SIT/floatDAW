@@ -19,6 +19,46 @@ Windows では起動中の exe を再ビルドできないので、Rust のビ�
 `float-plugin-host` と `float-vst3-scanner` も同じビルドから用意しないと、外部プラグインは
 別ビルドの補助バイナリで動くか degrade する。
 
+## インストール済み配布物からの操作（ソース不要）
+
+同梱の `floatctl guide` を最初に実行する。[同梱ガイド](../installed_agent_guide.md)は
+ソースcheckoutを必要としない操作手順で、`describe`／`get_command_schema`による
+実際のCommandスキーマ取得とプラグインを使うMIDI制作を含む。
+
+`npm run bundle` で作ったインストーラーを入れたマシンでは、ソースcheckout・cargo・npmなしで
+Codex や Claude Code が headless 操作できる。同梱の `floatctl` を使う。以降の `state` / `capture` /
+`record-*` / `shutdown` 等の使い方はソースcheckout時と同じ。
+
+```bash
+# macOS（例: .dmg から /Applications へ配置した場合。バンドル内配置は実 .app で確認済み）
+"/Applications/Float DAW.app/Contents/MacOS/floatctl" launch --project P --new-project --no-audio --http-port 0
+```
+
+Windows ではインストール先の `floatctl.exe` を使う。実行ファイル名は実証済み
+（cargo bin名のまま。MSI File tableに `float-desktop.exe` / `floatctl.exe` /
+`float-plugin-host.exe` / `float-vst3-scanner.exe` が入ることを2026-10-02に確認）。
+インストール先ディレクトリは初回インストール検証で確定してから本書へ追記する。
+それまではスタートメニューのショートカットから実パスを特定するか、
+`$FLOAT_DESKTOP_BIN` に `float-desktop.exe` の絶対パスを渡して確定させる。
+
+- どの `float-desktop --headless` を起動するかは `floatctl launch` が解決する。順序は
+  `$FLOAT_DESKTOP_BIN` → floatctl と同ディレクトリ → enclosing `.app` の `Contents/MacOS`
+  → Windows の Program Files / LocalAppData 配下（存在するものだけ）
+  → PATH の `float-desktop`。`$FLOAT_DESKTOP_BIN` に絶対パスを渡せば確定できる。
+- GUI シェルを経由せず headless ランタイムだけ使う場合も、プラグイン sidecar の解決は
+  実行ファイル隣接が優先される。配布物のVST3能力は、同梱scannerの
+  `--capabilities` が返す `vst3_sdk_bridge` で確認する。macOSでは
+  `"/Applications/Float DAW.app/Contents/MacOS/float-vst3-scanner" --capabilities`、
+  Windowsではインストール先で `.\float-vst3-scanner.exe --capabilities` を実行する。
+  `src-tauri/binaries/sidecars.manifest.json` はビルド時の監査記録で、配布物には同梱しない。
+  `false` の配布物ではスキャナ／ホストが stub であり、全 VST3 が unloadable 扱いになる。
+  なお配布ビルドは既定でSDKブリッジ必須になり、`FLOAT_ALLOW_STUB_VST3=1` なしのstub同梱は
+  梱包時に失敗する。
+- Windows NSISのper-user受け入れでは、HKCUのuninstall登録値が示す
+  `%LOCALAPPDATA%\Programs\Float DAW` の4exeから制作・保存・再起動を確認した。
+  実際の配置先は[同梱ガイド](../installed_agent_guide.md)の手順で登録値から取得する。
+  条件と数値は[配布物検証報告](../reports/2026-10-04-macos-plugins-and-installed-headless.md)を参照する。
+
 ## バックエンドと音声
 
 `FLOAT_CONFIG_DIR` を検証専用ディレクトリへ設定する。PowerShell では、例えば
@@ -140,3 +180,16 @@ snapshot の revision、track/clip ID、transport と `floatctl state` を突き
 終了時は `floatctl --project P shutdown`。検証用 discovery の撤去、app、floatui、Vite の
 残留を確認する。他人のプロセスを停止しない。報告にはコマンド、条件、数値、画像パス、
 未実行範囲を記載する。録音のファイル入力／MIDI 注入は実機入力の合格と区別する。
+
+## インストール済み成果物の受け入れ
+
+```sh
+python3 scripts/verify_installed_headless.py --install-root '/Applications/Float DAW.app' --output tmp/installed-acceptance
+# Windows: python scripts/verify_installed_headless.py --install-root 'C:\actual-install-dir' --output tmp/installed-acceptance
+```
+
+この検証スクリプトだけはPythonを使う。製品のheadless操作にはPythonは不要。
+インストール済みの4バイナリのみを使い、異なるcwdでSDK能力、ガイド／スキーマ、
+MIDI作成、preview、RT capture、save/restartを検証する。`--plugin-id`で実音源も指定できる。
+保存するレポートにdiscovery tokenを含めない。Windows Release workflowはNSISの
+実インストール後に同じ検証を実行する。

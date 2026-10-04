@@ -380,6 +380,7 @@ struct LoadedModule {
     using BundleEntry = bool(PLUGIN_API*)(CFBundleRef);
     using BundleExit = bool(PLUGIN_API*)();
     BundleExit bundle_exit {nullptr};
+    bool bundle_entered {false};
 
     template <typename T>
     T function(const char* name) {
@@ -475,8 +476,22 @@ struct LoadedModule {
         }
         bundle = CFBundleCreate(kCFAllocatorDefault, url);
         CFRelease(url);
-        if (!bundle || !CFBundleLoadExecutable(bundle)) {
-            error = "CFBundleLoadExecutable failed";
+        CFErrorRef cf_error = nullptr;
+        if (!bundle || !CFBundleLoadExecutableAndReturnError(bundle, &cf_error)) {
+            if (cf_error) {
+                auto desc = CFErrorCopyDescription(cf_error);
+                if (desc) {
+                    char buf[256] = {};
+                    CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8);
+                    error = std::string("CFBundleLoadExecutable failed: ") + buf;
+                    CFRelease(desc);
+                } else {
+                    error = "CFBundleLoadExecutable failed";
+                }
+                CFRelease(cf_error);
+            } else {
+                error = "CFBundleLoadExecutable failed";
+            }
             return false;
         }
         auto entry = function<BundleEntry>("bundleEntry");
@@ -490,6 +505,7 @@ struct LoadedModule {
             error = "bundleEntry failed";
             return false;
         }
+        bundle_entered = true;
         factory = factory_proc();
 #elif defined(FLOAT_VST3_WINDOWS)
         const std::wstring wide_path = widen(path ? std::string(path) : std::string());
@@ -556,7 +572,11 @@ struct LoadedModule {
         // CFBundleUnloadExecutable or dlclose is intentionally omitted here to prevent
         // POSIX static state corruption when same plug-in is loaded/unloaded multiple times
         // within a single child process.
-#if defined(FLOAT_VST3_WINDOWS)
+#if defined(FLOAT_VST3_MACOS)
+        // Pair only a successful bundleEntry after all factory owners are gone.
+        // Failed entry/export validation must not call vendor cleanup.
+        if (bundle_entered && bundle_exit) bundle_exit();
+#elif defined(FLOAT_VST3_WINDOWS)
         // The module stays mapped (no FreeLibrary, same reason as above), but
         // ExitDll must still pair every successful InitDll: vendors such as
         // Native Instruments stop their worker threads there, and skipping it

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -88,6 +88,61 @@ export function generateSidecarBundleConfig(platform = process.platform) {
   return { bundle };
 }
 
+/// Set to `1` only to package an explicit development stub without the VST3
+/// SDK bridge. Distribution builds require the bridge by default.
+export const ALLOW_STUB_VST3_ENV = "FLOAT_ALLOW_STUB_VST3";
+
+/// Runs the staged `float-vst3-scanner --capabilities` and parses its
+/// machine-readable report (`{"schema_version":1,"vst3_sdk_bridge":bool}`).
+///
+/// Returns `{ ok: true, vst3_sdk_bridge, raw }`, or `{ ok: false, reason }`
+/// when the binary cannot run or answers anything unparsable. Never throws:
+/// callers fail closed through `assertVst3BridgeForDistribution`.
+export function queryScannerCapabilities(scannerPath, { execute = execFileSync } = {}) {
+  let output;
+  try {
+    output = execute(scannerPath, ["--capabilities"], { encoding: "utf8" });
+  } catch (error) {
+    return { ok: false, reason: `scanner --capabilities failed: ${error.message ?? error}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(output));
+  } catch {
+    return {
+      ok: false,
+      reason: `scanner --capabilities returned invalid JSON: ${String(output).slice(0, 200)}`,
+    };
+  }
+  if (typeof parsed?.vst3_sdk_bridge !== "boolean") {
+    return { ok: false, reason: "scanner --capabilities lacks boolean vst3_sdk_bridge" };
+  }
+  return { ok: true, vst3_sdk_bridge: parsed.vst3_sdk_bridge, raw: parsed };
+}
+
+/// Fails packaging when the staged scanner is a stub or unverifiable, unless
+/// an explicit development exception is set. The SDK bridge is required by
+/// default: a stub reports every VST3 bundle as unloadable.
+export function assertVst3BridgeForDistribution(
+  result,
+  { allowStub = process.env[ALLOW_STUB_VST3_ENV] === "1" } = {},
+) {
+  if (result.ok && result.vst3_sdk_bridge === true) {
+    console.log("[prepare-sidecars] VST3 SDK bridge verified via staged scanner --capabilities.");
+    return result;
+  }
+  const detail = result.ok
+    ? "staged scanner reports vst3_sdk_bridge=false (stub: every VST3 bundle is unloadable)"
+    : `staged scanner capabilities unverifiable (${result.reason})`;
+  if (allowStub) {
+    console.warn(`[prepare-sidecars] WARNING: ${detail}; packaging an explicit stub.`);
+    return result;
+  }
+  throw new Error(
+    `${detail}. Build with the VST3 SDK (docs/windows_build.md) or set ${ALLOW_STUB_VST3_ENV}=1 for an explicit development stub.`,
+  );
+}
+
 export function writeSidecarBundleConfig({
   destinationDir,
   platform = process.platform,
@@ -117,6 +172,7 @@ export function prepareSidecars({
     "build", "--release",
     "-p", "float-plugin-sandbox", "--bin", "float-plugin-host",
     "-p", "float-plugin", "--bin", "float-vst3-scanner",
+    "-p", "float-desktop", "--bin", "floatctl",
   ], { cwd: workspace, stdio: "inherit" });
 
   const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], {
@@ -127,13 +183,42 @@ export function prepareSidecars({
   const destination = join(desktop, "src-tauri", "binaries");
   const version = JSON.parse(readFileSync(join(desktop, "src-tauri", "tauri.conf.json"), "utf8")).version;
   const extension = platform === "win32" ? ".exe" : "";
+  const stagedFiles = [];
   mkdirSync(destination, { recursive: true });
 
   writeSidecarBundleConfig({ destinationDir: destination, platform });
 
   for (const name of ["float-plugin-host", "float-vst3-scanner"]) {
     copyFileSync(join(source, `${name}${extension}`), join(destination, `${name}-${triple}${extension}`));
+    stagedFiles.push(`${name}-${triple}${extension}`);
   }
+
+  // floatctl needs no sidecar or resource entry: Tauri bundles every cargo
+  // bin target of the app package (observed: Contents/MacOS/floatctl in the
+  // macOS .app, floatctl.exe in the Windows MSI File table). Building it here
+  // guarantees the bundler picks up a fresh binary for headless agents.
+  const floatctlSource = join(source, `floatctl${extension}`);
+  if (!existsSync(floatctlSource)) {
+    throw new Error(`floatctl missing at ${floatctlSource}; distribution has no headless CLI`);
+  }
+
+  // Verify the artifact actually shipped, not a stale build-script marker:
+  // the staged scanner answers its own --capabilities report. Required by
+  // default; only FLOAT_ALLOW_STUB_VST3=1 packages an explicit stub.
+  const stagedScanner = join(destination, `float-vst3-scanner-${triple}${extension}`);
+  const bridge = assertVst3BridgeForDistribution(queryScannerCapabilities(stagedScanner));
+
+  const manifestPath = join(destination, "sidecars.manifest.json");
+  writeFileSync(manifestPath, JSON.stringify({
+    version,
+    triple,
+    profile: "release",
+    vst3_sdk_bridge: bridge.ok && bridge.vst3_sdk_bridge === true,
+    vst3_scanner: `binaries/float-vst3-scanner-${triple}${extension}`,
+    floatctl_built: true,
+    files: stagedFiles,
+    generated_by: "prepare-sidecars.mjs",
+  }, null, 2) + "\n", "utf8");
 
   if (platform === "darwin") {
     const hostBin = join(source, "float-plugin-host");

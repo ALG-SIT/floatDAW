@@ -132,3 +132,105 @@ fn scanner_stderr_is_drained_without_becoming_protocol_output() {
         Vec::new()
     );
 }
+
+/// A vendor can log during module entry and register a broken static destructor.
+/// Neither may corrupt the scanner's JSON protocol after its work is complete.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_vendor_stdout_and_exit_handlers_do_not_corrupt_scanner_response() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("Noisy.vst3");
+    let contents = bundle.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::write(contents.join("Info.plist"), r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Noisy</string><key>CFBundleIdentifier</key><string>dev.floatdaw.noisy-scanner-fixture</string><key>CFBundlePackageType</key><string>BNDL</string></dict></plist>"#).unwrap();
+    let source = temp.path().join("noisy.c");
+    std::fs::write(
+        &source,
+        r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdbool.h>
+static void broken_vendor_exit(void) { abort(); }
+bool bundleEntry(void *bundle) {
+    (void)bundle;
+    puts("VENDOR_STDOUT_NOISE");
+    fflush(stdout);
+    atexit(broken_vendor_exit);
+    return getenv("FLOAT_FIXTURE_REJECT_ENTRY") == NULL;
+}
+bool bundleExit(void) {
+    if (getenv("FLOAT_FIXTURE_REJECT_ENTRY")) abort();
+    puts("VENDOR_BUNDLE_EXIT");
+    fflush(stdout);
+    return true;
+}
+void *GetPluginFactory(void) { return NULL; }
+"#,
+    )
+    .unwrap();
+    let compiled = Command::new("clang")
+        .args(["-dynamiclib", "-o"])
+        .arg(contents.join("MacOS/Noisy"))
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    for reject_entry in [false, true] {
+        let mut command = Command::new(scanner());
+        if reject_entry {
+            command.env("FLOAT_FIXTURE_REJECT_ENTRY", "1");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&serde_json::json!({"paths": [bundle]})).unwrap())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "scanner ran vendor exit handler: {:?}",
+            output.status
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .expect("vendor logging contaminated the scanner response");
+        assert_eq!(response["plugins"], serde_json::json!([]));
+        assert_eq!(response["failures"].as_array().unwrap().len(), 1);
+        // SDK-less CI verifies rejection. A compiled bridge must enter the
+        // fixture and pair cleanup only when bundleEntry succeeded.
+        if float_vst3::sdk_bridge_available() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("VENDOR_STDOUT_NOISE"));
+            assert_eq!(stderr.contains("VENDOR_BUNDLE_EXIT"), !reject_entry);
+        }
+    }
+}
+
+#[test]
+fn scanner_reports_capabilities_without_loading_a_plugin() {
+    let output = std::process::Command::new(scanner())
+        .arg("--capabilities")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["schema_version"], 1);
+    assert_eq!(
+        response["vst3_sdk_bridge"],
+        float_vst3::sdk_bridge_available()
+    );
+}
