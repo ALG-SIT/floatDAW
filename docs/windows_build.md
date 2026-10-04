@@ -157,6 +157,13 @@ Windows で動かないこと、および未検証の範囲。
   （`vst3_sdk_bridge`・同梱ファイル一覧）へ記録する。bridge不在・検証不可の梱包は既定で失敗し、
   `FLOAT_ALLOW_STUB_VST3=1` を付けた開発用の場合のみ警告付きでstubを通す。
   配布物を受け取ったらmanifestの `vst3_sdk_bridge` を確認する。
+- **NSISのインストール先は登録値で確認する**。`installMode=both` のMultiUser初期化は
+  `$INSTDIR`を選択したユーザー種別の既定値へ設定するため、silent installの `/D=` と
+  実際の配置先が一致するとは限らない。CIは `/S /CurrentUser /NS` でインストールし、
+  `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW` の
+  `InstallLocation` にある4exeで厳密なheadless受け入れを行う。
+  この登録値は引用符を除いて使う。全ユーザー版は同じキーの `HKLM:` を参照する。
+  操作例は [同梱CLIガイド](installed_agent_guide.md) を参照。
 - **ASIO は既定で無効**。`float-engine` の `asio` feature は ASIO SDK を必要とする
   （再配布条件があるため既定から外してある）。既定では WASAPI を使う。
 - **Windows のエージェント検証は認証付き loopback HTTP**。Unix ソケットは使用しない。

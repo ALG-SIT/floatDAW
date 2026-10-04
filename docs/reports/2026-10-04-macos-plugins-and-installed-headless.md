@@ -12,6 +12,7 @@
 - scan-pluginsはcold cacheで時間上限に達したスキャンを、成功したcacheを使って続ける。各passのdeadlineと単一workerを守り、報告timeoutだけでworkerを増やさない。
 - オフライン描画の準備失敗／処理失敗では、制御された理由とinstance IDを返す。CLIから失敗対象を特定でき、library／activation／healthの確認や実時間captureへの切り分けを行える。
 - Device ChainとBrowserのInstrument pickerを個別のopen状態にした。共有openで二つのoverlayが同時にmountし、相手のoutside/focus handlerがメニューを閉じていた。
+- macOS helperは手動event pumpを使うため、native editorを表示するときだけAppKitの`finishLaunching`をmain threadから一度呼ぶ。通知中の再入をguardし、headless bootstrapやhidden parent生成は変更しない。
 
 project schema、RT callback、音声処理アルゴリズムは変更していない。既存のsandbox OS/FFI境界を利用し、新規unsafe境界は追加していない。VST3 class IDはその環境のcatalogの正確なIDを使う。Windows用のIDをMac用としてコピーした実機test fixtureは、fixture側でplatform表現を変換した。製品のID照合を曖昧にして別classを選ぶ変更は採用していない。
 
@@ -25,7 +26,7 @@ project schema、RT callback、音声処理アルゴリズムは変更してい�
 
 `python3 scripts/verify_plugin_host.py --bin-dir target/debug --output tmp/mac-plugin-audit-20261004/matrix-<backend>-<name> --plugin-id <catalogのID> --role instrument|effect`
 
-2秒のpreviewと2秒の実master出力capture、state blob保存、runtime終了、再起動後のpreview／capture／healthを検証した。effectには内蔵synthのMIDIを入力。30/37は非有限値なし・非無音・dropなし、状態保存／復元が通過した。各レポートにはdesktop／host／scannerのSHA256、peak/rms、drop／xrun／health、revision、残留child、対応するcrash reportを記録した。これは全製品の全機能・native editorの保証ではない。
+2秒のpreviewと2秒の実master出力capture、state blob保存、runtime終了、再起動後のpreview／capture／healthを検証した。effectには内蔵synthのMIDIを入力。30/37は非有限値なし・非無音・dropなし、状態保存／復元が通過した。各レポートにはdesktop／host／scannerのSHA256、peak/rms、drop／xrun／health、revision、残留child、対応するcrash reportを記録した。後述のADSR有効sample state検証はこの37条件とは別であり、30/37の集計は変更しない。これは全製品の全機能・native editorの保証ではない。
 
 | Backend | 製品 | 結果 |
 | --- | --- | --- |
@@ -72,7 +73,7 @@ project schema、RT callback、音声処理アルゴリズムは変更してい�
 - Kontakt 7/8（VST3）とKontakt 8（AU）はdefault empty programのままでは無音だったが、instantiate・health・state保存／復元は成功。保存済みKontakt 8 AUピアノを複製してCommandBusでMIDIを追加した別検証では、preview peak 0.212385118、RMS 0.036258680、RT peak 0.212385118、drop/non-finite 0。保存・再起動後のpreviewも同値だった。sample libraryとvendor stateが必要であり、Availableだけを発音成功としない。
 - USYNTH（AU/VST3）はhealth available、保存／復元するが無音。今回のvendorログにinstalled but not activated（trial expired or not started）という状態が記録された。ライセンスの有効化をDAW側の処理修正で代替しない。
 - VoiSona Song Editorはinstantiate・state保存／復元・health availableを確認したが、generic MIDI入力だけでは無音。[公式の起動手順](https://manual.voisona.com/en/song/pc/2b6e9bc7efb180d688dfe5bf1b5933a4)はvoice libraryの選択を必要とし、[楽譜編集手順](https://manual.voisona.com/en/song/pc/2b6e9bc7efb18077b49cce445844cd95)は内部の音符／歌詞を扱う。今回voice／song stateを用意していないため、歌声制作の完了判定は未確認。
-- ADSR Sample Managerはsample未割当での無音と、初回MIDI処理の停止／クラッシュを区別した。停止したoffline childのPIDを普通のRT childと突き合わせ、初回MIDI sequence 1876が `TimeStretchSampler::noteOn` → RubberBand内に留まることを確認した。診断用5秒でも処理は完了せず、RT側では同じvendor関数内のEXC_BAD_ACCESS（address 0x18c）を確認。別のempty-state／逐次note条件では無音で返るため、全条件でクラッシュするとは断定しない。診断コードは除去し通常500msを維持した。コピー版GUIでnative editorのopen／attach／show応答は成功したが実画面にwindowを確認できず、sample割当済みの対照は未達。プロプライエタリなDSPの修正や、valid sample stateでの互換性証明はできておらず、ADSRは未解決。
+- ADSR Sample Managerはsample未割当での無音と、初回MIDI処理の停止／クラッシュを区別した。停止したoffline childのPIDを普通のRT childと突き合わせ、初回MIDI sequence 1876が `TimeStretchSampler::noteOn` → RubberBand内に留まることを確認した。診断用5秒でも処理は完了せず、RT側では同じvendor関数内のEXC_BAD_ACCESS（address 0x18c）を確認。別のempty-state／逐次note条件では無音で返るため、全条件でクラッシュするとは断定しない。診断コードは除去し通常500msを維持した。AppKit表示修正を統合後、既存libraryのsampleをnative editorから選び、保存済みvendor stateで発音する対照を作成した。最終canonical appのheadless検証ではscan後にこのstateをロードし、preview／capture／save／shutdown・再起動後の再preview／captureが通過した（詳細とcold-cache失敗条件は後述）。sample未割当時の停止／クラッシュは残り、vendor DSPの修正や任意のsample／libraryでの互換性は証明していない。保存stateはこのMacの既存libraryを参照するため、portableなfixtureとは扱わない。
 - 後の最終配布物試験で、保存済みKontakt 8 AUの同じstateがsample fileを開くところで待機した。該当childのstackは `checkMissingSamples` → `ValidDiskFileAvailable` → `BFile::OpenPosix` → `__open`、親はstate load待機だった。現在のdebugと、他のKontakt試験を停止した単独の署名済み実行でも再現したため、署名だけの問題とは言えない。先の発音成功を最終配布物での成功へ読み替えない。対象ファイル名、file lock／libraryアクセス等の根本原因は未確定で、ライブラリ／stateを含む追加調査が必要。ユーザーのlibraryやライセンス、OSの広いアクセス権限は変更していない。
 
 ## AUとVST3を組み合わせたheadless制作
@@ -100,11 +101,17 @@ export-progressはdone=true／error=nullで完了。previewとexportには、各
 
 最終署名済み.appを `/Applications/Float DAW.app` へ更新した。旧appは復元用に残した。最終appとDMGをmountしたappの `codesign --verify --deep --strict` は成功、scannerとhelperの外部library validation例外も確認した。インストール先を `--install-root` とした `installed-complete-builtin`／`installed-complete-vital` はともにPASS。PowerShell UTF-8 BOM付きscriptもこのappで通過した。Vitalのcold catalogは2 passes、480 entries（5つの欠損SDK example linkはavailable=false）。
 
-同じ最終appのCLI／runtime／helperだけで、新規projectへAU Massive＋VST3 Vital＋VST3 RaumをCommandBusから挿入しMIDIを作成した。`tmp/mac-plugin-audit-20261004/installed-massive-production/report.json` が証拠。2 tracks、revision 3、3 instances。preview peak 0.767832875／RMS 0.168865495、RT peak 0.837992430／RMS 0.210883573、drop／non-finite 0。save後のunsaved／capture-incompleteはfalse。最初の再起動は終了途中のsession lockで拒否され、lock解放後の再試行は成功。復元後は3 instancesがavailable、preview peak 0.868218541／RMS 0.196476833。外部音源の出力は同値を要求せず、復元と非無音を確認した。
+同梱guideのWindows登録先取得・cold-cache復旧説明まで含む最終bundleを再生成してインストールし、`final-installed-builtin/report.json`、`final-installed-vital/report.json`、`final-installed-assigned-adsr/report.json` をすべてPASSと確認した（保存先は `tmp/mac-plugin-audit-20261004/`）。最終ADSR previewは前後ともpeak 0.690952241／RMS 0.084683245、RT peak 0.725685775、RMSは保存前0.089440897／再起動後0.089523181、drop／non-finite 0、health available／underruns 0。最終DMG内のappのstrict署名と新guideの埋め込みも再検証した（`final-guide-dmg-report.json`）。
+
+AppKit修正後のcanonical installed appでも `tmp/mac-plugin-audit-20261004/appkit-installed-builtin/report.json` と `appkit-installed-vital/report.json` の受け入れはPASS。builtinはfull fidelityで、Vitalは非無音出力／state復元を確認したが `plugin_load_readiness_unverified` warningが残り、fidelityはdegradedとして報告した。
+
+cold-cacheのままADSR stateを開いた最初の試験 `tmp/mac-plugin-audit-20261004/installed-assigned-adsr/report.json` は不合格とした。catalog scan前にはVST3 IDを解決できず、builtin fallbackの出力だけでは実pluginの成功にならず、plugin healthもunavailableだった。この結果は成功に数えない。scan後の再試験 `tmp/mac-plugin-audit-20261004/installed-assigned-adsr-scanned/report.json` はPASS。480 entriesを発見し、5候補のinspection failureはあったが対象pluginはcatalogから利用可能になった。保存済みvendor stateで48 kHz／paced NullBackendのpreviewは48,000 frames、peak 0.690952／RMS 0.084683、finiteだった。ただしoffline fidelityは`plugin_load_readiness_unverified` warningによりdegraded。captureはdrop／non-finite 0、peak 0.725686／RMS 0.083534。state保存、shutdown／再起動後のpreviewは同値、再captureはdrop／non-finite 0、peak 0.725686／RMS 0.086379、healthはavailable／underruns 0で通過し、revision 12→13だった。既存Mac libraryを参照するstateであり、別環境での再生可能性は主張しない。
+
+HEAD `7bb815c` のインストール済みappのCLI／runtime／helperだけで、新規projectへAU Massive＋VST3 Vital＋VST3 RaumをCommandBusから挿入しMIDIを作成した。`tmp/mac-plugin-audit-20261004/installed-massive-production/report.json` が証拠。2 tracks、revision 3、3 instances。preview peak 0.767832875／RMS 0.168865495、RT peak 0.837992430／RMS 0.210883573、drop／non-finite 0。save後のunsaved／capture-incompleteはfalse。最初の再起動は終了途中のsession lockで拒否され、lock解放後の再試行は成功。復元後は3 instancesがavailable、preview peak 0.868218541／RMS 0.196476833。外部音源の出力は同値を要求せず、復元と非無音を確認した。
 
 export終端eventはdone=true／error=null、WAVは48 kHz stereo PCM24、240,000 frames、1,440,068 bytes。別のaudio-lab検査でpeak 0.8318639、RMS 0.155456185、non-finite／discontinuities 0、−13.4504 LUFS／−1.4165 dBTP。FFmpegも−13.5 LUFS／−1.4 dBFS true peakを確認した。上記のKontakt保存stateの再現待機を、このMassiveを用いた成功に含めない。
 
-WindowsのMSIに4exeが含まれることは既存File tableで確認済み。今回のRelease workflowは実NSISインストール後に同じ受け入れを実行する。Windowsの実行結果は後記するまで未確認。
+WindowsのMSIに4exeが含まれることは既存File tableで確認済み。Release run [37186802578](https://github.com/ALG-SIT/floatAIDAW/actions/runs/37186802578)ではSDK／NSIS／MSI／PE検査は成功したが、インストール後の受け入れは固定のD: rootに`floatctl`が見つからず失敗した。公式`MultiUser.nsh`がinstall時に`$INSTDIR`を再設定した可能性を原因候補としているが、失敗した実際のinstall rootは採取できておらず未確定。現在のworkflow差分は`/CurrentUser /NS`でinstallした後、HKCU登録rootを受け入れに使う修正を含むが、このWindows変更のremote runはまだ未検証であり、Windows installed acceptance PASSとは記載しない。
 
 ## UI
 
@@ -112,11 +119,15 @@ Vitestで二つのsurfaceを同時mountし、Device Chain側だけがopen、時�
 
 スクリーンショット: `tmp/mac-plugin-audit-20261004/menu-ui.png`。UI画像は生成物なのでcommit対象にしない。
 
+追加のnative editor対照では、同じGUIのMach-O UUID（`BE249EBA-3D1E-32C3-903C-4F92ED65C6CB`）を持つコピーと同じprojectでhelperだけを入れ替えた。修正前はopen／show応答が成功しても実画面にADSR windowがなく、`finishLaunching`を実表示時だけに追加するとCUAのstandard window／AX treeとpixelの双方で表示を確認できた。native editor UIで既存libraryのsampleを選択し、isolated projectへstateを保存した。private画面のcaptureはrepositoryから除外し、sample名、path、画面はreportに含めない。署名時にファイルhashは変わるためGUIファイルがbyte-identicalとは主張しない。画面と選択stateは最終canonical installed-headlessのscan／save／restart検証にもつながるが、sample未割当時の停止／クラッシュが解消した意味ではない。
+
+native subprocess回帰では、実main thread上でbootstrapのwindow／launch通知0、hidden生成のlaunch通知0、AU型の即時表示とVST3型のhidden→show、別スレッドのshow拒否、`NSApplicationWillFinishLaunchingNotification`中の再入、再表示で通知が1回だけ、Accessory policyを検査した。修正前のbridgeで失敗、修正後の `cargo test -p float-plugin-sandbox --test mac_appkit_lifecycle` は通過した。
+
 ## 最終検証
 
 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`PATH="$PWD/training_venv/bin:$PATH" cargo test --workspace -- --test-threads=1` は通過した。最後のworkspace実行ではdoctestもすべて通過。`npm ci`後の `npm test` は56ファイル・561ケースとsidecar 11ケースが通過した。Python trainingは11 passed／1 skipped。実機依存のVST3 connection testsはKontakt 8／Massive X／Yamaha Compressorで通過し、Ozone用fixtureは未設定だった。
 
-`agent_accept.sh` とplugin degrade 15組合せも通過した。最新ソースを対象としたworkspace全実行（`tests-workspace-source-final.log`）と、最後のmacOS署名設定後のworkspace Clippy（`clippy-final-config.log`）／fmtも通過した。GitHub ActionsとWindows実インストールの結果はまだ未確認。
+`agent_accept.sh` とplugin degrade 15組合せも通過した。共有済み4コミットのworkspace全実行（`tests-workspace-source-final.log`）と、macOS署名設定後のworkspace Clippy（`clippy-final-config.log`）／fmtも通過した。HEAD `7bb815c` の [GitHub Actions](https://github.com/ALG-SIT/floatAIDAW/actions/runs/37186798711) は全ジョブ成功（Linux全テスト、macOS／Windows build、Miri、agent acceptance）。AppKit修正後のworkspace tests（`tmp/mac-plugin-audit-20261004/appkit-workspace-tests.log`）とworkspace Clippy（`tmp/mac-plugin-audit-20261004/appkit-workspace-clippy.log`）もPASS。最後の再確認でも `appkit-final-workspace-tests.log`（doctest含む）、`guide-final-clippy.log`、fmt、floatctlの9テストが通過した。最終releaseのagent acceptanceはpeak 0.5／49,152 frames／discontinuities 0、plugin degrade 15組合せもPASS。空のinstall rootを渡す診断試験は、4exeすべての不在と制御された失敗をreportへ記録した。Windows PowerShell実行はこのMacではできず、登録値を使う新workflowのremote検証は未実施。
 
 ## 検証の限界
 

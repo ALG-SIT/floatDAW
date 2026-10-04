@@ -14,12 +14,19 @@ CTL="/Applications/Float DAW.app/Contents/MacOS/floatctl"
 
 Windows PowerShell: use `floatctl.exe` inside the Float DAW installation directory,
 alongside `float-desktop.exe`. The Start Menu shortcut's target identifies that
-directory; it may be a per-user or all-users installation.
+directory; it may be a per-user or all-users installation. For a per-user NSIS
+installation, read its registered location:
 
 ```powershell
-$ctl = 'C:\path\to\Float DAW\floatctl.exe'
+$installation = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Float DAW'
+$ctl = Join-Path $installation.InstallLocation.Trim('"') 'floatctl.exe'
 & $ctl guide
 ```
+
+For an all-users installation, use the same uninstall key under `HKLM:` instead.
+The NSIS `both` mode uses MultiUser initialization; do not assume `/D=...` is
+the final installation location. Per-user installs normally use
+`$env:LOCALAPPDATA\Programs\Float DAW`.
 
 The CLI locates the sibling runtime automatically. `FLOAT_DESKTOP_BIN` is an
 optional explicit override, useful if the CLI has been copied elsewhere.
@@ -69,6 +76,13 @@ available `instrument` entry for a MIDI track or `effect` entry for processing.
 Use the catalog's exact `id` with `insert_effect`; VST3 class IDs distinguish
 products in a Waves shell. Add MIDI clips with musical ticks (960,000 ticks per
 quarter note) or the timebase given by the schema. One chain has one instrument.
+
+An existing VST3 project also needs the class-ID scan cache on this installation.
+With a fresh configuration, scan before opening it. If it was already opened
+with unresolved plugins, scan, then shut down without saving and relaunch the
+project to rebuild its graph against the populated cache. Check plugin health
+and preview fidelity: audible built-in fallback does not prove the requested
+external instrument loaded.
 
 Use `get_plugin_editor_state` to discover parameter IDs and ranges, then
 `set_plugin_editor_parameters` with `instance_id`, `parameters` and

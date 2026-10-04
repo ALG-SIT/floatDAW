@@ -375,9 +375,8 @@ fn resolve_runtime_exe(search: &RuntimeSearch) -> PathBuf {
     PathBuf::from(search.path_fallback)
 }
 
-/// Tauri NSIS conventional install locations. The installed directory name
-/// is not yet confirmed from an actual install run; entries that do not
-/// exist are skipped by the search, and `$FLOAT_DESKTOP_BIN` always wins.
+/// Tauri NSIS conventional install locations, including MultiUser's per-user
+/// Programs directory. Missing entries are skipped; `$FLOAT_DESKTOP_BIN` wins.
 #[cfg(windows)]
 fn windows_install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -385,6 +384,7 @@ fn windows_install_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(root).join("Float DAW"));
     }
     if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(&root).join("Programs").join("Float DAW"));
         dirs.push(PathBuf::from(root).join("Float DAW"));
     }
     dirs

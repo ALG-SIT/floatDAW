@@ -34,7 +34,7 @@ def main():
                 'FLOAT_VST3_SCANNER', 'FLOAT_DISABLED_PLUGIN_BACKENDS', 'FLOAT_VST3_SEARCH_PATHS'):
         env.pop(key, None)
     env.update(FLOAT_CONFIG_DIR=str(out / 'config'), FLOAT_VST3_CACHE_DIR=str(out / 'scan-cache'))
-    report = {'installed_cli': str(cli), 'plugin_id': args.plugin_id, 'passed': False,
+    report = {'install_root': str(install), 'installed_cli': str(cli), 'plugin_id': args.plugin_id, 'passed': False,
               'sample_rate': 48000, 'backend': 'NullBackend'}
     active_pid = None
 
@@ -81,6 +81,11 @@ def main():
         return rendered
 
     try:
+        report['installed_binary_presence'] = {name: (binaries / (name + suffix)).is_file()
+                                               for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner')}
+        missing = [name for name, present in report['installed_binary_presence'].items() if not present]
+        if missing:
+            raise RuntimeError('installed binaries missing: ' + ', '.join(missing))
         report['binary_sha256'] = {name: hashlib.sha256((binaries / (name + suffix)).read_bytes()).hexdigest()
                                    for name in ('floatctl', 'float-desktop', 'float-plugin-host', 'float-vst3-scanner')}
         guide = invoke(['guide'])
