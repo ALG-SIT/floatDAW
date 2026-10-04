@@ -36,7 +36,7 @@ it("renders transient arm state and filters the audio input selector", () => {
   expect(html).not.toContain("Keyboard");
   expect(html).toContain('aria-label="Voice, Mute"');
   expect(html).toContain('aria-pressed="false"');
-  expect(html).toContain('min="-60"');
+  expect(html).toContain('min="-90"');
   expect(html).toContain('max="6"');
 });
 
@@ -588,5 +588,44 @@ describe("inline track rename", () => {
 
     expect(host.querySelector(".track-context-menu")).toBeNull();
     expect(host.querySelector(".track-header-title input")).not.toBeNull();
+  });
+});
+
+describe("inline automation clear confirm and menu divider", () => {
+  it("clears automation only after an inline confirm, never via window.confirm", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm");
+    const onClear = vi.fn();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const lane = { id: "fader", target: { kind: "track_fader" as const, track: track.track_id }, timebase: "musical" as const, state: { state: "active" as const }, points: [] };
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} track={{ ...track, automation: [lane] }} expanded onClearAutomation={onClear} /></I18nProvider>));
+    const clear = () => host.querySelector<HTMLButtonElement>(".automation-lane-header button")!;
+    await act(async () => clear().click());
+    expect(onClear).not.toHaveBeenCalled();
+    const confirm = host.querySelector<HTMLButtonElement>(".automation-clear-confirm")!;
+    expect(confirm.textContent).toBe("Confirm");
+    await act(async () => { confirm.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    expect(host.querySelector(".automation-clear-confirm")).toBeNull();
+    expect(onClear).not.toHaveBeenCalled();
+    await act(async () => clear().click());
+    await act(async () => host.querySelector<HTMLButtonElement>(".automation-clear-confirm")!.click());
+    expect(onClear).toHaveBeenCalledOnce();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it("separates Delete from the other menu items with a divider", async () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    await act(async () => root.render(<I18nProvider initialLanguage="en"><TrackHeader {...defaultProps} /></I18nProvider>));
+    await act(async () => host.querySelector<HTMLButtonElement>(".track-menu")!.click());
+    const divider = host.querySelector(".track-context-menu hr[role=separator]")!;
+    expect(divider.nextElementSibling?.classList.contains("track-delete-item")).toBe(true);
+    await act(async () => root.unmount());
+    host.remove();
   });
 });
