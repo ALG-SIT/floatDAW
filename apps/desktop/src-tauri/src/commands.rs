@@ -100,12 +100,21 @@ pub async fn choose_startup_project(
                 .set_file_name("Untitled.floatproj")
                 .add_filter("Float DAW Project", &["floatproj"])
                 .blocking_save_file(),
+            // macOS shows a `.floatproj` as a single package file. Elsewhere it is an
+            // ordinary folder that a file picker cannot select, so pick the folder instead.
+            #[cfg(target_os = "macos")]
             crate::StartupProjectKind::Open => app
                 .dialog()
                 .file()
                 .set_title("Open Float DAW Project")
                 .add_filter("Float DAW Project", &["floatproj"])
                 .blocking_pick_file(),
+            #[cfg(not(target_os = "macos"))]
+            crate::StartupProjectKind::Open => app
+                .dialog()
+                .file()
+                .set_title("Open Float DAW Project (.floatproj folder)")
+                .blocking_pick_folder(),
         };
         let Some(selected) = selected else {
             return Ok(());

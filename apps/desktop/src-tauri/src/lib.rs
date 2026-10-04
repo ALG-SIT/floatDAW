@@ -36,7 +36,7 @@ mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
 mod window_geometry;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -211,6 +211,10 @@ impl LaunchDocument {
         if path.as_os_str().is_empty() {
             return Err("project path is empty".to_owned());
         }
+        let path = match kind {
+            StartupProjectKind::Open => resolve_project_open_path(path),
+            StartupProjectKind::New => path,
+        };
         let mut startup_state = self
             .state
             .lock()
@@ -259,6 +263,34 @@ impl LaunchDocument {
         drop(startup_state);
         self.ready.notify_all();
         Ok(())
+    }
+}
+
+/// Maps a path chosen for opening onto its `.floatproj` directory.
+///
+/// Outside macOS a `.floatproj` is not presented as a single document package, so users
+/// may pick a file inside it (e.g. `project.json`) instead of the directory itself. Paths
+/// that do not name a known project file are returned unchanged and validated later.
+pub(crate) fn resolve_project_open_path(path: PathBuf) -> PathBuf {
+    if !path.is_file() {
+        return path;
+    }
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let parent = path.parent();
+    let project_dir = match file_name {
+        Some("project.json" | "project.json.bak") => parent,
+        Some("current.json")
+            if parent
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "manifests") =>
+        {
+            parent.and_then(Path::parent)
+        }
+        _ => None,
+    };
+    match project_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => path,
     }
 }
 
@@ -1976,6 +2008,47 @@ mod startup_tests {
         let result = document.choose(path.clone(), StartupProjectKind::New);
         let _ = std::fs::remove_file(path);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn open_project_accepts_a_file_inside_the_project_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("picked.floatproj");
+        std::fs::create_dir_all(project.join("manifests")).unwrap();
+        std::fs::write(project.join("project.json"), b"{}").unwrap();
+        std::fs::write(project.join("manifests/current.json"), b"{}").unwrap();
+
+        assert_eq!(
+            resolve_project_open_path(project.join("project.json")),
+            project
+        );
+        assert_eq!(
+            resolve_project_open_path(project.join("manifests/current.json")),
+            project
+        );
+        assert_eq!(resolve_project_open_path(project.clone()), project);
+
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        document
+            .choose(project.join("project.json"), StartupProjectKind::Open)
+            .unwrap();
+        let pending = document.path.lock().unwrap();
+        let selected = pending.as_ref().unwrap();
+        assert_eq!(selected.path, project);
+        assert!(!selected.force_new);
+    }
+
+    #[test]
+    fn open_project_leaves_unrelated_files_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let stray = directory.path().join("notes.txt");
+        std::fs::write(&stray, b"x").unwrap();
+        assert_eq!(resolve_project_open_path(stray.clone()), stray);
+
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        assert!(document.choose(stray, StartupProjectKind::Open).is_err());
     }
 
     #[test]
