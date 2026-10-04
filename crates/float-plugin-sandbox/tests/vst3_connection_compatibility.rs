@@ -16,6 +16,28 @@ fn stop_and_record(chain: &SandboxGainChain, bundle_env: &str) {
     assert_eq!(chain.poll_health(), PluginHealth::IntentionallyClosed);
 }
 
+// These opt-in fixtures were recorded as Windows COM GUID bytes. The scanner
+// publishes native TUID bytes; only the fixture constants need platform conversion.
+fn fixture_class_id(windows_id: &str) -> String {
+    if cfg!(windows) {
+        return windows_id.to_owned();
+    }
+    [
+        6..8,
+        4..6,
+        2..4,
+        0..2,
+        10..12,
+        8..10,
+        14..16,
+        12..14,
+        16..32,
+    ]
+    .iter()
+    .map(|range| &windows_id[range.clone()])
+    .collect()
+}
+
 fn verify(bundle_env: &str, class_id: &str, instrument: bool) {
     let Some(bundle) = std::env::var_os(bundle_env).map(PathBuf::from) else {
         eprintln!("skipping real VST3 connection compatibility: {bundle_env} is unset");
@@ -26,7 +48,8 @@ fn verify(bundle_env: &str, class_id: &str, instrument: bool) {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_float-plugin-host")));
     // Explicit child path avoids environment mutation or sibling-worktree hosts.
-    let mut chain = SandboxGainChain::spawn_vst3(&host, &bundle, Some(class_id)).unwrap();
+    let class_id = fixture_class_id(class_id);
+    let mut chain = SandboxGainChain::spawn_vst3(&host, &bundle, Some(&class_id)).unwrap();
     assert_eq!(chain.poll_health(), PluginHealth::Available);
     assert_eq!(chain.is_instrument(), instrument);
     assert!(!chain.plugin_parameters().is_empty());
@@ -90,7 +113,7 @@ fn verify(bundle_env: &str, class_id: &str, instrument: bool) {
             // Restart the actual child, then restore the captured state in the
             // new component/controller pair as a project reopen would do.
             stop_and_record(&chain, bundle_env);
-            chain = SandboxGainChain::spawn_vst3(&host, &bundle, Some(class_id)).unwrap();
+            chain = SandboxGainChain::spawn_vst3(&host, &bundle, Some(&class_id)).unwrap();
             assert_eq!(
                 chain.load_state_detailed(&state).unwrap(),
                 PluginStateRestoreOutcome::Complete

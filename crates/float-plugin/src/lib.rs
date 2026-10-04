@@ -1525,7 +1525,10 @@ pub const VST3_SEARCH_PATHS_ENV: &str = "FLOAT_VST3_SEARCH_PATHS";
 
 /// Cache layout version; a mismatch discards the file instead of misreading it.
 const SCAN_CACHE_VERSION: u32 = 2;
-const BLACKLIST_VERSION: u32 = 2;
+// Retry version-2 failures once after fixing vendor stdout contamination and
+// post-response static-destructor crashes in the isolated scanner. Successful
+// scan metadata remains reusable; newly observed crashes remain fingerprinted.
+const BLACKLIST_VERSION: u32 = 3;
 const STAT_FINGERPRINT_PREFIX: &str = "stat-v1:";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1654,8 +1657,8 @@ fn load_blacklist(cache_dir: &Path) -> Blacklist {
         if blacklist.version == BLACKLIST_VERSION {
             blacklist
         } else {
-            // Version 1 stored only paths. It could never tell a changed bundle
-            // from the crashing build, so discard it and allow one fresh scan.
+            // Old blacklists may contain failures from the previous scanner
+            // protocol/lifecycle, so allow one scan with the current scanner.
             Blacklist::default()
         }
     } else {
@@ -3355,6 +3358,28 @@ mod catalog_cache_trust_tests {
         assert!(blacklist.contains(path, &crashing));
         assert!(!blacklist.contains(path, &changed));
         assert!(!blacklist.contains("C:/plugins/Other.vst3", &crashing));
+    }
+
+    #[test]
+    fn previous_scanner_blacklist_retries_but_current_crashes_stay_blocked() {
+        let directory = tempfile::tempdir().unwrap();
+        let fingerprint = BundleFingerprint {
+            mtime: 42,
+            hash: "stat-v1:fixture".into(),
+        };
+        let path = "/plugins/Vendor.vst3";
+        let mut previous = Blacklist {
+            version: 2,
+            entries: BTreeMap::new(),
+        };
+        previous.entries.insert(path.into(), fingerprint.clone());
+        save_blacklist(directory.path(), &previous);
+        assert!(load_blacklist(directory.path()).entries.is_empty());
+
+        let mut current = Blacklist::default();
+        current.entries.insert(path.into(), fingerprint.clone());
+        save_blacklist(directory.path(), &current);
+        assert!(load_blacklist(directory.path()).contains(path, &fingerprint));
     }
 
     #[test]

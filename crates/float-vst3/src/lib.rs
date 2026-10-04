@@ -366,6 +366,14 @@ impl Vst3ClassInfo {
     }
 }
 
+/// Whether this binary contains the native SDK-backed VST3 bridge.
+///
+/// Distribution checks must query their actual executables; cached Cargo build
+/// outputs can belong to a different SDK environment or feature selection.
+pub const fn sdk_bridge_available() -> bool {
+    cfg!(float_vst3_sdk_bridge)
+}
+
 /// Reads every Audio Module Class a bundle exports, without activating any of them.
 ///
 /// This loads plug-in code, so callers must run it in the scanner or sandbox

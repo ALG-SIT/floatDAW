@@ -54,6 +54,22 @@ fn scan_one(path: &PathBuf) -> Result<Vec<Plugin>, String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--capabilities") {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema_version": 1,
+                "vst3_sdk_bridge": float_vst3::sdk_bridge_available(),
+            })
+        );
+        return Ok(());
+    }
+    // Vendor logging must never share the machine-readable response pipe.
+    // Preserve it before loading a module, just as the audio sandbox does.
+    #[cfg(any(target_os = "macos", windows))]
+    let mut stdout = float_plugin_sandbox::separate_plugin_stdout()?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut stdout = std::io::stdout();
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     let request: Request = serde_json::from_slice(&input)?;
@@ -69,11 +85,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => failures.push(error),
         }
     }
-    let mut stdout = std::io::stdout();
     stdout.write_all(&serde_json::to_vec(&Response { plugins, failures })?)?;
     stdout.flush()?;
-    // Every module was released and ExitDll'd by scan_bundle. Skip the
-    // process-exit DLL detach handlers, where some vendors crash after a
-    // complete scan and would otherwise be blacklisted as crashing.
-    float_vst3::terminate_without_teardown(0)
+    // Module/factory owners have been released by scan_bundle. As in the
+    // audio child, skip process-exit static destructors after flushing the
+    // response. NI's Qt globals can crash here even after a successful scan.
+    float_plugin_sandbox::exit_plugin_child(Ok(()))
 }
