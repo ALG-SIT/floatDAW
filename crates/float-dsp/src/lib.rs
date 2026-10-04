@@ -1926,17 +1926,42 @@ impl StereoProcessor for Reverb {
     }
 }
 
-/// RT-safe stereo lookahead limiter.
+/// Taps per phase of the true-peak interpolator (the detector's group delay is half).
+const TRUE_PEAK_TAPS: usize = 16;
+/// Oversampling factor of the true-peak detector, as in ITU-R BS.1770.
+const TRUE_PEAK_OVERSAMPLE: usize = 4;
+
+/// RT-safe stereo lookahead true-peak limiter.
+///
+/// The detector estimates inter-sample peaks with a four-times windowed-sinc
+/// interpolator, so the ceiling holds after digital-to-analogue reconstruction
+/// rather than only at the sample points. Gain reduction is planned across the
+/// lookahead window: a trailing minimum of the required gain is averaged over
+/// the same window, which guarantees the gain at a peak is no higher than the
+/// peak needs while turning the reduction into a smooth ramp instead of a step.
 pub struct Limiter {
     sample_rate: u32,
     ceiling_db: AtomicFloat,
     release_ms: AtomicFloat,
     lookahead_ms: AtomicFloat,
+    /// Delayed program audio per channel.
     audio: [Box<[AtomicU32]>; 2],
-    gain: Box<[AtomicU32]>,
+    /// Interpolator input history per channel.
+    history: [Box<[AtomicU32]>; 2],
+    /// Fractional-phase interpolation coefficients, `(OVERSAMPLE - 1) * TAPS`.
+    coefficients: Box<[f32]>,
+    /// Required-gain values feeding the trailing minimum, indexed by sample count.
+    deque_value: Box<[AtomicU32]>,
+    deque_index: Box<[AtomicU64]>,
+    deque_head: AtomicUsize,
+    deque_len: AtomicUsize,
+    /// Held minimums feeding the moving average.
+    held: Box<[AtomicU32]>,
+    held_sum: AtomicFloat,
+    window: AtomicUsize,
+    counter: AtomicU64,
     position: AtomicUsize,
     smoothed_gain: AtomicU32,
-    previous: [AtomicU32; 2],
     minimum_reduction_gain: AtomicU32,
 }
 
@@ -1945,16 +1970,52 @@ impl Limiter {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
         let length = ((f64::from(rate) * 0.01).ceil() as usize).saturating_add(2);
+        let mut coefficients = Vec::with_capacity((TRUE_PEAK_OVERSAMPLE - 1) * TRUE_PEAK_TAPS);
+        let center = (TRUE_PEAK_TAPS / 2 - 1) as f64;
+        for phase in 1..TRUE_PEAK_OVERSAMPLE {
+            let at = center + phase as f64 / TRUE_PEAK_OVERSAMPLE as f64;
+            let row: Vec<f64> = (0..TRUE_PEAK_TAPS)
+                .map(|tap| {
+                    let x = at - tap as f64;
+                    let sinc = if x.abs() < 1.0e-12 {
+                        1.0
+                    } else {
+                        (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                    };
+                    // Blackman window over the interpolator span.
+                    let w = 0.5 + 0.5 * x / (TRUE_PEAK_TAPS as f64 / 2.0);
+                    let w = w.clamp(0.0, 1.0);
+                    let window = 0.42 - 0.5 * (std::f64::consts::TAU * w).cos()
+                        + 0.08 * (2.0 * std::f64::consts::TAU * w).cos();
+                    sinc * window
+                })
+                .collect();
+            let sum: f64 = row.iter().sum();
+            coefficients.extend(row.iter().map(|value| (value / sum) as f32));
+        }
         Self {
             sample_rate: rate,
             ceiling_db: AtomicFloat::new(-1.0),
             release_ms: AtomicFloat::new(100.0),
             lookahead_ms: AtomicFloat::new(5.0),
             audio: [atomic_sample_buffer(length), atomic_sample_buffer(length)],
-            gain: atomic_sample_buffer(length),
+            history: [
+                atomic_sample_buffer(TRUE_PEAK_TAPS),
+                atomic_sample_buffer(TRUE_PEAK_TAPS),
+            ],
+            coefficients: coefficients.into_boxed_slice(),
+            deque_value: atomic_sample_buffer(length),
+            deque_index: (0..length).map(|_| AtomicU64::new(0)).collect(),
+            deque_head: AtomicUsize::new(0),
+            deque_len: AtomicUsize::new(0),
+            held: (0..length)
+                .map(|_| AtomicU32::new(1.0_f32.to_bits()))
+                .collect(),
+            held_sum: AtomicFloat::new(0.0),
+            window: AtomicUsize::new(0),
+            counter: AtomicU64::new(0),
             position: AtomicUsize::new(0),
             smoothed_gain: AtomicU32::new(1.0_f32.to_bits()),
-            previous: std::array::from_fn(|_| AtomicU32::new(0)),
             minimum_reduction_gain: AtomicU32::new(1.0_f32.to_bits()),
         }
     }
@@ -1981,48 +2042,113 @@ impl Limiter {
     pub fn latency_samples(&self) -> u32 {
         (self.lookahead_ms.load() * f64::from(self.sample_rate) * 0.001).round() as u32
     }
+
+    /// Estimated true peak of the stereo pair at the interpolator's center sample.
+    fn true_peak(&self, input: [f32; 2], slot: usize) -> f32 {
+        let taps = TRUE_PEAK_TAPS;
+        let mut peak = 0.0_f32;
+        for (channel, sample) in input.into_iter().enumerate() {
+            let history = &self.history[channel];
+            history[slot].store(sample.to_bits(), Ordering::Relaxed);
+            // Oldest sample sits just after the newest in the ring.
+            let read = |tap: usize| {
+                let index = slot + 1 + tap;
+                let index = if index >= taps { index - taps } else { index };
+                f32::from_bits(history[index].load(Ordering::Relaxed))
+            };
+            peak = peak.max(read(taps / 2 - 1).abs());
+            for phase in 0..TRUE_PEAK_OVERSAMPLE - 1 {
+                let row = &self.coefficients[phase * taps..(phase + 1) * taps];
+                let value: f32 = row.iter().enumerate().map(|(tap, c)| c * read(tap)).sum();
+                peak = peak.max(value.abs());
+            }
+        }
+        peak
+    }
+
+    /// Clears gain planning when the lookahead window changes length.
+    fn restart_planning(&self, window: usize) {
+        self.window.store(window, Ordering::Relaxed);
+        self.deque_head.store(0, Ordering::Relaxed);
+        self.deque_len.store(0, Ordering::Relaxed);
+        for held in self.held.iter() {
+            held.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        self.held_sum.store(window as f64);
+    }
+
     /// Processes one stereo frame without allocation or locking.
     pub fn process_frame(&self, left: &mut f32, right: &mut f32) {
         let length = self.audio[0].len();
         let position = self.position.load(Ordering::Relaxed);
-        let delay = self.latency_samples() as usize;
-        let read = subtract_wrapped(position, delay.min(length - 1), length);
+        let delay = (self.latency_samples() as usize).clamp(TRUE_PEAK_TAPS / 2 + 1, length - 1);
+        // Detector delay plus the trailing-minimum span equals the audio delay.
+        let window = delay + 1 - TRUE_PEAK_TAPS / 2;
+        if window != self.window.load(Ordering::Relaxed) {
+            self.restart_planning(window);
+        }
         let input = [*left, *right];
         let ceiling = db_to_linear(self.ceiling_db.load());
-        let midpoint = [
-            (input[0] + f32::from_bits(self.previous[0].load(Ordering::Relaxed))) * 0.5,
-            (input[1] + f32::from_bits(self.previous[1].load(Ordering::Relaxed))) * 0.5,
-        ];
-        let peak = input[0]
-            .abs()
-            .max(input[1].abs())
-            .max(midpoint[0].abs())
-            .max(midpoint[1].abs());
+        let counter = self.counter.load(Ordering::Relaxed);
+        let peak = self.true_peak(input, (counter % TRUE_PEAK_TAPS as u64) as usize);
         let required = if peak > ceiling { ceiling / peak } else { 1.0 };
+
+        // Trailing minimum of the last `window` required gains (monotonic deque).
+        let capacity = self.deque_value.len();
+        let mut head = self.deque_head.load(Ordering::Relaxed);
+        let mut len = self.deque_len.load(Ordering::Relaxed);
+        while len > 0 {
+            let back = (head + len - 1) % capacity;
+            if f32::from_bits(self.deque_value[back].load(Ordering::Relaxed)) >= required {
+                len -= 1;
+            } else {
+                break;
+            }
+        }
+        let tail = (head + len) % capacity;
+        self.deque_value[tail].store(required.to_bits(), Ordering::Relaxed);
+        self.deque_index[tail].store(counter, Ordering::Relaxed);
+        len += 1;
+        while len > 0 && self.deque_index[head].load(Ordering::Relaxed) + (window as u64) <= counter
+        {
+            head = (head + 1) % capacity;
+            len -= 1;
+        }
+        self.deque_head.store(head, Ordering::Relaxed);
+        self.deque_len.store(len, Ordering::Relaxed);
+        let held = f32::from_bits(self.deque_value[head].load(Ordering::Relaxed));
+
+        // Moving average of the held minimum over the same window.
+        let held_slot = (counter % window as u64) as usize;
+        let leaving = f32::from_bits(self.held[held_slot].load(Ordering::Relaxed));
+        self.held[held_slot].store(held.to_bits(), Ordering::Relaxed);
+        let sum = self.held_sum.load() + f64::from(held) - f64::from(leaving);
+        self.held_sum.store(sum);
+        let planned = ((sum / window as f64) as f32).clamp(0.0, 1.0);
+
         let prior_gain = f32::from_bits(self.smoothed_gain.load(Ordering::Relaxed));
         let release = time_coefficient(f64::from(self.sample_rate), self.release_ms.load()) as f32;
-        let smoothed = if required < prior_gain {
-            required
+        let gain = if planned < prior_gain {
+            planned
         } else {
-            required + release * (prior_gain - required)
+            planned + release * (prior_gain - planned)
         };
-        self.smoothed_gain
-            .store(smoothed.to_bits(), Ordering::Relaxed);
-        self.gain[position].store(required.min(smoothed).to_bits(), Ordering::Relaxed);
+        self.smoothed_gain.store(gain.to_bits(), Ordering::Relaxed);
+        atomic_min_f32(&self.minimum_reduction_gain, gain);
+
+        let read = subtract_wrapped(position, delay, length);
         for (channel, sample) in input.into_iter().enumerate() {
             self.audio[channel][position].store(sample.to_bits(), Ordering::Relaxed);
-            self.previous[channel].store(sample.to_bits(), Ordering::Relaxed);
         }
-        let delayed_gain = f32::from_bits(self.gain[read].load(Ordering::Relaxed));
-        atomic_min_f32(&self.minimum_reduction_gain, delayed_gain);
-        *left = flush_denormal_f32(
-            (f32::from_bits(self.audio[0][read].load(Ordering::Relaxed)) * delayed_gain)
-                .clamp(-ceiling, ceiling),
-        );
-        *right = flush_denormal_f32(
-            (f32::from_bits(self.audio[1][read].load(Ordering::Relaxed)) * delayed_gain)
-                .clamp(-ceiling, ceiling),
-        );
+        let out = |channel: usize| {
+            flush_denormal_f32(
+                (f32::from_bits(self.audio[channel][read].load(Ordering::Relaxed)) * gain)
+                    .clamp(-ceiling, ceiling),
+            )
+        };
+        *left = out(0);
+        *right = out(1);
+        self.counter.store(counter + 1, Ordering::Relaxed);
         self.position
             .store(increment_wrapped(position, length), Ordering::Relaxed);
     }
@@ -2035,20 +2161,16 @@ impl Limiter {
     }
     /// Clears lookahead and detector history without changing parameters.
     pub fn reset(&self) {
-        for channel in &self.audio {
-            for sample in channel.iter() {
+        for buffer in self.audio.iter().chain(self.history.iter()) {
+            for sample in buffer.iter() {
                 sample.store(0, Ordering::Relaxed);
             }
         }
-        for gain in self.gain.iter() {
-            gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
-        }
         self.position.store(0, Ordering::Relaxed);
+        self.counter.store(0, Ordering::Relaxed);
+        self.restart_planning(self.window.load(Ordering::Relaxed));
         self.smoothed_gain
             .store(1.0_f32.to_bits(), Ordering::Relaxed);
-        for previous in &self.previous {
-            previous.store(0, Ordering::Relaxed);
-        }
         self.minimum_reduction_gain
             .store(1.0_f32.to_bits(), Ordering::Relaxed);
     }
@@ -2636,7 +2758,6 @@ pub fn analyze_interleaved(
 ) -> AnalysisSummary {
     let channel_count = usize::from(channels.max(1));
     let frames = samples.len() / channel_count;
-    let mono = downmix(samples, channel_count);
     let wants_loudness = matches!(kind, AnalysisKind::Full | AnalysisKind::Loudness);
     let wants_spectrum = matches!(kind, AnalysisKind::Full | AnalysisKind::Spectrum);
     let wants_diagnostics = matches!(kind, AnalysisKind::Full | AnalysisKind::Diagnostics);
@@ -2657,18 +2778,11 @@ pub fn analyze_interleaved(
         frames: frames as u64,
         loudness: wants_loudness
             .then(|| loudness(channel_samples.as_deref().unwrap(), sample_rate)),
-        spectrum: wants_spectrum.then(|| spectrum(&mono, sample_rate)),
+        spectrum: wants_spectrum.then(|| spectrum(samples, channel_count, sample_rate)),
         diagnostics: wants_diagnostics
             .then(|| diagnostics(channel_samples.as_deref().unwrap(), sample_rate)),
         embedding: None,
     }
-}
-
-fn downmix(samples: &[f32], channels: usize) -> Vec<f64> {
-    samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().map(|sample| f64::from(*sample)).sum::<f64>() / channels as f64)
-        .collect()
 }
 
 fn loudness(channels: &[Vec<f64>], sample_rate: u32) -> LoudnessSummary {
@@ -2891,75 +3005,90 @@ fn true_peak_oversampled(samples: &[f64]) -> f64 {
     peak
 }
 
-fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
-    let size = samples.len().min(4096);
-    if size == 0 {
-        return SpectrumSummary {
-            bands: BandEnergySummary {
-                low_db: -120.0,
-                low_mid_db: -120.0,
-                mid_db: -120.0,
-                high_mid_db: -120.0,
-                high_db: -120.0,
-            },
-            centroid_hz: 0.0,
-            crest_factor_db: 0.0,
-        };
+fn spectrum(samples: &[f32], channels: usize, sample_rate: u32) -> SpectrumSummary {
+    const MAX_WINDOW: usize = 4096;
+    const BAND_COUNT: usize = 5;
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return empty_spectrum();
     }
-    let start = samples.len().saturating_sub(size);
-    let windowed: Vec<f64> = samples[start..]
-        .iter()
-        .enumerate()
-        .map(|(index, sample)| {
-            let window =
-                0.5 - 0.5 * (2.0 * std::f64::consts::PI * index as f64 / size as f64).cos();
-            sample * window
-        })
-        .collect();
-    let bins = (size / 2).min(1024);
-    let mut band_power = [0.0; 5];
+
+    let mut band_power = [0.0; BAND_COUNT];
     let mut weighted_frequency = 0.0;
     let mut magnitude_sum = 0.0;
-    for bin in 1..bins {
-        let angle = 2.0 * std::f64::consts::PI * bin as f64 / size as f64;
-        let (real, imag) =
-            windowed
-                .iter()
-                .enumerate()
-                .fold((0.0, 0.0), |(real, imag), (index, sample)| {
-                    let phase = angle * index as f64;
-                    (real + sample * phase.cos(), imag - sample * phase.sin())
-                });
-        let magnitude = real.hypot(imag);
-        let frequency = bin as f64 * sample_rate as f64 / size as f64;
-        let band = if frequency < 120.0 {
-            0
-        } else if frequency < 500.0 {
-            1
-        } else if frequency < 2_000.0 {
-            2
-        } else if frequency < 6_000.0 {
-            3
-        } else {
-            4
-        };
-        band_power[band] += magnitude * magnitude;
-        weighted_frequency += frequency * magnitude;
-        magnitude_sum += magnitude;
+    let mut channel_peak = 0.0_f64;
+    let mut total_square = 0.0;
+
+    for channel in 0..channels {
+        let mut channel_samples = Vec::with_capacity(frames);
+        for frame in samples.chunks_exact(channels) {
+            let sample = f64::from(frame[channel]);
+            channel_samples.push(sample);
+            channel_peak = channel_peak.max(sample.abs());
+            total_square += sample * sample;
+        }
+
+        for segment in channel_samples.chunks(MAX_WINDOW) {
+            let fft_size = segment.len().next_power_of_two().max(2);
+            let mut fft = vec![(0.0, 0.0); fft_size];
+            let use_hann = segment.len() >= 4;
+            let mut window_square_sum = 0.0;
+            let mut window_sum = 0.0;
+            for (index, &sample) in segment.iter().enumerate() {
+                let window = if use_hann {
+                    0.5 - 0.5
+                        * (2.0 * std::f64::consts::PI * index as f64 / (segment.len() - 1) as f64)
+                            .cos()
+                } else {
+                    1.0
+                };
+                fft[index].0 = sample * window;
+                window_square_sum += window * window;
+                window_sum += window;
+            }
+            fft_radix2(&mut fft);
+
+            let duration_weight = segment.len() as f64 / frames as f64;
+            let power_scale = duration_weight / (fft_size as f64 * window_square_sum);
+            let magnitude_scale = duration_weight * 2.0 / window_sum;
+            let bin_hz = sample_rate as f64 / fft_size as f64;
+            for (bin, &(real, imaginary)) in fft.iter().enumerate().take(fft_size / 2 + 1).skip(1) {
+                let frequency = bin as f64 * bin_hz;
+                if frequency < 20.0 || frequency > sample_rate as f64 / 2.0 {
+                    continue;
+                }
+                let edge_bin = bin == fft_size / 2;
+                let one_sided_scale = if edge_bin { 1.0 } else { 2.0 };
+                let magnitude = real.hypot(imaginary);
+                let bin_power = magnitude * magnitude * power_scale * one_sided_scale;
+                let band = if frequency < 120.0 {
+                    0
+                } else if frequency < 500.0 {
+                    1
+                } else if frequency < 2_000.0 {
+                    2
+                } else if frequency < 6_000.0 {
+                    3
+                } else {
+                    4
+                };
+                band_power[band] += bin_power;
+                let normalized_magnitude = magnitude * magnitude_scale;
+                weighted_frequency += frequency * normalized_magnitude;
+                magnitude_sum += normalized_magnitude;
+            }
+        }
     }
-    let rms =
-        (samples.iter().map(|sample| sample * sample).sum::<f64>() / samples.len() as f64).sqrt();
-    let peak = samples
-        .iter()
-        .map(|sample| sample.abs())
-        .fold(0.0, f64::max);
+
+    let channel_normalization = channels as f64;
+    let rms = (total_square / (frames as f64 * channel_normalization)).sqrt();
     SpectrumSummary {
         bands: BandEnergySummary {
-            low_db: power_to_db(band_power[0]),
-            low_mid_db: power_to_db(band_power[1]),
-            mid_db: power_to_db(band_power[2]),
-            high_mid_db: power_to_db(band_power[3]),
-            high_db: power_to_db(band_power[4]),
+            low_db: power_to_db(band_power[0] / channel_normalization),
+            low_mid_db: power_to_db(band_power[1] / channel_normalization),
+            mid_db: power_to_db(band_power[2] / channel_normalization),
+            high_mid_db: power_to_db(band_power[3] / channel_normalization),
+            high_db: power_to_db(band_power[4] / channel_normalization),
         },
         centroid_hz: if magnitude_sum > 0.0 {
             weighted_frequency / magnitude_sum
@@ -2967,10 +3096,66 @@ fn spectrum(samples: &[f64], sample_rate: u32) -> SpectrumSummary {
             0.0
         },
         crest_factor_db: if rms > 0.0 {
-            20.0 * (peak / rms).log10()
+            20.0 * (channel_peak / rms).log10()
         } else {
             0.0
         },
+    }
+}
+
+fn empty_spectrum() -> SpectrumSummary {
+    SpectrumSummary {
+        bands: BandEnergySummary {
+            low_db: -120.0,
+            low_mid_db: -120.0,
+            mid_db: -120.0,
+            high_mid_db: -120.0,
+            high_db: -120.0,
+        },
+        centroid_hz: 0.0,
+        crest_factor_db: 0.0,
+    }
+}
+
+fn fft_radix2(values: &mut [(f64, f64)]) {
+    let length = values.len();
+    debug_assert!(length.is_power_of_two());
+    let mut reversed = 0;
+    for index in 1..length {
+        let mut bit = length >> 1;
+        while reversed & bit != 0 {
+            reversed ^= bit;
+            bit >>= 1;
+        }
+        reversed ^= bit;
+        if index < reversed {
+            values.swap(index, reversed);
+        }
+    }
+
+    let mut block = 2;
+    while block <= length {
+        let half = block / 2;
+        let angle = -2.0 * std::f64::consts::PI / block as f64;
+        let (step_real, step_imaginary) = (angle.cos(), angle.sin());
+        for start in (0..length).step_by(block) {
+            let (mut twiddle_real, mut twiddle_imaginary) = (1.0, 0.0);
+            for offset in 0..half {
+                let even = values[start + offset];
+                let odd = values[start + offset + half];
+                let product = (
+                    odd.0 * twiddle_real - odd.1 * twiddle_imaginary,
+                    odd.0 * twiddle_imaginary + odd.1 * twiddle_real,
+                );
+                values[start + offset] = (even.0 + product.0, even.1 + product.1);
+                values[start + offset + half] = (even.0 - product.0, even.1 - product.1);
+                (twiddle_real, twiddle_imaginary) = (
+                    twiddle_real * step_real - twiddle_imaginary * step_imaginary,
+                    twiddle_real * step_imaginary + twiddle_imaginary * step_real,
+                );
+            }
+        }
+        block *= 2;
     }
 }
 
@@ -3196,6 +3381,94 @@ mod tests {
             peak = peak.max(left.abs()).max(right.abs());
         }
         assert!(peak <= ceiling + 1.0e-6, "peak={peak} ceiling={ceiling}");
+    }
+
+    /// Reconstructed peak of a signal by 16-times windowed-sinc oversampling.
+    fn reconstructed_peak(samples: &[f32]) -> f32 {
+        let mut peak = 0.0_f32;
+        for index in 32..samples.len().saturating_sub(32) {
+            for step in 0..16 {
+                let at = index as f64 + step as f64 / 16.0;
+                let mut value = 0.0_f64;
+                for (tap, &sample) in samples.iter().enumerate().take(index + 32).skip(index - 31) {
+                    let x = at - tap as f64;
+                    let sinc = if x.abs() < 1e-12 {
+                        1.0
+                    } else {
+                        (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                    };
+                    let w = 0.5 + 0.5 * (std::f64::consts::PI * x / 32.0).cos();
+                    value += f64::from(sample) * sinc * w;
+                }
+                peak = peak.max(value.abs() as f32);
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn limiter_holds_the_ceiling_between_samples() {
+        // A quarter-rate sine sampled at 45 degrees peaks 3 dB above its samples.
+        let limiter = Limiter::new(48_000);
+        assert!(limiter.set_parameter("ceiling_db", -6.0));
+        let ceiling = db_to_linear(-6.0);
+        let mut output = Vec::new();
+        for frame in 0..4_000 {
+            let phase = std::f32::consts::FRAC_PI_2 * frame as f32 + std::f32::consts::FRAC_PI_4;
+            let (mut left, mut right) = (phase.sin() * 2.0, phase.sin() * 2.0);
+            limiter.process_frame(&mut left, &mut right);
+            output.push(left);
+        }
+        let peak = reconstructed_peak(&output[1_000..]);
+        assert!(
+            peak <= ceiling * 1.03,
+            "true peak {peak} exceeds ceiling {ceiling}"
+        );
+        assert!(peak > ceiling * 0.8, "limiter over-reduced to {peak}");
+    }
+
+    #[test]
+    fn limiter_ramps_gain_across_the_lookahead_instead_of_stepping() {
+        let limiter = Limiter::new(48_000);
+        assert!(limiter.set_parameter("ceiling_db", -6.0));
+        assert!(limiter.set_parameter("lookahead_ms", 5.0));
+        let delay = limiter.latency_samples() as usize;
+        let input: Vec<f32> = (0..6_000)
+            .map(|frame| {
+                let level = if (2_000..4_000).contains(&frame) {
+                    2.0
+                } else {
+                    0.2
+                };
+                (std::f32::consts::TAU * 100.0 * frame as f32 / 48_000.0).sin() * level
+            })
+            .collect();
+        let output: Vec<f32> = input
+            .iter()
+            .map(|sample| {
+                let (mut left, mut right) = (*sample, *sample);
+                limiter.process_frame(&mut left, &mut right);
+                left
+            })
+            .collect();
+        let mut previous: Option<f32> = None;
+        let mut largest_step = 0.0_f32;
+        for frame in delay..output.len() {
+            let source = input[frame - delay];
+            if source.abs() < 0.05 {
+                previous = None;
+                continue;
+            }
+            let gain = output[frame] / source;
+            if let Some(prior) = previous {
+                largest_step = largest_step.max((gain - prior).abs());
+            }
+            previous = Some(gain);
+        }
+        assert!(
+            largest_step < 0.02,
+            "gain jumped by {largest_step} in one sample"
+        );
     }
 
     #[test]
