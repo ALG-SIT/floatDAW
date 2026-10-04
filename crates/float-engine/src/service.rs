@@ -3337,7 +3337,18 @@ mod offline_graph_cache_tests {
         )]);
         let expected_graph = compiler.compile(&project, &media, 1).unwrap();
         let mut expected = vec![0.0; 8192 * 2];
-        expected_graph.render_offline_block(0, &mut expected);
+        // The service renders 128-frame blocks even when the graph capacity is
+        // larger. A missing child also leaves the deterministic fallback at
+        // 128 frames, so a capacity-sized reference call would exceed its bus
+        // buffers and return silence rather than test warmup alignment.
+        for (block, output) in expected
+            .chunks_mut(OFFLINE_RENDER_BLOCK_FRAMES * 2)
+            .enumerate()
+        {
+            expected_graph
+                .render_offline_block_checked((block * OFFLINE_RENDER_BLOCK_FRAMES) as u64, output)
+                .unwrap();
+        }
 
         let graph = compiler.compile(&project, &media, 1).unwrap();
         let cache = Mutex::new(Some(OfflineGraphCache {
