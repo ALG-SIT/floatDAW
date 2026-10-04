@@ -10,6 +10,8 @@ import {
   generateMacInfoPlist,
   generateSidecarBundleConfig,
   writeSidecarBundleConfig,
+  queryScannerCapabilities,
+  assertVst3BridgeForDistribution,
 } from "./prepare-sidecars.mjs";
 
 test("generateMacInfoPlist produces valid Info.plist with LSUIElement=true and independent bundle identifier", () => {
@@ -242,4 +244,53 @@ test("GUI no-build rejects missing fingerprints, mixed helpers and edited source
       assert.throws(() => assertFreshGuiBuild(options), /stale/, file);
     }
   } finally { rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test("queryScannerCapabilities parses the actual scanner capability report", () => {
+  const stub = (output) => () => output;
+  assert.deepEqual(
+    queryScannerCapabilities("/tmp/scanner", {
+      execute: stub('{"schema_version":1,"vst3_sdk_bridge":true}'),
+    }),
+    { ok: true, vst3_sdk_bridge: true, raw: { schema_version: 1, vst3_sdk_bridge: true } },
+  );
+  const bridgeless = queryScannerCapabilities("/tmp/scanner", {
+    execute: stub('{"schema_version":1,"vst3_sdk_bridge":false}'),
+  });
+  assert.equal(bridgeless.ok, true);
+  assert.equal(bridgeless.vst3_sdk_bridge, false);
+  assert.equal(
+    queryScannerCapabilities("/tmp/scanner", { execute: stub("not json") }).ok,
+    false,
+  );
+  assert.equal(
+    queryScannerCapabilities("/tmp/scanner", { execute: stub('{"schema_version":1}') }).ok,
+    false,
+  );
+  assert.equal(
+    queryScannerCapabilities("/tmp/scanner", { execute: stub('{"vst3_sdk_bridge":"yes"}') }).ok,
+    false,
+  );
+  const failed = queryScannerCapabilities("/tmp/scanner", {
+    execute: () => { throw new Error("spawn ENOENT"); },
+  });
+  assert.equal(failed.ok, false);
+  assert.ok(failed.reason.includes("ENOENT"));
+});
+
+test("assertVst3BridgeForDistribution requires the bridge unless explicitly allowed", () => {
+  const bridged = { ok: true, vst3_sdk_bridge: true, raw: { schema_version: 1 } };
+  assert.doesNotThrow(() => assertVst3BridgeForDistribution(bridged, { allowStub: false }));
+  const stub = { ok: true, vst3_sdk_bridge: false, raw: { schema_version: 1 } };
+  assert.throws(
+    () => assertVst3BridgeForDistribution(stub, { allowStub: false }),
+    /vst3_sdk_bridge=false/,
+  );
+  assert.doesNotThrow(() => assertVst3BridgeForDistribution(stub, { allowStub: true }));
+  const unverifiable = { ok: false, reason: "scanner --capabilities failed: spawn ENOENT" };
+  assert.throws(
+    () => assertVst3BridgeForDistribution(unverifiable, { allowStub: false }),
+    /unverifiable/,
+  );
+  assert.doesNotThrow(() => assertVst3BridgeForDistribution(unverifiable, { allowStub: true }));
 });

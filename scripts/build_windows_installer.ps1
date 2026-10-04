@@ -14,6 +14,10 @@
 .PARAMETER DebugBundle
   デバッグプロファイルでバンドルする。ビルドは速いが配布してはならない。
 
+  なお VST3 SDKブリッジは `npm run bundle`（prepare-sidecars）が既定で必須化し、
+  stageしたスキャナ実物の `--capabilities` で検証する。SDK無しの開発用ビルドに限り
+  `FLOAT_ALLOW_STUB_VST3=1` を指定する（docs/windows_build.md 参照）。
+
 .EXAMPLE
   pwsh -File scripts/build_windows_installer.ps1
 #>

@@ -34,7 +34,10 @@ pwsh -File scripts/build_windows_installer.ps1
 ```
 
 このスクリプトは前提条件を確認してから `npm ci` → `npm run bundle` を実行し、
-生成されたインストーラーのパスを表示する。手で叩く場合は同等の手順:
+生成されたインストーラーのパスを表示する。VST3 SDKブリッジは `npm run bundle`
+（`prepare-sidecars.mjs` がstageしたスキャナ実物の `--capabilities` を実行して検証）が
+既定で必須であり、bridge不在・検証不可の梱包は失敗する。SDK無しの開発用ビルドに限り
+`FLOAT_ALLOW_STUB_VST3=1` を指定して警告付きで通す。手で叩く場合は同等の手順:
 
 ```powershell
 cd apps/desktop
@@ -79,6 +82,15 @@ Actions の実行枠を節約するため、意図的に絞ってある。
 - macOS の `.app` / `.dmg` はこの workflow では作らない。macOS runner は課金
   レートが 10 倍で、同じものを手元の Mac で `npm run bundle` を叩けば得られる。
   macOS 版を CI で配布したくなったら `runs-on: macos-latest` のジョブを足す。
+
+macOSのローカル梱包は、証明書なしでもアプリ全体のresource sealを作るため、
+既定でad-hoc署名（`bundle.macOS.signingIdentity = "-"`）を行う。
+Developer IDで配布する場合は`APPLE_SIGNING_IDENTITY`で署名identityを指定する。
+AUを検査する本体、VST3 scanner、補助プロセスに既存のplugin-host entitlements
+（外部plugin libraryのvalidation例外）を設定する。署名後は
+`codesign --verify --deep --strict 'Float DAW.app'`で検証する。
+ad-hoc署名はnotarizationやGatekeeperの一般配布確認を代替しない。
+[TauriのmacOS署名設定](https://v2.tauri.app/distribute/sign/macos/)も参照。
 
 ## 4. インストーラーの挙動
 
@@ -133,8 +145,18 @@ Windows で動かないこと、および未検証の範囲。
   複数モニター間の移動・実行中の DPI 設定変更は未検証。
 - **プラグイン補助バイナリは同梱される**。`npm run bundle` は
   `float-plugin-host` / `float-vst3-scanner` を対象OS向けにビルドし、Tauriの
-  `externalBin` に渡す。インストール済みビルドは実行ファイルと同じディレクトリの
-  sidecarを優先する。配布ビルドで VST3 を使うには、ビルド時に SDK が必要。
+  `externalBin` に渡す。`floatctl` と `float-desktop` は app package の全binターゲットとして
+  同梱される（macOS 実 `.app` の `Contents/MacOS/` に4バイナリ同居、Windows MSI の File tableに
+  `float-desktop.exe` / `floatctl.exe` / `float-plugin-host.exe` / `float-vst3-scanner.exe` を
+  それぞれ確認済み）。インストール後はソース・cargo・npmなしでheadless操作できる
+  （[エージェント検証手順](ai/agent_verification_guide.md)の「インストール済み配布物からの操作」を参照）。
+  インストール済みビルドは実行ファイルと同じディレクトリのsidecarを優先する。
+  配布ビルドで VST3 を使うには、ビルド時に SDK が必要。
+  梱包時に `prepare-sidecars.mjs` がstageしたスキャナ実物へ `--capabilities` を実行し、
+  `vst3_sdk_bridge:true` を検証する。結果は `src-tauri/binaries/sidecars.manifest.json`
+  （`vst3_sdk_bridge`・同梱ファイル一覧）へ記録する。bridge不在・検証不可の梱包は既定で失敗し、
+  `FLOAT_ALLOW_STUB_VST3=1` を付けた開発用の場合のみ警告付きでstubを通す。
+  配布物を受け取ったらmanifestの `vst3_sdk_bridge` を確認する。
 - **ASIO は既定で無効**。`float-engine` の `asio` feature は ASIO SDK を必要とする
   （再配布条件があるため既定から外してある）。既定では WASAPI を使う。
 - **Windows のエージェント検証は認証付き loopback HTTP**。Unix ソケットは使用しない。
