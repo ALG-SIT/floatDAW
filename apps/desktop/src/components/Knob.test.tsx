@@ -69,3 +69,15 @@ it('selects the current value for replacement and rejects non-decimal text', asy
   expect(committed).not.toHaveBeenCalled();
   expect(input().value).toBe('-12');
 });
+it('resets to the default on Alt-click', async () => {
+  await act(async () => { input().dispatchEvent(new PointerEvent('pointerdown', { button: 0, altKey: true, clientY: 60, bubbles: true })); });
+  expect(committed).toHaveBeenCalledExactlyOnceWith(0);
+});
+it('places unity gain right of centre with a dB taper and marks it with a tick', async () => {
+  const { dbToUnit, unitToDb } = await import('./dbMapping');
+  await act(async () => root.render(<Knob value={0} min={-90} max={6} defaultValue={0} label="G" taper={{ toUnit: dbToUnit, fromUnit: unitToDb }} tickValue={0} onChange={() => {}} onCommit={() => {}} />));
+  const needle = node.querySelector<HTMLElement>('.knob-face i')!;
+  const angle = Number(/rotate\((-?[\d.]+)deg\)/.exec(needle.style.transform)![1]);
+  expect(angle).toBeGreaterThan(30); expect(angle).toBeLessThan(90);
+  expect(node.querySelector('.knob-tick')).not.toBeNull();
+});

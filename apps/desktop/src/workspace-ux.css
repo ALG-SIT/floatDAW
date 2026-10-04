@@ -27,3 +27,43 @@
   .song-map-shell .topbar-actions { margin-left: auto; }
   .song-map-shell .topbar-actions > button { min-width: 28px; width: 28px; }
 }
+
+/* ---- Track header legibility and hit targets (lane stays 80px tall, 180px wide) ---- */
+.track-header-controls { grid-template-columns: 72px repeat(4, 20px); grid-template-rows: 26px 18px; column-gap: 2px; row-gap: 2px; }
+.track-mix-knobs .knob-control.small { min-width: 36px; }
+.track-header-controls > button { width: 20px; height: 24px; min-height: 24px; padding: 0; font-size: 11px; font-weight: 600; line-height: 1; }
+.track-header-controls > button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
+.track-header .record-arm { color: var(--danger); }
+.track-header .record-arm.active { background: var(--danger); color: #fff; border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger-soft); }
+.track-header .knob-control.small .knob-value { font-size: 10px; min-height: 14px; line-height: 14px; padding: 0 1px; color: var(--text-primary); }
+.track-header-controls .track-input-select { font-size: 10px; }
+.track-header-title strong { font-size: 13px; }
+.track-header-title small { font-size: 9px; }
+.track-context-menu button { font-size: 12px; min-height: 28px; }
+.track-context-menu .track-menu-divider { margin: 4px 2px; border: 0; border-top: 1px solid var(--line); }
+.track-context-menu .track-delete-item:hover:not(:disabled) { background: var(--danger-soft); }
+
+/* Gain dial: fixed tick marks unity so 0 dB is recognisable at a glance. */
+.knob-face .knob-tick { position: absolute; left: calc(50% - 1px); bottom: 50%; width: 2px; height: 50%; transform-origin: 50% 100%; pointer-events: none; }
+.knob-face .knob-tick::before { content: ''; position: absolute; top: -3px; left: 0; width: 2px; height: 4px; background: var(--text-secondary); border-radius: 1px; }
+.knob-face i { z-index: 2; }
+
+/* ---- Mixer strip: dial + M/S in a left column, fader with its scale on the right ---- */
+.mixer-strips .channel-strip { flex-basis: 150px; grid-template-columns: 58px minmax(0, 1fr); grid-template-rows: 20px 64px minmax(96px, 1fr) auto; column-gap: 6px; padding-inline: 6px; }
+.mixer-strips .channel-strip > strong { font-size: 13px; }
+.mixer-strips .channel-strip > .knob-control { grid-column: 1; grid-row: 3; align-self: start; min-width: 0; width: 100%; }
+.mixer-strips .channel-strip > .knob-control .knob-body { width: 36px; height: 36px; }
+.mixer-strips .channel-strip > .knob-control .knob-value { font-size: 11px; }
+.mixer-strips .channel-strip > .channel-fader { grid-column: 2; grid-row: 3; justify-self: end; gap: 6px; }
+.mixer-strips .channel-strip > .channel-buttons { grid-column: 1; grid-row: 3; align-self: end; display: flex; gap: 4px; justify-content: flex-start; }
+.dock-content .mixer-strips .channel-buttons > button { min-width: 26px; width: 26px; height: 26px; min-height: 26px; padding: 0; font-size: 12px; font-weight: 600; }
+.mixer-strips .channel-buttons > button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
+.mixer-strips .fader-control { grid-template-columns: 26px 30px; }
+.mixer-strips .fader-scale i { right: 4px; line-height: 1; }
+.dock-content .mixer-strips .fader-scale i { font-size: 10px; }
+.dock-content .mixer-strips .fader-value { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.mixer-strips .peak-meter.vertical { width: 12px; }
+.mixer-strips .mixer-routing { grid-row: 4; font-size: 12px; }
+.mixer-strips .channel-strip .channel-strip-inserts { height: 64px; min-height: 64px; font-size: 10px; }
+.mixer-strips .channel-strip-inserts * { font-size: inherit; }
+.mixer-strips .channel-strip.master-strip { min-width: 420px; }
