@@ -1054,4 +1054,5 @@ export const da: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Fjern alle punkter?",
   "track.confirm": "Bekræft",
   "transport.recordNeedsArm": "Vælg eller armér et lyd- eller MIDI-spor for at optage",
+  "piano.snapAuto": "Auto (1/16)",
 };

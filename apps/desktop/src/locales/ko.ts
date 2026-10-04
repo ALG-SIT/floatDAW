@@ -1044,4 +1044,5 @@ export const ko: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "모든 포인트를 지울까요?",
   "track.confirm": "확인",
   "transport.recordNeedsArm": "녹음하려면 오디오 또는 MIDI 트랙을 선택하거나 녹음 대기로 설정하세요",
+  "piano.snapAuto": "자동 (1/16)",
 };

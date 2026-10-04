@@ -1054,4 +1054,5 @@ export const vi: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Xóa tất cả điểm?",
   "track.confirm": "Xác nhận",
   "transport.recordNeedsArm": "Chọn hoặc bật arm một track âm thanh hoặc MIDI để ghi âm",
+  "piano.snapAuto": "Tự động (1/16)",
 };

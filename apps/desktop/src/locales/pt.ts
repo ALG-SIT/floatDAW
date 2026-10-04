@@ -1055,4 +1055,5 @@ export const pt: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Limpar todos os pontos?",
   "track.confirm": "Confirmar",
   "transport.recordNeedsArm": "Selecione ou arme uma faixa de áudio ou MIDI para gravar",
+  "piano.snapAuto": "Automático (1/16)",
 };

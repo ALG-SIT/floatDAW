@@ -1054,4 +1054,5 @@ export const sv: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Rensa alla punkter?",
   "track.confirm": "Bekräfta",
   "transport.recordNeedsArm": "Välj eller armera ett ljud- eller MIDI-spår för att spela in",
+  "piano.snapAuto": "Automatisk (1/16)",
 };

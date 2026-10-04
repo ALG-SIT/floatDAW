@@ -1054,4 +1054,5 @@ export const zhHant: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "清除所有點？",
   "track.confirm": "確認",
   "transport.recordNeedsArm": "請選擇音訊或 MIDI 軌道，或將其設為錄音待命",
+  "piano.snapAuto": "自動（1/16）",
 };

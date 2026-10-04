@@ -1054,4 +1054,5 @@ export const tr: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Tüm noktalar temizlensin mi?",
   "track.confirm": "Onayla",
   "transport.recordNeedsArm": "Kayıt için bir ses veya MIDI parçası seçin ya da kayda hazırlayın",
+  "piano.snapAuto": "Otomatik (1/16)",
 };

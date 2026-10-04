@@ -1054,4 +1054,5 @@ export const it: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Cancellare tutti i punti?",
   "track.confirm": "Conferma",
   "transport.recordNeedsArm": "Seleziona o arma una traccia audio o MIDI per registrare",
+  "piano.snapAuto": "Automatico (1/16)",
 };

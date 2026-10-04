@@ -1054,4 +1054,5 @@ export const nl: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Alle punten wissen?",
   "track.confirm": "Bevestigen",
   "transport.recordNeedsArm": "Selecteer of activeer een audio- of MIDI-spoor om op te nemen",
+  "piano.snapAuto": "Automatisch (1/16)",
 };

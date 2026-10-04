@@ -1046,4 +1046,5 @@ export const de: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Alle Punkte löschen?",
   "track.confirm": "Bestätigen",
   "transport.recordNeedsArm": "Audio- oder MIDI-Spur auswählen oder scharfschalten, um aufzunehmen",
+  "piano.snapAuto": "Automatisch (1/16)",
 };

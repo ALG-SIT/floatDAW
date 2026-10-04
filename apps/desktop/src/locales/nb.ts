@@ -1054,4 +1054,5 @@ export const nb: Record<MessageKey, string> = {
   "track.clearAutomationPrompt": "Fjerne alle punkter?",
   "track.confirm": "Bekreft",
   "transport.recordNeedsArm": "Velg eller armer et lyd- eller MIDI-spor for å ta opp",
+  "piano.snapAuto": "Automatisk (1/16)",
 };
