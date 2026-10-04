@@ -154,9 +154,12 @@ Windows で動かないこと、および未検証の範囲。
   配布ビルドで VST3 を使うには、ビルド時に SDK が必要。
   梱包時に `prepare-sidecars.mjs` がstageしたスキャナ実物へ `--capabilities` を実行し、
   `vst3_sdk_bridge:true` を検証する。結果は `src-tauri/binaries/sidecars.manifest.json`
-  （`vst3_sdk_bridge`・同梱ファイル一覧）へ記録する。bridge不在・検証不可の梱包は既定で失敗し、
+  （`vst3_sdk_bridge`・stageしたファイル一覧）へビルド用の監査記録として保存する。
+  このmanifestはインストーラーへ同梱しない。bridge不在・検証不可の梱包は既定で失敗し、
   `FLOAT_ALLOW_STUB_VST3=1` を付けた開発用の場合のみ警告付きでstubを通す。
-  配布物を受け取ったらmanifestの `vst3_sdk_bridge` を確認する。
+  配布物を受け取ったら、インストール先でPowerShellから
+  `.\float-vst3-scanner.exe --capabilities` を実行し、`vst3_sdk_bridge:true` を確認する。
+  macOSでは同梱の `Contents/MacOS/float-vst3-scanner --capabilities` を使う。
 - **NSISのインストール先は登録値で確認する**。`installMode=both` のMultiUser初期化は
   `$INSTDIR`を選択したユーザー種別の既定値へ設定するため、silent installの `/D=` と
   実際の配置先が一致するとは限らない。CIは `/S /CurrentUser /NS` でインストールし、

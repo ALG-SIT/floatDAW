@@ -95,7 +95,10 @@ MIDI制作、パラメータ編集、保存・再起動をまとめています�
 
 Windowsの前提条件、インストーラーの設定、署名、現時点の制約は[docs/windows_build.md](docs/windows_build.md)を参照してください。Windows版はタグ`v*`のpushまたは手動実行で`.github/workflows/release.yml`がCIでビルドします（macOS版はローカルビルドのみ）。`prepare-sidecars.mjs`は梱包時にstageしたスキャナ実物へ`--capabilities`を実行して
 `vst3_sdk_bridge:true` を検証し、`src-tauri/binaries/sidecars.manifest.json`
-（`vst3_sdk_bridge`真偽・同梱ファイル一覧）へ記録します。bridge不在・検証不可の梱包は既定で
+（`vst3_sdk_bridge`真偽・stageしたファイル一覧）へビルド用の監査記録を保存します。
+このmanifestは配布物へ同梱しません。配布物の能力は、同梱の`float-vst3-scanner`
+（Windowsでは`float-vst3-scanner.exe`）に`--capabilities`を渡し、`vst3_sdk_bridge:true`を確認します。
+bridge不在・検証不可の梱包は既定で
 失敗し、`FLOAT_ALLOW_STUB_VST3=1` を付けた開発用の場合のみ警告付きで通します。
 配布ビルドでVST3を使うにはビルド時にSDKが必要です。
 

@@ -46,14 +46,18 @@ Windows ではインストール先の `floatctl.exe` を使う。実行ファ�
   → Windows の Program Files / LocalAppData 配下（存在するものだけ）
   → PATH の `float-desktop`。`$FLOAT_DESKTOP_BIN` に絶対パスを渡せば確定できる。
 - GUI シェルを経由せず headless ランタイムだけ使う場合も、プラグイン sidecar の解決は
-  実行ファイル隣接が優先される。配布物の VST3 能力は、梱包時の
-  `src-tauri/binaries/sidecars.manifest.json` の `vst3_sdk_bridge` で確認する。
+  実行ファイル隣接が優先される。配布物のVST3能力は、同梱scannerの
+  `--capabilities` が返す `vst3_sdk_bridge` で確認する。macOSでは
+  `"/Applications/Float DAW.app/Contents/MacOS/float-vst3-scanner" --capabilities`、
+  Windowsではインストール先で `.\float-vst3-scanner.exe --capabilities` を実行する。
+  `src-tauri/binaries/sidecars.manifest.json` はビルド時の監査記録で、配布物には同梱しない。
   `false` の配布物ではスキャナ／ホストが stub であり、全 VST3 が unloadable 扱いになる。
   なお配布ビルドは既定でSDKブリッジ必須になり、`FLOAT_ALLOW_STUB_VST3=1` なしのstub同梱は
   梱包時に失敗する。
-- インストール済み配置の実パス（Windows のインストール先ディレクトリ）と
-  署名状態は、初回インストール検証時に実機で確認して本書へ追記する。
-  未確認のまま「インストール済みで検証済み」とは書かない。
+- Windows NSISのper-user受け入れでは、HKCUのuninstall登録値が示す
+  `%LOCALAPPDATA%\Programs\Float DAW` の4exeから制作・保存・再起動を確認した。
+  実際の配置先は[同梱ガイド](../installed_agent_guide.md)の手順で登録値から取得する。
+  条件と数値は[配布物検証報告](../reports/2026-10-04-macos-plugins-and-installed-headless.md)を参照する。
 
 ## バックエンドと音声
 
