@@ -40,6 +40,38 @@ fn headless_rpc(
 }
 
 #[test]
+fn headless_command_schema_is_discoverable_without_a_source_checkout() {
+    use float_desktop::automation::dispatch;
+    use serde_json::json;
+    headless_rpc(|_, ctx| {
+        let description = dispatch(ctx, "describe", &json!({})).unwrap();
+        assert_eq!(description["command_schema_method"], "get_command_schema");
+        assert!(
+            description["command_capabilities"]
+                .as_array()
+                .unwrap()
+                .len()
+                > 10
+        );
+        let result = dispatch(ctx, "get_command_schema", &json!({"kind":"add_clip"})).unwrap();
+        let schema = &result["schema"];
+        assert_eq!(schema["oneOf"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            schema["oneOf"][0]["properties"]["kind"]["const"],
+            "add_clip"
+        );
+        assert!(
+            schema["$defs"]
+                .as_object()
+                .unwrap()
+                .contains_key("MidiClipContent")
+        );
+        assert!(dispatch(ctx, "get_command_schema", &json!({"kind":"not_a_command"})).is_err());
+        assert!(dispatch(ctx, "get_command_schema", &json!({})).is_err());
+    });
+}
+
+#[test]
 fn shutdown_reports_clean_and_discarded_state_without_paths_or_final_save() {
     use float_desktop::automation::dispatch;
     use serde_json::json;
@@ -271,6 +303,7 @@ fn every_tauri_command_is_registered_for_automation() {
     let rpc_only: BTreeSet<_> = [
         "ping",
         "describe",
+        "get_command_schema",
         "subscribe",
         "shutdown",
         "capture_start",

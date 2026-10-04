@@ -224,6 +224,7 @@ pub const METHODS: &[&str] = &[
     // RPC-only helpers
     "ping",
     "describe",
+    "get_command_schema",
     "subscribe",
     "shutdown",
     "capture_start",
@@ -365,6 +366,7 @@ fn ok<T: Serialize>(value: T) -> RpcResult {
 fn method_params() -> Value {
     // Kept deliberately compact: the Tauri command signatures remain the type authority.
     let mut params = json!({
+        "get_command_schema":["kind"],
         "apply_batch":["batch","source?","action_id?","base_revision?"],
         "transport_control":["action"], "capture_start":["path","sample_rate?"],
         "wait_revision":["min_revision","timeout_ms?"], "wait_transport":["playing","timeout_ms?"],
@@ -432,10 +434,21 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "describe" => ok(json!({
             "methods": METHODS,
             "params": method_params(),
+            "command_schema_version": float_tools::COMMAND_SCHEMA_VERSION,
+            "command_capabilities": float_core::COMMAND_KINDS.iter().copied()
+                .map(float_core::command_capability).collect::<Vec<_>>(),
+            "command_schema_method": "get_command_schema",
             "result_fields": {"shutdown": ["shutting_down", "unsaved_changes_discarded", "recovery_location_kind", "autosave_available"]},
             "project_dir": facade.project_dir(),
             "app_version": crate::headless::APP_VERSION,
         })),
+        "get_command_schema" => {
+            let kind: float_core::CommandKind = param(params, "kind")?;
+            ok(json!({
+                "command_schema_version": float_tools::COMMAND_SCHEMA_VERSION,
+                "schema": float_tools::command_schema(kind)?,
+            }))
+        }
         "shutdown" => {
             let unsaved_changes_discarded = facade.has_unsaved_changes()?;
             let autosave_available =
