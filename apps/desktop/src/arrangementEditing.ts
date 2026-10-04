@@ -24,6 +24,9 @@ export type SnapMode =
   | "1/16t"
   | "auto";
 
+/** Every snap mode, in menu order; used to validate persisted preferences. */
+export const SNAP_MODES: readonly SnapMode[] = ["off", "bar", "beat", "1/2", "1/4", "1/8", "1/16", "1/32", "1/2t", "1/4t", "1/8t", "1/16t", "auto"];
+
 export interface LocatedClip {
   clip: ClipDetail;
   track: TrackDetail;

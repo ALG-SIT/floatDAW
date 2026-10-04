@@ -50,3 +50,5 @@
   border-radius: 4px;
   padding: 0 6px;
 }
+/* The palette renders its own clear button; hide the native one so only one × shows. */
+.command-palette input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }

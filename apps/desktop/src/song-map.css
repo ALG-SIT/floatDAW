@@ -267,7 +267,7 @@ body { min-width: 0; }
 .ai-pane .btn-confirm { background: #8f513d; color: #fff; border-color: #8f513d; }
 
 /* Keyboard shortcuts reference */
-.shortcuts-dialog { width: min(720px, 100%); }
+.settings-modal.shortcuts-dialog { width: min(760px, 100%); }
 .shortcuts-search { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-0); color: var(--text-secondary); }
 .shortcuts-search input { flex: 1; min-width: 0; border: 0 !important; background: transparent !important; padding: 8px 0; font: inherit; color: var(--text-primary); outline: none; }
 .shortcuts-search:focus-within { outline: 2px solid var(--focus, #3b6fd8); outline-offset: 1px; }
@@ -287,8 +287,9 @@ body { min-width: 0; }
 .tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
 .tempo-map-list { display: contents; list-style: none; }
 .tempo-map-entry { display: inline-flex; align-items: center; gap: 4px; }
-.tempo-map-entry form, .tempo-map-add { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.tempo-map-entry label, .tempo-map-add label { display: inline-flex; align-items: center; gap: 4px; }
+.tempo-map-entry form, .tempo-map-add { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.tempo-map-entry label, .tempo-map-add label { color: var(--text-secondary); }
+.tempo-map-entry label, .tempo-map-add label { display: inline-flex; align-items: center; gap: 6px; }
 .tempo-map-entry input, .tempo-map-add input { width: 76px; }
 .tempo-map-error { color: var(--danger, #b3402a); }
 .danger-text { color: var(--danger, #b3402a); }
@@ -296,3 +297,9 @@ body { min-width: 0; }
 /* Undo offer after destructive edits */
 .undo-notice .undo-notice-action { font-weight: 650; text-decoration: underline; text-underline-offset: 2px; background: transparent; border: 0; cursor: pointer; color: inherit; padding: 2px 6px; }
 .channel-strip .strip-rename { width: 100%; box-sizing: border-box; font: inherit; font-weight: 650; text-align: center; }
+
+/* Lower dock resizer: a visible grip and a comfortable hit area. */
+.resizer-bottom { position: relative; height: 10px; min-height: 10px; margin: -3px 0; background: transparent; cursor: row-resize; touch-action: none; }
+.resizer-bottom::after { content: ""; position: absolute; left: 50%; top: 50%; width: 40px; height: 4px; transform: translate(-50%, -50%); border-radius: 2px; background: var(--line); opacity: .7; transition: opacity var(--motion-fast, 120ms), width var(--motion-fast, 120ms); }
+.resizer-bottom:hover, .resizer-bottom:focus-visible { background: transparent; }
+.resizer-bottom:hover::after, .resizer-bottom:focus-visible::after { opacity: 1; width: 72px; background: var(--text-secondary); }

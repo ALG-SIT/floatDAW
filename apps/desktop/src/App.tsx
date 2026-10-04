@@ -24,7 +24,7 @@ import {
 import { initialUiState, reduceUiState } from "./state";
 import Timeline, { TimelineRef } from "./Timeline";
 import { PianoRoll } from "./PianoRoll";
-import type { SnapMode } from "./arrangementEditing";
+import { SNAP_MODES, type SnapMode } from "./arrangementEditing";
 import Fader from "./components/Fader";
 import Knob, { formatPan } from "./components/Knob";
 import PeakMeter from "./components/PeakMeter";
@@ -1502,7 +1502,19 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [layoutsError, setLayoutsError] = useState<string | null>(null);
   const [selectedClipIds, setSelectedClipIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedClipId, setLastSelectedClipId] = useState<string | null>(null);
-  const [snapMode, setSnapMode] = useState<SnapMode>("off");
+  // Snap defaults to the zoom-adaptive grid so drags land on musical positions;
+  // the user's choice is remembered across sessions.
+  const [snapMode, setSnapModeState] = useState<SnapMode>(() => {
+    try {
+      const saved = localStorage.getItem("float-snap-mode");
+      if (saved && SNAP_MODES.includes(saved as SnapMode)) return saved as SnapMode;
+    } catch { /* storage unavailable: fall back to the default */ }
+    return "auto";
+  });
+  const setSnapMode = useCallback((mode: SnapMode) => {
+    setSnapModeState(mode);
+    try { localStorage.setItem("float-snap-mode", mode); } catch { /* best effort */ }
+  }, []);
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [loudnessMatchedPreview, setLoudnessMatchedPreview] = useState(true);
   const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
@@ -1586,7 +1598,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved ?? PIANO_ROLL_MIN_DOCK_HEIGHT, initialEditorHeight);
+    // Default to ~40% of the window so mixer faders and the piano roll have
+    // usable travel on first launch; the user's resize is remembered.
+    return clampBottomHeight(saved ?? Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.round(initialEditorHeight * 0.4)), initialEditorHeight);
   });
 
   useEffect(() => {
@@ -4200,6 +4214,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           onPointerCancel={handleBottomPointerUpOrCancel}
           tabIndex={0}
           onKeyDown={handleBottomKeyDown}
+          onDoubleClick={() => {
+            // Toggle between a compact dock and a tall editing dock.
+            const editorHeight = document.querySelector(".editor-pane")?.getBoundingClientRect().height ?? windowHeight;
+            const tall = clampBottomHeight(Math.round(editorHeight * 0.6), editorHeight);
+            const next = bottomHeight >= tall - 8 ? clampBottomHeight(PIANO_ROLL_MIN_DOCK_HEIGHT, editorHeight) : tall;
+            setBottomHeight(next);
+            localStorage.setItem("float-bottom-height", String(next));
+          }}
+          title={t("layout.resizerHint")}
         />
 
         <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>

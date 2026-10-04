@@ -29,7 +29,7 @@ test('one AI provider edit persists settings once under StrictMode', async ({ pa
   });
   await page.goto('/');
   await page.locator('.settings-button').click();
-  await page.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await page.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await page.locator('#settings-ai-provider').selectOption('ollama');
   await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_settings_save_count'))).toBe(1);
@@ -57,20 +57,20 @@ test('model lookup completion preserves general settings edited while waiting', 
   await page.goto('/');
   await page.locator('.settings-button').click();
   const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await dialog.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await dialog.getByRole('button', { name: 'Fetch models', exact: true }).click();
   await expect(dialog.getByRole('button', { name: 'Fetching…', exact: true })).toBeDisabled();
   await dialog.getByRole('tab', { name: 'General', exact: true }).click();
   await page.locator('#settings-terminology').selectOption('technical');
   await page.evaluate(() => window.dispatchEvent(new Event('finish-model-lookup')));
-  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await dialog.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await expect(page.locator('#settings-ai-model')).toHaveValue('fixture-model');
   await dialog.getByRole('tab', { name: 'General', exact: true }).click();
   await expect(page.locator('#settings-terminology')).toHaveValue('technical');
   expect(await page.evaluate(() => window.__TAURI_INTERNALS__!.invoke('test_saved_terminology'))).toBe('technical');
 });
 
-for (const tab of ['General', 'Audio', 'AI Assistant']) {
+for (const tab of ['General', 'Audio', 'AI Partner']) {
   test(`settings ${tab} tab and provider form use readable light surfaces`, async ({ page }) => {
     await open(page);
     await page.locator('.settings-button').click();
@@ -84,7 +84,7 @@ for (const tab of ['General', 'Audio', 'AI Assistant']) {
       await expect(input).toHaveCSS('background-color', 'rgb(244, 242, 238)');
       await expect(input).toHaveCSS('color', 'rgb(41, 44, 48)');
     }
-    if (tab === 'AI Assistant') {
+    if (tab === 'AI Partner') {
       await page.locator('#settings-ai-provider').selectOption('ollama');
       await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
     }
@@ -96,7 +96,7 @@ test('settings provider form stays within a narrow viewport after resizing', asy
   await open(page);
   await page.locator('.settings-button').click();
   const dialog = page.getByRole('dialog', { name: 'Settings', exact: true });
-  await dialog.getByRole('tab', { name: 'AI Assistant', exact: true }).click();
+  await dialog.getByRole('tab', { name: 'AI Partner', exact: true }).click();
   await page.locator('#settings-ai-provider').selectOption('ollama');
   await expect(page.locator('#settings-ai-endpoint')).toBeVisible();
   await page.setViewportSize({ width: 760, height: 740 });

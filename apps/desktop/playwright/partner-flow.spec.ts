@@ -21,7 +21,7 @@ test("conversation keeps input stable through waiting, retry and navigation", as
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Assist", exact: true }).click();
+  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
   const input = page.locator(".ai-chat-composer textarea");
   const y = async () => (await input.boundingBox())!.y;
   const initialY = await y();
@@ -67,7 +67,7 @@ test("uses one prompt surface and keeps proposals in a separate result view", as
   });
   await page.goto("/");
   await page.getByRole("button", { name: /^Empty project/ }).click();
-  await page.getByRole("button", { name: "Assist", exact: true }).click();
+  await page.getByRole("button", { name: "AI Partner", exact: true }).click();
 
   await expect(page.getByRole("tab", { name: "Conversation" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("radio")).toHaveCount(0);
