@@ -28,6 +28,44 @@ export function yToKey(y: number, zoomY: number): number {
   return 127 - Math.floor(y / zoomY);
 }
 
+export const PIANO_ZOOM_X_RANGE = { min: 50, max: 1000 } as const;
+export const PIANO_ZOOM_Y_RANGE = { min: 10, max: 60 } as const;
+
+/** Clamps a zoom value into an inclusive range. */
+export function clampZoom(value: number, range: { min: number; max: number }): number {
+  return Math.max(range.min, Math.min(range.max, value));
+}
+
+/**
+ * Scroll offset that keeps the content under the pointer fixed while the zoom
+ * changes by `ratio`. `origin` is the fixed (non-scaling) offset of the content
+ * start, e.g. the sticky keyboard width on the horizontal axis.
+ */
+export function anchoredScrollOffset(
+  scroll: number,
+  pointerOffset: number,
+  ratio: number,
+  origin = 0,
+): number {
+  const contentPos = Math.max(0, scroll + pointerOffset - origin);
+  return Math.max(0, contentPos * ratio + origin - pointerOffset);
+}
+
+/** Classifies what a point over a note means for the cursor: body move or right-edge resize. */
+export function noteHitZone(
+  note: Pick<MidiNote, "start" | "len" | "key">,
+  x: number,
+  y: number,
+  zoomX: number,
+  zoomY: number,
+): "none" | "body" | "resize" {
+  const noteX = tickToX(note.start, zoomX);
+  const noteW = Math.max(4, tickToX(note.len, zoomX));
+  const noteY = keyToY(note.key, zoomY);
+  if (x < noteX || x > noteX + noteW || y < noteY || y > noteY + zoomY) return "none";
+  return x >= noteX + noteW - Math.min(noteW * 0.25, 12) ? "resize" : "body";
+}
+
 export function getPianoRollInitialScrollTop(
   notes: MidiNote[],
   zoomY: number,
@@ -243,7 +281,9 @@ export function PianoRoll({
 
   // UI state
   const [zoomX, setZoomX] = useState(150); // pixels per beat (960,000 ticks)
-  const [zoomY, setZoomY] = useState(24); // pixels per key
+  const [hoverKey, setHoverKey] = useState<number | null>(null);
+  const [hoverZone, setHoverZone] = useState<"none" | "body" | "resize">("none");
+  const [zoomY, setZoomY] = useState(18); // pixels per key (short lower panel shows ~11 rows)
   const [selectedNotes, setSelectedNotes] = useState<MidiNote[]>([]);
   const [lastNoteLen, setLastNoteLen] = useState(DEFAULT_NOTE_LEN);
   const [followPlayhead, setFollowPlayhead] = useState(true);
@@ -441,6 +481,53 @@ export function PianoRoll({
       lastAutoScrolledClipIdRef.current = clip.clip_id;
     }
   }, [clip.clip_id, notes, zoomY]);
+
+  // Wheel: Ctrl/Cmd zooms horizontally (+Alt vertically) anchored at the pointer,
+  // Shift scrolls sideways. Needs a non-passive native listener to prevent page zoom.
+  const zoomRef = useRef({ x: zoomX, y: zoomY });
+  zoomRef.current = { x: zoomX, y: zoomY };
+  const pendingScrollRef = useRef<{ left?: number; top?: number } | null>(null);
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        const rect = container.getBoundingClientRect();
+        const factor = Math.exp(-event.deltaY * 0.0025);
+        if (event.altKey) {
+          const previous = zoomRef.current.y;
+          const next = clampZoom(previous * factor, PIANO_ZOOM_Y_RANGE);
+          if (next === previous) return;
+          pendingScrollRef.current = {
+            top: anchoredScrollOffset(container.scrollTop, event.clientY - rect.top, next / previous),
+          };
+          setZoomY(next);
+        } else {
+          const previous = zoomRef.current.x;
+          const next = clampZoom(previous * factor, PIANO_ZOOM_X_RANGE);
+          if (next === previous) return;
+          pendingScrollRef.current = {
+            left: anchoredScrollOffset(container.scrollLeft, event.clientX - rect.left, next / previous, 60),
+          };
+          setZoomX(next);
+        }
+      } else if (event.shiftKey && event.deltaX === 0 && event.deltaY !== 0) {
+        event.preventDefault();
+        container.scrollLeft += event.deltaY;
+      }
+    };
+    container.addEventListener("wheel", onWheel, { passive: false });
+    return () => container.removeEventListener("wheel", onWheel);
+  }, []);
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current;
+    const container = scrollContainerRef.current;
+    if (!pending || !container) return;
+    pendingScrollRef.current = null;
+    if (pending.left !== undefined) container.scrollLeft = pending.left;
+    if (pending.top !== undefined) container.scrollTop = pending.top;
+  }, [zoomX, zoomY]);
 
   // Keyboard Shortcuts handler
   const handleKeyDown = useCallback(
@@ -751,9 +838,20 @@ export function PianoRoll({
   };
 
   const handleGridMouseMove = (e: MouseEvent<HTMLDivElement>) => {
-    if (busy || !midiContent || editMode === "idle") return;
+    if (busy || !midiContent) return;
 
     const { x, y } = getMouseCoords(e);
+    const rowKey = Math.max(0, Math.min(127, yToKey(y, zoomY)));
+    setHoverKey((previous) => (previous === rowKey ? previous : rowKey));
+    if (editMode === "idle") {
+      let zone: "none" | "body" | "resize" = "none";
+      for (const note of notes) {
+        zone = noteHitZone(note, x, y, zoomX, zoomY);
+        if (zone !== "none") break;
+      }
+      setHoverZone((previous) => (previous === zone ? previous : zone));
+      return;
+    }
     const tick = xToTick(x, zoomX);
     const key = yToKey(y, zoomY);
     const useSnap = !e.altKey;
@@ -1264,7 +1362,8 @@ export function PianoRoll({
         </div>
 
         <div className="toolbar-middle">
-          <div className="control-group piano-tool-selector" aria-label={t("piano.toolMode")}>
+          <div className="control-group piano-tool-selector" role="group" aria-label={t("piano.toolMode")}>
+            <span className="group-label" aria-hidden="true">{t("piano.groupTool")}</span>
             <button
               className={`tool-btn ${toolMode === "select" ? "active" : ""}`}
               onClick={() => setToolMode("select")}
@@ -1283,33 +1382,33 @@ export function PianoRoll({
             </button>
           </div>
 
-          {/* Snap Controls */}
-          <div className="control-group">
+          {/* Snap: one toggle plus the grid size it uses */}
+          <div className="control-group" role="group" aria-label={t("timeline.snap")}>
             <button
               className={`tool-btn ${snapMode !== "off" ? "active" : ""}`}
               onClick={() => onSnapModeChange(snapMode === "off" ? "1/16" : "off")}
-              title={t("timeline.snap")} aria-label={t("timeline.snap")} aria-pressed={snapMode !== "off"}
+              title={`${t("timeline.snap")}: ${snapMode !== "off" ? t("piano.snapOn") : t("piano.snapOffState")} (${t("piano.snapAltHint")})`}
+              aria-label={t("timeline.snap")} aria-pressed={snapMode !== "off"}
             >
-              <Icon name="snap" /> {snapMode !== "off" ? "ON" : "OFF"}
+              <Icon name="snap" /> {t("timeline.snap")}
             </button>
-              <select
-                value={snapMode} disabled={snapMode === "off"}
-                onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
-                className="snap-select" aria-label={t("timeline.snap")}
-              >
-                <option value="off">{t("timeline.snapOff")}</option>
-                <option value="bar">Bar</option>
-                <option value="1/2">1/2</option>
-                <option value="beat">1/4 (Beat)</option>
-                <option value="1/8">1/8</option>
-                <option value="1/16">1/16</option>
-                <option value="1/32">1/32</option>
-                <option value="1/2t">1/2t</option>
-                <option value="1/4t">1/4t</option>
-                <option value="1/8t">1/8t</option>
-                <option value="1/16t">1/16t</option>
-              </select>
-
+            <select
+              value={snapMode}
+              onChange={(e) => onSnapModeChange(e.target.value as SnapMode)}
+              className="snap-select" aria-label={t("piano.snapGrid")} title={t("piano.snapGrid")}
+            >
+              <option value="off">{t("timeline.snapOff")}</option>
+              <option value="bar">Bar</option>
+              <option value="1/2">1/2</option>
+              <option value="beat">1/4 (Beat)</option>
+              <option value="1/8">1/8</option>
+              <option value="1/16">1/16</option>
+              <option value="1/32">1/32</option>
+              <option value="1/2t">1/2t</option>
+              <option value="1/4t">1/4t</option>
+              <option value="1/8t">1/8t</option>
+              <option value="1/16t">1/16t</option>
+            </select>
           </div>
 
           {/* Follow Playhead */}
@@ -1322,16 +1421,16 @@ export function PianoRoll({
           </button>
 
           {/* Zoom controls */}
-          <div className="control-group">
-            <span className="zoom-label">{t("piano.zoomH")}</span>
-            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomX((z) => Math.max(50, z - 25))}><Icon name="minus" /></button>
-            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomX((z) => Math.min(1000, z + 25))}><Icon name="plus" /></button>
+          <div className="control-group" role="group" aria-label={t("piano.zoomH")} title={t("piano.wheelHint")}>
+            <span className="group-label" aria-hidden="true">{t("piano.zoomH")}</span>
+            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z - 25, PIANO_ZOOM_X_RANGE))}><Icon name="minus" /></button>
+            <button aria-label={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomH")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomX((z) => clampZoom(z + 25, PIANO_ZOOM_X_RANGE))}><Icon name="plus" /></button>
           </div>
 
-          <div className="control-group">
-            <span className="zoom-label">{t("piano.zoomV")}</span>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.max(12, z - 4))}><Icon name="minus" /></button>
-            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomY((z) => Math.min(60, z + 4))}><Icon name="plus" /></button>
+          <div className="control-group" role="group" aria-label={t("piano.zoomV")} title={t("piano.wheelHint")}>
+            <span className="group-label" aria-hidden="true">{t("piano.zoomV")}</span>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomOut")}`} className="tool-btn" onClick={() => setZoomY((z) => clampZoom(z - 4, PIANO_ZOOM_Y_RANGE))}><Icon name="minus" /></button>
+            <button aria-label={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} title={`${t("piano.zoomV")} ${t("timeline.zoomIn")}`} className="tool-btn" onClick={() => setZoomY((z) => clampZoom(z + 4, PIANO_ZOOM_Y_RANGE))}><Icon name="plus" /></button>
           </div>
         </div>
 
@@ -1446,6 +1545,8 @@ export function PianoRoll({
           {/* Key labels & keyboard on the left */}
           <div
             className="piano-keyboard"
+            role="group"
+            aria-label={t("piano.keyboard")}
             style={{
               width: "60px",
               height: "100%",
@@ -1457,11 +1558,15 @@ export function PianoRoll({
             {keys.map((key) => {
               const isBlack = isBlackKey(key);
               const name = getKeyName(key);
-              const showLabel = key % 12 === 0; // Show C labels
+              const showLabel = key % 12 === 0; // every C carries its octave
               return (
                 <div
                   key={key}
-                  className={`keyboard-key ${isBlack ? "black" : "white"}`}
+                  className={`keyboard-key ${isBlack ? "black" : "white"}${key % 12 === 0 || key % 12 === 5 ? " edge" : ""}${hoverKey === key ? " hot" : ""}`}
+                  data-key={key}
+                  title={name}
+                  onMouseEnter={() => setHoverKey(key)}
+                  onMouseLeave={() => setHoverKey(null)}
                   style={{
                     height: `${zoomY}px`,
                     top: `${keyToY(key, zoomY)}px`,
@@ -1490,7 +1595,7 @@ export function PianoRoll({
             {keys.map((key) => (
               <div
                 key={key}
-                className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}`}
+                className={`grid-lane ${isBlackKey(key) ? "black-lane" : "white-lane"}${hoverKey === key ? " hot" : ""}`}
                 style={{
                   height: `${zoomY}px`,
                   top: `${keyToY(key, zoomY)}px`,
@@ -1548,7 +1653,11 @@ export function PianoRoll({
             onMouseDown={handleGridMouseDown}
             onMouseMove={handleGridMouseMove}
             onMouseUp={handleGridMouseUp}
-            onMouseLeave={handleGridMouseUp}
+            onMouseLeave={(e) => {
+              setHoverKey(null);
+              setHoverZone("none");
+              handleGridMouseUp(e);
+            }}
             onDoubleClick={handleGridDoubleClick}
             style={{
               position: "absolute",
@@ -1556,7 +1665,11 @@ export function PianoRoll({
               left: "60px",
               right: 0,
               height: "100%",
-              cursor: editMode === "resize" ? "ew-resize" : undefined,
+              cursor: editMode === "resize" || (editMode === "idle" && hoverZone === "resize")
+                ? "ew-resize"
+                : editMode === "move" ? "grabbing"
+                : editMode === "idle" && hoverZone === "body" ? "grab"
+                : undefined,
             }}
           >
             {/* Render midi notes */}
@@ -1579,10 +1692,20 @@ export function PianoRoll({
                   title={`${t("piano.noteTitle", { key: note.key, velocity: note.velocity })} · ${t("piano.deleteNoteHint")}`}
                 >
                   <span className="note-text-label">{getKeyName(note.key)}</span>
+                  <span className="note-velocity" aria-hidden="true" style={{ width: `${Math.max(4, Math.min(100, (note.velocity / 127) * 100))}%` }} />
                   <div className="resize-handle" />
                 </div>
               );
             })}
+
+            {notes.length === 0 && midiContent && (
+              <div
+                className="piano-empty-hint"
+                style={{ top: `${keyToY(63, zoomY)}px` }}
+              >
+                {toolMode === "draw" ? t("piano.drawToolHint") : t("piano.selectToolHint")}
+              </div>
+            )}
 
             {/* Rubberband Box Visual */}
             {editMode === "rubberband" && rubberbandStart && rubberbandCurrent && (

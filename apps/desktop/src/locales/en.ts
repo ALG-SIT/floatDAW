@@ -442,6 +442,13 @@ export const en = {
 
   // Piano Roll
   "piano.noteActions": "Note actions",
+  "piano.groupTool": "Tool",
+  "piano.snapGrid": "Snap grid size",
+  "piano.snapOn": "on",
+  "piano.snapOffState": "off",
+  "piano.snapAltHint": "hold Alt while dragging to bypass",
+  "piano.keyboard": "Piano keyboard",
+  "piano.wheelHint": "Ctrl/Cmd + wheel: zoom (add Alt for vertical), Shift + wheel: scroll sideways",
   "piano.title": "Piano Roll",
   "piano.notesCount": "{count} notes",
   "piano.addNote": "Add Note",
