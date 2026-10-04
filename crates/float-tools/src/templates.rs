@@ -439,8 +439,11 @@ mod tests {
 
     #[test]
     fn factory_entries_instantiate_and_user_copy_roundtrips() {
-        let root = tempfile::tempdir().unwrap();
-        for entry in list_project_templates(root.path()).unwrap() {
+        let catalog = tempfile::tempdir().unwrap();
+        for entry in list_project_templates(catalog.path()).unwrap() {
+            // Each song has three self-contained media copies. Release them
+            // before the next song instead of retaining every decoded demo.
+            let root = tempfile::tempdir().unwrap();
             let key = entry.factory_key.clone().unwrap();
             let installed = crate::demos::factory_dir()
                 .is_some_and(|dir| dir.join("demos").join(&key).join("demo.json").is_file());
@@ -475,6 +478,30 @@ mod tests {
                 create_project_from_template(root.path(), &saved.id, &copy, "test").unwrap();
             assert_eq!(project.tracks(), restored.tracks());
             assert_ne!(project.meta().project_id(), restored.meta().project_id());
+            assert_eq!(
+                list_project_templates(root.path()).unwrap().len(),
+                FACTORY.len() + 1
+            );
+        }
+    }
+
+    #[test]
+    fn user_template_listing_accumulates_all_saved_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("empty");
+        let project =
+            create_project_from_template(root.path(), "factory:empty", &destination, "test")
+                .unwrap();
+        for entry in list_project_templates(root.path()).unwrap() {
+            save_project_template(
+                root.path(),
+                &destination,
+                &project,
+                &entry.name,
+                "Saved",
+                "test",
+            )
+            .unwrap();
         }
         assert_eq!(
             list_project_templates(root.path()).unwrap().len(),
@@ -487,8 +514,8 @@ mod tests {
         let Some(factory) = crate::demos::factory_dir() else {
             panic!("factory resources missing");
         };
-        let root = tempfile::tempdir().unwrap();
         for id in crate::demos::DEMO_IDS {
+            let root = tempfile::tempdir().unwrap();
             assert!(
                 factory.join("demos").join(id).join("demo.json").is_file(),
                 "factory demo {id} is listed but has no installed manifest"
