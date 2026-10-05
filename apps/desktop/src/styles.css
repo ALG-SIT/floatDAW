@@ -281,8 +281,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; color
 .insert-slot.bypassed { opacity: 0.55; background: var(--surface-1); }
 .insert-slot.unhealthy { border-color: var(--danger, #ef4444); background: var(--danger-soft, rgba(239, 68, 68, 0.15)); }
 .insert-slot.empty { border-style: dashed; background: transparent; justify-content: center; color: var(--text-secondary); font-size: 8px; }
-.insert-bypass-toggle { background: transparent; border: none; padding: 0; font-size: 8px; color: var(--text-secondary); cursor: pointer; line-height: 1; flex-shrink: 0; }
-.insert-bypass-toggle.active { color: var(--accent, #3b82f6); }
+.insert-bypass-toggle { display: inline-flex; align-items: center; justify-content: center; background: transparent; border: none; padding: 0; color: var(--text-secondary); opacity: 0.6; cursor: pointer; line-height: 1; flex-shrink: 0; }
+.insert-bypass-toggle.active { color: var(--accent); opacity: 1; }
 .insert-name { border: 0; background: transparent; padding: 0; text-align: left; min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; color: var(--text-primary); }
 .insert-health-badge { font-size: 9px; font-weight: 700; color: var(--danger, #ef4444); padding: 0 2px; flex-shrink: 0; }
 .channel-fader { display:flex; gap:4px; height:145px; }.fader-control { display:grid; grid-template-columns:24px 28px; grid-template-rows:125px 18px; }.fader-scale { position:relative; }.fader-scale i { position:absolute; right:2px; color:var(--text-secondary); font-size:6px; font-style:normal; transform:translateY(50%); }.fader-travel { position:relative; margin:4px 9px; border-radius:2px; background:linear-gradient(90deg,var(--surface-0),var(--surface-2),var(--surface-0)); }.fader-travel span { position:absolute; left:-7px; width:21px; height:14px; border:1px solid var(--line); border-radius:2px; background:var(--surface-2); }.fader-value { grid-column:1/3; border:0; padding:1px; color:var(--text-primary); background:transparent; font-size:7px; }.fader-value-input { grid-column:1/3; width:48px; font-size:8px; }

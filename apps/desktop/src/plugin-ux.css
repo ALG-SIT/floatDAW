@@ -156,3 +156,12 @@
   .device-card .device-card-body { min-height: 28px; }
 }
 @container (max-height: 140px) { .device-card .device-card-body { display: none; } }
+
+/* Device on/off: a power button in the card header instead of an "Enabled" text button. */
+.device-card-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.device-card-top .device-card-badges { min-width: 0; }
+.rack-device .device-power { flex: 0 0 auto; width: 24px; height: 24px; min-height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 50%; color: var(--text-secondary); background: var(--surface-2); cursor: pointer; }
+.rack-device .device-power.on { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+.rack-device .device-power:hover { border-color: var(--accent); }
+.rack-device .device-power:focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+.device-card.bypassed .device-card-name, .device-card.bypassed .device-card-body { opacity: 0.55; }

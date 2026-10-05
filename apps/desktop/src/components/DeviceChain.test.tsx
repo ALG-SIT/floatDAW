@@ -94,9 +94,13 @@ describe("DeviceChain", () => {
     expect(handlers.onOpenEditor).not.toHaveBeenCalled();
   });
 
-  it("toggles bypass and removes", () => {
+  it("toggles bypass with the header power button and removes", () => {
     render();
-    act(() => (container.querySelector('button[aria-label="Toggle bypass for Name a"]') as HTMLButtonElement).click());
+    const power = container.querySelector('button[aria-label="Toggle bypass for Name a"]') as HTMLButtonElement;
+    expect(power.classList.contains("device-power")).toBe(true);
+    expect(power.closest(".device-card-top")).toBeTruthy();
+    expect(power.textContent).toBe("");
+    act(() => power.click());
     expect(handlers.onToggleEnabled).toHaveBeenCalledWith(effects[0]);
     act(() => (container.querySelector('button[aria-label="Remove Name b"]') as HTMLButtonElement).click());
     expect(handlers.onRemove).toHaveBeenCalledWith(effects[1]);

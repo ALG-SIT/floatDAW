@@ -76,9 +76,21 @@ export default function DeviceChain(props: DeviceChainProps) {
                 props.onOpenEditor(effect);
               }}
             >
+              <div className="device-card-top">
+                <button
+                  type="button"
+                  className={`device-power${effect.enabled ? " on" : ""}`}
+                  aria-pressed={effect.enabled}
+                  aria-label={t("device.toggleNamed", { name })}
+                  title={effect.enabled ? t("device.enabled") : t("device.bypassed")}
+                  onClick={() => props.onToggleEnabled(effect)}
+                >
+                  <Icon name="power" size={14} />
+                </button>
               <div className="device-card-badges">
                 <span className="device-badge kind">{instrument ? t("device.kindInstrument") : t("device.kindEffect")}</span>
                 <span className="device-badge backend">{backend}</span>
+              </div>
               </div>
               <strong className="device-card-name" title={name}>{name}</strong>
               <div className="device-card-status">
@@ -97,17 +109,6 @@ export default function DeviceChain(props: DeviceChainProps) {
                 <span className="device-card-open">{opening ? "..." : t("device.openEditor")}</span>
                 <span className="device-card-hint">{t("device.reorderHint")}</span>
               </button>
-              <div className="device-card-actions">
-                <button
-                  type="button"
-                  className={`device-bypass${effect.enabled ? " active" : ""}`}
-                  aria-pressed={effect.enabled}
-                  aria-label={t("device.toggleNamed", { name })}
-                  onClick={() => props.onToggleEnabled(effect)}
-                >
-                  {effect.enabled ? t("device.enabled") : t("device.bypassed")}
-                </button>
-              </div>
               <div className="device-card-actions secondary">
                 <button type="button" className="device-move-left" disabled={index === 0} aria-label={t("device.moveLeft")} title={t("device.moveLeft")} onClick={() => reorder(index, index - 1)}>
                   <Icon name="arrowRight" size={12} />
