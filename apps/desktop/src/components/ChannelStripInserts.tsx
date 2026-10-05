@@ -90,7 +90,7 @@ export function ChannelStripInserts({
                 >
                   {effect.enabled ? "●" : "○"}
                 </button>
-                <button type="button" className="insert-name" disabled={isOpening}
+                <button type="button" className="insert-name" disabled={isOpening} title={effectName}
                   aria-busy={isOpening || undefined}
                   onClick={(e) => { e.stopPropagation(); onOpenEditor(track.track_id, effect.id); }}
                   aria-label={isOpening

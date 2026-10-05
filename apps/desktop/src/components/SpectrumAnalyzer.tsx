@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { MasterSpectrumView } from "../types";
 
 import { useMeteringStore } from "../meteringStore";
@@ -7,10 +7,29 @@ import { useMeteringStore } from "../meteringStore";
 interface SpectrumAnalyzerProps {
   width?: number;
   height?: number;
+  /** Size the canvas to its container (ResizeObserver) instead of fixed width/height. */
+  fluid?: boolean;
 }
 
-export default function SpectrumAnalyzer({ width = 220, height = 120 }: SpectrumAnalyzerProps) {
+export default function SpectrumAnalyzer({ width: fixedWidth = 220, height: fixedHeight = 120, fluid = false }: SpectrumAnalyzerProps) {
   const { t } = useI18n();
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const [measured, setMeasured] = useState<{ w: number; h: number } | null>(null);
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!fluid || !el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(entries => {
+      const box = entries[0]?.contentRect;
+      if (!box) return;
+      const w = Math.floor(box.width);
+      const h = Math.floor(box.height);
+      setMeasured(prev => (prev && prev.w === w && prev.h === h ? prev : { w, h }));
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fluid]);
+  const width = fluid && measured ? Math.max(1, measured.w) : fixedWidth;
+  const height = fluid && measured ? Math.max(1, measured.h) : fixedHeight;
   const data = useMeteringStore().spectrum;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -51,7 +70,25 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
       ctx.font = "10px system-ui, sans-serif";
       let text = `${f}Hz`;
       if (f >= 1000) text = `${f/1000}kHz`;
-      ctx.fillText(text, x + 2, height - 4);
+      // Keep the label inside the canvas: flip to the left of the grid line
+      // when it would be clipped by the right edge (e.g. "10kHz").
+      const textWidth = ctx.measureText(text).width;
+      if (x + 2 + textWidth > width) {
+        ctx.textAlign = "right";
+        ctx.fillText(text, x - 2, height - 4);
+        ctx.textAlign = "left";
+      } else {
+        // Keep the label inside the canvas: flip to the left of the grid line
+      // when it would be clipped by the right edge (e.g. "10kHz").
+      const textWidth = ctx.measureText(text).width;
+      if (x + 2 + textWidth > width) {
+        ctx.textAlign = "right";
+        ctx.fillText(text, x - 2, height - 4);
+        ctx.textAlign = "left";
+      } else {
+        ctx.fillText(text, x + 2, height - 4);
+      }
+      }
     });
 
     // dB grid: -12, -24, -48, -72 dB
@@ -143,13 +180,13 @@ export default function SpectrumAnalyzer({ width = 220, height = 120 }: Spectrum
   }, [data, width, height]);
 
   return (
-    <div className="spectrum-analyzer-wrapper">
+    <div ref={wrapperRef} className={`spectrum-analyzer-wrapper${fluid ? " fluid" : ""}`}>
       <canvas
         ref={canvasRef}
         role="img" aria-label={t("metering.spectrum")}
         width={width}
         height={height}
-        style={{ width: `${width}px`, height: `${height}px`, display: "block" }}
+        style={fluid ? { display: "block" } : { width: `${width}px`, height: `${height}px`, display: "block" }}
       />
     </div>
   );
