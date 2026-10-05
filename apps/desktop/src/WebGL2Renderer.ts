@@ -15,6 +15,8 @@ import {
   sampleToX,
 } from "./renderer";
 import { visibleWaveformColumns } from "./waveform";
+import { currentResolvedTheme } from "./theme";
+import type { ResolvedTheme } from "./theme";
 
 // Each vertex: x, y (NDC), r, g, b, a
 const FLOATS_PER_VERTEX = 6;
@@ -39,15 +41,58 @@ void main() {
   out_color = v_color;
 }`;
 
-// Design token colors [r, g, b, a]
-const COLOR_LANE_BG: RGBA = [0.977, 0.97, 0.955, 1];
-const COLOR_LANE_SEP: RGBA = [0.95, 0.94, 0.92, 1];
-const COLOR_CLIP_MUTED: RGBA = [0.78, 0.77, 0.74, 1];
-const COLOR_WAVEFORM: RGBA = [0.32, 0.27, 0.24, 0.7];
-const COLOR_LOOP_BOUNDARY: RGBA = [0.3, 0.27, 0.24, 0.28];
-const COLOR_PLAYHEAD: RGBA = [0.28, 0.3, 0.32, 1];
-const COLOR_RULER_BG: RGBA = [0.977, 0.97, 0.955, 1];
-const COLOR_MIDI_NOTE: RGBA = [0.26, 0.29, 0.25, 0.8];
+/** Theme-dependent timeline colors; WebGL quads take [r, g, b, a], the 2D overlay CSS strings. */
+export interface TimelinePalette {
+  laneBg: RGBA;
+  laneSep: RGBA;
+  clipMuted: RGBA;
+  waveform: RGBA;
+  loopBoundary: RGBA;
+  rulerBg: RGBA;
+  midiNote: RGBA;
+  /** Unselected clip body = track color * clipTint[0] + clipTint[1]. */
+  clipTint: [number, number];
+  /** Selected clip body = track color * selectedTint. */
+  selectedTint: number;
+  rulerFill: string;
+  rulerText: string;
+  tempoMarker: string;
+}
+
+const LIGHT_PALETTE: TimelinePalette = {
+  laneBg: [0.977, 0.97, 0.955, 1],
+  laneSep: [0.95, 0.94, 0.92, 1],
+  clipMuted: [0.78, 0.77, 0.74, 1],
+  waveform: [0.32, 0.27, 0.24, 0.7],
+  loopBoundary: [0.3, 0.27, 0.24, 0.28],
+  rulerBg: [0.977, 0.97, 0.955, 1],
+  midiNote: [0.26, 0.29, 0.25, 0.8],
+  clipTint: [0.65, 0.35],
+  selectedTint: 1,
+  rulerFill: "#f9f7f4",
+  rulerText: "#66625c",
+  tempoMarker: "#86513b",
+};
+
+const DARK_PALETTE: TimelinePalette = {
+  laneBg: [0.133, 0.125, 0.118, 1],
+  laneSep: [0.114, 0.106, 0.098, 1],
+  clipMuted: [0.29, 0.28, 0.26, 1],
+  waveform: [0.95, 0.93, 0.9, 0.7],
+  loopBoundary: [0.92, 0.89, 0.84, 0.22],
+  rulerBg: [0.133, 0.125, 0.118, 1],
+  midiNote: [0.95, 0.96, 0.93, 0.82],
+  clipTint: [0.5, 0.06],
+  selectedTint: 0.78,
+  rulerFill: "#22201e",
+  rulerText: "#a9a39b",
+  tempoMarker: "#d4906f",
+};
+
+/** Palette for the theme currently painted on the document. */
+export function timelinePalette(theme: ResolvedTheme = currentResolvedTheme()): TimelinePalette {
+  return theme === "dark" ? DARK_PALETTE : LIGHT_PALETTE;
+}
 
 const RULER_HEIGHT_PX = 48;
 const TIME_SCALE_HEIGHT_PX = 24;
@@ -58,13 +103,14 @@ export type RGBA = [number, number, number, number];
 export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, clear = false): void {
   const rulerHeight = RULER_HEIGHT_PX * vp.dpr;
   const timeScaleHeight = TIME_SCALE_HEIGHT_PX * vp.dpr;
+  const palette = timelinePalette();
   if (clear) {
     ctx.clearRect(0, 0, vp.widthPx, rulerHeight);
-    ctx.fillStyle = "#f9f7f4";
+    ctx.fillStyle = palette.rulerFill;
     ctx.fillRect(0, 0, vp.widthPx, rulerHeight);
   }
 
-  ctx.fillStyle = "#66625c";
+  ctx.fillStyle = palette.rulerText;
   ctx.font = `${10 * vp.dpr}px monospace`;
   ctx.textBaseline = "top";
   const visibleStartBeat = sampleToBeatTick(vp.startSample, vp) / TICKS_PER_QUARTER;
@@ -91,7 +137,7 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
   for (const change of vp.tempoChanges ?? []) {
     if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
     const x = sampleToX(change.start_sample, vp);
-    ctx.fillStyle = "#86513b";
+    ctx.fillStyle = palette.tempoMarker;
     ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
     ctx.font = `${8 * vp.dpr}px monospace`;
     // Tempo labels sit on their own line below the bar numbers so they never collide.
@@ -102,7 +148,7 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
       lastTempoLabelEnd = x + 3 * vp.dpr + ctx.measureText(tempoLabel).width + 4 * vp.dpr;
     }
     ctx.font = `${10 * vp.dpr}px monospace`;
-    ctx.fillStyle = "#66625c";
+    ctx.fillStyle = palette.rulerText;
   }
 }
 
@@ -180,10 +226,11 @@ export class WebGL2Renderer implements TimelineRenderer {
   ): void {
     const { gl } = this;
     this.quadCount = 0;
+    const palette = timelinePalette();
 
     // Ruler background
     const rulerHeight = RULER_HEIGHT_PX * vp.dpr;
-    this.pushQuad(0, 0, vp.widthPx, rulerHeight, COLOR_RULER_BG, vp);
+    this.pushQuad(0, 0, vp.widthPx, rulerHeight, palette.rulerBg, vp);
 
     const contentY = rulerHeight;
     let visibleClips = 0;
@@ -203,20 +250,20 @@ export class WebGL2Renderer implements TimelineRenderer {
     if (trackLayouts) {
       for (let i = 0; i < trackLayouts.length; i++) {
         const layout = trackLayouts[i];
-        const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
+        const col: RGBA = i % 2 === 0 ? palette.laneBg : palette.laneSep;
         // Track body background
         this.pushQuad(0, layout.top * vp.dpr, vp.widthPx, vp.laneHeightPx, col, vp);
         // Automation lanes background
         for (const lane of layout.lanes) {
-          this.pushQuad(0, lane.top * vp.dpr, vp.widthPx, lane.height * vp.dpr, COLOR_LANE_SEP, vp);
+          this.pushQuad(0, lane.top * vp.dpr, vp.widthPx, lane.height * vp.dpr, palette.laneSep, vp);
           // Separator line
-          this.pushQuad(0, (lane.top + lane.height - 1) * vp.dpr, vp.widthPx, 1 * vp.dpr, COLOR_LOOP_BOUNDARY, vp);
+          this.pushQuad(0, (lane.top + lane.height - 1) * vp.dpr, vp.widthPx, 1 * vp.dpr, palette.loopBoundary, vp);
         }
       }
     } else {
       for (let i = 0; i < tracks.length; i++) {
         const y = contentY + i * vp.laneHeightPx;
-        const col: RGBA = i % 2 === 0 ? COLOR_LANE_BG : COLOR_LANE_SEP;
+        const col: RGBA = i % 2 === 0 ? palette.laneBg : palette.laneSep;
         this.pushQuad(0, y, vp.widthPx, vp.laneHeightPx, col, vp);
       }
     }
@@ -237,10 +284,15 @@ export class WebGL2Renderer implements TimelineRenderer {
         const hex = /^#[0-9a-f]{6}$/i.test(clip.color ?? "") ? clip.color! : trackColor(ti);
         const rgb: RGBA = [parseInt(hex.slice(1,3),16)/255, parseInt(hex.slice(3,5),16)/255, parseInt(hex.slice(5,7),16)/255, 1];
         const baseColor = muted
-          ? COLOR_CLIP_MUTED
+          ? palette.clipMuted
           : selected
-            ? rgb
-            : [rgb[0] * .65 + .35, rgb[1] * .65 + .35, rgb[2] * .65 + .35, 1] as RGBA;
+            ? [rgb[0] * palette.selectedTint, rgb[1] * palette.selectedTint, rgb[2] * palette.selectedTint, 1] as RGBA
+            : [
+              rgb[0] * palette.clipTint[0] + palette.clipTint[1],
+              rgb[1] * palette.clipTint[0] + palette.clipTint[1],
+              rgb[2] * palette.clipTint[0] + palette.clipTint[1],
+              1,
+            ] as RGBA;
         // Clip body
         this.pushQuad(px.x, cy + 1, px.w, px.h - 2, baseColor, vp);
 
@@ -265,10 +317,11 @@ export class WebGL2Renderer implements TimelineRenderer {
               const repeatW = Math.min(periodW, px.fullX + px.fullW - repeatX);
               if (repeatW <= 0) break;
               this.drawPeaks(peak, sourceStart, sourceLength, repeatX, cy + 1, periodW,
-                px.h - 2, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp);
+                px.h - 2, px.x, Math.min(px.x + px.w, repeatX + repeatW), columnsPerRepeat, vp,
+                palette.waveform);
               if (repeat > 0 && repeatX >= px.x && repeatX <= px.x + px.w) {
                 this.pushQuad(repeatX, cy + 1, Math.max(1, vp.dpr), px.h - 2,
-                  COLOR_LOOP_BOUNDARY, vp);
+                  palette.loopBoundary, vp);
               }
             }
           }
@@ -308,7 +361,7 @@ export class WebGL2Renderer implements TimelineRenderer {
               const x1 = Math.min(px.x + px.w, nx + nw);
               if (x1 <= x0) continue;
               const ny = innerTop + (lowKey + span - 1 - note.key) * rowH;
-              this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), COLOR_MIDI_NOTE, vp);
+              this.pushQuad(x0, ny, x1 - x0, Math.max(vp.dpr, rowH - vp.dpr), palette.midiNote, vp);
             }
           }
         }
@@ -326,7 +379,8 @@ export class WebGL2Renderer implements TimelineRenderer {
       0,
       this.quadCount * VERTS_PER_QUAD * FLOATS_PER_VERTEX,
     );
-    gl.clearColor(0.977, 0.97, 0.955, 1);
+    const [clearR, clearG, clearB] = palette.laneBg;
+    gl.clearColor(clearR, clearG, clearB, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.drawArrays(gl.TRIANGLES, 0, this.quadCount * VERTS_PER_QUAD);
     gl.bindVertexArray(null);
@@ -347,6 +401,7 @@ export class WebGL2Renderer implements TimelineRenderer {
     visibleEndX: number,
     maxColumns: number,
     vp: Viewport,
+    color: RGBA,
   ): void {
     const mid = clipY + clipH / 2;
     const half = clipH / 2;
@@ -356,7 +411,7 @@ export class WebGL2Renderer implements TimelineRenderer {
       const yTop = mid + column.min * half;
       const yBot = mid + column.max * half;
       const h = Math.max(1, yBot - yTop);
-      this.pushQuad(column.x, yTop, column.width, h, COLOR_WAVEFORM, vp);
+      this.pushQuad(column.x, yTop, column.width, h, color, vp);
     }
   }
 

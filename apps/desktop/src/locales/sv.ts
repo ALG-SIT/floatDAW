@@ -766,6 +766,10 @@ export const sv: Record<MessageKey, string> = {
   "settings.terminology": "Kontrolletiketter",
   "settings.terminologyFriendly": "Enkla (resultat)",
   "settings.terminologyTechnical": "Tekniska (DAW-termer)",
+  "settings.theme": "Utseende",
+  "settings.themeSystem": "Följ systemet",
+  "settings.themeLight": "Ljust",
+  "settings.themeDark": "Mörkt",
 
   "hub.home": "Hem",
   "hub.recent": "Senaste",

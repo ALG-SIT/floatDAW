@@ -766,6 +766,10 @@ export const zhHant: Record<MessageKey, string> = {
   "settings.terminology": "控制項標籤",
   "settings.terminologyFriendly": "淺顯（成果導向）",
   "settings.terminologyTechnical": "專業（DAW 術語）",
+  "settings.theme": "外觀",
+  "settings.themeSystem": "跟隨系統",
+  "settings.themeLight": "淺色",
+  "settings.themeDark": "深色",
 
   "hub.home": "首頁",
   "hub.recent": "最近使用",

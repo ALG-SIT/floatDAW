@@ -7,6 +7,8 @@ import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
 import { CloseButton } from "./CloseButton";
+import { parseThemePreference } from "../theme";
+import type { ThemePreference } from "../theme";
 
 /// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
 /// spend most of the budget on prefilling the ~15k-token command schema.
@@ -30,6 +32,7 @@ export interface SettingsModalProps {
   error?: string | null;
   onChangeLanguage: (language: Language) => void;
   onChangeTerminology: (mode: "friendly" | "technical") => void;
+  onChangeTheme: (theme: ThemePreference) => void;
   onChangeAudio: (audio: AppSettings["audio"]) => void;
   onApplyAudio: () => void;
   onChangeAi: (ai: AppSettings["ai"]) => void;
@@ -54,6 +57,7 @@ export default function SettingsModal({
   error,
   onChangeLanguage,
   onChangeTerminology,
+  onChangeTheme,
   onChangeAudio,
   onApplyAudio,
   onChangeAi,
@@ -368,6 +372,18 @@ export default function SettingsModal({
               <select id="settings-terminology" value={settings.general.terminology_mode} onChange={(event) => onChangeTerminology(event.target.value as "friendly" | "technical")}>
                 <option value="friendly">{t("settings.terminologyFriendly")}</option>
                 <option value="technical">{t("settings.terminologyTechnical")}</option>
+              </select>
+            </div>
+            <div className="export-field">
+              <label htmlFor="settings-theme">{t("settings.theme")}</label>
+              <select
+                id="settings-theme"
+                value={parseThemePreference(settings.general.theme)}
+                onChange={(event) => onChangeTheme(parseThemePreference(event.target.value))}
+              >
+                <option value="system">{t("settings.themeSystem")}</option>
+                <option value="light">{t("settings.themeLight")}</option>
+                <option value="dark">{t("settings.themeDark")}</option>
               </select>
             </div>
           </div>

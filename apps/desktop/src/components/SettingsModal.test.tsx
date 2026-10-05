@@ -58,6 +58,7 @@ function renderServerString(language: "en" | "ja", extra?: Partial<React.Compone
         actualBufferSize={256}
         onChangeLanguage={() => undefined}
         onChangeTerminology={() => undefined}
+        onChangeTheme={() => undefined}
         onChangeAudio={() => undefined}
         onApplyAudio={() => undefined}
         onChangeAi={() => undefined}
@@ -177,6 +178,7 @@ describe("SettingsModal", () => {
             initialTab="audio"
             onChangeLanguage={() => undefined}
             onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
             onChangeAudio={onChangeAudio}
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}
@@ -229,6 +231,39 @@ describe("SettingsModal", () => {
     );
   });
 
+  it("offers system/light/dark appearance, defaulting old settings to system", () => {
+    const onChangeTheme = vi.fn();
+    act(() => {
+      root.render(
+        <I18nProvider initialLanguage="en">
+          <SettingsModal
+            settings={settings}
+            outputDevices={outputDevices}
+            inputDevices={inputDevices}
+            onChangeLanguage={() => undefined}
+            onChangeTerminology={() => undefined}
+            onChangeTheme={onChangeTheme}
+            onChangeAudio={() => undefined}
+            onApplyAudio={() => undefined}
+            onChangeAi={() => undefined}
+            onClose={() => undefined}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const themeSelect = container.querySelector("#settings-theme") as HTMLSelectElement;
+    expect(themeSelect).toBeTruthy();
+    expect(themeSelect.value).toBe("system");
+    expect(Array.from(themeSelect.options).map((option) => option.value)).toEqual(["system", "light", "dark"]);
+
+    act(() => {
+      themeSelect.value = "dark";
+      themeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onChangeTheme).toHaveBeenLastCalledWith("dark");
+  });
+
   it("shows an error message when provided", () => {
     const html = renderServerString("en", { error: "boom" });
     expect(html).toContain("boom");
@@ -266,6 +301,7 @@ describe("SettingsModal", () => {
             initialTab="plugins"
             onChangeLanguage={() => undefined}
             onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}
@@ -296,6 +332,7 @@ describe("SettingsModal", () => {
             initialTab="general"
             onChangeLanguage={() => undefined}
             onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}
@@ -386,6 +423,7 @@ describe("SettingsModal", () => {
             actualBufferSize={256}
             onChangeLanguage={() => undefined}
             onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}

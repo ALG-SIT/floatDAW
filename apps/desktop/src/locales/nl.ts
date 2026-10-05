@@ -757,6 +757,10 @@ export const nl: Record<MessageKey, string> = {
   "settings.terminology": "Labels van bedieningselementen",
   "settings.terminologyFriendly": "Eenvoudig (resultaten)",
   "settings.terminologyTechnical": "Technisch (DAW-termen)",
+  "settings.theme": "Weergave",
+  "settings.themeSystem": "Systeem volgen",
+  "settings.themeLight": "Licht",
+  "settings.themeDark": "Donker",
 
   "hub.home": "Start",
   "hub.recent": "Recent",

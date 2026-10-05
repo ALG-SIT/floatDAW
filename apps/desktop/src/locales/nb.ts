@@ -766,6 +766,10 @@ export const nb: Record<MessageKey, string> = {
   "settings.terminology": "Kontrolletiketter",
   "settings.terminologyFriendly": "Enkle (resultater)",
   "settings.terminologyTechnical": "Tekniske (DAW-begreper)",
+  "settings.theme": "Utseende",
+  "settings.themeSystem": "Følg systemet",
+  "settings.themeLight": "Lyst",
+  "settings.themeDark": "Mørkt",
 
   "hub.home": "Hjem",
   "hub.recent": "Nylige",

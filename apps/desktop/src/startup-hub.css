@@ -571,8 +571,8 @@
 }
 
 .startup-hub-btn-primary:hover:not(:disabled) {
-  background-color: #7b4231;
-  border-color: #7b4231;
+  background-color: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .startup-hub-btn-secondary {

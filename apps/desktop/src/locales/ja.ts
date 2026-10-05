@@ -918,6 +918,10 @@ export const ja: Record<MessageKey, string> = {
   "settings.terminology": "操作名の表示",
   "settings.terminologyFriendly": "やさしい表現（結果）",
   "settings.terminologyTechnical": "専門表現（DAW用語）",
+  "settings.theme": "外観",
+  "settings.themeSystem": "システムに合わせる",
+  "settings.themeLight": "ライト",
+  "settings.themeDark": "ダーク",
 
   "hub.home": "ホーム",
   "hub.recent": "最近の項目",

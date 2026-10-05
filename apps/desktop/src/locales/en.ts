@@ -1112,6 +1112,10 @@ export const en = {
   "settings.terminology": "Control labels",
   "settings.terminologyFriendly": "Friendly (results)",
   "settings.terminologyTechnical": "Technical (DAW terms)",
+  "settings.theme": "Appearance",
+  "settings.themeSystem": "Match system",
+  "settings.themeLight": "Light",
+  "settings.themeDark": "Dark",
 
   "hub.home": "Home",
   "hub.recent": "Recent",
