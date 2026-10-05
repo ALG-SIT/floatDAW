@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 mod autosave;
+pub mod container;
 pub mod export;
 mod gc;
 mod history_log;

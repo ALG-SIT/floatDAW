@@ -36,7 +36,7 @@ mod webview_tuning;
 /// Debounced single-worker persistence for the main-window geometry.
 mod window_geometry;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -211,6 +211,10 @@ impl LaunchDocument {
         if path.as_os_str().is_empty() {
             return Err("project path is empty".to_owned());
         }
+        let path = match kind {
+            StartupProjectKind::Open => resolve_project_open_path(path),
+            StartupProjectKind::New => path,
+        };
         let mut startup_state = self
             .state
             .lock()
@@ -240,13 +244,15 @@ impl LaunchDocument {
                 }
                 Err(_) => {}
             }
-            std::fs::create_dir(&path)
-                .map_err(|error| format!("cannot reserve new project path: {error}"))?;
-        } else if !path.is_dir()
-            || !["project.json", "project.json.bak", "manifests/current.json"]
-                .iter()
-                .any(|name| path.join(name).is_file())
-        {
+            // An empty file reserves a single-file project; boot packs the first commit
+            // into it. macOS keeps the directory form, which Finder shows as a package.
+            if NEW_PROJECTS_ARE_CONTAINERS {
+                std::fs::File::create_new(&path).map(drop)
+            } else {
+                std::fs::create_dir(&path)
+            }
+            .map_err(|error| format!("cannot reserve new project path: {error}"))?;
+        } else if !is_existing_project(&path) {
             return Err("the selected path is not an existing Float project".to_owned());
         }
         *pending = Some(SelectedProject {
@@ -259,6 +265,51 @@ impl LaunchDocument {
         drop(startup_state);
         self.ready.notify_all();
         Ok(())
+    }
+}
+
+/// Whether projects created from the UI are single-file containers (ADR 0107).
+///
+/// Windows and Linux file managers have no document packages, so a directory-form project
+/// would show up as a folder there.
+pub(crate) const NEW_PROJECTS_ARE_CONTAINERS: bool = !cfg!(target_os = "macos");
+
+/// Returns true for a directory-form project or a single-file project container.
+pub(crate) fn is_existing_project(path: &Path) -> bool {
+    if path.is_file() {
+        return float_persist::container::is_project_container(path);
+    }
+    path.is_dir()
+        && ["project.json", "project.json.bak", "manifests/current.json"]
+            .iter()
+            .any(|name| path.join(name).is_file())
+}
+
+/// Maps a path chosen for opening onto its `.floatproj` directory.
+///
+/// Outside macOS a `.floatproj` is not presented as a single document package, so users
+/// may pick a file inside it (e.g. `project.json`) instead of the directory itself. Paths
+/// that do not name a known project file are returned unchanged and validated later.
+pub(crate) fn resolve_project_open_path(path: PathBuf) -> PathBuf {
+    if !path.is_file() {
+        return path;
+    }
+    let file_name = path.file_name().and_then(|name| name.to_str());
+    let parent = path.parent();
+    let project_dir = match file_name {
+        Some("project.json" | "project.json.bak") => parent,
+        Some("current.json")
+            if parent
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "manifests") =>
+        {
+            parent.and_then(Path::parent)
+        }
+        _ => None,
+    };
+    match project_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => path,
     }
 }
 
@@ -509,6 +560,12 @@ impl DesktopRuntime {
             .lock()
             .map_err(|error| format!("runtime shutdown lock poisoned: {error}"))?;
         self.facade.shutdown_imports();
+        // A single-file project's working copy is only scratch space once everything is
+        // packed; keep it whenever unsaved work (or a handed-off session) may need it.
+        let discard_working_copy = release_session
+            && self.facade.container().is_some()
+            && matches!(self.facade.has_unsaved_changes(), Ok(false))
+            && self.session.lock().is_ok_and(|session| session.is_some());
         self.shutdown_requested
             .store(true, std::sync::atomic::Ordering::Release);
         let mut shutdown_error = None;
@@ -557,12 +614,14 @@ impl DesktopRuntime {
         {
             shutdown_error = Some(format!("failed to clear preview audio cache: {error}"));
         }
-        if release_session
-            && service_stopped
-            && shutdown_error.is_none()
-            && let Err(error) = self.close_session()
-        {
-            shutdown_error = Some(error);
+        if release_session && service_stopped && shutdown_error.is_none() {
+            match self.close_session() {
+                Ok(()) if discard_working_copy => {
+                    float_persist::container::discard_work_dir(self.facade.project_dir());
+                }
+                Ok(()) => {}
+                Err(error) => shutdown_error = Some(error),
+            }
         }
         shutdown_error.map_or(Ok(()), Err)
     }
@@ -1427,6 +1486,7 @@ fn initialize_selected_runtime(
         force_new: selected.force_new,
         app_version: app.package_info().version.to_string(),
         config_dir: config_dir_for_app(&app).map_err(std::io::Error::other)?,
+        work_root: crate::headless::work_root(),
         audio: if args.no_audio {
             AudioMode::Null
         } else {
@@ -1789,6 +1849,7 @@ mod startup_tests {
                 force_new: true,
                 app_version: "test".into(),
                 config_dir: directory.path().join("config"),
+                work_root: directory.path().join("work"),
                 audio: AudioMode::Null,
             },
             &crate::boot::NonInteractivePrompter::default(),
@@ -1867,6 +1928,7 @@ mod startup_tests {
                     force_new: true,
                     app_version: "test".into(),
                     config_dir: directory.path().join("config"),
+                    work_root: directory.path().join("work"),
                     audio: AudioMode::Null,
                 },
                 &crate::boot::NonInteractivePrompter::default(),
@@ -1979,6 +2041,89 @@ mod startup_tests {
     }
 
     #[test]
+    fn open_project_accepts_a_file_inside_the_project_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("picked.floatproj");
+        std::fs::create_dir_all(project.join("manifests")).unwrap();
+        std::fs::write(project.join("project.json"), b"{}").unwrap();
+        std::fs::write(project.join("manifests/current.json"), b"{}").unwrap();
+
+        assert_eq!(
+            resolve_project_open_path(project.join("project.json")),
+            project
+        );
+        assert_eq!(
+            resolve_project_open_path(project.join("manifests/current.json")),
+            project
+        );
+        assert_eq!(resolve_project_open_path(project.clone()), project);
+
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        document
+            .choose(project.join("project.json"), StartupProjectKind::Open)
+            .unwrap();
+        let pending = document.path.lock().unwrap();
+        let selected = pending.as_ref().unwrap();
+        assert_eq!(selected.path, project);
+        assert!(!selected.force_new);
+    }
+
+    #[test]
+    fn new_project_reserves_the_platform_project_form() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("Reserved.floatproj");
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        document
+            .choose(project.clone(), StartupProjectKind::New)
+            .unwrap();
+        if NEW_PROJECTS_ARE_CONTAINERS {
+            assert!(project.is_file());
+            assert_eq!(std::fs::metadata(&project).unwrap().len(), 0);
+        } else {
+            assert!(project.is_dir());
+        }
+    }
+
+    #[test]
+    fn open_project_accepts_single_file_projects_only_when_packed() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.floatproj");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("project.json"), b"{}").unwrap();
+        let packed = directory.path().join("Packed.floatproj");
+        float_persist::container::pack_container(&source, &packed).unwrap();
+        let empty = directory.path().join("Empty.floatproj");
+        std::fs::write(&empty, b"").unwrap();
+
+        assert!(is_existing_project(&packed));
+        assert!(is_existing_project(&source));
+        assert!(!is_existing_project(&empty));
+
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        assert!(document.choose(empty, StartupProjectKind::Open).is_err());
+        document
+            .choose(packed.clone(), StartupProjectKind::Open)
+            .unwrap();
+        let pending = document.path.lock().unwrap();
+        assert_eq!(pending.as_ref().unwrap().path, packed);
+    }
+
+    #[test]
+    fn open_project_leaves_unrelated_files_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let stray = directory.path().join("notes.txt");
+        std::fs::write(&stray, b"x").unwrap();
+        assert_eq!(resolve_project_open_path(stray.clone()), stray);
+
+        let document = LaunchDocument::default();
+        document.set_state(StartupPhase::Hub, None);
+        assert!(document.choose(stray, StartupProjectKind::Open).is_err());
+    }
+
+    #[test]
     fn open_project_rejects_missing_path() {
         let document = LaunchDocument::default();
         document.set_state(StartupPhase::Hub, None);
@@ -2056,6 +2201,7 @@ mod startup_tests {
             force_new: true,
             app_version: "shutdown-test".to_owned(),
             config_dir: directory.path().join("config"),
+            work_root: directory.path().join("work"),
             audio: AudioMode::Null,
         };
         let prompter = NonInteractivePrompter {

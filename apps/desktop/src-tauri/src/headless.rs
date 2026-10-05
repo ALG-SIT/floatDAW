@@ -53,6 +53,48 @@ pub fn config_dir() -> std::path::PathBuf {
     std::env::temp_dir().join(identifier)
 }
 
+/// Resolves where single-file projects keep their working copies.
+///
+/// The location is machine-local (never a roaming profile) and shared by the GUI shell,
+/// headless runs and `floatctl`, so all of them resolve the same working copy and session
+/// lock for one project file. `FLOAT_WORK_DIR` overrides it for isolated test runs.
+pub fn work_root() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("FLOAT_WORK_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    let identifier = "com.floatdaw.desktop";
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(base)
+            .join(identifier)
+            .join("working");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join(identifier)
+            .join("working");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(base) = std::env::var_os("XDG_DATA_HOME") {
+            return std::path::PathBuf::from(base)
+                .join(identifier)
+                .join("working");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join(identifier)
+                .join("working");
+        }
+    }
+    std::env::temp_dir().join(identifier).join("working")
+}
+
 /// Runs the headless runtime until asked to stop. Returns after a clean shutdown.
 pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>> {
     let project_dir = args
@@ -64,6 +106,7 @@ pub fn run_headless(args: &LaunchArgs) -> Result<(), Box<dyn std::error::Error>>
         force_new: args.new_project,
         app_version: APP_VERSION.to_owned(),
         config_dir: config_dir(),
+        work_root: work_root(),
         audio: if args.no_audio {
             AudioMode::Null
         } else {

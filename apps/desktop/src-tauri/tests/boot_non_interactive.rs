@@ -59,6 +59,7 @@ fn options(project_dir: &Path, config_dir: &Path, force_new: bool) -> BootOption
         force_new,
         app_version: "test".to_owned(),
         config_dir: config_dir.to_path_buf(),
+        work_root: config_dir.join("work"),
         audio: AudioMode::Null,
     }
 }
@@ -280,4 +281,98 @@ fn production_boot_runs_expired_recovery_blob_gc_while_holding_session_lease() {
     // The runtime still owns the exclusive session lease while startup GC has completed.
     assert!(float_persist::SessionGuard::acquire(&project_dir, 0).is_err());
     runtime.close_session().unwrap();
+}
+
+#[test]
+fn single_file_project_round_trips_through_its_working_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let document = dir.path().join("Song.floatproj");
+    // The startup hub reserves a new single-file project as an empty file.
+    std::fs::File::create_new(&document).unwrap();
+
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_runtime(&options(&document, &config, true), &prompter).unwrap();
+    assert!(document.is_file());
+    assert!(float_persist::container::is_project_container(&document));
+    assert_eq!(facade.container(), Some(document.as_path()));
+    assert_eq!(facade.query_state().unwrap().project_path, document);
+    let work_dir = facade.project_dir().to_path_buf();
+    assert!(work_dir.starts_with(config.join("work")));
+
+    facade
+        .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+        .unwrap();
+    facade.save_project().unwrap();
+    runtime.shutdown().unwrap();
+    assert!(
+        !work_dir.exists(),
+        "a fully saved working copy is discarded on clean shutdown"
+    );
+
+    // Reopening extracts the saved file again, as another machine would.
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_runtime(&options(&document, &config, false), &prompter).unwrap();
+    assert!(prompter.asked().is_empty());
+    let state = facade.query_state().unwrap();
+    assert_eq!(state.revision, 1);
+    assert_eq!(state.tracks.len(), 1);
+    assert_eq!(state.project_path, document);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn unsaved_single_file_work_survives_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let document = dir.path().join("Crash.floatproj");
+    std::fs::File::create_new(&document).unwrap();
+    {
+        let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+        let BootedRuntime {
+            runtime, facade, ..
+        } = boot_runtime(&options(&document, &config, true), &prompter).unwrap();
+        facade
+            .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+            .unwrap();
+        facade.autosave(1).unwrap();
+        // Simulated crash: the session is never closed and nothing is packed.
+        drop(runtime);
+    }
+    let packed = std::fs::read(&document).unwrap();
+
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Recover);
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_runtime(&options(&document, &config, false), &prompter).unwrap();
+    assert_eq!(prompter.asked(), vec!["autosave"]);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert_eq!(
+        std::fs::read(&document).unwrap(),
+        packed,
+        "recovery restores into the working copy; the file changes only on save"
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn failed_new_single_file_project_releases_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    // A file as the work root makes preparing the working copy fail.
+    std::fs::write(&config, b"not a directory").unwrap();
+    let document = dir.path().join("Broken.floatproj");
+    std::fs::File::create_new(&document).unwrap();
+    let mut broken = options(&document, &config, true);
+    broken.work_root = config.join("work");
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    assert!(boot_runtime(&broken, &prompter).is_err());
+    assert!(
+        !document.exists(),
+        "a new project that never opened must not block its name"
+    );
 }

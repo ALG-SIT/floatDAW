@@ -100,11 +100,15 @@ pub async fn choose_startup_project(
                 .set_file_name("Untitled.floatproj")
                 .add_filter("Float DAW Project", &["floatproj"])
                 .blocking_save_file(),
+            // Single-file projects and macOS packages are both picked as one file. Older
+            // folder projects on Windows/Linux are opened by picking their project.json,
+            // which `LaunchDocument::choose` maps back to the folder.
             crate::StartupProjectKind::Open => app
                 .dialog()
                 .file()
                 .set_title("Open Float DAW Project")
                 .add_filter("Float DAW Project", &["floatproj"])
+                .add_filter("Float DAW project folder (project.json)", &["json"])
                 .blocking_pick_file(),
         };
         let Some(selected) = selected else {
@@ -203,13 +207,49 @@ pub async fn create_startup_from_template(
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
         state.prepare_project(destination.clone(), || {
-            float_tools::create_project_from_template(&config, &template_id, &destination, &version)
+            if !crate::NEW_PROJECTS_ARE_CONTAINERS {
+                return float_tools::create_project_from_template(
+                    &config,
+                    &template_id,
+                    &destination,
+                    &version,
+                )
                 .map(|_| ())
-                .map_err(error_string)
+                .map_err(error_string);
+            }
+            create_container_from_template(&config, &template_id, &destination, &version)
         })
     })
     .await
     .map_err(|_| "template creation could not finish".to_owned())?
+}
+
+/// Materializes a template as a directory project in scratch space, then packs it into a
+/// new single-file project at `destination`.
+fn create_container_from_template(
+    config: &std::path::Path,
+    template_id: &str,
+    destination: &std::path::Path,
+    version: &str,
+) -> Result<(), String> {
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(
+            "choose a new project name; replacing an existing project is not supported".into(),
+        );
+    }
+    let scratch = crate::headless::work_root().join(format!("template-{}", uuid::Uuid::new_v4()));
+    let project = scratch.join("project.floatproj");
+    let result = std::fs::create_dir_all(&scratch)
+        .map_err(error_string)
+        .and_then(|()| {
+            float_tools::create_project_from_template(config, template_id, &project, version)
+                .map_err(error_string)
+        })
+        .and_then(|_| {
+            float_persist::container::pack_container(&project, destination).map_err(error_string)
+        });
+    let _ = std::fs::remove_dir_all(&scratch);
+    result
 }
 
 /// Creates a separate project copy without changing the currently open project.
@@ -3040,6 +3080,7 @@ mod tests {
                 force_new: true,
                 app_version: "template-test".into(),
                 config_dir: directory.path().to_path_buf(),
+                work_root: directory.path().join("work"),
                 audio: crate::AudioMode::Null,
             },
             &crate::boot::NonInteractivePrompter {
