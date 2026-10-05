@@ -1390,7 +1390,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiStage, setAiStage] = useState<"routing" | "context_preparation" | "generation" | "validation">("routing");
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
-  const [partnerFullScreen, setPartnerFullScreen] = useState(false);
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
   const [partnerView, setPartnerView] = useState<"chat" | "proposals">("chat");
@@ -3569,7 +3568,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomOpen ? bottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}${partnerFullScreen ? " partner-fullscreen" : ""}`}
+      className={`app-shell song-map-shell detail-${bottomOpen ? bottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -4531,9 +4530,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
-            <button className="secondary icon-button partner-settings-button" aria-label={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} title={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} onClick={() => setPartnerFullScreen((value) => !value)}>
-              <Icon name={partnerFullScreen ? "collapse" : "expand"} />
-            </button>
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
@@ -4562,7 +4558,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 }}
               >
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                <div style={{ padding: "16px", textAlign: "center", color: "var(--text-secondary)", fontSize: "13px" }}>
+                <div className="chat-empty-note">
                   {t("partner.noHistory")}
                 </div>
               ) : (
@@ -4588,10 +4584,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         <>
                           <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
                           {msg.role === "model" && /\[(CONFIRMED FACTS|INFERENCES|GENERAL ADVICE)\]/.test(msg.content) && (
-                            <div className="grounding-legend" aria-label="Answer evidence categories">
-                              <span className="grounding-badge fact">Confirmed facts</span>
-                              <span className="grounding-badge inference">Inferences</span>
-                              <span className="grounding-badge advice">General advice</span>
+                            <div className="grounding-legend" aria-label={t("partner.evidenceLabel")}>
+                              <span className="grounding-badge fact">{t("partner.evidenceFact")}</span>
+                              <span className="grounding-badge inference">{t("partner.evidenceInference")}</span>
+                              <span className="grounding-badge advice">{t("partner.evidenceAdvice")}</span>
                             </div>
                           )}
                         </>
@@ -4615,16 +4611,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       )}
                       {msg.proposalStatus === "needs_repair" && (
                         <div className="ai-repair-card" role="status">
-                          <strong>Proposal needs repair</strong>
+                          <strong>{t("partner.repairTitle")}</strong>
                           <ul>{msg.validationErrors?.map((issue) => <li key={`${issue.code}:${issue.message}`}>{issue.message}</li>)}</ul>
                           <button className="secondary" type="button" onClick={() => void submitAiPrompt(msg.sourcePrompt ?? lastPrompt, true)}>
-                            Repair and retry
+                            {t("partner.repairRetry")}
                           </button>
                         </div>
                       )}
                       {!!msg.planArtifacts?.length && (
                         <details className="ai-plan-artifacts">
-                          <summary>Generation stages ({msg.planArtifacts.length})</summary>
+                          <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
                           <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
                         </details>
                       )}
@@ -4720,7 +4716,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
                     <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
                     <span>{t("aiDock.target")}: {draft.scope_summary}</span>
-                    <small>Snapshot {draft.base_revision}</small>
+                    <small>{t("partner.snapshot", { revision: draft.base_revision })}</small>
                   </div>
                   {draft.plan.length > 0 && (
                     <fieldset className="ai-plan-editor">
@@ -4801,37 +4797,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       </span>
                       {(previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? -Infinity) >= 0 && (
                         <p role="alert" className="error-text">
-                          Proposed render clips at {previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp.toFixed(2)} dBTP.
+                          {t("partner.clipWarning", { value: (previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? 0).toFixed(2) })}
                         </p>
                       )}
                     </div>
                   )}
                   {draft.analysis_before && draft.analysis_after && (
-                    <details className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
+                    <details className="analysis-diff">
                       <summary>{t("partner.analysisTitle")}</summary>
                         <table className="analysis-table">
                         <thead>
-                          <tr style={{ borderBottom: "1px solid var(--line)" }}>
-                            <th style={{ textAlign: "left", padding: "4px" }}>{t("partner.analysisHeaderMetric")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderBefore")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderAfter")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderDelta")}</th>
+                          <tr>
+                            <th className="num-left">{t("partner.analysisHeaderMetric")}</th>
+                            <th>{t("partner.analysisHeaderBefore")}</th>
+                            <th>{t("partner.analysisHeaderAfter")}</th>
+                            <th>{t("partner.analysisHeaderDelta")}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
-                            <td style={{ padding: "4px" }}>{t("partner.metricLoudness")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px", color: ((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "green" : "red" }}>
+                          <tr>
+                            <td className="num-left">{t("partner.metricLoudness")}</td>
+                            <td>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td className={((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "delta-up" : "delta-down"}>
                               {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
                             </td>
                           </tr>
-                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
-                            <td style={{ padding: "4px" }}>{t("partner.metricCentroid")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>
+                          <tr>
+                            <td className="num-left">{t("partner.metricCentroid")}</td>
+                            <td>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>
                               {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
                             </td>
                           </tr>
@@ -4840,11 +4836,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     </details>
                   )}
                   {draft.parent && (
-                    <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "var(--surface-2)", borderRadius: "4px", fontSize: "0.85em" }}>
+                    <div className="lineage-map">
                       <strong>{t("partner.lineage")}</strong>
                       <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
                       <Icon name="arrowRight" />
-                      <span style={{ padding: "2px 6px", backgroundColor: "var(--surface-2)", borderRadius: "3px", marginRight: "6px" }}>
+                      <span className="lineage-route">
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
                       </span>
                       <Icon name="arrowRight" />
