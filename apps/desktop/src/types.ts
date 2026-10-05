@@ -498,6 +498,24 @@ export interface AnalysisSummary {
     centroid_hz: number;
     crest_factor_db: number;
   } | null;
+  /** Silence/clipping intervals as frame offsets from the rendered range start. */
+  diagnostics?: {
+    silence: { start_frame: number; end_frame: number }[];
+    clipping: { start_frame: number; end_frame: number }[];
+  } | null;
+}
+
+/** Result of the read-only `analyze_project` command. */
+export interface ProjectAnalysisResult {
+  /** Project revision the render was measured at. */
+  revision: number;
+  range: { start_sample: number; end_sample: number };
+  project_end_sample: number;
+  /** True when the requested range exceeded the render limit and was clamped. */
+  truncated: boolean;
+  fidelity: PreviewFidelity;
+  analysis: AnalysisSummary & { sample_rate: number; channels: number; frames: number };
+  stereo: { correlation: number; width_db: number | null } | null;
 }
 
 export type PreviewFidelity =

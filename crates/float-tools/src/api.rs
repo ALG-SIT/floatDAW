@@ -619,6 +619,56 @@ impl ToolApi {
         })
     }
 
+    /// Renders and analyzes the whole mix (or an explicit range) without mutating the
+    /// project. Unlike `analyze_audio`, the default range spans every track and the
+    /// result carries stereo-image metrics plus the project revision it was measured at.
+    /// Ranges longer than the bounded render limit are clamped and flagged `truncated`.
+    pub fn analyze_project(&self, range: Option<SampleRange>) -> ToolResult<ProjectAnalysisResult> {
+        let snapshot = self.snapshot()?;
+        let project = snapshot.project();
+        let project_end = project_end_sample(project);
+        let requested = match range {
+            Some(range) => range,
+            None => SampleRange {
+                start_sample: 0,
+                end_sample: project_end,
+            },
+        };
+        if requested.start_sample >= requested.end_sample {
+            return Err(ToolError::new(
+                ToolErrorCode::Validation,
+                "There is no audio to analyze in the requested range.",
+            ));
+        }
+        let max_end = requested.start_sample.saturating_add(MAX_TOOL_RENDER_FRAMES);
+        let truncated = requested.end_sample > max_end;
+        let range = SampleRange {
+            start_sample: requested.start_sample,
+            end_sample: requested.end_sample.min(max_end),
+        };
+        validate_range(range)?;
+        let render = self
+            .service
+            .render_current(range.start_sample, range.end_sample)
+            .map_err(map_service_thread_error)?;
+        let fidelity = preview_fidelity_with_health(&render.warnings, snapshot.plugin_health());
+        let stereo = stereo_summary(&render.samples);
+        Ok(ProjectAnalysisResult {
+            revision: snapshot.revision().get(),
+            range,
+            project_end_sample: project_end,
+            truncated,
+            fidelity,
+            analysis: float_dsp::analyze_interleaved(
+                &render.samples,
+                2,
+                render.sample_rate,
+                AnalysisKind::Full,
+            ),
+            stereo,
+        })
+    }
+
     fn embed_rendered_audio(&self, samples: &[f32], sample_rate: u32) -> Option<EmbeddingSummary> {
         let semantic = self.semantic.as_ref()?;
         let mut supervisor = semantic.supervisor.lock().ok()?;
@@ -3379,6 +3429,70 @@ pub struct AnalyzeAudioResult {
     pub analysis: AnalysisSummary,
 }
 
+/// Stereo image metrics of a rendered mix.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StereoSummary {
+    /// Pearson correlation of left and right, -1 (out of phase) to +1 (mono).
+    pub correlation: f64,
+    /// Side-to-mid RMS ratio in dB; `None` for silence. Higher is wider.
+    pub width_db: Option<f64>,
+}
+
+/// Result of `analyze_project`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectAnalysisResult {
+    /// Project revision the analysis was measured at.
+    pub revision: u64,
+    /// Rendered sample interval (after clamping).
+    pub range: SampleRange,
+    /// End of the last clip on any track, in samples.
+    pub project_end_sample: u64,
+    /// True when the requested range exceeded the bounded render limit.
+    pub truncated: bool,
+    /// Reproduction fidelity.
+    pub fidelity: PreviewFidelity,
+    /// Numeric DSP summary.
+    pub analysis: AnalysisSummary,
+    /// Stereo correlation and width; `None` for silence.
+    pub stereo: Option<StereoSummary>,
+}
+
+fn project_end_sample(project: &Project) -> u64 {
+    let map = project.meta().tempo_map();
+    project
+        .tracks()
+        .iter()
+        .flat_map(|track| track.clips().iter())
+        .map(|clip| {
+            let start = clip.placement.resolve_to_sample(map).get().max(0) as u64;
+            start.saturating_add(project_length_for_clip(project, clip))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn stereo_summary(interleaved: &[f32]) -> Option<StereoSummary> {
+    let (mut ll, mut rr, mut lr, mut mm, mut ss) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for frame in interleaved.chunks_exact(2) {
+        let (l, r) = (f64::from(frame[0]), f64::from(frame[1]));
+        ll += l * l;
+        rr += r * r;
+        lr += l * r;
+        let (m, s) = ((l + r) * 0.5, (l - r) * 0.5);
+        mm += m * m;
+        ss += s * s;
+    }
+    let denom = (ll * rr).sqrt();
+    if denom <= 1.0e-18 {
+        return None;
+    }
+    let width_db = (mm > 1.0e-18).then(|| 10.0 * (ss.max(1.0e-18) / mm).log10());
+    Some(StereoSummary {
+        correlation: (lr / denom).clamp(-1.0, 1.0),
+        width_db,
+    })
+}
+
 /// Offline preview and its numeric summary.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewResult {
@@ -4545,6 +4659,23 @@ fn extract_model_features(analysis: &float_dsp::AnalysisSummary) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_summary_reports_mono_and_out_of_phase_material() {
+        let mono: Vec<f32> = (0..64)
+            .flat_map(|i| [(i as f32).sin(), (i as f32).sin()])
+            .collect();
+        let mono = stereo_summary(&mono).unwrap();
+        assert!((mono.correlation - 1.0).abs() < 1.0e-9);
+        assert!(mono.width_db.is_none_or(|db| db < -100.0));
+        let inverted: Vec<f32> = (0..64)
+            .flat_map(|i| [(i as f32).sin(), -(i as f32).sin()])
+            .collect();
+        let inverted = stereo_summary(&inverted).unwrap();
+        assert!((inverted.correlation + 1.0).abs() < 1.0e-9);
+        assert!(stereo_summary(&[0.0; 16]).is_none());
+    }
+
     use float_core::{
         AddTrack, Command, CreativeIntentId, InstanceId, IntentStatement, MixerState, ProjectId,
         ProjectMeta, RefineRouting, SetCreativeIntent, TimeSignature, TrackId, TrackKind,

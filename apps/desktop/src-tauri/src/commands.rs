@@ -779,6 +779,19 @@ pub async fn render_preview(
     .await
 }
 
+/// Read-only offline mix analysis (loudness, spectrum, clipping, stereo image).
+#[tauri::command]
+pub async fn analyze_project(
+    state: State<'_, Arc<DesktopRuntime>>,
+    range: Option<SampleRange>,
+) -> Result<float_tools::ProjectAnalysisResult, String> {
+    let facade = state.facade.clone();
+    run_service_call("analyze_project", move || {
+        facade.analyze_project(range).map_err(error_string)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn compare_preview(
     state: State<'_, Arc<DesktopRuntime>>,

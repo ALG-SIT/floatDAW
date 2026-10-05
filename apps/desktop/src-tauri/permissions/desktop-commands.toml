@@ -136,6 +136,11 @@ description = "Allows the main editor to request a current-state offline preview
 commands.allow = ["render_preview"]
 
 [[permission]]
+identifier = "allow-analyze-project"
+description = "Allows the main editor to run a read-only offline mix analysis."
+commands.allow = ["analyze_project"]
+
+[[permission]]
 identifier = "allow-compare-preview"
 description = "Allows the main editor to compare current and draft offline previews."
 commands.allow = ["compare_preview"]

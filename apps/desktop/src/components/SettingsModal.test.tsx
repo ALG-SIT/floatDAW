@@ -312,6 +312,7 @@ describe("SettingsModal", () => {
     const audioTab = container.querySelector("button[data-tab='audio']") as HTMLButtonElement;
     const pluginsTab = container.querySelector("button[data-tab='plugins']") as HTMLButtonElement;
     const aiTab = container.querySelector("button[data-tab='ai']") as HTMLButtonElement;
+    const integrationsTab = container.querySelector("button[data-tab='integrations']") as HTMLButtonElement;
 
     generalTab.focus();
     expect(document.activeElement).toBe(generalTab);
@@ -331,12 +332,12 @@ describe("SettingsModal", () => {
     expect(pluginsTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(pluginsTab);
 
-    // End -> ai
+    // End -> integrations (last tab)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     });
-    expect(aiTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(aiTab);
+    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(integrationsTab);
 
     // ArrowRight -> general (wrap around)
     act(() => {
@@ -345,19 +346,19 @@ describe("SettingsModal", () => {
     expect(generalTab.getAttribute("aria-selected")).toBe("true");
     expect(document.activeElement).toBe(generalTab);
 
-    // ArrowLeft -> ai (wrap around)
+    // ArrowLeft -> integrations (wrap around)
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
     });
-    expect(aiTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(aiTab);
+    expect(integrationsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(integrationsTab);
 
-    // ArrowUp -> plugins
+    // ArrowUp -> ai
     act(() => {
       tabList.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     });
-    expect(pluginsTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(pluginsTab);
+    expect(aiTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(aiTab);
 
     // Home -> general
     act(() => {

@@ -1,0 +1,55 @@
+/* Context-panel Analysis tab and the MCP integrations settings section. Theme tokens only. */
+.analysis-panel { display: grid; gap: 12px; }
+.analysis-controls { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.analysis-scope { display: inline-flex; gap: 4px; }
+.analysis-scope button.active { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.analysis-run { font-weight: 600; }
+.analysis-empty, .analysis-meta { margin: 0; font-size: 12px; color: var(--text-secondary); }
+.analysis-status { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--text-secondary); }
+.analysis-spinner {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--accent);
+  animation: analysis-spin 0.8s linear infinite;
+}
+@keyframes analysis-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .analysis-spinner { animation: none; } }
+.analysis-banner { padding: 8px 10px; border-radius: 6px; font-size: 12px; border: 1px solid var(--line); }
+.analysis-banner.warn { background: var(--warning-soft); color: var(--warning); border-color: var(--warning); }
+.analysis-banner.danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
+.analysis-banner.info { background: var(--info-soft); color: var(--info); border-color: var(--info); }
+.analysis-results { display: grid; gap: 12px; }
+.analysis-card { background: var(--surface-1); border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px 12px; display: grid; gap: 8px; }
+.analysis-card h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
+.analysis-card p { margin: 0; font-size: 12px; }
+.analysis-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.analysis-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; margin: 0; }
+.analysis-stats > div { background: var(--surface-2); border-radius: 6px; padding: 6px 8px; }
+.analysis-stats dt { font-size: 11px; color: var(--text-secondary); }
+.analysis-stats dd { margin: 0; font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.analysis-stats dd small { font-size: 10px; font-weight: 400; margin-left: 3px; color: var(--text-secondary); }
+.analysis-notes, .analysis-targets, .analysis-bands, .analysis-clips, .analysis-track-peaks ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.analysis-notes li, .analysis-targets li { font-size: 12px; padding-left: 8px; border-left: 3px solid var(--line); }
+.analysis-target-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+.analysis-bands li { display: grid; grid-template-columns: minmax(96px, 38%) 1fr 48px; gap: 8px; align-items: center; font-size: 11px; }
+.analysis-band-bar { height: 8px; background: var(--surface-3); border-radius: 4px; overflow: hidden; }
+.analysis-band-bar > div { height: 100%; background: var(--accent); }
+.analysis-band-value { text-align: right; font-variant-numeric: tabular-nums; }
+.analysis-clips { grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); font-size: 11px; font-variant-numeric: tabular-nums; }
+.analysis-track-peaks li { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; padding: 2px 6px; border-radius: 4px; font-variant-numeric: tabular-nums; }
+.sev-ok { color: var(--success); border-left-color: var(--success) !important; }
+.sev-info { color: var(--text-secondary); }
+.sev-warn { color: var(--warning); border-left-color: var(--warning) !important; }
+.sev-danger { color: var(--danger); border-left-color: var(--danger) !important; }
+.analysis-track-peaks li.sev-warn { background: var(--warning-soft); }
+.analysis-track-peaks li.sev-danger { background: var(--danger-soft); }
+
+.mcp-integrations { display: grid; gap: 10px; }
+.mcp-endpoint { font-size: 13px; padding: 8px 12px; background: var(--surface-2); border-radius: 4px; }
+.mcp-endpoint code, .mcp-token code { font-size: 11px; }
+.mcp-token { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.mcp-token > div { display: grid; gap: 4px; min-width: 0; }
+.mcp-token code { word-break: break-all; }
+.mcp-snippets { display: grid; gap: 10px; font-size: 12px; }
+.mcp-snippet { position: relative; margin-top: 4px; }
+.mcp-snippet pre { margin: 0; padding: 8px; background: var(--surface-0); color: var(--text-secondary); border-radius: 4px; overflow-x: auto; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+.mcp-snippet button { position: absolute; right: 6px; top: 6px; padding: 2px 6px; font-size: 10px; }

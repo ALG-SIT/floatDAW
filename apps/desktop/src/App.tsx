@@ -3,6 +3,7 @@ import { SongOverview, SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
+import { AnalysisPanel } from "./components/AnalysisPanel";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
 import GenericEffectParameterGrid, { metadataForEffect } from "./components/GenericEffectParameterGrid";
@@ -191,7 +192,6 @@ import type {
   Batch,
   ClipDetail,
   DesktopEvent,
-  DesktopSemanticSummary,
   DesktopState,
   DiffChange,
   Draft,
@@ -480,24 +480,7 @@ export class AiRequestGate {
   }
 }
 
-export function buildHttpMcpDescriptor(url: string | null, token: string | null): string {
-  return JSON.stringify({
-    type: "streamable-http",
-    url: url ?? "http://127.0.0.1:PORT/mcp",
-    headers: { Authorization: `Bearer ${token ?? "YOUR_TOKEN"}` },
-  }, null, 2);
-}
-
-export function buildStdioMcpConfig(executablePath: string | null, projectPath: string | null): string {
-  return JSON.stringify({
-    mcpServers: {
-      "float-daw": {
-        command: executablePath ?? "float-desktop",
-        args: ["--mcp-stdio", "--project", projectPath ?? "/path/to/project"],
-      },
-    },
-  }, null, 2);
-}
+export { buildHttpMcpDescriptor, buildStdioMcpConfig } from "./mcpConfig";
 
 export function calculateGridColumns(params: {
   browserOpen: boolean;
@@ -646,16 +629,6 @@ type TrackParamValue =
   | { type: "pan"; value: number }
   | { type: "mute"; value: boolean }
   | { type: "solo"; value: boolean };
-
-interface HttpGrant {
-  id: string;
-  label: string;
-}
-
-interface ApprovedHttpGrant {
-  grant: HttpGrant;
-  token: string;
-}
 
 const TRACK_PARAM_LABEL_KEYS: Record<string, MessageKey> = {
   volume: "contextInspector.track.volumeLabel",
@@ -1518,9 +1491,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [loudnessMatchedPreview, setLoudnessMatchedPreview] = useState(true);
-  const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
-  const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
-  const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
   const [pluginNames, setPluginNames] = useState<PluginCatalogEntry[]>([]);
   const [pluginCatalogScanActive, setPluginCatalogScanActive] = useState(false);
@@ -1891,39 +1861,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     setPlayingPreview(null);
   };
 
-  const [mcpUrl, setMcpUrl] = useState<string | null>(null);
-  const [mcpExecutablePath, setMcpExecutablePath] = useState<string | null>(null);
-  const [mcpProjectPath, setMcpProjectPath] = useState<string | null>(null);
-  const httpMcpDescriptor = useMemo(
-    () => buildHttpMcpDescriptor(mcpUrl, newHttpToken),
-    [mcpUrl, newHttpToken],
-  );
-  const stdioMcpConfig = useMemo(
-    () => buildStdioMcpConfig(mcpExecutablePath, mcpProjectPath),
-    [mcpExecutablePath, mcpProjectPath],
-  );
-
-  const refreshHttpGrants = useCallback(async () => {
-    setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
-  }, []);
-
-  useEffect(() => {
-    const fetchMcpUrl = async () => {
-      try {
-        const info = await invoke<{
-          url: string | null;
-          executable_path: string | null;
-          project_path: string | null;
-        }>("mcp_endpoint_info");
-        setMcpUrl(info.url);
-        setMcpExecutablePath(info.executable_path);
-        setMcpProjectPath(info.project_path);
-      } catch (err) {
-        console.error("Failed to fetch MCP endpoint info:", err);
-      }
-    };
-    void fetchMcpUrl();
-  }, []);
 
   const layoutsProjectPath = ui.project?.project_path;
   const layoutsPluginComposition = useMemo(() => {
@@ -2070,12 +2007,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
 
   const refreshExpensiveMetadata = useCallback(async () => {
-    const [semantic, parameters, catalog] = await Promise.all([
-      invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
+    const [parameters, catalog] = await Promise.all([
       invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => null),
       invoke<PluginCatalogSnapshot>("get_plugin_catalog").catch(() => null),
     ]);
-    if (semantic !== null) setSemanticSummary(semantic);
     if (parameters !== null) setParameterMetadata(parameters);
     if (catalog !== null && catalog.plugins) setPluginNames(catalog.plugins);
   }, []);
@@ -2674,7 +2609,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         /* settings backend unavailable (e.g. tests) */
       }
       setLoopEntries(await invoke<LoopEntry[]>("list_loop_library").catch(() => []));
-      await refreshHttpGrants().catch(() => {});
       // Test-only: expose an explicit resume trigger.
       installTestHooks((reason) => void resyncRef.current!.requestResync(reason));
     })().catch((error) => {
@@ -2685,7 +2619,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       cancelled = true;
       unlisten?.();
     };
-  }, [refresh, refreshExpensiveMetadata, refreshHttpGrants]);
+  }, [refresh, refreshExpensiveMetadata]);
 
   // Resume triggers: whenever the frontend may have missed events while it was
   // backgrounded/suspended, reconcile against the authoritative backend.
@@ -4498,32 +4432,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         }}>
           {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
         </nav>
-        {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel" aria-labelledby="context-tab-analysis">
-          <div className="semantic-panel">
-            <div className="section-heading">
-              <div>
-                <h2>{t("context.semanticTitle")}</h2>
-                <span>{semanticSummary?.semantic_available ? t("context.available") : t("context.unavailable")}</span>
-              </div>
-            </div>
-            <div className="semantic-row">
-              <strong>{t("context.similarTitle")}</strong>
-              <span>{t("context.matchesCount", { count: semanticSummary?.similarity.matches.length ?? 0 })}</span>
-            </div>
-            <div className="semantic-row">
-              <strong>{t("context.proposalSpacing")}</strong>
-              <span>
-                {semanticSummary?.diversification.proposals
-                  .map((proposal) =>
-                    proposal.nearest_distance === null
-                      ? t("common.na")
-                      : proposal.nearest_distance.toFixed(3),
-                  )
-                  .join(" · ") || t("common.na")}
-              </span>
-            </div>
-          </div>
-        </section>}
+        {contextTab === "analysis" && <AnalysisPanel
+          revision={ui.project?.revision ?? 0}
+          loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
+          tracks={tracks}
+        />}
 
         {contextTab === "partner" && <section id="context-panel-partner" className="partner-panel" role="tabpanel">
           <div className="section-heading">
@@ -5022,85 +4935,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
-
-        {contextTab === "analysis" && <section className="http-grants">
-          <div className="section-heading">
-            <div>
-              <h2>{t("mcp.title")}</h2>
-              <span>{t("http.grantsCount", { count: httpGrants.length })}</span>
-            </div>
-            <button
-              onClick={() =>
-                void run(async () => {
-                  const approved = await invoke<ApprovedHttpGrant>("approve_http_grant", {
-                    label: t("mcp.clientLabel"),
-                  });
-                  setNewHttpToken(approved.token);
-                  await refreshHttpGrants();
-                }, false)
-              }
-            >
-              {t("http.btnApprove")}
-            </button>
-          </div>
-
-          <div style={{ margin: "10px 0", fontSize: "13px", padding: "8px 12px", backgroundColor: "var(--surface-2)", borderRadius: "4px" }}>
-            <strong>{t("mcp.endpoint")}</strong> <code style={{ fontSize: "11px" }}>{mcpUrl ?? t("mcp.notBound")}</code>
-          </div>
-
-          {newHttpToken && (
-            <div className="notice" style={{ marginBottom: "16px" }}>
-              <strong>{t("http.newTokenTitle")}</strong>
-              <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "6px" }}>
-                <code style={{ flex: 1, wordBreak: "break-all", fontSize: "11px" }}>{newHttpToken}</code>
-                <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => navigator.clipboard.writeText(newHttpToken)}>{t("mcp.copy")}</button>
-              </div>
-            </div>
-          )}
-
-          {mcpUrl && (
-            <div style={{ margin: "16px 0", fontSize: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
-              <div>
-                <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.httpDescriptor")}</strong>
-                <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-                    {httpMcpDescriptor}
-                  </pre>
-                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(httpMcpDescriptor)}>{t("mcp.copy")}</button>
-                </div>
-              </div>
-
-              <div>
-                <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.stdioConfig")}</strong>
-                <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap" }}>
-                    {stdioMcpConfig}
-                  </pre>
-                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(stdioMcpConfig)}>{t("mcp.copy")}</button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div className="grant-list">
-            {httpGrants.map((grant) => (
-              <div key={grant.id}>
-                <span>{grant.label}</span>
-                <button
-                  className="secondary"
-                  onClick={() =>
-                    void run(async () => {
-                      await invoke("revoke_http_grant", { grantId: grant.id });
-                      await refreshHttpGrants();
-                    }, false)
-                  }
-                >
-                  {t("http.btnRevoke")}
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>}
 
         {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
           <div className="section-heading">
