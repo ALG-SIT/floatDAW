@@ -2512,6 +2512,9 @@ p {
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   min-height: 0;
   height: calc(100vh - 154px);
+  /* Inset so focus rings and borders of children are not clipped by overflow. */
+  padding: 3px;
+  box-sizing: border-box;
   overflow: hidden;
 }
 .partner-view-tabs { display: flex; gap: 4px; }
@@ -2522,14 +2525,12 @@ p {
 .partner-proposals-heading { margin-top: 10px; }
 .partner-panel > .proposal-list { min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 2px 2px 12px; }
 .proposal-card .card-actions { position: sticky; bottom: 0; z-index: 3; margin: 8px -8px -8px; border-top: 1px solid var(--line); padding: 8px; background: color-mix(in srgb, var(--surface-2) 94%, transparent); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
-.app-shell.partner-fullscreen > .ai-pane:not([hidden]) { position: fixed; z-index: 100; inset: 14px; display: block; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; padding: 16px 24px; box-shadow: 0 16px 56px var(--shadow-color); }
-.partner-fullscreen .partner-panel { height: calc(100vh - 70px); }
 .ai-route-details { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; color: var(--text-secondary); font-size: 10px; }
 .ai-route-details summary { cursor: pointer; }
 .ai-route-details p { margin: 5px 0; }
 .ai-route-context { display: grid; gap: 2px; margin-top: 4px; }
 .ai-route-context strong { color: var(--text-primary); }
-.ai-scope-select { display: flex !important; align-items: center; gap: 5px; margin-left: auto; color: var(--text-secondary); white-space: nowrap; }
+.ai-scope-select { display: flex !important; flex: 0 0 auto; align-items: center; gap: 5px; margin-left: auto; color: var(--text-secondary); white-space: nowrap; }
 .ai-scope-select select { max-width: 140px; border: 1px solid var(--line); border-radius: 5px; padding: 4px 20px 4px 6px; color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: 10px; }
 .text-link { border: 0; padding: 0; color: var(--draft-accent); background: transparent; font: inherit; text-decoration: underline; cursor: pointer; }
 .text-link:hover { color: var(--text-primary); }
@@ -2550,9 +2551,9 @@ p {
   content: "";
   position: absolute;
   z-index: -1;
-  right: -1px;
+  right: 0;
   bottom: 100%;
-  left: -1px;
+  left: 0;
   height: 34px;
   pointer-events: none;
   background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--surface-1) 88%, transparent));
@@ -2562,8 +2563,9 @@ p {
   mask-image: linear-gradient(to bottom, transparent, #000 72%);
 }
 .ai-dock-mark { color: var(--draft-accent); font-size: 18px; }
-.ai-chat-target { display: flex; min-width: 0; gap: 8px; align-items: center; color: var(--text-secondary); font-size: 10px; }
-.ai-chat-target > span:last-child { display: grid; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ai-chat-target { display: flex; flex-wrap: wrap; min-width: 0; gap: 6px 8px; align-items: center; color: var(--text-secondary); font-size: 10px; }
+.ai-chat-target > svg { flex: 0 0 auto; }
+.ai-chat-target > span { display: flex; flex: 1 1 120px; min-width: 0; gap: 6px; align-items: baseline; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ai-chat-target b { color: var(--text-primary); font-size: 9px; text-transform: uppercase; letter-spacing: .08em; }
 .ai-chat-composer label { display: block; }
 .ai-prompt-field { position: relative; min-width: 0; }
@@ -2921,3 +2923,17 @@ button:has(> .ui-icon):focus-visible { outline: 2px solid var(--mint); outline-o
 .drum-rack-pad.hit { background:#fff; color:#1b1d20; border-color:#fff; }
 .drum-rack-pad:focus-visible { outline:2px solid var(--info); outline-offset:1px; }
 .drum-rack-hint { display:block; color:var(--text-secondary); font-size:8px; line-height:1.3; }
+
+/* AI partner: theme-token replacements for former inline styles */
+.chat-empty-note { padding: 16px; text-align: center; color: var(--text-secondary); font-size: 13px; }
+.analysis-diff { margin: 8px 0; font-size: 0.9em; }
+.analysis-table th, .analysis-table td { padding: 4px; text-align: right; }
+.analysis-table th.num-left, .analysis-table td.num-left { text-align: left; }
+.analysis-table thead tr { border-bottom: 1px solid var(--line); }
+.analysis-table tbody tr { border-bottom: 1px solid var(--line-soft); }
+.analysis-table .delta-up { color: var(--success); }
+.analysis-table .delta-down { color: var(--danger); }
+.lineage-map { margin: 8px 0; padding: 6px; border-radius: 4px; background: var(--surface-2); font-size: 0.85em; overflow-wrap: anywhere; }
+.lineage-route { margin-right: 6px; padding: 2px 6px; border-radius: 3px; background: var(--surface-2); }
+.partner-panel .section-heading { min-width: 0; gap: 6px; }
+.partner-panel .section-heading > div { min-width: 0; margin-right: auto; }
