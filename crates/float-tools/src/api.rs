@@ -640,7 +640,9 @@ impl ToolApi {
                 "There is no audio to analyze in the requested range.",
             ));
         }
-        let max_end = requested.start_sample.saturating_add(MAX_TOOL_RENDER_FRAMES);
+        let max_end = requested
+            .start_sample
+            .saturating_add(MAX_TOOL_RENDER_FRAMES);
         let truncated = requested.end_sample > max_end;
         let range = SampleRange {
             start_sample: requested.start_sample,

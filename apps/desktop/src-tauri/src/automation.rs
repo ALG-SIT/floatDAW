@@ -874,7 +874,9 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
         "cancel_draft" => ok(facade.cancel_draft(param(params, "draft_id")?)?),
         "semantic_summary" => ok(facade.semantic_summary()?),
         "render_preview" => ok(facade.render_preview(param::<SampleRange>(params, "range")?)?),
-        "analyze_project" => ok(facade.analyze_project(param_opt::<SampleRange>(params, "range")?)?),
+        "analyze_project" => {
+            ok(facade.analyze_project(param_opt::<SampleRange>(params, "range")?)?)
+        }
         "compare_preview" => ok(facade.compare_preview(
             param(params, "draft_id")?,
             param_opt::<SampleRange>(params, "range")?,
