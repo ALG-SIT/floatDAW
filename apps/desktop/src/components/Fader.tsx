@@ -183,7 +183,7 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
   };
 
   return <div className="fader-control">
-    <div className="fader-scale">{[6, 0, -30, FADER_MIN_DB].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db <= FADER_MIN_DB ? "−∞" : db}</i>)}</div>
+    <div className="fader-scale">{/* No -inf tick: it sits below the travel and collided with the dB readout. */}{[6, 0, -30].map(db => <i key={db} style={{ bottom: `${dbToUnit(db) * 100}%` }}>{db > 0 ? "+6" : db}</i>)}</div>
     <div ref={travelRef} className="fader-travel" role="slider" tabIndex={0}
       aria-label={t("track.gain")} aria-valuemin={FADER_MIN_DB} aria-valuemax={FADER_MAX_DB}
       aria-valuenow={value} aria-valuetext={`${formatDb(value)} dB`}
@@ -247,6 +247,6 @@ export default function Fader({ value, onChange, onCommit, onCancel }: Props) {
           onCancel?.();
           setEditing(false);
         }
-      }} /> : <button type="button" className="fader-value" onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>}
+      }} /> : <button type="button" className="fader-value" title={`${t("track.gain")}: ${formatDb(value)} dB`} onClick={() => { dropWheel(); editEscapedRef.current = false; setEditing(true); }}>{formatDb(value)} dB</button>}
   </div>;
 }

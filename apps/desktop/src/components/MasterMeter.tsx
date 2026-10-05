@@ -32,21 +32,21 @@ export default function MasterMeter() {
   return (
     <div className="master-meter-container">
       <div className="master-meter-values">
-        <div className="value-row">
-          <span>{t("metering.lufs_m")}</span>
+        <div className="value-row" title={`${t("metering.lufs_m")} (LUFS)`}>
+          <span>{t("metering.lufs_m_short")}</span>
           <strong className={lufsM > -14 ? "warning" : ""}>{formatDb(lufsM)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.lufs_s")}</span>
+        <div className="value-row" title={`${t("metering.lufs_s")} (LUFS)`}>
+          <span>{t("metering.lufs_s_short")}</span>
           <strong>{formatDb(lufsS)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.lufs_i")}</span>
+        <div className="value-row" title={`${t("metering.lufs_i")} (LUFS)`}>
+          <span>{t("metering.lufs_i_short")}</span>
           <strong className="integrated-value">{formatDb(lufsI)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.true_peak")}</span>
-          <strong className={truePeak > 0 ? "clip" : ""}>{formatDb(truePeak)} dBTP</strong>
+        <div className="value-row" title={`${t("metering.true_peak")} (dBTP)`}>
+          <span>{t("metering.true_peak_short")}</span>
+          <strong className={truePeak > 0 ? "clip" : ""}>{formatDb(truePeak)}<small>dBTP</small></strong>
         </div>
       </div>
 

@@ -4258,7 +4258,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       setRenamingStripId(null);
                       if (name && name !== track.name) renameTrack(track, name);
                     }} />
-                : <strong title={t("mixer.renameHint")} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
+                : <strong title={`${track.name} (${t("mixer.renameHint")})`} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
               <ChannelStripInserts
                 track={track}
                 getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
@@ -4281,7 +4281,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
                     <MasterMeter />
-                    <SpectrumAnalyzer width={140} height={80} />
+                    <SpectrumAnalyzer fluid width={140} height={80} />
                   </div>
                 )}
               </div>

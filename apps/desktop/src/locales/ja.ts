@@ -660,6 +660,10 @@ export const ja: Record<MessageKey, string> = {
   "metering.lufs_s": "短期値 (Short-term)",
   "metering.lufs_i": "統合値 (Integrated)",
   "metering.true_peak": "トゥルーピーク (True Peak)",
+  "metering.lufs_m_short": "M",
+  "metering.lufs_s_short": "S",
+  "metering.lufs_i_short": "I",
+  "metering.true_peak_short": "TP",
   "metering.gr": "ゲインリダクション (GR)",
   "metering.spectrum": "スペクトラムアナライザ",
 
