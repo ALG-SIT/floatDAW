@@ -135,7 +135,7 @@ test("template and export dialogs contain focus, dismiss from fields and restore
 test("recording options dismiss and tempo commits on blur without duplicate Enter commits", async ({ page }) => {
   await installTauriFixture(page, { tracks: [track] });
   await page.goto("/");
-  const options = page.locator(".transport-options");
+  const options = page.locator(".transport-options:not(.tempo-map-popover)");
   await options.locator("summary").click();
   await expect(options).toHaveAttribute("open", "");
   await options.getByRole("combobox").press("Escape");

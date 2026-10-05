@@ -70,10 +70,12 @@ test("an unset loop offers an actionable instruction and audio history is visibl
     sr_mode: { is_resampled: false, device_sr: 48000, project_sr: 48000 },
   } });
   await page.goto("/");
-  await page.locator(".transport-options summary").click();
   await page.getByRole("button", { name: "Toggle Loop", exact: true }).click();
   await expect(page.getByText("Drag across the timeline ruler to set a loop range, then enable Loop.", { exact: true })).toBeVisible();
-  await page.locator(".audio-event-history summary").click();
-  await expect(page.locator(".audio-event-history")).toContainText("Xrun: callback exceeded budget");
+  // The status-bar audio event item only exists once there is something to report.
+  const history = page.locator(".audio-event-history");
+  await expect(history.getByRole("button")).toContainText("1");
+  await history.getByRole("button").click();
+  await expect(history.getByRole("region")).toContainText("Xrun: callback exceeded budget");
   await expect(page.locator(".status-bar")).toContainText("No media warnings");
 });
