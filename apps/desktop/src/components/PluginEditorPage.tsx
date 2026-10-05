@@ -643,17 +643,6 @@ export function PluginEditorPage({
               : t("pluginEditor.bypassed")}
           </span>
         </div>
-        <div className="plugin-editor-header-actions">
-          <button
-            type="button"
-            className="plugin-editor-header-close-btn"
-            onClick={handleCloseWindow}
-            aria-label={t("pluginEditor.closeWindow")}
-            title={t("pluginEditor.closeWindow")}
-          >
-            ✕
-          </button>
-        </div>
       </header>
 
       {!isExactBuiltin(state.plugin_id.backend) && (
