@@ -1,6 +1,7 @@
 import { ClipPreview } from "./components/ClipPreview";
 import { SongOverview, SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
+import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
@@ -3562,8 +3563,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
   const selectSection = (section: SongSection | null) => {
     setSelectedSectionId(section?.id ?? null);
-    if (section) timelineRef.current?.focusRange(section.start, section.end);
-    else timelineRef.current?.fit();
+    void applySectionSelection(section, {
+      applyBatch: batch => applyBatch(batch, "ui", "command.set_loop_region", ui.project?.revision),
+      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }).catch(error => dispatch({ type: "error", error: errorMessage(error) })),
+      focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
+      fit: () => timelineRef.current?.fit(),
+      label: target => t("cmd.loopSection", { name: target.name }),
+      canMove: !isCaptureActive && !ui.project?.recording.recording,
+    });
   };
   const detailVisible = bottomOpen && (bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip);
 
