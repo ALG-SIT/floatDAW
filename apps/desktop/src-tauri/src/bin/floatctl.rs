@@ -45,7 +45,7 @@ USAGE
       shutdown                      exit; report discarded edits and autosave availability
 
 TARGET (one of)
-  --project P            read P/.floatdaw/automation.json
+  --project P            read P/.floatdaw/automation.json (P's working copy for a project file)
   --discovery FILE       read an explicit discovery file
   --socket PATH --token T
 
@@ -92,11 +92,17 @@ fn discovery(args: &mut Vec<String>) -> Discovery {
         Some("--project") if args.len() >= 2 => {
             let project = args.remove(1);
             args.remove(0);
-            read_discovery(
-                &Path::new(&project)
-                    .join(".floatdaw")
-                    .join("automation.json"),
-            )
+            // A single-file project runs from its working copy, which holds the discovery.
+            let project = Path::new(&project);
+            let project_dir = if project.is_file() {
+                float_persist::container::work_dir_for(
+                    project,
+                    &float_desktop::headless::work_root(),
+                )
+            } else {
+                project.to_path_buf()
+            };
+            read_discovery(&project_dir.join(".floatdaw").join("automation.json"))
         }
         Some("--discovery") if args.len() >= 2 => {
             let file = args.remove(1);

@@ -96,7 +96,8 @@ impl StartupPrompter for NonInteractivePrompter {
 /// Everything needed to construct a runtime for one project.
 #[derive(Clone, Debug)]
 pub struct BootOptions {
-    /// `.floatproj` directory to open or create.
+    /// Project to open or create: a `.floatproj` directory, or a single-file `.floatproj`
+    /// container that is edited through a working directory under `work_root`.
     pub project_dir: PathBuf,
     /// Create a fresh project, skipping recovery and load planning.
     pub force_new: bool,
@@ -104,6 +105,8 @@ pub struct BootOptions {
     pub app_version: String,
     /// Directory holding `settings.json`.
     pub config_dir: PathBuf,
+    /// Directory holding working copies of single-file project containers.
+    pub work_root: PathBuf,
     /// Real device output or a real-time-paced null backend.
     pub audio: AudioMode,
 }
@@ -126,8 +129,16 @@ pub fn boot_runtime<P: StartupPrompter>(
     options: &BootOptions,
     prompter: &P,
 ) -> Result<BootedRuntime, Box<dyn std::error::Error>> {
-    let project_dir = &options.project_dir;
     let force_new = options.force_new;
+    let location =
+        match resolve_project_location(&options.project_dir, force_new, &options.work_root) {
+            Ok(location) => location,
+            Err(error) => {
+                release_reserved_container(&options.project_dir, force_new);
+                return Err(error.into());
+            }
+        };
+    let project_dir = &location.work_dir;
 
     // v3 §8 Phase 1: unclean shutdown detection + autosave recovery proposal.
     let (session_guard, session_state) =
@@ -163,6 +174,10 @@ pub fn boot_runtime<P: StartupPrompter>(
             plan,
             settings.plugins.disabled.clone(),
         )?;
+        if force_new && let Some(container) = &location.container {
+            // A new single-file project exists only once its first commit is packed.
+            float_persist::container::pack_container(project_dir, container)?;
+        }
         let opened_revision = service.snapshot()?.revision().get();
         let initial_saved_revision = match decision {
             float_tools::ProjectOpenDecision::Created
@@ -229,7 +244,8 @@ pub fn boot_runtime<P: StartupPrompter>(
             load_notice,
             initial_saved_revision,
             backend,
-        );
+        )
+        .with_container(location.container.clone());
         let bridge = BridgeServer::start(project_dir, Arc::clone(&service), drafts.clone(), None)?;
         Ok(BootedRuntime {
             runtime: DesktopRuntime {
@@ -256,8 +272,56 @@ pub fn boot_runtime<P: StartupPrompter>(
             if let Some(session_guard) = session_guard.take() {
                 let _ = session_guard.close();
             }
+            if let Some(container) = &location.container {
+                release_reserved_container(container, force_new);
+            }
             Err(error)
         }
+    }
+}
+
+/// Where a runtime edits a project and, for single-file projects, where saves are packed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectLocation {
+    /// Directory-form project the runtime opens, saves and locks.
+    pub work_dir: PathBuf,
+    /// Single-file `.floatproj` that explicit saves repack, if the project is one.
+    pub container: Option<PathBuf>,
+}
+
+/// Maps the selected project path onto the directory the runtime edits.
+///
+/// A regular file is a single-file container: an existing one is opened into its working
+/// copy, and with `force_new` (the file is only a reserved, empty placeholder) a fresh
+/// working directory is prepared. Any other path is a directory-form project as before.
+pub fn resolve_project_location(
+    path: &Path,
+    force_new: bool,
+    work_root: &Path,
+) -> Result<ProjectLocation, float_persist::container::ContainerError> {
+    if !path.is_file() {
+        return Ok(ProjectLocation {
+            work_dir: path.to_path_buf(),
+            container: None,
+        });
+    }
+    let work_dir = if force_new {
+        float_persist::container::create_container_work_dir(path, work_root)?
+    } else {
+        float_persist::container::open_container(path, work_root)?.work_dir
+    };
+    Ok(ProjectLocation {
+        work_dir,
+        container: Some(path.to_path_buf()),
+    })
+}
+
+/// Releases the name reserved for a new single-file project that was never packed.
+fn release_reserved_container(path: &Path, force_new: bool) {
+    if force_new
+        && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
