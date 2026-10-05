@@ -181,6 +181,18 @@ snapshot の revision、track/clip ID、transport と `floatctl state` を突き
 残留を確認する。他人のプロセスを停止しない。報告にはコマンド、条件、数値、画像パス、
 未実行範囲を記載する。録音のファイル入力／MIDI 注入は実機入力の合格と区別する。
 
+### バックエンドなしのレイアウト確認
+
+Tauri IPC をモックした 8 トラック fixture で主要画面（mixer／device／piano roll／各 context タブ／
+tempo map／settings／export／plugin editor）を 1920x1200 と 1280x800 で撮影する。レイアウト崩れの
+目視確認用で、エンジン状態の検証には使わない（上記の実バックエンド手順を使う）。
+
+```bash
+cd apps/desktop
+PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs --out /tmp/ui-screens
+# 任意: --port 1433 --sizes 1280x800 --only 02-mixer,03-device-chain
+```
+
 ## インストール済み成果物の受け入れ
 
 ```sh
