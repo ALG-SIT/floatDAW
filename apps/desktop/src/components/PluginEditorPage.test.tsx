@@ -439,29 +439,13 @@ describe("PluginEditorPage", () => {
     expect(thresholdInput.value).toBe("-25");
   });
 
-  it("calls close_plugin_editor when clicking close button in header", async () => {
-    mockInvoke.mockImplementation(async (cmd) => {
-      if (cmd === "get_plugin_editor_state") {
-        return defaultState;
-      }
-      if (cmd === "close_plugin_editor") {
-        return null;
-      }
-      return null;
-    });
+  it("does not render a custom close button in the detached window header", async () => {
+    mockInvoke.mockImplementation(async (cmd) => (cmd === "get_plugin_editor_state" ? defaultState : null));
 
     await renderPage();
 
-    const closeBtn = container.querySelector(".plugin-editor-header-close-btn") as HTMLButtonElement;
-    expect(closeBtn).toBeTruthy();
-
-    await act(async () => {
-      closeBtn.click();
-    });
-
-    expect(mockInvoke).toHaveBeenCalledWith("close_plugin_editor", {
-      instanceId: "inst-123",
-    });
+    expect(container.querySelector(".plugin-editor-header-close-btn")).toBeNull();
+    expect(container.querySelector(".plugin-editor-header")).toBeTruthy();
   });
 
   it("renders Float Synth using SynthDevice with waveform radio choices and localized labels", async () => {

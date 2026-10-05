@@ -5,9 +5,8 @@ import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
-import GenericEffectParameterGrid, { metadataForEffect } from "./components/GenericEffectParameterGrid";
-import DrumRackDevice from "./components/DrumRackDevice";
-import SamplerRackDevice from "./components/SamplerRackDevice";
+import DeviceChain from "./components/DeviceChain";
+import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
 import { updateMetering } from "./meteringStore";
@@ -49,7 +48,7 @@ import {
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
-import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
+import { SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -4305,122 +4304,69 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           </div>}
           {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
-              <div className="real-device-chain">
-                {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
+              <DeviceChain
+                effects={selectedTrack.effects}
+                openingEditorId={openingPluginEditorId}
+                getDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
+                isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
+                cardRef={(id, node) => {
+                  if (node) pluginHealthCardsRef.current.set(id, node);
+                  else pluginHealthCardsRef.current.delete(id);
+                }}
+                renderHealth={(effect) => <PluginHealthIndicator healthEntry={selectedTrack.plugin_health.find(item => item.instance_id === effect.id)} />}
+                renderExtras={(effect) => {
                   const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
-                  const move = (offset: number) => {
-                    const reordered = [...selectedTrack.effects];
-                    const [item] = reordered.splice(index, 1);
-                    reordered.splice(index + offset, 0, item);
-                    void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: effect.plugin_id.id })));
-                  };
-                  
-                  const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
-
                   return (
-                    <article className="rack-device" key={effect.id} ref={(node) => {
-                      if (node) pluginHealthCardsRef.current.set(effect.id, node);
-                      else pluginHealthCardsRef.current.delete(effect.id);
-                    }}>
-                      <strong>
-                        {getEffectDisplayName(effect, pluginNames, t)}
-                      </strong>
-                      <div className="device-actions">
-                        <button
-                          type="button"
-                          className="btn-open-plugin-editor"
-                          disabled={openingPluginEditorId === effect.id}
-                          onClick={() => void handleOpenPluginEditor(effect.id)}
-                          aria-label={t("pluginEditor.openInWindow")}
-                          title={t("pluginEditor.openInWindow")}
-                        >
-                          {openingPluginEditorId === effect.id ? "..." : t("pluginEditor.openInWindow")}
-                        </button>
-                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
-                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
-                        <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}>{t("device.remove")}</button>
-                      </div>
-                      <PluginHealthIndicator healthEntry={health} />
-                      <button className={`device-bypass${effect.enabled ? " active" : ""}`} aria-pressed={effect.enabled} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
-                      {canRetryPlugin(health?.status ?? "available") && <button ref={(node) => {
+                    <>
+                      {canRetryPlugin(health?.status ?? "available") && <button type="button" ref={(node) => {
                         if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
                         else pluginHealthRetryButtonsRef.current.delete(effect.id);
                       }} onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
-                      
-                      {isDynamics && (
-                        <GainReductionMeter instanceId={effect.id} />
-                      )}
-
-                      {effect.plugin_id.id === "float.drums" ? (
-                        <DrumRackDevice
-                          instanceId={effect.id}
-                          params={effect.params}
-                          revision={ui.project?.revision ?? 0}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
+                      {["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id) && <GainReductionMeter instanceId={effect.id} />}
+                    </>
+                  );
+                }}
+                onOpenEditor={(effect) => void handleOpenPluginEditor(effect.id)}
+                onToggleEnabled={(effect) => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}
+                onRemove={(effect) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}
+                onReorder={(reordered, moved) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })))}
+                addControls={(
+<div className="device-add-controls">
+                    {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
+                      <div className="effect-add">
+                        <InstrumentCatalogPicker
+                          key={`${selectedTrack.track_id}:${bottomOpen}`}
+                          ariaLabel={t("device.instrumentBrowser")}
+                          builtinEntries={builtinInstruments}
+                          catalog={pluginNames}
+                          trigger={t("device.addInstrument")}
+                          onOpen={() => setEffectBrowserOpen(false)}
+                          onInsert={handleInsertPluginFromCatalog}
                         />
-                      ) : effect.plugin_id.id === "float.sampler" ? (
-                        <SamplerRackDevice
-                          instanceId={effect.id}
-                          params={effect.params}
-                          revision={ui.project?.revision ?? 0}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
-                        />
-                      ) : effect.plugin_id.id === "float.synth" ? (
-                        <SynthDevice
-                          params={effect.params}
-                          instanceId={effect.id}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
-                          onApplyPreset={(preset) => void applyBatch(makeSynthPresetCommand(effect, preset, t))}
-                        />
-                      ) : (
-                        <GenericEffectParameterGrid
-                          key={effect.id}
-                          effect={effect}
-                          parameterMetadata={parameterMetadata}
-                          onCommit={(id, val) => commitEffectParam(effect, id, val)}
-                          onPreview={(id, val) => {
-                            invoke("preview_plugin_editor_parameter", { instanceId: effect.id, paramId: id, value: val }).catch(() => {});
+                      </div>
+                    )}
+                    <div className="effect-add">
+                      <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
+                        setEffectBrowserOpen(open => !open);
+                      }}>{t("device.addEffect")}</button>
+                      {effectBrowserOpen && (
+                        <PluginCatalogBrowser
+                          ariaLabel={t("device.effectBrowser")}
+                          builtinEntries={builtinEffects}
+                          catalog={pluginNames}
+                          roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                          onDismiss={() => setEffectBrowserOpen(false)}
+                          overlay
+                          onInsert={(plugin) => {
+                            handleInsertPluginFromCatalog(plugin);
+                            setEffectBrowserOpen(false);
                           }}
                         />
                       )}
-                    </article>
-                  );
-                })}
-                <div className="device-add-controls">
-                {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
-                  <div className="effect-add">
-                    <InstrumentCatalogPicker
-                      key={`${selectedTrack.track_id}:${bottomOpen}`}
-                      ariaLabel={t("device.instrumentBrowser")}
-                      builtinEntries={builtinInstruments}
-                      catalog={pluginNames}
-                      trigger={t("device.addInstrument")}
-                      onOpen={() => setEffectBrowserOpen(false)}
-                      onInsert={handleInsertPluginFromCatalog}
-                    />
-                  </div>
-                )}
-                <div className="effect-add">
-                  <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
-                    setEffectBrowserOpen(open => !open);
-                  }}>{t("device.addEffect")}</button>
-                  {effectBrowserOpen && (
-                    <PluginCatalogBrowser
-                      ariaLabel={t("device.effectBrowser")}
-                      builtinEntries={builtinEffects}
-                      catalog={pluginNames}
-                      roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
-                      onDismiss={() => setEffectBrowserOpen(false)}
-                      overlay
-                      onInsert={(plugin) => {
-                        handleInsertPluginFromCatalog(plugin);
-                        setEffectBrowserOpen(false);
-                      }}
-                    />
-                  )}
-                </div>
-                </div>
-              </div>
+                    </div>
+                    </div>
+                    )}
+              />
               {selectedTrack.kind !== "master" && (
                 <TrackSends
                   track={selectedTrack}

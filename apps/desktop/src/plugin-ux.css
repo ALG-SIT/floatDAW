@@ -115,3 +115,20 @@
   .real-device-chain > .effect-add { flex-basis: 92px; min-width: 92px; }
   .real-device-chain .rack-device { flex-basis: 205px; }
 }
+
+/* Device chain cards (no inline parameter UI; editing happens in the plugin window). */
+.device-chain-item { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.device-chain-arrow { display: inline-flex; color: var(--text-secondary); }
+.real-device-chain .rack-device.device-card { flex: 0 0 168px; display: flex; flex-direction: column; gap: 6px; cursor: grab; overflow: visible; }
+.device-card.bypassed { opacity: 0.6; }
+.device-card.instrument { border-color: var(--accent, var(--info)); }
+.device-card.dragging { opacity: 0.4; }
+.device-card.drop-target { outline: 2px dashed var(--accent, var(--info)); outline-offset: 2px; }
+.device-card-badges { display: flex; gap: 4px; flex-wrap: wrap; }
+.device-badge { font-size: 8px; padding: 1px 5px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
+.device-card-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-card-actions { display: flex; gap: 4px; }
+.rack-device .device-card-actions > button { width: auto; flex: 1; }
+.device-card-actions.secondary > button { flex: 1 1 0; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
+.device-move-left svg { transform: rotate(180deg); }
+.device-chain-empty { align-self: center; color: var(--text-secondary); font-size: 11px; padding: 0 8px; }
