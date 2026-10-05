@@ -2844,7 +2844,8 @@ p {
 .export-audio-dialog > h3, .export-audio-dialog > .export-feedback-slot,
 .export-audio-dialog > .export-actions { flex-shrink: 0; }
 .export-feedback-slot .export-progress-container { margin-top: 12px; }
-.export-actions > button { min-width: 120px; }
+/* Fixed height so the row does not grow when the bordered Cancel button appears while exporting. */
+.export-actions > button { min-width: 120px; min-height: 34px; box-sizing: border-box; }
 .export-dialog-content { max-height: calc(100dvh - 48px); overflow-y: auto; }
 
 /* Session activity belongs to the persistent footer, not the arrangement flow. */

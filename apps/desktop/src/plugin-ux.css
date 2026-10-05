@@ -150,7 +150,7 @@
 .device-chain-wrap .device-add-controls > .effect-add > button { min-height: 40px; font-size: 12px; }
 .device-chain-wrap .device-chain-empty { align-self: center; }
 @container (max-height: 270px) {
-  .device-card-hint, .device-card-status, .device-card-glyph { display: none; }
+  .device-card-hint, .device-card-glyph { display: none; } /* keep .device-card-status: it holds the Retry action for unhealthy plug-ins */
   .real-device-chain .rack-device.device-card { gap: 4px; padding: 8px; }
   .device-card-name { font-size: 13px; }
   .device-card .device-card-body { min-height: 28px; }
