@@ -172,3 +172,8 @@
 @container (max-width: 150px) {
   .spectrum-analyzer-wrapper { display: none; }
 }
+
+/* Context panel: tab strip and close button share one header row. */
+.ai-pane .context-header { display: flex; align-items: stretch; gap: 0; min-height: 0; padding: 0 4px 0 16px; margin: 0 -16px 12px; border-bottom: 1px solid var(--line); }
+.ai-pane .context-header .context-tabs { position: static; flex: 1 1 auto; min-width: 0; margin: 0; border-bottom: 0; background: transparent; }
+.ai-pane .context-header .context-close { flex: 0 0 auto; align-self: center; margin-left: 4px; }

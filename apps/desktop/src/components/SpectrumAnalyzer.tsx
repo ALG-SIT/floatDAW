@@ -78,16 +78,7 @@ export default function SpectrumAnalyzer({ width: fixedWidth = 220, height: fixe
         ctx.fillText(text, x - 2, height - 4);
         ctx.textAlign = "left";
       } else {
-        // Keep the label inside the canvas: flip to the left of the grid line
-      // when it would be clipped by the right edge (e.g. "10kHz").
-      const textWidth = ctx.measureText(text).width;
-      if (x + 2 + textWidth > width) {
-        ctx.textAlign = "right";
-        ctx.fillText(text, x - 2, height - 4);
-        ctx.textAlign = "left";
-      } else {
         ctx.fillText(text, x + 2, height - 4);
-      }
       }
     });
 
@@ -95,6 +86,7 @@ export default function SpectrumAnalyzer({ width: fixedWidth = 220, height: fixe
     const gridDbs = [-12, -24, -48, -72];
     const minDb = -90;
     const maxDb = 0;
+    let lastLabelY = -Infinity;
     gridDbs.forEach(db => {
       const y = height * (db / minDb);
       ctx.beginPath();
@@ -102,6 +94,10 @@ export default function SpectrumAnalyzer({ width: fixedWidth = 220, height: fixe
       ctx.lineTo(width, y);
       ctx.stroke();
 
+      // Label only when there is room: keep 14px between labels and clear of the Hz label row,
+      // so short strips show fewer dB labels instead of overlapping ones.
+      if (y - lastLabelY < 14 || y > height - 18 || y < 11) return;
+      lastLabelY = y;
       ctx.fillStyle = color("--text-secondary");
       ctx.font = "10px system-ui, sans-serif";
       ctx.fillText(`${db}dB`, 2, y - 2);

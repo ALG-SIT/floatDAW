@@ -4449,21 +4449,21 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
       <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
         <div className="context-header">
-          <div><h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
+          <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
+          <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const tabs = ["inspector", "partner", "history", "analysis"] as const;
+            const index = tabs.indexOf(contextTab);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+            setContextTab(tabs[next]);
+            event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
+          }}>
+            {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
+          </nav>
           <CloseButton className="context-close" label={t("song.close")} onClick={closeContext} />
         </div>
-        <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
-          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const tabs = ["inspector", "partner", "history", "analysis"] as const;
-          const index = tabs.indexOf(contextTab);
-          const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
-          setContextTab(tabs[next]);
-          event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
-        }}>
-          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
-        </nav>
         {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel" aria-labelledby="context-tab-analysis">
           <div className="semantic-panel">
             <div className="section-heading">

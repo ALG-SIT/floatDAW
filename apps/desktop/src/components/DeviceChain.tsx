@@ -38,6 +38,7 @@ export default function DeviceChain(props: DeviceChainProps) {
   };
 
   return (
+    <div className="device-chain-wrap">
     <div className="real-device-chain" role="list" aria-label={t("device.chainLabel")}>
       {effects.length === 0 && <div className="device-chain-empty">{t("device.emptyHint")}</div>}
       {effects.map((effect, index) => {
@@ -80,8 +81,22 @@ export default function DeviceChain(props: DeviceChainProps) {
                 <span className="device-badge backend">{backend}</span>
               </div>
               <strong className="device-card-name" title={name}>{name}</strong>
-              {props.renderHealth?.(effect)}
-              {props.renderExtras?.(effect)}
+              <div className="device-card-status">
+                {props.renderHealth?.(effect)}
+                {props.renderExtras?.(effect)}
+              </div>
+              <button
+                type="button"
+                className="btn-open-plugin-editor device-card-body"
+                disabled={opening}
+                aria-label={t("device.openEditorNamed", { name })}
+                title={t("pluginEditor.openInWindow")}
+                onClick={() => props.onOpenEditor(effect)}
+              >
+                <span className="device-card-glyph" aria-hidden="true"><Icon name={instrument ? "instrument" : "mix"} size={30} /></span>
+                <span className="device-card-open">{opening ? "..." : t("device.openEditor")}</span>
+                <span className="device-card-hint">{t("device.reorderHint")}</span>
+              </button>
               <div className="device-card-actions">
                 <button
                   type="button"
@@ -91,16 +106,6 @@ export default function DeviceChain(props: DeviceChainProps) {
                   onClick={() => props.onToggleEnabled(effect)}
                 >
                   {effect.enabled ? t("device.enabled") : t("device.bypassed")}
-                </button>
-                <button
-                  type="button"
-                  className="btn-open-plugin-editor"
-                  disabled={opening}
-                  aria-label={t("device.openEditorNamed", { name })}
-                  title={t("pluginEditor.openInWindow")}
-                  onClick={() => props.onOpenEditor(effect)}
-                >
-                  {opening ? "..." : t("device.openEditor")}
                 </button>
               </div>
               <div className="device-card-actions secondary">
@@ -119,6 +124,7 @@ export default function DeviceChain(props: DeviceChainProps) {
         );
       })}
       {props.addControls}
+    </div>
     </div>
   );
 }

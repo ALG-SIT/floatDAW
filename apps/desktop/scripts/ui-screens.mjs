@@ -2,7 +2,7 @@
 // Dev-only visual check: boots Vite, mocks the Tauri IPC with a realistic 8-track
 // fixture in Chromium and writes screenshots. Not part of the production bundle.
 //   PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers node scripts/ui-screens.mjs \
-//     [--out DIR] [--port 1433] [--sizes 1920x1200,1280x800] [--only name,name]
+//     [--out DIR] [--bottom PX] [--port 1433] [--sizes 1920x1200,1280x800] [--only name,name]
 import { chromium } from "@playwright/test";
 import { spawn } from "node:child_process";
 import { mkdirSync, readdirSync } from "node:fs";
@@ -12,6 +12,7 @@ const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i > 0 ?
 const out = arg("out", "/tmp/float-ui-screens");
 const port = Number(arg("port", 1433));
 const sizes = arg("sizes", "1920x1200,1280x800").split(",").map(s => s.split("x").map(Number));
+const bottomHeight = arg("bottom", "");
 const only = arg("only", "").split(",").filter(Boolean);
 mkdirSync(out, { recursive: true });
 
@@ -38,7 +39,7 @@ const tracks = [
 const sections = ["Intro", "Verse", "Chorus", "Bridge", "Outro"].map((name, i) => ({ id: `mk-${i}`, name, position: { type: "musical", start: [0, 4, 12, 20, 28][i] * BAR } }));
 const project = {
   project_path: "/tmp/ui-screens.floatproj", load_notice: null, revision: 12, has_unsaved_changes: true, sample_rate: 48000, tempo_bpm: 124,
-  tempo_changes: [{ id: "tempo-0", start_beat: 0, start_sample: 0, bpm: 124, curve: "constant" }, { id: "tempo-1", start_beat: 64, start_sample: 1, bpm: 132, curve: "constant" }],
+  tempo_changes: [{ id: "tempo-0", start_beat: 0, start_sample: 0, bpm: 124, curve: "constant" }, { id: "tempo-1", start_beat: 61_440_000, start_sample: 1486452, bpm: 132, curve: "constant" }],
   meter_segments: [{ id: "m0", start_beat: 0, time_signature: { numerator: 4, denominator: 4 } }],
   tracks, sends: [{ source: "t-keys", destination: "t-bus", gain: 0.5, enabled: true, pre_fader: false }, { source: "t-vox", destination: "t-bus", gain: 0.35, enabled: true, pre_fader: false }],
   markers: sections, prior_history: [], prior_history_truncated: false,
@@ -86,6 +87,7 @@ try {
     const ctx = await browser.newContext({ viewport: { width: w, height: h } });
     ctx.setDefaultTimeout(4000);
     await ctx.addInitScript(initScript, { project, editorState });
+    if (bottomHeight) await ctx.addInitScript((v) => { try { localStorage.setItem("float-bottom-height", v); } catch {} }, bottomHeight);
     const open = async (url = "/") => { const p = await ctx.newPage(); p.on("pageerror", e => log.push(`${w}: pageerror ${e.message}`));
       p.on("console", m => m.type() === "error" && log.push(`${w}: console ${m.text().slice(0, 200)}`)); await p.goto(base + url); return p; };
     const shot = async (p, name) => { if (only.length && !only.includes(name)) return; await p.waitForTimeout(300); await p.screenshot({ path: join(out, `${name}-${w}x${h}.png`) }); };

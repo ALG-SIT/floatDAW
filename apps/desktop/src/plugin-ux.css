@@ -119,17 +119,40 @@
 /* Device chain cards (no inline parameter UI; editing happens in the plugin window). */
 .device-chain-item { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .device-chain-arrow { display: inline-flex; color: var(--text-secondary); }
-.real-device-chain .rack-device.device-card { flex: 0 0 168px; display: flex; flex-direction: column; gap: 6px; cursor: grab; overflow: visible; }
+.real-device-chain .rack-device.device-card { flex: 0 0 208px; padding: 12px; gap: 8px; display: flex; flex-direction: column; gap: 6px; cursor: grab; overflow: visible; }
 .device-card.bypassed { opacity: 0.6; }
 .device-card.instrument { border-color: var(--accent, var(--info)); }
 .device-card.dragging { opacity: 0.4; }
 .device-card.drop-target { outline: 2px dashed var(--accent, var(--info)); outline-offset: 2px; }
 .device-card-badges { display: flex; gap: 4px; flex-wrap: wrap; }
-.device-card .device-badge { position: static; font-size: 9px; line-height: 14px; padding: 0 6px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
-.device-card .device-card-actions > button { font-size: 11px; min-height: 24px; padding: 2px 6px; }
-.device-card-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-card .device-badge { position: static; font-size: 10px; line-height: 16px; padding: 0 6px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
+.device-card .device-card-actions > button { font-size: 12px; min-height: 28px; padding: 2px 6px; }
+.device-card-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-card-actions { display: flex; gap: 4px; }
 .rack-device .device-card-actions > button { width: auto; flex: 1; }
 .device-card-actions.secondary > button { flex: 1 1 0; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .device-move-left svg { transform: rotate(180deg); }
 .device-chain-empty { align-self: center; color: var(--text-secondary); font-size: 11px; padding: 0 8px; }
+
+.device-chain-wrap { container-type: size; display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; height: 100%; box-sizing: border-box; }
+.device-chain-wrap > .real-device-chain { flex: 1 1 auto; height: auto; min-height: 0; align-items: stretch; padding: 10px; gap: 6px; overflow-y: hidden; }
+.real-device-chain .device-chain-item { align-items: stretch; }
+.real-device-chain .device-chain-arrow { align-self: center; }
+.real-device-chain .rack-device.device-card { flex: 0 0 200px; width: 200px; max-height: none; overflow: hidden; }
+.device-card-status { display: flex; flex-direction: column; gap: 4px; min-height: 0; }
+.device-card-status:empty { display: none; }
+.device-card .device-card-body { flex: 1 1 auto; min-height: 44px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px; width: 100%; border: 1px dashed var(--line); border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); cursor: pointer; }
+.device-card .device-card-body:hover:not(:disabled) { color: var(--text-primary); border-color: var(--accent, var(--info)); }
+.device-card-open { font-size: 12px; font-weight: 650; color: var(--text-primary); }
+.device-card-hint { font-size: 10px; text-align: center; line-height: 1.3; opacity: .8; }
+.device-card-actions:not(.secondary) > button { flex: 1; }
+.device-chain-wrap .device-add-controls { flex: 0 0 150px; min-width: 150px; align-self: stretch; justify-content: center; align-items: stretch; gap: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 8px; box-sizing: border-box; }
+.device-chain-wrap .device-add-controls > .effect-add > button { min-height: 40px; font-size: 12px; }
+.device-chain-wrap .device-chain-empty { align-self: center; }
+@container (max-height: 270px) {
+  .device-card-hint, .device-card-status, .device-card-glyph { display: none; }
+  .real-device-chain .rack-device.device-card { gap: 4px; padding: 8px; }
+  .device-card-name { font-size: 13px; }
+  .device-card .device-card-body { min-height: 28px; }
+}
+@container (max-height: 140px) { .device-card .device-card-body { display: none; } }
