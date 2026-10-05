@@ -8,6 +8,7 @@
 mod ai_planning;
 /// AI provider clients and types.
 pub mod ai_provider;
+mod appearance;
 /// Automation RPC server (headless mode, or the GUI shell with `--automation`).
 pub mod automation;
 /// Shell-independent runtime construction and startup policies.

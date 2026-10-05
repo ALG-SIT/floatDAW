@@ -9,6 +9,8 @@
     "allow-wait-until-ready",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "core:window:allow-theme",
+    "core:window:allow-set-theme",
     "allow-apply-batch",
     "allow-consolidate-clips",
     "allow-apply-internal-arrangement-batch",

@@ -4,12 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   THEME_CHANGE_EVENT,
   applyThemePreference,
+  attachNativeThemeWindow,
   currentResolvedTheme,
   installTheme,
   parseThemePreference,
   resolveTheme,
 } from "./theme";
 import { timelinePalette } from "./WebGL2Renderer";
+import type { NativeThemeWindow } from "./theme";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async () => {
@@ -92,6 +94,57 @@ describe("theme", () => {
     mockSystemDark(false);
     dispose = installTheme();
     window.dispatchEvent(new StorageEvent("storage", { key: "float-theme-preference", newValue: "dark" }));
+    expect(currentResolvedTheme()).toBe("dark");
+  });
+
+  it("uses the native OS theme on the main window where prefers-color-scheme is unreliable", async () => {
+    // e.g. Linux/WebKitGTK: the webview reports light while GTK is dark.
+    mockSystemDark(false);
+    dispose = installTheme();
+    applyThemePreference("system");
+
+    let osTheme: "light" | "dark" = "dark";
+    let forced: "light" | "dark" | null = null;
+    let emit: (theme: "light" | "dark") => void = () => {};
+    const native: NativeThemeWindow = {
+      theme: async () => forced ?? osTheme,
+      setTheme: vi.fn(async (theme: "light" | "dark" | null) => {
+        forced = theme;
+      }),
+      onThemeChanged: async (handler) => {
+        emit = (theme) => handler({ payload: theme });
+        return () => {};
+      },
+    };
+    const detach = await attachNativeThemeWindow(native);
+    expect(native.setTheme).toHaveBeenLastCalledWith(null);
+    expect(currentResolvedTheme()).toBe("dark");
+    // Shared with plugin editor windows, which cannot query the window theme.
+    expect(localStorage.getItem("float-theme-system")).toBe("dark");
+
+    osTheme = "light";
+    emit("light");
+    expect(currentResolvedTheme()).toBe("light");
+
+    // An explicit choice forces the native title bar; the forced value is not taken as the OS's.
+    applyThemePreference("dark");
+    await vi.waitFor(() => expect(native.setTheme).toHaveBeenLastCalledWith("dark"));
+    emit("dark");
+    expect(localStorage.getItem("float-theme-system")).toBe("light");
+
+    // Back to system: the title bar is released and the OS value is read again.
+    osTheme = "dark";
+    applyThemePreference("system");
+    await vi.waitFor(() => expect(currentResolvedTheme()).toBe("dark"));
+    expect(native.setTheme).toHaveBeenLastCalledWith(null);
+    detach();
+  });
+
+  it("follows the OS theme shared by the main window in other windows", () => {
+    mockSystemDark(false);
+    dispose = installTheme();
+    applyThemePreference("system");
+    window.dispatchEvent(new StorageEvent("storage", { key: "float-theme-system", newValue: "dark" }));
     expect(currentResolvedTheme()).toBe("dark");
   });
 

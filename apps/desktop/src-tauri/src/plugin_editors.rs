@@ -85,6 +85,7 @@ pub(crate) fn open(
             .set_focus()
             .map_err(|_| "plugin editor could not be focused")?;
     } else {
+        let theme = crate::appearance::saved_preference(app);
         let make_builder = || {
             tauri::WebviewWindowBuilder::new(
                 app,
@@ -100,6 +101,7 @@ pub(crate) fn open(
                 if builtin { 600.0 } else { 520.0 },
             )
             .min_inner_size(360.0, 280.0)
+            .theme(crate::appearance::native_theme(theme))
         };
         // Owned/child window: stays above the DAW window (macOS child window,
         // Windows owner window, Linux transient) without becoming globally
