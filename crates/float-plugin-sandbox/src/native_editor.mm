@@ -3,9 +3,15 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 using FloatNativeResizeCallback = int (*)(void *, int, int);
+// (host pid, own pid, foreground pid, foreground parent pid) -> 1 to float. The
+// decision lives in Rust (`editor_stacking::should_float`) so it is unit-tested.
+using FloatNativeStackingPolicy = int (*)(int, int, int, int);
 
 static bool float_native_diagnostics_enabled() {
     const char *value = std::getenv("FLOAT_SANDBOX_DIAGNOSTICS");
@@ -42,6 +48,56 @@ static void float_native_finish_launching_for_presentation() {
     [[NSApplication sharedApplication] finishLaunching];
 }
 
+
+// ---- Editor stacking -------------------------------------------------------
+// These windows live in a sandbox process, so they cannot be child windows of
+// the DAW main window. Like other DAWs, they float while the DAW (or a sibling
+// sandbox of the same DAW, or this process) is the active application and use
+// the normal level otherwise, so they never cover unrelated applications.
+static int g_stacking_host_pid = 0;
+static FloatNativeStackingPolicy g_stacking_policy = nullptr;
+static id g_stacking_observer = nil;
+
+static pid_t float_native_parent_pid(pid_t pid) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    std::memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0 || size < sizeof(info)) return 0;
+    return info.kp_eproc.e_ppid;
+}
+
+static bool float_native_is_editor_window(NSWindow *window);
+
+// Sets the level of every editor window of this process. Main thread only. Never
+// activates anything: re-leveling must not steal focus.
+static void float_native_apply_stacking(pid_t frontmost) {
+    if (![NSThread isMainThread] || !g_stacking_policy) return;
+    const bool floating = frontmost > 0 &&
+        g_stacking_policy(g_stacking_host_pid, (int)getpid(), (int)frontmost,
+                          (int)float_native_parent_pid(frontmost)) != 0;
+    const NSWindowLevel level = floating ? NSFloatingWindowLevel : NSNormalWindowLevel;
+    for (NSWindow *window in [[NSApplication sharedApplication] windows]) {
+        if (!float_native_is_editor_window(window)) continue;
+        if ([window level] != level) [window setLevel:level];
+    }
+}
+
+static void float_native_refresh_stacking(bool throttle) {
+    static CFAbsoluteTime last_check = 0;
+    const CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (throttle && now - last_check < 0.2) return;
+    last_check = now;
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (front) float_native_apply_stacking([front processIdentifier]);
+}
+
+static void float_native_configure_window_stacking(NSWindow *window) {
+    [window setHidesOnDeactivate:NO];
+    [window setCollectionBehavior:([window collectionBehavior] |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary)];
+}
+
 @interface FloatNativeEditorWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, assign) void *context;
 @property(nonatomic, assign) FloatNativeResizeCallback callback;
@@ -50,6 +106,10 @@ static void float_native_finish_launching_for_presentation() {
 @interface FloatNativeEditorWindow : NSWindow
 @property(nonatomic, assign) BOOL closeRequested;
 @end
+
+static bool float_native_is_editor_window(NSWindow *window) {
+    return [window isKindOfClass:[FloatNativeEditorWindow class]];
+}
 
 @implementation FloatNativeEditorWindowDelegate
 - (void)windowDidResize:(NSNotification *)notification {
@@ -86,6 +146,22 @@ void *float_native_editor_create_content(int width, int height) {
     return (__bridge_retained void *)[[NSView alloc] initWithFrame:frame];
 }
 
+void float_native_editor_configure_stacking(int host_pid, FloatNativeStackingPolicy policy) {
+    // Idempotent; called on the main thread at child entry. A missing policy or
+    // host pid leaves the default stacking in place.
+    if (![NSThread isMainThread] || g_stacking_observer || !policy || host_pid <= 0) return;
+    g_stacking_host_pid = host_pid;
+    g_stacking_policy = policy;
+    g_stacking_observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                    if (app) float_native_apply_stacking([app processIdentifier]);
+                }];
+}
+
 void float_native_prepare_appkit(void) {
     float_native_apply_accessory_policy(true);
 }
@@ -119,6 +195,7 @@ void *float_native_editor_open(void *content, int width, int height, const char 
     // front/out calls, so keep these child-owned windows immediate.
     [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [window setReleasedWhenClosed:NO];
+    float_native_configure_window_stacking(window);
     [window setTitle:windowTitle ?: @"Float Plug-in"];
     NSView *contentView = (__bridge NSView *)content;
     [contentView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
@@ -135,6 +212,7 @@ void *float_native_editor_open(void *content, int width, int height, const char 
     }
     if (show) {
         float_native_finish_launching_for_presentation();
+        float_native_refresh_stacking(false);
         [window makeKeyAndOrderFront:nil];
         [application activateIgnoringOtherApps:YES];
         [[NSRunningApplication currentApplication]
@@ -151,6 +229,7 @@ int float_native_editor_show(void *raw) {
         ((FloatNativeEditorWindow *)window).closeRequested = NO;
     }
     const auto started = std::chrono::steady_clock::now();
+    float_native_refresh_stacking(false);
     [window makeKeyAndOrderFront:nil];
     const double orderFrontMs = float_native_elapsed_ms(started);
     const auto activationStarted = std::chrono::steady_clock::now();
@@ -201,6 +280,7 @@ int float_native_editor_is_open(void *raw, int *width, int *height) {
 int float_native_editor_focus(void *raw) {
     if (!raw) return 0;
     NSWindow *window = (__bridge NSWindow *)raw;
+    float_native_refresh_stacking(false);
     [window makeKeyAndOrderFront:nil];
     [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
     [[NSRunningApplication currentApplication]
@@ -217,6 +297,8 @@ int float_native_editor_resize(void *raw, int width, int height) {
 
 void float_native_editor_pump(void) {
     float_native_apply_accessory_policy(false);
+    // Fallback for activation notifications that this manual pump delivers late.
+    float_native_refresh_stacking(true);
     NSApplication *application = [NSApplication sharedApplication];
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.0];
     NSEvent *event = [application nextEventMatchingMask:NSEventMaskAny
