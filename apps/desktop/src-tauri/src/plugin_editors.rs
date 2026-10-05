@@ -1,10 +1,11 @@
 //! Detached editors share the current processor and only receive instance-scoped IPC.
 //!
 //! Generic editor windows are owned by the main window so they stay in front of
-//! the DAW. Native (sandboxed) editor windows are created inside a separate
-//! sandbox process, so reparenting them would need raw OS window handles and
-//! `unsafe` here; that is intentionally not done and they keep OS default
-//! stacking.
+//! the DAW. Native (sandboxed) editor windows live in a separate sandbox process
+//! and cannot be reparented across processes; the sandbox instead floats them
+//! (NSFloatingWindowLevel / HWND_TOPMOST) while Float DAW is the active
+//! application and restores the normal level otherwise (ADR-0089, "Native editor
+//! stacking"). The host only passes its pid via `FLOAT_HOST_PID` at spawn time.
 
 use float_core::InstanceId;
 use serde::Serialize;

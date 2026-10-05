@@ -89,6 +89,11 @@ mod platform {
         pub fn float_native_fast_exit(code: c_int) -> !;
         pub fn float_native_editor_close(window: *mut c_void);
         pub fn float_native_prepare_appkit();
+        /// Registers the editor stacking policy and the NSWorkspace activation observer.
+        pub fn float_native_editor_configure_stacking(
+            host_pid: c_int,
+            policy: Option<extern "C" fn(c_int, c_int, c_int, c_int) -> c_int>,
+        );
         pub fn float_native_appkit_activation_policy() -> c_int;
     }
 }
@@ -98,11 +103,17 @@ mod platform {
     use super::EditorDpiMode;
     use std::ffi::{c_int, c_void};
     use std::ptr::{null, null_mut};
-    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows_sys::Win32::UI::HiDpi::{
         AdjustWindowRectExForDpi, AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
@@ -112,15 +123,16 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW,
-        DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IDC_ARROW, IsWindow,
+        DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+        GWL_STYLE, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindow,
         IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SIZE_MINIMIZED,
-        SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-        TranslateMessage, WM_CLOSE, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WM_SIZING,
-        WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT,
-        WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-        WS_THICKFRAME,
+        TranslateMessage, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DPICHANGED, WM_NCCREATE,
+        WM_NCDESTROY, WM_SIZE, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
+        WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
     };
 
     pub type ResizeCallback = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
@@ -239,6 +251,146 @@ mod platform {
             return 96;
         }
         ((i64::from(unit.x - origin.x) * 96 + i64::from(step) / 2) / i64::from(step)).max(96) as u32
+    }
+
+    // ---- Editor stacking ---------------------------------------------------
+    // The editor lives in this sandbox process, so it cannot be an owned window of
+    // the DAW main window: cross-process ownership attaches the input queues and a
+    // hung plug-in could freeze the host UI. Instead the editors are topmost while
+    // the host (or this process, or a sibling sandbox of the host) is the foreground
+    // application, and normal otherwise. See `editor_stacking`.
+
+    /// HWNDs (as integers) of editor windows owned by this process's GUI thread.
+    static EDITOR_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    static STACKING_HOOK: AtomicIsize = AtomicIsize::new(0);
+    static FLOATING: AtomicBool = AtomicBool::new(false);
+
+    fn register_editor(hwnd: HWND) {
+        if let Ok(mut windows) = EDITOR_WINDOWS.lock() {
+            windows.push(hwnd as isize);
+        }
+    }
+
+    fn unregister_editor(hwnd: HWND) {
+        if let Ok(mut windows) = EDITOR_WINDOWS.lock() {
+            windows.retain(|entry| *entry != hwnd as isize);
+        }
+    }
+
+    /// Parent process id from a Toolhelp snapshot; `None` when unavailable.
+    fn parent_process_id(pid: u32) -> Option<u32> {
+        // SAFETY: the snapshot handle is closed on every path and `entry` is a
+        // correctly sized, initialised PROCESSENTRY32W.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot.is_null() || snapshot as isize == -1 {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut parent = None;
+            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32ProcessID == pid {
+                    parent = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                more = Process32NextW(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            parent
+        }
+    }
+
+    /// Whether editors should float given the current foreground window.
+    fn foreground_wants_floating(foreground: HWND) -> bool {
+        if foreground.is_null() {
+            return FLOATING.load(Ordering::Relaxed);
+        }
+        let mut foreground_pid = 0u32;
+        // SAFETY: `foreground_pid` is a valid out pointer; stale HWNDs yield 0.
+        unsafe { GetWindowThreadProcessId(foreground, &mut foreground_pid) };
+        let own = unsafe { GetCurrentProcessId() };
+        let host = crate::editor_stacking::host_pid_from_env();
+        // The parent lookup is only needed for unrelated, non-host processes.
+        let parent = (host.is_some() && foreground_pid != 0 && foreground_pid != own)
+            .then(|| parent_process_id(foreground_pid))
+            .flatten();
+        crate::editor_stacking::should_float(host, own, foreground_pid, parent)
+    }
+
+    /// Re-levels one window without activating, moving or resizing it.
+    fn apply_stacking(hwnd: HWND, floating: bool, foreground: HWND) {
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || !on_owner_thread(hwnd) {
+            return;
+        }
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        let topmost = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
+        if floating {
+            if !topmost {
+                unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+            }
+        } else if topmost {
+            unsafe { SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+            // HWND_NOTOPMOST would leave the window above the newly active
+            // application. Tuck it directly behind that window, unless that window
+            // is itself topmost (inserting after it would make this one topmost).
+            let foreground_topmost = !foreground.is_null()
+                && unsafe { GetWindowLongPtrW(foreground, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST
+                    != 0;
+            if !foreground.is_null() && !foreground_topmost {
+                unsafe { SetWindowPos(hwnd, foreground, 0, 0, 0, 0, flags) };
+            }
+        }
+    }
+
+    fn refresh_stacking(foreground: HWND) {
+        let floating = foreground_wants_floating(foreground);
+        FLOATING.store(floating, Ordering::Relaxed);
+        let windows = EDITOR_WINDOWS
+            .lock()
+            .map(|windows| windows.clone())
+            .unwrap_or_default();
+        for hwnd in windows {
+            apply_stacking(hwnd as HWND, floating, foreground);
+        }
+    }
+
+    unsafe extern "system" fn foreground_event(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _object: i32,
+        _child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        // Delivered on the installing (GUI) thread from its message pump.
+        refresh_stacking(hwnd);
+    }
+
+    /// Installs the foreground hook once, on the calling GUI thread, which must pump
+    /// messages (the child's editor loop does). Failure only disables floating.
+    fn install_stacking_hook() {
+        if STACKING_HOOK.load(Ordering::Acquire) != 0
+            || crate::editor_stacking::host_pid_from_env().is_none()
+        {
+            return;
+        }
+        // SAFETY: out-of-context hook with no module; the callback has the required
+        // WINEVENTPROC signature and is never unhooked (process lifetime).
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(foreground_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        STACKING_HOOK.store(hook as isize, Ordering::Release);
     }
 
     fn wide(value: &str) -> Vec<u16> {
@@ -413,6 +565,7 @@ mod platform {
                 return 0;
             }
             WM_NCDESTROY => {
+                unregister_editor(hwnd);
                 let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
                 unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
                 if !raw.is_null() {
@@ -501,6 +654,8 @@ mod platform {
             return null_mut();
         }
         let _ = resize_client(hwnd, width, height);
+        register_editor(hwnd);
+        install_stacking_hook();
         hwnd.cast()
     }
 
@@ -571,6 +726,9 @@ mod platform {
         if let Some(state) = unsafe { state(hwnd) } {
             state.close_requested = false;
         }
+        // Level first, from the actual foreground window, so the editor is already
+        // topmost when it appears above the DAW.
+        refresh_stacking(unsafe { GetForegroundWindow() });
         unsafe { ShowWindow(hwnd, SW_SHOW) };
         unsafe { BringWindowToTop(hwnd) };
         unsafe { SetForegroundWindow(hwnd) };
@@ -701,6 +859,16 @@ impl NativeEditor {
     #[cfg(target_os = "macos")]
     pub fn prepare_appkit() {
         unsafe { platform::float_native_prepare_appkit() }
+        // SAFETY: called on the child's main (AppKit) thread; the policy is a plain
+        // `extern "C"` function without captured state and the call is idempotent.
+        unsafe {
+            platform::float_native_editor_configure_stacking(
+                crate::editor_stacking::host_pid_from_env()
+                    .and_then(|pid| i32::try_from(pid).ok())
+                    .unwrap_or(0),
+                Some(crate::editor_stacking::should_float_c),
+            );
+        }
     }
 
     /// Enables PMv2 on the child GUI thread with an unaware graphics-worker default.
