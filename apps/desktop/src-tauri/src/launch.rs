@@ -152,6 +152,16 @@ impl LaunchArgs {
                     };
                 }
                 "--permission" => return Err(LaunchArgsError::PermissionRejected),
+                // Windows/Linux file associations launch the app with the document path.
+                document
+                    if result.project.is_none()
+                        && !document.starts_with('-')
+                        && std::path::Path::new(document)
+                            .extension()
+                            .is_some_and(|extension| extension == "floatproj") =>
+                {
+                    result.project = Some(PathBuf::from(document));
+                }
                 // Unknown arguments are ignored for compatibility with OS launch arguments
                 // (e.g. `-psn_...` on macOS).
                 _ => {}
@@ -192,6 +202,20 @@ mod tests {
         assert!(args.headless && args.non_interactive && args.automation && args.no_audio);
         assert!(!args.dialogs_allowed());
         assert_eq!(args.project, Some(PathBuf::from("/tmp/p.floatproj")));
+    }
+
+    #[test]
+    fn file_association_document_argument_selects_the_project() {
+        let args = parse(&[r"C:\Music\Song.floatproj"]).unwrap();
+        assert_eq!(
+            args.project,
+            Some(PathBuf::from(r"C:\Music\Song.floatproj"))
+        );
+        assert!(!args.new_project);
+
+        let explicit = parse(&["--project", "/a.floatproj", "/b.floatproj"]).unwrap();
+        assert_eq!(explicit.project, Some(PathBuf::from("/a.floatproj")));
+        assert_eq!(parse(&["notes.txt"]).unwrap().project, None);
     }
 
     #[test]

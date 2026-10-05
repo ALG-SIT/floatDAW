@@ -19,6 +19,7 @@ fn boot(project: &Path, config: &Path) -> BootedRuntime {
             force_new: true,
             app_version: "recording-injection-test".to_owned(),
             config_dir: config.to_path_buf(),
+            work_root: config.join("work"),
             audio: AudioMode::Null,
         },
         &NonInteractivePrompter {

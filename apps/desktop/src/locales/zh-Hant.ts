@@ -668,7 +668,7 @@ export const zhHant: Record<MessageKey, string> = {
   "partner.strength": "強度",
   "partner.updatePlan": "更新並重新驗證計畫",
   "partner.retry": "在目前的專案上重試",
-  "partner.cancel": "取消",
+  "partner.cancel": "取消", "partner.stop": "取消", "partner.discardDraft": "取消",
   "partner.title": "AI 夥伴",
   "partner.settings": "設定",
   "partner.notConfigured": "尚未設定 AI 夥伴。",

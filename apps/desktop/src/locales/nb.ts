@@ -668,7 +668,7 @@ export const nb: Record<MessageKey, string> = {
   "partner.strength": "Styrke",
   "partner.updatePlan": "Oppdater og valider planen på nytt",
   "partner.retry": "Prøv igjen på gjeldende prosjekt",
-  "partner.cancel": "Avbryt",
+  "partner.cancel": "Avbryt", "partner.stop": "Avbryt", "partner.discardDraft": "Avbryt",
   "partner.title": "AI-partner",
   "partner.settings": "Innstillinger",
   "partner.notConfigured": "AI-partner er ikke konfigurert.",

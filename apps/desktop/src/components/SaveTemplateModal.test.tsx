@@ -153,6 +153,17 @@ describe("SaveTemplateModal", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("closes from the single header x and has no duplicate footer close", async () => {
+    const onClose = vi.fn();
+    await renderModal({ onClose }, "en");
+    const closeButtons = container.querySelectorAll<HTMLButtonElement>("button[aria-label='Close']");
+    expect(closeButtons).toHaveLength(1);
+    expect(closeButtons[0].closest(".save-template-header")).not.toBeNull();
+    expect(container.querySelector(".save-template-actions")?.textContent).not.toContain("Close");
+    await act(async () => closeButtons[0].click());
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("closes on Escape key", async () => {
     const onClose = vi.fn();
     await renderModal({ onClose });
@@ -201,6 +212,7 @@ describe("SaveTemplateModal", () => {
 
     expect(container.textContent).toContain("Saving template…");
     expect(container.querySelector<HTMLButtonElement>("button[type='submit']")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLButtonElement>("button[aria-label='Close']")?.disabled).toBe(true);
     const backdrop = container.querySelector<HTMLDivElement>("[data-testid='save-template-backdrop']")!;
     await act(async () => backdrop.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })));
     expect(onClose).not.toHaveBeenCalled();

@@ -6,6 +6,7 @@ import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import { McpIntegrationsSection } from "./McpIntegrationsSection";
+import { CloseButton } from "./CloseButton";
 
 /// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
 /// spend most of the budget on prefilling the ~15k-token command schema.
@@ -284,7 +285,10 @@ export default function SettingsModal({
         onClick={(e) => e.stopPropagation()}
         onKeyDown={containFocus}
       >
-        <h3 id="settings-dialog-title">{t("settings.title")}</h3>
+        <div className="modal-header export-dialog-header">
+          <h3 id="settings-dialog-title">{t("settings.title")}</h3>
+          <CloseButton label={t("settings.close")} disabled={busy} onClick={onClose} />
+        </div>
         <div
           className="settings-tabs"
           role="tablist"
@@ -696,12 +700,6 @@ export default function SettingsModal({
         <div className="settings-feedback">
           {testError || error ? <p className="export-error" role="alert">{testError || error}</p>
             : <p className="settings-notice" role="status">{testResult || notice || ""}</p>}
-        </div>
-
-        <div className="export-actions">
-          <button className="btn-cancel" disabled={busy} onClick={onClose}>
-            {t("settings.close")}
-          </button>
         </div>
       </div>
     </div>

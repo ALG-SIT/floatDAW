@@ -74,7 +74,7 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
       - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
   const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
-  const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
+  const beatStride = beatWidth >= 36 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
   const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
   for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
     const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);

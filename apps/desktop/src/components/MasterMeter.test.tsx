@@ -9,7 +9,10 @@ describe("MasterMeter Component", () => {
   it("renders correctly with null data (defaults)", () => {
     const html = renderToString(<MasterMeter  />);
     expect(html).toContain("master-meter-container");
-    expect(html).toContain("-∞");
+    expect(html).toContain("−∞");
+    expect(html).not.toContain("-∞");
+    // Integrated loudness is unmeasured, not minus infinity.
+    expect(html).toMatch(/integrated-value">—</);
   });
 
   it("renders correctly with specific values", () => {
@@ -26,5 +29,12 @@ describe("MasterMeter Component", () => {
     expect(html).toContain("-15.8");
     expect(html).toContain("-0.5");
     expect(html).toContain("dBTP");
+  });
+
+  it("uses short readout labels with the long names as tooltips", () => {
+    const html = renderToString(<MasterMeter />);
+    expect(html).toContain("<span>TP</span>");
+    expect(html).toContain('title="True Peak (dBTP)"');
+    expect(html).toContain('title="Momentary (LUFS)"');
   });
 });

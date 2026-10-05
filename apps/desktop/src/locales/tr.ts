@@ -668,7 +668,7 @@ export const tr: Record<MessageKey, string> = {
   "partner.strength": "Güç",
   "partner.updatePlan": "Planı güncelle ve yeniden doğrula",
   "partner.retry": "Geçerli projede yeniden dene",
-  "partner.cancel": "Vazgeç",
+  "partner.cancel": "Vazgeç", "partner.stop": "Vazgeç", "partner.discardDraft": "Vazgeç",
   "partner.title": "Yapay zekâ partneri",
   "partner.settings": "Ayarlar",
   "partner.notConfigured": "Yapay zekâ partneri yapılandırılmadı.",

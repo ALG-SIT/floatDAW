@@ -16,7 +16,7 @@ Float DAWは、人間とAIが同じ編集言語（`Command`）を使って共同
 - AI Partnerによる編集案の生成と、採用前Draftとしての安全なプレビュー
 - MCP stdio / Streamable HTTPによる外部AIクライアント連携（外部操作は`ProposeOnly`）
 - ONNXを用いたローカルMLワーカーと、Python製の自己訓練パイプライン
-- `.floatproj`ディレクトリパッケージ、アトミック保存、履歴、復旧
+- `.floatproj`プロジェクト（macOSはディレクトリパッケージ、Windows/Linuxは単一ファイル。[ADR-0107](docs/adr/0107-single-file-project-container.md)）、アトミック保存、履歴、復旧
 
 ## アーキテクチャ
 

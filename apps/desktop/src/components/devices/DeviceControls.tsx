@@ -1,4 +1,5 @@
 import { useCallback, useId, useRef } from "react";
+import { NEG_INFINITY } from "../dbMapping";
 import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import Knob from "../Knob";
 import type { DeviceController, ParamValues } from "./useDeviceController";
@@ -142,7 +143,7 @@ export function LevelMeter({
         ))}
         {children}
       </div>
-      <span className="device-meter-value">{db <= floorDb + 0.05 ? "−∞" : db.toFixed(1)}</span>
+      <span className="device-meter-value">{db <= floorDb + 0.05 ? NEG_INFINITY : db.toFixed(1)}</span>
     </div>
   );
 }

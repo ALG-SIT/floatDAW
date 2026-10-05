@@ -722,6 +722,11 @@ pub enum DesktopError {
     /// The destructive-only façade received a safe batch.
     #[error("the batch does not contain a destructive command")]
     NotDestructive,
+    /// The single-file project could not be written from its working copy.
+    #[error(
+        "The project was saved to its working copy, but the project file could not be written. Check free space and write access, then save again."
+    )]
+    Container(#[from] float_persist::container::ContainerError),
     /// Input capture or recording finalization failed.
     #[error(transparent)]
     Recording(#[from] RecordingError),
@@ -830,6 +835,10 @@ pub struct DesktopFacade {
     service: Arc<EngineServiceThread>,
     tool_api: Arc<ToolApi>,
     project_dir: PathBuf,
+    /// Single-file `.floatproj` that explicit saves repack; `None` for directory projects.
+    container: Option<PathBuf>,
+    /// Serializes explicit saves so each packed container holds one committed save.
+    save_lock: Arc<Mutex<()>>,
     app_version: String,
     load_notice: Option<String>,
     saved_state: Arc<Mutex<SavedState>>,
@@ -845,6 +854,23 @@ impl DesktopFacade {
     /// Directory of the currently open project (diagnostics/log destination).
     pub fn project_dir(&self) -> &std::path::Path {
         &self.project_dir
+    }
+
+    /// Single-file project this session saves into, if the project is one.
+    pub fn container(&self) -> Option<&std::path::Path> {
+        self.container.as_deref()
+    }
+
+    /// Path the user opened: the single-file project, or the project directory.
+    pub fn document_path(&self) -> &std::path::Path {
+        self.container.as_deref().unwrap_or(&self.project_dir)
+    }
+
+    /// Marks this session as editing the working copy of a single-file project.
+    #[must_use]
+    pub fn with_container(mut self, container: Option<PathBuf>) -> Self {
+        self.container = container;
+        self
     }
 
     /// Returns true if there are unsaved changes.
@@ -949,6 +975,8 @@ impl DesktopFacade {
             service,
             tool_api,
             project_dir,
+            container: None,
+            save_lock: Arc::new(Mutex::new(())),
             app_version: app_version.into(),
             load_notice,
             saved_state: Arc::new(Mutex::new(SavedState {
@@ -1035,7 +1063,7 @@ impl DesktopFacade {
             .map_err(|_| DesktopError::StateLock)?
             .view(overview.revision);
         Ok(DesktopStateView {
-            project_path: self.project_dir.clone(),
+            project_path: self.document_path().to_path_buf(),
             load_notice: if snapshot.instrument_conflicts().is_empty() {
                 self.load_notice.clone()
             } else {
@@ -2425,9 +2453,15 @@ impl DesktopFacade {
     }
 
     fn save_project_result(&self) -> Result<float_engine::EngineSaveResult, DesktopError> {
+        let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
         let result = self
             .service
             .save_project(&self.project_dir, self.app_version.clone())?;
+        if let Some(container) = &self.container {
+            // Until the pack lands, the change is saved only in the working copy and the
+            // session stays dirty, so the next save retries the pack.
+            float_persist::container::pack_container(&self.project_dir, container)?;
+        }
         let revision = result.manifest().project_revision().get();
         self.saved_state
             .lock()

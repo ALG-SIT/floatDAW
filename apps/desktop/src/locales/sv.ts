@@ -668,7 +668,7 @@ export const sv: Record<MessageKey, string> = {
   "partner.strength": "Styrka",
   "partner.updatePlan": "Uppdatera och validera planen igen",
   "partner.retry": "Försök igen med aktuellt projekt",
-  "partner.cancel": "Avbryt",
+  "partner.cancel": "Avbryt", "partner.stop": "Avbryt", "partner.discardDraft": "Avbryt",
   "partner.title": "AI-partner",
   "partner.settings": "Inställningar",
   "partner.notConfigured": "AI-partner är inte konfigurerad.",

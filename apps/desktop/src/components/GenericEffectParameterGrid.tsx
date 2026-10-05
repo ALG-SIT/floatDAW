@@ -117,7 +117,7 @@ export default function GenericEffectParameterGrid({
                 }}
                 aria-label={t("plugins.clearSearch")}
               >
-                ✕
+                <Icon name="close" size={12} />
               </button>
             )}
           </div>
