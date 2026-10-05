@@ -310,3 +310,18 @@ body { min-width: 0; }
 .resizer-bottom::after { content: ""; position: absolute; left: 50%; top: 50%; width: 40px; height: 4px; transform: translate(-50%, -50%); border-radius: 2px; background: var(--line); opacity: .7; transition: opacity var(--motion-fast, 120ms), width var(--motion-fast, 120ms); }
 .resizer-bottom:hover, .resizer-bottom:focus-visible { background: transparent; }
 .resizer-bottom:hover::after, .resizer-bottom:focus-visible::after { opacity: 1; width: 72px; background: var(--text-secondary); }
+
+/* The retry banner must float over the lanes: as an in-flow button it pushed the sticky
+   ruler 30px below the pinned header and painted the ruler twice. */
+.timeline-peak-error { position: absolute; z-index: 7; top: 54px; right: 12px; height: 22px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-1); color: var(--text-secondary); font-size: 11px; box-shadow: 0 2px 8px var(--shadow-color); }
+
+/* The context panel is ~380px wide: five columns (gain + two fades with curves) overflowed it. */
+.ai-pane .clip-inspector .mix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* Clip gain already sits in the inspector summary above; do not show a second knob. */
+.ai-pane .clip-inspector .mix-grid > .clip-gain-knob { display: none; }
+.ai-pane .clip-inspector .mix-grid input, .ai-pane .clip-inspector .mix-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* Partner chat: the message list and composer read as one framed box. The 8px gap and the
+   full-width blur fade used to break/blur the side borders right above the target row. */
+.ai-pane .ai-chat-composer { margin-top: 0; }
+.ai-pane .ai-chat-composer::before { left: 1px; right: 1px; }

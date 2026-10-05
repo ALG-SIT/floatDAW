@@ -1601,7 +1601,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved ?? PIANO_ROLL_MIN_DOCK_HEIGHT, initialEditorHeight);
+    // Tall windows have room for the whole channel strip; short ones keep the compact 280px dock.
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.3)));
+    return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
   useEffect(() => {

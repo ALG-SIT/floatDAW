@@ -125,7 +125,8 @@
 .device-card.dragging { opacity: 0.4; }
 .device-card.drop-target { outline: 2px dashed var(--accent, var(--info)); outline-offset: 2px; }
 .device-card-badges { display: flex; gap: 4px; flex-wrap: wrap; }
-.device-badge { font-size: 8px; padding: 1px 5px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
+.device-card .device-badge { position: static; font-size: 9px; line-height: 14px; padding: 0 6px; border-radius: 8px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--line); }
+.device-card .device-card-actions > button { font-size: 11px; min-height: 24px; padding: 2px 6px; }
 .device-card-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-card-actions { display: flex; gap: 4px; }
 .rack-device .device-card-actions > button { width: auto; flex: 1; }

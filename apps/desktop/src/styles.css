@@ -1642,6 +1642,8 @@ p {
   background: var(--surface-2);
   box-shadow: 0 -8px 18px color-mix(in srgb, var(--shadow-color) 45%, transparent);
 }
+/* Keep the header × reachable while the long AI tab scrolls. */
+.settings-dialog > .modal-header { position: sticky; top: -24px; z-index: 4; margin: -24px -24px 12px; padding: 16px 24px 10px; background: inherit; }
 .settings-tabs { display: flex; gap: 4px; margin-bottom: 12px; }
 .settings-tabs button.active { background: var(--accent, var(--info-soft)); color: var(--text-primary); }
 .settings-section { display: flex; flex-direction: column; gap: 8px; }

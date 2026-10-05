@@ -92,12 +92,12 @@
 /* Fader + meter */
 .dock-content .mixer-strips .channel-strip > .channel-fader {
   grid-column: 2; grid-row: 3; align-self: stretch; justify-self: start;
-  display: flex; gap: 6px; height: auto; min-height: 104px; min-width: 0; width: 100%;
+  display: flex; gap: 6px; height: auto; min-height: 90px; min-width: 0; width: 100%;
 }
 .dock-content .mixer-strips .fader-control {
   flex: 0 0 auto;
   display: grid; grid-template-columns: 20px 24px; grid-template-rows: minmax(0, 1fr) 20px;
-  height: 100%; min-height: 96px; width: 44px;
+  height: 100%; min-height: 84px; width: 44px;
 }
 .dock-content .mixer-strips .fader-scale { grid-column: 1; grid-row: 1; margin: 4px 0; }
 .dock-content .mixer-strips .fader-scale i {
