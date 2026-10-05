@@ -655,7 +655,7 @@ export const ko: Record<MessageKey, string> = {
   "browser.loopLibrary": "루프 라이브러리", "browser.chooseLoopFolder": "WAV 루프 폴더 선택", "browser.previewLoop": "{name} 미리 듣기", "browser.addLoop": "{name} 타임라인에 추가", "browser.audioLoop": "오디오 루프",
   "aiDock.label": "Float AI에게 요청", "aiDock.placeholder": "예: 보컬을 조금 앞으로", "aiDock.target": "대상", "aiDock.noTarget": "트랙 또는 클립 선택", "aiDock.projectTarget": "프로젝트 · 새 트랙", "aiDock.newTrackName": "AI 아이디어", "aiDock.plan": "계획 만들기", "aiDock.openPlans": "AI 계획 열기",
   "aiDock.chooseTarget": "AI 계획 전에 트랙이나 클립을 선택하세요.", "aiDock.planReady": "{target}에 대한 검증된 계획을 확인할 수 있습니다.",
-  "partner.planTitle": "편집 가능한 계획", "partner.strength": "강도", "partner.updatePlan": "계획 업데이트 및 재검증", "partner.retry": "현재 프로젝트에서 다시 시도", "partner.cancel": "취소",
+  "partner.planTitle": "편집 가능한 계획", "partner.strength": "강도", "partner.updatePlan": "계획 업데이트 및 재검증", "partner.retry": "현재 프로젝트에서 다시 시도", "partner.cancel": "취소", "partner.stop": "취소", "partner.discardDraft": "취소",
   "partner.title": "AI 파트너",
   "partner.settings": "설정",
   "partner.notConfigured": "AI 파트너가 설정되지 않았습니다.",

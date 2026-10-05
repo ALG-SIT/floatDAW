@@ -668,7 +668,7 @@ export const de: Record<MessageKey, string> = {
   "browser.loopLibrary": "Loop-Bibliothek", "browser.chooseLoopFolder": "Ordner mit WAV-Loops auswählen", "browser.previewLoop": "{name} vorhören", "browser.addLoop": "{name} zur Timeline hinzufügen", "browser.audioLoop": "Audio-Loop",
   "aiDock.label": "Float AI fragen", "aiDock.placeholder": "z. B. Gesang etwas nach vorne bringen", "aiDock.target": "Ziel", "aiDock.noTarget": "Spur oder Clip auswählen", "aiDock.projectTarget": "Projekt · neue Spur", "aiDock.newTrackName": "KI-Idee", "aiDock.plan": "Plan erstellen", "aiDock.openPlans": "KI-Pläne öffnen",
   "aiDock.chooseTarget": "Wähle vor dem KI-Plan eine Spur oder einen Clip.", "aiDock.planReady": "Ein geprüfter Plan für {target} ist bereit.",
-  "partner.planTitle": "Bearbeitbarer Plan", "partner.strength": "Stärke", "partner.updatePlan": "Plan aktualisieren und erneut prüfen", "partner.retry": "Im aktuellen Projekt erneut versuchen", "partner.cancel": "Abbrechen",
+  "partner.planTitle": "Bearbeitbarer Plan", "partner.strength": "Stärke", "partner.updatePlan": "Plan aktualisieren und erneut prüfen", "partner.retry": "Im aktuellen Projekt erneut versuchen", "partner.cancel": "Abbrechen", "partner.stop": "Abbrechen", "partner.discardDraft": "Abbrechen",
   "partner.title": "AI-Partner",
   "partner.settings": "Einstellungen",
   "partner.notConfigured": "AI-Partner ist nicht konfiguriert.",

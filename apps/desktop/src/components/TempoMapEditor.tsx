@@ -70,7 +70,7 @@ export function TempoMapEditor({ changes, busy, currentBpm, t, onAdd, onSetBpm, 
   const formActions = (
     <>
       <button type="submit" className="btn-confirm" disabled={busy}>{t("tempomap.apply")}</button>
-      <button type="button" onClick={cancel}>{t("tempomap.cancel")}</button>
+      <button type="button" disabled={busy} onClick={cancel}>{t("tempomap.cancel")}</button>
       {error && <span className="tempo-map-error" role="alert">{error}</span>}
     </>
   );

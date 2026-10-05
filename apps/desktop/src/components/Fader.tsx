@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, snapDb, unitToDb } from "./dbMapping";
+import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, NEG_INFINITY, snapDb, unitToDb } from "./dbMapping";
 import { useI18n } from "../i18n";
 
 interface Props {

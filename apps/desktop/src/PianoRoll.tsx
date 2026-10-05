@@ -1402,9 +1402,9 @@ export function PianoRoll({
             >
               <option value="off">{t("timeline.snapOff")}</option>
               <option value="auto">{t("piano.snapAuto")}</option>
-              <option value="bar">Bar</option>
+              <option value="bar">{t("piano.snapBar")}</option>
               <option value="1/2">1/2</option>
-              <option value="beat">1/4 (Beat)</option>
+              <option value="beat">{t("piano.snapBeat")}</option>
               <option value="1/8">1/8</option>
               <option value="1/16">1/16</option>
               <option value="1/32">1/32</option>

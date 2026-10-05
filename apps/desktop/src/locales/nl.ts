@@ -679,7 +679,7 @@ export const nl: Record<MessageKey, string> = {
   "partner.strength": "Sterkte",
   "partner.updatePlan": "Plan bijwerken en opnieuw valideren",
   "partner.retry": "Opnieuw proberen op huidig project",
-  "partner.cancel": "Annuleer",
+  "partner.cancel": "Annuleer", "partner.stop": "Annuleer", "partner.discardDraft": "Annuleer",
   "partner.title": "AI-partner",
   "partner.settings": "Instellingen",
   "partner.notConfigured": "AI-partner is niet geconfigureerd.",

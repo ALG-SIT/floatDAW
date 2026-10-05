@@ -27,6 +27,21 @@ export function snapDb(db: number, threshold = 0.7): number {
   return db;
 }
 
+/** Single glyph for "no signal" (U+2212 MINUS SIGN + INFINITY), shared by every meter/fader readout. */
+export const NEG_INFINITY = "−∞";
+/** Placeholder for loudness values that have not been measured yet. */
+export const NO_READING = "—";
+
 export function formatDb(db: number): string {
-  return db <= FADER_MIN_DB ? "−∞" : `${db > 0 ? "+" : ""}${db.toFixed(1)}`;
+  return db <= FADER_MIN_DB ? NEG_INFINITY : `${db > 0 ? "+" : ""}${db.toFixed(1)}`;
+}
+
+/**
+ * Loudness/peak readout. At or below `floor` (or non-finite) there is no signal:
+ * shows `empty` (default "−∞"). Integrated/short-term readouts pass NO_READING
+ * because "−∞ LUFS" is meaningless before anything has been measured.
+ */
+export function formatLevelReadout(value: number, floor = -70, empty: string = NEG_INFINITY): string {
+  if (!Number.isFinite(value) || value <= floor) return empty;
+  return value.toFixed(1);
 }
