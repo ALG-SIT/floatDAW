@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { CloseButton } from "./CloseButton";
 import { useI18n } from "../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type { ProjectTemplateEntry } from "../types";
@@ -68,17 +69,9 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
         data-testid="save-template-dialog"
         tabIndex={-1}
       >
-        <div className="save-template-header">
+        <div className="save-template-header modal-header">
           <h2 id="save-template-title">{t("template.saveTitle")}</h2>
-          <button
-            type="button"
-            className="modal-close"
-            disabled={busy}
-            onClick={onClose}
-            aria-label={t("settings.close")}
-          >
-            ✕
-          </button>
+          <CloseButton label={t("common.close")} disabled={busy} onClick={onClose} />
         </div>
 
         <form onSubmit={handleSubmit} className="save-template-form">
@@ -125,14 +118,6 @@ export function SaveTemplateModal({ onClose, onSaved }: SaveTemplateModalProps) 
           </div>
 
           <div className="export-actions save-template-actions">
-            <button
-              type="button"
-              className="startup-hub-btn"
-              disabled={busy}
-              onClick={onClose}
-            >
-              <span>{t("settings.close")}</span>
-            </button>
             <button
               type="submit"
               className="btn-confirm"

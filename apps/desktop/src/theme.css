@@ -25,6 +25,11 @@
   --mint: var(--success);
   --scrim: rgb(41 38 33 / 25%);
   --shadow-color: rgb(56 44 36 / 18%);
+  /* Deterministic stacking: popovers < modals < nested modals < toasts. */
+  --z-popover: 1000;
+  --z-modal: 1100;
+  --z-modal-nested: 1200;
+  --z-toast: 1300;
 }
 
 /* Shared dialogs inherit the theme, including titles, tabs, errors and progress. */
@@ -159,8 +164,15 @@
 .settings-feedback { min-height: 32px; margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .settings-feedback p { margin: 4px 0; }
 .settings-modal { width: min(560px,100%); max-height: calc(100dvh - 48px); padding: 20px; border-radius: 16px; box-sizing: border-box; display: flex; flex-direction: column; }
-.settings-modal .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
-.settings-modal .modal-header h2 { margin: 0; font-size: 18px; }
+.modal-header, .settings-modal .modal-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.modal-header h2, .settings-modal .modal-header h2 { margin: 0; font-size: 18px; }
+.modal-header .close-button { margin-left: auto; flex: 0 0 auto; }
+.close-button { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; color: var(--text-secondary); background: transparent; cursor: pointer; }
+.close-button:hover:not(:disabled) { color: var(--text-primary); background: var(--surface-3); }
+.close-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.close-button:disabled { opacity: .45; cursor: not-allowed; }
+.close-button-sm { width: 22px; height: 22px; border-radius: 4px; }
+.notice-dismiss { margin-left: auto; align-self: flex-start; }
 .settings-modal .modal-body { min-height: 0; overflow: auto; }
 .settings-modal .modal-footer { display: flex; justify-content: flex-end; padding-top: 12px; }
 .synth-editor { gap: 6px; margin-top: 6px; }
@@ -179,7 +191,6 @@
 .plugins-settings-section { display: flex; flex-direction: column; gap: 12px; }
 .plugins-banner { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
 .plugins-banner.danger { background: var(--danger-soft); color: var(--danger); }
-.plugins-banner-dismiss { background: transparent; border: none; cursor: pointer; color: inherit; margin-left: auto; }
 
 .plugins-top-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .plugins-scan-info { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-secondary); }

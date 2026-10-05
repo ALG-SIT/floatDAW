@@ -15,6 +15,7 @@ import type {
   TemplateItem,
 } from "../types";
 import { invoke } from "@tauri-apps/api/core";
+import { CloseButton } from "./CloseButton";
 
 export type StartupHubTab = "home" | "recent" | "templates" | "samples";
 
@@ -384,14 +385,7 @@ export function StartupHub({
               </button>
             )}
             {onClearError && (
-              <button
-                type="button"
-                className="startup-hub-search-clear"
-                onClick={onClearError}
-                aria-label={t("hub.closeError")}
-              >
-                <Icon name="close" size={14} />
-              </button>
+              <CloseButton size="sm" className="notice-dismiss" label={t("hub.closeError")} onClick={onClearError} />
             )}
           </div>
         )}
@@ -888,16 +882,9 @@ export function StartupHub({
           aria-labelledby="settings-error-dialog-title"
         >
           <div className="export-dialog-content settings-dialog">
-            <div className="settings-header">
+            <div className="settings-header modal-header">
               <h2 id="settings-error-dialog-title">{t("settings.title")}</h2>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={closeSettings}
-                aria-label={t("settings.close")}
-              >
-                ✕
-              </button>
+              <CloseButton label={t("common.close")} onClick={closeSettings} />
             </div>
             <div className="settings-section">
               <div
@@ -920,13 +907,6 @@ export function StartupHub({
                 >
                   <Icon name="refresh" size={14} />
                   <span>{t("settings.retry")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="startup-hub-btn"
-                onClick={closeSettings}
-                >
-                  <span>{t("settings.close")}</span>
                 </button>
               </div>
             </div>

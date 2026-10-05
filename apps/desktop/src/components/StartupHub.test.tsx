@@ -386,6 +386,15 @@ describe("StartupHub", () => {
     expect(errorDialog).not.toBeNull();
     expect(errorDialog?.textContent).toContain("Disk read error: settings.json corrupted");
     expect(container.textContent).toContain("Retry loading");
+
+    // One header x closes the dialog; the duplicate footer "Close" button is gone.
+    const dialog = container.querySelector<HTMLElement>("[role='dialog']")!;
+    const closeButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button"))
+      .filter((button) => button.textContent?.trim() === "Close" || button.getAttribute("aria-label") === "Close");
+    expect(closeButtons).toHaveLength(1);
+    expect(closeButtons[0].closest(".modal-header")).not.toBeNull();
+    await act(async () => closeButtons[0].click());
+    expect(container.querySelector('[data-testid="settings-load-error"]')).toBeNull();
   });
 
   it("allows closing settings while read-only settings and device loading is pending", async () => {
@@ -621,7 +630,7 @@ describe("StartupHub", () => {
     });
     expect(onRetry).toHaveBeenCalled();
 
-    const closeBtn = banner?.querySelector<HTMLButtonElement>(".startup-hub-search-clear");
+    const closeBtn = banner?.querySelector<HTMLButtonElement>(".notice-dismiss");
     await act(async () => {
       closeBtn?.click();
     });

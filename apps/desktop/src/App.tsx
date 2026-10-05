@@ -165,6 +165,7 @@ import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
 import type { AbstractControl } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
+import { CloseButton } from "./components/CloseButton";
 import { formatPluginIdName } from "./components/PluginEditorPage";
 export { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import {
@@ -1539,7 +1540,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const closeContext = useCallback(() => { setContextOpen(false); panelOpener.current?.focus(); }, []);
   useEffect(() => {
     if (!contextOpen) return;
-    document.querySelector<HTMLButtonElement>(".context-close")?.focus();
+    document.querySelector<HTMLButtonElement>(".context-header .close-button")?.focus();
     const close = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeContext(); }
     };
@@ -2202,6 +2203,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [isSaving, setIsSaving] = useState(false);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
+  /** The project load notice the user dismissed; a different notice text shows again. */
+  const [dismissedLoadNotice, setDismissedLoadNotice] = useState<string | null>(null);
   // Destructive edits are undoable, so they run immediately and offer Undo
   // instead of interrupting with a blocking confirmation dialog.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
@@ -3581,6 +3584,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           onMix={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
           onAskAI={() => { setShowProjectStart(false); revealContextPanel("partner"); }}
           onBlank={() => setShowProjectStart(false)}
+          onClose={() => setShowProjectStart(false)}
           onGuidedTemplate={() => void startGuidedTemplate()}
         />
       )}
@@ -3596,7 +3600,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <button className="icon-button pane-close-btn" onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} aria-label={t("browser.close")}><Icon name="close" /></button>
+          <CloseButton className="pane-close-btn" label={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} />
           <label className="search-field">
             <Icon name="search" />
             <input
@@ -4484,7 +4488,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
         <div className="context-header">
           <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
-          <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
+          <CloseButton className="context-close" label={t("song.close")} onClick={closeContext} />
         </div>
         <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -5160,15 +5164,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       </aside>
       <footer className="status-bar">
         <div className="session-notices">
-        {ui.project.load_notice && (
-          <div className="notice">{ui.project.load_notice}</div>
+        {ui.project.load_notice && ui.project.load_notice !== dismissedLoadNotice && (
+          <div className="notice" role="status">
+            <span>{ui.project.load_notice}</span>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => setDismissedLoadNotice(ui.project?.load_notice ?? null)} />
+          </div>
         )}
         {templateNotice && (
           <div className="notice" role="status">
             <span>{templateNotice}</span>
-            <button onClick={() => setTemplateNotice(null)} aria-label={t("error.dismiss")}>
-              <Icon name="close" />
-            </button>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => setTemplateNotice(null)} />
           </div>
         )}
         {undoNotice && (
@@ -5178,12 +5183,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               dismissUndoNotice();
               void run(() => invoke("undo"));
             }}>{t("transport.undo")}</button>
-            <button onClick={dismissUndoNotice} aria-label={t("error.dismiss")}>
-              <Icon name="close" />
-            </button>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={dismissUndoNotice} />
           </div>
         )}
-        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
+        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => dispatch({ type: "error", error: null })} /></div>}
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
             {t("sync.stale")}
@@ -5285,7 +5288,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
           <div ref={exportFocus.dialogRef} onKeyDown={exportFocus.onKeyDown} tabIndex={-1} className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
-            <h3 id="export-title">{t("export.title")}</h3>
+            <div className="modal-header export-dialog-header">
+              <h3 id="export-title">{t("export.title")}</h3>
+              <CloseButton label={t("export.close")} disabled={isExporting} onClick={() => { setShowExportDialog(false); setExportProgress(null); }} />
+            </div>
 
             <div className="export-fields">
               <div className="export-field">
@@ -5424,14 +5430,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   {t("export.cancel")}
                 </button>
               )}
-              {!isExporting && (
-                <button className="btn-cancel" onClick={() => {
-                  setShowExportDialog(false);
-                  setExportProgress(null);
-                }}>
-                  {t("export.close")}
-                </button>
-              )}
               <button
                 className="btn-confirm"
                 disabled={isExporting || !exportConfig.output_path}
@@ -5500,13 +5498,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       )}
       {showShortcutsHelp && <ShortcutsDialog t={t} onClose={() => setShowShortcutsHelp(false)} />}
       {showCloudConsentWarning && (
-        <div className="export-dialog-backdrop" style={{ zIndex: 9999 }} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
-          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "450px" }}>
-            <h3>{t("ai.consentTitle")}</h3>
-            <p style={{ margin: "12px 0", fontSize: "13px", lineHeight: "1.4" }}>
+        <div className="export-dialog-backdrop cloud-consent-backdrop" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
+          <div className="export-dialog-content cloud-consent-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-consent-title" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header export-dialog-header">
+              <h3 id="cloud-consent-title">{t("ai.consentTitle")}</h3>
+              <CloseButton label={t("common.close")} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }} />
+            </div>
+            <p className="cloud-consent-body">
               {t("ai.consentBody")}
             </p>
-            <div className="export-actions" style={{ display: "flex", gap: "12px", justifyContent: "flex-end", marginTop: "16px" }}>
+            <div className="export-actions cloud-consent-actions">
               <button className="btn-cancel" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>{t("ai.consentCancel")}</button>
               <button className="btn-confirm" onClick={handleCloudConsentAgree}>{t("ai.consentAgree")}</button>
             </div>

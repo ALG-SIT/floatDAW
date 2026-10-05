@@ -2,6 +2,7 @@
 export const en = {
   // Common
   "common.na": "n/a",
+  "common.close": "Close",
   "ui.comingSoon": "Coming soon",
 
   "knob.help": "Drag up or down · Shift: fine adjustment · Double-click: reset · Click value to type",

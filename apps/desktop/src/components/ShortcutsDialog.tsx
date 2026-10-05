@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from "react";
 import type { MessageKey } from "../locales/en";
 import { useModalFocus } from "../useModalFocus";
 import { Icon } from "./Icon";
+import { CloseButton } from "./CloseButton";
 
 /** Modifier-aware key description. `primary` is ⌘ on macOS and Ctrl elsewhere. */
 export interface ShortcutKeys {
@@ -126,7 +127,7 @@ export function ShortcutsDialog({ t, onClose }: ShortcutsDialogProps) {
       <div ref={dialogRef} className="settings-modal shortcuts-dialog" role="dialog" aria-modal="true" aria-labelledby={`${id}-title`} tabIndex={-1} onKeyDown={onKeyDown}>
         <div className="modal-header">
           <h2 id={`${id}-title`}>{t("shortcuts.title")}</h2>
-          <button className="close-button" aria-label={t("shortcuts.close")} title={t("shortcuts.close")} onClick={onClose}><Icon name="close" /></button>
+          <CloseButton label={t("shortcuts.close")} onClick={onClose} />
         </div>
         <label className="shortcuts-search">
           <Icon name="search" size={14} />

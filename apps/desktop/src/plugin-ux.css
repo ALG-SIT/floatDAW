@@ -2,7 +2,7 @@
 .plugin-ux-picker-anchor { display: none; }
 .effect-browser.plugin-ux-picker {
   position: fixed;
-  z-index: 1000;
+  z-index: var(--z-popover);
   width: min(360px, calc(100vw - 16px));
   max-height: min(420px, calc(100vh - 16px));
   margin: 0;

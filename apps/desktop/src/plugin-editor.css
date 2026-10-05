@@ -84,27 +84,6 @@
   background: var(--surface-2, #292c34);
 }
 
-.plugin-editor-header-close-btn {
-  background: transparent;
-  border: 1px solid var(--line, #33363f);
-  color: var(--text-secondary, #9da3af);
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  font-size: 14px;
-  transition: all 0.15s ease;
-}
-
-.plugin-editor-header-close-btn:hover {
-  background: var(--surface-2, #292c34);
-  color: var(--text-primary, #ffffff);
-  border-color: var(--line-soft, #4f535d);
-}
-
 /* Error banner */
 .plugin-editor-error-banner {
   display: flex;
@@ -120,15 +99,6 @@
 
 .plugin-editor-error-text {
   flex: 1;
-}
-
-.plugin-editor-error-dismiss {
-  background: transparent;
-  border: none;
-  color: #ffb4b4;
-  cursor: pointer;
-  padding: 2px 6px;
-  font-size: 14px;
 }
 
 /* Fallback notice banner */
@@ -296,7 +266,6 @@
   }
 }
 
-.plugin-editor-header-close-btn:focus-visible,
 .plugin-editor-close-btn:focus-visible,
 .plugin-editor-param-item input:focus-visible,
 .synth-waveforms button:focus-visible {
@@ -311,7 +280,6 @@
     border-top-color: var(--accent, #3b82f6);
     opacity: 0.8;
   }
-  .plugin-editor-header-close-btn,
   .plugin-editor-close-btn,
   .synth-waveforms button {
     transition: none !important;

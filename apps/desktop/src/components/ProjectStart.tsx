@@ -1,4 +1,5 @@
 import { Icon } from "./Icon";
+import { CloseButton } from "./CloseButton";
 import { useI18n } from "../i18n";
 import { useEffect, useRef } from "react";
 
@@ -11,6 +12,8 @@ export interface ProjectStartProps {
   onAskAI: () => void;
   onBlank: () => void;
   onGuidedTemplate: () => void;
+  /** Dismiss the dialog without creating anything (× button and Escape). */
+  onClose: () => void;
 }
 
 /** Purpose-first entry surface shown only for an initial empty project. */
@@ -23,12 +26,13 @@ export function ProjectStart({
   onAskAI,
   onBlank,
   onGuidedTemplate,
+  onClose,
 }: ProjectStartProps) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    dialogRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    dialogRef.current?.querySelector<HTMLButtonElement>(".project-start-grid button")?.focus();
     return () => previous?.focus();
   }, []);
   const options = [
@@ -43,13 +47,14 @@ export function ProjectStart({
   return (
     <div className="project-start-backdrop">
       <section ref={dialogRef} className="project-start" role="dialog" aria-modal="true" aria-labelledby="project-start-title" onKeyDown={(event) => {
-        if (event.key === "Escape") { event.preventDefault(); onBlank(); return; }
+        if (event.key === "Escape") { event.preventDefault(); onClose(); return; }
         if (event.key !== "Tab") return;
         const buttons = Array.from(dialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
         if (buttons.length === 0) return;
         if (event.shiftKey && document.activeElement === buttons[0]) { event.preventDefault(); buttons[buttons.length - 1].focus(); }
         else if (!event.shiftKey && document.activeElement === buttons[buttons.length - 1]) { event.preventDefault(); buttons[0].focus(); }
       }}>
+        <CloseButton className="project-start-close" label={t("common.close")} onClick={onClose} />
         <span className="project-start-mark" aria-hidden="true">F</span>
         <p className="eyebrow">FLOAT</p>
         <h2 id="project-start-title">{t("projectStart.title")}</h2>

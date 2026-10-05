@@ -452,7 +452,7 @@ describe("PluginEditorPage", () => {
 
     await renderPage();
 
-    const closeBtn = container.querySelector(".plugin-editor-header-close-btn") as HTMLButtonElement;
+    const closeBtn = container.querySelector("header button.close-button") as HTMLButtonElement;
     expect(closeBtn).toBeTruthy();
 
     await act(async () => {
