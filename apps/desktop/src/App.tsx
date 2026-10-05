@@ -160,6 +160,7 @@ import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
 import { TransportOptions } from "./components/TransportOptions";
+import { AudioEventHistory } from "./components/AudioEventHistory";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
@@ -2065,8 +2066,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     return () => window.clearInterval(timer);
   }, []);
 
+  const [syncRetrying, setSyncRetrying] = useState(false);
   const retrySync = useCallback(() => {
-    void resyncRef.current!.requestResync("manual");
+    setSyncRetrying(true);
+    void Promise.resolve(resyncRef.current!.requestResync("manual")).finally(() => setSyncRetrying(false));
   }, []);
 
   const refreshExpensiveMetadata = useCallback(async () => {
@@ -3983,6 +3986,40 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             />
             {t("transport.tempo")}
           </label>
+          <TransportOptions
+            className="tempo-map-popover"
+            icon="tempo"
+            label={ui.project.tempo_changes.length === 0 ? t("tempomap.openHint") : ui.project.tempo_changes.length === 1
+              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
+              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
+            badge={ui.project.tempo_changes.length}
+          >
+            <div className="transport-options-popover tempo-map-panel">
+              <strong className="tempo-map-title">{t("tempomap.title")}</strong>
+            <TempoMapEditor
+              changes={ui.project.tempo_changes}
+              busy={ui.busy}
+              currentBpm={ui.project.tempo_bpm}
+              t={t}
+              onAdd={(beat, bpm) => void applyBatch({
+                label: t("cmd.addTempoBpm", { bpm }),
+                commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
+              })}
+              onSetBpm={(id, bpm) => void applyBatch({
+                label: t("cmd.setTempoBpm", { bpm }),
+                commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
+              })}
+              onMove={(id, beat) => void applyBatch({
+                label: t("cmd.moveTempoChange"),
+                commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
+              })}
+              onDelete={id => void applyBatch({
+                label: t("cmd.deleteTempoChange"),
+                commands: [{ kind: "delete_tempo_change", payload: { id } }],
+              })}
+            />
+            </div>
+          </TransportOptions>
           <span className="spacer" />
           <div className="transport-group transport-actions">
             <button
@@ -4011,35 +4048,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </nav>
         </div>
 
-        <details className="tempo-map-editor">
-          <summary>
-            {ui.project.tempo_changes.length === 1
-              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
-              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
-          </summary>
-          <TempoMapEditor
-            changes={ui.project.tempo_changes}
-            busy={ui.busy}
-            currentBpm={ui.project.tempo_bpm}
-            t={t}
-            onAdd={(beat, bpm) => void applyBatch({
-              label: t("cmd.addTempoBpm", { bpm }),
-              commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
-            })}
-            onSetBpm={(id, bpm) => void applyBatch({
-              label: t("cmd.setTempoBpm", { bpm }),
-              commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
-            })}
-            onMove={(id, beat) => void applyBatch({
-              label: t("cmd.moveTempoChange"),
-              commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
-            })}
-            onDelete={id => void applyBatch({
-              label: t("cmd.deleteTempoChange"),
-              commands: [{ kind: "delete_tempo_change", payload: { id } }],
-            })}
-          />
-        </details>
 
         <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
 
@@ -4049,9 +4057,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
-              <span>
-                rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
-              </span>
             </div>
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
@@ -4483,7 +4488,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
       <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
         <div className="context-header">
-          <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
+          <div><h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
           <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
         </div>
         <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
@@ -4582,7 +4587,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                             <strong>{aiStageLabel(aiStage, t)}</strong>
                             <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
-                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.cancel")} title={t("partner.cancel")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                         </div>
                       ) : (
                         <>
@@ -4655,7 +4660,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
                   <label className="ai-scope-select">
                     <span>{t("ai.scopeMode")}</span>
-                    <select aria-label={t("ai.scopeMode")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
+                    <select aria-label={t("ai.scopeMode")} title={t(effectiveAiScopeMode === "selection" ? "ai.scopeSelectionOption" : "ai.scopeProjectOption")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
                       <option value="project">{t("ai.scopeProjectOption")}</option>
                       <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
                     </select>
@@ -4967,7 +4972,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         await invoke("cancel_draft", { draftId: draft.draft_id });
                         await refreshDraftProjection();
                       }, false)}
-                    >{t("partner.cancel")}</button>
+                    >{t("partner.discardDraft")}</button>
                   </div>
                 </article>
               ))
@@ -5187,16 +5192,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
             {t("sync.stale")}
-            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
+            <button className="notice-action" disabled={syncRetrying} onClick={retrySync}>{syncRetrying ? t("sync.retrying") : t("sync.retry")}</button>
           </div>
         )}
         </div>
         <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
-          <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
-          <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
-        </details>
+        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><AudioEventHistory events={backend?.events ?? []} />
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">

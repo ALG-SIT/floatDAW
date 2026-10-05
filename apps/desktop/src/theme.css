@@ -103,11 +103,11 @@
 .arrangement-grid { grid-template-columns: 180px minmax(0,1fr); }
 .track-header-title { flex-basis: 18px; min-height: 18px; }
 .track-header-controls { grid-template-columns: 80px repeat(4,18px); grid-template-rows: 26px 18px; gap: 2px; flex: 0 0 46px; min-height: 46px; }
-.track-mix-knobs { grid-column: 1; grid-row: 1 / 3; display: flex; align-items: start; }
-.track-mix-knobs .knob-control.small { min-width: 40px; }
+.track-mix-knobs { grid-column: 1; grid-row: 1 / 3; display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; }
+.track-mix-knobs .knob-control.small { min-width: 0; }
+.track-mix-knobs .knob-value { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .track-mix-knobs .knob-body { width: 26px; height: 26px; }
 .track-header-controls > button { width: 18px; height: 22px; min-height: 22px; align-self: center; }
-.track-header-controls .track-input-select { grid-column: 2 / -1; grid-row: 2; padding: 0; font-size: 9px; }
 .track-header { padding-top: 4px; padding-bottom: 4px; }
 /* The 80px knob group, four 18px buttons and gaps need 160px. Keep them
    within the 180px lane after its border and padding, including the arm button. */

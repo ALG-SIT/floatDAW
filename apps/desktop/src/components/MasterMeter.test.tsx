@@ -9,7 +9,10 @@ describe("MasterMeter Component", () => {
   it("renders correctly with null data (defaults)", () => {
     const html = renderToString(<MasterMeter  />);
     expect(html).toContain("master-meter-container");
-    expect(html).toContain("-∞");
+    expect(html).toContain("−∞");
+    expect(html).not.toContain("-∞");
+    // Integrated loudness is unmeasured, not minus infinity.
+    expect(html).toMatch(/integrated-value">—</);
   });
 
   it("renders correctly with specific values", () => {

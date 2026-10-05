@@ -668,7 +668,7 @@ export const it: Record<MessageKey, string> = {
   "partner.strength": "Intensità",
   "partner.updatePlan": "Aggiorna e riconvalida il piano",
   "partner.retry": "Riprova sul progetto attuale",
-  "partner.cancel": "Annulla",
+  "partner.cancel": "Annulla", "partner.stop": "Annulla", "partner.discardDraft": "Annulla",
   "partner.title": "Partner IA",
   "partner.settings": "Impostazioni",
   "partner.notConfigured": "Il partner IA non è configurato.",

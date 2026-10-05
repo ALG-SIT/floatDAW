@@ -668,7 +668,7 @@ export const vi: Record<MessageKey, string> = {
   "partner.strength": "Cường độ",
   "partner.updatePlan": "Cập nhật và xác thực lại kế hoạch",
   "partner.retry": "Thử lại trên dự án hiện tại",
-  "partner.cancel": "Hủy",
+  "partner.cancel": "Hủy", "partner.stop": "Hủy", "partner.discardDraft": "Hủy",
   "partner.title": "Cộng sự AI",
   "partner.settings": "Cài đặt",
   "partner.notConfigured": "Chưa cấu hình Cộng sự AI.",

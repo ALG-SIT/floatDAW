@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, unitToDb, UNITY_POSITION } from "./dbMapping";
+import { dbToUnit, FADER_MAX_DB, FADER_MIN_DB, formatDb, formatLevelReadout, NEG_INFINITY, NO_READING, unitToDb, UNITY_POSITION } from "./dbMapping";
+
+describe("level readouts", () => {
+  it("uses the single U+2212 minus-infinity glyph everywhere", () => {
+    expect(NEG_INFINITY).toBe("−∞");
+    expect(formatDb(-Infinity)).toBe(NEG_INFINITY);
+    expect(formatLevelReadout(-70)).toBe(NEG_INFINITY);
+    expect(formatLevelReadout(Number.NaN)).toBe(NEG_INFINITY);
+    expect(formatLevelReadout(-70, -70, NO_READING)).toBe("—");
+    expect(formatLevelReadout(-12.34)).toBe("-12.3");
+  });
+});
 
 describe("dB fader mapping", () => {
   it("places unity near 78% of travel", () => expect(dbToUnit(0)).toBeCloseTo(UNITY_POSITION));

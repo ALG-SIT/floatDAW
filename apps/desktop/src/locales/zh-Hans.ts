@@ -668,7 +668,7 @@ export const zhHans: Record<MessageKey, string> = {
   "partner.strength": "强度",
   "partner.updatePlan": "更新并重新验证计划",
   "partner.retry": "在当前项目上重试",
-  "partner.cancel": "取消",
+  "partner.cancel": "取消", "partner.stop": "取消", "partner.discardDraft": "取消",
   "partner.title": "AI 搭档",
   "partner.settings": "设置",
   "partner.notConfigured": "尚未配置 AI 搭档。",
