@@ -1101,6 +1101,7 @@ export const ja: Record<MessageKey, string> = {
   "cmd.legatoMidiNotes": "MIDIノートをレガート化",
   "cmd.moveMarker": "マーカーを移動",
   "cmd.setLoopRegion": "ループ範囲を設定",
+  "cmd.loopSection": "セクションをループ: {name}",
   "cmd.duplicateClips": "クリップを複製",
   "cmd.moveClips": "クリップを移動",
   "cmd.trimClip": "クリップをトリム",

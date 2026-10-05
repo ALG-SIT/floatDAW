@@ -656,6 +656,7 @@ export const en = {
   "cmd.legatoMidiNotes": "Legato MIDI notes",
   "cmd.moveMarker": "Move marker",
   "cmd.setLoopRegion": "Set loop region",
+  "cmd.loopSection": "Loop section: {name}",
   "cmd.duplicateClips": "Duplicate clips",
   "cmd.moveClips": "Move clips",
   "cmd.trimClip": "Trim clip",
