@@ -11,6 +11,7 @@ import type {
   PluginSettings,
 } from "../types";
 import { Icon } from "./Icon";
+import { CloseButton } from "./CloseButton";
 
 export interface PluginsSettingsSectionProps {
   settings?: AppSettings;
@@ -273,14 +274,7 @@ export function PluginsSettingsSection({
         <div className="plugins-banner danger" role="alert">
           <Icon name="alert" />
           <span>{actionError}</span>
-          <button
-            type="button"
-            className="plugins-banner-dismiss"
-            onClick={() => setActionError(null)}
-            aria-label={t("plugins.dismissError")}
-          >
-            ✕
-          </button>
+          <CloseButton size="sm" className="notice-dismiss" label={t("plugins.dismissError")} onClick={() => setActionError(null)} />
         </div>
       )}
 
@@ -350,7 +344,7 @@ export function PluginsSettingsSection({
               onClick={() => setSearchQuery("")}
               aria-label={t("plugins.clearSearch")}
             >
-              ✕
+              <Icon name="close" size={12} />
             </button>
           )}
         </div>

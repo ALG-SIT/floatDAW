@@ -91,14 +91,7 @@
   justify-content: center;
 }
 
-.pane-close-btn {
-  grid-area: close;
-  border: 0;
-  padding: 4px 7px;
-  color: var(--text-secondary);
-  background: transparent;
-  font-size: 17px;
-}
+.pane-header > .close-button { grid-area: close; }
 
 .context-header,
 .brand-row {
@@ -769,7 +762,9 @@ p {
   background: var(--danger-soft);
 }
 .error { display:flex; align-items:center; justify-content:space-between; gap:12px; }
-.error button { border:0; padding:0 4px; color:inherit; background:transparent; font-size:18px; }
+.error .close-button, .notice .close-button { color: inherit; }
+.session-notices > .notice:has(> .notice-dismiss) { display: flex; align-items: flex-start; gap: 12px; }
+.session-notices > .notice:has(> .notice-dismiss) > span { flex: 1; min-width: 0; }
 .import-activity { display:grid; gap:7px; margin:12px 22px 0; border:1px solid var(--success); border-radius:8px; padding:10px 12px; color:var(--text-primary); background:var(--surface-2); font-size:11px; }
 .import-activity-header { display:flex; align-items:center; justify-content:space-between; gap:10px; }
 .import-activity-header > div:first-child { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; align-items:center; gap:10px; min-width:0; }
@@ -1461,7 +1456,7 @@ p {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: var(--z-modal);
 }
 
 .export-dialog-content {
@@ -1474,6 +1469,13 @@ p {
   box-shadow: 0 10px 25px var(--shadow-color);
   color: var(--text-primary);
 }
+
+.export-dialog-content .export-dialog-header { margin-bottom: 20px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.export-dialog-content .export-dialog-header h3 { margin: 0; padding: 0; border: 0; }
+.cloud-consent-backdrop { z-index: var(--z-modal-nested); }
+.cloud-consent-dialog { max-width: 450px; }
+.cloud-consent-body { margin: 12px 0; font-size: 13px; line-height: 1.4; }
+.cloud-consent-actions { display: flex; gap: 12px; justify-content: flex-end; margin-top: 16px; }
 
 .export-dialog-content h3 {
   margin-top: 0;
@@ -2417,7 +2419,7 @@ p {
 .project-start-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  z-index: var(--z-modal);
   display: grid;
   place-items: center;
   padding: 28px;
@@ -2435,6 +2437,8 @@ p {
   box-shadow: 0 28px 80px var(--shadow-color);
   animation: et-fade-in var(--motion-panel) var(--ease-ui-out) both;
 }
+
+.project-start > .project-start-close { position: sticky; top: 0; float: right; margin: -14px -14px 0 0; z-index: 1; }
 
 .project-start-mark {
   display: grid;

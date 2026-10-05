@@ -1042,6 +1042,7 @@ export const ja: Record<MessageKey, string> = {
   "plugins.retry": "再試行",
   "plugins.noMatch": "一致するプラグインがありません。",
   "common.na": "該当なし",
+  "common.close": "閉じる",
   "ui.comingSoon": "近日公開",
   "app.importToTrack": "トラックへインポート",
   "app.openingProject": "プロジェクトを開いています…",

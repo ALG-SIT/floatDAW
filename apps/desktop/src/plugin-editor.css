@@ -101,15 +101,6 @@
   flex: 1;
 }
 
-.plugin-editor-error-dismiss {
-  background: transparent;
-  border: none;
-  color: #ffb4b4;
-  cursor: pointer;
-  padding: 2px 6px;
-  font-size: 14px;
-}
-
 /* Fallback notice banner */
 .plugin-editor-fallback-banner {
   display: flex;
