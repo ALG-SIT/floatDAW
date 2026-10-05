@@ -995,6 +995,8 @@ export const ja: Record<MessageKey, string> = {
   "template.pluginsRequired": "必要プラグイン: {count}個",
   "template.builtinIncluded": "組み込みプラグイン同梱",
   "app.saveAsTemplate": "テンプレートとして保存…",
+  "cmd.convertToSingleFile": "単一ファイル形式のコピーを保存…",
+  "project.convertedToSingleFile": "単一ファイルのコピーを保存しました: {path}。このフォルダ形式のプロジェクトは変更されずに開いたままです。新しいファイルを開くと単一ファイル形式で続けられます。",
 
   // Settings projectless & error feedback
   "settings.savedPending": "オーディオ設定を保存しました。プロジェクト起動時に適用されます。",

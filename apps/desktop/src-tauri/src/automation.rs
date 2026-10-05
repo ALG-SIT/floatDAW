@@ -240,6 +240,8 @@ pub const METHODS: &[&str] = &[
     "create_startup_from_template",
     "create_project_from_template",
     "save_project_template",
+    "get_project_storage",
+    "convert_project_to_single_file",
     "open_plugin_editor",
     "close_plugin_editor",
     "get_plugin_editor_state",
@@ -400,6 +402,8 @@ fn method_params() -> Value {
     let object = params
         .as_object_mut()
         .expect("method params must be an object");
+    object.insert("get_project_storage".to_owned(), json!([]));
+    object.insert("convert_project_to_single_file".to_owned(), json!(["path"]));
     object.insert("ai_secret_source".to_owned(), json!(["provider"]));
     object.insert(
         "save_jev_secret".to_owned(),
@@ -583,6 +587,12 @@ pub fn dispatch(ctx: &AutomationContext, method: &str, params: &Value) -> RpcRes
             &param::<String>(params, "name")?,
             &param_opt::<String>(params, "description")?.unwrap_or_default(),
         )?),
+        "get_project_storage" => ok(crate::commands::project_storage_json(facade)),
+        "convert_project_to_single_file" => {
+            let path: PathBuf = param(params, "path")?;
+            facade.convert_to_single_file(&path)?;
+            ok(json!({"cancelled": false, "path": path}))
+        }
         "get_plugin_catalog" => {
             let settings = crate::settings::load_settings(&ctx.settings_path())?;
             ctx.catalog

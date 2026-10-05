@@ -1191,6 +1191,8 @@ export const en = {
   "template.pluginsRequired": "{count} plugin(s) required",
   "template.builtinIncluded": "Built-in included",
   "app.saveAsTemplate": "Save as Template…",
+  "cmd.convertToSingleFile": "Save a copy as a single file…",
+  "project.convertedToSingleFile": "Saved a single-file copy: {path}. This folder project stays open and unchanged; open the new file to continue in the single-file format.",
 
   // Settings projectless & error feedback
   "settings.savedPending": "Audio settings saved. They will be applied when a project is opened.",

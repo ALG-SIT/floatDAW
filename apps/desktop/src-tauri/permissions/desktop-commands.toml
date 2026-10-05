@@ -426,6 +426,16 @@ description = "Allows the trusted main window to use save project template throu
 commands.allow = ["save_project_template"]
 
 [[permission]]
+identifier = "allow-get-project-storage"
+description = "Allows the trusted main window to read whether the open project is a single file or a directory."
+commands.allow = ["get_project_storage"]
+
+[[permission]]
+identifier = "allow-convert-project-to-single-file"
+description = "Allows the trusted main window to write a single-file copy of the open directory project."
+commands.allow = ["convert_project_to_single_file"]
+
+[[permission]]
 identifier = "allow-open-plugin-editor"
 description = "Allow open_plugin_editor within its validated instance scope."
 commands.allow = ["open_plugin_editor"]

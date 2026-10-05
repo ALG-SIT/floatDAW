@@ -2174,6 +2174,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [run]);
 
+  // Legacy directory-form projects (old macOS packages, folder projects) keep working in
+  // place; the palette offers an explicit, non-destructive copy as a single file (ADR 0108).
+  const [projectIsDirectory, setProjectIsDirectory] = useState(false);
+  const storageProjectPath = ui.project?.project_path;
+  useEffect(() => {
+    let cancelled = false;
+    if (!storageProjectPath) {
+      setProjectIsDirectory(false);
+      return undefined;
+    }
+    void (async () => {
+      try {
+        const storage = await invoke<{ form: "single_file" | "directory" }>("get_project_storage");
+        if (!cancelled) setProjectIsDirectory(storage.form === "directory");
+      } catch {
+        if (!cancelled) setProjectIsDirectory(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [storageProjectPath]);
+  const convertToSingleFile = useCallback(async () => {
+    try {
+      const result = await invoke<{ cancelled: boolean; path?: string }>("convert_project_to_single_file");
+      if (result.cancelled || !result.path) return;
+      setTemplateNotice(t("project.convertedToSingleFile", { path: result.path }));
+      setTimeout(() => setTemplateNotice(null), 12000);
+    } catch (error) {
+      setTemplateNotice(String(error));
+    }
+  }, [t]);
+
   const addAudioTrack = useCallback(async () => {
     const id = crypto.randomUUID();
     const name = `Audio ${tracks.length + 1}`;
@@ -3469,6 +3500,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setBrowserOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
     paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
+    ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
     paletteItem("app", "app.saveAsTemplate", "template", () => setShowSaveTemplate(true)),
     paletteItem("app", "transport.exportWav", "exportFile", () => setShowExportDialog(true)),
     paletteItem("app", "app.settings", "settings", () => void openSettings(), { shortcut: shortcutHint("settings") }),

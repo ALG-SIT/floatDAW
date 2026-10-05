@@ -1,3 +1,5 @@
+> 注記: 本タスクのmacOS package前提（`com.apple.package`のUTI、directory-form）は、[ADR-0107](../adr/0107-single-file-project-container.md)と[ADR-0108](../adr/0108-single-file-project-on-every-os.md)により、新規プロジェクトは全OSで単一ファイルのコンテナ、UTIは`public.data`/`public.composite-content`に置き換えられた。以下は当時の記録。
+
 # 0076: `.floatproj` を単一プロジェクト書類として見せる
 
 ## 目的

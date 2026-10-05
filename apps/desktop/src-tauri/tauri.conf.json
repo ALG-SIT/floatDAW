@@ -43,12 +43,12 @@
       {
         "ext": ["floatproj"],
         "name": "Float DAW Project",
-        "description": "Float DAW project package",
+        "description": "Float DAW project",
         "role": "Editor",
         "rank": "Owner",
         "exportedType": {
           "identifier": "com.floatdaw.project",
-          "conformsTo": ["com.apple.package", "public.composite-content"]
+          "conformsTo": ["public.data", "public.composite-content"]
         },
         "mimeType": "application/x-floatdaw-project"
       }

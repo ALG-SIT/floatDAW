@@ -33,6 +33,8 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "create_startup_from_template",
     "create_project_from_template",
     "save_project_template",
+    "get_project_storage",
+    "convert_project_to_single_file",
     "open_plugin_editor",
     "close_plugin_editor",
     "get_plugin_editor_state",

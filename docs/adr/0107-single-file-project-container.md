@@ -1,7 +1,6 @@
 # ADR-0107: Windows/Linuxでは`.floatproj`を単一ファイルのコンテナにする
 
-Status: Accepted (2026-10-05)
-
+Status: Accepted (2026-10-05)。「プラットフォームと互換性」の新規作成形式（macOSはpackageディレクトリ）は[ADR-0108](0108-single-file-project-on-every-os.md)で置き換えられ、全OSで単一ファイルになった。
 ## 背景
 
 `.floatproj`はディレクトリ形式のプロジェクトで、macOSではdocument package（`com.apple.package`）としてFinderに1つの書類に見える。一方、Windows ExplorerやLinuxのファイルマネージャには同じ仕組みがなく、普通のフォルダとして見える。そのためエクスプローラー上で1ファイルとして移動・コピー・ダブルクリックできない。ファイル関連付けもフォルダには効かない。
@@ -35,7 +34,7 @@ Status: Accepted (2026-10-05)
 
 ### プラットフォームと互換性
 
-- UIから新規作成するプロジェクトはWindows/Linuxではコンテナ、macOSでは従来どおりpackageディレクトリとする（`NEW_PROJECTS_ARE_CONTAINERS`）。macOSの保存は再パックの費用を払わない。
+- （ADR-0108で置換）UIから新規作成するプロジェクトはWindows/Linuxではコンテナ、macOSでは従来どおりpackageディレクトリとしていた（`NEW_PROJECTS_ARE_CONTAINERS`、廃止）。現在は全OSでコンテナ。
 - どのOSでも両形式を開ける。既存のフォルダ形式プロジェクトは変換・移動しない。Windows/Linuxの「開く」ダイアログでは`project.json`を選ぶとフォルダ形式のプロジェクトとして開く。
 - Windows/Linuxのファイル関連付けは文書パスを位置引数で渡すため、`.floatproj`で終わる位置引数を`--project`として扱う（`--project`が明示されていればそちらを優先する）。
 - CLI `--project`／`--new-project`は存在しないパスに対して従来どおりディレクトリを作る。既存のファイルを渡すとコンテナとして開く。`floatctl --project <file>`は作業コピーのdiscoveryを読む。
