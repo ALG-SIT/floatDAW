@@ -58,6 +58,7 @@ const EXPECTED_COMMANDS: &[&str] = &[
     "cancel_draft",
     "semantic_summary",
     "render_preview",
+    "analyze_project",
     "compare_preview",
     "get_preview_audio",
     "clean_drafts",

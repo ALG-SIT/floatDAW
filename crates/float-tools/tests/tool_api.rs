@@ -1801,3 +1801,45 @@ fn snapshots_taken_between_commits_are_never_mixed() {
             .unwrap();
     }
 }
+
+#[test]
+fn analyze_project_spans_all_tracks_and_reports_revision() {
+    let (_track, api) =
+        audio_project_and_api(PermissionLevel::ProposeOnly, "session-analyze-project");
+    let result = api.analyze_project(None).unwrap();
+    assert_eq!(result.range.start_sample, 0);
+    assert_eq!(result.range.end_sample, result.project_end_sample);
+    assert_eq!(result.project_end_sample, 2_048);
+    assert!(!result.truncated);
+    assert!(result.analysis.loudness.is_some());
+    assert!(result.analysis.spectrum.is_some());
+    assert!(result.analysis.diagnostics.is_some());
+    assert_eq!(
+        result.revision,
+        api.get_project_overview().unwrap().revision
+    );
+}
+
+#[test]
+fn analyze_project_clamps_oversized_ranges_and_rejects_empty_ones() {
+    let (_track, api) = audio_project_and_api(
+        PermissionLevel::ProposeOnly,
+        "session-analyze-project-clamp",
+    );
+    let empty = api.analyze_project(Some(SampleRange {
+        start_sample: 10,
+        end_sample: 10,
+    }));
+    assert!(empty.is_err());
+    let clamped = api
+        .analyze_project(Some(SampleRange {
+            start_sample: 0,
+            end_sample: float_tools::MAX_TOOL_RENDER_FRAMES + 1,
+        }))
+        .unwrap();
+    assert!(clamped.truncated);
+    assert_eq!(
+        clamped.range.end_sample,
+        float_tools::MAX_TOOL_RENDER_FRAMES
+    );
+}

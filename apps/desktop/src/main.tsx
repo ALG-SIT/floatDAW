@@ -16,6 +16,7 @@ import "./plugin-ux.css";
 import "./browser-inspector-ux.css";
 import "./workspace-ux.css";
 import "./scroll-ux.css";
+import "./analysis-panel.css";
 import "./mixer-layout.css";
 import "./components/SaveTemplateModal.css";
 import "./components/CommandPalette.css";

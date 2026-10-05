@@ -2601,6 +2601,14 @@ impl DesktopFacade {
         Ok(self.tool_api.render_preview(range)?)
     }
 
+    /// Renders and analyzes the whole mix (or `range`) read-only for the Analysis tab.
+    pub fn analyze_project(
+        &self,
+        range: Option<SampleRange>,
+    ) -> Result<float_tools::ProjectAnalysisResult, DesktopError> {
+        Ok(self.tool_api.analyze_project(range)?)
+    }
+
     /// Compares current and draft states without committing or swapping the RT graph.
     /// Audio samples are cached in memory for lazy binary retrieval and omitted from the returned result.
     pub fn compare_preview(

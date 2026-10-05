@@ -105,7 +105,8 @@ The current external formats are VST3, AU on macOS, and CLAP. Legacy VST2
 
 Check finite nonzero peak/RMS, zero dropped samples, runtime xrun deltas and
 `tracks[].plugin_health` status/underrun deltas. `render_preview` and
-`export_audio` provide file rendering; use `describe` for their parameter names.
+`export_audio` provide file rendering; `analyze_project` (read-only) returns
+whole-mix loudness, spectrum, clipping and stereo metrics; use `describe` for their parameter names.
 Preview `fidelity` and export-progress `warnings` identify degraded processing
 and unverified plugin loading readiness. A successful export request starts a
 job: wait for its terminal progress event, then inspect the output audio.
