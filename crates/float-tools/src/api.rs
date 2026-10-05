@@ -3475,8 +3475,8 @@ fn project_end_sample(project: &Project) -> u64 {
 
 fn stereo_summary(interleaved: &[f32]) -> Option<StereoSummary> {
     let (mut ll, mut rr, mut lr, mut mm, mut ss) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    for frame in interleaved.chunks_exact(2) {
-        let (l, r) = (f64::from(frame[0]), f64::from(frame[1]));
+    for &[left, right] in interleaved.as_chunks::<2>().0 {
+        let (l, r) = (f64::from(left), f64::from(right));
         ll += l * l;
         rr += r * r;
         lr += l * r;
