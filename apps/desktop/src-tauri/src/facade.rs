@@ -727,6 +727,19 @@ pub enum DesktopError {
         "The project was saved to its working copy, but the project file could not be written. Check free space and write access, then save again."
     )]
     Container(#[from] float_persist::container::ContainerError),
+    /// The project is already a single-file project; there is nothing to convert.
+    #[error("this project is already a single file")]
+    AlreadySingleFile,
+    /// The conversion target exists, is not a `.floatproj` path, or lies inside the project.
+    #[error(
+        "choose a new .floatproj file name outside the project folder; replacing an existing file is not supported"
+    )]
+    InvalidConversionTarget,
+    /// The single-file copy could not be written. The open project is unchanged.
+    #[error(
+        "The single-file copy could not be written. The open project is unchanged; check free space and write access, then try again."
+    )]
+    ConversionFailed(float_persist::container::ContainerError),
     /// Input capture or recording finalization failed.
     #[error(transparent)]
     Recording(#[from] RecordingError),
@@ -839,6 +852,9 @@ pub struct DesktopFacade {
     container: Option<PathBuf>,
     /// Serializes explicit saves so each packed container holds one committed save.
     save_lock: Arc<Mutex<()>>,
+    /// Project revision of the last successful repack, so a save with nothing new to
+    /// commit does not rewrite the whole container.
+    packed_revision: Arc<Mutex<Option<u64>>>,
     app_version: String,
     load_notice: Option<String>,
     saved_state: Arc<Mutex<SavedState>>,
@@ -977,6 +993,7 @@ impl DesktopFacade {
             project_dir,
             container: None,
             save_lock: Arc::new(Mutex::new(())),
+            packed_revision: Arc::new(Mutex::new(None)),
             app_version: app_version.into(),
             load_notice,
             saved_state: Arc::new(Mutex::new(SavedState {
@@ -2457,12 +2474,26 @@ impl DesktopFacade {
         let result = self
             .service
             .save_project(&self.project_dir, self.app_version.clone())?;
-        if let Some(container) = &self.container {
-            // Until the pack lands, the change is saved only in the working copy and the
-            // session stays dirty, so the next save retries the pack.
-            float_persist::container::pack_container(&self.project_dir, container)?;
-        }
         let revision = result.manifest().project_revision().get();
+        if let Some(container) = &self.container {
+            let mut packed = self
+                .packed_revision
+                .lock()
+                .map_err(|_| DesktopError::StateLock)?;
+            // Repacking costs I/O proportional to the whole project. Skip it when this
+            // revision is already packed and the save captured nothing new; plug-in state
+            // that was deferred or incomplete may still differ, so those always repack.
+            let up_to_date = *packed == Some(revision)
+                && !result.plugin_state_capture_deferred
+                && !result.plugin_state_capture_incomplete
+                && container.is_file();
+            if !up_to_date {
+                // Until the pack lands, the change is saved only in the working copy and
+                // the session stays dirty, so the next save retries the pack.
+                float_persist::container::pack_container(&self.project_dir, container)?;
+                *packed = Some(revision);
+            }
+        }
         self.saved_state
             .lock()
             .map_err(|_| DesktopError::StateLock)?
@@ -2473,6 +2504,37 @@ impl DesktopFacade {
                 result.plugin_state_capture_incomplete,
             );
         Ok(result)
+    }
+
+    /// Whether this session edits a directory-form project that can be converted.
+    pub fn is_directory_project(&self) -> bool {
+        self.container.is_none()
+    }
+
+    /// Writes the open directory-form project as a new single-file project at
+    /// `destination` (ADR 0108). The directory project stays open and unchanged, and the
+    /// new file is a separate copy: nothing is moved or replaced.
+    pub fn convert_to_single_file(
+        &self,
+        destination: &std::path::Path,
+    ) -> Result<(), DesktopError> {
+        if self.container.is_some() {
+            return Err(DesktopError::AlreadySingleFile);
+        }
+        let valid_name = destination
+            .extension()
+            .is_some_and(|ext| ext == "floatproj");
+        let inside_project = std::path::absolute(destination)
+            .ok()
+            .zip(std::path::absolute(&self.project_dir).ok())
+            .is_none_or(|(destination, project)| destination.starts_with(project));
+        if !valid_name || inside_project || std::fs::symlink_metadata(destination).is_ok() {
+            return Err(DesktopError::InvalidConversionTarget);
+        }
+        self.save_complete_project()?;
+        let _save = self.save_lock.lock().map_err(|_| DesktopError::StateLock)?;
+        float_persist::container::pack_container(&self.project_dir, destination)
+            .map_err(DesktopError::ConversionFailed)
     }
 
     /// Saves a stopped project before opening another project or creating a template.
@@ -2599,6 +2661,14 @@ impl DesktopFacade {
     /// Renders current-state preview audio for trusted local A/B playback.
     pub fn render_preview(&self, range: SampleRange) -> Result<PreviewResult, DesktopError> {
         Ok(self.tool_api.render_preview(range)?)
+    }
+
+    /// Renders and analyzes the whole mix (or `range`) read-only for the Analysis tab.
+    pub fn analyze_project(
+        &self,
+        range: Option<SampleRange>,
+    ) -> Result<float_tools::ProjectAnalysisResult, DesktopError> {
+        Ok(self.tool_api.analyze_project(range)?)
     }
 
     /// Compares current and draft states without committing or swapping the RT graph.

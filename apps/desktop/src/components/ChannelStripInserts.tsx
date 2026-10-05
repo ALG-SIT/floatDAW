@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { useI18n } from "../i18n";
 import type { EffectInstance, TrackDetail } from "../types";
+import { Icon } from "./Icon";
 
 export interface ChannelStripInsertsProps {
   track: TrackDetail;
@@ -88,9 +89,9 @@ export function ChannelStripInserts({
                     ? t("cmd.bypassEffectNamed", { effect: effectName })
                     : t("cmd.enableEffectNamed", { effect: effectName })}
                 >
-                  {effect.enabled ? "●" : "○"}
+                  <Icon name="power" size={10} />
                 </button>
-                <button type="button" className="insert-name" disabled={isOpening}
+                <button type="button" className="insert-name" disabled={isOpening} title={effectName}
                   aria-busy={isOpening || undefined}
                   onClick={(e) => { e.stopPropagation(); onOpenEditor(track.track_id, effect.id); }}
                   aria-label={isOpening

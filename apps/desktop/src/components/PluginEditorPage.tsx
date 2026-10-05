@@ -5,6 +5,7 @@ import type { MessageKey } from "../locales/en";
 import type { PluginEditorParameter, PluginEditorState } from "../types";
 import EffectParamSlider from "./EffectParamSlider";
 import { Icon } from "./Icon";
+import { CloseButton } from "./CloseButton";
 import { SYNTH_WAVEFORMS } from "./SynthDevice";
 import { BuiltinDeviceHost, resolveBuiltinDevice } from "./devices/BuiltinDeviceHost";
 import { formatDb, formatHz, formatMs, formatRatio } from "./devices/deviceMath";
@@ -643,17 +644,6 @@ export function PluginEditorPage({
               : t("pluginEditor.bypassed")}
           </span>
         </div>
-        <div className="plugin-editor-header-actions">
-          <button
-            type="button"
-            className="plugin-editor-header-close-btn"
-            onClick={handleCloseWindow}
-            aria-label={t("pluginEditor.closeWindow")}
-            title={t("pluginEditor.closeWindow")}
-          >
-            ✕
-          </button>
-        </div>
       </header>
 
       {!isExactBuiltin(state.plugin_id.backend) && (
@@ -667,14 +657,7 @@ export function PluginEditorPage({
         <div className="plugin-editor-error-banner" role="alert">
           <Icon name="alert" />
           <span className="plugin-editor-error-text">{errorMessage}</span>
-          <button
-            type="button"
-            className="plugin-editor-error-dismiss"
-            onClick={() => setErrorMessage(null)}
-            aria-label={t("pluginEditor.dismissError")}
-          >
-            ✕
-          </button>
+          <CloseButton size="sm" className="notice-dismiss" label={t("pluginEditor.dismissError")} onClick={() => setErrorMessage(null)} />
         </div>
       )}
 
@@ -716,7 +699,7 @@ export function PluginEditorPage({
                       onClick={() => { setSearchQuery(""); setParameterPage(0); }}
                       aria-label={t("plugins.clearSearch")}
                     >
-                      ✕
+                      <Icon name="close" size={12} />
                     </button>
                   )}
                 </div>

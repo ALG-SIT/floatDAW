@@ -1,4 +1,11 @@
 //! Detached editors share the current processor and only receive instance-scoped IPC.
+//!
+//! Generic editor windows are owned by the main window so they stay in front of
+//! the DAW. Native (sandboxed) editor windows live in a separate sandbox process
+//! and cannot be reparented across processes; the sandbox instead floats them
+//! (NSFloatingWindowLevel / HWND_TOPMOST) while Float DAW is the active
+//! application and restores the normal level otherwise (ADR-0089, "Native editor
+//! stacking"). The host only passes its pid via `FLOAT_HOST_PID` at spawn time.
 
 use float_core::InstanceId;
 use serde::Serialize;
@@ -78,22 +85,33 @@ pub(crate) fn open(
             .set_focus()
             .map_err(|_| "plugin editor could not be focused")?;
     } else {
-        let window = tauri::WebviewWindowBuilder::new(
-            app,
-            &label,
-            tauri::WebviewUrl::App(
-                format!("index.html?plugin-editor={}", instance.as_uuid()).into(),
-            ),
-        )
-        .title(&title)
-        // Built-in devices draw a display, meters and a control row side by side.
-        .inner_size(
-            if builtin { 780.0 } else { 620.0 },
-            if builtin { 600.0 } else { 520.0 },
-        )
-        .min_inner_size(360.0, 280.0)
-        .build()
-        .map_err(|_| "plugin editor could not be opened")?;
+        let make_builder = || {
+            tauri::WebviewWindowBuilder::new(
+                app,
+                &label,
+                tauri::WebviewUrl::App(
+                    format!("index.html?plugin-editor={}", instance.as_uuid()).into(),
+                ),
+            )
+            .title(&title)
+            // Built-in devices draw a display, meters and a control row side by side.
+            .inner_size(
+                if builtin { 780.0 } else { 620.0 },
+                if builtin { 600.0 } else { 520.0 },
+            )
+            .min_inner_size(360.0, 280.0)
+        };
+        // Owned/child window: stays above the DAW window (macOS child window,
+        // Windows owner window, Linux transient) without becoming globally
+        // always-on-top. If the main window is unavailable or the platform
+        // rejects the parent, fall back to an independent window.
+        let owned = app
+            .get_webview_window("main")
+            .and_then(|main| make_builder().parent(&main).ok());
+        let window = owned
+            .unwrap_or_else(make_builder)
+            .build()
+            .map_err(|_| "plugin editor could not be opened")?;
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let destroyed = closed.clone();
         window.on_window_event(move |event| {

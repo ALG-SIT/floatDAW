@@ -1,5 +1,6 @@
 import React from "react";
 import { useI18n } from "../i18n";
+import { formatLevelReadout, NO_READING } from "./dbMapping";
 import { MasterMeterView } from "../types";
 
 import { useMeteringStore } from "../meteringStore";
@@ -13,10 +14,9 @@ export default function MasterMeter() {
   const lufsI = data ? data.lufs_i : -70;
   const truePeak = data ? data.true_peak_db : -70;
 
-  const formatDb = (val: number) => {
-    if (val <= -70 || isNaN(val) || !isFinite(val)) return "-∞";
-    return val.toFixed(1);
-  };
+  const formatDb = (val: number) => formatLevelReadout(val);
+  // Integrated / short-term loudness are unmeasured (not "−∞") until there is signal.
+  const formatLoudness = (val: number) => formatLevelReadout(val, -70, NO_READING);
 
   // Convert LUFS to percentage for visual bar (range: -60 to 0 LUFS)
   const lufsToPct = (val: number) => {
@@ -32,21 +32,21 @@ export default function MasterMeter() {
   return (
     <div className="master-meter-container">
       <div className="master-meter-values">
-        <div className="value-row">
-          <span>{t("metering.lufs_m")}</span>
+        <div className="value-row" title={`${t("metering.lufs_m")} (LUFS)`}>
+          <span>{t("metering.lufs_m_short")}</span>
           <strong className={lufsM > -14 ? "warning" : ""}>{formatDb(lufsM)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.lufs_s")}</span>
-          <strong>{formatDb(lufsS)}</strong>
+        <div className="value-row" title={`${t("metering.lufs_s")} (LUFS)`}>
+          <span>{t("metering.lufs_s_short")}</span>
+          <strong>{formatLoudness(lufsS)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.lufs_i")}</span>
-          <strong className="integrated-value">{formatDb(lufsI)}</strong>
+        <div className="value-row" title={`${t("metering.lufs_i")} (LUFS)`}>
+          <span>{t("metering.lufs_i_short")}</span>
+          <strong className="integrated-value">{formatLoudness(lufsI)}</strong>
         </div>
-        <div className="value-row">
-          <span>{t("metering.true_peak")}</span>
-          <strong className={truePeak > 0 ? "clip" : ""}>{formatDb(truePeak)} dBTP</strong>
+        <div className="value-row" title={`${t("metering.true_peak")} (dBTP)`}>
+          <span>{t("metering.true_peak_short")}</span>
+          <strong className={truePeak > 0 ? "clip" : ""}>{formatDb(truePeak)}<small>dBTP</small></strong>
         </div>
       </div>
 
@@ -59,7 +59,7 @@ export default function MasterMeter() {
           </div>
         </div>
 
-        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_s")}: ${formatDb(lufsS)}`}>
+        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_s")}: ${formatLoudness(lufsS)}`}>
           <span className="bar-label">S</span>
           <div className="lufs-bar-bg">
             <div className="lufs-bar-fill shortterm" style={{ height: `${lufsToPct(lufsS)}%` }} />
@@ -67,7 +67,7 @@ export default function MasterMeter() {
           </div>
         </div>
 
-        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_i")}: ${formatDb(lufsI)}`}>
+        <div className="lufs-bar-wrapper" title={`${t("metering.lufs_i")}: ${formatLoudness(lufsI)}`}>
           <span className="bar-label">I</span>
           <div className="lufs-bar-bg">
             <div className="lufs-bar-fill integrated" style={{ height: `${lufsToPct(lufsI)}%` }} />

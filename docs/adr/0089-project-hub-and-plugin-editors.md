@@ -119,3 +119,31 @@ state mutation or RT operation. A main-thread native subprocess fixture covers b
 presentation paths, reentrancy, off-main show rejection, repeated show/hide, and the
 absence of launch notifications or windows during bootstrap. Real window evidence
 does not establish sample assignment or vendor DSP compatibility.
+
+## Native editor stacking (addendum)
+
+Generic editor windows are Tauri children of the main window. Native (CLAP/VST3/AU)
+editors are created in the sandbox process, which cannot be an AppKit child window
+or a safe Win32 owner of the host window (a cross-process owner attaches input
+queues, so a hung plug-in could freeze the host UI). Native editors therefore
+use the usual DAW rule: they float while Float DAW is the active application.
+
+- The host sets `FLOAT_HOST_PID` in `sandbox_command`; the child validates it
+  (positive integer) and treats a missing/invalid value as "do not float".
+- The decision is the pure function `editor_stacking::should_float(host, own,
+  foreground, foreground_parent)`: float when the foreground process is the host,
+  the sandbox itself, or a sibling sandbox whose parent is the host (so activating
+  one plug-in never sends another plug-in's editor behind the DAW).
+- macOS (`native_editor.mm`): an `NSWorkspaceDidActivateApplicationNotification`
+  observer plus a throttled poll in the event pump set editor windows to
+  `NSFloatingWindowLevel` or `NSNormalWindowLevel`, only for `FloatNativeEditorWindow`s.
+  Windows use `hidesOnDeactivate = NO` and `FullScreenAuxiliary`. Re-leveling never
+  activates the application, so focus is not stolen.
+- Windows (`native_editor.rs`): a `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` out-of-context
+  hook on the GUI thread toggles `HWND_TOPMOST`/`HWND_NOTOPMOST` with
+  `SWP_NOACTIVATE|NOMOVE|NOSIZE`; when dropping topmost the window is placed
+  directly behind the new foreground window (unless that is itself topmost).
+- Linux has no native editors; nothing changes.
+
+Status: unit-tested policy on Linux CI, Windows target type-checked; real-device
+verification on macOS and Windows is pending.

@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod editor_stacking;
 mod native_editor;
 
 #[cfg(windows)]
@@ -520,7 +521,13 @@ fn contain_child(_child: &Child) {}
 /// Creates the command for a sandbox host process. On Windows the host is spawned with
 /// `CREATE_NO_WINDOW` so a GUI-subsystem DAW does not pop up a console per plug-in host.
 fn sandbox_command(executable: &Path) -> Command {
-    let command = Command::new(executable);
+    let mut command = Command::new(executable);
+    // The child floats its native editor windows while this (host) process is
+    // foreground; see `editor_stacking`.
+    command.env(
+        editor_stacking::HOST_PID_ENV,
+        std::process::id().to_string(),
+    );
     #[cfg(windows)]
     let command = {
         use std::os::windows::process::CommandExt;

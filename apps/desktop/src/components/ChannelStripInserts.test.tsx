@@ -125,12 +125,12 @@ describe("ChannelStripInserts", () => {
     // First effect: enabled
     expect(slots[0].classList.contains("bypassed")).toBe(false);
     expect(slots[0].querySelector(".insert-name")?.textContent).toBe("AUMatrixReverb");
-    expect(slots[0].querySelector(".insert-bypass-toggle")?.textContent).toBe("●");
+    expect(slots[0].querySelector(".insert-bypass-toggle")?.getAttribute("aria-pressed")).toBe("true");
 
     // Second effect: disabled (bypassed)
     expect(slots[1].classList.contains("bypassed")).toBe(true);
     expect(slots[1].querySelector(".insert-name")?.textContent).toBe("Pro-Q 3");
-    expect(slots[1].querySelector(".insert-bypass-toggle")?.textContent).toBe("○");
+    expect(slots[1].querySelector(".insert-bypass-toggle")?.getAttribute("aria-pressed")).toBe("false");
   });
 
   it("calls onToggleBypass when bypass toggle button is clicked", async () => {

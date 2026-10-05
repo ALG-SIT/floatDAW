@@ -74,7 +74,7 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     beatTickToSample((representativeBeat + 1) * TICKS_PER_QUARTER, vp)
       - beatTickToSample(representativeBeat * TICKS_PER_QUARTER, vp));
   const beatWidth = (beatSamples / (vp.endSample - vp.startSample)) * vp.widthPx;
-  const beatStride = beatWidth >= 18 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
+  const beatStride = beatWidth >= 36 * vp.dpr ? 1 : Math.max(4, Math.ceil((60 * vp.dpr) / beatWidth / 4) * 4);
   const firstBeat = Math.ceil(visibleStartBeat / beatStride) * beatStride;
   for (let beatIndex = firstBeat; beatIndex <= visibleEndBeat; beatIndex += beatStride) {
     const s = beatTickToSample(beatIndex * TICKS_PER_QUARTER, vp);
@@ -87,6 +87,7 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     ctx.fillText(label, x + 2 * vp.dpr, 2 * vp.dpr);
   }
 
+  let lastTempoLabelEnd = -Infinity;
   for (const change of vp.tempoChanges ?? []) {
     if (change.start_sample < vp.startSample || change.start_sample >= vp.endSample) continue;
     const x = sampleToX(change.start_sample, vp);
@@ -94,7 +95,12 @@ export function drawTimelineRuler(ctx: CanvasRenderingContext2D, vp: Viewport, c
     ctx.fillRect(x - vp.dpr, 0, Math.max(2, 2 * vp.dpr), timeScaleHeight);
     ctx.font = `${8 * vp.dpr}px monospace`;
     // Tempo labels sit on their own line below the bar numbers so they never collide.
-    ctx.fillText(`${change.bpm.toFixed(1)} BPM`, x + 3 * vp.dpr, 12.5 * vp.dpr);
+    // Skip a label that would be drawn on top of the previous one (changes packed closer than the text is wide).
+    const tempoLabel = `${change.bpm.toFixed(1)} BPM`;
+    if (x + 3 * vp.dpr >= lastTempoLabelEnd) {
+      ctx.fillText(tempoLabel, x + 3 * vp.dpr, 13 * vp.dpr);
+      lastTempoLabelEnd = x + 3 * vp.dpr + ctx.measureText(tempoLabel).width + 4 * vp.dpr;
+    }
     ctx.font = `${10 * vp.dpr}px monospace`;
     ctx.fillStyle = "#66625c";
   }

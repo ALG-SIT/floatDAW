@@ -504,6 +504,7 @@ fn service_waiting_gui_commands_yield_the_async_executor() {
         "reinstantiate_plugins",
         "save_project",
         "save_project_template",
+        "convert_project_to_single_file",
         "undo",
         "redo",
         "get_plugin_editor_state",

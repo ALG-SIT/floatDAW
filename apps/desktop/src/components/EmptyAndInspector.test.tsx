@@ -137,7 +137,7 @@ describe("ContextInspector – no selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     expect(html).toContain("ci-no-selection");
@@ -200,7 +200,7 @@ describe("ContextInspector – track selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     expect(html).toContain("ci-track-panel");
@@ -219,7 +219,7 @@ describe("ContextInspector – track selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     expect(html).toContain("ci-track-mute");
@@ -231,7 +231,7 @@ describe("ContextInspector – track selection state", () => {
   it("keeps optional sound-character controls collapsed by default", () => {
     const html = renderToString(
       <ContextInspector selection={{ kind: "track", track: makeTrack() }} sampleRate={48000} busy={false}
-        onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />,
+        onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />,
     );
     expect(html).toContain("<details class=\"ci-abstract-details\">");
     expect(html).not.toContain("role=\"tablist\"");
@@ -246,7 +246,7 @@ describe("ContextInspector – track selection state", () => {
       params: { mid_gain_db: midGain }, state_ref: null, latency_samples: 0, enabled: true,
     });
     const render = (track: TrackDetail) => <ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
-      onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />;
+      onApplyBatch={() => {}} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />;
     await act(async () => root.render(render(makeTrack({ effects: [eq(0)] }))));
     const details = container.querySelector<HTMLDetailsElement>(".ci-abstract-details")!;
     await act(async () => { details.open = true; details.dispatchEvent(new Event("toggle", { bubbles: false })); });
@@ -263,7 +263,7 @@ describe("ContextInspector – track selection state", () => {
     const root = createRoot(container);
     const onApplyBatch = vi.fn(async (_batch: Batch) => false);
     await act(async () => root.render(<ContextInspector selection={{ kind: "track", track: makeTrack({ gain_db: -6 }) }} sampleRate={48000} busy={false}
-      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />));
+      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />));
     const gain = container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] input[type="range"]')!;
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-track-volume"] .knob-value')!.click());
     await act(async () => {
@@ -283,7 +283,7 @@ describe("ContextInspector – track selection state", () => {
     let rejectEdit!: (error: Error) => void;
     const onApplyBatch = vi.fn(() => new Promise<boolean>((_resolve, reject) => { rejectEdit = reject; }));
     const render = (track: TrackDetail) => <ContextInspector selection={{ kind: "track", track }} sampleRate={48000} busy={false}
-      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />;
+      onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />;
     await act(async () => root.render(render(makeTrack({ gain_db: -3 }))));
     const gain = () => container.querySelector<HTMLInputElement>('[data-testid="ci-track-volume"] input[type="range"]')!;
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-track-volume"] .knob-value')!.click());
@@ -332,7 +332,7 @@ describe("ContextInspector – track selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     // English locale: "2 effects"
@@ -342,12 +342,22 @@ describe("ContextInspector – track selection state", () => {
 });
 
 describe("ContextInspector – clip selection state", () => {
+  it("renders the clip detail slot inside the clip panel only", () => {
+    const common = { sampleRate: 48000, busy: false, onApplyBatch: () => {}, onOpenPartner: () => {}, onShowDeviceChain: () => {} };
+    const withClip = renderToString(<ContextInspector {...common} selection={{ kind: "clip", track: makeTrack(), clip: makeClip() }}
+      clipDetail={<div data-testid="clip-detail-slot">preview+controls</div>} />);
+    expect(withClip).toContain("clip-detail-slot");
+    const track = renderToString(<ContextInspector {...common} selection={{ kind: "track", track: makeTrack() }}
+      clipDetail={<div data-testid="clip-detail-slot" />} />);
+    expect(track).not.toContain("clip-detail-slot");
+  });
+
   it("commits clip gain through set_clip_gain", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);
     const onApplyBatch = vi.fn(async (_batch: Batch) => true);
     await act(async () => root.render(<ContextInspector selection={{ kind: "clip", track: makeTrack(), clip: makeClip({ gain_db: -3 }) }}
-      sampleRate={48000} busy={false} onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}} onShowClipDetail={() => {}} />));
+      sampleRate={48000} busy={false} onApplyBatch={onApplyBatch} onOpenPartner={() => {}} onShowDeviceChain={() => {}}  />));
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="ci-clip-gain"] .knob-value')!.click());
     await act(async () => {
       const entry = container.querySelector<HTMLInputElement>('[data-testid="ci-clip-gain"] .knob-value-input')!;
@@ -371,7 +381,7 @@ describe("ContextInspector – clip selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     expect(html).toContain("ci-clip-panel");
@@ -392,7 +402,7 @@ describe("ContextInspector – clip selection state", () => {
         onApplyBatch={() => {}}
         onOpenPartner={() => {}}
         onShowDeviceChain={() => {}}
-        onShowClipDetail={() => {}}
+        
       />,
     );
     expect(html).toContain("ci-clip-mute");

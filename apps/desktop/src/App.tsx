@@ -1,13 +1,15 @@
 import { ClipPreview } from "./components/ClipPreview";
+import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
 import { SongOverview, SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
+import { applySectionSelection } from "./sectionSelection";
 import { ProgressIndicator } from "./components/ProgressIndicator";
 import { Icon, type IconName } from "./components/Icon";
+import { AnalysisPanel } from "./components/AnalysisPanel";
 import GainReductionMeter from "./components/GainReductionMeter";
 import EffectParamSlider from "./components/EffectParamSlider";
-import GenericEffectParameterGrid, { metadataForEffect } from "./components/GenericEffectParameterGrid";
-import DrumRackDevice from "./components/DrumRackDevice";
-import SamplerRackDevice from "./components/SamplerRackDevice";
+import DeviceChain from "./components/DeviceChain";
+import { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import { startAsyncPoll } from "./asyncPoll";
 import { revealTransientScrollbar } from "./useScrollVisibility";
 import { updateMetering } from "./meteringStore";
@@ -49,7 +51,7 @@ import {
   type BuiltinPluginBrowserEntry,
 } from "./components/PluginCatalogBrowser";
 import { InstrumentCatalogPicker } from "./components/InstrumentCatalogPicker";
-import { SynthDevice, SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
+import { SYNTH_PRESETS } from "./components/SynthDevice";
 export { SYNTH_DEFAULTS, SYNTH_PRESETS } from "./components/SynthDevice";
 import { formatMessage, resolveLanguage, useI18n } from "./i18n";
 import type { MessageKey } from "./locales/en";
@@ -160,11 +162,13 @@ import { EmptyTimelinePrompt } from "./components/EmptyTimelinePrompt";
 import { MarkdownMessage } from "./components/MarkdownMessage";
 import { useModalFocus } from "./useModalFocus";
 import { TransportOptions } from "./components/TransportOptions";
+import { AudioEventHistory } from "./components/AudioEventHistory";
 import { ContextInspector } from "./components/ContextInspector";
 import type { InspectorSelection } from "./components/ContextInspector";
 import { buildAbstractTrackBatch } from "./components/ContextInspector";
 import type { AbstractControl } from "./components/ContextInspector";
 import { ProjectStart } from "./components/ProjectStart";
+import { CloseButton } from "./components/CloseButton";
 import { formatPluginIdName } from "./components/PluginEditorPage";
 export { metadataForEffect } from "./components/GenericEffectParameterGrid";
 import {
@@ -191,7 +195,6 @@ import type {
   Batch,
   ClipDetail,
   DesktopEvent,
-  DesktopSemanticSummary,
   DesktopState,
   DiffChange,
   Draft,
@@ -480,24 +483,7 @@ export class AiRequestGate {
   }
 }
 
-export function buildHttpMcpDescriptor(url: string | null, token: string | null): string {
-  return JSON.stringify({
-    type: "streamable-http",
-    url: url ?? "http://127.0.0.1:PORT/mcp",
-    headers: { Authorization: `Bearer ${token ?? "YOUR_TOKEN"}` },
-  }, null, 2);
-}
-
-export function buildStdioMcpConfig(executablePath: string | null, projectPath: string | null): string {
-  return JSON.stringify({
-    mcpServers: {
-      "float-daw": {
-        command: executablePath ?? "float-desktop",
-        args: ["--mcp-stdio", "--project", projectPath ?? "/path/to/project"],
-      },
-    },
-  }, null, 2);
-}
+export { buildHttpMcpDescriptor, buildStdioMcpConfig } from "./mcpConfig";
 
 export function calculateGridColumns(params: {
   browserOpen: boolean;
@@ -646,16 +632,6 @@ type TrackParamValue =
   | { type: "pan"; value: number }
   | { type: "mute"; value: boolean }
   | { type: "solo"; value: boolean };
-
-interface HttpGrant {
-  id: string;
-  label: string;
-}
-
-interface ApprovedHttpGrant {
-  grant: HttpGrant;
-  token: string;
-}
 
 const TRACK_PARAM_LABEL_KEYS: Record<string, MessageKey> = {
   volume: "contextInspector.track.volumeLabel",
@@ -1390,7 +1366,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiStage, setAiStage] = useState<"routing" | "context_preparation" | "generation" | "validation">("routing");
   const [aiScopeMode, setAiScopeMode] = useState<AiScopeMode>("project");
-  const [partnerFullScreen, setPartnerFullScreen] = useState(false);
   const [refiningDraftIds, setRefiningDraftIds] = useState<Set<string>>(() => new Set());
   const [previewingDraftIds, setPreviewingDraftIds] = useState<Set<string>>(() => new Set());
   const [partnerView, setPartnerView] = useState<"chat" | "proposals">("chat");
@@ -1518,9 +1493,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   }, []);
   const [previews, setPreviews] = useState<Record<string, ComparePreviewResult>>({});
   const [loudnessMatchedPreview, setLoudnessMatchedPreview] = useState(true);
-  const [httpGrants, setHttpGrants] = useState<HttpGrant[]>([]);
-  const [newHttpToken, setNewHttpToken] = useState<string | null>(null);
-  const [semanticSummary, setSemanticSummary] = useState<DesktopSemanticSummary | null>(null);
   const [parameterMetadata, setParameterMetadata] = useState<ParameterMetadata[]>([]);
   const [pluginNames, setPluginNames] = useState<PluginCatalogEntry[]>([]);
   const [pluginCatalogScanActive, setPluginCatalogScanActive] = useState(false);
@@ -1539,7 +1511,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const closeContext = useCallback(() => { setContextOpen(false); panelOpener.current?.focus(); }, []);
   useEffect(() => {
     if (!contextOpen) return;
-    document.querySelector<HTMLButtonElement>(".context-close")?.focus();
+    document.querySelector<HTMLButtonElement>(".context-header .close-button")?.focus();
     const close = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeContext(); }
     };
@@ -1599,7 +1571,9 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       saved = localStorage.getItem("float-bottom-height");
     }
     const initialEditorHeight = typeof window !== "undefined" ? window.innerHeight : 800;
-    return clampBottomHeight(saved ?? PIANO_ROLL_MIN_DOCK_HEIGHT, initialEditorHeight);
+    // Tall windows have room for the whole channel strip; short ones keep the compact 280px dock.
+    const defaultHeight = Math.max(PIANO_ROLL_MIN_DOCK_HEIGHT, Math.min(400, Math.round(initialEditorHeight * 0.3)));
+    return clampBottomHeight(saved ?? defaultHeight, initialEditorHeight);
   });
 
   useEffect(() => {
@@ -1768,10 +1742,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     stage?: string;
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
+  const [bottomTab, setBottomTab] = useState<BottomTab>("mixer");
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
-  const openBottomTab = useCallback((tab: "mixer" | "device" | "piano" | "clip") => {
+  const openBottomTab = useCallback((tab: BottomTab) => {
     setBottomTab(tab);
     setBottomOpen(true);
   }, []);
@@ -1891,39 +1865,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     setPlayingPreview(null);
   };
 
-  const [mcpUrl, setMcpUrl] = useState<string | null>(null);
-  const [mcpExecutablePath, setMcpExecutablePath] = useState<string | null>(null);
-  const [mcpProjectPath, setMcpProjectPath] = useState<string | null>(null);
-  const httpMcpDescriptor = useMemo(
-    () => buildHttpMcpDescriptor(mcpUrl, newHttpToken),
-    [mcpUrl, newHttpToken],
-  );
-  const stdioMcpConfig = useMemo(
-    () => buildStdioMcpConfig(mcpExecutablePath, mcpProjectPath),
-    [mcpExecutablePath, mcpProjectPath],
-  );
-
-  const refreshHttpGrants = useCallback(async () => {
-    setHttpGrants(await invoke<HttpGrant[]>("list_http_grants"));
-  }, []);
-
-  useEffect(() => {
-    const fetchMcpUrl = async () => {
-      try {
-        const info = await invoke<{
-          url: string | null;
-          executable_path: string | null;
-          project_path: string | null;
-        }>("mcp_endpoint_info");
-        setMcpUrl(info.url);
-        setMcpExecutablePath(info.executable_path);
-        setMcpProjectPath(info.project_path);
-      } catch (err) {
-        console.error("Failed to fetch MCP endpoint info:", err);
-      }
-    };
-    void fetchMcpUrl();
-  }, []);
 
   const layoutsProjectPath = ui.project?.project_path;
   const layoutsPluginComposition = useMemo(() => {
@@ -2065,17 +2006,17 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     return () => window.clearInterval(timer);
   }, []);
 
+  const [syncRetrying, setSyncRetrying] = useState(false);
   const retrySync = useCallback(() => {
-    void resyncRef.current!.requestResync("manual");
+    setSyncRetrying(true);
+    void Promise.resolve(resyncRef.current!.requestResync("manual")).finally(() => setSyncRetrying(false));
   }, []);
 
   const refreshExpensiveMetadata = useCallback(async () => {
-    const [semantic, parameters, catalog] = await Promise.all([
-      invoke<DesktopSemanticSummary>("semantic_summary").catch(() => null),
+    const [parameters, catalog] = await Promise.all([
       invoke<ParameterMetadata[]>("get_parameter_metadata").catch(() => null),
       invoke<PluginCatalogSnapshot>("get_plugin_catalog").catch(() => null),
     ]);
-    if (semantic !== null) setSemanticSummary(semantic);
     if (parameters !== null) setParameterMetadata(parameters);
     if (catalog !== null && catalog.plugins) setPluginNames(catalog.plugins);
   }, []);
@@ -2202,6 +2143,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const [isSaving, setIsSaving] = useState(false);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateNotice, setTemplateNotice] = useState<string | null>(null);
+  /** The project load notice the user dismissed; a different notice text shows again. */
+  const [dismissedLoadNotice, setDismissedLoadNotice] = useState<string | null>(null);
   // Destructive edits are undoable, so they run immediately and offer Undo
   // instead of interrupting with a blocking confirmation dialog.
   const [renamingStripId, setRenamingStripId] = useState<string | null>(null);
@@ -2230,6 +2173,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       setIsSaving(false);
     }
   }, [run]);
+
+  // Legacy directory-form projects (old macOS packages, folder projects) keep working in
+  // place; the palette offers an explicit, non-destructive copy as a single file (ADR 0108).
+  const [projectIsDirectory, setProjectIsDirectory] = useState(false);
+  const storageProjectPath = ui.project?.project_path;
+  useEffect(() => {
+    let cancelled = false;
+    if (!storageProjectPath) {
+      setProjectIsDirectory(false);
+      return undefined;
+    }
+    void (async () => {
+      try {
+        const storage = await invoke<{ form: "single_file" | "directory" }>("get_project_storage");
+        if (!cancelled) setProjectIsDirectory(storage.form === "directory");
+      } catch {
+        if (!cancelled) setProjectIsDirectory(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [storageProjectPath]);
+  const convertToSingleFile = useCallback(async () => {
+    try {
+      const result = await invoke<{ cancelled: boolean; path?: string }>("convert_project_to_single_file");
+      if (result.cancelled || !result.path) return;
+      setTemplateNotice(t("project.convertedToSingleFile", { path: result.path }));
+      setTimeout(() => setTemplateNotice(null), 12000);
+    } catch (error) {
+      setTemplateNotice(String(error));
+    }
+  }, [t]);
 
   const addAudioTrack = useCallback(async () => {
     const id = crypto.randomUUID();
@@ -2674,7 +2648,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         /* settings backend unavailable (e.g. tests) */
       }
       setLoopEntries(await invoke<LoopEntry[]>("list_loop_library").catch(() => []));
-      await refreshHttpGrants().catch(() => {});
       // Test-only: expose an explicit resume trigger.
       installTestHooks((reason) => void resyncRef.current!.requestResync(reason));
     })().catch((error) => {
@@ -2685,7 +2658,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       cancelled = true;
       unlisten?.();
     };
-  }, [refresh, refreshExpensiveMetadata, refreshHttpGrants]);
+  }, [refresh, refreshExpensiveMetadata]);
 
   // Resume triggers: whenever the frontend may have missed events while it was
   // backgrounded/suspended, reconcile against the authoritative backend.
@@ -3200,16 +3173,24 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
 
   const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+  // Tabs that cannot work in the current context are hidden rather than shown disabled. The
+  // requested tab is remembered, but the visible one falls back to the first available tab.
+  const availableBottomTabs = availableBottomTabsFor({
+    hasTracks: tracks.length > 0,
+    hasSelectedTrack: !!selectedTrack,
+    selectedClipIsMidi: selectedClip?.clip.content.type === "midi",
+  });
+  const activeBottomTab = resolveBottomTab(bottomTab, availableBottomTabs);
   useEffect(() => {
     const target = pendingPluginHealthTargetRef.current;
-    if (!target || bottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
+    if (!target || activeBottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
     const card = pluginHealthCardsRef.current.get(target.effectId);
     if (!card) return;
     pendingPluginHealthTargetRef.current = null;
     document.querySelector<HTMLElement>(".track-header.selected")?.scrollIntoView?.({ block: "center", inline: "nearest" });
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
-  }, [bottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
+  }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
   const hasAiSelection = Boolean(selectedClip || selectedTrack);
   const effectiveAiScopeMode: AiScopeMode = aiScopeMode === "selection" && hasAiSelection ? "selection" : "project";
   const aiScope = resolveAiScope(effectiveAiScopeMode, {
@@ -3519,6 +3500,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     paletteItem("view", browserOpen ? "cmd.hideLibraryBrowser" : "cmd.showLibraryBrowser", "sidebar", () => setBrowserOpen(!browserOpen), { shortcut: shortcutHint("browser") }),
     paletteItem("view", "shortcuts.title", "keyboard", () => setShowShortcutsHelp(true), { shortcut: shortcutHint("help") }),
     paletteItem("app", "cmd.saveProject", "save", () => void saveProject(), { shortcut: shortcutHint("save") }),
+    ...(projectIsDirectory ? [paletteItem("app", "cmd.convertToSingleFile", "save", () => void convertToSingleFile())] : []),
     paletteItem("app", "app.saveAsTemplate", "template", () => setShowSaveTemplate(true)),
     paletteItem("app", "transport.exportWav", "exportFile", () => setShowExportDialog(true)),
     paletteItem("app", "app.settings", "settings", () => void openSettings(), { shortcut: shortcutHint("settings") }),
@@ -3562,14 +3544,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
   const visibleSectionId = sections.some(section => section.id === selectedSectionId) ? selectedSectionId : null;
   const selectSection = (section: SongSection | null) => {
     setSelectedSectionId(section?.id ?? null);
-    if (section) timelineRef.current?.focusRange(section.start, section.end);
-    else timelineRef.current?.fit();
+    void applySectionSelection(section, {
+      applyBatch: batch => applyBatch(batch, "ui", "command.set_loop_region", ui.project?.revision),
+      seek: sample => invoke("transport_control", { action: { action: "seek", sample } }).catch(error => dispatch({ type: "error", error: errorMessage(error) })),
+      focusRange: (start, end) => timelineRef.current?.focusRange(start, end),
+      fit: () => timelineRef.current?.fit(),
+      label: target => t("cmd.loopSection", { name: target.name }),
+      canMove: !isCaptureActive && !ui.project?.recording.recording,
+    });
   };
-  const detailVisible = bottomOpen && (bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip);
+  const detailVisible = bottomOpen && activeBottomTab !== null;
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomOpen ? bottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}${partnerFullScreen ? " partner-fullscreen" : ""}`}
+      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -3581,6 +3569,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           onMix={() => { setShowProjectStart(false); void chooseAndImportAudio(); }}
           onAskAI={() => { setShowProjectStart(false); revealContextPanel("partner"); }}
           onBlank={() => setShowProjectStart(false)}
+          onClose={() => setShowProjectStart(false)}
           onGuidedTemplate={() => void startGuidedTemplate()}
         />
       )}
@@ -3596,7 +3585,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <span className="eyebrow">{t("browser.library")}</span>
             <h2>{t("browser.title")}</h2>
           </div>
-          <button className="icon-button pane-close-btn" onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} aria-label={t("browser.close")}><Icon name="close" /></button>
+          <CloseButton className="pane-close-btn" label={t("browser.close")} onClick={() => { setBrowserOpen(false); browserToggleRef.current?.focus(); }} />
           <label className="search-field">
             <Icon name="search" />
             <input
@@ -3983,6 +3972,40 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             />
             {t("transport.tempo")}
           </label>
+          <TransportOptions
+            className="tempo-map-popover"
+            icon="tempo"
+            label={ui.project.tempo_changes.length === 0 ? t("tempomap.openHint") : ui.project.tempo_changes.length === 1
+              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
+              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
+            badge={ui.project.tempo_changes.length}
+          >
+            <div className="transport-options-popover tempo-map-panel">
+              <strong className="tempo-map-title">{t("tempomap.title")}</strong>
+            <TempoMapEditor
+              changes={ui.project.tempo_changes}
+              busy={ui.busy}
+              currentBpm={ui.project.tempo_bpm}
+              t={t}
+              onAdd={(beat, bpm) => void applyBatch({
+                label: t("cmd.addTempoBpm", { bpm }),
+                commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
+              })}
+              onSetBpm={(id, bpm) => void applyBatch({
+                label: t("cmd.setTempoBpm", { bpm }),
+                commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
+              })}
+              onMove={(id, beat) => void applyBatch({
+                label: t("cmd.moveTempoChange"),
+                commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
+              })}
+              onDelete={id => void applyBatch({
+                label: t("cmd.deleteTempoChange"),
+                commands: [{ kind: "delete_tempo_change", payload: { id } }],
+              })}
+            />
+            </div>
+          </TransportOptions>
           <span className="spacer" />
           <div className="transport-group transport-actions">
             <button
@@ -4011,35 +4034,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
         </nav>
         </div>
 
-        <details className="tempo-map-editor">
-          <summary>
-            {ui.project.tempo_changes.length === 1
-              ? t("tempomap.summary", { count: ui.project.tempo_changes.length })
-              : t("tempomap.summaryPlural", { count: ui.project.tempo_changes.length })}
-          </summary>
-          <TempoMapEditor
-            changes={ui.project.tempo_changes}
-            busy={ui.busy}
-            currentBpm={ui.project.tempo_bpm}
-            t={t}
-            onAdd={(beat, bpm) => void applyBatch({
-              label: t("cmd.addTempoBpm", { bpm }),
-              commands: [{ kind: "add_tempo_change", payload: { id: crypto.randomUUID(), position: Math.round(beat * 960_000), bpm } }],
-            })}
-            onSetBpm={(id, bpm) => void applyBatch({
-              label: t("cmd.setTempoBpm", { bpm }),
-              commands: [{ kind: "set_tempo_change_bpm", payload: { id, bpm } }],
-            })}
-            onMove={(id, beat) => void applyBatch({
-              label: t("cmd.moveTempoChange"),
-              commands: [{ kind: "move_tempo_change", payload: { id, position: Math.round(beat * 960_000) } }],
-            })}
-            onDelete={id => void applyBatch({
-              label: t("cmd.deleteTempoChange"),
-              commands: [{ kind: "delete_tempo_change", payload: { id } }],
-            })}
-          />
-        </details>
 
         <SongOverview project={ui.project} selectedId={visibleSectionId} onSelect={selectSection} />
 
@@ -4049,9 +4043,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           <div className="section-heading">
             <div>
               <h2>{t("arrangement.title")}</h2>
-              <span>
-                rev {ui.project.revision} · {ui.project.sample_rate.toLocaleString()} Hz
-              </span>
             </div>
             <span>{t("arrangement.selected", { count: selectedClipIds.size })}</span>
           </div>
@@ -4192,7 +4183,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               />
             </div>
           </div>
-        </section>
 
         <div
           role="separator"
@@ -4219,19 +4209,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           title={t("layout.resizerHint")}
         />
 
-        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
+        {availableBottomTabs.length > 0 && <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
           <div className="dock-header">
             <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
-              {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomOpen && bottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && bottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
+              {availableBottomTabs.map(tab => <button role="tab" aria-selected={bottomOpen && activeBottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && activeBottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[tab]}</button>)}
             </nav>
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
-          {bottomTab === "clip" && selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
-            <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
-            <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
-          </div>}
-          {bottomTab === "mixer" && <div className="mixer-strips">
+          {activeBottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
               setSelectedTrackId(track.track_id);
               setSelectedClipIds(new Set());
@@ -4249,7 +4235,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       setRenamingStripId(null);
                       if (name && name !== track.name) renameTrack(track, name);
                     }} />
-                : <strong title={t("mixer.renameHint")} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
+                : <strong title={`${track.name} (${t("mixer.renameHint")})`} onDoubleClick={() => setRenamingStripId(track.track_id)}>{track.name}</strong>}<small>{track.kind}</small>
               <ChannelStripInserts
                 track={track}
                 getEffectDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
@@ -4272,7 +4258,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 {track.kind === "master" && (
                   <div className="master-extra-meters">
                     <MasterMeter />
-                    <SpectrumAnalyzer width={140} height={80} />
+                    <SpectrumAnalyzer fluid width={140} height={80} />
                   </div>
                 )}
               </div>
@@ -4303,124 +4289,71 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               )}
             </article>)}
           </div>}
-          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
+          {activeBottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
-              <div className="real-device-chain">
-                {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
+              <DeviceChain
+                effects={selectedTrack.effects}
+                openingEditorId={openingPluginEditorId}
+                getDisplayName={(effect) => getEffectDisplayName(effect, pluginNames, t)}
+                isInstrument={(effect) => isInstrumentEffect(effect, pluginNames)}
+                cardRef={(id, node) => {
+                  if (node) pluginHealthCardsRef.current.set(id, node);
+                  else pluginHealthCardsRef.current.delete(id);
+                }}
+                renderHealth={(effect) => <PluginHealthIndicator healthEntry={selectedTrack.plugin_health.find(item => item.instance_id === effect.id)} />}
+                renderExtras={(effect) => {
                   const health = selectedTrack.plugin_health.find(item => item.instance_id === effect.id);
-                  const move = (offset: number) => {
-                    const reordered = [...selectedTrack.effects];
-                    const [item] = reordered.splice(index, 1);
-                    reordered.splice(index + offset, 0, item);
-                    void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: effect.plugin_id.id })));
-                  };
-                  
-                  const isDynamics = ["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id);
-
                   return (
-                    <article className="rack-device" key={effect.id} ref={(node) => {
-                      if (node) pluginHealthCardsRef.current.set(effect.id, node);
-                      else pluginHealthCardsRef.current.delete(effect.id);
-                    }}>
-                      <strong>
-                        {getEffectDisplayName(effect, pluginNames, t)}
-                      </strong>
-                      <div className="device-actions">
-                        <button
-                          type="button"
-                          className="btn-open-plugin-editor"
-                          disabled={openingPluginEditorId === effect.id}
-                          onClick={() => void handleOpenPluginEditor(effect.id)}
-                          aria-label={t("pluginEditor.openInWindow")}
-                          title={t("pluginEditor.openInWindow")}
-                        >
-                          {openingPluginEditorId === effect.id ? "..." : t("pluginEditor.openInWindow")}
-                        </button>
-                        <button disabled={index === 0} onClick={() => move(-1)} aria-label={t("device.moveUp")}><Icon name="arrowUp" /></button>
-                        <button disabled={index === selectedTrack.effects.length - 1} onClick={() => move(1)} aria-label={t("device.moveDown")}><Icon name="arrowDown" /></button>
-                        <button onClick={() => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}>{t("device.remove")}</button>
-                      </div>
-                      <PluginHealthIndicator healthEntry={health} />
-                      <button className={`device-bypass${effect.enabled ? " active" : ""}`} aria-pressed={effect.enabled} onClick={() => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}>{effect.enabled ? t("device.enabled") : t("device.bypassed")}</button>
-                      {canRetryPlugin(health?.status ?? "available") && <button ref={(node) => {
+                    <>
+                      {canRetryPlugin(health?.status ?? "available") && <button type="button" ref={(node) => {
                         if (node) pluginHealthRetryButtonsRef.current.set(effect.id, node);
                         else pluginHealthRetryButtonsRef.current.delete(effect.id);
                       }} onClick={() => void run(() => invoke("reinstantiate_plugins", { instanceId: effect.id }))}>{t("device.retry")}</button>}
-                      
-                      {isDynamics && (
-                        <GainReductionMeter instanceId={effect.id} />
-                      )}
-
-                      {effect.plugin_id.id === "float.drums" ? (
-                        <DrumRackDevice
-                          instanceId={effect.id}
-                          params={effect.params}
-                          revision={ui.project?.revision ?? 0}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
+                      {["float.comp", "float.limiter", "float.gate"].includes(effect.plugin_id.id) && <GainReductionMeter instanceId={effect.id} />}
+                    </>
+                  );
+                }}
+                onOpenEditor={(effect) => void handleOpenPluginEditor(effect.id)}
+                onToggleEnabled={(effect) => void applyBatch({ label: effect.enabled ? t("cmd.bypassEffectNamed", { effect: effect.plugin_id.id }) : t("cmd.enableEffectNamed", { effect: effect.plugin_id.id }), commands: [{ kind: "set_effect_enabled", payload: { instance: effect.id, enabled: !effect.enabled } }] })}
+                onRemove={(effect) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, selectedTrack.effects.filter(candidate => candidate.id !== effect.id), t("cmd.removeEffectNamed", { effect: effect.plugin_id.id })))}
+                onReorder={(reordered, moved) => void applyBatch(makeReplaceEffectChainCommand(selectedTrack, reordered, t("cmd.moveEffectNamed", { effect: moved.plugin_id.id })))}
+                addControls={(
+<div className="device-add-controls">
+                    {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
+                      <div className="effect-add">
+                        <InstrumentCatalogPicker
+                          key={`${selectedTrack.track_id}:${bottomOpen}`}
+                          ariaLabel={t("device.instrumentBrowser")}
+                          builtinEntries={builtinInstruments}
+                          catalog={pluginNames}
+                          trigger={t("device.addInstrument")}
+                          onOpen={() => setEffectBrowserOpen(false)}
+                          onInsert={handleInsertPluginFromCatalog}
                         />
-                      ) : effect.plugin_id.id === "float.sampler" ? (
-                        <SamplerRackDevice
-                          instanceId={effect.id}
-                          params={effect.params}
-                          revision={ui.project?.revision ?? 0}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
-                        />
-                      ) : effect.plugin_id.id === "float.synth" ? (
-                        <SynthDevice
-                          params={effect.params}
-                          instanceId={effect.id}
-                          onCommitParam={(id, next) => void applyBatch(makeSetEffectParamCommand(effect, id, next, t))}
-                          onApplyPreset={(preset) => void applyBatch(makeSynthPresetCommand(effect, preset, t))}
-                        />
-                      ) : (
-                        <GenericEffectParameterGrid
-                          key={effect.id}
-                          effect={effect}
-                          parameterMetadata={parameterMetadata}
-                          onCommit={(id, val) => commitEffectParam(effect, id, val)}
-                          onPreview={(id, val) => {
-                            invoke("preview_plugin_editor_parameter", { instanceId: effect.id, paramId: id, value: val }).catch(() => {});
+                      </div>
+                    )}
+                    <div className="effect-add">
+                      <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
+                        setEffectBrowserOpen(open => !open);
+                      }}>{t("device.addEffect")}</button>
+                      {effectBrowserOpen && (
+                        <PluginCatalogBrowser
+                          ariaLabel={t("device.effectBrowser")}
+                          builtinEntries={builtinEffects}
+                          catalog={pluginNames}
+                          roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
+                          onDismiss={() => setEffectBrowserOpen(false)}
+                          overlay
+                          onInsert={(plugin) => {
+                            handleInsertPluginFromCatalog(plugin);
+                            setEffectBrowserOpen(false);
                           }}
                         />
                       )}
-                    </article>
-                  );
-                })}
-                <div className="device-add-controls">
-                {selectedTrack.kind === "midi" && !selectedTrack.effects.some((effect) => isInstrumentEffect(effect, pluginNames)) && (
-                  <div className="effect-add">
-                    <InstrumentCatalogPicker
-                      key={`${selectedTrack.track_id}:${bottomOpen}`}
-                      ariaLabel={t("device.instrumentBrowser")}
-                      builtinEntries={builtinInstruments}
-                      catalog={pluginNames}
-                      trigger={t("device.addInstrument")}
-                      onOpen={() => setEffectBrowserOpen(false)}
-                      onInsert={handleInsertPluginFromCatalog}
-                    />
-                  </div>
-                )}
-                <div className="effect-add">
-                  <button type="button" aria-haspopup="dialog" aria-expanded={effectBrowserOpen} onClick={() => {
-                    setEffectBrowserOpen(open => !open);
-                  }}>{t("device.addEffect")}</button>
-                  {effectBrowserOpen && (
-                    <PluginCatalogBrowser
-                      ariaLabel={t("device.effectBrowser")}
-                      builtinEntries={builtinEffects}
-                      catalog={pluginNames}
-                      roles={selectedTrack.kind === "midi" ? ["effect", "midi_effect"] : ["effect"]}
-                      onDismiss={() => setEffectBrowserOpen(false)}
-                      overlay
-                      onInsert={(plugin) => {
-                        handleInsertPluginFromCatalog(plugin);
-                        setEffectBrowserOpen(false);
-                      }}
-                    />
-                  )}
-                </div>
-                </div>
-              </div>
+                    </div>
+                    </div>
+                    )}
+              />
               {selectedTrack.kind !== "master" && (
                 <TrackSends
                   track={selectedTrack}
@@ -4444,7 +4377,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               )}
             </div>
           ))}
-          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
+          {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
             <PianoRoll
               clip={selectedClip.clip}
               busy={ui.busy}
@@ -4461,9 +4394,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           ) : (
             <div className="dock-empty">{t("dock.selectMidiClip")}</div>
           ))}
-          {bottomTab === "clip" && selectedClip && <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />}
-          {bottomTab === "clip" && (selectedClip ? <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
           </div>
+        </section>}
         </section>
 
       </section>
@@ -4483,47 +4415,26 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
       <aside className="ai-pane" aria-label={t("layout.contextPanels")} hidden={!contextOpen}>
         <div className="context-header">
-          <div><span className="eyebrow">{t("context.eyebrow")}</span><h2>{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2></div>
-          <button className="context-close" aria-label={t("song.close")} onClick={closeContext}><Icon name="close" /></button>
+          <h2 className="sr-only">{t(`context.tab${contextTab[0].toUpperCase()}${contextTab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</h2>
+          <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const tabs = ["inspector", "partner", "history", "analysis"] as const;
+            const index = tabs.indexOf(contextTab);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+            setContextTab(tabs[next]);
+            event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
+          }}>
+            {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
+          </nav>
+          <CloseButton className="context-close" label={t("song.close")} onClick={closeContext} />
         </div>
-        <nav className="context-tabs" role="tablist" aria-label={t("layout.contextPanels")} onKeyDown={(event) => {
-          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-          event.preventDefault();
-          event.stopPropagation();
-          const tabs = ["inspector", "partner", "history", "analysis"] as const;
-          const index = tabs.indexOf(contextTab);
-          const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
-          setContextTab(tabs[next]);
-          event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
-        }}>
-          {(["inspector", "partner", "history", "analysis"] as const).map((tab) => <button id={`context-tab-${tab}`} tabIndex={contextTab === tab ? 0 : -1} key={tab} role="tab" aria-selected={contextTab === tab} aria-controls={`context-panel-${tab}`} className={contextTab === tab ? "active" : ""} onClick={() => setContextTab(tab)}>{t(`context.tab${tab[0].toUpperCase()}${tab.slice(1)}` as "context.tabInspector" | "context.tabPartner" | "context.tabHistory" | "context.tabAnalysis")}</button>)}
-        </nav>
-        {contextTab === "analysis" && <section id="context-panel-analysis" role="tabpanel" aria-labelledby="context-tab-analysis">
-          <div className="semantic-panel">
-            <div className="section-heading">
-              <div>
-                <h2>{t("context.semanticTitle")}</h2>
-                <span>{semanticSummary?.semantic_available ? t("context.available") : t("context.unavailable")}</span>
-              </div>
-            </div>
-            <div className="semantic-row">
-              <strong>{t("context.similarTitle")}</strong>
-              <span>{t("context.matchesCount", { count: semanticSummary?.similarity.matches.length ?? 0 })}</span>
-            </div>
-            <div className="semantic-row">
-              <strong>{t("context.proposalSpacing")}</strong>
-              <span>
-                {semanticSummary?.diversification.proposals
-                  .map((proposal) =>
-                    proposal.nearest_distance === null
-                      ? t("common.na")
-                      : proposal.nearest_distance.toFixed(3),
-                  )
-                  .join(" · ") || t("common.na")}
-              </span>
-            </div>
-          </div>
-        </section>}
+{contextTab === "analysis" && <AnalysisPanel
+          revision={ui.project?.revision ?? 0}
+          loop={transport ? { enabled: transport.loop_enabled, start: transport.loop_start, end: transport.loop_end } : null}
+          tracks={tracks}
+        />}
 
         {contextTab === "partner" && <section id="context-panel-partner" className="partner-panel" role="tabpanel">
           <div className="section-heading">
@@ -4531,9 +4442,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               <h2>{t("partner.title")}</h2>
               <span>{appSettings?.ai?.provider ? `${appSettings.ai.provider} (${appSettings.ai.model || t("ai.noModel")})` : t("partner.notConfigured")}</span>
             </div>
-            <button className="secondary icon-button partner-settings-button" aria-label={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} title={partnerFullScreen ? t("partner.restorePanel") : t("partner.fullScreen")} onClick={() => setPartnerFullScreen((value) => !value)}>
-              <Icon name={partnerFullScreen ? "collapse" : "expand"} />
-            </button>
             <button className="secondary icon-button partner-settings-button" aria-label={t("partner.settings")} title={t("partner.settings")} onClick={() => setShowSettings(true)}>
               <Icon name="settings" />
             </button>
@@ -4562,7 +4470,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                 }}
               >
               {chatMessages.length === 0 && !aiGenerating && !aiError ? (
-                <div style={{ padding: "16px", textAlign: "center", color: "var(--text-secondary)", fontSize: "13px" }}>
+                <div className="chat-empty-note">
                   {t("partner.noHistory")}
                 </div>
               ) : (
@@ -4582,16 +4490,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                             <strong>{aiStageLabel(aiStage, t)}</strong>
                             <small>{t("partner.elapsed", { seconds: aiElapsedSeconds })}</small>
                           </div>
-                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.cancel")} title={t("partner.cancel")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
+                          <button className="secondary icon-button ai-wait-cancel" aria-label={t("partner.stop")} title={t("partner.stop")} onClick={cancelActiveAiRequest}><Icon name="stop" /></button>
                         </div>
                       ) : (
                         <>
                           <div className={`chat-message-text${msg.streaming ? " is-streaming" : ""}`}><MarkdownMessage>{msg.content}</MarkdownMessage></div>
                           {msg.role === "model" && /\[(CONFIRMED FACTS|INFERENCES|GENERAL ADVICE)\]/.test(msg.content) && (
-                            <div className="grounding-legend" aria-label="Answer evidence categories">
-                              <span className="grounding-badge fact">Confirmed facts</span>
-                              <span className="grounding-badge inference">Inferences</span>
-                              <span className="grounding-badge advice">General advice</span>
+                            <div className="grounding-legend" aria-label={t("partner.evidenceLabel")}>
+                              <span className="grounding-badge fact">{t("partner.evidenceFact")}</span>
+                              <span className="grounding-badge inference">{t("partner.evidenceInference")}</span>
+                              <span className="grounding-badge advice">{t("partner.evidenceAdvice")}</span>
                             </div>
                           )}
                         </>
@@ -4615,16 +4523,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       )}
                       {msg.proposalStatus === "needs_repair" && (
                         <div className="ai-repair-card" role="status">
-                          <strong>Proposal needs repair</strong>
+                          <strong>{t("partner.repairTitle")}</strong>
                           <ul>{msg.validationErrors?.map((issue) => <li key={`${issue.code}:${issue.message}`}>{issue.message}</li>)}</ul>
                           <button className="secondary" type="button" onClick={() => void submitAiPrompt(msg.sourcePrompt ?? lastPrompt, true)}>
-                            Repair and retry
+                            {t("partner.repairRetry")}
                           </button>
                         </div>
                       )}
                       {!!msg.planArtifacts?.length && (
                         <details className="ai-plan-artifacts">
-                          <summary>Generation stages ({msg.planArtifacts.length})</summary>
+                          <summary>{t("partner.generationStages", { count: msg.planArtifacts.length })}</summary>
                           <ol>{msg.planArtifacts.map((artifact) => <li key={artifact.stage}><b>{artifact.stage}</b> · {artifact.status}</li>)}</ol>
                         </details>
                       )}
@@ -4655,7 +4563,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   <span><b>{t("aiDock.target")}</b>{aiTargetLabel}</span>
                   <label className="ai-scope-select">
                     <span>{t("ai.scopeMode")}</span>
-                    <select aria-label={t("ai.scopeMode")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
+                    <select aria-label={t("ai.scopeMode")} title={t(effectiveAiScopeMode === "selection" ? "ai.scopeSelectionOption" : "ai.scopeProjectOption")} value={effectiveAiScopeMode} onChange={(event) => setAiScopeMode(event.target.value as AiScopeMode)} disabled={aiGenerating}>
                       <option value="project">{t("ai.scopeProjectOption")}</option>
                       <option value="selection" disabled={!hasAiSelection}>{t("ai.scopeSelectionOption")}</option>
                     </select>
@@ -4720,7 +4628,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   <div className={`ai-execution-status status-${draft.execution_status}`} role="status">
                     <strong>{executionStatusLabel(draft.execution_status, t)}</strong>
                     <span>{t("aiDock.target")}: {draft.scope_summary}</span>
-                    <small>Snapshot {draft.base_revision}</small>
+                    <small>{t("partner.snapshot", { revision: draft.base_revision })}</small>
                   </div>
                   {draft.plan.length > 0 && (
                     <fieldset className="ai-plan-editor">
@@ -4801,37 +4709,37 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                       </span>
                       {(previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? -Infinity) >= 0 && (
                         <p role="alert" className="error-text">
-                          Proposed render clips at {previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp.toFixed(2)} dBTP.
+                          {t("partner.clipWarning", { value: (previews[draft.draft_id].proposed.analysis.loudness?.true_peak_dbtp ?? 0).toFixed(2) })}
                         </p>
                       )}
                     </div>
                   )}
                   {draft.analysis_before && draft.analysis_after && (
-                    <details className="analysis-diff" style={{ margin: "8px 0", fontSize: "0.9em" }}>
+                    <details className="analysis-diff">
                       <summary>{t("partner.analysisTitle")}</summary>
                         <table className="analysis-table">
                         <thead>
-                          <tr style={{ borderBottom: "1px solid var(--line)" }}>
-                            <th style={{ textAlign: "left", padding: "4px" }}>{t("partner.analysisHeaderMetric")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderBefore")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderAfter")}</th>
-                            <th style={{ textAlign: "right", padding: "4px" }}>{t("partner.analysisHeaderDelta")}</th>
+                          <tr>
+                            <th className="num-left">{t("partner.analysisHeaderMetric")}</th>
+                            <th>{t("partner.analysisHeaderBefore")}</th>
+                            <th>{t("partner.analysisHeaderAfter")}</th>
+                            <th>{t("partner.analysisHeaderDelta")}</th>
                           </tr>
                         </thead>
                         <tbody>
-                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
-                            <td style={{ padding: "4px" }}>{t("partner.metricLoudness")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px", color: ((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "green" : "red" }}>
+                          <tr>
+                            <td className="num-left">{t("partner.metricLoudness")}</td>
+                            <td>{draft.analysis_before.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.loudness?.integrated_lufs?.toFixed(2) ?? t("common.na")}</td>
+                            <td className={((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)) >= 0 ? "delta-up" : "delta-down"}>
                               {((draft.analysis_after.loudness?.integrated_lufs ?? 0) - (draft.analysis_before.loudness?.integrated_lufs ?? 0)).toFixed(2)}
                             </td>
                           </tr>
-                          <tr style={{ borderBottom: "1px solid var(--line-soft)" }}>
-                            <td style={{ padding: "4px" }}>{t("partner.metricCentroid")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
-                            <td style={{ textAlign: "right", padding: "4px" }}>
+                          <tr>
+                            <td className="num-left">{t("partner.metricCentroid")}</td>
+                            <td>{draft.analysis_before.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>{draft.analysis_after.spectrum?.centroid_hz?.toFixed(1) ?? t("common.na")}</td>
+                            <td>
                               {((draft.analysis_after.spectrum?.centroid_hz ?? 0) - (draft.analysis_before.spectrum?.centroid_hz ?? 0)).toFixed(1)}
                             </td>
                           </tr>
@@ -4840,11 +4748,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                     </details>
                   )}
                   {draft.parent && (
-                    <div className="lineage-map" style={{ margin: "8px 0", padding: "6px", backgroundColor: "var(--surface-2)", borderRadius: "4px", fontSize: "0.85em" }}>
+                    <div className="lineage-map">
                       <strong>{t("partner.lineage")}</strong>
                       <span>{t("partner.lineageBase", { id: draft.parent.slice(0, 8) })}</span>
                       <Icon name="arrowRight" />
-                      <span style={{ padding: "2px 6px", backgroundColor: "var(--surface-2)", borderRadius: "3px", marginRight: "6px" }}>
+                      <span className="lineage-route">
                         {draft.routing === "replace" ? t("partner.lineageReplace") : draft.routing === "extend" ? t("partner.lineageExtend") : draft.routing === "adjust" ? t("partner.lineageAdjust") : draft.routing}
                       </span>
                       <Icon name="arrowRight" />
@@ -4967,7 +4875,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                         await invoke("cancel_draft", { draftId: draft.draft_id });
                         await refreshDraftProjection();
                       }, false)}
-                    >{t("partner.cancel")}</button>
+                    >{t("partner.discardDraft")}</button>
                   </div>
                 </article>
               ))
@@ -5018,89 +4926,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
-            onShowClipDetail={() => { openBottomTab("clip"); closeContext(); }}
-            terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
+            clipDetail={selectedClip ? (
+              <>
+                <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
+                <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
+              </>
+            ) : undefined}
+                        terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
-
-        {contextTab === "analysis" && <section className="http-grants">
-          <div className="section-heading">
-            <div>
-              <h2>{t("mcp.title")}</h2>
-              <span>{t("http.grantsCount", { count: httpGrants.length })}</span>
-            </div>
-            <button
-              onClick={() =>
-                void run(async () => {
-                  const approved = await invoke<ApprovedHttpGrant>("approve_http_grant", {
-                    label: t("mcp.clientLabel"),
-                  });
-                  setNewHttpToken(approved.token);
-                  await refreshHttpGrants();
-                }, false)
-              }
-            >
-              {t("http.btnApprove")}
-            </button>
-          </div>
-
-          <div style={{ margin: "10px 0", fontSize: "13px", padding: "8px 12px", backgroundColor: "var(--surface-2)", borderRadius: "4px" }}>
-            <strong>{t("mcp.endpoint")}</strong> <code style={{ fontSize: "11px" }}>{mcpUrl ?? t("mcp.notBound")}</code>
-          </div>
-
-          {newHttpToken && (
-            <div className="notice" style={{ marginBottom: "16px" }}>
-              <strong>{t("http.newTokenTitle")}</strong>
-              <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "6px" }}>
-                <code style={{ flex: 1, wordBreak: "break-all", fontSize: "11px" }}>{newHttpToken}</code>
-                <button className="secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => navigator.clipboard.writeText(newHttpToken)}>{t("mcp.copy")}</button>
-              </div>
-            </div>
-          )}
-
-          {mcpUrl && (
-            <div style={{ margin: "16px 0", fontSize: "12px", display: "flex", flexDirection: "column", gap: "10px" }}>
-              <div>
-                <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.httpDescriptor")}</strong>
-                <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-                    {httpMcpDescriptor}
-                  </pre>
-                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(httpMcpDescriptor)}>{t("mcp.copy")}</button>
-                </div>
-              </div>
-
-              <div>
-                <strong style={{ display: "block", marginBottom: "4px" }}>{t("mcp.stdioConfig")}</strong>
-                <div style={{ position: "relative" }}>
-                  <pre style={{ margin: 0, padding: "8px", background: "var(--surface-0)", color: "var(--text-secondary)", borderRadius: "4px", overflowX: "auto", fontSize: "11px", whiteSpace: "pre-wrap" }}>
-                    {stdioMcpConfig}
-                  </pre>
-                  <button className="secondary" style={{ position: "absolute", right: "6px", top: "6px", padding: "2px 6px", fontSize: "10px" }} onClick={() => navigator.clipboard.writeText(stdioMcpConfig)}>{t("mcp.copy")}</button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div className="grant-list">
-            {httpGrants.map((grant) => (
-              <div key={grant.id}>
-                <span>{grant.label}</span>
-                <button
-                  className="secondary"
-                  onClick={() =>
-                    void run(async () => {
-                      await invoke("revoke_http_grant", { grantId: grant.id });
-                      await refreshHttpGrants();
-                    }, false)
-                  }
-                >
-                  {t("http.btnRevoke")}
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>}
 
         {contextTab === "history" && <section id="context-panel-history" role="tabpanel" aria-labelledby="context-tab-history" className="history-section">
           <div className="section-heading">
@@ -5160,15 +4994,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       </aside>
       <footer className="status-bar">
         <div className="session-notices">
-        {ui.project.load_notice && (
-          <div className="notice">{ui.project.load_notice}</div>
+        {ui.project.load_notice && ui.project.load_notice !== dismissedLoadNotice && (
+          <div className="notice" role="status">
+            <span>{ui.project.load_notice}</span>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => setDismissedLoadNotice(ui.project?.load_notice ?? null)} />
+          </div>
         )}
         {templateNotice && (
           <div className="notice" role="status">
             <span>{templateNotice}</span>
-            <button onClick={() => setTemplateNotice(null)} aria-label={t("error.dismiss")}>
-              <Icon name="close" />
-            </button>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => setTemplateNotice(null)} />
           </div>
         )}
         {undoNotice && (
@@ -5178,25 +5013,20 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               dismissUndoNotice();
               void run(() => invoke("undo"));
             }}>{t("transport.undo")}</button>
-            <button onClick={dismissUndoNotice} aria-label={t("error.dismiss")}>
-              <Icon name="close" />
-            </button>
+            <CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={dismissUndoNotice} />
           </div>
         )}
-        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><button onClick={() => dispatch({ type: "error", error: null })} aria-label={t("error.dismiss")}><Icon name="close" /></button></div>}
+        {ui.error && <div className="error" role="alert"><span>{ui.error}</span><CloseButton size="sm" className="notice-dismiss" label={t("error.dismiss")} onClick={() => dispatch({ type: "error", error: null })} /></div>}
         {syncBanner === "stale" && (
           <div className="notice" role="status" data-testid="sync-stale-banner">
             {t("sync.stale")}
-            <button style={{ marginLeft: 8 }} onClick={retrySync}>{t("sync.retry")}</button>
+            <button className="notice-action" disabled={syncRetrying} onClick={retrySync}>{syncRetrying ? t("sync.retrying") : t("sync.retry")}</button>
           </div>
         )}
         </div>
         <button type="button" className="audio-backend-status" title={backend?.detail || t("settings.tabAudio")} onClick={() => void openSettings()}>
           {t(backend?.state === "running" ? "statusbar.audioActive" : backend?.state === "transport_only" ? "statusbar.audioUnavailable" : "statusbar.audioStarting")}
-        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><details className="audio-event-history">
-          <summary>{t("statusbar.audioEvents", { count: backend?.events.length ?? 0 })}</summary>
-          <div>{backend?.events.length ? backend.events.map((event, index) => <p key={index}>{event}</p>) : t("statusbar.noAudioEvents")}</div>
-        </details>
+        </button><span title={t("settings.projectSampleRate")}>{ui.project.sample_rate / 1000} kHz</span><AudioEventHistory events={backend?.events ?? []} />
         <div className="session-activity">
           {ui.busy && !isSaving && <span role="status" className="command-activity"><ProgressIndicator label={t("app.applying")} />{t("app.applying")}</span>}
         {importActivity && <div className="import-activity" role="status" aria-live="polite">
@@ -5285,7 +5115,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       {showExportDialog && (
         <div className="export-dialog-backdrop" onClick={() => !isExporting && setShowExportDialog(false)}>
           <div ref={exportFocus.dialogRef} onKeyDown={exportFocus.onKeyDown} tabIndex={-1} className="export-dialog-content export-audio-dialog" role="dialog" aria-modal="true" aria-labelledby="export-title" onClick={(e) => e.stopPropagation()}>
-            <h3 id="export-title">{t("export.title")}</h3>
+            <div className="modal-header export-dialog-header">
+              <h3 id="export-title">{t("export.title")}</h3>
+              <CloseButton label={t("export.close")} disabled={isExporting} onClick={() => { setShowExportDialog(false); setExportProgress(null); }} />
+            </div>
 
             <div className="export-fields">
               <div className="export-field">
@@ -5424,14 +5257,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
                   {t("export.cancel")}
                 </button>
               )}
-              {!isExporting && (
-                <button className="btn-cancel" onClick={() => {
-                  setShowExportDialog(false);
-                  setExportProgress(null);
-                }}>
-                  {t("export.close")}
-                </button>
-              )}
               <button
                 className="btn-confirm"
                 disabled={isExporting || !exportConfig.output_path}
@@ -5500,13 +5325,16 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       )}
       {showShortcutsHelp && <ShortcutsDialog t={t} onClose={() => setShowShortcutsHelp(false)} />}
       {showCloudConsentWarning && (
-        <div className="export-dialog-backdrop" style={{ zIndex: 9999 }} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
-          <div className="export-dialog-content" onClick={(e) => e.stopPropagation()} style={{ maxWidth: "450px" }}>
-            <h3>{t("ai.consentTitle")}</h3>
-            <p style={{ margin: "12px 0", fontSize: "13px", lineHeight: "1.4" }}>
+        <div className="export-dialog-backdrop cloud-consent-backdrop" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>
+          <div className="export-dialog-content cloud-consent-dialog" role="dialog" aria-modal="true" aria-labelledby="cloud-consent-title" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header export-dialog-header">
+              <h3 id="cloud-consent-title">{t("ai.consentTitle")}</h3>
+              <CloseButton label={t("common.close")} onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }} />
+            </div>
+            <p className="cloud-consent-body">
               {t("ai.consentBody")}
             </p>
-            <div className="export-actions" style={{ display: "flex", gap: "12px", justifyContent: "flex-end", marginTop: "16px" }}>
+            <div className="export-actions cloud-consent-actions">
               <button className="btn-cancel" onClick={() => { setShowCloudConsentWarning(false); setPendingPromptForConsent(null); }}>{t("ai.consentCancel")}</button>
               <button className="btn-confirm" onClick={handleCloudConsentAgree}>{t("ai.consentAgree")}</button>
             </div>

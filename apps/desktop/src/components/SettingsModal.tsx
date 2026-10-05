@@ -5,6 +5,8 @@ import type { AppSettings, InputDeviceInfo, OutputDeviceView, PluginCatalogEntry
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
+import { McpIntegrationsSection } from "./McpIntegrationsSection";
+import { CloseButton } from "./CloseButton";
 
 /// Mirrors `DEFAULT_AI_TIMEOUT_SECONDS` in `ai_provider.rs`. Local providers
 /// spend most of the budget on prefilling the ~15k-token command schema.
@@ -15,7 +17,7 @@ const BUFFER_SIZES = [64, 128, 256, 512, 1024, 2048] as const;
 
 type CredentialSource = "missing" | "session" | "keychain" | "development_env";
 
-export type SettingsTab = "general" | "audio" | "plugins" | "ai";
+export type SettingsTab = "general" | "audio" | "plugins" | "ai" | "integrations";
 
 export interface SettingsModalProps {
   settings: AppSettings;
@@ -38,7 +40,7 @@ export interface SettingsModalProps {
   onPluginScanStarted?: () => void;
 }
 
-const TABS: SettingsTab[] = ["general", "audio", "plugins", "ai"];
+const TABS: SettingsTab[] = ["general", "audio", "plugins", "ai", "integrations"];
 
 /** App-level settings dialog: General (language), Audio (device/rates), Plugins, and AI. */
 export default function SettingsModal({
@@ -283,7 +285,10 @@ export default function SettingsModal({
         onClick={(e) => e.stopPropagation()}
         onKeyDown={containFocus}
       >
-        <h3 id="settings-dialog-title">{t("settings.title")}</h3>
+        <div className="modal-header export-dialog-header">
+          <h3 id="settings-dialog-title">{t("settings.title")}</h3>
+          <CloseButton label={t("settings.close")} disabled={busy} onClick={onClose} />
+        </div>
         <div
           className="settings-tabs"
           role="tablist"
@@ -329,6 +334,16 @@ export default function SettingsModal({
             onClick={() => setTab("ai")}
           >
             {t("settings.tabAi")}
+          </button>
+          <button
+            role="tab"
+            data-tab="integrations"
+            aria-selected={tab === "integrations"}
+            aria-controls="settings-integrations-panel"
+            className={tab === "integrations" ? "active" : ""}
+            onClick={() => setTab("integrations")}
+          >
+            {t("settings.tabIntegrations")}
           </button>
         </div>
 
@@ -469,6 +484,8 @@ export default function SettingsModal({
             onPluginScanStarted={onPluginScanStarted}
           />
         )}
+
+        {tab === "integrations" && <McpIntegrationsSection />}
 
         {tab === "ai" && (
           <div className="settings-section" id="settings-ai-panel" role="tabpanel">
@@ -683,12 +700,6 @@ export default function SettingsModal({
         <div className="settings-feedback">
           {testError || error ? <p className="export-error" role="alert">{testError || error}</p>
             : <p className="settings-notice" role="status">{testResult || notice || ""}</p>}
-        </div>
-
-        <div className="export-actions">
-          <button className="btn-cancel" disabled={busy} onClick={onClose}>
-            {t("settings.close")}
-          </button>
         </div>
       </div>
     </div>

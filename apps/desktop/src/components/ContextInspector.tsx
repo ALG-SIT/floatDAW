@@ -1,6 +1,6 @@
 import Knob, { formatPan } from "./Knob";
 import { Icon } from "./Icon";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, type ReactNode } from "react";
 import { formatTickDuration, formatTickPosition } from "../renderer";
 import { useI18n, formatMessage } from "../i18n";
 import type { MessageKey } from "../locales/en";
@@ -251,7 +251,8 @@ interface ClipPanelProps {
   sampleRate: number;
   busy: boolean;
   onApplyBatch: (batch: Batch) => void | boolean | Promise<boolean>;
-  onShowClipDetail: () => void;
+  /** Clip preview and detailed controls rendered under the summary. */
+  children?: ReactNode;
 }
 
 function ClipPanel({
@@ -260,7 +261,7 @@ function ClipPanel({
   sampleRate,
   busy,
   onApplyBatch,
-  onShowClipDetail,
+  children,
 }: ClipPanelProps) {
   const { t } = useI18n();
   const [gainDraft, setGainDraft] = useState(clip.gain_db);
@@ -353,19 +354,7 @@ function ClipPanel({
         </div>
       )}
 
-      {/* Deep-link to the clip tab */}
-      <div className="ci-row-link" role="group">
-        <span className="ci-effects-count">
-          {clip.clip_id.slice(0, 8)}
-        </span>
-        <button
-          className="ci-link-btn"
-          onClick={onShowClipDetail}
-          disabled={busy}
-        >
-          {t("contextInspector.clip.showDetail")}
-        </button>
-      </div>
+      {children}
     </section>
   );
 }
@@ -398,8 +387,8 @@ export interface ContextInspectorProps {
   onOpenPartner: () => void;
   /** Navigate to the device-chain bottom tab */
   onShowDeviceChain: () => void;
-  /** Navigate to the clip inspector bottom tab */
-  onShowClipDetail: () => void;
+  /** Clip preview and detail controls shown inside the clip panel (clip selection only). */
+  clipDetail?: ReactNode;
   /** Result-oriented or DAW-technical labels over the same controls. */
   terminologyMode?: "friendly" | "technical";
 }
@@ -419,7 +408,7 @@ export function ContextInspector({
   onApplyBatch,
   onOpenPartner,
   onShowDeviceChain,
-  onShowClipDetail,
+  clipDetail,
   terminologyMode = "friendly",
 }: ContextInspectorProps) {
   if (selection.kind === "clip") {
@@ -430,8 +419,9 @@ export function ContextInspector({
         sampleRate={sampleRate}
         busy={busy}
         onApplyBatch={onApplyBatch}
-        onShowClipDetail={onShowClipDetail}
-      />
+      >
+        {clipDetail}
+      </ClipPanel>
     );
   }
 

@@ -376,3 +376,127 @@ fn failed_new_single_file_project_releases_its_name() {
         "a new project that never opened must not block its name"
     );
 }
+
+fn boot_new(path: &Path, config: &Path) -> BootedRuntime {
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    boot_runtime(&options(path, config, true), &prompter).unwrap()
+}
+
+fn boot_existing(path: &Path, config: &Path) -> BootedRuntime {
+    let prompter = RecordingPrompter::new(UncleanShutdownPolicy::Discard);
+    boot_runtime(&options(path, config, false), &prompter).unwrap()
+}
+
+#[test]
+fn legacy_directory_project_opens_and_saves_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let legacy = dir.path().join("Legacy.floatproj");
+
+    // An old macOS package or folder project: a directory, not a single file.
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_new(&legacy, &config);
+    assert!(legacy.is_dir());
+    assert!(facade.container().is_none());
+    assert!(facade.is_directory_project());
+    runtime.shutdown().unwrap();
+
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_existing(&legacy, &config);
+    facade
+        .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+        .unwrap();
+    facade.save_project().unwrap();
+    runtime.shutdown().unwrap();
+
+    // Saved where it was: still the same directory, never silently turned into a file.
+    assert!(legacy.is_dir());
+    assert!(legacy.join("project.json").is_file());
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_existing(&legacy, &config);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert_eq!(facade.query_state().unwrap().project_path, legacy);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn directory_project_converts_to_a_separate_single_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let legacy = dir.path().join("Legacy.floatproj");
+    let converted = dir.path().join("Legacy (single file).floatproj");
+
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_new(&legacy, &config);
+    // Unsaved edits are included: conversion saves first.
+    facade
+        .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+        .unwrap();
+
+    // Rejected targets leave nothing behind.
+    assert!(
+        facade
+            .convert_to_single_file(&dir.path().join("wrong.extension"))
+            .is_err()
+    );
+    assert!(
+        facade
+            .convert_to_single_file(&legacy.join("inside.floatproj"))
+            .is_err()
+    );
+    assert!(!dir.path().join("wrong.extension").exists());
+    assert!(!legacy.join("inside.floatproj").exists());
+
+    facade.convert_to_single_file(&converted).unwrap();
+    assert!(float_persist::container::is_project_container(&converted));
+    // The original stays an open, editable directory project.
+    assert!(legacy.is_dir());
+    assert!(facade.is_directory_project());
+    // An existing file is never replaced.
+    assert!(facade.convert_to_single_file(&converted).is_err());
+    runtime.shutdown().unwrap();
+    assert!(legacy.is_dir());
+
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_existing(&converted, &config);
+    assert_eq!(facade.query_state().unwrap().tracks.len(), 1);
+    assert!(!facade.is_directory_project());
+    assert!(matches!(
+        facade.convert_to_single_file(&dir.path().join("Again.floatproj")),
+        Err(float_desktop::DesktopError::AlreadySingleFile)
+    ));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn save_with_nothing_new_does_not_repack_the_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let document = dir.path().join("Quiet.floatproj");
+    std::fs::File::create_new(&document).unwrap();
+    let BootedRuntime {
+        runtime, facade, ..
+    } = boot_new(&document, &config);
+    facade
+        .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+        .unwrap();
+    facade.save_project().unwrap();
+    let first = std::fs::read(&document).unwrap();
+    facade.save_project().unwrap();
+    assert_eq!(
+        std::fs::read(&document).unwrap(),
+        first,
+        "an unchanged revision must not rewrite the container"
+    );
+    facade
+        .apply_batch_with_metadata(add_track_batch(), ActionSource::Ui, None, None)
+        .unwrap();
+    facade.save_project().unwrap();
+    assert_ne!(std::fs::read(&document).unwrap(), first);
+    runtime.shutdown().unwrap();
+}

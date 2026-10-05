@@ -64,9 +64,6 @@ input[type=range] { accent-color: #8f513d; }
 .transport-options summary::-webkit-details-marker { display: none; }
 .transport-options-popover { position: absolute; z-index: 45; top: 40px; left: -80px; width: 260px; display: flex; flex-wrap: wrap; gap: 12px; padding: 16px; background: var(--surface-1); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 30px #382c2426; }
 .transport-options-popover .count-in-control { color: var(--text-primary); font-size: 13px; }
-.tempo-map-editor { position: relative; flex: 0 0 auto; font-size: 12px; color: var(--text-secondary); }
-.tempo-map-editor summary { cursor: pointer; }
-.tempo-map-editor[open] { max-height: 130px; overflow: auto; background: var(--surface-1); padding: 8px; border-radius: 8px; }
 .song-overview { flex: 0 0 82px; min-height: 0; display: grid; grid-template-columns: 164px minmax(0,1fr); gap: 12px; align-items: center; border-bottom: 1px solid var(--line-soft); padding-bottom: 12px; }
 .song-title { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .song-title strong { font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -82,6 +79,13 @@ input[type=range] { accent-color: #8f513d; }
 .song-miniature-selection { position: absolute; top: 0; bottom: 0; border: 2px solid #8f513d; border-radius: 3px; }
 .editor-pane > .timeline-section { display: grid; grid-template-columns: 164px minmax(0,1fr); gap: 12px; padding: 0; min-height: 200px; }
 .timeline-section > .section-heading { display: none; }
+/* The sections sidebar spans the full work-area height; the timeline, the resizer and the bottom
+   dock stack in the second column so an expanded dock never covers the sidebar. */
+.editor-pane > .timeline-section { grid-template-rows: minmax(0, 1fr) auto auto; }
+.timeline-section > .song-sections { grid-column: 1; grid-row: 1 / -1; min-height: 0; }
+.timeline-section > .timeline-viewport { grid-column: 2; grid-row: 1; min-width: 0; }
+.timeline-section > .resizer-bottom { grid-column: 2; grid-row: 2; }
+.timeline-section > .bottom-dock { grid-column: 2; grid-row: 3; min-width: 0; }
 .song-sections { overflow: auto; padding: 12px 10px 12px 0; border-right: 1px solid var(--line-soft); }
 .song-sections-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .song-sections-heading h2 { font-size: 14px; margin: 0; }
@@ -144,11 +148,8 @@ input[type=range] { accent-color: #8f513d; }
 .clip-inspector button { font-size: 12px; }
 .resizer-bottom { background: transparent; height: 4px; min-height: 4px; margin: -7px 0; border-radius: 4px; }
 .resizer-bottom:hover { background: var(--line); }
-.status-bar { background: var(--surface-2); border-top: 1px solid var(--line); color: var(--text-secondary); font-size: 11px; padding: 0 16px; }
-.status-bar button { font-size: 11px; min-height: 23px; }
 .context-header { min-height: 36px; flex: 0 0 auto; }
 .context-header h2 { color: var(--text-primary); }
-.context-header .eyebrow { display: none; }
 .context-tabs { flex: 0 0 auto; background: var(--surface-1); }
 .context-tabs button { font-size: 12px; color: var(--text-secondary); border: 0; border-radius: 0; background: transparent; }
 .context-tabs button.active { color: #6e4434; background: #eee8df; box-shadow: none; border-bottom: 2px solid #8f513d; }
@@ -195,14 +196,19 @@ input[type=range] { accent-color: #8f513d; }
   .topbar-actions { width: 100%; justify-content: flex-end; }
   .song-overview { flex-basis: 70px; grid-template-columns: 105px minmax(0,1fr); }
   .song-title strong { font-size: 15px; }
-  .editor-pane > .timeline-section { grid-template-columns: minmax(0,1fr); grid-template-rows: 48px minmax(0,1fr); }
+  .editor-pane > .timeline-section { grid-template-columns: minmax(0,1fr); grid-template-rows: 48px minmax(0,1fr) auto auto; }
+  .timeline-section > .song-sections { grid-row: 1; }
+  .timeline-section > .timeline-viewport { grid-column: 1; grid-row: 2; }
+  .timeline-section > .resizer-bottom { grid-column: 1; grid-row: 3; }
+  .timeline-section > .bottom-dock { grid-column: 1; grid-row: 4; }
   .song-sections { display: flex; gap: 8px; padding: 0; overflow: auto; border: 0; }
   .song-sections-heading { margin: 0; gap: 6px; }
   .song-sections-heading h2 { font-size: 12px; }
   .song-section-list { flex-direction: row; gap: 4px; }
   .song-section-list > button { min-width: 90px; padding: 4px 8px; }
   .song-section-list small { font-size: 10px; }
-  .song-section-form { position: fixed; z-index: 40; left: 16px; top: 180px; width: 250px; background: var(--surface-1); padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+  /* In-flow inside the section strip, so it can never float over unrelated UI. */
+  .song-section-form { flex: 0 0 220px; margin: 0; background: var(--surface-1); padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; }
   .song-sections-empty { display: none; }
   .selection-toolbar small { display: none; }
   .arrangement-grid { grid-template-columns: 150px minmax(0,1fr); }
@@ -224,7 +230,6 @@ body { min-width: 0; }
 .track-header-controls > button { width: 22px; height: 22px; min-height: 22px; padding: 2px; font-size: 10px; }
 .track-header button.track-color-chip { min-height: 12px; }
 .track-header button.track-menu { min-height: 20px; width: 22px; height: 20px; padding: 0; display: grid; place-items: center; background: transparent; border: 0; }
-.track-header .track-input-select { background: transparent; border: 0; font-size: 10px; }
 .peak-meter.horizontal { background: #e0dfd9; height: 3px; }
 .timeline-region { height: 70px; }
 .timeline-region strong { font-weight: 550; }
@@ -258,7 +263,6 @@ body { min-width: 0; }
 .ci-panel, .ci-section, .ci-track-header { background: transparent; color: var(--text-primary); border-color: var(--line); }
 .ci-label, .ci-value, .ci-panel h3, .ci-panel span, .ci-panel small, .ci-link-btn { color: var(--text-secondary); }
 .context-header { background: var(--surface-1); }
-.context-header h2::before { content: none; }
 .clip-advanced { margin-top: 8px; font-size: 12px; color: var(--text-secondary); }
 .clip-advanced summary { cursor: pointer; }
 .clip-advanced-fields { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; padding: 12px 0; }
@@ -283,7 +287,10 @@ body { min-width: 0; }
 .shortcuts-empty { color: var(--text-secondary); }
 
 /* Inline tempo map editing */
-.tempo-map-editor[open] { max-height: 180px; }
+.transport-options-badge { margin-left: 3px; min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--accent); color: var(--surface-1); font-size: 10px; line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
+.tempo-map-popover > summary { align-items: center; gap: 0; }
+.transport-options-popover.tempo-map-panel { left: 0; width: min(360px, calc(100vw - 32px)); max-height: min(60vh, 320px); overflow: auto; flex-direction: column; flex-wrap: nowrap; gap: 8px; box-sizing: border-box; font-size: 12px; color: var(--text-secondary); }
+.tempo-map-title { color: var(--text-primary); font-size: 13px; }
 .tempo-map-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 6px; }
 .tempo-map-list { display: contents; list-style: none; }
 .tempo-map-entry { display: inline-flex; align-items: center; gap: 4px; }
@@ -303,3 +310,18 @@ body { min-width: 0; }
 .resizer-bottom::after { content: ""; position: absolute; left: 50%; top: 50%; width: 40px; height: 4px; transform: translate(-50%, -50%); border-radius: 2px; background: var(--line); opacity: .7; transition: opacity var(--motion-fast, 120ms), width var(--motion-fast, 120ms); }
 .resizer-bottom:hover, .resizer-bottom:focus-visible { background: transparent; }
 .resizer-bottom:hover::after, .resizer-bottom:focus-visible::after { opacity: 1; width: 72px; background: var(--text-secondary); }
+
+/* The retry banner must float over the lanes: as an in-flow button it pushed the sticky
+   ruler 30px below the pinned header and painted the ruler twice. */
+.timeline-peak-error { position: absolute; z-index: 7; top: 54px; right: 12px; height: 22px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-1); color: var(--text-secondary); font-size: 11px; box-shadow: 0 2px 8px var(--shadow-color); }
+
+/* The context panel is ~380px wide: five columns (gain + two fades with curves) overflowed it. */
+.ai-pane .clip-inspector .mix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* Clip gain already sits in the inspector summary above; do not show a second knob. */
+.ai-pane .clip-inspector .mix-grid > .clip-gain-knob { display: none; }
+.ai-pane .clip-inspector .mix-grid input, .ai-pane .clip-inspector .mix-grid select { width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* Partner chat: the message list and composer read as one framed box. The 8px gap and the
+   full-width blur fade used to break/blur the side borders right above the target row. */
+.ai-pane .ai-chat-composer { margin-top: 0; }
+.ai-pane .ai-chat-composer::before { left: 1px; right: 1px; }

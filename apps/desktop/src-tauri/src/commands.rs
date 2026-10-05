@@ -100,8 +100,8 @@ pub async fn choose_startup_project(
                 .set_file_name("Untitled.floatproj")
                 .add_filter("Float DAW Project", &["floatproj"])
                 .blocking_save_file(),
-            // Single-file projects and macOS packages are both picked as one file. Older
-            // folder projects on Windows/Linux are opened by picking their project.json,
+            // Single-file projects are picked as one file. Legacy directory projects (old
+            // macOS packages, folder projects) are opened by picking their project.json,
             // which `LaunchDocument::choose` maps back to the folder.
             crate::StartupProjectKind::Open => app
                 .dialog()
@@ -207,16 +207,6 @@ pub async fn create_startup_from_template(
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
         state.prepare_project(destination.clone(), || {
-            if !crate::NEW_PROJECTS_ARE_CONTAINERS {
-                return float_tools::create_project_from_template(
-                    &config,
-                    &template_id,
-                    &destination,
-                    &version,
-                )
-                .map(|_| ())
-                .map_err(error_string);
-            }
             create_container_from_template(&config, &template_id, &destination, &version)
         })
     })
@@ -561,6 +551,86 @@ pub async fn create_midi_clip(
     .await
 }
 
+/// Reports how the open project is stored on disk: `single_file` or `directory`.
+///
+/// `directory` projects (old macOS packages, folder projects) keep opening and saving in
+/// place; the UI offers `convert_project_to_single_file` for them (ADR 0108).
+#[tauri::command]
+pub async fn get_project_storage(
+    state: State<'_, Arc<DesktopRuntime>>,
+) -> Result<serde_json::Value, String> {
+    Ok(project_storage_json(&state.facade))
+}
+
+pub(crate) fn project_storage_json(facade: &crate::facade::DesktopFacade) -> serde_json::Value {
+    serde_json::json!({
+        "form": if facade.is_directory_project() { "directory" } else { "single_file" },
+        "path": facade.document_path(),
+    })
+}
+
+/// Suggests a name for the single-file copy of a directory project, next to it.
+fn suggested_single_file_path(project_dir: &std::path::Path) -> std::path::PathBuf {
+    let stem = project_dir.file_stem().map_or_else(
+        || "Project".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    project_dir.with_file_name(format!("{stem} (single file).floatproj"))
+}
+
+/// Writes the open directory-form project as a separate single-file `.floatproj`.
+///
+/// The directory project is saved first, stays open and is never modified or moved. The
+/// native save dialog is used only when no path is supplied; a cancelled dialog returns
+/// `{"cancelled": true}`.
+#[tauri::command]
+pub async fn convert_project_to_single_file(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<DesktopRuntime>>,
+    editors: State<'_, crate::native_plugin_editors::NativeEditors>,
+    path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let facade = state.facade.clone();
+    if !facade.is_directory_project() {
+        return Err(crate::facade::DesktopError::AlreadySingleFile.to_string());
+    }
+    let mut destination = if let Some(path) = path {
+        std::path::PathBuf::from(path)
+    } else {
+        let suggested = suggested_single_file_path(facade.project_dir());
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Save a copy as a single file")
+            .add_filter("Float DAW Project", &["floatproj"]);
+        if let Some(parent) = suggested.parent() {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(name) = suggested.file_name() {
+            dialog = dialog.set_file_name(name.to_string_lossy());
+        }
+        let Some(selected) = dialog.blocking_save_file() else {
+            return Ok(serde_json::json!({"cancelled": true}));
+        };
+        selected.into_path().map_err(error_string)?
+    };
+    if destination.extension().is_none_or(|ext| ext != "floatproj") {
+        destination.set_extension("floatproj");
+    }
+    let editors = editors.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || editors.flush_pending_gestures())
+        .await
+        .map_err(|_| "save editor gesture flush worker failed".to_owned())??;
+    let saved = destination.clone();
+    run_service_call("convert_project_to_single_file", move || {
+        facade
+            .convert_to_single_file(&destination)
+            .map_err(error_string)
+    })
+    .await?;
+    Ok(serde_json::json!({"cancelled": false, "path": saved}))
+}
+
 #[tauri::command]
 pub async fn save_project(
     state: State<'_, Arc<DesktopRuntime>>,
@@ -815,6 +885,19 @@ pub async fn render_preview(
     let facade = state.facade.clone();
     run_service_call("render_preview", move || {
         facade.render_preview(range).map_err(error_string)
+    })
+    .await
+}
+
+/// Read-only offline mix analysis (loudness, spectrum, clipping, stereo image).
+#[tauri::command]
+pub async fn analyze_project(
+    state: State<'_, Arc<DesktopRuntime>>,
+    range: Option<SampleRange>,
+) -> Result<float_tools::ProjectAnalysisResult, String> {
+    let facade = state.facade.clone();
+    run_service_call("analyze_project", move || {
+        facade.analyze_project(range).map_err(error_string)
     })
     .await
 }

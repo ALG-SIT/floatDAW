@@ -135,9 +135,14 @@ test('menus, device controls, inspector and mixer remain themed and fit the comp
   await header.getByRole('button', { name: /more actions/ }).click();
   await page.locator('.track-header-title strong').click();
   await page.getByRole('tab', { name: 'Device Chain', exact: true }).click();
-  await expect(page.locator('.synth-controls .knob')).toHaveCount(9);
-  await expect(page.locator('.synth-controls .knob').last()).toBeInViewport();
-  await expect(page.locator('.synth-controls .knob-value').last()).toBeInViewport({ ratio: 1 });
+  // Device cards carry no inline parameters: a power toggle, an Edit body that opens the editor, and reorder/remove actions.
+  const card = page.locator('.real-device-chain .device-card').first();
+  await expect(page.locator('.synth-controls')).toHaveCount(0);
+  await expect(card).toBeInViewport({ ratio: 1 });
+  await expect(card.locator('.device-power')).toHaveAttribute('aria-pressed', 'true');
+  await expect(card.locator('.device-card-body')).toContainText('Edit');
+  await expect(card.locator('.device-card-body')).toBeInViewport({ ratio: 1 });
+  await expect(card.locator('.device-remove')).toBeInViewport({ ratio: 1 });
   await page.screenshot({ path: '../../artifacts/theme-controls/synth.png' });
   await page.getByRole('tab', { name: 'Mixer', exact: true }).click();
   await page.screenshot({ path: '../../artifacts/theme-controls/mixer.png' });

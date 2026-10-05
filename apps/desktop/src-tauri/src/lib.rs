@@ -244,14 +244,11 @@ impl LaunchDocument {
                 }
                 Err(_) => {}
             }
-            // An empty file reserves a single-file project; boot packs the first commit
-            // into it. macOS keeps the directory form, which Finder shows as a package.
-            if NEW_PROJECTS_ARE_CONTAINERS {
-                std::fs::File::create_new(&path).map(drop)
-            } else {
-                std::fs::create_dir(&path)
-            }
-            .map_err(|error| format!("cannot reserve new project path: {error}"))?;
+            // An empty file reserves a single-file project on every OS (ADR 0108); boot
+            // packs the first commit into it.
+            std::fs::File::create_new(&path)
+                .map(drop)
+                .map_err(|error| format!("cannot reserve new project path: {error}"))?;
         } else if !is_existing_project(&path) {
             return Err("the selected path is not an existing Float project".to_owned());
         }
@@ -268,12 +265,6 @@ impl LaunchDocument {
     }
 }
 
-/// Whether projects created from the UI are single-file containers (ADR 0107).
-///
-/// Windows and Linux file managers have no document packages, so a directory-form project
-/// would show up as a folder there.
-pub(crate) const NEW_PROJECTS_ARE_CONTAINERS: bool = !cfg!(target_os = "macos");
-
 /// Returns true for a directory-form project or a single-file project container.
 pub(crate) fn is_existing_project(path: &Path) -> bool {
     if path.is_file() {
@@ -287,8 +278,9 @@ pub(crate) fn is_existing_project(path: &Path) -> bool {
 
 /// Maps a path chosen for opening onto its `.floatproj` directory.
 ///
-/// Outside macOS a `.floatproj` is not presented as a single document package, so users
-/// may pick a file inside it (e.g. `project.json`) instead of the directory itself. Paths
+/// A legacy directory-form project (old macOS packages, folder projects) cannot be picked
+/// as one file by the native dialog, so users may pick a file inside it (e.g.
+/// `project.json`) instead of the directory itself. Paths
 /// that do not name a known project file are returned unchanged and validated later.
 pub(crate) fn resolve_project_open_path(path: PathBuf) -> PathBuf {
     if !path.is_file() {
@@ -1201,6 +1193,8 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
+        commands::get_project_storage,
+        commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
         commands::get_plugin_editor_state,
@@ -1247,6 +1241,7 @@ fn base_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Se
         commands::cancel_draft,
         commands::semantic_summary,
         commands::render_preview,
+        commands::analyze_project,
         commands::compare_preview,
         commands::get_preview_audio,
         commands::clean_drafts,
@@ -1305,6 +1300,8 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::create_startup_from_template,
         commands::create_project_from_template,
         commands::save_project_template,
+        commands::get_project_storage,
+        commands::convert_project_to_single_file,
         commands::open_plugin_editor,
         commands::close_plugin_editor,
         commands::get_plugin_editor_state,
@@ -1351,6 +1348,7 @@ fn e2e_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         commands::cancel_draft,
         commands::semantic_summary,
         commands::render_preview,
+        commands::analyze_project,
         commands::compare_preview,
         commands::get_preview_audio,
         commands::clean_drafts,
@@ -2070,7 +2068,7 @@ mod startup_tests {
     }
 
     #[test]
-    fn new_project_reserves_the_platform_project_form() {
+    fn new_project_reserves_a_single_file_container_on_every_platform() {
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path().join("Reserved.floatproj");
         let document = LaunchDocument::default();
@@ -2078,12 +2076,9 @@ mod startup_tests {
         document
             .choose(project.clone(), StartupProjectKind::New)
             .unwrap();
-        if NEW_PROJECTS_ARE_CONTAINERS {
-            assert!(project.is_file());
-            assert_eq!(std::fs::metadata(&project).unwrap().len(), 0);
-        } else {
-            assert!(project.is_dir());
-        }
+        // No cfg: macOS must reserve a file as well (ADR 0108).
+        assert!(project.is_file());
+        assert_eq!(std::fs::metadata(&project).unwrap().len(), 0);
     }
 
     #[test]

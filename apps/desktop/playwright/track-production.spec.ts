@@ -500,7 +500,9 @@ test("footer lists retryable enabled plug-ins and opens their Device Chain targe
   await expect(retry).toBeVisible();
   await expect(retry).toBeFocused();
   const targetCard = page.locator(".real-device-chain .rack-device").nth(7);
-  await expect(targetCard.getByRole("button", { name: "Enabled", exact: true })).toHaveAttribute("aria-pressed", "true");
+  // The power button replaced the "Enabled" text button; pressed means the device is on.
+  await expect(targetCard.getByRole("button", { name: /^Toggle bypass for / })).toHaveAttribute("aria-pressed", "true");
+  await expect(targetCard.getByRole("button", { name: /^Open editor for / })).toBeVisible();
   await expect(targetCard).toBeInViewport();
   await expect.poll(() => page.evaluate(() => window.__TAURI_INTERNALS__!.invoke("test_scroll_calls")))
     .toContain("track-header selected");
