@@ -1,4 +1,5 @@
 import { ClipPreview } from "./components/ClipPreview";
+import { availableBottomTabsFor, resolveBottomTab, type BottomTab } from "./bottomTabs";
 import { SongOverview, SectionNavigator } from "./components/SongMap";
 import { songMap, type SongSection } from "./songMap";
 import { applySectionSelection } from "./sectionSelection";
@@ -1768,10 +1769,10 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     stage?: string;
   }>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [bottomTab, setBottomTab] = useState<"mixer" | "device" | "piano" | "clip">("clip");
+  const [bottomTab, setBottomTab] = useState<BottomTab>("mixer");
   const [bottomOpen, setBottomOpen] = useState(true);
   const bottomToggleRef = useRef<HTMLButtonElement>(null);
-  const openBottomTab = useCallback((tab: "mixer" | "device" | "piano" | "clip") => {
+  const openBottomTab = useCallback((tab: BottomTab) => {
     setBottomTab(tab);
     setBottomOpen(true);
   }, []);
@@ -3200,16 +3201,24 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
 
 
   const selectedTrack = tracks.find(track => track.track_id === selectedTrackId) ?? null;
+  // Tabs that cannot work in the current context are hidden rather than shown disabled. The
+  // requested tab is remembered, but the visible one falls back to the first available tab.
+  const availableBottomTabs = availableBottomTabsFor({
+    hasTracks: tracks.length > 0,
+    hasSelectedTrack: !!selectedTrack,
+    selectedClipIsMidi: selectedClip?.clip.content.type === "midi",
+  });
+  const activeBottomTab = resolveBottomTab(bottomTab, availableBottomTabs);
   useEffect(() => {
     const target = pendingPluginHealthTargetRef.current;
-    if (!target || bottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
+    if (!target || activeBottomTab !== "device" || selectedTrack?.track_id !== target.trackId) return;
     const card = pluginHealthCardsRef.current.get(target.effectId);
     if (!card) return;
     pendingPluginHealthTargetRef.current = null;
     document.querySelector<HTMLElement>(".track-header.selected")?.scrollIntoView?.({ block: "center", inline: "nearest" });
     card.scrollIntoView?.({ behavior: "smooth", block: "nearest", inline: "nearest" });
     pluginHealthRetryButtonsRef.current.get(target.effectId)?.focus({ preventScroll: true });
-  }, [bottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
+  }, [activeBottomTab, selectedTrack?.track_id, selectedTrack?.effects]);
   const hasAiSelection = Boolean(selectedClip || selectedTrack);
   const effectiveAiScopeMode: AiScopeMode = aiScopeMode === "selection" && hasAiSelection ? "selection" : "project";
   const aiScope = resolveAiScope(effectiveAiScopeMode, {
@@ -3571,11 +3580,11 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
       canMove: !isCaptureActive && !ui.project?.recording.recording,
     });
   };
-  const detailVisible = bottomOpen && (bottomTab === "mixer" ? tracks.length > 0 : bottomTab === "device" ? !!selectedTrack : !!selectedClip);
+  const detailVisible = bottomOpen && activeBottomTab !== null;
 
   return (
     <main
-      className={`app-shell song-map-shell detail-${bottomOpen ? bottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
+      className={`app-shell song-map-shell detail-${bottomOpen && activeBottomTab ? activeBottomTab : "hidden"} profile-${layoutProfile}${contextOpen ? " context-open" : " context-closed"}${browserOpen ? " browser-open" : " browser-closed"}`}
       style={{ gridTemplateColumns: columns }}
     >
       {showProjectStart && tracks.length === 0 && (
@@ -4198,7 +4207,6 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               />
             </div>
           </div>
-        </section>
 
         <div
           role="separator"
@@ -4225,19 +4233,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           title={t("layout.resizerHint")}
         />
 
-        <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
+        {availableBottomTabs.length > 0 && <section className={`bottom-dock${detailVisible ? "" : " detail-empty"}`} style={{ flex: `0 1 ${detailVisible ? bottomHeight : 40}px`, height: `${detailVisible ? bottomHeight : 40}px` }}>
           <div className="dock-header">
             <nav className="deck-tabs" role="tablist" aria-label={t("layout.editorDetailPanels")}>
-              {(["mixer", "device", "piano", "clip"] as const).map(tab => <button role="tab" aria-selected={bottomOpen && bottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && bottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano"), clip: t("tabs.clip") }[tab]}</button>)}
+              {availableBottomTabs.map(tab => <button role="tab" aria-selected={bottomOpen && activeBottomTab === tab} aria-controls="bottom-editor-content" key={tab} className={bottomOpen && activeBottomTab === tab ? "active" : ""} onClick={() => openBottomTab(tab)}>{{ mixer: t("tabs.mixer"), device: t("tabs.device"), piano: t("tabs.piano") }[tab]}</button>)}
             </nav>
             <button ref={bottomToggleRef} className="dock-toggle" aria-controls="bottom-editor-content" aria-expanded={bottomOpen} aria-label={t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} title={`${t(bottomOpen ? "layout.hideEditor" : "layout.showEditor")} (⌘/Ctrl+J)`} onClick={() => setBottomOpen(open => !open)}><Icon name={bottomOpen ? "arrowDown" : "arrowUp"} /></button>
           </div>
           <div id="bottom-editor-content" className="dock-content" hidden={!bottomOpen}>
-          {bottomTab === "clip" && selectedClip && <div className="selection-toolbar"><div><Icon name={selectedClip.clip.content.type === "audio" ? "audio" : "instrument"} /><strong>{selectedClip.track.name}</strong><small>{selectedClip.clip.content.type === "audio" ? t("clip.title") : t("tabs.piano")}</small></div>
-            <button disabled={ui.busy} onClick={() => timelineRef.current?.split()}>{t("timeline.menuSplit")}</button>
-            <button disabled={ui.busy} onClick={() => timelineRef.current?.duplicate()}>{t("timeline.menuDuplicate")}</button>
-          </div>}
-          {bottomTab === "mixer" && <div className="mixer-strips">
+          {activeBottomTab === "mixer" && <div className="mixer-strips">
             {[...tracks].sort((a,b) => Number(a.kind === "master" || a.kind === "bus") - Number(b.kind === "master" || b.kind === "bus")).map((track, index) => <article key={track.track_id} className={`channel-strip${track.kind === "master" ? " master-strip" : ""}${selectedTrackId === track.track_id ? " selected" : ""}`} style={{ borderTopColor: trackColor(index) }} onClick={() => {
               setSelectedTrackId(track.track_id);
               setSelectedClipIds(new Set());
@@ -4309,7 +4313,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               )}
             </article>)}
           </div>}
-          {bottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
+          {activeBottomTab === "device" && (!selectedTrack ? <div className="dock-empty">{t("track.selectTrackPrompt")}</div> : (
             <div className="device-dock-container">
               <div className="real-device-chain">
                 {selectedTrack.effects.length === 0 ? <div className="dock-empty">{t("track.noEffects", { name: selectedTrack.name })}</div> : selectedTrack.effects.map((effect, index) => {
@@ -4450,7 +4454,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
               )}
             </div>
           ))}
-          {bottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
+          {activeBottomTab === "piano" && (selectedClip?.clip.content.type === "midi" ? (
             <PianoRoll
               clip={selectedClip.clip}
               busy={ui.busy}
@@ -4467,9 +4471,8 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
           ) : (
             <div className="dock-empty">{t("dock.selectMidiClip")}</div>
           ))}
-          {bottomTab === "clip" && selectedClip && <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />}
-          {bottomTab === "clip" && (selectedClip ? <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} /> : <div className="dock-empty">{t("clip.selectClipPrompt")}</div>)}
           </div>
+        </section>}
         </section>
 
       </section>
@@ -5021,8 +5024,13 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             }}
             onOpenPartner={() => revealContextPanel("partner")}
             onShowDeviceChain={() => { openBottomTab("device"); closeContext(); }}
-            onShowClipDetail={() => { openBottomTab("clip"); closeContext(); }}
-            terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
+            clipDetail={selectedClip ? (
+              <>
+                <ClipPreview key={selectedClip.clip.clip_id} clip={selectedClip.clip} timebase={songMap(ui.project).timebase} />
+                <ClipInspector key={`${selectedClip.clip.clip_id}-${ui.project.revision}`} clip={selectedClip.clip} trackName={selectedClip.track.name} sampleRate={ui.project.sample_rate} busy={ui.busy} onApplyBatch={batch => applyBatch(batch)} />
+              </>
+            ) : undefined}
+                        terminologyMode={appSettings?.general.terminology_mode ?? "friendly"}
           /></div>
         )}
 

@@ -82,6 +82,13 @@ input[type=range] { accent-color: #8f513d; }
 .song-miniature-selection { position: absolute; top: 0; bottom: 0; border: 2px solid #8f513d; border-radius: 3px; }
 .editor-pane > .timeline-section { display: grid; grid-template-columns: 164px minmax(0,1fr); gap: 12px; padding: 0; min-height: 200px; }
 .timeline-section > .section-heading { display: none; }
+/* The sections sidebar spans the full work-area height; the timeline, the resizer and the bottom
+   dock stack in the second column so an expanded dock never covers the sidebar. */
+.editor-pane > .timeline-section { grid-template-rows: minmax(0, 1fr) auto auto; }
+.timeline-section > .song-sections { grid-column: 1; grid-row: 1 / -1; min-height: 0; }
+.timeline-section > .timeline-viewport { grid-column: 2; grid-row: 1; min-width: 0; }
+.timeline-section > .resizer-bottom { grid-column: 2; grid-row: 2; }
+.timeline-section > .bottom-dock { grid-column: 2; grid-row: 3; min-width: 0; }
 .song-sections { overflow: auto; padding: 12px 10px 12px 0; border-right: 1px solid var(--line-soft); }
 .song-sections-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
 .song-sections-heading h2 { font-size: 14px; margin: 0; }
@@ -195,7 +202,11 @@ input[type=range] { accent-color: #8f513d; }
   .topbar-actions { width: 100%; justify-content: flex-end; }
   .song-overview { flex-basis: 70px; grid-template-columns: 105px minmax(0,1fr); }
   .song-title strong { font-size: 15px; }
-  .editor-pane > .timeline-section { grid-template-columns: minmax(0,1fr); grid-template-rows: 48px minmax(0,1fr); }
+  .editor-pane > .timeline-section { grid-template-columns: minmax(0,1fr); grid-template-rows: 48px minmax(0,1fr) auto auto; }
+  .timeline-section > .song-sections { grid-row: 1; }
+  .timeline-section > .timeline-viewport { grid-column: 1; grid-row: 2; }
+  .timeline-section > .resizer-bottom { grid-column: 1; grid-row: 3; }
+  .timeline-section > .bottom-dock { grid-column: 1; grid-row: 4; }
   .song-sections { display: flex; gap: 8px; padding: 0; overflow: auto; border: 0; }
   .song-sections-heading { margin: 0; gap: 6px; }
   .song-sections-heading h2 { font-size: 12px; }
