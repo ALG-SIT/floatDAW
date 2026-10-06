@@ -143,6 +143,7 @@ describe("SettingsModal integrations tab", () => {
             inputDevices={[]}
             onChangeLanguage={() => undefined}
             onChangeTerminology={() => undefined}
+            onChangeTheme={() => undefined}
             onChangeAudio={() => undefined}
             onApplyAudio={() => undefined}
             onChangeAi={() => undefined}

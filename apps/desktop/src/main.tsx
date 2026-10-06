@@ -6,6 +6,7 @@ import { I18nProvider } from "./i18n";
 import { installRemoteBackend } from "./remoteBackend";
 import { installUiHealth } from "./uiHealth";
 import { installAutomationHooks } from "./automationHooks";
+import { installTheme } from "./theme";
 import "./styles.css";
 import "./song-map.css";
 import "./theme.css";
@@ -23,6 +24,9 @@ import "./components/CommandPalette.css";
 
 // Install remote backend shim if configured before other hooks
 installRemoteBackend();
+
+// Paint the cached light/dark preference before the first render to avoid a flash.
+installTheme();
 
 // Install console/error capture before the app boots so startup errors are recorded.
 installUiHealth();

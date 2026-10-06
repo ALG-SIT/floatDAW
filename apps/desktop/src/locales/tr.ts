@@ -766,6 +766,10 @@ export const tr: Record<MessageKey, string> = {
   "settings.terminology": "Kontrol etiketleri",
   "settings.terminologyFriendly": "Kolay (sonuçlar)",
   "settings.terminologyTechnical": "Teknik (DAW terimleri)",
+  "settings.theme": "Görünüm",
+  "settings.themeSystem": "Sistemle eşleştir",
+  "settings.themeLight": "Açık",
+  "settings.themeDark": "Koyu",
 
   "hub.home": "Ana sayfa",
   "hub.recent": "Son kullanılanlar",

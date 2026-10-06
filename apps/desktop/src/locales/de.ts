@@ -744,6 +744,10 @@ export const de: Record<MessageKey, string> = {
   "mcp.httpDescriptor": "Streamable-HTTP-Verbindungsbeschreibung",
   "mcp.stdioConfig": "Claude-Desktop-stdio-Konfiguration",
   "settings.terminology": "Bezeichnungen", "settings.terminologyFriendly": "Einfach (Ergebnisse)", "settings.terminologyTechnical": "Technisch (DAW-Begriffe)",
+  "settings.theme": "Erscheinungsbild",
+  "settings.themeSystem": "Wie System",
+  "settings.themeLight": "Hell",
+  "settings.themeDark": "Dunkel",
 
   "hub.home": "Startseite",
   "hub.recent": "Zuletzt geöffnet",

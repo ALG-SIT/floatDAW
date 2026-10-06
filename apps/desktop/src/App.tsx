@@ -36,6 +36,7 @@ import TrackHeader from "./components/TrackHeader";
 import { trackColor } from "./components/trackColors";
 import { RealtimeParamPreview } from "./realtimeParamPreview";
 import SettingsModal from "./components/SettingsModal";
+import { applyThemePreference } from "./theme";
 import { SaveTemplateModal } from "./components/SaveTemplateModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ShortcutsDialog, shortcutHint } from "./components/ShortcutsDialog";
@@ -5291,6 +5292,15 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             if (appSettings) {
               void persistSettings(
                 { ...appSettings, general: { ...appSettings.general, terminology_mode } },
+                false,
+              );
+            }
+          }}
+          onChangeTheme={(theme) => {
+            applyThemePreference(theme);
+            if (appSettings) {
+              void persistSettings(
+                { ...appSettings, general: { ...appSettings.general, theme } },
                 false,
               );
             }

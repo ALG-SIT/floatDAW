@@ -7,12 +7,20 @@
   --surface-3: #e6e2dc;
   --line: #d5d0c8;
   --line-soft: #e6e1da;
+  --line-strong: #aaa297;
   --border-color: var(--line);
   --text-primary: #292c30;
   --text-secondary: #62666b;
+  --text-unsaved: #915333;
   --accent: #8f513d;
+  --accent-hover: #7b4231;
   --accent-soft: #e5d4ca;
   --on-accent: #ffffff;
+  /* Foreground on saturated play/record/success fills; white in both themes. */
+  --on-strong: #ffffff;
+  --selected-fg: #603c2e;
+  --selected-border: #b48b76;
+  --focus: #466da1;
   --info: #365f8b;
   --info-soft: #e2ebf3;
   --success: #356452;
@@ -25,11 +33,119 @@
   --mint: var(--success);
   --scrim: rgb(41 38 33 / 25%);
   --shadow-color: rgb(56 44 36 / 18%);
+  --shadow-soft: rgb(56 44 36 / 6%);
+  /* Transport and track chrome. */
+  --transport-icon: #555b61;
+  --transport-play-bg: #393d42;
+  --transport-play-fg: #ffffff;
+  --play-active-bg: #356452;
+  --record: #b5423b;
+  --record-active-bg: #ad3d32;
+  --track-alt: #f3f1ed;
+  --track-selected: #e8e1d8;
+  --strip-selected: #efe5dd;
+  --tab-active-bg: #eee8df;
+  --region-text: #37352f;
+  --region-inset: rgb(255 255 255 / 60%);
+  --playhead: #525759;
+  --clip-preview-bg: #eee1db;
+  --meter-track: #e0dfd9;
+  --scrollbar-thumb: #bab4ac;
+  --knob-highlight: #ffffff;
+  /* Notices. */
+  --notice-bg: #f3e4ce;
+  --notice-border: #c7a278;
+  --notice-fg: #573c27;
+  --error-bg: #f8e8e4;
+  --error-fg: #8a3030;
+  /* Piano roll grid and notes. */
+  --pr-white-lane: #faf9f6;
+  --pr-white-lane-line: #e9e5de;
+  --pr-black-lane: #eeece6;
+  --pr-black-lane-line: #e4e0d7;
+  --pr-grid-line: #e4dfd6;
+  --pr-bar-line: #bbb4aa;
+  --note-bg: #a2b19b;
+  --note-border: #61785a;
+  --note-fg: #2d4327;
+  --note-selected-bg: #637e57;
+  --note-selected-border: #344e2d;
+  --note-selected-fg: #ffffff;
   /* Deterministic stacking: popovers < modals < nested modals < toasts. */
   --z-popover: 1000;
   --z-modal: 1100;
   --z-modal-nested: 1200;
   --z-toast: 1300;
+}
+
+/*
+ * Dark palette. `theme.ts` resolves the user's preference (system/light/dark)
+ * to `data-theme` on <html>; only colors differ from the light palette.
+ */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #1c1b19;
+  --surface-1: #252321;
+  --surface-2: #2e2b28;
+  --surface-3: #38352f;
+  --line: #48443e;
+  --line-soft: #35322e;
+  --line-strong: #6c665d;
+  --text-primary: #ebe7e1;
+  --text-secondary: #a9a39b;
+  --text-unsaved: #e0a17f;
+  --accent: #d4906f;
+  --accent-hover: #e0a385;
+  --accent-soft: #4a3329;
+  --on-accent: #1f1410;
+  --selected-fg: #f2cdb9;
+  --selected-border: #8a5a45;
+  --focus: #7fa6d6;
+  --info: #7fa6d6;
+  --info-soft: #22303f;
+  --success: #74b898;
+  --success-soft: #1f3229;
+  --warning: #d9a35a;
+  --warning-soft: #3a2d18;
+  --danger: #e57373;
+  --danger-soft: #3d2222;
+  --scrim: rgb(0 0 0 / 50%);
+  --shadow-color: rgb(0 0 0 / 45%);
+  --shadow-soft: rgb(0 0 0 / 20%);
+  --transport-icon: #b5b0a8;
+  --transport-play-bg: #e6e2dc;
+  --transport-play-fg: #1c1b19;
+  --play-active-bg: #3d7a5f;
+  --record: #e3675d;
+  --record-active-bg: #b8443a;
+  --track-alt: #221f1d;
+  --track-selected: #3a332c;
+  --strip-selected: #3b302a;
+  --tab-active-bg: #36302a;
+  --region-text: #f2eee8;
+  --region-inset: rgb(255 255 255 / 22%);
+  --playhead: #d2cdc5;
+  --clip-preview-bg: #3a2f2a;
+  --meter-track: #3a3733;
+  --scrollbar-thumb: #5c574f;
+  --knob-highlight: #4c4842;
+  --notice-bg: #3a2d18;
+  --notice-border: #7a5a2e;
+  --notice-fg: #f1d9b0;
+  --error-bg: #3d2222;
+  --error-fg: #f2b8b8;
+  --pr-white-lane: #23211f;
+  --pr-white-lane-line: #2e2b28;
+  --pr-black-lane: #1a1917;
+  --pr-black-lane-line: #282623;
+  --pr-grid-line: #2f2c29;
+  --pr-bar-line: #4f4a43;
+  --note-bg: #7f9a74;
+  --note-border: #a9c19d;
+  --note-fg: #142010;
+  --note-selected-bg: #b5d1a6;
+  --note-selected-border: #e0f0d6;
+  --note-selected-fg: #142010;
 }
 
 /* Shared dialogs inherit the theme, including titles, tabs, errors and progress. */
@@ -45,20 +161,20 @@
   border-color: var(--accent);
 }
 .export-dialog-content .primary:hover:not(:disabled) {
-  background: #8f513d;
-  color: white;
+  background: var(--accent-hover);
+  color: var(--on-accent);
 }
 .transport-main > .transport-play:hover:not(:disabled) {
-  background: #393d42;
-  color: white;
+  background: var(--transport-play-bg);
+  color: var(--transport-play-fg);
 }
 .transport-main > .transport-play.active:hover:not(:disabled) {
-  background: #356452;
-  color: white;
+  background: var(--play-active-bg);
+  color: var(--on-strong);
 }
 .plugin-editor-retry-btn:hover:not(:disabled) {
-  background: var(--accent, #3b82f6);
-  color: #ffffff;
+  background: var(--accent);
+  color: var(--on-accent);
   opacity: 0.9;
 }
 .btn-cancel { color: var(--text-primary); }

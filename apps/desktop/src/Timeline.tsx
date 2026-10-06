@@ -36,6 +36,7 @@ import { peakQueryPlan } from "./waveform";
 import { garbageCollectPeakCache, needsPeakRequest } from "./peakCache";
 import { useI18n } from "./i18n";
 import { scheduleRaf } from "./rafLoop";
+import { THEME_CHANGE_EVENT } from "./theme";
 import { automationTargetDetails } from "./automationTarget";
 import { useScrollVisibility } from "./useScrollVisibility";
 
@@ -237,6 +238,13 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
   const [peakVersion, setPeakVersion] = useState(0);
   const [peakError, setPeakError] = useState<string | null>(null);
   const [surfaceVersion, setSurfaceVersion] = useState(0);
+  // The WebGL/2D canvases bake theme colors into each frame, so a theme switch needs a redraw.
+  const [themeVersion, setThemeVersion] = useState(0);
+  useEffect(() => {
+    const onThemeChange = () => setThemeVersion((version) => version + 1);
+    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
+    return () => window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
+  }, []);
   useScrollVisibility(horizontalScrollRef);
   const located = useMemo(() => locateClips(tracks), [tracks]);
   tracksRef.current = tracks;
@@ -562,7 +570,7 @@ const Timeline = forwardRef<TimelineRef, Props>((props, ref) => {
       );
       loadVisiblePeaks(vp);
     });
-  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd, peakVersion, surfaceVersion]);
+  }, [buildViewport, loadVisiblePeaks, previewTracks, selectedClipIds, loopEnabled, loopStart, loopEnd, trackLayouts, loopDragStart, draggedLoopEnd, peakVersion, surfaceVersion, themeVersion]);
 
   useEffect(() => {
     if (!playing || !followPlayhead) return;

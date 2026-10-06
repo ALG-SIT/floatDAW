@@ -30,7 +30,7 @@
 .timeline-scrollbar-spacer { height: 1px; }
 
 /* Inline editors that replace native window.prompt in the timeline */
-.timeline-edit-popover { display: grid; gap: 8px; min-width: 220px; max-width: 280px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text-primary); box-shadow: 0 8px 25px #382c2430; font-size: 12px; }
+.timeline-edit-popover { display: grid; gap: 8px; min-width: 220px; max-width: 280px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-1); color: var(--text-primary); box-shadow: 0 8px 25px var(--shadow-color); font-size: 12px; }
 .timeline-edit-label { font-weight: 600; }
 .timeline-edit-row { display: flex; gap: 6px; }
 .timeline-edit-row input[type="text"], .timeline-edit-row input:not([type]) { flex: 1; min-width: 0; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-0, var(--surface-1)); color: inherit; font: inherit; }
@@ -43,4 +43,4 @@
 .timeline-edit-error { margin: 0; color: var(--danger, #b3402f); font-size: 11px; }
 .timeline-edit-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .timeline-edit-actions button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-2); color: inherit; font: inherit; cursor: pointer; }
-.timeline-edit-actions .primary { background: var(--accent, #7a5c4a); color: #fff; border-color: transparent; }
+.timeline-edit-actions .primary { background: var(--accent, #7a5c4a); color: var(--on-accent); border-color: transparent; }

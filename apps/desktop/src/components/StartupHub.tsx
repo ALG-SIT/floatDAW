@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import SettingsModal from "./SettingsModal";
+import { applyThemePreference } from "../theme";
 import { formatMessage, useI18n } from "../i18n";
 import type { Language } from "../i18n";
 import type {
@@ -856,6 +857,16 @@ export function StartupHub({
               {
                 ...appSettings,
                 general: { ...appSettings.general, terminology_mode: mode },
+              },
+              false,
+            );
+          }}
+          onChangeTheme={(theme) => {
+            applyThemePreference(theme);
+            void persistSettings(
+              {
+                ...appSettings,
+                general: { ...appSettings.general, theme },
               },
               false,
             );

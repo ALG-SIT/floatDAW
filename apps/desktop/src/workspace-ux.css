@@ -33,7 +33,7 @@
 .track-header-controls > button { width: 20px; height: 24px; min-height: 24px; padding: 0; font-size: 11px; font-weight: 600; line-height: 1; }
 .track-header-controls > button.active { background: var(--accent); color: var(--surface-1); border-color: var(--accent); }
 .track-header .record-arm { color: var(--danger); }
-.track-header .record-arm.active { background: var(--danger); color: #fff; border-color: var(--danger); box-shadow: 0 0 0 2px var(--danger-soft); }
+.track-header .record-arm.active { background: var(--record-active-bg); color: var(--on-strong); border-color: var(--record-active-bg); box-shadow: 0 0 0 2px var(--danger-soft); }
 .track-header .knob-control.small .knob-value { font-size: 9px; min-height: 14px; line-height: 14px; padding: 0 1px; color: var(--text-primary); }
 /* Single rule for the per-track input picker: fits the 4-button span, ellipsis on long device names. */
 .track-header-controls .track-input-select { grid-column: 2 / -1; grid-row: 2; box-sizing: border-box; width: 100%; min-width: 0; height: 18px; padding: 0 2px; border: 0; background: transparent; color: var(--text-secondary); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

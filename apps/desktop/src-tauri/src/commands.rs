@@ -1512,9 +1512,11 @@ pub async fn set_app_settings(
     apply_audio: bool,
 ) -> Result<(), String> {
     let config_dir = crate::config_dir_for_app(&app)?;
+    let theme = settings.general.theme;
+    let window_app = app.clone();
     // Settings file I/O and audio-device reconfiguration (which waits for the audio host thread)
     // both run on the blocking pool so the async executor is never parked on them.
-    run_service_call("set_app_settings", move || {
+    let saved = run_service_call("set_app_settings", move || {
         let path = config_dir.join("settings.json");
 
         let persist = || crate::settings::update_panel_settings(&path, &settings);
@@ -1551,7 +1553,12 @@ pub async fn set_app_settings(
 
         persist()
     })
-    .await
+    .await;
+    if saved.is_ok() {
+        // Keep native title bars of every window (including plug-in editors) in step.
+        crate::appearance::apply_to_windows(&window_app, theme);
+    }
+    saved
 }
 
 /// Returns the app-level plug-in catalog and scan status without a project runtime.

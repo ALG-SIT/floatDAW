@@ -766,6 +766,10 @@ export const da: Record<MessageKey, string> = {
   "settings.terminology": "Betegnelser for kontroller",
   "settings.terminologyFriendly": "Enkle (resultater)",
   "settings.terminologyTechnical": "Tekniske (DAW-termer)",
+  "settings.theme": "Udseende",
+  "settings.themeSystem": "Følg systemet",
+  "settings.themeLight": "Lyst",
+  "settings.themeDark": "Mørkt",
 
   "hub.home": "Hjem",
   "hub.recent": "Seneste",

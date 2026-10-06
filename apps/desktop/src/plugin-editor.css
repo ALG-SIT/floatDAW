@@ -92,7 +92,7 @@
   padding: 8px 16px;
   background: var(--danger-soft, #3e1b1b);
   border-bottom: 1px solid var(--danger, #ef4444);
-  color: #ffb4b4;
+  color: var(--danger, #ffb4b4);
   font-size: 13px;
   flex-shrink: 0;
 }
@@ -357,7 +357,7 @@
 .plugin-editor-retry-btn {
   background: var(--accent, #3b82f6);
   border: none;
-  color: #ffffff;
+  color: var(--on-accent, #ffffff);
   padding: 8px 16px;
   border-radius: 6px;
   font-weight: 500;

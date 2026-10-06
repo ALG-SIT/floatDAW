@@ -110,6 +110,22 @@ pub struct GeneralSettings {
     /// Friendly or technical labels over the same actions and project data.
     #[serde(default)]
     pub terminology_mode: TerminologyMode,
+    /// Light/dark appearance; `system` follows the OS setting.
+    #[serde(default)]
+    pub theme: ThemePreference,
+}
+
+/// Color theme preference resolved by the frontend (`apps/desktop/src/theme.ts`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the OS light/dark appearance.
+    #[default]
+    System,
+    /// Always use the light palette.
+    Light,
+    /// Always use the dark palette.
+    Dark,
 }
 
 /// Label resolution used by the progressive-disclosure UI.
@@ -209,6 +225,7 @@ impl Default for AppSettings {
             general: GeneralSettings {
                 language: lang,
                 terminology_mode: TerminologyMode::Friendly,
+                theme: ThemePreference::System,
             },
             audio: AudioSettings {
                 output_device: None,
@@ -609,6 +626,7 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.general.language = "ja".to_owned();
         settings.general.terminology_mode = TerminologyMode::Technical;
+        settings.general.theme = ThemePreference::Dark;
         settings.audio.output_device = Some("dev-1".to_owned());
         settings.audio.sample_rate = Some(96_000);
         settings.audio.buffer_size = Some(128);
@@ -641,6 +659,7 @@ mod tests {
         }"#;
         let settings: AppSettings = serde_json::from_str(encoded).unwrap();
         assert_eq!(settings.general.terminology_mode, TerminologyMode::Friendly);
+        assert_eq!(settings.general.theme, ThemePreference::System);
         assert!(settings.library.loop_folders.is_empty());
         assert_eq!(settings.ai, AiSettings::default());
     }

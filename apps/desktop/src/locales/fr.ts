@@ -766,6 +766,10 @@ export const fr: Record<MessageKey, string> = {
   "settings.terminology": "Libellés des commandes",
   "settings.terminologyFriendly": "Simples (résultats)",
   "settings.terminologyTechnical": "Techniques (termes de STAN)",
+  "settings.theme": "Apparence",
+  "settings.themeSystem": "Suivre le système",
+  "settings.themeLight": "Clair",
+  "settings.themeDark": "Sombre",
 
   "hub.home": "Accueil",
   "hub.recent": "Récents",

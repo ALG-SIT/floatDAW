@@ -345,7 +345,12 @@ export interface BackendStatus {
 }
 
 export interface AppSettings {
-  general: { language: string; terminology_mode: "friendly" | "technical" };
+  general: {
+    language: string;
+    terminology_mode: "friendly" | "technical";
+    /** Light/dark appearance; absent in settings saved before themes existed. */
+    theme?: "system" | "light" | "dark";
+  };
   audio: {
     output_device: string | null;
     sample_rate: number | null;

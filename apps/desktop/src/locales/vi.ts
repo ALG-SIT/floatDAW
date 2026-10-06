@@ -766,6 +766,10 @@ export const vi: Record<MessageKey, string> = {
   "settings.terminology": "Nhãn điều khiển",
   "settings.terminologyFriendly": "Dễ hiểu (kết quả)",
   "settings.terminologyTechnical": "Kỹ thuật (thuật ngữ DAW)",
+  "settings.theme": "Giao diện",
+  "settings.themeSystem": "Theo hệ thống",
+  "settings.themeLight": "Sáng",
+  "settings.themeDark": "Tối",
 
   "hub.home": "Trang chủ",
   "hub.recent": "Gần đây",

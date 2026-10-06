@@ -766,6 +766,10 @@ export const zhHans: Record<MessageKey, string> = {
   "settings.terminology": "控件标签",
   "settings.terminologyFriendly": "通俗（效果导向）",
   "settings.terminologyTechnical": "专业（DAW 术语）",
+  "settings.theme": "外观",
+  "settings.themeSystem": "跟随系统",
+  "settings.themeLight": "浅色",
+  "settings.themeDark": "深色",
 
   "hub.home": "主页",
   "hub.recent": "最近使用",

@@ -751,6 +751,10 @@ export const ko: Record<MessageKey, string> = {
   "mcp.httpDescriptor": "Streamable HTTP 연결 설명자",
   "mcp.stdioConfig": "Claude Desktop stdio 설정",
   "settings.terminology": "조작 이름", "settings.terminologyFriendly": "쉬운 표현(결과)", "settings.terminologyTechnical": "전문 표현(DAW 용어)",
+  "settings.theme": "모양",
+  "settings.themeSystem": "시스템 설정 따르기",
+  "settings.themeLight": "라이트",
+  "settings.themeDark": "다크",
 
   "hub.home": "홈",
   "hub.recent": "최근 항목",

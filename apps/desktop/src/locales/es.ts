@@ -766,6 +766,10 @@ export const es: Record<MessageKey, string> = {
   "settings.terminology": "Nombres de los controles",
   "settings.terminologyFriendly": "Sencillos (resultados)",
   "settings.terminologyTechnical": "Técnicos (términos de DAW)",
+  "settings.theme": "Apariencia",
+  "settings.themeSystem": "Según el sistema",
+  "settings.themeLight": "Claro",
+  "settings.themeDark": "Oscuro",
 
   "hub.home": "Inicio",
   "hub.recent": "Recientes",
