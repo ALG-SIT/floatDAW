@@ -76,6 +76,7 @@ type BranchPreview = {
 type ProductionPanelProps = {
   revision: number;
   disabled?: boolean;
+  onStateChanged?: () => Promise<void>;
 };
 
 type Message = (english: string, japanese: string) => string;
@@ -113,7 +114,7 @@ function displayFidelity(fidelity: BranchPreview["preview"]["fidelity"]): string
 }
 
 /** Production session, skill reader, and purpose-based branch adoption panel. */
-export function ProductionPanel({ revision, disabled = false }: ProductionPanelProps) {
+export function ProductionPanel({ revision, disabled = false, onStateChanged }: ProductionPanelProps) {
   const { language } = useI18n();
   const ja = language === "ja";
   const message: Message = (en, jp) => ja ? jp : en;
@@ -306,9 +307,14 @@ export function ProductionPanel({ revision, disabled = false }: ProductionPanelP
     } catch (cause) {
       setError(String(cause));
     } finally {
+      try {
+        await onStateChanged?.();
+      } catch (cause) {
+        setError((previous) => previous ?? String(cause));
+      }
       setBusy(false);
     }
-  }, []);
+  }, [onStateChanged]);
 
   const updateSession = useCallback(async (appendRecords: ProductionRecord[] = []) => {
     if (!session) return;

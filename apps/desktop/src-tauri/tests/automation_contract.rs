@@ -99,6 +99,27 @@ fn headless_single_file_rpc(
         "test",
     )
     .unwrap();
+    let session_id = uuid::Uuid::new_v4();
+    let mut sessions = serde_json::Map::new();
+    sessions.insert(
+        session_id.to_string(),
+        serde_json::json!({
+            "session_id": session_id,
+            "revision": 0,
+            "goal": "Loaded production session",
+            "constraints": [],
+            "plan": [],
+            "skill_versions": {},
+            "records": [],
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }),
+    );
+    std::fs::write(
+        work_dir.join("production-state.json"),
+        serde_json::to_vec(&serde_json::json!({"sessions":sessions,"branches":{}})).unwrap(),
+    )
+    .unwrap();
     float_persist::container::pack_container(&work_dir, &document).unwrap();
 
     let booted = boot_runtime(
@@ -842,6 +863,17 @@ fn shared_save_packs_single_file_and_updates_saved_state() {
 
     headless_single_file_rpc(|facade, _ctx| {
         let container = facade.container().unwrap().to_path_buf();
+        assert_eq!(
+            facade
+                .agent_call("list_production_sessions".into(), json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!facade.has_unsaved_changes().unwrap());
+        assert!(!facade.query_state().unwrap().has_unsaved_changes);
         let track_id = TrackId::from_uuid(uuid::Uuid::new_v4());
         facade
             .agent_call(
@@ -891,6 +923,9 @@ fn shared_save_packs_single_file_and_updates_saved_state() {
                 }),
             )
             .unwrap();
+        assert_eq!(facade.query_state().unwrap().revision, state.revision);
+        assert!(facade.has_unsaved_changes().unwrap());
+        assert!(facade.query_state().unwrap().has_unsaved_changes);
         let second_save = facade.agent_call("save_project".into(), json!({})).unwrap();
         assert_eq!(facade.query_state().unwrap().revision, state.revision);
         assert!(!facade.query_state().unwrap().has_unsaved_changes);
