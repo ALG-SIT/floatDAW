@@ -2619,7 +2619,12 @@ details.inactive-drafts:not([open]) > :not(summary) { display: none; }
 .partner-panel .ai-chat-composer,
 .partner-panel .chat-messages-list { background: var(--surface-1); }
 .partner-panel .chat-messages-list { flex: 0 0 auto; min-height: 0; overflow: visible; border-bottom: 0; border-radius: 10px; margin: 0; }
-.partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: 0 -8px 16px color-mix(in srgb, var(--surface-1) 84%, transparent); }
+.partner-panel .ai-chat-composer { flex: 0 0 auto; z-index: 4; border-top: 1px solid var(--line); border-radius: 10px; margin: 0 0 4px; box-shadow: none; }
+/* The Partner composer sits in its own grid row outside the scroll area, so the floating fade/blur
+   band used by overlay composers would only smear the newest message and its action buttons. */
+.partner-panel .ai-chat-composer::before { content: none; }
+/* Proposal cards flow inside the conversation; their actions stay in the card, not stuck over other messages. */
+.partner-panel .proposal-card .card-actions { position: static; margin: 8px 0 0; padding: 8px 0 0; background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
 .ai-chat-composer textarea:focus { border-color: var(--draft-accent); box-shadow: 0 0 0 2px var(--shadow-color); }
 .partner-settings-button, .ai-wait-cancel, .ai-retry-button { width: 28px; height: 28px; padding: 0; }
 .ai-execution-status { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 7px 0; border-left: 3px solid var(--draft-accent); padding: 6px 8px; background: var(--info-soft); font-size: 10px; text-transform: capitalize; }
