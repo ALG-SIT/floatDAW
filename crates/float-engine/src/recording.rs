@@ -52,6 +52,9 @@ pub enum RecordingError {
 pub struct RecordingStatus {
     /// Whether capture is currently running.
     pub recording: bool,
+    /// Opaque owner of the current or retryable recording take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_session_id: Option<String>,
     /// Armed track, if any.
     pub armed_track: Option<TrackId>,
     /// Selected backend input source identifier.

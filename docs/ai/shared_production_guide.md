@@ -70,6 +70,7 @@ BatchはCoreで検証され、失敗時に途中まで適用されない。直�
 UI等から返されたreceiptなしに確認操作を発行しない。undo/redoもrevision-bound history confirmationを使う。
 保存、履歴、Undo/redoは共通APIの操作を利用し、実際の結果を確認する。`save_current_project`はGUIと同じ保存処理を呼び、
 `.floatproj`への再packも行う。session/branchだけを更新した場合も保存対象となり、再起動後に保持される。
+単一ファイルでは制作記録だけの変更も未保存として表示し、制作パネルの操作/更新で同一revisionの表示を再取得する。
 
 セッションと作業ブランチはProjectルートの`production-state.json`へ保存され、`.floatproj`にも含まれる。
 現在は部分merge後の残り変更を自動rebaseしない。本体revisionが進んだbranchはstaleとなるため、
@@ -82,6 +83,8 @@ UI等から返されたreceiptなしに確認操作を発行しない。undo/red
 `get_factory_instrument_catalog`と`load_factory_instrument`/`load_factory_drum_kit`、`load_instrument_sample`/`clear_instrument_sample`で
 内蔵音色・サンプルを扱う。永続的な変更にはexpected revisionが必要で、実際のprincipalのactor/sourceと権限でCommandBusにcommitする。
 `arm_recording`/`start_recording`/`stop_recording`と`inject_midi`も共通操作であり、MIDI入力の無人検証に利用できる。
+録音開始応答の`recording_session_id`を停止時に渡す。古いIDによる別の録音の停止は拒否され、
+commitに失敗したtakeの再試行でも同じIDを使う。
 `recording_inputs`、`get_runtime_state`、各meter/spectrum、plugin editorの状態は同じruntimeから取得する。
 機器・pluginが存在しない場合のdegradeは、GUI/headlessの別ではなく実行環境に基づく。
 

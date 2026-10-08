@@ -44,6 +44,12 @@ struct FactoryInstrumentArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct StopRecordingArgs {
+    recording_session_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ArmRecordingArgs {
     track_id: Option<TrackId>,
     input_source: Option<String>,
@@ -95,9 +101,9 @@ pub(crate) fn descriptions() -> Vec<AgentToolDescription> {
         ),
         description::<ArmRecordingArgs>("arm_recording", "Arm an audio or MIDI track for capture."),
         description::<EmptyArgs>("start_recording", "Start recording on the armed track."),
-        description::<EmptyArgs>(
+        description::<StopRecordingArgs>(
             "stop_recording",
-            "Stop capture and commit the take as one undoable edit.",
+            "Stop the take owned by recording_session_id and commit it as one undoable edit.",
         ),
         description::<InjectMidiArgs>(
             "inject_midi",
@@ -228,10 +234,10 @@ fn call_inner(
                 .map_err(desktop_error)
         }
         "stop_recording" => {
-            let _: EmptyArgs = decode(params)?;
+            let args: StopRecordingArgs = decode(params)?;
             serde_json::to_value(
                 facade
-                    .stop_recording_with_context(context)
+                    .stop_recording_session_with_context(&args.recording_session_id, context)
                     .map_err(map_error)?,
             )
             .map_err(desktop_error)
@@ -309,8 +315,8 @@ fn desktop_error(_: impl std::fmt::Display) -> ToolError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClearSampleArgs, FactoryInstrumentArgs, call_inner, decode, descriptions,
-        requires_execution,
+        ClearSampleArgs, FactoryInstrumentArgs, StopRecordingArgs, call_inner, decode,
+        descriptions, requires_execution,
     };
     use crate::boot::{BootOptions, NonInteractivePrompter, boot_runtime};
     use crate::runtime::AudioMode;
@@ -375,6 +381,17 @@ mod tests {
             requires_execution("get_factory_instrument_catalog"),
             Some(false)
         );
+        let stop_description = catalog
+            .iter()
+            .find(|entry| entry.method == "stop_recording")
+            .unwrap();
+        assert!(
+            stop_description.parameters["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "recording_session_id")
+        );
         assert_eq!(requires_execution("unregistered"), None);
         assert!(
             decode::<ClearSampleArgs>(json!({
@@ -392,6 +409,7 @@ mod tests {
             }))
             .is_err()
         );
+        assert!(decode::<StopRecordingArgs>(json!({})).is_err());
     }
 
     #[test]
@@ -414,7 +432,11 @@ mod tests {
             .facade
             .arm_recording(Some(track), Some("midi-inject".into()), 0)
             .unwrap();
-        booted.facade.start_recording().unwrap();
+        let first_status = booted.facade.start_recording().unwrap();
+        let first_session_id = first_status
+            .recording_session_id
+            .clone()
+            .expect("start returns the owner ID");
         booted
             .facade
             .inject_midi(vec![
@@ -425,13 +447,49 @@ mod tests {
         let before_stop = booted.facade.revision().unwrap();
         booted
             .facade
-            .stop_recording_with_context(ai_context())
+            .stop_recording_session_with_context(&first_session_id, ai_context())
             .unwrap();
         let state = booted.facade.query_state().unwrap();
         assert_eq!(state.revision, before_stop + 1);
         assert_eq!(state.tracks[0].clips.len(), 1);
         assert!(matches!(state.history[0].actor, Actor::AI { .. }));
         assert_eq!(state.history[0].source, ActionSource::Ai);
+        booted
+            .facade
+            .arm_recording(Some(track), Some("midi-inject".into()), 0)
+            .unwrap();
+        let second_status = booted.facade.start_recording().unwrap();
+        let second_session_id = second_status
+            .recording_session_id
+            .clone()
+            .expect("new take gets a new owner ID");
+        assert_ne!(first_session_id, second_session_id);
+        booted
+            .facade
+            .inject_midi(vec![
+                InjectedMidiEvent::note_on(0, 62, 100, 0.0),
+                InjectedMidiEvent::note_off(0, 62, 50.0),
+            ])
+            .unwrap();
+        assert!(
+            booted
+                .facade
+                .stop_recording_session_with_context(&first_session_id, ai_context())
+                .is_err()
+        );
+        let still_recording = booted.facade.query_state().unwrap();
+        assert!(still_recording.recording.recording);
+        assert_eq!(
+            still_recording.recording.recording_session_id.as_deref(),
+            Some(second_session_id.as_str())
+        );
+        booted
+            .facade
+            .stop_recording_session_with_context(&second_session_id, ai_context())
+            .unwrap();
+        let finished = booted.facade.query_state().unwrap();
+        assert_eq!(finished.tracks[0].clips.len(), 2);
+        assert!(finished.recording.recording_session_id.is_none());
         booted.runtime.close_session().unwrap();
     }
 

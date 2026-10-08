@@ -426,6 +426,15 @@ impl ProductionStore {
         self.persist()
     }
 
+    /// Returns a stable content token without writing the project sidecar.
+    pub fn current_state_fingerprint(&self) -> ToolResult<String> {
+        let snapshot = ProductionSnapshot {
+            sessions: self.sessions.lock().map_err(|_| internal())?.clone(),
+            branches: self.branches.lock().map_err(|_| internal())?.clone(),
+        };
+        production_snapshot_fingerprint(&snapshot)
+    }
+
     fn persist_after_mutation(&self, entity_type: &str, id: Uuid, revision: u64) -> ToolResult<()> {
         self.persist().map(|_| ()).map_err(|error| {
             error

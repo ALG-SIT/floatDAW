@@ -395,7 +395,7 @@ pub struct DesktopStateView {
     pub load_notice: Option<String>,
     /// Current committed project revision.
     pub revision: u64,
-    /// Whether the current revision differs from the last explicit successful save.
+    /// Whether the current revision or single-file production state differs from the last save.
     pub has_unsaved_changes: bool,
     /// Stop and save again to capture vendor editor state deferred during playback.
     #[serde(default)]
@@ -858,8 +858,11 @@ pub struct DesktopFacade {
     app_version: String,
     load_notice: Option<String>,
     saved_state: Arc<Mutex<SavedState>>,
+    /// Production-store content captured by the last successful container save (or open).
+    saved_production_fingerprint: Arc<Mutex<Option<String>>>,
     backend: Arc<Mutex<BackendStatusView>>,
     recording: Arc<Mutex<RecordingController>>,
+    recording_operation: Arc<Mutex<()>>,
     imports: Arc<ImportManager>,
     prior_history: Arc<Vec<PriorHistoryEntryView>>,
     prior_history_truncated: bool,
@@ -912,7 +915,20 @@ impl DesktopFacade {
             .saved_state
             .lock()
             .map_err(|_| DesktopError::StateLock)?;
-        Ok(saved.view(revision).has_unsaved_changes)
+        let core_unsaved = saved.view(revision).has_unsaved_changes;
+        drop(saved);
+        if self.container.is_none() {
+            return Ok(core_unsaved);
+        }
+        let current = self
+            .tool_api
+            .production_store()
+            .current_state_fingerprint()?;
+        let saved = self
+            .saved_production_fingerprint
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        Ok(core_unsaved || saved.as_ref() != Some(&current))
     }
 
     /// Requests cancellation of a running import job and returns immediately.
@@ -983,6 +999,8 @@ impl DesktopFacade {
         initial_saved_revision: Option<u64>,
         backend: Arc<Mutex<BackendStatusView>>,
     ) -> Self {
+        let saved_production_fingerprint =
+            tool_api.production_store().current_state_fingerprint().ok();
         // Snapshot the audit log once, at open time: everything appended later
         // belongs to this session and is already reported through `history`.
         let audit = float_persist::read_history_log(&project_dir);
@@ -1015,8 +1033,10 @@ impl DesktopFacade {
                 revision: initial_saved_revision,
                 ..SavedState::default()
             })),
+            saved_production_fingerprint: Arc::new(Mutex::new(saved_production_fingerprint)),
             backend,
             recording: Arc::new(Mutex::new(RecordingController::default())),
+            recording_operation: Arc::new(Mutex::new(())),
             imports: Arc::new(ImportManager::new()),
             prior_history: Arc::new(prior_history),
             prior_history_truncated: audit.truncated,
@@ -1089,11 +1109,22 @@ impl DesktopFacade {
             .tempo_segments
             .first()
             .map_or(120.0, float_core::TempoSegment::bpm);
-        let save_status = self
+        let mut save_status = self
             .saved_state
             .lock()
             .map_err(|_| DesktopError::StateLock)?
             .view(overview.revision);
+        if self.container.is_some() {
+            let current = self
+                .tool_api
+                .production_store()
+                .current_state_fingerprint()?;
+            let saved = self
+                .saved_production_fingerprint
+                .lock()
+                .map_err(|_| DesktopError::StateLock)?;
+            save_status.has_unsaved_changes |= saved.as_ref() != Some(&current);
+        }
         Ok(DesktopStateView {
             project_path: self.document_path().to_path_buf(),
             load_notice: if snapshot.instrument_conflicts().is_empty() {
@@ -1225,6 +1256,19 @@ impl DesktopFacade {
 
     /// Starts capture at the exact current transport sample.
     pub fn start_recording(&self) -> Result<RecordingStatus, DesktopError> {
+        let _operation = self
+            .recording_operation
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        {
+            let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if controller.active.is_some() || controller.pending.is_some() {
+                return Err(RecordingError::InvalidConfiguration(
+                    "a recording or retryable take is already active",
+                )
+                .into());
+            }
+        }
         let transport_guard = self.service.transport().begin_recording().ok_or(
             RecordingError::InvalidConfiguration(
                 "plug-in state capture or project handoff is in progress; retry recording afterward",
@@ -1387,6 +1431,7 @@ impl DesktopFacade {
             None => 0,
         };
         controller.status.recording = true;
+        controller.status.recording_session_id = Some(Uuid::new_v4().to_string());
         controller.transport_guard = Some(transport_guard);
         if let Some(rollback) = &mut count_in_rollback {
             rollback.armed = false;
@@ -1420,6 +1465,41 @@ impl DesktopFacade {
 
     /// Stops capture and commits with the caller's authenticated execution context.
     pub fn stop_recording_with_context(
+        &self,
+        context: ApplyContext,
+    ) -> Result<RecordingStatus, DesktopError> {
+        let _operation = self
+            .recording_operation
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        self.stop_recording_locked(context)
+    }
+
+    /// Stops capture only when `recording_session_id` still owns the active or retryable take.
+    pub fn stop_recording_session_with_context(
+        &self,
+        recording_session_id: &str,
+        context: ApplyContext,
+    ) -> Result<RecordingStatus, DesktopError> {
+        let _operation = self
+            .recording_operation
+            .lock()
+            .map_err(|_| DesktopError::StateLock)?;
+        {
+            let controller = self.recording.lock().map_err(|_| DesktopError::StateLock)?;
+            if controller.status.recording_session_id.as_deref() != Some(recording_session_id)
+                || (controller.active.is_none() && controller.pending.is_none())
+            {
+                return Err(RecordingError::InvalidConfiguration(
+                    "recording session id does not own the current take",
+                )
+                .into());
+            }
+        }
+        self.stop_recording_locked(context)
+    }
+
+    fn stop_recording_locked(
         &self,
         context: ApplyContext,
     ) -> Result<RecordingStatus, DesktopError> {
@@ -1652,6 +1732,7 @@ impl DesktopFacade {
         }
         controller.pending = None;
         controller.status.recording = false;
+        controller.status.recording_session_id = None;
         Ok(controller.status.clone())
     }
 
@@ -2620,7 +2701,7 @@ impl DesktopFacade {
             // Repacking costs I/O proportional to the whole project. Skip it when this
             // revision is already packed and the save captured nothing new; plug-in state
             // that was deferred or incomplete may still differ, so those always repack.
-            let pack_key = (revision, production_fingerprint);
+            let pack_key = (revision, production_fingerprint.clone());
             let up_to_date = *packed == Some(pack_key.clone())
                 && !result.plugin_state_capture_deferred
                 && !result.plugin_state_capture_incomplete
@@ -2641,6 +2722,10 @@ impl DesktopFacade {
                 result.plugin_state_capture_deferred,
                 result.plugin_state_capture_incomplete,
             );
+        *self
+            .saved_production_fingerprint
+            .lock()
+            .map_err(|_| DesktopError::StateLock)? = Some(production_fingerprint);
         Ok(result)
     }
 

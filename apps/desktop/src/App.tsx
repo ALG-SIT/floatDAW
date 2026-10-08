@@ -2168,6 +2168,14 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
     }
   }, [run]);
 
+  const refreshProductionSnapshot = useCallback(async () => {
+    const project = await invoke<DesktopStateType>("query_state");
+    resyncRef.current!.applySnapshot(
+      { revision: project.revision, project },
+      { allowSameRevision: true },
+    );
+  }, []);
+
   // Legacy directory-form projects (old macOS packages, folder projects) keep working in
   // place; the palette offers an explicit, non-destructive copy as a single file (ADR 0108).
   const [projectIsDirectory, setProjectIsDirectory] = useState(false);
@@ -4447,7 +4455,7 @@ export default function App({ skipProjectStart = false }: { skipProjectStart?: b
             <button type="button" role="tab" aria-selected={partnerView === "production"} className={partnerView === "production" ? "active" : ""} onClick={() => setPartnerView("production")}>{t("partner.productionTab")}</button>
           </nav>
 
-          {partnerView === "production" ? <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} /> : !appSettings?.ai?.provider ? (
+          {partnerView === "production" ? <ProductionPanel revision={ui.project?.revision ?? 0} disabled={aiGenerating} onStateChanged={refreshProductionSnapshot} /> : !appSettings?.ai?.provider ? (
             <div className="ai-not-configured">
               <p>{t("partner.notConfigured")}</p>
               <button className="btn-confirm" onClick={() => setShowSettings(true)}>{t("partner.btnConfigure")}</button>

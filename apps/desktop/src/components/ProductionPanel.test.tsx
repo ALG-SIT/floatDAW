@@ -28,9 +28,9 @@ let listedSessions = [session];
 let listedBranches = [staleBranch];
 let projectOverview = { revision: 7, sample_rate: 48_000, length_samples: 480_000 };
 
-async function renderPanel() {
+async function renderPanel(onStateChanged?: () => Promise<void>) {
   await act(async () => {
-    root.render(<I18nProvider><ProductionPanel revision={7} /></I18nProvider>);
+    root.render(<I18nProvider><ProductionPanel revision={7} onStateChanged={onStateChanged} /></I18nProvider>);
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
@@ -84,7 +84,8 @@ describe("ProductionPanel", () => {
   });
 
   it("refreshes shared sessions, the selected session, branches, selected branch, and overview while preserving selection", async () => {
-    await renderPanel();
+    const onStateChanged = vi.fn().mockResolvedValue(undefined);
+    await renderPanel(onStateChanged);
     const refreshedSession = { ...session, revision: 2, goal: "Updated by another agent" };
     const refreshedBranch = { ...staleBranch, revision: 3, batch: { label: "Updated branch", commands: [{}] } };
     listedSessions = [refreshedSession];
@@ -98,6 +99,8 @@ describe("ProductionPanel", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
+    expect(onStateChanged).toHaveBeenCalledTimes(1);
+    expect(projectOverview.revision).toBe(7);
     expect(container.textContent).toContain("Updated by another agent");
     expect(container.textContent).toContain("Updated branch · r6");
     expect(container.textContent).toContain("Project sample rate: 96000 Hz");
